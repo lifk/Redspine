@@ -25,7 +25,7 @@ This document defines how books get into the library, how metadata is fetched an
 
 **Phone flow (normative for Android; API in doc 07 §5).** Scanner opens directly from Library **+** → *Scan ISBN*. CameraX + ZXing reads EAN-13; the same barcode is debounced for 2 seconds. For each decode the app normalizes the ISBN (strip hyphens/spaces; ISBN-10 checksum allows X; convert ISBN-10 to ISBN-13 for matching while keeping the original).
 
-1. **Local check first.** Look up the normalized ISBN in the Room identifier index. If present, show "Already in your library: *title* — N copies" immediately, with *Add another copy* (creates a local pending scan with `confirm_add_copy` intent) or *Skip*. This works offline.
+1. **Local check first.** Look up the normalized ISBN in the local SQLite identifier index. If present, show "Already in your library: *title* — N copies" immediately, with *Add another copy* (creates a local pending scan with `confirm_add_copy` intent) or *Skip*. This works offline.
 2. **Online resolve.** If online and not locally known, send `POST /scans/resolve` immediately (single scan). If offline or the request fails, store a `pending_scan(scan_id, isbn, scanned_at, state=pending, result=NULL)` and show "Pending — will resolve when online".
 3. **Outcomes** (doc 07 §5):
    - `created`: the server found one unambiguous new candidate (or an ISBN-only explicit save) and created work/edition/physical copy. The app caches it and shows a brief confirmation; continuous scanning continues.
@@ -53,7 +53,7 @@ This document defines how books get into the library, how metadata is fetched an
 
 **Inbox path:** the server watches `$SANGUINE_HOME/inbox/` (debounced + periodic sweep); a file is considered only after its size and mtime are stable for one poll interval and it has no `.part`/`.tmp` suffix. Files are moved (same filesystem) or copied into ingestion, never deleted from inbox until analysis has durably stored the blob + staged import. Network shares/NFS are not recommended for the inbox; the docs warn (SQLite itself must live on local disk).
 
-**Analysis and staging pipeline:**
+**Analysis and staging pipeline:** all parsing lives in Rust (`sanguine-ingest` + `sanguine-text`); the same `sanguine-text` crate is used by `sanguine-reader` on Android, so ingest and app layout share one `epub_text_v1` implementation.
 
 ```text
 receive bytes
@@ -61,10 +61,10 @@ receive bytes
   → SHA-256 dedupe (existing asset? → duplicate result, show owner)
   → write blob (tmp + fsync + rename), create staged_import(awaiting_analysis)
   → job ingest.analyze:
-       format-specific validation (EPUB container/OPF/spine, PDF parse, CBZ listing)
+       format-specific validation (EPUB container/OPF/spine; PDF parse; fixed-layout EPUB/CBZ/CBR rejected as unsupported in v1)
        DRM detection → drm_protected (reject, never remove)
-       extract embedded metadata (EPUB OPF, PDF XMP/DocInfo, CBZ ComicInfo)
-       build canonical coordinate model (doc 04 §2): epub_text_v1 manifest / page count
+       extract embedded metadata (EPUB OPF, PDF XMP/DocInfo)
+       build canonical coordinate model (doc 04 §2): epub_text_v1 manifest via sanguine-text / PDF page count
        metadata lookup (embedded + providers, with timeouts)
        propose match candidates (existing work/edition) + proposed new work/edition
        auto-approve only if eligible; otherwise staged_import(needs_review)
@@ -73,15 +73,15 @@ receive bytes
   → reject/expire: delete staged import and blob if unreferenced
 ```
 
-**Analysis states:** `awaiting_analysis → needs_review | duplicate | approved | rejected | failed`. `failed` carries a stable code (`unsupported_format`, `drm_protected`, `text_model_failed`, `pdf_unreadable`, `cbz_unreadable`, `archive_unsafe`, `too_large`). A failed file is kept in quarantine/review for inspection but never becomes an asset.
+**Analysis states:** `awaiting_analysis → needs_review | duplicate | approved | rejected | failed`. `failed` carries a stable code (`unsupported_format`, `unsupported_fixed_layout`, `drm_protected`, `text_model_failed`, `pdf_unreadable`, `archive_unsafe`, `too_large`). A failed file is kept in quarantine/review for inspection but never becomes an asset.
 
-**Auto-approve eligibility (default off for generic uploads?):** Android share imports may default to auto-approve when **all** hold: valid format + coordinate model built; embedded title and at least one contributor present; no provider conflict on title/authors/publisher; no existing edition with the same identifier or same normalized title+author+language+binding; file hash not duplicate. Settings expose "Auto-add shared files when metadata is complete" (default on for share intent, off for inbox/IRC). Everything else lands in **Imports → Review**, with the proposed match and provider evidence. The API returns `state` so the app knows which screen to show.
+**Auto-approve eligibility.** Android share imports may default to auto-approve when **all** hold: valid format + coordinate model built; embedded title and at least one contributor present; no provider conflict on title/authors/publisher; no existing edition with the same identifier or same normalized title+author+language+binding; file hash not duplicate. Settings expose "Auto-add shared files when metadata is complete" (default on for share intent, off for inbox/IRC). Everything else lands in **Imports → Review**, with the proposed match and provider evidence. The API returns `state` so the app knows which screen to show.
 
 **Embedded metadata expectations (kept as claims; not authoritative):**
 - **EPUB 3.3 OPF:** `dc:identifier`, `dc:title`, `dc:language`, `dc:creator`/`dc:contributor` (with roles), `dc:publisher`, `dc:date`, `dc:subject`, `dc:description`; `belongs-to-collection` + `group-position` for series; Calibre extension meta (`calibre:series`, `calibre:series_index`) if present. The package document is in the ZIP container; spine items are hashed/normalized for the text model.
 - **PDF:** XMP and DocInfo (`dc:title`, `dc:creator`, `dc:description`, `dc:subject`, `pdf:Keywords`) are often missing or stale; treat as low-confidence hints. Page count is required. No page rendering during ingest; embedded JavaScript/attachments are never executed.
-- **CBZ:** page count and optional `ComicInfo.xml` if present (community convention); filename parsing only as a last-resort suggestion. CBR is unsupported in v1.
-- **DRM:** Adobe ADEPT (EPUB encryption.xml/rights), Kindle/AZW, Readium LCP (`META-INF/license.lcpl`) detected and rejected with `drm_protected`; Sanguine never strips DRM. MOBI/AZW3 are rejected as `unsupported_format` in v1 (listed as "not supported" in the UI, not silently ignored).
+- **Fixed-layout EPUB / CBZ / CBR:** not supported in v1; rejected at ingest with `unsupported_fixed_layout` or `unsupported_format`, and never listed as readable. They are post-v1 formats.
+- **DRM:** Adobe ADEPT (EPUB encryption.xml/rights), Kindle/AZW, Readium LCP markers (`META-INF/license.lcpl`) are detected and rejected with `drm_protected`; Sanguine never strips DRM. MOBI/AZW3 are rejected as `unsupported_format` in v1 (listed as "not supported/not in v1" in the UI, not silently ignored).
 
 **Archive hardening:** entry count, uncompressed-size and compression-ratio caps; no absolute/traversal paths; no symlinks/hardlinks; extraction only of allowlisted files to a fresh temp directory; normalized filenames; the original blob is never modified.
 
@@ -92,7 +92,7 @@ receive bytes
 | Bytes | SHA-256 of file | Hard duplicate: return existing asset/work/copy; never store a second asset. Optional "add another digital copy" is rarely useful and not offered by default. |
 | Edition | Exact identifier (ISBN-13/10 normalized, ASIN when scoped to ebook) | Existing edition: primary action **Add another copy** for physical scans; for imports, attach as a new digital copy only if the asset differs (otherwise caught by SHA). |
 | Work | Normalized title + ordered authors (+ language/year/publisher as corroboration; Calibre/CWA-style) | Candidate duplicate requiring user confirmation; admin Duplicate Center shows side-by-side and merge; never auto-merge fuzzy matches. |
-| Existing library on scan | Local Room check / server `existing_copy_count` | Immediate "already owned" feedback with add-copy/skip choice. |
+| Existing library on scan | Local SQLite check / server `existing_copy_count` | Immediate "already owned" feedback with add-copy/skip choice. |
 
 Merging two works (admin or owner) reassigns editions, contributions, series links, genres, tags, personal collections, reading states and annotations' `work_id`; reading evidence/positions remain keyed to their assets (which move with their editions). Losing work ID gets `merged_into_id`; operation is logged and reversible by an admin restore window where feasible (at minimum an undo toast/short window).
 
@@ -188,7 +188,7 @@ Every provider/embedded value is stored as a `metadata_claim` (entity, field, JS
 
 ## 5. Metadata review and admin workflows
 
-- **Book detail (Android/web):** "Metadata sources" panel lists field → current value (source) → alternatives; buttons accept/lock; "Re-enrich" queues `metadata.enrich`; "Unlock" allows future proposals.
+- **Book detail (Rune Android app / Rune Web admin):** "Metadata sources" panel lists field → current value (source) → alternatives; buttons accept/lock; "Re-enrich" queues `metadata.enrich`; "Unlock" allows future proposals.
 - **Imports → Review:** cover, filename, format, size, hash, embedded metadata, proposed new work/edition and existing match candidates with reasons; editable fields; *Approve as new / Attach to existing / Reject*. Approving uses doc 07 §6.2; edits are saved as user claims and locks before the import is created.
 - **Duplicate Center (web admin):** groups by identifier, hash and fuzzy title/author candidates; side-by-side merge with keep choices; dismiss pair to avoid repeated suggestions.
 - **Jobs page:** enrichment, analysis, covers, backups, GC and acquisition with progress, retries, cancel, sanitized errors.

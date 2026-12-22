@@ -1,154 +1,158 @@
-# 03 — Server architecture
+# 03 — Server architecture (Rust workspace)
 
 **Status:** working draft · 2026-12-22  
 **Depends on:** [01-product](01-product.md), [02-domain-model](02-domain-model.md), [07-api-contract](07-api-contract.md).  
-**Research input:** [05-blood-readiness](../research/05-blood-readiness.md), [03-acquisition-and-metadata](../research/03-acquisition-and-metadata.md).
+**Research input:** [05-blood-readiness](../research/05-blood-readiness.md), [03-acquisition-and-metadata](../research/03-acquisition-and-metadata.md), [06-rune-platform](../research/06-rune-platform.md).
 
 ---
 
 ## 1. Shape
 
-One **modular monolith**: a single main process and binary with the admin UI embedded, one SQLite database in WAL mode, one content-addressed blob directory, and an in-process durable job queue. The only optional second process is the **acquisition helper** (IRC + DCC + archive extraction), which is spawned on demand when that module is enabled, owns no database access, and can crash or be restarted without taking the catalog down.
+A **Rust workspace** produces the server, the shared core, the Rune web admin and the Rune Android app from one repository. The server is a modular monolith: one main process (the `sanguine` multi-call binary), SQLite + a content-addressed blob store, a static Rune Web admin bundle served at `/admin`, and an in-process durable job queue. The only optional second process is the **acquisition helper** (`sanguine acquire-worker`), which owns IRC/DCC and archive extraction when that module is enabled.
 
 ```text
- Android app ──HTTPS──┐
- Web admin   ──HTTPS──┤   reverse proxy (TLS, optional but recommended)
-                      ▼
-             ┌──────────────────────────────────────────────────┐
-             │ Sanguine server (main process)                   │
-             │                                                  │
-             │  HTTP API / admin pages / auth                   │
-             │  ────────────────────────────────────────────    │
-             │  Catalog   Reading & Sync   Metadata             │
-             │  Ingest    Search           Acquisition (jobs)   │
-             │  Jobs (durable)             Assets/Images        │
-             │  ────────────────────────────────────────────    │
-             │  SQLite (WAL)     Blob store     Inbox/Quarantine│
-             └───────┬──────────────────┬───────────────┬───────┘
-                     │                  │               │ local RPC (Unix socket / stdio)
-          metadata providers (HTTPS)   │               ▼
-                                       │      ┌─────────────────────────────────┐
-                                       │      │ sanguine-acquire (optional,     │
-                                       │      │ off by default): IRC session,   │
-                                       │      │ search, DCC receive, extraction │
-                                       │      │ in quarantine; no DB access     │
-                                       │      └───────────────┬─────────────────┘
-                                       │                      │
-                                       │                user-configured IRC network
-                                       └────────── public-domain / OPDS / manual sources later
+ Rune Android app (Rust cdylib + thin Kotlin host) ──HTTPS──┐
+ Rune Web admin (wasm32 bundle, same-origin at /admin) ─────┤  reverse proxy (TLS, optional but recommended)
+                                                            ▼
+                                      ┌────────────────────────────────────────────┐
+                                      │ sanguine server (Rust, tokio + axum)       │
+                                      │  /api/v1 · /admin (embedded Rune Web)      │
+                                      │  Catalog · Metadata · Ingest · Search      │
+                                      │  Reading & Sync · Jobs · Assets · Auth     │
+                                      │  SQLite (WAL + FTS5)   blob store          │
+                                      └───────┬───────────────────────┬────────────┘
+                                              │ HTTPS                 │ local RPC, off by default
+                                   metadata providers          ┌────▼──────────────────────────┐
+                                   (Open Library, Google       │ sanguine acquire-worker       │
+                                    Books, Hardcover, …)       │ IRC + DCC + safe extraction   │
+                                                               │ no DB/API-token access        │
+                                                               └───────────────────────────────┘
 ```
 
-**Why not microservices:** the personal dataset is small (see D1 in doc 01), and almost every operation is a short SQLite transaction plus a file write. Splitting these across processes would add network failure modes, deployment work and memory overhead without buying throughput. The modules are still real boundaries — separate Go packages with explicit interfaces and no cross-module table peeking — so that a Blood port or extraction can happen one module at a time. The acquisition helper is the one deliberate process split: it parses attacker-controlled network data and archives, so its crash/exploit blast radius is kept away from the server's database and auth state (research doc 03 §6.1).
+**Why the workspace is shaped this way**
+
+- One language and type system for server, domain logic, API DTOs, sync, text model, reader layout, shared UI components and both UIs. Pure crates (`sanguine-core`, `sanguine-text`, interval algebra, HLC, reader layout math) compile for both native Android and server targets, and are the easiest pieces to port to Blood later.
+- The owner directed **Rust + Rune** for the reference implementation (2026-12-22): Rust's ownership/value semantics, explicit error handling and native binaries are closer to Blood than Go, and Rune is Anomaly's own Rust UI framework covering Android and the web (research 06).
+- Rune is pre-release; it is pinned to a `dev` revision and isolated behind `sanguine-ui`/entry crates so a Rune bump never touches server or domain crates.
 
 **Hard constraints**
 
-- No Redis, message broker, search cluster, Node.js runtime or external database in v1.
+- No Redis, message broker, search cluster, Node.js runtime, external database or webview UI in v1.
 - No network call inside a database transaction. Jobs are enqueued transactionally; workers call the network outside it.
 - No file bytes in SQLite; no user-controlled path components on disk.
-- No CGO in the reference build if the pure-Go SQLite driver meets the measured budgets (see §3.5).
+- No file I/O, SQLite, or network on the Rune frame thread; work goes through `Latest`/Rust tasks and lands state in `poll`/callbacks.
+- The server and pure crates keep `#![forbid(unsafe_code)]` wherever practical (the bundled SQLite C library builds behind `rusqlite`'s audited boundary). 
 - The API contract (doc 07) and SQLite schema are versioned interfaces. Any future Blood implementation must pass the same `contracts/` suite against the same fixtures.
 
 ---
 
-## 2. Modules
+## 2. Workspace layout
 
-| Module | Owns | Main dependencies | External effects |
-|---|---|---|---|
-| `catalog` | Works, editions, copies, assets metadata, contributors, series, identifiers, genres, tags, collections, merge logic | DB | none (pure domain logic) |
-| `search` | FTS index maintenance, query parsing, facets, list/sort queries | DB (FTS5) | none |
-| `metadata` | Provider clients, normalization, claim storage, ranking/resolution, field locks, cover candidates | catalog, jobs | `Net`, `Clock` |
-| `ingest` | Upload sessions, inbox watcher, sniffing, hashing, EPUB/PDF parsing, DRM detection, **canonical coordinate model** (`epub_text_v1` text model / page counts), staged imports, approval | assets, metadata, catalog, jobs | `Fs`, `Clock` |
-| `assets` | Blob store read/write/GC, hash verification, image variants, download/range handling | blob dir | `Fs` |
-| `auth` | Setup, users, password hashing, pairing codes, device tokens, sessions, rate limits | DB | `Clock`, crypto RNG |
-| `reading` | Explicit reading state, per-device positions, evidence/mask application, read-set segments, HLC/op-key validation, annotations with per-field merge + conflict copies, collections, sessions, derived progress | DB | none |
-| `sync` | Per-user ops log, idempotent push, cursor pull, snapshots/compaction, log epoch, catalog change log, push/pull builders | DB, reading, catalog | none |
-| `acquisition` | Server-side orchestration of the optional helper: config, search/request state, job dispatch, rate limits, receive quarantined output, hand-off to ingest. **The helper process** (`sanguine acquire-worker`) owns the IRC session, DCC receive and archive extraction; it has no DB access. | jobs, ingest helper RPC | server: none; helper: `Net`, `Fs`, `Tasks`, `Clock` |
-| `jobs` | Durable queue: enqueue, claim, retry/backoff, leases, progress, cancel | DB | `Clock` |
-| `httpapi` | Routing, auth middleware, JSON, ETags, errors, size limits, compression | all services | none |
-| `admin` | Server-rendered admin pages, templates, CSRF, static assets | services | none |
-| `config` | File/env/flags, validation, secrets file permissions | none | `Fs` |
+```text
+sanguine/
+├── Cargo.toml                     workspace; pinned toolchain; one Rune git rev for all Rune lines
+├── rust-toolchain.toml
+├── crates/
+│   ├── sanguine-core/             pure: IDs, validation, HLC/op keys, interval/mask algebra, coverage math, locators
+│   ├── sanguine-text/             epub_text_v1 normalization, spine manifest, hashing (shared server + reader)
+│   ├── sanguine-api/              wire DTOs, error codes, sync op types, OpenAPI generation, client traits
+│   ├── sanguine-store/            SQLite migrations/repositories, blob store, durable jobs
+│   ├── sanguine-metadata/         provider adapters, normalization, claims/ranking, cover selection
+│   ├── sanguine-ingest/           upload/inbox analysis, EPUB/PDF parsing, archive safety, DRM detection, staging
+│   ├── sanguine-acquire/          optional IRC/DCC helper protocol + worker implementation
+│   ├── sanguine-reader/           Rune-native EPUB flow tree/layout/pagination, selection/highlight geometry, PDF rasterizer trait, page cache
+│   ├── sanguine-ui/               shared Rune theme, components, formatting, app/admin views
+│   ├── sanguine-server/           axum HTTP API, services, jobs, auth, admin static hosting, CLI (`serve`, `backup`, `restore`, `check`, `acquire-worker`)
+│   ├── sanguine-web/              wasm32 Rune Web admin entry (login, imports, duplicates, metadata, genres, devices, jobs, acquisition config)
+│   └── sanguine-android/          cdylib Rune Android app entry (`rune::android_main!`) + JNI platform bridge declarations
+├── android/                       thin Kotlin host: Rune's RuneActivity/RuneView + Sanguine ScannerActivity / IntentBridge / optional PdfRendererBridge
+├── web/                           custom index/fallback/_headers for the Rune Web build; generated wasm output is not committed unless needed
+├── contracts/                     API fixtures, reading golden vectors, provider/ingest fixtures
+└── docs/
+```
 
-**Dependency rule:** `catalog`, `reading` core interval logic, search query building, metadata ranking and locator validation are pure functions over inputs (no DB, clock, network). Everything else composes them. This keeps the part most worth porting to Blood small and testable, and it mirrors Blood's typed-effect idea: a pure ranking function cannot accidentally perform I/O.
+Dependency rule: `sanguine-core` and `sanguine-text` depend on no I/O/runtime crates. `sanguine-api` depends only on serde-like data types. Server services depend on core/store; UI crates depend on core/api/reader but never on server internals. `sanguine-android` and `sanguine-web` are the only crates with target-specific entry points; `sanguine-ui` holds views shared by both (server stats/jobs/import review reuse), with role/feature gates for admin-only actions.
 
-### 2.1 Effect labels for a future Blood port
+### 2.1 Reference stack (pin exact versions in M1)
 
-For planning only (Blood's stdlib is not public yet), the module inventory maps cleanly onto capability labels:
+| Layer | Starter choice | Why / notes |
+|---|---|---|
+| Async runtime + HTTP | `tokio`, `axum`, `tower`/`tower-http` | Mature, small, explicit extractors/middleware; compression, limits, tracing layers. No framework runtime magic. |
+| SQLite | `rusqlite` with bundled SQLite + FTS5 | One writer thread + small read pool; explicit control of WAL/pragmas/transactions; FFI boundary isolated in `sanguine-store`; verify FTS5 compile option at startup. Evaluate `sqlx` only if it clearly wins the M1 benchmark. |
+| Serialization / validation | `serde`, `serde_json`; typed constructors/validators in core | One DTO source in `sanguine-api` shared by server, Android and web API client. |
+| HTTP client | `reqwest` with `rustls` (native targets); `web_sys` fetch on wasm | No OpenSSL system dependency on the server/Android; browser fetch for web admin. |
+| TLS server | Reverse proxy (Caddy/nginx) recommended; optional built-in `rustls` mode | Never hand-rolled TLS; pairing QR carries cert fingerprint. |
+| Auth/crypto | `argon2`, `rand`/`getrandom`, `sha2`, `hmac`/`subtle` constant-time compares | RustCrypto pure-Rust crates; password hashing Argon2id; tokens via CSPRNG. |
+| IDs/time | `uuid` v7, `time` or `jiff` | UUIDv7; explicit UTC/local-time handling. |
+| Parsing | `zip`, `quick-xml`/`roxmltree`, `html5ever`/`scraper`, `lightningcss`/`cssparser`, `image` (or Rune's image stack where appropriate), PDF parser chosen in M1 | Hardened, size-limited; no HTML/JS execution. |
+| CLI/config/logging | `clap`, `toml` + env, `tracing`/`tracing-subscriber` | `sanguine` commands: `serve`, `acquire-worker`, `backup`, `restore`, `check`; structured logs. |
+| Errors | `thiserror` in libraries, `anyhow` only at binary edges | Stable error codes in `sanguine-api`; internal context in logs. |
+| Testing | built-in tests, `proptest`, `insta`/golden fixtures, `cargo-fuzz`, `criterion` (or `divan`) | Property tests for intervals/masks/sync; fuzz parsers; D1 benchmarks. |
+| UI | **Rune** (pinned git `dev` rev) + `rune-kit` components; `rune-text`/`rune-image` for reader | Android + web from shared Rust views; see research 06. |
 
-| Work | Needs |
-|---|---|
-| Interval union, coverage math, HLC comparison, metadata ranking, genre-cycle checks, merge planning | pure (no effects) except `Arena` allocation |
-| SQLite repositories, blob read/write, cover cache, backup | `Fs` (through a storage interface; see §3.4) |
-| Provider HTTP, IRC/DCC, cover download, remote update check (none in v1) | `Net` |
-| Scheduler, parallel provider lookup, IRC download + extraction, backup | `Tasks` |
-| Timestamps, retry jitter, HLC generation | `Clock` |
-
-This table becomes the port's checklist: any module whose signature would need `Net` but is in the pure list is a design smell.
+Versions are not guessed here; M1 records the toolchain, crates and Rune rev in `Cargo.lock` and `docs/versions.md`.
 
 ---
 
-## 3. Language strategy: Go reference now, Blood where and when it is ready
+## 3. Language strategy: Rust now, Rune for UI, Blood port gated
 
-The full evidence is in [05-blood-readiness](../research/05-blood-readiness.md). The architecture does not depend on the answer to "when does the compiler ship?", because the contract, schema and conformance suite are language-neutral.
+The full Blood evidence is in [05-blood-readiness](../research/05-blood-readiness.md). The owner's direction (2026-12-22) settles the reference language: **Rust**. This supersedes the earlier Go proposal.
 
-### 3.1 Recommendation
+### 3.1 Why Rust + Rune is the chosen reference
 
-1. **Build v1 as a Go reference implementation.** Go gives a single static binary, stdlib HTTP/TLS, goroutines for IRC/DCC and parallel provider fetches, mature ZIP/XML/image/PDF tooling, easy cross-compilation, and a pure-Go SQLite driver (no CGO). It is boring in exactly the way a book server should be. OpenBooks itself is Go, so its IRC/DCC lessons transfer.
-2. **Do not write product code in Blood before the gates in §3.4 pass.** Designing against an unreleased compiler is speculation; keeping the design language-neutral is not.
-3. **Port in vertical slices once Blood is real, starting with offline helpers.** Candidate order:
-   - **B1 — offline helpers and pure core** (ISBN-10/13 validation and normalization, coverage/interval algebra, HLC, metadata normalization/ranking, catalogue export/import) as native CLI commands or a WASM helper, exercised by the same fixture suite. No network, no database, no FFI; this is the timeboxed Stage 1 spike from research doc 05.
-   - **B2 — sandboxed sidecars** (metadata fetch/merge worker, EPUB/ZIP metadata extraction, thumbnails) running as separate processes behind a narrow JSON/stdin or loopback protocol. They can crash without taking the API down; restart is cheap.
-   - **B3 — non-DCC acquisition parsing and search indexing**, still behind the module interface and away from TLS/auth.
-   - **B4 — the edge and storage last:** HTTP/TLS, authentication/password hashing, the IRC + DCC listener and SQLite ownership. These are both the riskiest to rewrite and the parts where Blood's public evidence is thinnest.
-4. **One writer at a time; no dual writes.** During a port, a module is either Go or Blood, never both writing the same tables. SQLite remains the compatibility boundary; Blood components use the same schema (directly if the SQLite binding story is production-grade, otherwise through a storage sidecar interface).
+- **Blood portability.** Rust's ownership/value semantics, algebraic data types, explicit error handling, no GC and native compilation align with Blood's stated model (`needs`/`fails`, value semantics, zero `unsafe`). Blood's own internal apps (Crypt, Psychoscript) are built with Rust-like native toolchains and C FFI. Pure Rust crates are the natural first Blood ports.
+- **One stack across server, web and app.** Shared DTOs, validation, interval/HLC math, text model, reader layout and UI components reduce duplicated behaviour and make drift between clients and server less likely.
+- **Rune-native reader strengthens truthfulness.** Because the app lays out EPUB itself, visible canonical ranges and highlight anchors come from our own layout (doc 04 §2.2), not from a third-party webview or synthetic position scheme.
+- **Costs accepted:** slower iteration than Go in some areas, Rust compile times, and building a text-centric EPUB renderer/PDF page layer that Readium would otherwise supply. These are offset by shared crates and by keeping the reader scope narrow in v1 (doc 05 §6).
 
-### 3.2 What is actually true about Blood today (2026-12-22)
+### 3.2 What stays Rune/Rust even when Blood lands
 
-- **No public compiler or standard library.** `anomalyco/blood` holds README, LICENSE and SECURITY only (created 2026-12-12, last push 2026-12-13, no releases or tags). The website has said "compiler and docs next week" since launch; that week has passed with no new date. Five CLI tools (bgrep, bfd, bdu, bjq, bawk) are downloadable; they are useful as developer tools, not as a platform.
-- **Blood is real inside anomalyco, but through private packages.** Crypt 0.2.0+ is rebuilt in Blood (pinned compiler 0.0.4) and Psychoscript targets 0.0.18 from `anomalyco/blood-private`. Crypt's HTTP/WebSocket server, SQLite/FTS5 store and TLS mail stack use unpublished SDK packages (`pkg/http`, `pkg/sqlite`, `pkg/tls`) and C libraries (libsqlite3, OpenSSL). `std.crypto` is labelled pre-alpha and unaudited in Psychoscript's source; no password KDF was found.
-- **Consequences for Sanguine:** Blood can plausibly do this server's job one day — typed effects (`Fs`, `Net`, `Tasks`, `Clock`), channels/tasks and C FFI are visible in public code — but a public server cannot be built on private packages, an unreleased compiler and unaudited crypto today. Exact evidence and links are in [research doc 05](../research/05-blood-readiness.md).
+- Rune is a Rust UI framework; Blood has no public Android/web UI stack and no Rune port. The UI layer (`sanguine-ui`, `sanguine-web`, `sanguine-android`) remains Rust + Rune.
+- The Blood port targets the **server and shared pure crates** first: `sanguine-core`, `sanguine-text`, range algebra, HLC/op rules, ISBN/catalogue transforms, then workers, then the HTTP/auth/SQLite edge.
+- The SQLite schema, blob formats, API contract, error codes and golden vectors stay fixed across implementations. No dual writes.
 
-### 3.3 Why not Rust, or immediate Blood-only?
+### 3.3 Current Blood facts and gates (2026-12-22)
 
-- Rust would also produce a fast single binary, but it adds borrow-checker friction and longer compile times for a project whose final systems language is already chosen; Go gets to a correct v1 faster and the code is intentionally disposable at the module boundary.
-- Waiting for Blood-only would trade a working library for an unknown release date. The user's intent — "use Blood when it gets released" — is preserved by the gated migration path, not by blocking the product.
-- This decision is **provisional until the user chooses** (product doc Q4). It appears in `docs/decisions.md` as ADR-005.
+- **No public compiler or standard library.** `anomalyco/blood` holds README, LICENSE and SECURITY only (created 2026-12-12, last push 2026-12-13, no releases/tags). Five CLI tools (bgrep, bfd, bdu, bjq, bawk) are downloadable; the site's "compiler and docs next week" promise has passed without a new date.
+- **Blood is real inside anomalyco through private packages.** Crypt 0.2.0+ is rebuilt in Blood (pinned compiler 0.0.4) and Psychoscript targets 0.0.18 from `anomalyco/blood-private`. Crypt's HTTP/WebSocket server, SQLite/FTS5 and TLS use unpublished SDK packages (`pkg/http`, `pkg/sqlite`, `pkg/tls`) and C libraries (libsqlite3, OpenSSL). Public `std.crypto` is labelled pre-alpha/unaudited; no password KDF was found.
+- **Consequences:** Blood can plausibly implement this server and core one day, but not today from public artifacts. Exact evidence and links: research 05.
 
 ### 3.4 Adoption gates (all must pass before crossing each stage)
 
-These mirror the gates in [research doc 05 §4](../research/05-blood-readiness.md); the research doc carries the full evidence and dates.
+Mirrors research 05 §4.
 
 | Gate | Passing condition |
 |---|---|
 | G1 Public compiler | Official source release and tags on `anomalyco/blood` (not a private repo), MIT license, native Linux x86_64/arm64 toolchain from an official channel, reproducible build. |
 | G2 Docs + versioning | Public language reference (refinements, effects, ownership, FFI/concurrency) and stdlib API docs; explicit breaking-change policy; ≥ 2 documented official releases. |
 | G3 Data | Public `sqlite` package or documented FFI recipe with FTS5, WAL, transactions, migrations and tests; linking `libsqlite3` accepted. |
-| G4 Network + security | Public HTTP server/client and TLS 1.2+ with system trust and a named TLS implementation; security policy with advisory history; auth-grade crypto no longer "pre-alpha and unaudited" (including a password KDF or a documented FFI route for Argon2id). |
+| G4 Network + security | Public HTTP server/client and TLS 1.2+ with system trust and a named TLS implementation; security policy with advisory history; auth-grade crypto no longer "pre-alpha and unaudited" (including a password KDF or documented Argon2id FFI route). |
 | G5 Packages | Public registry or pinned, checksummed package sources; dependencies resolve without private repos; licence metadata. |
 | G6 Operations | Linux CI builds, debugger/profiler diagnostics, container/systemd packaging, structured logging story. |
 | G7 Ecosystem + proof | Public libraries or accepted plan for password KDF, EPUB/ZIP/XML, HTML sanitising, PDF metadata and images; at least one external production service and accurate docs. |
 
-**Stage exit conditions**
+**Port stages**
 
-- **Stage 1 (B1 spike, ≤ 2 engineer-weeks):** G1 + G2 pass. If the spike exceeds the timebox or core stdlib gaps appear, abandon porting.
-- **Stage 2 (B2 sidecars):** G3 + G4 + G5 + G6 pass, at least for offline/non-DCC workers. The host still terminates TLS, authenticates users and owns SQLite.
-- **Stage 3 (B3/B4):** G7 passes and Blood has had ≥ 6 months of stable public releases; the Blood candidate passes the same contract fixtures and meets the budgets in doc 01 §6.2 without regression. The host binary stays as instant rollback.
+- **B1 — pure core (Stage 1, after G1+G2, timeboxed ≤ 2 engineer-weeks):** port one or more of `sanguine-text` normalization/manifest, `sanguine-core` interval/mask algebra + HLC, ISBN/catalogue transforms into Blood, compiled native and/or WASM, checked against the same `contracts/` fixtures. No network, no DB, no FFI. If the timebox is missed or core stdlib gaps appear, abandon porting.
+- **B2 — sandboxed workers (after G3–G6):** metadata fetch/merge worker, EPUB analysis worker or acquisition search parsing as a separate process behind JSON/stdio/RPC. The Rust host still owns HTTP/TLS, auth, SQLite and the catalog.
+- **B3 — deeper extraction/analysis**, still behind the host or a sidecar.
+- **B4 — edge and storage last:** HTTP/TLS, Argon2id auth, IRC/DCC listener, SQLite ownership. Only after G7 and ≥ 6 months of stable public releases, with the Rust host as instant rollback.
 
-**Kill criteria** (from research doc 05 §4):
+**Kill criteria**
 
 - No official public compiler, source and Linux toolchain by **2027-06-30** → drop Blood from the server roadmap; re-evaluate yearly only.
-- G1/G2 met, but by **2027-12-22** SQLite/TLS/HTTP are still undocumented or auth crypto is still unaudited → keep Blood to offline CLI tools at most.
-- Any port needs hand-written TLS, HTTP, SQLite, EPUB or password hashing → freeze Blood as experimental; keep the host.
+- G1/G2 met, but by **2027-12-22** SQLite/TLS/HTTP are still undocumented or auth crypto is still unaudited → keep Blood to offline CLI/core helpers at most.
+- Any port needs hand-written TLS, HTTP, SQLite, EPUB or password hashing → freeze Blood as experimental; keep Rust.
 - A compiler/runtime security advisory without a timely public fix → keep Blood away from untrusted input and the network.
 
-If the gates never pass, the Go implementation remains the product — not a failure, just the fallback. If Blood disappears or changes direction, only ported slices are at risk.
+If the gates never pass, the Rust implementation remains the product. Ported pure-logic slices are low-risk either way; the UI stays Rune.
 
-### 3.5 SQLite and driver note
+### 3.5 Rune pin policy
 
-- Driver choice for the reference build: start with the pure-Go SQLite implementation (no CGO, easy cross-compile). If measured p95/busy-handling/RSS fails budgets, switch to a CGO driver — the repository layer is the only code that knows. Decision gate: M1 benchmark on D1, recorded in `docs/measurements/`.
-- Required pragmas: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`, `wal_autocheckpoint=1000`, `mmap_size` left default initially (measure), `temp_store=MEMORY`.
-- One writer: a single connection/goroutine (or `database/sql` with a serialized write mutex plus `BEGIN IMMEDIATE`). Readers use a small pool (2–4 connections). Write transactions are kept short (no network, no large parsing inside).
-- FTS5 must be compiled into the driver; verify `sqlite_compileoption_used('ENABLE_FTS5')` at startup and fail with a clear message if missing.
-- Migrations are numbered SQL files embedded in the binary, applied inside a transaction at startup with a `schema_migrations` table. Downgrade is not supported; backup before upgrade. Any schema change that a Blood component depends on bumps a documented schema version.
+- All Rune lines in the workspace use one git URL and one `rev` (e.g. a pinned 2026-12 dev commit; the exact rev is chosen in M2 and recorded in `docs/versions.md`). No floating branches.
+- Bumps are dedicated commits: update rev(s), run `cargo check`/tests, Android APK build, Rune Web `--dual-gpu` build, headless UI snapshot re-baseline, and the reading golden suite; record results in the bump commit. When a Rune bump is blocked by an upstream bug, pin back and file an issue upstream rather than vendoring a fork silently.
+- Rune's Android and web host code used by Sanguine is pinned alongside the Rune rev; local Kotlin extensions live under `android/` and are reviewed on every bump.
+- The web admin build uses Rune's dual WebGPU/WebGL2 output; the server embeds the release bundle (hashed assets) and serves a no-script fallback page for unsupported browsers.
 
 ---
 
@@ -159,6 +163,7 @@ If the gates never pass, the Go implementation remains the product — not a fai
 ```text
 $SANGUINE_HOME/                     (default: /var/lib/sanguine or ./data)
 ├── config.toml                     (optional; env/flags override)
+├── secrets.toml                    (0600; provider keys, IRC credentials; excluded from backups)
 ├── sanguine.db                     SQLite database (WAL + SHM beside it)
 ├── blobs/
 │   └── sha256/ab/cd/abcdef...      original ebook files, cover masters, thumbnails
@@ -169,121 +174,120 @@ $SANGUINE_HOME/                     (default: /var/lib/sanguine or ./data)
 └── logs/                           optional; prefer stdout/journald
 ```
 
-Paths inside `blobs/` are derived only from hex SHA-256 values. Original filenames are metadata. `inbox/` is scanned by a debounced watcher plus a periodic sweep (watchers miss events on some filesystems); a file is processed only after its size and mtime are stable for one poll interval.
+Paths inside `blobs/` are derived only from hex SHA-256 values. Original filenames are metadata. `inbox/` is scanned by a debounced watcher plus a periodic sweep; a file is processed only after its size and mtime are stable for one poll interval.
 
 ### 4.2 Schema groups
 
 The full column list is doc 02; the physical schema adds:
 
-- `user`, `device`, `pairing_code`, `session` (web admin cookies; device tokens hashed in `device`).
-- `catalog_log(catalog_seq INTEGER PRIMARY KEY AUTOINCREMENT, entity_type TEXT NOT NULL DEFAULT 'work', entity_id TEXT NOT NULL, op TEXT NOT NULL, revision INTEGER, changed_at INTEGER)`; indexes on `(catalog_seq)` and `(entity_id, catalog_seq)`. Every shared catalog mutation appends an upsert (or delete) for its work aggregate in the same transaction. A single `genres_revision` counter covers genre tree changes.
-- `sync_op(user_id, seq INTEGER, op_id TEXT, device_id, type, asset_id?, collection_id?, annotation_id?, session_id?, hlc, base_seq, payload_json, server_received_at, PRIMARY KEY(user_id, seq), UNIQUE(user_id, op_id))` — the append-only per-user ops log; `user_sync_counter(user_id PRIMARY KEY, next_seq)` allocated atomically; `sync_snapshot(user_id PRIMARY KEY, snapshot_seq, state_json, daily_stats_json, created_at)` — compacted base state.
-- `processed_op(user_id, op_id, type, result, seq, accepted_at, PRIMARY KEY(user_id, op_id))` — durable idempotency retained past log compaction; `op_archive(user_id, seq, op_id, type, payload_json, archived_at)` for audit/export.
-- `reading_position(user_id, asset_id, device_id, locator_json, reason, hlc, seq, updated_at)`, `read_evidence(user_id, asset_id, start, end, source, hlc, device_id, op_id, session_id, created_at)`, `read_mask(...)`, `annotation_history`, `annotation_conflict`, `collection_item`. Materialized `read_interval`, `read_segment`, `asset_progress` and `daily_stats` are derived in the same transaction as the op that changes them.
+- `user`, `device`, `pairing_code`, `web_session` (opaque session id hash, user, CSRF token hash, expiry, last_seen), `rate_limit_bucket`.
+- `catalog_log(catalog_seq INTEGER PRIMARY KEY AUTOINCREMENT, entity_type TEXT NOT NULL DEFAULT 'work', entity_id TEXT NOT NULL, op TEXT NOT NULL, revision INTEGER, changed_at INTEGER)`; indexes on `(catalog_seq)` and `(entity_id, catalog_seq)`. Genre tree changes bump `genres_revision`.
+- `sync_op(user_id, seq INTEGER, op_id TEXT, device_id, type, asset_id?, collection_id?, annotation_id?, session_id?, hlc, base_seq, payload_json, server_received_at, PRIMARY KEY(user_id, seq), UNIQUE(user_id, op_id))` — append-only per-user ops log; `user_sync_counter(user_id PRIMARY KEY, next_seq)`; `sync_snapshot(user_id PRIMARY KEY, snapshot_seq, state_json, daily_stats_json, created_at)`.
+- `processed_op(user_id, op_id, type, result, seq, accepted_at, PRIMARY KEY(user_id, op_id))`; `op_archive(user_id, seq, op_id, type, payload_json, archived_at)`.
+- `reading_position(user_id, asset_id, device_id, locator_json, reason, hlc, seq, updated_at)`, `read_evidence(user_id, asset_id, start, end, source, hlc, device_id, op_id, session_id, created_at)`, `read_mask(...)`, `annotation_history`, `annotation_conflict`, `collection_item`; materialized `read_interval`, `read_segment`, `asset_progress`, `daily_stats`.
 - `job` with partial unique index on `dedupe_key` where `state IN ('queued','running','waiting_retry')`.
 - `upload`, `staged_import`, `acquisition_search`, `acquisition_request`, `provider_cache`, `metadata_claim`, `field_lock`, `image`, `reading_session`, `annotation`, `reading_state`, `collection`, `server_meta(log_epoch, genres_revision, ...)`.
-- `settings(key, value_json, updated_at)` for server settings; secrets stay in a separate `secrets.toml`/environment or are stored as write-only values in settings with file permissions 0600 (documented choice: secrets file, not DB, so a DB backup does not leak provider keys/IRC credentials).
+- `idempotency_key(scope, key, request_hash, response_json, expires_at)` for HTTP idempotency.
 
-### 4.3 FTS5 search
+### 4.3 SQLite discipline
 
-- `works_fts` is an external-content FTS5 table over a denormalized `work_search` row: `work_id UNINDEXED, title, subtitle, authors, series, tags, genres, description` with weights (title 10, authors 6, series 3, tags 3, genres 2, description 1) in `bm25()`.
-- `authors` is the ordered display string of work-level contributors plus edition-level contributors (so "Le Guin, Ursula K." is findable by "Ursula Le Guin"); `series` includes series names and position labels.
-- Normalization: `unicode61 remove_diacritics 2` tokenizer, prefix indexes only if measurements justify their write cost. Query terms are quoted/escaped; prefix `*` only on the last token of a word ≥ 3 chars. ISBN/identifier queries bypass FTS and hit the `identifier` index directly. Empty query is a normal filtered list, not FTS.
-- The index is updated from the same service methods that mutate works, within the same transaction (not SQL triggers, which are harder to keep in sync across ports). A consistency check (`INSERT INTO works_fts(works_fts) VALUES('rebuild')`) is available from admin and run in tests; a mismatch is a bug.
-- Search filters (genre/tag/collection/status/format/ownership) join against indexed tables after FTS or, for empty queries, use covering indexes; query plans are checked with `EXPLAIN QUERY PLAN` in tests for the core list queries.
+- Pragmas: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`, `wal_autocheckpoint=1000`, `temp_store=MEMORY`; verify FTS5 at startup (`sqlite_compileoption_used('ENABLE_FTS5')`-equivalent).
+- **One writer thread** owns the write connection and serializes all write transactions (`BEGIN IMMEDIATE`); callers send commands over a channel and `await` results from tokio without blocking the runtime. Reads use a small pool (2–4 WAL reader connections) on blocking threads. No network or large parsing inside a write transaction.
+- Migrations are numbered SQL files embedded in the binary, applied inside a transaction at startup with a `schema_migrations` table. Downgrade is unsupported; a backup is taken/warned before major schema changes. Any schema change a Blood component depends on bumps a documented schema version.
+- FTS5 index is maintained in the same service transaction as catalog writes (not SQL triggers). `works_fts` indexes title, subtitle, authors, series, tags, genres, description with weights (title 10, authors 6, series 3, tags 3, genres 2, description 1) in `bm25()`; ISBN/identifier queries hit the identifier index. Rebuild/consistency check is an admin command and a test.
+- Full-text search over normalized EPUB text (`epub_text_v1`) becomes possible because the model is stored per asset; v1 Android in-book search can search locally from the parsed text; a server-wide search index is post-v1.
 
 ### 4.4 Blobs, dedupe and GC
 
-- Write path: stream to `tmp/`, compute SHA-256 while writing, fsync, then atomically rename to `blobs/sha256/xx/yy/<hash>` (create directories first). If the target already exists, verify size/hash and discard the temp file.
-- Reading path: check asset state and that the blob exists; stream with `sendfile`/`io.Copy`; range requests seek. If missing, mark asset `missing`, return `404` with a clear code, and surface a server health warning — never silently re-download.
-- Reference counting is by query, not a counter: GC collects blobs with no `asset`, no `staged_import` in an active state, no `image`, no active `upload`/incoming reference and older than the grace period (24 h [target]). GC runs as a low-priority job, never concurrently with a backup snapshot without coordination.
-- Cover images and thumbnails are in the same blob namespace by SHA-256; `image` rows hold dimensions and source. Provider covers are fetched with explicit size limits (e.g. 10 MiB) and decoded/validated; a bad image is a failed job, never a crash.
-
-### 4.5 Backup and restore
-
-- `sanguine backup` (CLI) or admin action: `VACUUM INTO`/online backup API to a new timestamped `backups/<utc>/sanguine.db`, then copy the blob manifest and hard-link or copy blob files (hard links are fine on one filesystem; copy if `--full`). Write `manifest.json` with schema version, row counts, blob hashes/sizes and manifest SHA-256 of its own contents.
-- Restore procedure is a documented CLI command: verify manifest, restore DB, verify every referenced blob exists and hashes match; missing blobs are reported, not hidden. Restore tests run in CI on every schema change.
-- Secrets file is not included in the default backup (contains provider/IRC credentials); an encrypted-secrets option can be added later.
+- Write path: stream to `tmp/`, compute SHA-256 while writing, fsync, atomically rename to `blobs/sha256/xx/yy/<hash>`. If the target exists, verify size/hash and discard the temp file.
+- Reading path: check asset state and blob existence; stream with range support; missing blob marks the asset `missing` and raises a server warning — never silently re-download.
+- GC collects blobs with no `asset`, active `staged_import`, `image`, upload or incoming reference and older than the grace period (24 h [target]). GC is a low-priority job and never runs concurrently with a backup snapshot without coordination.
+- Covers/thumbnails are content-addressed images with bounded fetch/decode limits (e.g. 10 MiB [target]); a bad image is a failed job, never a crash.
+- **Backup/restore:** `sanguine backup` uses SQLite's online backup/`VACUUM INTO` into `backups/<utc>/sanguine.db`, copies/hard-links blobs, writes `manifest.json` with schema version, row counts, blob hashes/sizes and its own checksum. Restore verifies the manifest and every referenced blob, reports missing/corrupt blobs, then swaps in the database. Restore is tested in CI on every schema change. `secrets.toml` is excluded by default.
 
 ---
 
 ## 5. Request path and transactions
 
 1. Reverse proxy (if used) terminates TLS and forwards to `127.0.0.1:8080`.
-2. Middleware: request ID, panic recovery (no stack in response), body limit, auth (bearer token hash lookup joined to active device + user), rate limit on sensitive routes, `Accept-Encoding` handling.
-3. Handler decodes into a typed struct with unknown-field rejection, calls one service method.
-4. Service validates domain rules, then executes one transaction: write entity + claims + FTS update + `catalog_log` append (shared) or op-log append + materialized-state update (personal, via sync service) + enqueue any follow-up jobs. On success, response is built from the updated state.
-5. Job runner wakes via an in-process channel when jobs are enqueued (no polling latency), with a periodic tick as a safety net.
+2. Axum/Tower middleware: request ID, panic catch, body limits, auth (Bearer device token, or admin web session cookie + CSRF header for unsafe methods), per-route rate limits, compression.
+3. Handler decodes JSON with unknown-field rejection, calls one service method.
+4. Service validates domain rules in `sanguine-core`, then runs one write transaction through the store writer: entity + claims + FTS + `catalog_log` append (shared) or sync op append + materialized-state update (personal) + job enqueue. The response is built from the committed state.
+5. The job dispatcher is notified via a tokio channel (no polling latency) with a periodic tick as a safety net.
 
-**Idempotency keys** are stored with the method+path+actor hash, request hash and response body for 24 h [target]; a replay with the same key and same body returns the stored response, a different body returns `409 idempotency_key_reused`.
+**Idempotency keys** are stored with route scope, actor, request hash and response for 24 h [target]; same key + same body returns the stored response; different body returns `409 idempotency_key_reused`.
 
-**Context and timeouts:** request contexts get a server write timeout (e.g. 15 s for JSON, longer for uploads/downloads handled via hijack/streaming); provider calls have per-provider budgets inside jobs, never inside HTTP handlers except the synchronous "lookup now" path, which has an overall 4 s cap [target] and returns partial results rather than failing everything.
+**Timeouts:** JSON requests get a 15 s write timeout [target]; uploads/downloads stream; provider calls run in jobs (or a capped synchronous lookup ≈ 4 s [target] returning partial results).
 
 ---
 
 ## 6. Durable jobs
 
-- **States:** `queued → running → succeeded | failed | canceled`, with `running → waiting_retry → queued` on retryable errors. Every transition is persisted.
-- **Claiming:** a single dispatcher goroutine selects due jobs ordered by priority then `run_at`, claims a batch under a short write transaction, and hands them to per-kind worker pools (concurrency limits: metadata 4, covers 2, ingest analysis 1–2, acquisition 1, backup/GC 1). This avoids SQLite write contention from many pollers.
-- **Leases:** each running job holds a lease (`lease_expires_at`, refreshed by a heartbeat). At startup and every minute, expired running jobs are returned to `queued` (attempt incremented only when the handler started, not for crash loops; include a `lease_lost` guard in handlers via the transaction that finalizes to ensure a stale worker cannot mark success after losing the lease).
-- **Retries:** exponential backoff with full jitter (base 30 s, cap 6 h), `max_attempts` per kind; permanent errors (`unsupported_format`, `drm_protected`, `invalid_isbn`, provider 4xx except 429) go straight to `failed`. `Retry-After` is honored.
-- **Dedupe keys:** e.g. `enrich:work:<id>` prevents queueing ten enrichments for the same work; a running job is joined, not duplicated.
-- **Cancellation:** `cancel_requested` flag checked at safe points and via context cancellation in network/IO loops; partial artifacts cleaned by the handler.
-- **Progress:** `progress_json` throttled to one write per second or 1% change.
-- **Idempotent handlers:** every job kind is safe to run at least once (upsert claims by unique key, staged imports by upload ID, downloads by request state check). A job that performed its side effect but died before marking success reruns without duplicating a copy or asset.
+- **States:** `queued → running → succeeded | failed | canceled`, with `running → waiting_retry → queued`; acquisition jobs may expose `waiting_remote` as a sub-state while the helper waits for the bot/search results (doc 06).
+- **Claiming:** one dispatcher task claims due jobs in a short write transaction and hands them to bounded tokio worker pools per kind (metadata 4, covers 2, ingest analysis 1–2, acquisition 1, backup/GC 1). No many-poller write contention.
+- **Leases:** running jobs have a lease/heartbeat; expired leases are requeued at startup and periodically, with a guard in finalize so a stale worker cannot mark success after losing its lease.
+- **Retries:** exponential backoff with full jitter (base 30 s, cap 6 h), per-kind `max_attempts`; permanent errors (`unsupported_format`, `unsupported_fixed_layout`, `drm_protected`, `invalid_isbn`, provider 4xx except 429) go straight to `failed`; `Retry-After` is honored.
+- **Dedupe:** partial unique index on `dedupe_key`; joining an existing queued/running job instead of duplicating it.
+- **Cancellation and progress:** `cancel_requested` checked at safe points and via cancellation tokens; progress JSON throttled to ~1 write/second or 1% change.
+- **Idempotent handlers:** at-least-once execution is safe (claims upsert, imports keyed by upload ID, downloads by request state).
+- **Job kinds (v1):** `ingest.analyze`, `metadata.enrich`, `cover.fetch`, `acquisition.search`, `acquisition.download`, `backup.create`, `blob.gc`, `calibre.import`, `sync.compact`.
 
-**Job kinds (v1):** `ingest.analyze`, `metadata.enrich`, `cover.fetch`, `acquisition.search`, `acquisition.download`, `backup.create`, `blob.gc`, `calibre.import`, `reading.compact` (if doc 04 requires it). Long interactive network work is never done inline in a write transaction.
+Blocking work (SQLite, file hashing/parsing) runs on blocking threads; network work uses async clients with explicit timeouts.
 
 ---
 
 ## 7. Metadata and ingest pipelines (summary)
 
-Detailed behaviour is in [06-cataloging-acquisition](06-cataloging-and-acquisition.md).
+Detailed behaviour is in [06-cataloging-and-acquisition](06-cataloging-and-acquisition.md).
 
-**Metadata lookup (scan or manual):**
+**Metadata lookup (scan or manual):**  
 `normalize identifiers → check catalog (exact ISBN) → parallel provider queries with per-provider timeout → normalize + dedupe candidates → rank/merge fields with provenance → cache response (TTL) → return candidates with existing matches`.
 
-**Enrichment (background):**
-`load work/edition + locks → fetch missing/allowed providers → store claims → resolve unlocked empty fields + flag material conflicts → choose cover candidate if none selected → update FTS → append catalog_log`.
+**Enrichment (background):**  
+`load work/edition + locks → fetch allowed providers → store claims → resolve unlocked empty fields + flag material conflicts → choose cover if none selected → update FTS → append catalog_log`.
 
-**Ingest:**
-`receive bytes (upload complete or inbox stable) → sniff real type + limits → SHA-256 dedupe → store blob → create staged_import → extract embedded metadata + DRM check + build canonical coordinate model (epub_text_v1 text model and manifest, or page count) → provider lookup → propose match → needs_review or auto-approve if eligible → approve creates digital copy + ready asset with coord_space/coord_total/coord_version/manifest → FTS/catalog_log → job ends`. An EPUB whose text model cannot be built fails analysis with `text_model_failed` and never becomes a readable asset (doc 04 §2.3).
+**Ingest:**  
+`receive bytes (upload complete or inbox stable) → sniff real type + limits → SHA-256 dedupe → store blob → create staged_import → extract embedded metadata + DRM check + build canonical coordinate model (epub_text_v1 via sanguine-text, or PDF page count) → provider lookup → propose match → needs_review or auto-approve if eligible → approve creates digital copy + ready asset with coord fields → FTS/catalog_log → job ends`.
 
-EPUB parsing must be hardened against zip bombs, path traversal, XML entity expansion (disable external entities; Go's encoding/xml has no DTD expansion by default), absurd spine sizes and malformed OPF. PDF parsing reads metadata/page count without rendering; JavaScript/embedded files are never executed. DRM (Adobe ADEPT, Kindle, Readium LCP) is detected and rejected with `drm_protected`; Sanguine does not remove DRM.
+EPUB parsing must be hardened against zip bombs, path traversal, XML entity expansion (disable DTD/external entities), absurd spine sizes and malformed OPF. PDF parsing reads metadata/page count without rendering; JavaScript/embedded files are never executed. DRM (Adobe ADEPT, Kindle/locked EPUB, Readium LCP markers) is detected and rejected with `drm_protected`; Sanguine does not remove DRM. Fixed-layout EPUB/CBZ/MOBI/AZW3/CBR are rejected as unsupported in v1.
+
+The canonical text model is shared (`sanguine-text`) with `sanguine-reader`, so server ingest and app layout cannot drift; the manifest hash is still verified on device (doc 04 §2.2).
 
 ---
 
 ## 8. Security model
 
-**Assumptions:** the server is single-owner or small household, usually reached through a reverse proxy on a private network or VPN. It may be exposed to the internet; design as if it is.
+**Assumptions:** the server is single-owner or a small household, usually reached through a reverse proxy on a private network or VPN. It may be exposed to the internet; design as if it is.
 
 | Area | Controls |
 |---|---|
-| Passwords | Argon2id, per-password salt, tuned memory/time; constant-time compare; no password in logs. |
-| Device tokens | 256-bit CSPRNG, prefix + hash stored (Argon2id or SHA-256 + server-side pepper; tokens are high-entropy so SHA-256 is acceptable, Argon2id is defense in depth), revocable; last-used timestamp updated lazily. |
-| Pairing | Single-use code, ≤ 10 min TTL, hashed, rate-limited by IP and user, invalidated on use or new code. |
-| Admin web | HttpOnly, Secure, SameSite=Lax/Strict session cookie; CSRF token on state-changing forms; CSP `default-src 'self'`; no inline scripts unless nonce'd; login reuses rate limits. |
-| Uploads | Size limits, streaming hash, type sniffing (magic + structure), never execute, stored outside web root, served only through authorized handler with `Content-Disposition: attachment` for originals; EPUB/PDF active content not rendered by server. |
-| Archives | Zip path traversal rejected, entry count/size/compression ratio limits, extraction only of allowlisted ebook formats into a fresh temp dir, no symlinks/hardlinks. |
-| IRC/DCC | Disabled by default; explicit user config for network, channel, search bot, nick and rate limits (no hardcoded upstream); honest client version, never impersonating an allow-listed client; no searches without a user request; ≥ 10 s between searches by default. The helper runs as a separate process with no DB/API-token access, only a per-spawn RPC token and its `quarantine/` work directory. DCC offers: only from channel nicks marked as servers/allow-listed, only public routable addresses (reject loopback/private/link-local/multicast/reserved), only on allowed non-privileged ports, size cap, connect/read deadlines, cancel support; never trust the DCC filename for paths. Partial files stay in quarantine. |
-| SSRF | Provider base URLs and cover image hosts are fixed per provider adapter, never taken from a book record or user-supplied URL. Redirects limited and re-validated. |
+| Passwords | Argon2id (`argon2`), per-password salt, tuned memory/time, constant-time verification; no passwords in logs. |
+| Device tokens | 256-bit CSPRNG, prefix + hash stored (SHA-256 + optional server pepper or Argon2id; high-entropy tokens make SHA-256 acceptable as defense in depth), revocable, last-used updated lazily. Android stores its token via Rune's Keystore-backed credentials. |
+| Web admin auth | Same-origin Rune Web app. `POST /api/v1/auth/web-login` sets an HttpOnly, Secure (when HTTPS), SameSite=Strict session cookie and returns a CSRF token held only in wasm memory. Unsafe `/api/v1` requests using the cookie must send `X-CSRF-Token`; device Bearer requests are unaffected. Session TTL ≤ 12 h [target], rotated on login, revocable. No device tokens in browser storage. |
+| Pairing | Single-use code, ≤ 10 min TTL, hashed, rate-limited by IP and user, invalidated on use/new code. |
+| Web admin hosting | Static Rune Web bundle embedded in the server, served at `/admin` (hashed assets, `.wasm` as `application/wasm`, compressed). Strict CSP: `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. No remote scripts, no inline script; unsupported-browser fallback page only. |
+| Uploads | Size limits, streaming hash, magic/structure sniffing, never executed, stored outside web root, served only via authorized handlers; originals use `Content-Disposition: attachment`. |
+| Archives | Zip traversal rejected; entry count/size/compression-ratio caps; no symlinks/hardlinks; extraction only of allowlisted files into a fresh temp dir. |
+| IRC/DCC | Disabled by default, explicit user config (no hardcoded upstream); honest client version; no searches without user request; ≥ 10 s between searches. Helper runs as a separate process with no DB/API-token access, only a per-spawn RPC token and its quarantine directory. DCC offers only from allowed server nicks, only public routable addresses (reject loopback/private/link-local/multicast/reserved), allowed non-privileged ports, size cap, connect/read deadlines, cancel; offered filenames never become paths. |
+| SSRF | Provider base URLs and cover hosts fixed per adapter, never from book records/user URLs; redirects limited and re-validated. |
 | Files/paths | No user-controlled path components; filenames sanitized for display; SQLite is the only metadata store. |
-| Secrets | Separate secrets file with 0600, excluded from default backups and logs; env override supported. |
-| Transport | TLS via reverse proxy; optional built-in self-signed mode for LAN with clear warning; pairing QR carries cert fingerprint. |
+| Secrets | `secrets.toml` mode 0600, excluded from backups/logs; env override supported. |
+| Transport | TLS via reverse proxy (recommended) or optional built-in `rustls` self-signed mode with warning; pairing QR carries cert fingerprint. |
 | Rate limiting | Token bucket per device/IP for general API, stricter for auth, scans, uploads and acquisition. |
-| Logging | Structured, request IDs, secrets/tokens/passwords redacted; no request bodies by default. |
-| Dependencies | Minimal, pinned; `go vet`, staticcheck, govulncheck in CI; release builds from a clean tagged tree. |
+| Logging | Structured `tracing`, request IDs, secrets/tokens/passwords redacted; no request bodies by default. |
+| Supply chain | Minimal pinned dependencies; `cargo audit`/`cargo deny`, `cargo vet` considered, `#![forbid(unsafe_code)]` in our crates, release builds from tagged tree; Rune pinned to an exact rev. |
 
 ---
 
 ## 9. Operations and observability
 
-- **Process model:** `sanguine serve` (server + scheduler + workers), `sanguine backup`, `sanguine restore`, `sanguine check` (DB integrity, blob audit, FTS consistency), `sanguine admin create` or web-first-run. One process for normal operation.
-- **Health:** `/api/v1/healthz` liveness; `/api/v1/admin/status` readiness with DB, disk, queue lag, missing blobs, last backup, IRC connection, provider status. Warnings (disk < 10%, missing blob, repeated job failures) are visible in the admin home.
-- **Logs:** `log/slog` JSON to stdout, level configurable; job failures include job id/kind/attempt, never credentials. Access log optional, with redaction and rotation left to systemd/journald/Docker.
-- **Metrics:** not in v1; an optional Prometheus text endpoint can be added later from the same counters. Status page and logs are enough for a personal server.
-- **Deployment:** one binary (multi-call: `sanguine serve`, `sanguine acquire-worker` internal, `sanguine backup|restore|check`) with systemd unit (hardened flags) or Dockerfile; optional helper is spawned by the server only when acquisition is enabled. Documented Caddy/nginx reverse-proxy example for TLS; data volume at `/var/lib/sanguine`; healthcheck hits `/api/v1/healthz`. No auto-update in v1.
-- **Upgrade:** stop or rolling single-process restart; migrations at startup inside a transaction; backup before migrating recommended and enforced for major schema versions; `/admin/status` shows schema version and server version.
+- **Binaries:** one multi-call `sanguine` binary: `serve`, internal `acquire-worker`, `backup`, `restore`, `check`, `admin create`. A normal deployment runs one `serve` process; the helper is spawned only when acquisition is enabled and configured.
+- **Web admin:** built from `sanguine-web` with Rune's dual WebGPU/WebGL2 pipeline and embedded in the binary (or served from a configured static directory in development); server-side settings page shows Wasm build id.
+- **Health/status:** `/api/v1/healthz` liveness; `/api/v1/admin/status` readiness with DB integrity, disk free, missing blobs, queue lag, last backup, acquisition helper status, provider status, Rune Web build id.
+- **Logs:** `tracing` JSON to stdout, level configurable; job failures include job id/kind/attempt, never credentials. Log rotation left to systemd/journald/Docker.
+- **Metrics:** not in v1; optional Prometheus text endpoint later from the same counters.
+- **Deployment:** systemd unit with hardened flags or Dockerfile; documented Caddy/nginx reverse-proxy example; data volume `/var/lib/sanguine`; `sanguine check` for DB/blob/FTS consistency. No auto-update in v1; single-process restart, migrations at startup in a transaction, backup recommended before major schema upgrades.
+- **Resource targets:** server idle RSS ≤ 64 MB, ready ≤ 500 ms, D1 budgets in doc 01 §6.2. Rust + SQLite should meet these comfortably; measure, don't assume.
 
 ---
 
@@ -291,16 +295,19 @@ EPUB parsing must be hardened against zip bombs, path traversal, XML entity expa
 
 | Layer | What is tested | How |
 |---|---|---|
-| Pure domain | Interval union, coverage metrics, HLC ordering, ISBN checks, genre acyclicity, ranking, merge planning | Table-driven unit tests + property tests (random interval sequences, random jump patterns, invariants I1–I12) |
-| Repositories | Schema constraints, transactions atomic with catalog_log/op-log/jobs, read-set materialization, FTS consistency, migrations | Integration tests on temp SQLite files, no mocks |
-| Sync | Idempotent push, cursor pagination, concurrent devices, offline divergence, rejection paths, compaction | Randomized two/three-device simulation against the real service layer; invariant checks every step |
-| API contract | Docs 04/07 wire shapes, status codes, errors, auth, ETags/ranges | `contracts/` JSON fixtures replayed against the server; also usable against a Blood port |
-| Providers | Normalizers, merge decisions, rate-limit/backoff, malformed payloads | Recorded fixtures + optional live smoke tests behind a build tag |
-| Ingest/security | Malicious zips, path traversal, oversized metadata, DRM stubs, MIME confusion, fuzz EPUB/PDF headers | Corpus tests + Go fuzzing for parsers |
-| Jobs | Crash/lease expiry, retry/backoff, dedupe, cancellation, at-least-once side effects | Fault-injecting clock and worker kill tests |
-| Performance | Budgets in doc 01 §6.2 on D1/D2 | `docs/measurements/` with Go benchmarks + end-to-end harness; no unlabelled numbers in docs |
-| Backup/restore | Snapshot consistency, missing/corrupt blob detection, full restore equivalence | CI test: populate → backup → wipe → restore → compare |
-| Android integration | Pairing, scan batch, upload resume, sync pull/push, asset range download | Instrumented tests against a test server or fixture server |
+| Pure Rust crates | Interval union/mask algebra, coverage metrics, HLC/op ordering, ISBN checks, genre acyclicity, ranking, merge planning, `epub_text_v1` normalization | Unit tests + `proptest` invariants; golden vectors in `contracts/reading/` |
+| Stores | Schema constraints, transactions atomic with catalog_log/op-log/jobs, read-set materialization, FTS consistency, migrations | Integration tests on temp SQLite files; no mocks |
+| Sync | Idempotent push, cursor pagination, concurrent devices, offline divergence, rejections, compaction, epoch | Randomised multi-device simulation against the real service; invariant check each step |
+| API contract | Docs 04/07 wire shapes, status codes, errors, auth (Bearer, web cookie+CSRF), ETags/ranges | `contracts/` fixtures replayed against the server; also usable against a Blood port |
+| Providers | Normalizers, merge decisions, rate-limit/backoff, malformed payloads | Recorded fixtures + optional live smoke tests behind a feature/flag |
+| Ingest/security | Malicious zips, traversal, oversized metadata, DRM stubs, MIME confusion, malformed OPF/PDF | Corpus tests + `cargo-fuzz` targets for EPUB/PDF parsing |
+| Jobs | Lease expiry, retry/backoff, dedupe, cancellation, at-least-once side effects | Fault-injecting clock/worker kills |
+| Performance | Budgets in doc 01 §6.2 on D1/D2 | Criterion/divan + end-to-end harness; results in `docs/measurements/` |
+| Backup/restore | Snapshot consistency, missing/corrupt blob detection, full restore equivalence | CI: populate → backup → wipe → restore → compare |
+| Rune UI | Shared components, admin screens, reader flows | Rune headless snapshots/element-tree/scripted-input tests on native; Rune Web build + browser smoke tests (WebGPU/WebGL2, auth/CSP); Android instrumentation on emulator/device for host bridge, scanner, reader, sync |
+| Rune pin bumps | Full Android APK + Rune Web builds, snapshots re-baselined, golden suite | Dedicated bump procedure in §3.5 |
+
+CI gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, Android build (`rune android build`/NDK toolchain), Rune Web build (`--dual-gpu`), contract fixtures, migration/backup tests. Version pins live in `Cargo.lock` and `docs/versions.md`.
 
 ---
 
@@ -308,19 +315,19 @@ EPUB parsing must be hardened against zip bombs, path traversal, XML entity expa
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| Blood compiler slips or changes direction | High (unreleased as of 2026-12-22) | Low if gated | Go reference; language-neutral contracts; adoption gates G1–G7; kill date 2027-06-30; no early port. |
-| IRC Highway/network changes or blocks the bot | Medium | Acquisition unusable | Module isolated behind API; manual upload always works; clear errors; configurable network/channel/bot; respect rate limits. |
-| DCC impossible behind NAT/CGNAT | Medium | Downloads fail | Document port-forwarding/NAT limits; surface actionable connection errors; keep server deployment LAN-first; consider server-side DCC port range config. |
-| JS bridge visible-range extraction / server-JS text-model parity | Medium | Core tracking at risk | S1 spike (M2) on 10-book corpus with golden vectors; fallbacks: fix bridge, switch EPUB view to Foliate-js (MIT) with the same server model/protocol, or ship a labelled degraded mode only with explicit user acceptance. |
-| EPUB text-model parser differences (hidden text, malformed XHTML, ruby/footnotes) | Medium | Coverage gaps or percentage caps | Server tolerance tests + JS parity corpus; weight mismatch disables evidence with a clear diagnostic; explicit finished remains authoritative; hidden-text limitation documented in UI. |
-| IRC Highway refuses a non-OpenBooks client or changes format | Medium | Acquisition unavailable | Establish acceptance with upstream before shipping; honest client id; module optional; manual/OPDS/public-domain sources remain; no impersonation. |
-| SQLite driver (pure Go) slower than budget | Low–Medium | Perf budget miss | Benchmark in M1; driver boundary allows CGO SQLite swap without domain changes. |
-| EPUB parser differential server vs client | Medium | Coverage offsets drift | Server-pinned normalization (`coord_version`), per-spine manifest, reject mismatches, migrate rather than guess (doc 04). |
-| Scope creep into a Calibre replacement | Medium | v1 slips | Non-goals in doc 01; roadmap gates; no conversion/OCR/audiobooks in v1. |
-| Metadata provider terms/limits change | High over time | Enrichment degraded | Pluggable adapters, caching with TTL, no hard dependency for core flows, user-configured keys. |
+| Blood compiler slips or changes direction | High (unreleased) | Low if gated | Rust reference; language-neutral contracts; gates G1–G7; kill date 2027-06-30; no early port; UI stays Rune. |
+| Rune is pre-release; API churn or an upstream bug blocks the app/web | High over time | Medium | Pin one `dev` rev; bumps as dedicated commits with Android+web builds and snapshot re-baseline; keep Rune behind `sanguine-ui`/entry crates; file upstream issues; budget for a fallback UI path only if a must-have is blocked. |
+| Custom Rune-native EPUB renderer is too costly or incomplete | Medium–High | High (reader core) | Narrow v1 to reflowable text-centric EPUB with a documented style subset; spike S1/S2 before M3; parse/layout in shared Rust crates; defer FXL/comics/advanced CSS; no webview fallback on Android. |
+| PDF rasterizer performance/memory/packaging | Medium | Medium | `PageRasterizer` trait; S3 corpus; primary Rust PDF backend, fallback thin Kotlin `PdfRenderer`; defined max PDF size/page count. |
+| Thin Kotlin shell grows | Medium | Medium | Keep it to stock Rune host + scanner Activity + intent bridge + optional rasterizer/scheduler; no UI; review on Rune bumps. |
+| Rune Web experimental/WebGPU/WebGL2 availability, wasm size/CSP | Medium | Medium (admin only) | Dual WebGPU+WebGL2 build, `--split`/size reports, fallback page for unsupported browsers, browser matrix tests; admin is desktop-first and not needed for reading. |
+| SQLite driver/performance in Rust | Low–Medium | Low–Medium | `rusqlite` bundled + single writer; M1 benchmark; repository boundary allows driver swap without domain changes. |
+| IRC Highway refuses a non-OpenBooks client or changes format | Medium | Acquisition unavailable | Establish acceptance with upstream before shipping; honest client id; module optional; manual upload/OPDS/public-domain sources remain; no impersonation. |
+| Scope creep into a Calibre replacement/reader mega-app | Medium | v1 slips | Non-goals in doc 01; roadmap gates; FXL/comics/PDF annotations/TTS deferred. |
+| Metadata provider terms/limits change | Medium over time | Enrichment degraded | Pluggable adapters, quota state, caching with TTL, optional providers; core flows never depend on a provider. |
 
 ---
 
 ## 12. Related decisions
 
-ADRs live in [`docs/decisions.md`](../decisions.md): modular monolith + SQLite + blobs (ADR-004), Go reference with gated Blood migration (ADR-005), one-writer SQLite and durable in-process jobs (ADR-004), language-neutral contract tests. Reading/sync and ingest decisions are in their own docs.
+ADRs live in [`docs/decisions.md`](../decisions.md): domain model (ADR-001), evidence-based reading (ADR-002), SQLite/blobs/jobs (ADR-003), per-user ops log + epoch (ADR-004), Rust reference + gated Blood port (ADR-005), Rune UI + Kotlin platform shell (ADR-006), acquisition helper (ADR-007), IDs/HLC (ADR-008), Rune Web admin (ADR-009), contract-first (ADR-010), copy lifecycle (ADR-011), canonical text model (ADR-012), unified Rust workspace (ADR-013).

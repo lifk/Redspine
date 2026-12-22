@@ -1,5 +1,7 @@
 # 05 — Blood readiness for Sanguine
 
+> **Post-decision note (2026-12-22):** the owner chose **Rust + Rune** for the reference implementation (server, web admin, Android app), superseding this note's "Go or Rust" phrasing. The Blood status facts, gates and kill criteria below still govern any future port; see design docs 03 and 05 and ADR-005/013.
+
 **As of:** 2026-12-22 (UTC). **Tags:** `[P]` verified from primary source · `[C]` vendor/author claim, not independently verified · `[I]` inference/recommendation.
 
 **Bottom line:** Blood is real and is dogfooded inside Anomaly — the Crypt mail client was rebuilt in it and released 2026-12-20 — but it is **not yet a publicly usable language**: no compiler or stdlib source, no official release or tags, no public language reference, and no public package registry. Do not gate Sanguine on it. Build the server now in a conventional host against a clean HTTP/JSON + SQLite contract; treat Blood as an optional later port or sidecar behind explicit gates.

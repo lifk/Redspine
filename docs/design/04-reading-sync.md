@@ -35,20 +35,20 @@ This is stronger than "do not derive coverage from furthest position": even a pa
 
 ## 2. Canonical coordinate spaces
 
-Every readable asset gets one coordinate space at ingest. Intervals are **half-open integer ranges `[start, end)` in `[0, coord_total)`**, serialized as two-element arrays `[start, end]`. Coordinates are 0-based; page numbers in UI and PDF locators are 1-based and converted at the boundary.
+Every readable asset gets one coordinate space at ingest. Intervals are **half-open integer ranges `[start, end)` in `[0, coord_total)`**, serialized as two-element arrays `[start, end]`. Coordinates are 0-based; page numbers in UI are 1-based and converted at the boundary. The Android reader is Rune-native: it lays out books itself, so visible canonical ranges come directly from our own layout (no WebView, DOM, JS bridge or third-party position scheme; research 06).
 
-### 2.1 `fixed_pages` — PDF, CBZ, fixed-layout EPUB
+### 2.1 `fixed_pages` — PDF in v1 (CBZ and fixed-layout EPUB later)
 
-- **Unit:** one page (PDF/CBZ page or fixed-layout spine item). `coord_total` is the page count. `coord_version` is `pdf_pages_v1`, `cbz_pages_v1` or `epub_fxl_v1`.
-- **Mapping:** PDF/CBZ page `p` ↔ unit `[p−1, p)`. Readium PDF locators carry `locations.fragments = ["page=N"]`; the reader uses that page number. For fixed-layout EPUB, Readium assigns one position per spine item; position `p` (1-based) maps to unit `[p−1, p)`. `coord_total` for FXL is the number of linear spine items and is validated against Readium's position count on first open.
-- **Counting policy:** a page qualifies when it has been the reader's current, at least 50%-visible page for `dwell_ms` (default 1000 ms [target]) while the reader is foreground. Two-page spreads are disabled by default for PDF in v1; if enabled, only the page named by the current locator is counted (conservative under-count; the second page is counted when it becomes current). Zoom, rotation and reflow do not change page identity.
-- **Limits:** PDF text search, highlights, notes and TTS are not in v1 (Readium's PDFium adapter does not implement them; research 02). Page bookmarks are supported.
+- **Unit:** one page. `coord_total` is the page count from the server's PDF parser. `coord_version = pdf_pages_v1`. CBZ and fixed-layout EPUB will get their own page-based coordinate versions when those formats are supported; they are not readable v1 assets.
+- **Mapping:** PDF page `p` ↔ unit `[p−1, p)`. The reader's page viewport has a 1-based `page`; it sets `ReaderLocator { kind: "fixed_pages", page }` and reports visible canonical range `[p−1, p)`. The rasterizer's page count is validated against `coord_total` when the asset is first opened; a mismatch disables evidence for that asset with a `page_count_mismatch` diagnostic rather than silently counting the wrong pages.
+- **Counting policy:** a page qualifies when it has been the reader's current, at least 50%-visible page for `dwell_ms` (default 1000 ms [target]) while the reader is foreground. Two-page spreads are disabled in v1; zoom, pan and rotation do not change page identity. Partial visibility while scrolling counts only once the page passes the visibility threshold.
+- **Limits:** PDF text search, highlights, notes and TTS are not in v1. Page bookmarks are supported. PDF rasterization goes through a `PageRasterizer` abstraction: primary candidate is a Rust PDF backend (e.g. PDFium via `pdfium-render`), with a thin Kotlin `PdfRenderer` bridge as fallback; the choice is made by spike S3 (doc 05 §10). Neither affects sync or the domain.
 
 ### 2.2 `epub_text` — reflowable EPUB
 
 A reflowable EPUB has no stable pages: the same text is 240 "pages" at one font size and 410 at another. The canonical unit is therefore a **Unicode code point in a deterministic text model of the spine**, `coord_version = epub_text_v1`.
 
-**Text model (`epub_text_v1`) — built by the server at ingest and reproduced by the reader in the WebView:**
+**Text model (`epub_text_v1`) — built by the server at ingest and reproduced by the app's Rust parser/renderer (`sanguine-reader`):**
 
 1. Follow the OPF spine in reading order. For each spine item, parse its XHTML document and traverse the `<body>` text nodes in tree order, skipping text inside `script`, `style`, `noscript` and `template` elements. (Hidden text, footnotes, ruby annotations and generated CSS content are *included* if they are DOM text nodes; see limitations in §10.)
 2. Normalize each text node independently: NFC Unicode normalization, then collapse every run of ASCII whitespace (space, tab, CR, LF, FF, vertical tab) to one U+0020 space. Do not trim inside a node; do not insert separators between nodes. (The normalization is applied to text nodes, not to rendered layout.)
@@ -56,25 +56,26 @@ A reflowable EPUB has no stable pages: the same text is 240 "pages" at one font 
 4. Concatenate spine items in reading order. The asset's `coord_total` is the sum of weights. Global offset of local code point `i` in spine item `s` is `cumulative_weight[s] + i`.
 5. Build a **manifest**: `{ "version": "epub_text_v1", "spine": [{ "index": s, "href": "...", "weight": w, "cumulative": c }], "total": N, "text_model_hash": "sha256:..." }`. The hash covers the version, each spine href and weight, and the SHA-256 of each spine item's normalized text. The server stores the manifest and exposes it in asset metadata; clients never upload a model.
 
-**A read range is `[global_start, global_end)` over those code points.** Examples: a 300-page novel might have `coord_total ≈ 180,000` code points; reading one rendered page covers 1,500–2,500 contiguous units; skipping 200 pages leaves a 100,000-unit gap.
+The same normalization and manifest logic lives in the shared `sanguine-text` Rust crate used by both server ingest and the app, so there is one implementation rather than a cross-language port. The server remains authoritative: the app recomputes each spine item's weight/hash from the downloaded EPUB and compares it with the manifest before tracking.
 
-**How the reader maps a viewport to the model (Android, Readium):**
+**A read range is `[global_start, global_end)` over those code points.** Example: a 300-page novel might have `coord_total ≈ 180,000` code points; one rendered page covers 1,500–2,500 contiguous units; skipping 200 pages leaves a 100,000-unit gap.
 
-- `EpubNavigatorFragment.evaluateJavascript(script)` evaluates JS on the currently visible HTML resource (reflowable resources only) [verified in Readium 3.4.0 source, 2026-12-22]. A small injected script (loaded once per resource, plus on-demand calls) builds an index of the resource's text nodes and, for the current viewport, returns the first and last text-node positions whose `Range.getClientRects()` intersect the viewport rectangle. It normalizes the same way (`String.prototype.normalize("NFC")`, whitespace collapse) and counts code points to return local `[start, end)` plus the visible fraction.
-- On opening a spine item, the client computes its normalized code-point length locally and compares it with the manifest's `weight`. If they differ, the client **stops emitting evidence for that asset**, records a diagnostic (`text_model_mismatch`, href, local vs manifest weight) and tells the user once that progress cannot be tracked for this book until the app is updated. It never guesses offsets.
-- Global offsets are `cumulative[s] + local`. The local computation must handle text nodes split across DOM ranges, inline elements, links, ruby, generated whitespace, scrolled viewports and the end of a spine item. The exact algorithm is a reader-engine concern; the server-visible contract is the range + manifest + normalization version.
+**How the Rune-native reader obtains visible ranges (no DOM, no JS):**
 
-**Why not Readium positions as the canonical unit?** They are convenient and stable across devices for a fixed toolkit version, but they are synthetic 1024-byte chunks of archive-entry length, not semantic pages, and their numbering is toolkit-version dependent (research 02 §3, research 04 §3). They are still stored inside the resume locator and used for Readium's own progress display; they are never the union key. A future Readium upgrade cannot change what the user has read.
+1. `sanguine-reader` parses the EPUB container/OPF/spine/XHTML with the same `epub_text_v1` normalization and checks every spine item's weight against the server manifest. On any mismatch it **disables evidence for that asset**, records `text_model_mismatch` (href, local vs manifest), shows a one-time notice, and continues in read-only display mode without corrupting progress.
+2. It builds a styled flow tree for the current spine item (paragraphs, headings, inline spans, lists, blockquotes, images, links, basic tables from the supported style subset; doc 05 §6) where every text run carries its local canonical `[start, end)` range. Layout with Rune's text engine (`rune-text`: shaping, wrapping, justification) at the current viewport width, font, size and spacing produces pages (paginated mode) or positioned flow rows (scroll mode).
+3. Every laid-out text run therefore knows its exact local and global canonical range. A page's visible range is the union of its visible runs (plus a spine item's synthetic unit if it is an image-only item); in scroll mode the visible range is the union of runs intersecting the viewport. There is no heuristic, DOM query, text-quote lookup or toolkit position involved.
+4. Reflow (font size, margins, theme metrics, rotation, window size, pagination/scroll switch) discards the layout and re-lays out the same flow tree. The canonical ranges of the text have not changed; only which runs share a rendered page has changed.
+
+**Why not rendered page numbers or a third-party position scheme?** Rendered pages change with layout; synthetic positions from another toolkit would make the read set depend on that toolkit's version, and Readium cannot be embedded in Rune on Android anyway (research 06). Canonical code points are layout-independent, meaningful for evidence/masks, and trivial to map to our own laid-out runs, highlights and search results.
 
 ### 2.3 Model construction at ingest
 
-- **EPUB:** server parses `META-INF/container.xml` → OPF → spine → XHTML, computes weights and the manifest, detects fixed layout (`rendition:layout=pre-paginated`) and DRM. If a reflowable EPUB's spine/XHTML cannot be parsed into a text model, the staged import fails with `text_model_failed` and stays in quarantine/review; it is not added as a readable asset. The M1 corpus includes malformed/sparse/large-chapter EPUBs to keep this gate honest.
-- **PDF:** page count from the PDF parser (must match the PDFium navigator's page count; checked as `coord_total` vs reader page count in S3). If the PDF is encrypted/DRM or page count cannot be determined, import fails with a clear code.
-- **CBZ:** page count = number of image entries in a stable order verified against Readium's ImageNavigator in the CBZ spike; CBR is unsupported in v1.
-- **FXL EPUB:** spine length = number of linear spine items; the client validates it against Readium's one-position-per-spine-item count.
+- **EPUB:** the server parses `META-INF/container.xml` → OPF → spine → XHTML, computes weights and the manifest, detects DRM and fixed layout (`rendition:layout=pre-paginated`). A reflowable EPUB that cannot be parsed into a text model fails staged-import analysis with `text_model_failed`. A fixed-layout EPUB is rejected in v1 with `unsupported_fixed_layout` (post-v1). The M1 corpus includes malformed/sparse/large-chapter EPUBs to keep this gate honest.
+- **PDF:** page count from the Rust PDF parser. If the PDF is encrypted/DRM or the page count cannot be determined, import fails with a clear code (`drm_protected`, `pdf_unreadable`). The `PageRasterizer` page count is validated on first open (§2.1).
+- **CBZ/CBR/MOBI/AZW3/FXL EPUB:** rejected in v1 as `unsupported_format` (or `unsupported_fixed_layout`); reserved for post-v1 formats with their own coordinate versions.
 
 If any model step fails, the asset is **not** given a coordinate space and cannot be imported as ready. This is deliberate: an asset without a canonical space would silently degrade truthful progress.
-
 ---
 
 ## 3. Evidence, masks and completion
@@ -96,7 +97,7 @@ The reader exposes a tracking controller (§4) that samples the visible canonica
 - For **fixed pages**, the current page qualifies after `dwell_ms` of being at least 50% visible (or the navigator's settled current page in single-page mode). Emit `[p−1, p)`. A page that is merely traversed in a fling for less than `dwell_ms` does not qualify.
 - **Position updates** are sent on every settled navigation (page turn, jump, TOC, search, initial restore) with reason `page_turn` or `jump` (etc.), regardless of evidence. They contain no ranges.
 - **Opening, restoring, programmatic goto, font/theme/rotation changes, and re-layout** never emit evidence directly. After reflow, the user must dwell on the new viewport for its units to qualify.
-- A `page_view` evidence op may be held in memory until the page is left, the reader becomes hidden, or a flush interval elapses; evidence survives process death only after it has been written to local Room/outbox. The controller flushes at least every 2 s after a qualification [target] and on pause/stop.
+- A `page_view` evidence op may be held in memory until the page is left, the reader becomes hidden, or a flush interval elapses; evidence survives process death only after it has been written to the local SQLite outbox. The controller flushes at least every 2 s after a qualification [target] and on pause/stop.
 
 The dwell threshold is a policy, not metaphysical truth. It is exposed as an advanced reader setting (500 ms / 1 s / 2 s) and recorded in diagnostics; changing it affects future evidence only. Fast skimming may under-count; accidental long stays may over-count. Coverage is evidence, not a claim of comprehension.
 
@@ -127,41 +128,43 @@ For an EPUB, the same sequence in text offsets yields the same pattern: page 1 a
 
 ### 4.1 Inputs
 
-The Android reader's `TrackingController` receives:
+The tracking controller lives in shared Rust (`sanguine-core`/`sanguine-reader`) and is driven by the Rune app. It receives:
 
-1. `ReaderVisible(active: Boolean)` — reader resumed and content unobscured; pauses accumulation when the app is backgrounded, screen is off, or a full-screen dialog covers content.
-2. `CurrentLocator(locator, reason, isSettled)` — from Readium's `currentLocator` flow, annotated with the navigation intent from the reader controller (`page_turn` or `jump`). Swipe/tap next/previous and volume keys are `page_turn`; TOC, search, scrubber, link, bookmark, footnote, initial open, and restores are `jump`.
-3. `VisibleRange(start, end, spineIndex, layoutFingerprint)` — canonical units currently visible; for EPUB from the JS bridge; for PDF/CBZ from the current page and visibility fraction.
-4. `LayoutChanged` — font, margins, theme that affects layout, orientation, viewport size, scroll/paginated mode, or WebView reflow; resets accumulators for the current viewport.
-5. `Flush(reason)` — page boundary, pause, hide, periodic timer.
+1. `ReaderVisible(active)` — reader screen visible, app foreground, content unobscured; pauses accumulation when the app is backgrounded, the screen is off, or a full-screen dialog covers content.
+2. `ReaderPosition(locator, reason)` — from the reader controller when navigation settles: `page_turn` for next/previous actions, `jump` for TOC, search results, scrubber, links, footnotes, bookmarks, history, initial open and resume. It emits a `position.update` and nothing else.
+3. `VisibleUnits(ranges, spine_index, layout_fingerprint)` — canonical ranges of the text runs/images actually intersecting the current page or scroll viewport, produced by `sanguine-reader`'s layout. For PDF, the page range `[p−1, p)` when the page is at least 50% visible.
+4. `LayoutChanged` — font, margins, theme metrics, orientation, viewport size, pagination/scroll mode; the old layout's accumulators end; the new layout's runs start unqualified.
+5. `Flush(reason)` — page boundary, pause, reader hidden, periodic timer.
+
+Rune's own scheduling supplies the clock and UI events; no file I/O or database access happens on the frame thread. Qualification, interval accumulation and op creation are pure Rust logic and are tested headlessly.
 
 ### 4.2 Algorithm (paginated mode)
 
-1. On page settle, set `visible = V`, reset `visibleSince = now`; do not emit evidence yet. For a jump, send a `position.update` with reason `jump` (immediately; small and useful for resume). For a page turn, send `position.update` with reason `page_turn`.
-2. After `dwell_ms` of uninterrupted visibility, mark the units in `V` qualified; for a completely visible page, `V` is the page's full canonical range. For partially visible content (edge of a scroll, cut-off page), only visibly rendered code points accumulate.
-3. On leaving the page (page turn, jump, close, hide), flush qualified units as one `read.evidence` op with the ranges and `session_id`; then start the next page's timer. If the page was visible for less than dwell, flush nothing for it.
-4. On a **layout change**, do not flush unqualified units. Qualified units from before the change may already have been flushed (or are flushed as qualified for the old layout, with their canonical ranges which are layout-independent). Reset the timer for the new layout; the new viewport must dwell again. A reflow of a page that was already qualified contributes no new units unless the new viewport exposes code points that were not visible before.
+1. On page settle, set `visible = V` (the page's canonical ranges from layout), reset `visibleSince = now`; emit no evidence yet. Send the `position.update` (`page_turn` or `jump`) for the new settled position.
+2. After `dwell_ms` of uninterrupted visibility, the units in `V` qualify. For a fully visible page, `V` is the page's complete canonical ranges; for partially visible content (scroll viewport edge), only the runs/code points actually intersecting the viewport accumulate.
+3. On leaving the page (page turn, jump, close, hide), flush qualified units as one `read.evidence` op with the ranges and `session_id`; discard unqualified exposure and start the next page's timer. The evidence is layout-independent canonical ranges.
+4. On a **layout change**, discard unqualified exposure for the old layout. Units that already qualified may have been flushed (their canonical ranges do not change with layout). Start the new layout unqualified; the user must dwell on the new page before it adds evidence. A reflow of content already qualified adds no units unless the new page exposes units that were not visible before.
 5. On `Flush`, emit qualified-but-unflushed ranges.
 
-**Scroll mode:** the same exposure rule applies continuously. The controller samples `V(t)` at 250 ms [target] intervals (or on scroll-idle) and accumulates visible time per canonical unit; when a unit reaches `dwell_ms`, it joins the pending qualified set, flushed at page/chapter boundaries, scroll idle, pause, or the 2 s timer. Fast flings do not accumulate enough visible time. Reflow during scroll resets accumulation. Scroll tracking is conservative and is validated on the S1 corpus; paginated mode is the reference mode.
+**Scroll mode:** the same exposure rule applies continuously. `sanguine-reader` reports the canonical ranges of runs intersecting the viewport on scroll frames; the controller samples at 250 ms [target] intervals (or on scroll idle) and accumulates visible time per canonical unit. Units reaching `dwell_ms` join the pending qualified set, flushed at chapter/page boundaries, scroll idle, pause, or the 2 s timer. Fast flings do not dwell. Reflow during scroll resets accumulation. Scroll tracking is conservative and is validated in S1; paginated mode is the reference mode.
 
-### 4.3 EPUB JS bridge (Android-specific)
+### 4.3 Rune-native layout pipeline (Android app)
 
-- On each reflowable resource load, Kotlin calls an injected JS helper through `EpubNavigatorFragment.evaluateJavascript` (or a registered `JavascriptInterface`) to build a text-node offset index for that resource using the `epub_text_v1` normalization. The script is bundled in the app, not loaded from the book.
-- For the current viewport, JS collects text ranges intersecting the WebView viewport (excluding fully clipped or `display:none` content), and returns `{spineIndex/href, localStart, localEnd, visibleFraction, layoutFingerprint}` in code points. Kotlin validates `localLength == manifest.weight` for the resource; mismatch disables evidence for the asset (diagnostic + user notice) and never guesses.
-- JS must not trust book-provided scripts; EPUB content scripts are disabled by Readium's sandboxed WebView configuration (verify in S1). No book data is eval'd.
-- Performance: index computation is O(text nodes) once per resource load and cached; per-page range query should stay under a frame or two on the reference device, or be sampled on idle [target < 16 ms on 90% of pages; measured in S1].
+- **Parse once, normalize identically.** `sanguine-reader` uses the shared `sanguine-text` crate to parse the EPUB container/OPF/spine/XHTML, builds the `epub_text_v1` text runs, and compares each spine item's weight/hash with the server manifest at open. A mismatch disables evidence (diagnostic + notice) and never guesses. No book JavaScript runs: EPUB scripts are stripped/ignored by the parser; CSS is reduced to the supported style subset.
+- **Flow tree.** XHTML + CSS become a flow tree: blocks (paragraphs, headings, lists, blockquotes, preformatted text, basic tables, image blocks, horizontal rules), inline spans (emphasis, strong, code, links, superscript/subscript, ruby fallback), and attributes (font size, weight, italic, colour, alignment, margins/indents, line-height). Every text run carries its canonical local/global range and original text.
+- **Layout.** Rune's text engine (`rune-text`: Parley shaping, wrapping, justification, line breaking) lays out runs for the current style and viewport; paginated mode splits the flow into pages that fit the content area; scroll mode keeps one flow with row positions. Images are decoded through Rune's image pipeline (`rune-image`) with a bounded cache; missing/unsupported media shows a placeholder. The layout result is a page/row index over runs with their canonical ranges, which feeds both painting and tracking.
+- **Chrome and selection.** Reader chrome, page turns, scrubber, TOC, search and selection overlays are Rune elements. Selection uses the layout's run geometry to map a touch/long-press range to canonical offsets; highlights are painted per run (split runs at highlight boundaries). No DOM, WebView or JS bridge is involved.
+- **Performance target:** opening a chapter and laying out its first page ≤ 100 ms [target] on the reference device after parse; page turn ≤ 16 ms [target] for already-laid-out pages; large-chapter layout done off the frame thread with results landed via `Latest`/task callback; measured in S1/S3.
 
-### 4.4 Format locators (resume and anchoring)
+### 4.4 Sanguine `ReaderLocator` (resume and anchoring)
 
-Positions and annotations carry a **Readium Locator** JSON (or an equivalent PDF/CBZ locator):
+Positions and annotations use Sanguine's own schema-versioned JSON locator, not a third-party format:
 
-- EPUB: `href`, `type`, `title?`, `locations` (`fragments`, `progression`, `position`, `totalProgression`, `partialCfi?`, `domRange?`, `cssSelector?`), `text` (`before`, `highlight`, `after`) when available.
-- PDF: `href`, `type`, `locations.fragments = ["page=N"]`, optional `progression`; highlights later add normalized quads on the page.
-- CBZ: href/page index, position.
+- Reflowable EPUB: `{"v":1,"kind":"epub_flow","href":"OEBPS/ch05.xhtml","spine_index":4,"local_offset":2140,"global_offset":61120,"progression":0.337,"excerpt":"..."}`. `global_offset` is canonical and authoritative; `local_offset`, `progression` and `excerpt` are display/navigation hints recomputed if needed.
+- PDF: `{"v":1,"kind":"fixed_pages","page":120}` (1-based) plus optional display hints (`zoom`,`scroll` are view state, not part of identity).
+- Future formats add new `kind`s and their own coordinate versions.
 
-The locator is for **resume, navigation and re-anchoring**, not for set algebra. Reflow or toolkit upgrades may change its numbers; the canonical range stays valid. Locator JSON is stored losslessly (schema version field `v: 1`).
-
+The locator is for **resume, navigation and UI**, not set algebra; the canonical `range` is the truth. Because the asset bytes are immutable and the canonical model is layout-independent, reflow, rotation, font changes and Rune upgrades never invalidate a locator's `global_offset` or a highlight's canonical range. PDF page numbers are fixed for the immutable file. A resume position on an asset that was replaced (new SHA-256) is a new asset and has no position.
 ---
 
 ## 5. Positions, state, annotations, collections, sessions
@@ -182,10 +185,10 @@ Fields: `status` (`unread|reading|paused|finished|dnf`), `rating` (1–5), `note
 
 An annotation is `{id (client UUIDv7), asset_id, kind: "highlight"|"note"|"bookmark", anchor, range?: [s,e], quote?, note?, style?, chapter_title?, deleted: false, field_hlc: {...}, base_seq, created_at, updated_at}`.
 
-- **Anchor selectors (stored together, additive):**
-  - EPUB highlight: canonical `[s,e]` + Readium locator(s) for start/end with `partialCfi` and/or `domRange` when available + text quote/context (Readium `text.before/highlight/after`) + chapter/title. Selection in Readium 3.4 returns locator with text context, not CFI/offsets; the app computes canonical range via the JS bridge and captures CFI/DOM range separately (S2).
-  - EPUB bookmark/note: locator + optional canonical range (bookmark points are a position, `range` may be a single unit or absent).
-  - PDF/CBZ: page (and normalized quadrilateral rectangles for highlights, later); bookmarks are page + optional label.
+- **Anchors (stored together):**
+  - EPUB highlight: canonical `[s,e]` (authoritative) + start/end `ReaderLocator` hints + selected text quote and a short before/after context (for display, export and conflict review) + chapter/href/title. Selection comes from the Rune-native layout's run geometry, so the canonical range is known exactly; no quote matching is needed to resolve it.
+  - EPUB bookmark/note: `ReaderLocator` + optional canonical range (bookmarks may be a point or a single-unit range).
+  - PDF: page + optional normalized rectangles/quads for highlights (later); bookmarks are page + optional label. PDF annotations are not v1.
 - **Per-field LWW:** `note`, `style`, `anchor`/`range`/`quote`, and `deleted` are separate LWW registers keyed by `(hlc, device_id, op_id)`. Editing a note on one device and a colour on another merges both. Each patch op includes `base_seq` = the user's sync cursor observed when the edit was made.
 - **Delete vs edit:** deleting sets the `deleted` register (tombstone) with HLC. A non-delete patch whose `base_seq` is **older than** the tombstone's `seq` is a concurrent edit: the annotation stays deleted and the incoming edited fields are preserved as a **conflict copy** (new annotation ID, same asset/anchor, note prefixed with a marker or flagged `conflict_of`), returned in the push result (`conflict_copy_id`) and delivered by pull. A patch with `base_seq ≥ tombstone.seq` is a causal restore and clears `deleted`. This prevents zombie highlights while never losing the user's words.
 - **History:** losing field values are kept in `annotation_history` for 30 days [target] and in the compacted snapshot only as conflict copies/tombstones; the annotation list shows current state. Restoring an older value is a normal patch.
@@ -255,9 +258,8 @@ Request:
       "hlc": "1797932400123-0000-019b5c30",
       "base_seq": 412,
       "payload": {
-        "locator": { "href": "OEBPS/ch05.xhtml", "type": "application/xhtml+xml", "locations": { "position": 148, "progression": 0.37, "totalProgression": 0.31 }, "text": { "before": "", "highlight": "", "after": "" } },
-        "reason": "page_turn",
-        "progression": 0.31
+        "locator": { "v": 1, "kind": "epub_flow", "href": "OEBPS/ch05.xhtml", "spine_index": 4, "local_offset": 2140, "global_offset": 61120, "progression": 0.337 },
+        "reason": "page_turn"
       }
     },
     {
@@ -327,7 +329,7 @@ Returns one consistent database snapshot at `snapshot_seq` (personal) and `catal
 }
 ```
 
-- Installing a snapshot replaces local mirror state in **one Room transaction**, sets `ops_cursor = snapshot_seq`, `catalog_cursor = catalog_seq`, `min_retained_seq` and `log_epoch`, and preserves the outbox and pending scans. The client then pushes its outbox (dedupe safe) and pulls ops/catalog after the cursors.
+- Installing a snapshot replaces local mirror state in **one SQLite transaction**, sets `ops_cursor = snapshot_seq`, `catalog_cursor = catalog_seq`, `min_retained_seq` and `log_epoch`, and preserves the outbox and pending scans. The client then pushes its outbox (dedupe safe) and pulls ops/catalog after the cursors.
 - Large-library compression is mandatory; JSON is gzip/br. If measurements show snapshots too large, the endpoint can add paginated sections without changing cursor semantics (not needed at D1 by estimation; measure in M3).
 - `If-None-Match` returns `304` when nothing changed for that user and catalog.
 
@@ -376,7 +378,7 @@ KOSync (KOReader), Kobo sync and OPDS Progression are **position-only** protocol
 | User marks a chapter unread; later re-reads part | Mask hides evidence with key ≤ mask; newly read units reappear; raw history retained. |
 | Two devices edit different fields of one highlight | Both fields merge; same field → higher HLC wins, tie by device/op; losing value kept in history. |
 | A deletes a highlight; B offline edits its note and syncs later | Highlight stays deleted; edited content becomes a conflict copy; B is told. |
-| App killed after local Room commit before send | Local state + outbox survive; push on next run; no duplicates. |
+| App killed after local SQLite commit before send | Local state + outbox survive; push on next run; no duplicates. |
 | Device offline for months; ops compacted past cursor | Pull returns `410 cursor_expired`; client installs snapshot, keeps outbox, pushes; server dedupes; final state equals always-online state. |
 | EPUB spine has an image-only item | Synthetic unit counts as the page; visible image item maps to that unit; no division-by-zero. |
 | Replacement file for a work (new SHA) | New asset, empty evidence/annotations; old asset history stays under old id. |
@@ -395,10 +397,10 @@ KOSync (KOReader), Kobo sync and OPDS Progression are **position-only** protocol
 | Cursor algebra | Concurrent writes during pagination deliver each op exactly once; `next_cursor` never skips; 410 iff ops after cursor are compacted; snapshot-at-S + ops > S equals full replay at every S, including while compaction runs; epoch mismatch forces resnapshot. |
 | Reflow equivalence | Same passage read under ≥ 6 layouts (font sizes, line heights, two screen sizes, portrait/landscape, one/two columns, mid-page font change): canonical covered ranges and coverage percentage identical; rendered turns may differ; reflow itself adds zero evidence. |
 | Range algebra fuzz | Random valid/invalid/reversed/zero-length/adjacent/out-of-bounds ranges, Unicode code points, CJK, combining marks, emoji surrogate pairs, range at last code point, zero-text spine items; union/mask equals reference implementation; never splits a scalar; invalid op rejected, never clamped. |
-| Text model parity | Server (Go) and Android JS normalization produce identical per-spine weights/hash for a corpus of 50+ EPUBs including entities, inline markup, ruby, whitespace-heavy HTML, image-only spines, malformed/unsupported files; mismatch disables evidence and is surfaced. |
-| Locator fallback / anchors | Remove IDs, alter DOM, whitespace; re-anchor by quote/context or mark `unresolved`; never silently jump to a wrong occurrence; repeated anchoring stable. |
-| Pagination/toolkit migration | Recalculate Readium positions after a toolkit upgrade: canonical read sets and locators still valid for resume; PDF locators migrated if needed. |
-| PDF/CBZ pages | Jump 1→500, read 500–505: read set exactly 500–505; zoom/rotation no change; first/last page; spreads conservative; corrupt archive doesn't mark pages. |
+| Text model parity | The shared `sanguine-text` crate (used by server ingest and `sanguine-reader` parsing/layout) produces one manifest per asset; a deliberately mismatched client build/asset disables evidence with a diagnostic; corpus of 50+ EPUBs (entities, inline markup, ruby, whitespace-heavy HTML, image-only spines, malformed/unsupported files) is covered. |
+| Selection / highlight anchors | Selection over Rune-laid-out runs maps to exact canonical ranges; highlights painted by splitting runs at canonical boundaries; font/theme/rotation/pagination changes keep highlights on the same text; repeated phrases resolve independently by position; 100-way edit/delete concurrency preserved. |
+| Layout/toolkit migration | Upgrade Rune and change reader layout code: canonical read sets, locators' `global_offset` and annotation ranges stay valid; only rendered page placement changes. PDF page numbers stay fixed for the immutable file. |
+| PDF pages | Jump 1→500, read 500–505: read set exactly 500–505; zoom/pan/rotation and scroll mode do not change page identity; first/last page; visibility threshold respected; corrupt/encrypted PDF rejected at ingest; page-count mismatch disables evidence. |
 | Annotation concurrency | Concurrent field edits, note-vs-delete, delete/restore, identical phrases at different locations, 100-way duplicate create; no duplicate IDs, no resurrection, conflict copies preserved. |
 | Outbox crash matrix | Kill before commit, between commit and outbox insert (must be one transaction), after insert before send, after server commit before response, during snapshot install: every surviving mutation reaches server once; acknowledged ops never reappear. |
 | Clock fuzz | Skew ±7 days, HLC drift, far-future (>24 h) rejection/reset, DST/leap/timezone travel; convergence unaffected; stats attribute to captured local day or flag. |
@@ -406,7 +408,7 @@ KOSync (KOReader), Kobo sync and OPDS Progression are **position-only** protocol
 | Isolation/security | User A's ops never visible to B; `op_id` collision across users independent; revoked device rejected; anchor/quote payload sanitized and size-limited; snapshot auth on every section; no secrets in logs. |
 | Migration/import | Imported KOSync/Kobo positions are `reason=import`; zero inferred evidence; explicit mark-read uses `source=manual`; provenance retained. |
 
-Golden vectors for skip, reflow, range algebra and convergence are checked into `contracts/reading/` and shared by Go tests, Android unit tests and any Blood port. A design change to coordinates, masks or thresholds updates the vectors first.
+Golden vectors for skip, reflow, range algebra and convergence are checked into `contracts/reading/` and shared by Rust server tests, Rune/Android tests and any Blood port. A design change to coordinates, masks or thresholds updates the vectors first.
 
 ---
 
@@ -414,15 +416,16 @@ Golden vectors for skip, reflow, range algebra and convergence are checked into 
 
 | Risk / limitation | Impact | Plan |
 |---|---|---|
-| JS bridge visible-range extraction / server-JS text-model parity | Core to EPUB tracking | **S1 spike** (doc 05 §10): 10-book corpus, all navigation/reflow cases, parity harness. Fallbacks, in order: (a) fix bridge/normalizer; (b) use **Foliate-js** in a WebView for EPUB (MIT, CFI/DOM access) with the same server model and protocol; (c) ship a clearly labelled degraded Readium-position mode only if the user accepts it — never silently. |
-| Hidden text, footnotes, ruby, generated CSS content | Coverage denominator includes text never visible; 100% may be unreachable; footnotes may count only when opened | Document in UI ("coverage is of the book's text; some text may be hidden"); explicit finished; exclude non-DOM generated content by definition; test edge cases. |
-| Very large single-file EPUB chapters | JS index build/query cost | Index once per resource, sample on idle, cap/measure in S1; long chapters are the corpus's stress case. |
+| Rune-native EPUB renderer coverage (CSS/HTML subset, images, tables, selection) | Core reader scope and UX risk | **S1/S2 spikes** (doc 05 §10): 10-book reflowable EPUB corpus, supported-style manifest, pagination/reflow/tracking invariants, selection/highlight UX, performance on reference device. Fallback: narrow supported styles further (narrative text + images) and defer tables/advanced CSS; do not embed a Kotlin WebView reader. |
+| Hidden text, footnotes, ruby, generated CSS content | Coverage denominator includes text never visible; 100% may be unreachable; footnotes may count only when opened | Document in UI ("coverage is of the book's text; some text may be hidden"); explicit finished; generated CSS content is not in the text model; footnotes count when their page/flow block is actually visible; test edge cases. |
+| Very large single-file EPUB chapters | Layout/parse cost on phone | Parse and lay out off the frame thread, virtualize rows, cache laid-out chapters/pages within byte-bounded caches; stress in S1; cap rendered image cache. |
 | Scroll-mode tracking | Continuous exposure is harder to verify | Conservative cumulative exposure sampling; paginated is reference; S1 validates; scroll may be disabled for EPUB if it cannot meet invariants (settings still hide it). |
 | Mask HLC semantics under clock skew | Old offline read hidden by a reset or vice versa | 24 h future rejection, HLC merge with server, flag skew; documented; tests. |
 | Snapshot size for huge libraries | Setup time/memory | Compressed snapshot, measurement in M3, paginated sections as additive change if needed. |
 | Annotation per-field LWW losing unrelated concurrent edits | Rare surprise | Per-field registers; losing values in history; conflict copy for delete-vs-edit. |
 | Raw evidence growth | DB size | Compaction folds old ops into snapshot segments; archive retention configurable; D1 budget allows 2M intervals. |
 | Two assets of the same work read on two devices | Resume may point to another format | Resume prefers the asset currently opened; show device+format label when offering a remote resume point. |
-| FXL spreads / CBZ page count mismatch | Under-count or validation failure | Conservative spread handling; validate count in S3/CBZ spike; CBZ stays out of v1 if the spike fails. |
+| PDF page-count mismatch between server parser and rasterizer | Wrong page units | Validate on first open; disable evidence with a diagnostic; fix parser/rasterizer mapping; PDFs are immutable so re-processing is deterministic. |
+| Rune pre-release API churn | UI/reader build breakage on version bumps | Pin one Rune dev rev; bump in dedicated commits with Android + wasm builds, snapshot re-baseline and the full reading golden suite. |
 
-**Spike S1 is the design's load-bearing experiment.** If canonical text-offset tracking cannot be made to work with Readium and the server model, the fallback is a different EPUB view (Foliate-js), not a retreat to "furthest page reached".
+**Spike S1 is the design's load-bearing experiment.** The canonical text-offset model is now native to the renderer: if the Rune-native EPUB renderer cannot meet S1's correctness/performance criteria, the response is to narrow the supported EPUB style/format scope or invest in the renderer before M3 — never to fall back to "furthest page reached" or a Kotlin WebView reader.

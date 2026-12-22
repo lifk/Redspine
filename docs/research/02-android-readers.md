@@ -1,5 +1,7 @@
 # 02 — Android ebook readers and reader toolkits
 
+> **Post-decision note (2026-12-22):** after this survey the owner directed Rust + Rune for the Android app. Readium is therefore no longer the chosen engine; see [06-rune-platform](06-rune-platform.md) and design doc 05. The reader UX comparison, Readium locator/progress findings and PDF caveats remain useful evidence.
+
 **Checked:** 2026-12-22. Readium evidence is against latest stable **Kotlin Toolkit 3.4.0** (released 2026-09-11) and the `develop` docs/source at check time [R1][R2].
 **Tags:** [verified] = official docs, source, release notes or vendor help page read directly; [vendor claim] = published by the maker but not hands-on tested here; [inference] = our judgement.
 **Method / limits:** desk research only. No APK profiling, device accessibility testing, or independent benchmark was run; performance and UX comparisons below are therefore qualitative.

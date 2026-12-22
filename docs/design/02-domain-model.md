@@ -158,13 +158,13 @@ An asset is a stored ebook file that a reader can open and that reading coordina
 | `id`, `copy_id` | UUIDv7 | Copy must be `digital` |
 | `sha256` | char(64) | UNIQUE across the server; canonical identity of the bytes |
 | `byte_size` | int | |
-| `format` | enum | `epub`, `pdf`, `cbz`, `cbr` (only if CBZ/CBR supported), `mobi`, `azw3`, `txt`, `other` |
+| `format` | enum | `epub`, `pdf` in v1; `cbz`, `cbr`, `mobi`, `azw3`, `txt`, `other` are reserved enum values rejected as unsupported in v1 |
 | `media_type` | text | Sniffed, not trusted from filename |
 | `original_filename` | text | Sanitized for display only; never used as a storage path |
 | `state` | enum | `staged`, `ready`, `quarantined`, `missing` (blob missing on disk) |
-| `coord_space` | enum | `fixed_pages` (PDF, CBZ, fixed-layout EPUB) or `epub_text` (reflowable EPUB). Set at ingest; a ready readable asset always has one |
+| `coord_space` | enum | `fixed_pages` (PDF in v1; CBZ and fixed-layout EPUB later) or `epub_text` (reflowable EPUB). Set at ingest; a ready readable asset always has one |
 | `coord_total` | int | Pages for `fixed_pages`; total Unicode code points (with weight 1 for empty spine items) for `epub_text`; see doc 04 §2 |
-| `coord_version` | text | Canonical model version: `pdf_pages_v1`, `cbz_pages_v1`, `epub_fxl_v1`, `epub_text_v1` |
+| `coord_version` | text | Canonical model version: `pdf_pages_v1` or `epub_text_v1` in v1 (future page-based formats get their own version) |
 | `coord_manifest` | JSON? | For `epub_text`: per-spine hrefs, weights and cumulative offsets; plus `text_model_hash` (doc 04 §2.2) |
 | `embedded_metadata` | JSON? | OPF/XMP/Info dictionary extraction, kept as evidence |
 | `created_at`, `updated_at`, `deleted_at`, `revision` | | Standard |
@@ -274,7 +274,7 @@ The table stores **no position and no coverage**. Statuses and finished are expl
 
 | Field | Notes |
 |---|---|
-| `locator` | JSON Readium Locator (or PDF/CBZ equivalent), schema-versioned; used for resume and display only |
+| `locator` | JSON Sanguine `ReaderLocator` (doc 04 §4.4), schema-versioned; used for resume and display only, never the union key |
 | `reason` | `open`, `page_turn`, `jump`, `manual`, `import` |
 | `hlc`, `updated_at`, `seq` | Ordering; latest per device |
 
@@ -303,7 +303,7 @@ Page numbers appearing in UI come from `fixed_pages` coordinates; for reflowable
 
 **`reading_session`:** `id` (client UUIDv7), `user_id`, `asset_id`, `device_id`, `started_at`, `ended_at`, `started_tz_offset_min`, `ended_tz_offset_min`, `active_ms`, `units_seen` (units that qualified in the session, informational), `layout_fingerprint?`, `flagged?`, `created_at`. Sessions are append-only, idempotent by ID, accepted late and independent of cursor order; anomalies (end before start, > 24 h, large overlap) are kept but flagged and excluded from totals (doc 04 §5.5). Stats use the captured local timezone.
 
-**`annotation`:** `id` (client UUIDv7), `user_id`, `asset_id`, `work_id` (denormalized for library queries), `kind` (`highlight`, `note`, `bookmark`), `anchor` JSON (format locators + text quote/context; for EPUB highlights also canonical range, doc 04 §5.3), `range_start`/`range_end` int? (canonical units, when applicable), `quote` text?, `note` text?, `style` (`yellow`, `green`, `blue`, `pink`, `purple`), `chapter_title` text?, `field_hlc` JSON (per-field LWW map for `note`, `style`, `anchor`, `deleted`), `deleted` bool + `deleted_hlc`?`, `base_seq`, `conflict_of` UUID? (set on conflict copies), `created_at`, `updated_at`, `revision`. Per-field LWW and the delete-vs-edit conflict-copy rule are specified in doc 04 §5.3. Annotations belong to a user and an immutable asset; a replacement file is a new asset and never silently inherits annotations.
+**`annotation`:** `id` (client UUIDv7), `user_id`, `asset_id`, `work_id` (denormalized for library queries), `kind` (`highlight`, `note`, `bookmark`), `anchor` JSON (canonical range + chapter/href/quote/context; PDF page/rects later, doc 04 §5.3), `range_start`/`range_end` int? (canonical units, when applicable), `quote` text?, `note` text?, `style` (`yellow`, `green`, `blue`, `pink`, `purple`), `chapter_title` text?, `field_hlc` JSON (per-field LWW map for `note`, `style`, `anchor`, `deleted`), `deleted` bool + `deleted_hlc`?`, `base_seq`, `conflict_of` UUID? (set on conflict copies), `created_at`, `updated_at`, `revision`. Per-field LWW and the delete-vs-edit conflict-copy rule are specified in doc 04 §5.3. Annotations belong to a user and an immutable asset; a replacement file is a new asset and never silently inherits annotations.
 
 **Collections (personal):** as in §3.8; membership and metadata merge per register (LWW with HLC), not by replacing the whole collection (doc 04 §5.4).
 
