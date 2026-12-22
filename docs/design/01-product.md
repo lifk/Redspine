@@ -1,0 +1,249 @@
+# 01 — Product definition
+
+**Status:** working draft · 2026-12-22  
+**Working title:** Sanguine (provisional; server + Android reader)  
+**Depends on:** nothing. **Feeds:** every other design doc.
+
+---
+
+## 1. What we are building
+
+A personal, self-hosted **library of record** for every book you own or read — printed and digital — with a fast cataloging workflow, metadata that arrives by itself, and an Android reader that knows what you have actually read.
+
+Two programs, one product:
+
+- **Sanguine server** — the authority for the catalog, files, metadata, reading history and acquisition jobs. Small, fast, runs on a home server, no cloud dependency.
+- **Sanguine Reader (Android)** — a first-class offline reader and the fastest way to add a physical book (scan its ISBN) or an ebook (share/upload). It can browse, read, annotate and sync the whole library without a connection.
+
+The server also ships a **minimal web admin** for bulk work that is miserable on a phone (merging duplicates, fixing metadata, reviewing imports, configuring acquisition). It is an admin console, not a second reader.
+
+### The three claims v1 must make true
+
+1. **Adding is faster than not cataloging.** A physical book goes from barcode to saved copy in one scan and one confirmation. An ebook dropped in the inbox is deduplicated, parsed, enriched and readable without manual data entry.
+2. **The catalog matches reality.** Physical copies are first-class objects, not fake ebook records. A work can have several editions, several copies, and several files; owning the same book as paperback and EPUB is normal, not a duplicate.
+3. **Read means read.** Reading progress is **evidence of what was actually visible in the reader**, not the furthest place reached. A jump from page 10 to page 300 records the new position but adds no read pages; content counts only after it has stayed visible long enough. PDF and comics use pages; reflowable EPUB uses a layout-independent text model, because its rendered "pages" change with font and screen. Position, covered amount, furthest read and finished are separate facts.
+
+---
+
+## 2. Problem and context
+
+Book collectors and readers spread their library across Calibre-style folders, a shelf of paper books, Kindle/Play Books libraries, notes apps and memory. Existing self-hosted tools optimize for one half of the problem:
+
+- Library servers are good at *ebook files* and weak at *physical copies, quick mobile cataloging and metadata provenance*.
+- Readers are good at *displaying one file* and weak at *library ownership, sync semantics and truthful page-level reading history*.
+- Download tools like OpenBooks make IRC ebook search usable, but stop at "a file landed on disk"; they do not catalog, classify, enrich or read it.
+
+Sanguine closes the loop: **catalog → acquire or import → read → remember**, on a server the owner controls and a reader that works offline.
+
+### Primary user
+
+The owner: a technical, self-hosting reader with hundreds to low thousands of books, an Android phone/tablet, a home server, and a preference for DRM-free files and owned data. A household member may share the server later, so every per-user table carries a `user_id` from day one, even though v1 ships a single-owner setup.
+
+### Jobs to be done
+
+| # | Job | Done when |
+|---|---|---|
+| J1 | "I just bought / received this book; put it in my library before I forget." | Physical copy exists with cover, title, author(s), ISBN and a shelf location; takes seconds per book. |
+| J2 | "I have an ebook file; add it without typing metadata." | File is hashed, parsed, enriched, attached to the right work/edition and available offline on the phone. |
+| J3 | "Do I own this, and in which format?" | One search answers with works, editions, copies, formats and reading status. |
+| J4 | "Organize by genre, tags and my own collections." | Genres use a controlled hierarchy; tags are free-form; collections are curated; provider suggestions never overwrite my choices. |
+| J5 | "Find a book via IRC and keep it." | OpenBooks-style search and download runs server-side, with a queue and a safe hand-off into the library. |
+| J6 | "Read on my phone, offline, comfortably." | EPUB and PDF open instantly, typography/theme controls work, highlights/notes/bookmarks persist. |
+| J7 | "Continue on another device without losing my place or lying to me about progress." | Positions stay per device and resume prompts when devices diverge; evidence merges by set union; the app shows resume point, covered percent and read map; finished is explicit. |
+| J8 | "See what I've read and how much." | Per-book read map, sessions, pages/time read, finished list — without conflating "opened at the end" with "read". |
+
+---
+
+## 3. Design principles
+
+1. **Ownership is modeled, not inferred.** Work → Edition → Copy → Asset keeps "the book", "this printing", "my copy" and "this file" distinct.
+2. **Evidence over guesses.** Metadata is kept with its source and confidence. User edits are locks; enrichment proposes, it does not overwrite.
+3. **The server is the hub; the phone is not a thin client.** Everything needed to read a downloaded book works offline, including progress capture and annotations.
+4. **Reading truth is evidence-based.** Positions are per device and may jump anywhere; evidence grows only from actual visibility and is hidden only by an explicit unread/reset mask. Skipping never fills gaps.
+5. **One writer, durable jobs, boring storage.** SQLite in WAL mode, content-addressed files, an in-process durable job queue. No message broker, no Redis, no Elasticsearch, no Kubernetes.
+6. **Acquisition is a module, not the product.** IRC search/download is off by default, user-configured, rate-limited and legally the owner's responsibility. Sanguine hosts no catalog of downloadable copyrighted works.
+7. **Blood-ready, not Blood-blocked.** Contracts, schemas and conformance tests are language-neutral. The product does not wait on a compiler that has not shipped; the path to Blood is explicit and gated (see [05-blood-readiness](../research/05-blood-readiness.md) and [server architecture](03-server-architecture.md)).
+
+---
+
+## 4. Scope
+
+### 4.1 v1 — must ship
+
+**Server**
+
+| Area | v1 behaviour |
+|---|---|
+| Catalog | Works, editions, contributions (authors/translators/illustrators with roles), series, copies (physical/digital), assets, identifiers, collections, genres, tags. |
+| Metadata | Lookup by ISBN and title/author via pluggable providers; field-level merge with provenance; user locks; batch enrichment queue; cover selection and cache. |
+| Ingest | Android upload, share intent, watched inbox folder, web upload; type sniffing, hash dedupe, EPUB/PDF metadata extraction, DRM detection, quarantine. |
+| Classification | Controlled genre hierarchy (seeded, editable), free-form tags, curated collections; filters and saved smart views later. |
+| Reading | Explicit reading state and finished, append-only read evidence and unread/reset masks, materialized read set, per-device positions, sessions, annotations (highlights, notes, bookmarks) with conflict copies, derived coverage/frontier/furthest/suggestion, stats. |
+| Sync | Personal op log: batched idempotent push, per-user sequence cursors, snapshots and compaction, HLC merge, log epoch; shared catalog change log; per-field LWW for annotations and state. |
+| Acquisition | Optional OpenBooks-style IRC search and DCC download helper process with durable queue, rate limits, quarantine, extraction and hand-off to ingest. Network/channel/bot/nick are user-configured; the module is off by default. Search UI exposed through API and Android. |
+| Administration | One-owner setup, device pairing, token management, provider keys, inbox, jobs, backup/restore. Minimal web admin. |
+| API | Versioned JSON over HTTPS, file download with range/ETag, cover endpoints. OpenAPI document generated from the contract. |
+
+**Android reader**
+
+| Area | v1 behaviour |
+|---|---|
+| Library | Search, filter (genre/tag/collection/format/ownership/status), sort, covers, book detail with editions/copies/files, continue-reading shelf. |
+| Reader | EPUB 2/3 reflow + fixed layout, PDF (paginated and continuous, page-exact progress), CBZ/comics if the Readium spike passes; themes, typography, margins, brightness, TOC, in-book search and highlights/notes for EPUB, bookmarks, jump via scrubber showing read coverage. PDF text search/highlights/notes/TTS are later (the Readium PDFium adapter does not provide them). |
+| Tracking | Visibility sampling with dwell → canonical text/page evidence; navigation positions; local read set; durable outbox; sync; read map; sessions; stats. |
+| Quick add | Continuous ISBN barcode scanning, offline queue, confirm/add-another-copy flow, manual ISBN entry. |
+| Import | Share/open-with ebook file, upload from device, pick from Downloads (SAF); progress and failure surfaced. |
+| Acquire | Search IRC results, request download, watch server-side queue, approve import. |
+| Offline | Downloaded books, metadata, covers, progress, annotations all usable with no network; sync resumes automatically. |
+
+### 4.2 Later (explicitly not v1)
+
+Audiobooks and audio sync; KOReader/Kobo device sync bridges; iOS/desktop clients; OCR of page images or spine text; automatic ebook conversion (MOBI/AZW3 → EPUB); full-text search across book contents; dictionary packs; social features, recommendations, public reviews; multi-tenant sharing; lending reminders/notifications; smart collections with a rule builder; reading challenges; LCP/DRM support of any kind; DRM removal of any kind.
+
+### 4.3 Non-goals (never or not our job)
+
+- Being a storefront or hosting copyrighted downloads.
+- Chasing Kindle/Kobo lock-in features.
+- A general-purpose document manager or Calibre replacement for conversion/editing.
+- Real-time collaborative editing of notes.
+- A cloud service.
+
+---
+
+## 5. Signature flows
+
+### F1 — Add a physical book in under 15 seconds [target]
+
+1. Library → **+** → Scan. Camera opens directly on the ISBN barcode.
+2. Scan EAN-13. Book stays in the scanner: a bottom sheet shows the top match (cover, title, author, year, ISBN) and "Save". Scanning the next barcode replaces the sheet after saving, so a stack of books is a rhythm: scan → Save → scan → Save.
+3. Save creates physical copy #1. If the work/edition already exists, the sheet says **"Already owned — add another copy?"** instead of creating a duplicate.
+4. Offline, scans queue locally (`Pending 3`). On reconnect the server resolves each ISBN: unambiguous new books are saved automatically; anything already owned or ambiguous waits in a one-tap review queue — the server never silently creates a duplicate copy.
+5. Optional fields — condition, location, acquired date, price, lent to — are one tap away, never mandatory. Manual ISBN entry is always available; OCR fallback is later.
+
+### F2 — Add an ebook without typing metadata
+
+1. Share a file from any app to **Sanguine**, or drop it in the server inbox.
+2. Server sniffs the real type, computes SHA-256, rejects duplicates with a link to the existing asset, rejects DRM and unsupported types with a plain reason.
+3. Embedded OPF/XMP metadata seeds the edition; the enrichment job queries providers and proposes improvements. The book is readable immediately; metadata can settle in the background.
+4. Android downloads the asset on demand (or when "keep offline" is on) and it appears in Continue Reading / library.
+
+### F3 — Search and acquire via IRC
+
+1. Acquire tab: query → server-side search worker sends the search to the configured IRC search bot; results list title, author, format, size, full filename.
+2. User requests one result. Server queues a single download at a time, respects configured spacing between IRC commands, downloads via DCC into quarantine, verifies/extracts safely, sniffs the type.
+3. The result becomes a **staged import**: embedded metadata is shown with an editable match. User approves; normal ingest runs. Auto-approve can be enabled per format, but is off by default.
+4. Android can also upload an ebook file the user obtained elsewhere; acquisition is not required to use the library.
+
+### F4 — Read offline with truthful progress
+
+1. Download an EPUB. Open it offline. Read the first pages, then jump to the 90% mark and read to the end.
+2. The reader records every settled navigation as a **position** for this device. Separately, it samples the **visible canonical range** — code points in the server's EPUB text model, or pages in a PDF — and qualifies units only after about 1 s of continuous visibility in the foreground [target]. The slide/TOC/search jump adds **zero evidence**; only the destination page and what follows can qualify after it has dwelled.
+3. Local read set: early pages ∪ destination→end; the skipped range stays unread. The resume position is the end; covered fraction is roughly 10–12%, not 100%; a "mark as finished?" suggestion may appear but "finished" is unchanged.
+4. On reconnect, the outbox pushes position and evidence operations. The server appends them to the user's ops log, unions evidence into the read set, records the session, and returns `server_seq`/`server_hlc`. Another device pulls the ops and derives the same read set; its own older position is kept, and a differing resume point produces "continue here / jump to latest" instead of a silent jump.
+5. "Finished" is an explicit action, never inferred from position or coverage.
+
+### F5 — Enrich and organize
+
+1. Scan returns an Open Library + Google Books + (optional) Hardcover result; the merge chooses title/author from the highest-trust complete source per field, shows the chosen cover, and records who supplied what.
+2. User changes the title or picks another cover → those fields become **locked** for this work/edition. Later jobs keep them.
+3. Add genre (hierarchy), tags, collection; reading status is separate from all three.
+4. Provider subjects appear as *suggestions* ("Hard Science Fiction → Science Fiction / Science Fiction") requiring acceptance, never silently applied as curated genres.
+
+### F6 — Jump-to-end invariant (normative)
+
+Normative details, merge rules and worked examples are in [doc 04](04-reading-sync.md). In brief, for every readable asset:
+
+- **Coordinate space.** `fixed_pages` (PDF, CBZ, fixed-layout EPUB): page `p` is `[p−1, p)` in `[0, N)`. `epub_text` (reflowable EPUB): units are Unicode code points of the server's deterministic `epub_text_v1` text model; rendered "pages" are never coordinates.
+- **Positions vs evidence.** TOC, slider, search, link, bookmark, initial open, restore, reflow and page turns produce a **position** for that device. They add **zero evidence**. Evidence is emitted only for canonical units that were visible in the foreground for at least the dwell threshold (default 1000 ms [target]) or when leaving content that was.
+- **Read set.** A point is covered iff evidence covering it has a key newer than every explicit unread/reset mask covering it. `readFraction = covered units / N`. `finished` is explicit and is never inferred from position, readFraction, or the derived suggestion.
+- **Jump-to-end.** Reading pages 1–10 of a 320-page PDF, jumping to page 289, dwelling there and reading through 320 yields `[0,10) ∪ [288,320)` = 42/320 = 13.1% covered; pages 11–287 are never added by the jump. Immediately after the jump, before dwell, coverage is still `[0,10)`.
+
+---
+
+## 6. Requirements
+
+### 6.1 Functional (v1)
+
+| ID | Requirement |
+|---|---|
+| SVR-01 | CRUD for works, editions, contributions, series, copies, assets, identifiers, genres, tags, collections, with optimistic concurrency and merge/undo for duplicates. |
+| SVR-02 | Physical and digital copies are distinct kinds; one work may have many editions and many copies; adding an already-owned ISBN offers "add copy" first. |
+| SVR-03 | Metadata lookup by ISBN and by title/author; providers are pluggable; per-field provenance; user-locked fields survive enrichment. |
+| SVR-04 | Metadata lookup failure never blocks adding a book; a manual or scan-only record can be enriched later. |
+| SVR-05 | Ebook ingest from upload, Android share, and watched inbox; SHA-256 dedupe; embedded metadata extraction; DRM rejection; quarantine of unsafe files. |
+| SVR-06 | Genres form an editable hierarchy; works may carry one primary + secondary genres; tags are free-form; collections are curated sets. |
+| SVR-07 | Per-user reading facts: explicit state/finished, per-device positions, append-only evidence and masks, derived read set/frontier/furthest/suggestion, sessions; annotations with per-field merge, tombstones and conflict copies. |
+| SVR-08 | Sync: per-user ops log with monotonic seq, idempotent batched push, cursor pull, snapshot + compaction, tombstones, log epoch for restore safety; shared catalog change log. Conflict rules and 410/epoch resync are defined in doc 04. |
+| SVR-09 | Asset, cover and thumbnail endpoints support ETag and range requests for resumable download. |
+| SVR-10 | Acquisition module: OpenBooks-style IRC search, queued DCC download, rate limiting, safe extraction, staged import; user-configured and disabled until configured. No hardcoded upstream network, channel, bot or nick. |
+| SVR-11 | Durable job queue for enrichment, ingest processing, covers and acquisition with retries, backoff, cancellation and observable state. |
+| SVR-12 | Auth: owner setup, one-time pairing codes, hashed device tokens, revoke device; all non-health endpoints require auth. |
+| SVR-13 | Web admin covers inbox/import review, duplicate merge, metadata edit/lock, genre management, acquisition configuration and queue, device management. |
+| SVR-14 | Backup produces a consistent SQLite snapshot + blob manifest; restore is documented and tested. |
+| SVR-15 | Import from a Calibre library or CSV/JSON as a migration path (read-only on the source; no Calibre DB writes). |
+
+| ID | Android requirement |
+|---|---|
+| AND-01 | Pair with server via URL + one-time code (QR or manual); store token in Keystore; support self-signed CA if the user installed it. |
+| AND-02 | Library browse/search/filter/sort and book detail work from local Room cache; downloaded assets readable with no network. |
+| AND-03 | Open EPUB (reflow and fixed layout) and PDF; CBZ if the reader spike passes. Unsupported/DRM files show why, not a crash. PDF v1 is page-faithful reading with fit/zoom, TOC and bookmarks; in-PDF search/highlights/TTS are explicitly out. |
+| AND-04 | Reader: TOC, scrubber with read-coverage overlay, typography/theme/margins/brightness, paginated and scroll modes, bookmarks, highlights and notes (EPUB; PDF later), EPUB in-book search, notes list. |
+| AND-05 | Progress capture samples visible canonical ranges (EPUB text offsets via JS bridge, PDF/CBZ pages), qualifies units after dwell, emits zero evidence for jumps/reflow, keeps positions per device, and flushes to a durable outbox; no loss across process death beyond the last flush window. |
+| AND-06 | Quick add: continuous barcode scan, lookup, add copy/new, offline queue, manual ISBN. |
+| AND-07 | Import: share/open-with and SAF picker, chunked/resumable upload, visible progress, retry/cancel. |
+| AND-08 | Acquire screen: search, request, queue status, staged import approval. |
+| AND-09 | Stats: books finished, active time, pages for fixed-page assets, units/time for reflowable EPUB, sessions, per-book read map; all derived from synced evidence/sessions, never summing rendered pages across layouts. |
+| AND-10 | Accessibility: TalkBack labels, dynamic type where layout allows, contrast, reduced motion; no essential action behind a gesture only. |
+
+### 6.2 Non-functional budgets
+
+All are **[target]** until a benchmark exists; measured numbers replace them in this table (with tool, date, dataset).
+
+| Area | Budget | How it will be checked |
+|---|---|---|
+| Server idle footprint | RSS ≤ 64 MB, CPU ~0% idle | Long-running process sample on dataset D1. |
+| Server under load | Search/list p95 ≤ 50 ms at 5k works/10k copies; sync pull p95 ≤ 100 ms for 100 changes on LAN | Replay benchmark against D1, recorded in `docs/measurements/`. |
+| Cold start | Ready ≤ 500 ms | Start to `/healthz` ready on D1. |
+| Ingest | 10 MB EPUB stored + hashed + parsed ≤ 1 s, excluding network metadata | Timer around pipeline stages. |
+| Metadata lookup | p95 ≤ 2.5 s with 3 providers, cached lookup ≤ 50 ms | Harness with recorded/replayed provider responses + live smoke test. |
+| Android cold start | Library first frame ≤ 800 ms on a mid-range device, cached data | Macrobenchmark. |
+| Reader open | Previously opened local EPUB/PDF ready ≤ 1.5 s on a mid-range device | Macrobenchmark/instrumented timing. |
+| Page interaction | No main-thread disk/network/database work; jank < 1% over 5 min read on reference device | Perfetto/Macrobenchmark. |
+| Resilience | Kill app mid-read: ≤ 2 s of progress events lost; all previously flushed events survive | Fault-injection test. |
+| Scale | D1 = 5,000 works, 10,000 copies, 10,000 assets, 2,000,000 read-set intervals, 100k personal ops, 10 devices; D2 = 5× D1 for headroom | Generated fixtures, not assumptions. |
+
+**Dataset scale assumption:** personal libraries are small. The design optimizes for a 1k–5k work library; 50k works is a nice-to-have, not a design driver for v1.
+
+---
+
+## 7. v1 acceptance scenarios
+
+v1 is done when these pass on a real Android device against a real server:
+
+1. Scan 10 physical books offline, including one already in the library, then reconnect. The 9 new ISBNs appear as physical copies with correct records; the already-owned scan lands in review as "already owned — add another copy?" and creates nothing until confirmed.
+2. Add a 2 MB EPUB by share intent; it is deduplicated, metadata is enriched in the background, and it opens offline on the phone.
+3. Search OpenBooks IRC for a title, download one result through the server queue, review the staged import, approve, and see it as a readable digital copy (subject to the live IRC test environment).
+4. Read pages 1–10, jump to 90%, dwell and read to the end, kill the app, reopen, sync: server and second device agree that only pages 1–10 and the destination→end are covered; `finished` is not auto-set. Immediately after the jump (before dwell) coverage is still pages 1–10.
+5. Two devices read different parts of the same EPUB offline; after sync, both show the union of evidence, each device's position is preserved, resume is the HLC-newer one (with a prompt on divergence), and no covered range is lost.
+6. Change font size, rotation and theme; previously covered text stays covered, reflow itself adds no evidence, and coverage does not shrink or jump to unrelated content. The same passage read under two different layouts yields identical covered code points.
+7. Add tags, a genre, and a collection on device A; device B sees them after sync; a manual metadata lock on the server survives a forced re-enrichment.
+8. Revoke device B; its next sync gets 401 and stops; device A is unaffected.
+9. Backup → wipe → restore reproduces catalog, files, coverage, annotations and job history (or documented job re-queue).
+10. Every non-functional budget in §6.2 has either a passing measurement or an explicit "not yet met" note in `docs/measurements/`.
+
+---
+
+## 8. Open product questions
+
+These do not block design; defaults are given so implementation can proceed, and each is cheap to change if answered differently.
+
+| # | Question | Default until answered |
+|---|---|---|
+| Q1 | Final product/repo name and app ID | `Sanguine`, `dev.luis.sanguine` (placeholder; rename before release) |
+| Q2 | Single owner or household accounts in v1? | Data model supports many users; UI ships single-owner setup, additional users via admin later. |
+| Q3 | Is a minimal web admin acceptable, or Android-only? | Minimal web admin for server chores; no web reader. |
+| Q4 | Which interim implementation language while Blood matures? | Go single-binary reference implementation (see doc 03); Blood port gated. |
+| Q5 | IRC downloads: always manual review? | Manual staged import by default; per-format auto-approve opt-in. |
+| Q6 | Formats in v1 beyond EPUB/PDF? | EPUB 2/3 + PDF mandatory; CBZ/comics included only if the Readium spike is clean; MOBI/AZW3 listed as unsupported (not silently accepted). |
+| Q7 | Reading stats detail and retention | Sessions kept indefinitely (small); analytics computed locally/server-side; no telemetry leaves server. |
+| Q8 | Existing Calibre library to import? | Migration importer is v1 requirement SVR-15; exact Calibre version tested is recorded before implementation. |
