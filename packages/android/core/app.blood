@@ -1,0 +1,951 @@
+/// Pure UI/model for Sanguine Reader Android. No network, filesystem or Android host
+/// calls live here; the Android ABI layer (abi.blood) executes the want_* commands.
+namespace sanguine_android_core
+
+pub const APP_NAME: str = "Sanguine Reader"
+pub const APP_VERSION: str = "0.2.0"
+pub const APP_ID: str = "dev.luis.sanguine.app"
+pub const DEFAULT_SERVER_URL: str = "http://127.0.0.1:8080"
+pub const DEFAULT_DEVICE_NAME: str = "Android Reader"
+pub const FILES_DIR: str = "/data/user/0/dev.luis.sanguine.app/files"
+pub const CONFIG_PATH: str = "/data/user/0/dev.luis.sanguine.app/files/sanguine.conf"
+pub const STATUS_PATH: str = "/data/user/0/dev.luis.sanguine.app/files/status.txt"
+pub const TAGLINE: str = "Blood Android · paired library"
+
+@derive(std.Eq, Copy)
+pub enum Screen {
+    Pairing
+    Catalog
+}
+
+/// Messages raised by the view plus network results applied by the ABI layer.
+pub enum Msg {
+    Pair
+    Refresh
+    Forget
+    QueryChanged(str)
+    ServerUrlChanged(str)
+    PairCodeChanged(str)
+    DeviceNameChanged(str)
+    PairSucceeded(str, str)
+    PairFailed(str)
+    CatalogLoaded(CatalogPage)
+    CatalogFailed(str)
+    AuthLost(str)
+    StatusLoaded(SyncStatus)
+    StatusFailed(str)
+    Idle
+}
+
+/// JSON DTOs shared with the Blood server API.
+@derive(std.Json)
+pub struct Book {
+    pub id: str
+    pub title: str
+    pub authors: Vec<str>
+    pub revision: u64
+}
+
+@derive(std.Json)
+pub struct CatalogPage {
+    pub items: Vec<Book>
+    pub next_cursor: Option<str>
+}
+
+@derive(std.Json)
+pub struct SyncStatus {
+    pub personal_seq: u64
+    pub catalog_seq: u64
+    pub min_retained_seq: u64
+    pub min_retained_catalog_seq: u64
+    pub log_epoch: str
+    pub server_time: str
+    pub server_hlc: str
+}
+
+@derive(std.Json)
+pub struct PairDevice {
+    pub name: str
+    pub platform: str
+    pub app_version: str
+}
+
+@derive(std.Json)
+pub struct PairRequest {
+    pub code: str
+    pub device: PairDevice
+}
+
+@derive(std.Json)
+pub struct PairUser {
+    pub id: str
+    pub username: str
+    pub role: str
+}
+
+@derive(std.Json)
+pub struct PairResponse {
+    pub token: str
+    pub device_id: str
+    pub user: PairUser
+}
+
+@derive(std.Json)
+pub struct ProblemDetail {
+    pub code: str
+    pub detail: str
+}
+
+/// App model. Everything is owned (str/Vec/scalars), so it fits std.Storable and the
+/// host instance-state snapshot (which deliberately excludes the bearer token).
+pub struct AppState {
+    pub screen: Screen = Screen.Pairing
+    pub server_url: str = DEFAULT_SERVER_URL
+    pub pair_code: str = ""
+    pub device_name: str = DEFAULT_DEVICE_NAME
+    pub token: str = ""
+    pub device_id: str = ""
+    pub paired: bool = false
+    pub loading: bool = false
+    pub error: str = ""
+    pub query: str = ""
+    pub books: Vec<Book> = []
+    pub sync_valid: bool = false
+    pub sync_seq: u64 = 0u64
+    pub catalog_seq: u64 = 0u64
+    pub log_epoch: str = ""
+    pub server_time: str = ""
+    pub server_hlc: str = ""
+    pub want_pair: bool = false
+    pub want_refresh: bool = false
+    pub want_status: bool = false
+    pub want_forget: bool = false
+    pub bootstrapped: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Validation and normalization
+// ---------------------------------------------------------------------------
+
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Case-insensitive ASCII substring test; empty needle matches everything.
+pub fn contains_ci(hay: str, needle: str) -> bool {
+    if needle.len == 0u64 { return true }
+    if needle.len > hay.len { return false }
+    let n = needle.len
+    let limit = hay.len - n
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        while j < n && ascii_lower(hay.byte(i + j)) == ascii_lower(needle.byte(j)) { j += 1u64 }
+        if j == n { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn parse_port(bytes: [u8]) -> Option<u16> {
+    if bytes.len == 0u64 || bytes.len > 5u64 { return .None }
+    if bytes[0] == '0' && bytes.len > 1u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 65535u64 { return .None }
+    }
+    if acc == 0u64 { return .None }
+    .Some { value: acc.to_u16() }
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn valid_ipv4(host: str) -> bool {
+    if host.len == 0u64 || host.len > 15u64 { return false }
+    let part: u64 = 0u64
+    let value: u64 = 0u64
+    let digits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < host.len {
+        let b = host.byte(i)
+        if b == '.' {
+            if digits == 0u64 || part >= 3u64 { return false }
+            part += 1u64
+            value = 0u64
+            digits = 0u64
+        } else if is_digit(b) {
+            if digits == 0u64 && b == '0' && i + 1u64 < host.len && is_digit(host.byte(i + 1u64)) { return false }
+            digits += 1u64
+            if digits > 3u64 { return false }
+            value = value * 10u64 + (b - '0').to_u64()
+            if value > 255u64 { return false }
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    digits > 0u64 && part == 3u64
+}
+
+pub struct ServerAddr {
+    pub host: str
+    pub port: u16
+}
+
+/// Parses only http://host:port (IPv4 dotted quad or lowercase localhost), with no path,
+/// query, fragment, userinfo, whitespace or default port omission.
+pub fn parse_server_url(url: str) -> Option<ServerAddr> {
+    let prefix = "http://"
+    if url.len <= prefix.len || !std.text.starts_with(url, prefix) { return .None }
+    let i: u64 = prefix.len
+    while i < url.len {
+        let b = url.byte(i)
+        if is_space(b) || b == '/' || b == '?' || b == '#' || b == '@' { return .None }
+        i += 1u64
+    }
+    let rest = url[prefix.len..url.len]
+    let colon: i64 = -1i64
+    let j: u64 = 0u64
+    while j < rest.len {
+        if rest.byte(j) == ':' {
+            if colon >= 0i64 { return .None }
+            colon = j.to_i64()
+        }
+        j += 1u64
+    }
+    if colon <= 0i64 { return .None }
+    let at = colon.to_u64()
+    let host = rest[0..at].clone()
+    let port_bytes = rest[at + 1u64..rest.len]
+    if !valid_ipv4(host) && host != "localhost" { return .None }
+    match parse_port(port_bytes) {
+        .Some(port) => .Some { value: ServerAddr { host, port } }
+        .None => .None
+    }
+}
+
+pub fn server_url_valid(url: str) -> bool {
+    match parse_server_url(url) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+/// Uppercases ASCII letters and drops hyphens and ASCII whitespace.
+pub fn normalize_pair_code(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len {
+        let b = raw.byte(i)
+        if b == '-' || is_space(b) { continue }
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+pub fn valid_pair_code(code: str) -> bool {
+    if code.len != 8u64 { return false }
+    for i in 0..code.len {
+        let b = code.byte(i)
+        if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// JSON, HTTP and config codecs
+// ---------------------------------------------------------------------------
+
+pub fn build_pair_request(code: str, device_name: str) -> str {
+    let req = PairRequest {
+        code: code.clone()
+        device: PairDevice {
+            name: device_name.clone()
+            platform: "android".clone()
+            app_version: APP_VERSION.clone()
+        }
+    }
+    std.json.encode(req)
+}
+
+pub fn parse_pair_response(body: [u8]) -> Option<PairResponse> {
+    let text = try { std.bytes.to_str(body)? } catch { _ => return .None }
+    let resp: PairResponse = try { std.json.decode<PairResponse>(text)? } catch { _ => return .None }
+    if resp.token.len == 0u64 || resp.device_id.len == 0u64 { return .None }
+    if !std.text.starts_with(resp.token, "sng_") { return .None }
+    .Some { value: resp }
+}
+
+pub fn parse_catalog(body: [u8]) -> Option<CatalogPage> {
+    let text = try { std.bytes.to_str(body)? } catch { _ => return .None }
+    let page: CatalogPage = try { std.json.decode<CatalogPage>(text)? } catch { _ => return .None }
+    .Some { value: page }
+}
+
+pub fn parse_sync_status(body: [u8]) -> Option<SyncStatus> {
+    let text = try { std.bytes.to_str(body)? } catch { _ => return .None }
+    let status: SyncStatus = try { std.json.decode<SyncStatus>(text)? } catch { _ => return .None }
+    if status.log_epoch.len == 0u64 { return .None }
+    .Some { value: status }
+}
+
+pub fn parse_problem_detail(body: [u8]) -> str {
+    let text = try { std.bytes.to_str(body)? } catch { _ => return "".clone() }
+    let p: ProblemDetail = try { std.json.decode<ProblemDetail>(text)? } catch { _ => return "".clone() }
+    p.detail
+}
+
+pub struct HttpResponse {
+    pub status: u16
+    pub body: Vec<u8>
+}
+
+pub fn parse_http_response(raw: [u8]) -> Option<HttpResponse> {
+    if raw.len < 12u64 { return .None }
+    if raw[0] != 'H' || raw[1] != 'T' || raw[2] != 'T' || raw[3] != 'P' || raw[4] != '/' { return .None }
+    let sp: u64 = 5u64
+    while sp < raw.len && raw[sp] != ' ' { sp += 1u64 }
+    if sp + 4u64 > raw.len { return .None }
+    if !is_digit(raw[sp + 1u64]) || !is_digit(raw[sp + 2u64]) || !is_digit(raw[sp + 3u64]) { return .None }
+    let status: u16 = (((raw[sp + 1u64] - '0').to_u16() * 100u16)
+        + ((raw[sp + 2u64] - '0').to_u16() * 10u16)
+        + (raw[sp + 3u64] - '0').to_u16())
+    // locate header terminator
+    let header_end: u64 = raw.len
+    let i: u64 = 0u64
+    while i + 4u64 <= raw.len {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            header_end = i
+            break
+        }
+        i += 1u64
+    }
+    if header_end == raw.len { return .None }
+    // content-length header (case-insensitive ASCII)
+    let content_length: i64 = -1i64
+    let line_start: u64 = sp
+    while line_start < header_end {
+        let line_end = line_start
+        while line_end < header_end {
+            if line_end + 1u64 < header_end && raw[line_end] == 13u8 && raw[line_end + 1u64] == 10u8 { break }
+            line_end += 1u64
+        }
+        let name = "content-length:"
+        if line_end - line_start > name.len {
+            let matches = true
+            for k in 0..name.len {
+                if ascii_lower(raw[line_start + k]) != name.byte(k) { matches = false }
+            }
+            if matches {
+                let at = line_start + name.len
+                let val: i64 = 0i64
+                let any = false
+                while at < line_end {
+                    let b = raw[at]
+                    if b >= '0' && b <= '9' {
+                        val = val * 10i64 + (b - '0').to_i64()
+                        any = true
+                    } else if any {
+                        break
+                    }
+                    at += 1u64
+                }
+                if any { content_length = val }
+            }
+        }
+        line_start = line_end + 2u64
+    }
+    let body_start = header_end + 4u64
+    let body_end = raw.len
+    if content_length >= 0i64 {
+        let want_end = body_start + content_length.to_u64()
+        if want_end < body_end { body_end = want_end }
+    }
+    let body: Vec<u8> = Vec.with_capacity_u8(body_end - body_start)
+    for k in body_start..body_end { body.push(raw[k]) }
+    .Some { value: HttpResponse { status, body } }
+}
+
+pub fn http_error_message(context: str, status: u16, body: [u8]) -> str {
+    let detail = parse_problem_detail(body)
+    if detail.len > 0u64 {
+        return "${context} failed (${status}): ${detail}"
+    }
+    if status == 401u16 { return "${context} failed: authentication rejected (401)" }
+    if status == 403u16 { return "${context} failed: forbidden (403)" }
+    if status == 404u16 { return "${context} failed: endpoint not found (404)" }
+    if status == 409u16 { return "${context} failed: conflict (409)" }
+    if status == 422u16 { return "${context} failed: request rejected (422)" }
+    if status >= 500u16 { return "${context} failed: server error (${status})" }
+    "${context} failed: HTTP ${status}"
+}
+
+pub fn auth_lost_message(status: u16, body: [u8]) -> str {
+    let detail = parse_problem_detail(body)
+    if detail.len > 0u64 {
+        return "Device token rejected (${status}): ${detail}. Pair this device again."
+    }
+    "Device token rejected (${status}). Pair this device again."
+}
+
+// --- Config file: key=value lines -----------------------------------------
+
+pub struct AppConfig {
+    pub server_url: str = ""
+    pub pair_code: str = ""
+    pub device_name: str = ""
+    pub token: str = ""
+    pub device_id: str = ""
+}
+
+fn clean_value(value: str) -> str {
+    let out = ""
+    for i in 0..value.len {
+        let b = value.byte(i)
+        if b == 10u8 || b == 13u8 { out.push_byte(32u8) } else { out.push_byte(b) }
+    }
+    out
+}
+
+pub fn parse_config(text: str) -> AppConfig {
+    let cfg = AppConfig {}
+    let lines = std.text.split(text, "\n")
+    for i in 0..lines.len() {
+        let raw = std.text.trim(lines[i].clone())
+        if raw.len == 0u64 || raw.byte(0) == '#' { continue }
+        let eq: i64 = -1i64
+        for j in 0..raw.len {
+            if raw.byte(j) == '=' { eq = j.to_i64(); break }
+        }
+        if eq <= 0i64 { continue }
+        let at = eq.to_u64()
+        let key = raw[0..at].trim()
+        let value = raw[at + 1u64..raw.len].trim().clone()
+        if key == "server_url" { cfg.server_url = value }
+        else if key == "pair_code" { cfg.pair_code = value }
+        else if key == "device_name" { cfg.device_name = value }
+        else if key == "token" { cfg.token = value }
+        else if key == "device_id" { cfg.device_id = value }
+    }
+    cfg
+}
+
+pub fn format_config(cfg: AppConfig) -> str {
+    let out = ""
+    out.push("server_url=${clean_value(cfg.server_url)}\n")
+    out.push("pair_code=${clean_value(cfg.pair_code)}\n")
+    out.push("device_name=${clean_value(cfg.device_name)}\n")
+    out.push("token=${clean_value(cfg.token)}\n")
+    out.push("device_id=${clean_value(cfg.device_id)}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// State transitions
+// ---------------------------------------------------------------------------
+
+pub fn apply_config(mut s: AppState, cfg: AppConfig) {
+    s.server_url = if cfg.server_url.len > 0u64 { cfg.server_url } else { DEFAULT_SERVER_URL.clone() }
+    s.device_name = if cfg.device_name.len > 0u64 { cfg.device_name } else { DEFAULT_DEVICE_NAME.clone() }
+    s.pair_code = normalize_pair_code(cfg.pair_code)
+    s.error = ""
+    if cfg.token.len > 0u64 {
+        s.token = cfg.token.clone()
+        s.device_id = cfg.device_id.clone()
+        s.paired = true
+        s.screen = Screen.Catalog
+        s.loading = true
+        s.want_refresh = true
+        s.want_status = true
+        s.want_pair = false
+        s.want_forget = false
+    } else {
+        s.token = ""
+        s.device_id = ""
+        s.paired = false
+        s.screen = Screen.Pairing
+        s.loading = false
+        s.want_refresh = false
+        s.want_status = false
+        if s.pair_code.len > 0u64 && server_url_valid(s.server_url) {
+            s.want_pair = true
+            s.loading = true
+        } else {
+            s.want_pair = false
+        }
+    }
+}
+
+pub fn clear_books(mut s: AppState) {
+    s.books = []
+    s.query = ""
+    s.sync_valid = false
+    s.sync_seq = 0u64
+    s.catalog_seq = 0u64
+    s.log_epoch = ""
+    s.server_time = ""
+    s.server_hlc = ""
+}
+
+pub fn update(mut s: AppState, move msg: Msg) {
+    match move msg {
+        Msg.Pair => {
+            if s.loading { return }
+            let url = std.text.trim(s.server_url.clone())
+            let code = normalize_pair_code(s.pair_code)
+            let raw_name = std.text.trim(s.device_name.clone())
+            s.server_url = move url
+            s.pair_code = move code
+            s.device_name = if raw_name.len == 0u64 { DEFAULT_DEVICE_NAME.clone() } else { raw_name }
+            s.error = ""
+            if !server_url_valid(s.server_url) {
+                s.error = "Invalid server URL: use http://host:port (for example http://127.0.0.1:8080)".clone()
+                s.loading = false
+                return
+            }
+            if !valid_pair_code(s.pair_code) {
+                s.error = "Pairing code must be 8 letters or digits (hyphens and spaces are ignored)".clone()
+                s.loading = false
+                return
+            }
+            s.want_pair = true
+            s.want_refresh = false
+            s.want_status = false
+            s.loading = true
+        }
+        Msg.Refresh => {
+            if s.loading { return }
+            if s.token.len == 0u64 || !s.paired {
+                s.error = "Not paired: enter a pairing code first".clone()
+                s.screen = Screen.Pairing
+                return
+            }
+            s.error = ""
+            s.want_refresh = true
+            s.want_status = true
+            s.loading = true
+        }
+        Msg.Forget => {
+            s.screen = Screen.Pairing
+            s.server_url = DEFAULT_SERVER_URL.clone()
+            s.pair_code = ""
+            s.device_name = DEFAULT_DEVICE_NAME.clone()
+            s.token = ""
+            s.device_id = ""
+            s.paired = false
+            s.loading = false
+            s.error = ""
+            clear_books(mut s)
+            s.want_pair = false
+            s.want_refresh = false
+            s.want_status = false
+            s.want_forget = true
+        }
+        Msg.QueryChanged(q) => { s.query = move q }
+        Msg.ServerUrlChanged(v) => { s.server_url = move v }
+        Msg.PairCodeChanged(v) => { s.pair_code = normalize_pair_code(v) }
+        Msg.DeviceNameChanged(v) => { s.device_name = move v }
+        Msg.PairSucceeded(token, device_id) => {
+            s.token = move token
+            s.device_id = move device_id
+            s.paired = true
+            s.screen = Screen.Catalog
+            s.loading = true
+            s.error = ""
+            s.want_pair = false
+            s.want_refresh = true
+            s.want_status = true
+        }
+        Msg.PairFailed(message) => {
+            s.screen = Screen.Pairing
+            s.paired = false
+            s.loading = false
+            s.error = move message
+            s.want_pair = false
+            s.want_refresh = false
+            s.want_status = false
+        }
+        Msg.CatalogLoaded(page) => {
+            s.books = move page.items
+            s.error = ""
+        }
+        Msg.CatalogFailed(message) => {
+            s.error = move message
+        }
+        Msg.AuthLost(message) => {
+            s.screen = Screen.Pairing
+            s.token = ""
+            s.device_id = ""
+            s.pair_code = ""
+            s.paired = false
+            s.loading = false
+            s.error = move message
+            clear_books(mut s)
+            s.want_pair = false
+            s.want_refresh = false
+            s.want_status = false
+        }
+        Msg.StatusLoaded(status) => {
+            s.sync_valid = true
+            s.sync_seq = status.personal_seq
+            s.catalog_seq = status.catalog_seq
+            s.log_epoch = move status.log_epoch
+            s.server_time = move status.server_time
+            s.server_hlc = move status.server_hlc
+        }
+        Msg.StatusFailed(message) => {
+            s.sync_valid = false
+            s.error = move message
+        }
+        Msg.Idle => {
+            if !s.want_pair && !s.want_refresh && !s.want_status {
+                s.loading = false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Derived display strings and filtering
+// ---------------------------------------------------------------------------
+
+pub fn short_epoch(epoch: str) -> str {
+    if epoch.len == 0u64 { return "-".clone() }
+    if epoch.len > 8u64 { return epoch[0..8u64].clone() }
+    epoch.clone()
+}
+
+pub fn one_line(text: str) -> str {
+    clean_value(text)
+}
+
+pub fn sync_line(s: AppState) -> str {
+    if s.sync_valid {
+        return "Sync seq ${s.sync_seq} · catalog ${s.catalog_seq} · epoch ${short_epoch(s.log_epoch)}"
+    }
+    if s.error.len > 0u64 { return "Sync offline · see error above" }
+    "Sync pending…"
+}
+
+pub fn status_badge(s: AppState) -> str {
+    if s.screen is Screen.Catalog {
+        if s.loading { return "Syncing" }
+        if s.error.len > 0u64 { return "Offline" }
+        if s.paired { return "Paired" }
+    }
+    if s.loading { return "Pairing" }
+    "Not paired"
+}
+
+pub fn authors_text(b: Book) -> str {
+    let out = ""
+    for i in 0..b.authors.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(b.authors[i])
+    }
+    if out.len == 0u64 { out.push("Unknown author") }
+    out
+}
+
+pub fn book_matches(b: Book, query: str) -> bool {
+    if query.len == 0u64 { return true }
+    if contains_ci(b.title, query) { return true }
+    for i in 0..b.authors.len() {
+        if contains_ci(b.authors[i], query) { return true }
+    }
+    false
+}
+
+pub fn visible_count(s: AppState) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.books.len() {
+        let b = s.books[i]
+        if book_matches(b, s.query) { n += 1u64 }
+    }
+    n
+}
+
+pub fn status_state_label(s: AppState) -> str {
+    if s.paired { "paired" }
+    else if s.error.len > 0u64 { "error" }
+    else { "pairing" }
+}
+
+pub fn status_screen_label(s: AppState) -> str {
+    if s.screen is Screen.Catalog { "catalog" } else { "pairing" }
+}
+
+/// Runtime assertion summary written to files/status.txt. Never contains the token.
+pub fn status_summary(s: AppState) -> str {
+    let titles = ""
+    for i in 0..s.books.len() {
+        if i > 0u64 { titles.push("; ") }
+        titles.push(s.books[i].title)
+    }
+    let out = ""
+    out.push("state=${status_state_label(s)}\n")
+    out.push("screen=${status_screen_label(s)}\n")
+    out.push("loading=${if s.loading { "1" } else { "0" }}\n")
+    out.push("books=${s.books.len()}\n")
+    out.push("visible=${visible_count(s)}\n")
+    out.push("sync_valid=${if s.sync_valid { "1" } else { "0" }}\n")
+    out.push("sync_seq=${s.sync_seq}\n")
+    out.push("catalog_seq=${s.catalog_seq}\n")
+    out.push("epoch=${short_epoch(s.log_epoch)}\n")
+    out.push("server_time=${one_line(s.server_time)}\n")
+    out.push("server_hlc=${one_line(s.server_hlc)}\n")
+    out.push("device_id=${s.device_id}\n")
+    out.push("server_url=${one_line(s.server_url)}\n")
+    out.push("query=${one_line(s.query)}\n")
+    out.push("error=${one_line(s.error)}\n")
+    out.push("titles=${one_line(titles)}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot codec (instance state; never the token/books)
+// ---------------------------------------------------------------------------
+
+fn push_field(mut out: str, value: str) {
+    out.push("${value.len}:")
+    out.push(value)
+    out.push("|")
+}
+
+pub fn encode_snapshot(s: AppState) -> str {
+    let out = "SA1|"
+    push_field(mut out, s.query)
+    push_field(mut out, s.server_url)
+    push_field(mut out, s.pair_code)
+    push_field(mut out, s.device_name)
+    out
+}
+
+fn read_field(text: str, mut at: u64) -> Option<(str, u64)> {
+    let start = at
+    let n: u64 = 0u64
+    while at < text.len && text.byte(at) != ':' {
+        let b = text.byte(at)
+        if !is_digit(b) { return .None }
+        n = n * 10u64 + (b - '0').to_u64()
+        if n > 4096u64 { return .None }
+        at += 1u64
+    }
+    if at >= text.len || at == start { return .None }
+    at += 1u64
+    if at + n > text.len { return .None }
+    let value = text[at..at + n].clone()
+    at += n
+    if at >= text.len || text.byte(at) != '|' { return .None }
+    at += 1u64
+    .Some { value: (value, at) }
+}
+
+pub fn decode_snapshot(raw: [u8]) -> AppState {
+    let text = try { std.text.from_utf8_slice(raw)? } catch { _ => return AppState {} }
+    if text.len < 4u64 || text[0..4u64] != "SA1|" { return AppState {} }
+    let at: u64 = 4u64
+    let r0 = match read_field(text, mut at) { .Some(v) => v, .None => return AppState {} }
+    let q = r0.0
+    at = r0.1
+    let r1 = match read_field(text, mut at) { .Some(v) => v, .None => return AppState {} }
+    let url = r1.0
+    at = r1.1
+    let r2 = match read_field(text, mut at) { .Some(v) => v, .None => return AppState {} }
+    let code = r2.0
+    at = r2.1
+    let r3 = match read_field(text, mut at) { .Some(v) => v, .None => return AppState {} }
+    let name = r3.0
+    at = r3.1
+    if at != text.len { return AppState {} }
+    let s = AppState {}
+    s.query = q
+    s.server_url = if url.len > 0u64 { url } else { DEFAULT_SERVER_URL.clone() }
+    s.pair_code = normalize_pair_code(code)
+    s.device_name = if name.len > 0u64 { name } else { DEFAULT_DEVICE_NAME.clone() }
+    // bootstrapped stays false so the ABI layer reloads the token from config
+    s
+}
+
+// ---------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------
+
+/// Greedy ASCII word wrap for error and help text (the UI text primitive is single-line).
+pub fn wrap_text(text: str, width: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    if width == 0u64 { lines.push(text.clone()); return lines }
+    let line = ""
+    let i: u64 = 0u64
+    while i < text.len {
+        if text.byte(i) == 10u8 || text.byte(i) == 13u8 {
+            lines.push(line.clone())
+            line = ""
+            i += 1u64
+            continue
+        }
+        if text.byte(i) == 32u8 { i += 1u64; continue }
+        let start = i
+        while i < text.len && text.byte(i) != 32u8 && text.byte(i) != 10u8 && text.byte(i) != 13u8 { i += 1u64 }
+        let word = text[start..i].clone()
+        if line.len == 0u64 {
+            line = word
+        } else if line.len + 1u64 + word.len <= width {
+            line.push(" ")
+            line.push(word)
+        } else {
+            lines.push(line.clone())
+            line = word
+        }
+    }
+    if line.len > 0u64 || lines.is_empty() { lines.push(line.clone()) }
+    lines
+}
+
+fn card_style(mut v: ui.View<Msg>, bg: ui.Color, border: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: 12.0
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(border)
+        clip_children: true
+    })
+}
+
+pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let page = ui.Color.srgb(16u8, 12u8, 16u8, 1.0)
+    let card = ui.Color.srgb(31u8, 24u8, 32u8, 1.0)
+    let edge = ui.Color.srgb(58u8, 46u8, 60u8, 1.0)
+    let blood = ui.Color.srgb(190u8, 44u8, 62u8, 1.0)
+    let error_bg = ui.Color.srgb(58u8, 22u8, 28u8, 1.0)
+    let root_st = v.style(ui.Style {
+        pad: ui.Insets { left: 16.0, top: 40.0, right: 16.0, bottom: 16.0 }
+        bg: .Some(page)
+        color: .Some(t.text)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let subtitle_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.muted) })
+    let row_title_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let row_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let field_st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 8.0)
+        radius: 8.0
+        bg: .Some(card)
+        border_w: 1.0
+        border: .Some(edge)
+        color: .Some(t.text)
+        focus_for: v.scope_id().child("field")
+    })
+    let pill_bg = if s.paired { blood } else { edge }
+    let pill_st = v.style(ui.Style { corners: .Capsule, bg: .Some(pill_bg) })
+    let pill_txt = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let err_box_st = v.style(ui.Style {
+        pad: ui.Insets.all(10.0)
+        radius: 8.0
+        bg: .Some(error_bg)
+        border_w: 1.0
+        border: .Some(blood)
+    })
+    let err_txt_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let note_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root_st }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.col("brand", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text("title", APP_NAME, title_st)
+                v.text("tagline", TAGLINE, subtitle_st)
+            }
+            v.col("status", ui.Box { style: pill_st, pad: ui.Insets.xy(10.0, 5.0) }) { mut v =>
+                v.text("status_text", status_badge(s), pill_txt)
+            }
+        }
+        if s.error.len > 0u64 {
+            let err_lines = wrap_text(s.error, 44u64)
+            v.col("error_box", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: err_box_st }) { mut v =>
+                for i in 0..err_lines.len() {
+                    v.text_box("error_text_${i}", err_lines[i], .Fill, .Fixed { pt: 18.0 }, err_txt_st)
+                }
+            }
+        }
+        if s.screen is Screen.Pairing {
+            v.scroll("pair_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }, |mut v| {
+                v.col("pair_form", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    v.text("server_label", "Server URL", label_st)
+                    v.field("server_url", "http://127.0.0.1:8080", s.server_url, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st }, |move q| Msg.ServerUrlChanged(move q))
+                    v.text("code_label", "Pairing code", label_st)
+                    v.field("pair_code", "8-character code", s.pair_code, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st }, |move q| Msg.PairCodeChanged(move q))
+                    v.text("device_label", "Device name", label_st)
+                    v.field("device_name", "Android Reader", s.device_name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st }, |move q| Msg.DeviceNameChanged(move q))
+                    v.spacer("gap", .Fill, .Fixed { pt: 4.0 })
+                    let pair_label = if s.loading { "Pairing…" } else { "Pair the device" }
+                    ui.kit.button(mut v, "pair", pair_label, ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.Pair)
+                }
+                let note_lines = wrap_text("Enter the server URL and a single-use pairing code from the Sanguine admin page. If files/sanguine.conf already contains server_url and pair_code, the app pairs automatically on launch. Development build: plain HTTP only (no TLS on Android yet). Use adb reverse tcp:PORT tcp:PORT or a trusted local network.", 48u64)
+                v.col("notes", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    for i in 0..note_lines.len() {
+                        v.text_box("note_${i}", note_lines[i], .Fill, .Fixed { pt: 17.0 }, note_st)
+                    }
+                }
+            })
+        } else {
+            v.field("search", "Search title or author", s.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st }, |move q| Msg.QueryChanged(move q))
+            v.row("sync_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.col("sync_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    v.text_box("sync_line", sync_line(s), .Fill, .Fixed { pt: 20.0 }, subtitle_st)
+                }
+            }
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                let refresh_label = if s.loading { "Refreshing…" } else { "Refresh" }
+                ui.kit.button(mut v, "refresh", refresh_label, ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.Refresh)
+                ui.kit.button(mut v, "forget", "Forget device", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true }, .Dark, Msg.Forget)
+            }
+            let total = s.books.len()
+            let shown = visible_count(s)
+            let count_label = if s.query.len > 0u64 {
+                "${shown} of ${total} books match \"${s.query}\""
+            } else {
+                "${total} books"
+            }
+            v.text("count", count_label, subtitle_st)
+            if total == 0u64 {
+                let empty_label = if s.loading { "Loading catalog…" } else { "No books in the catalog yet." }
+                v.text("empty", empty_label, subtitle_st)
+            }
+            v.scroll("books", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
+                for i in 0..total {
+                    let b = s.books[i]
+                    if book_matches(b, s.query) {
+                        let row_st = card_style(mut v, card, edge)
+                        v.col_at("book", i, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: row_st, pad: ui.Insets.all(10.0) }) { mut v =>
+                            v.text_box("title", b.title, .Fill, .Fixed { pt: 21.0 }, row_title_st)
+                            v.text_box("sub", authors_text(b), .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                        }
+                    }
+                }
+            })
+        }
+    }
+}
+
+impl ui.App<Msg> for AppState {
+    fn draw(s: AppState, mut v: ui.View<Msg>) {
+        app_draw(s, mut v)
+    }
+    fn on(mut s: AppState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        let _ = cmds
+        let owned: Msg = msg.clone()
+        update(mut s, move owned)
+    }
+}

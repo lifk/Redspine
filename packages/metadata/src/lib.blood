@@ -1,0 +1,308 @@
+/// OpenLibrary provider adapter: ISBN normalization, deterministic search-URL builders,
+/// fixture-friendly JSON parsing, cover URLs and TLS-backed lookups via sanguine_egress.
+namespace sanguine_metadata
+
+pub const SOURCE_OPENLIBRARY: str = "openlibrary"
+pub const OL_HOST: str = "openlibrary.org"
+pub const OL_FIELDS: str = "key,title,author_name,first_publish_year,publisher,isbn,cover_i"
+pub const DEFAULT_TIMEOUT_MS: u32 = 12_000u32
+pub const DEFAULT_MAX_RESPONSE: u64 = 4_194_304u64
+pub const MAX_LIMIT: u64 = 20u64
+
+@derive(Eq, Show)
+pub struct ProviderCandidate {
+    pub source: str = "openlibrary"
+    pub source_ref: str = ""
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub authors: Vec<str> = []
+    pub publish_year: Option<u64> = Option.None
+    pub publishers: Vec<str> = []
+    pub isbn13: Option<str> = Option.None
+    pub cover_id: Option<u64> = Option.None
+    pub cover_url: str = ""
+}
+
+@derive(Eq, Show)
+pub enum MetadataError {
+    InvalidIsbn { input: str }
+    InvalidQuery { detail: str }
+    Network { detail: str }
+    Http { status: u16, detail: str }
+    Parse { detail: str }
+}
+
+@derive(std.Json)
+struct OlDoc {
+    key: Option<str>,
+    title: Option<str>,
+    author_name: Option<Vec<str>>,
+    first_publish_year: Option<u64>,
+    publisher: Option<Vec<str>>,
+    isbn: Option<Vec<str>>,
+    cover_i: Option<u64>,
+}
+
+@derive(std.Json)
+struct OlSearchResponse {
+    docs: Option<Vec<OlDoc>>,
+}
+
+fn digit_value(c: u8) -> i64 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i64() }
+    if c == 88u8 || c == 120u8 { return 10i64 }
+    -1i64
+}
+
+/// Validates and normalizes an ISBN-10 or ISBN-13 (hyphens/spaces stripped) to ISBN-13.
+/// ISBN-10 is converted with the 978 prefix; check digits are validated, never repaired.
+pub fn normalize_isbn(raw: str) -> Option<str> {
+    let trimmed: str = raw.trim()
+    let compact = std.bytes.Bytes.new()
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if c == 45u8 || c == 32u8 || c == 9u8 { continue }
+        let up = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+        compact.push_byte(up)
+    }
+    let s: str = compact.to_str() ?? { return Option.None }
+    let b: [u8] = s
+    if b.len() == 10u64 {
+        let sum: i64 = 0i64
+        for i in 0..9u64 {
+            let d = digit_value(b[i])
+            if d < 0i64 || d > 9i64 { return Option.None }
+            sum += d * (10i64 - i.to_i64())
+        }
+        let last = digit_value(b[9u64])
+        if last < 0i64 || last > 10i64 { return Option.None }
+        sum += last
+        if sum % 11i64 != 0i64 { return Option.None }
+        let digits: std.text.Builder = std.text.Builder.with_capacity(13u64)
+        digits.push_str("978")
+        for i in 0..9u64 {
+            digits.push_byte(b[i])
+        }
+        let base: str = digits.to_str()
+        return isbn13_with_check(base)
+    }
+    if b.len() == 13u64 {
+        for i in 0..13u64 {
+            if b[i] < 48u8 || b[i] > 57u8 { return Option.None }
+        }
+        if !((b[0] == 57u8 && b[1] == 55u8 && b[2] == 56u8) || (b[0] == 57u8 && b[1] == 55u8 && b[2] == 57u8)) {
+            return Option.None
+        }
+        let sum: i64 = 0i64
+        for i in 0..12u64 {
+            let d = (b[i] - 48u8).to_i64()
+            sum += if i % 2u64 == 0u64 { d } else { d * 3i64 }
+        }
+        let check = ((10i64 - (sum % 10i64)) % 10i64)
+        if check != (b[12u64] - 48u8).to_i64() { return Option.None }
+        return Option.Some(s)
+    }
+    Option.None
+}
+
+fn isbn13_with_check(base12: str) -> Option<str> {
+    let b: [u8] = base12
+    if b.len() != 12u64 { return Option.None }
+    let sum: i64 = 0i64
+    for i in 0..12u64 {
+        if b[i] < 48u8 || b[i] > 57u8 { return Option.None }
+        let d = (b[i] - 48u8).to_i64()
+        sum += if i % 2u64 == 0u64 { d } else { d * 3i64 }
+    }
+    let check = ((10i64 - (sum % 10i64)) % 10i64).to_u8() + 48u8
+    let out: std.text.Builder = std.text.Builder.with_capacity(13u64)
+    out.push_str(base12)
+    out.push_byte(check)
+    Option.Some(out.finish())
+}
+
+fn hex_digit(n: u8) -> str {
+    match n {
+        0u8 => "0", 1u8 => "1", 2u8 => "2", 3u8 => "3", 4u8 => "4",
+        5u8 => "5", 6u8 => "6", 7u8 => "7", 8u8 => "8", 9u8 => "9",
+        10u8 => "A", 11u8 => "B", 12u8 => "C", 13u8 => "D", 14u8 => "E",
+        _ => "F",
+    }
+}
+
+/// RFC 3986 percent-encoding for query values.
+pub fn url_encode(s: str) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(s.len + 16u64)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let unreserved = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if unreserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_str(hex_digit(c >> 4u8))
+            out.push_str(hex_digit(c & 15u8))
+        }
+    }
+    out.finish()
+}
+
+pub fn ol_isbn_path(isbn13: str) -> str {
+    "/search.json?q=isbn%3A${isbn13}&fields=${OL_FIELDS}&limit=3"
+}
+
+pub fn ol_search_path(title: str, author: str, limit: u64) -> str fails { MetadataError } {
+    let t: str = title.trim()
+    let a: str = author.trim()
+    if t.len() == 0u64 && a.len() == 0u64 {
+        fail MetadataError.InvalidQuery { detail: "title or author is required" }
+    }
+    let lim: u64 = if limit == 0u64 { 5u64 } else if limit > MAX_LIMIT { MAX_LIMIT } else { limit }
+    let b: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    b.push_str("/search.json?")
+    let first: bool = true
+    if t.len() > 0u64 {
+        b.push_str("title=")
+        b.push_str(url_encode(t))
+        first = false
+    }
+    if a.len() > 0u64 {
+        if !first { b.push_str("&") }
+        b.push_str("author=")
+        b.push_str(url_encode(a))
+    }
+    b.push_str("&fields=")
+    b.push_str(OL_FIELDS)
+    b.push_str("&limit=")
+    b.push_u64(lim)
+    b.finish()
+}
+
+pub fn cover_url(cover_id: u64, size: str) -> str {
+    let sz: str = if size == "S" || size == "L" { size.clone() } else { "M".clone() }
+    "https://covers.openlibrary.org/b/id/${cover_id}-${sz}.jpg"
+}
+
+/// Parses an OpenLibrary search.json response into provider-neutral candidates.
+pub fn parse_openlibrary(body: str) -> Result<Vec<ProviderCandidate>, MetadataError> {
+    let resp: OlSearchResponse = try {
+        std.json.decode<OlSearchResponse>(body)?
+    } catch {
+        _ => return Result.Err(MetadataError.Parse { detail: "invalid OpenLibrary search JSON" }),
+    }
+    let docs: Vec<OlDoc> = match resp.docs {
+        .Some(d) => d,
+        .None => return Result.Ok(Vec.new<ProviderCandidate>()),
+    }
+    let out: Vec<ProviderCandidate> = Vec.with_capacity<ProviderCandidate>(docs.len())
+    for i in 0..docs.len() {
+        let d = docs[i].clone()
+        let title: str = match d.title {
+            .Some(t) => t.trim().clone(),
+            .None => "".clone(),
+        }
+        if title.len() == 0u64 { continue }
+        let authors: Vec<str> = match d.author_name.clone() {
+            .Some(v) => v.clone(),
+            .None => Vec.new<str>(),
+        }
+        let publishers: Vec<str> = match d.publisher.clone() {
+            .Some(v) => {
+                let capped: Vec<str> = Vec.with_capacity<str>(8u64)
+                let take: u64 = if v.len() > 8u64 { 8u64 } else { v.len() }
+                for j in 0..take { capped.push(v[j].clone()) }
+                capped
+            },
+            .None => Vec.new<str>(),
+        }
+        let isbn13: Option<str> = match d.isbn.clone() {
+            .Some(list) => {
+                let found: Option<str> = Option.None
+                for j in 0..list.len() {
+                    match normalize_isbn(list[j].clone()) {
+                        .Some(n) => { found = Option.Some(n); break },
+                        .None => (),
+                    }
+                }
+                found
+            },
+            .None => Option.None,
+        }
+        let cover: Option<u64> = d.cover_i.clone()
+        let c_url: str = match cover.clone() {
+            .Some(id) => cover_url(id, "M"),
+            .None => "".clone(),
+        }
+        out.push(ProviderCandidate {
+            source: SOURCE_OPENLIBRARY.clone(),
+            source_ref: match d.key.clone() { .Some(k) => k.clone(), .None => "".clone() },
+            title: title,
+            subtitle: "".clone(),
+            authors: authors,
+            publish_year: d.first_publish_year.clone(),
+            publishers: publishers,
+            isbn13: isbn13,
+            cover_id: cover,
+            cover_url: c_url,
+        })
+    }
+    Result.Ok(out)
+}
+
+fn egress_error_text(e: sanguine_egress.EgressError) -> str {
+    "${e}"
+}
+
+fn request_openlibrary(path: str, timeout_ms: u32, max_bytes: u64) -> Result<Vec<ProviderCandidate>, MetadataError> needs { sanguine_egress.TlsNative, std.mem.Arena } {
+    let headers: Vec<sanguine_egress.HttpHeader> = Vec.new<sanguine_egress.HttpHeader>()
+    headers.push(sanguine_egress.HttpHeader { name: "Accept".clone(), value: "application/json".clone() })
+    let opts: sanguine_egress.HttpsOptions = sanguine_egress.HttpsOptions {
+        timeout_ms: if timeout_ms == 0u32 { DEFAULT_TIMEOUT_MS } else { timeout_ms },
+        ca_file: "".clone(),
+        max_response_bytes: if max_bytes == 0u64 { DEFAULT_MAX_RESPONSE } else { max_bytes },
+    }
+    let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
+    let resp: sanguine_egress.HttpsResponse = try {
+        sanguine_egress.https_request("GET", OL_HOST, 443u32, path, headers.view_of(), empty.view_of(), opts)?
+    } catch {
+        e => return Result.Err(MetadataError.Network { detail: egress_error_text(e) }),
+    }
+    if resp.status != 200u16 {
+        return Result.Err(MetadataError.Http { status: resp.status, detail: "OpenLibrary returned HTTP ${resp.status}" })
+    }
+    let body: str = try {
+        std.bytes.to_str(resp.body.view_of())?
+    } catch {
+        _ => return Result.Err(MetadataError.Parse { detail: "OpenLibrary response is not UTF-8" }),
+    }
+    parse_openlibrary(body)
+}
+
+/// Looks up a validated ISBN via OpenLibrary search.json. Requires TLS egress services.
+pub fn lookup_isbn(raw_isbn: str, timeout_ms: u32) -> Result<Vec<ProviderCandidate>, MetadataError> needs { sanguine_egress.TlsNative, std.mem.Arena } {
+    let isbn: str = match normalize_isbn(raw_isbn) {
+        .Some(n) => n,
+        .None => return Result.Err(MetadataError.InvalidIsbn { input: raw_isbn.clone() }),
+    }
+    let path: str = ol_isbn_path(isbn.clone())
+    match request_openlibrary(path, timeout_ms, DEFAULT_MAX_RESPONSE) {
+        .Err(e) => Result.Err(e),
+        .Ok(list) => {
+            // search.json q=isbn: returns matching records; stamp the requested canonical ISBN.
+            for i in 0..list.len() {
+                list[i].isbn13 = Option.Some(isbn.clone())
+            }
+            Result.Ok(list)
+        },
+    }
+}
+
+/// Searches OpenLibrary by title/author. Requires TLS egress services.
+pub fn lookup_search(title: str, author: str, limit: u64, timeout_ms: u32) -> Result<Vec<ProviderCandidate>, MetadataError> needs { sanguine_egress.TlsNative, std.mem.Arena } {
+    let path: str = try {
+        ol_search_path(title, author, limit)?
+    } catch {
+        e => return Result.Err(e),
+    }
+    request_openlibrary(path, timeout_ms, DEFAULT_MAX_RESPONSE)
+}

@@ -182,7 +182,15 @@ static int tls_handshake(sanguine_tls_conn *c, uint32_t timeout_ms, char *err_bu
             set_err(err_buf, err_cap, err_len, msg);
             return TLSE_CERT_VERIFY;
         }
-        set_openssl_err(err_buf, err_cap, err_len, "TLS handshake failed");
+        unsigned long qe = ERR_peek_error();
+        if (qe == 0) {
+            char msg[220];
+            const char *es = (e == SSL_ERROR_SYSCALL) ? strerror(errno) : "no OpenSSL error detail";
+            snprintf(msg, sizeof(msg), "TLS handshake failed (ssl_error=%d, %s)", e, es);
+            set_err(err_buf, err_cap, err_len, msg);
+        } else {
+            set_openssl_err(err_buf, err_cap, err_len, "TLS handshake failed");
+        }
         return TLSE_HANDSHAKE;
     }
 }

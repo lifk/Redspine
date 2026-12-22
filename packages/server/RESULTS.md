@@ -239,3 +239,14 @@ python3 packages/server/live_sync_test.py --binary /tmp/opencode/sanguine-server
 Covers two paired devices, all 11 op types, duplicate/rejected replay, concurrent edit-vs-delete conflict copy, pull pagination/filter/410, snapshot personal state + ETag/304, catalog sync, epoch 409, validation/limits, revoked device, and full state persistence across a real server restart. Root `scripts/verify-m2.sh` runs all M2 checks: **PASS=13 FAIL=0**.
 
 Sync-phase limitations: push accepts Bearer only (web cookie is read-only for sync); asset rows must exist (no ingest/upload API yet — the test seeds one asset row directly); `load_server_catalog` replays the full log per sync request (no cache); compaction metadata only (no archive/row deletion or snapshot `state_json` materialization/gzip); snapshot catalog works are WorkView summaries, not full WorkDetail; `catalog_log` records work creation only; `min_retained_catalog_seq` is 0 and genres are empty.
+
+
+---
+
+## Metadata lookup route (2026-12-23)
+
+Added `packages/server/src/metadata_api.blood` and `Dep { name: "sanguine_metadata", allow_ffi: true, ... }`; `SanguineRoutes` now also needs/wires `sanguine_egress.TlsNative` + `std.mem.Arena` (provided in `main.blood` and server tests).
+
+- `GET /api/v1/metadata/lookup?q=<title>&author=<author>&isbn=<isbn>&limit=<n>` — requires web session cookie or device Bearer token. `isbn` takes precedence; otherwise title/author search (`limit` 1..10, default 5). Calls `sanguine_metadata` (OpenLibrary over OpenSSL TLS egress with system trust store) and returns `{candidates:[{source,source_ref,title,subtitle,authors,publish_year,publishers,isbn13,cover_id,cover_url}]}`. Never creates catalog works. 422 `invalid_isbn`/`validation_failed`; 502 `provider_unavailable`/`provider_error`.
+- Verified by `python3 packages/server/live_metadata_test.py --binary /tmp/opencode/sanguine-server --port 18084` → **METADATA_LIVE_TESTS passed=11 failed=0** (transcript `packages/server/evidence/metadata-live.log`), plus server's existing 14 Blood tests, 78 contract checks and 54 sync checks.
+- Limitation: live network lookup per request, no cache/job/claims persistence yet; handler blocks the connection worker for up to the 10 s provider timeout (acceptable for M2 loopback; move to job/worker pool in M3).

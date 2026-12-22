@@ -1,0 +1,398 @@
+/// Pure model/codec/state/view tests for Sanguine Reader Android (run natively).
+namespace sanguine_android_core_tests
+
+priv fn url_ok(u: str) -> bool {
+    match sanguine_android_core.parse_server_url(u) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn sample_book(id: str, title: str, author: str) -> sanguine_android_core.Book {
+    sanguine_android_core.Book {
+        id: id.clone()
+        title: title.clone()
+        authors: [author.clone()]
+        revision: 1u64
+    }
+}
+
+priv fn sample_page() -> sanguine_android_core.CatalogPage {
+    sanguine_android_core.CatalogPage {
+        items: [
+            sample_book("0190", "The Left Hand of Darkness", "Ursula K. Le Guin"),
+            sample_book("0191", "Piranesi", "Susanna Clarke"),
+        ]
+        next_cursor: .None
+    }
+}
+
+test "URL validation accepts only http://host:port" {
+    let a = match sanguine_android_core.parse_server_url("http://127.0.0.1:8080") {
+        .Some(v) => v
+        .None => { assert false; sanguine_android_core.ServerAddr { host: "".clone(), port: 0u16 } }
+    }
+    assert a.host == "127.0.0.1" && a.port == 8080u16
+    let b = match sanguine_android_core.parse_server_url("http://localhost:18090") {
+        .Some(v) => v
+        .None => { assert false; sanguine_android_core.ServerAddr { host: "".clone(), port: 0u16 } }
+    }
+    assert b.host == "localhost" && b.port == 18090u16
+    assert url_ok("http://10.0.2.2:9")
+    assert url_ok("http://0.0.0.0:65535")
+
+    assert !url_ok("")
+    assert !url_ok("http://")
+    assert !url_ok("https://127.0.0.1:8080")
+    assert !url_ok("http://127.0.0.1")
+    assert !url_ok("http://127.0.0.1:0")
+    assert !url_ok("http://127.0.0.1:65536")
+    assert !url_ok("http://127.0.0.1:08080")
+    assert !url_ok("http://127.0.0.1:abc")
+    assert !url_ok("http://127.0.0.1:8080/")
+    assert !url_ok("http://127.0.0.1:8080/api")
+    assert !url_ok("http://127.0.0.1:8080?x=1")
+    assert !url_ok("http://127.0.0.1:8080#frag")
+    assert !url_ok("http://user@127.0.0.1:8080")
+    assert !url_ok("http://127.0.0.1:8080 ")
+    assert !url_ok(" http://127.0.0.1:8080")
+    assert !url_ok("http://127.0.0.1:80 80")
+    assert !url_ok("http://256.0.0.1:8080")
+    assert !url_ok("http://01.0.0.1:8080")
+    assert !url_ok("http://127.0.0:8080")
+    assert !url_ok("http://example.com:8080")
+    assert !url_ok("http://LOCALHOST:8080")
+}
+
+test "pairing-code normalization and validation" {
+    assert sanguine_android_core.normalize_pair_code(" k7qm-4pxa ") == "K7QM4PXA"
+    assert sanguine_android_core.normalize_pair_code("ab cd\tef-gh") == "ABCDEFGH"
+    assert sanguine_android_core.normalize_pair_code("") == ""
+    assert sanguine_android_core.valid_pair_code("K7QM4PXA")
+    assert !sanguine_android_core.valid_pair_code("K7QM4PX")
+    assert !sanguine_android_core.valid_pair_code("K7QM4PXA9")
+    assert !sanguine_android_core.valid_pair_code("K7QM4PX!")
+    assert !sanguine_android_core.valid_pair_code("")
+    assert sanguine_android_core.valid_pair_code(sanguine_android_core.normalize_pair_code("k7qm-4pxa"))
+}
+
+test "pair request and response JSON codec" {
+    let req = sanguine_android_core.build_pair_request("K7QM4PXA", "Android Reader")
+    assert std.text.contains(req, "\"code\":\"K7QM4PXA\"")
+    assert std.text.contains(req, "\"name\":\"Android Reader\"")
+    assert std.text.contains(req, "\"platform\":\"android\"")
+    assert std.text.contains(req, "\"app_version\":\"0.2.0\"")
+
+    let b = std.bytes.of_str("{\"token\":\"sng_abc\",\"device_id\":\"dev-1\",\"user\":{\"id\":\"u1\",\"username\":\"owner\",\"role\":\"owner\"}}")
+    let resp = match sanguine_android_core.parse_pair_response(b.view_of()) {
+        .Some(r) => r
+        .None => { assert false; sanguine_android_core.PairResponse { token: "".clone(), device_id: "".clone(), user: sanguine_android_core.PairUser { id: "".clone(), username: "".clone(), role: "".clone() } } }
+    }
+    assert resp.token == "sng_abc" && resp.device_id == "dev-1" && resp.user.role == "owner"
+
+    let bad = std.bytes.of_str("{\"token\":\"plain\",\"device_id\":\"dev-1\",\"user\":{\"id\":\"u1\",\"username\":\"owner\",\"role\":\"owner\"}}")
+    assert sanguine_android_core.parse_pair_response(bad.view_of()) is .None
+    let junk = std.bytes.of_str("not json")
+    assert sanguine_android_core.parse_pair_response(junk.view_of()) is .None
+}
+
+test "catalog JSON parsing keeps title, authors and id" {
+    let body = "{\"items\":[{\"id\":\"w1\",\"title\":\"The Left Hand of Darkness\",\"authors\":[\"Ursula K. Le Guin\"],\"revision\":1},{\"id\":\"w2\",\"title\":\"Piranesi\",\"authors\":[\"Susanna Clarke\",\"Second Author\"],\"revision\":3,\"extra\":true}],\"next_cursor\":null}"
+    let b = std.bytes.of_str(body)
+    let page = match sanguine_android_core.parse_catalog(b.view_of()) {
+        .Some(p) => p
+        .None => { assert false; sanguine_android_core.CatalogPage { items: [], next_cursor: .None } }
+    }
+    assert page.items.len() == 2u64
+    assert page.items[0].id == "w1" && page.items[0].title == "The Left Hand of Darkness"
+    assert page.items[0].authors.len() == 1u64 && page.items[0].authors[0] == "Ursula K. Le Guin"
+    assert page.items[1].title == "Piranesi" && page.items[1].revision == 3u64
+    assert page.items[1].authors.len() == 2u64 && page.items[1].authors[1] == "Second Author"
+
+    let empty = std.bytes.of_str("{\"items\":[],\"next_cursor\":null}")
+    let p2 = match sanguine_android_core.parse_catalog(empty.view_of()) { .Some(p) => p, .None => { assert false; sanguine_android_core.CatalogPage { items: [], next_cursor: .None } } }
+    assert p2.items.len() == 0u64
+    let bad = std.bytes.of_str("{\"items\":\"nope\"}")
+    assert sanguine_android_core.parse_catalog(bad.view_of()) is .None
+}
+
+test "sync status JSON parsing" {
+    let body = "{\"personal_seq\":4,\"catalog_seq\":2,\"min_retained_seq\":0,\"min_retained_catalog_seq\":0,\"log_epoch\":\"0192f0aa-bbcc-7dde-8000-112233445566\",\"server_time\":\"2026-12-23T00:00:00Z\",\"server_hlc\":\"00000192f0aa:0000:owner\",\"extra\":1}"
+    let b = std.bytes.of_str(body)
+    let st = match sanguine_android_core.parse_sync_status(b.view_of()) {
+        .Some(v) => v
+        .None => { assert false; sanguine_android_core.SyncStatus { personal_seq: 0u64, catalog_seq: 0u64, min_retained_seq: 0u64, min_retained_catalog_seq: 0u64, log_epoch: "".clone(), server_time: "".clone(), server_hlc: "".clone() } }
+    }
+    assert st.personal_seq == 4u64 && st.catalog_seq == 2u64 && st.log_epoch == "0192f0aa-bbcc-7dde-8000-112233445566"
+    assert sanguine_android_core.short_epoch(st.log_epoch) == "0192f0aa"
+    let no_epoch = std.bytes.of_str("{\"personal_seq\":0,\"catalog_seq\":0,\"min_retained_seq\":0,\"min_retained_catalog_seq\":0,\"log_epoch\":\"\",\"server_time\":\"\",\"server_hlc\":\"\"}")
+    assert sanguine_android_core.parse_sync_status(no_epoch.view_of()) is .None
+}
+
+test "HTTP response framing, problem details and error messages" {
+    let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+    let b = std.bytes.of_str(ok)
+    let r = match sanguine_android_core.parse_http_response(b.view_of()) {
+        .Some(v) => v
+        .None => { assert false; sanguine_android_core.HttpResponse { status: 0u16, body: [] } }
+    }
+    assert r.status == 200u16 && r.body.len() == 2u64 && r.body[0] == '{'
+    let err = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/problem+json\r\n\r\n{\"type\":\"about:blank\",\"title\":\"x\",\"status\":401,\"code\":\"invalid_pairing_code\",\"detail\":\"bad code\"}"
+    let e = std.bytes.of_str(err)
+    let r2 = match sanguine_android_core.parse_http_response(e.view_of()) { .Some(v) => v, .None => { assert false; sanguine_android_core.HttpResponse { status: 0u16, body: [] } } }
+    assert r2.status == 401u16
+    assert sanguine_android_core.parse_problem_detail(r2.body.view_of()) == "bad code"
+    let msg = sanguine_android_core.http_error_message("Pairing", r2.status, r2.body.view_of())
+    assert std.text.contains(msg, "Pairing failed (401): bad code")
+    let generic = sanguine_android_core.http_error_message("Catalog", 500u16, b.view_of())
+    assert std.text.contains(generic, "server error (500)")
+    let junk = std.bytes.of_str("garbage")
+    assert sanguine_android_core.parse_http_response(junk.view_of()) is .None
+    let lost = sanguine_android_core.auth_lost_message(401u16, r2.body.view_of())
+    assert std.text.contains(lost, "bad code") && std.text.contains(lost, "Pair this device again")
+
+    // Content-Length as the last header before the blank line must include its last digit.
+    let trailing = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5\r\n\r\nhello"
+    let tb = std.bytes.of_str(trailing)
+    let r3 = match sanguine_android_core.parse_http_response(tb.view_of()) { .Some(v) => v, .None => { assert false; sanguine_android_core.HttpResponse { status: 0u16, body: [] } } }
+    assert r3.body.len() == 5u64
+    let text3 = try { std.text.from_utf8_slice(r3.body.view_of())? } catch { _ => "".clone() }
+    assert text3 == "hello"
+}
+
+test "pairing, catalog, status and error state transitions" {
+    let s = sanguine_android_core.AppState {}
+    assert s.screen is sanguine_android_core.Screen.Pairing
+    assert s.server_url == "http://127.0.0.1:8080" && s.device_name == "Android Reader"
+    assert !s.paired && !s.loading && s.books.len() == 0u64
+
+    // Invalid URL keeps Pairing and sets an error without queueing network work.
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.ServerUrlChanged("http://127.0.0.1:8080/path"))
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.PairCodeChanged("k7qm-4pxa"))
+    assert s.pair_code == "K7QM4PXA"
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.Pair)
+    assert !s.want_pair && !s.loading && s.screen is sanguine_android_core.Screen.Pairing
+    assert std.text.contains(s.error, "Invalid server URL")
+
+    // Valid URL + invalid code.
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.ServerUrlChanged("http://127.0.0.1:18090"))
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.PairCodeChanged("abc"))
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.Pair)
+    assert !s.want_pair && std.text.contains(s.error, "8 letters or digits")
+
+    // Valid pair request sets want_pair and loading.
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.PairCodeChanged("k7qm-4pxa"))
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.Pair)
+    assert s.want_pair && s.loading && s.error.len() == 0u64
+    assert s.screen is sanguine_android_core.Screen.Pairing
+
+    // Pair failure stays on Pairing with a clear error.
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.PairFailed("Pairing failed (401): bad code".clone()))
+    assert !s.want_pair && !s.loading && !s.paired && s.screen is sanguine_android_core.Screen.Pairing
+    assert std.text.contains(s.error, "401")
+
+    // Pair success enters Catalog and queues catalog + status fetches.
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.Pair)
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.PairSucceeded("sng_secret", "dev-1"))
+    assert s.paired && s.screen is sanguine_android_core.Screen.Catalog
+    assert s.token == "sng_secret" && s.device_id == "dev-1"
+    assert s.want_refresh && s.want_status && s.loading && s.error.len() == 0u64
+
+    // Results -> Catalog with real books and sync status.
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.CatalogLoaded(sample_page()))
+    assert s.books.len() == 2u64 && s.books[0].title == "The Left Hand of Darkness"
+    let st = sanguine_android_core.SyncStatus {
+        personal_seq: 0u64, catalog_seq: 2u64, min_retained_seq: 0u64, min_retained_catalog_seq: 0u64
+        log_epoch: "0192f0aa-bbcc-7dde-8000-112233445566".clone()
+        server_time: "2026-12-23T00:00:00Z".clone()
+        server_hlc: "00000192f0aa:0000:owner".clone()
+    }
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.StatusLoaded(st))
+    s.want_refresh = false
+    s.want_status = false
+    assert s.sync_valid && s.sync_seq == 0u64 && s.catalog_seq == 2u64
+    assert s.log_epoch == "0192f0aa-bbcc-7dde-8000-112233445566"
+    assert std.text.contains(sanguine_android_core.sync_line(s), "Sync seq 0 · catalog 2 · epoch 0192f0aa")
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.Idle)
+    assert !s.loading
+    assert sanguine_android_core.status_badge(s) == "Paired"
+
+    // Search filters loaded books by title and author.
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.QueryChanged("le guin"))
+    assert sanguine_android_core.visible_count(s) == 1u64
+    assert sanguine_android_core.book_matches(s.books[0], "darkness")
+    assert !sanguine_android_core.book_matches(s.books[1], "guin")
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.QueryChanged("susanna"))
+    assert sanguine_android_core.visible_count(s) == 1u64
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.QueryChanged(""))
+    assert sanguine_android_core.visible_count(s) == 2u64
+
+    // Refresh sets both network command flags.
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.Refresh)
+    assert s.want_refresh && s.want_status && s.loading && s.error.len() == 0u64
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.StatusFailed("Sync status failed: connection refused".clone()))
+    assert !s.sync_valid && std.text.contains(s.error, "connection refused")
+    assert std.text.contains(sanguine_android_core.sync_line(s), "offline")
+    s.want_refresh = false
+    s.want_status = false
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.Idle)
+    assert !s.loading && s.paired && s.books.len() == 2u64
+
+    // 401 on refresh clears the session and returns to Pairing.
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.AuthLost("Device token rejected (401). Pair this device again.".clone()))
+    assert !s.paired && s.screen is sanguine_android_core.Screen.Pairing
+    assert s.token.len() == 0u64 && s.device_id.len() == 0u64 && s.pair_code.len() == 0u64
+    assert s.books.len() == 0u64 && !s.sync_valid && std.text.contains(s.error, "401")
+    assert !s.want_pair && !s.want_refresh && !s.want_status
+
+    // Forget clears fields, books and requests config removal.
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.QueryChanged("x"))
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.Forget)
+    assert s.want_forget && !s.paired && s.screen is sanguine_android_core.Screen.Pairing
+    assert s.server_url == "http://127.0.0.1:8080" && s.device_name == "Android Reader"
+    assert s.query.len() == 0u64 && s.books.len() == 0u64 && s.error.len() == 0u64
+}
+
+test "config parsing/formatting and startup application" {
+    let text = "# comment\nserver_url = http://127.0.0.1:18090\npair_code=ab-cd efgh\ndevice_name=Pixel Reader\ntoken=\ndevice_id=\nunknown=ignored\n"
+    let cfg = sanguine_android_core.parse_config(text)
+    assert cfg.server_url == "http://127.0.0.1:18090"
+    assert cfg.pair_code == "ab-cd efgh" && cfg.device_name == "Pixel Reader"
+    assert cfg.token.len() == 0u64 && cfg.device_id.len() == 0u64
+
+    // No token, valid URL + code -> auto-pair on startup.
+    let s = sanguine_android_core.AppState {}
+    sanguine_android_core.apply_config(mut s, cfg)
+    assert s.screen is sanguine_android_core.Screen.Pairing && s.want_pair && s.loading
+    assert s.pair_code == "ABCDEFGH" && s.server_url == "http://127.0.0.1:18090"
+    assert s.device_name == "Pixel Reader" && !s.want_refresh
+
+    // Token present -> Catalog + refresh/status, no pairing.
+    let cfg2 = sanguine_android_core.AppConfig {
+        server_url: "http://127.0.0.1:18090".clone()
+        pair_code: "".clone()
+        device_name: "Android Reader".clone()
+        token: "sng_secret_token".clone()
+        device_id: "dev-7".clone()
+    }
+    let s2 = sanguine_android_core.AppState {}
+    sanguine_android_core.apply_config(mut s2, cfg2)
+    assert s2.paired && s2.screen is sanguine_android_core.Screen.Catalog
+    assert s2.token == "sng_secret_token" && s2.device_id == "dev-7"
+    assert s2.want_refresh && s2.want_status && !s2.want_pair && s2.loading
+
+    // Roundtrip through format/parse (sanitizes newlines).
+    let cfg3 = sanguine_android_core.AppConfig {
+        server_url: "http://127.0.0.1:18090".clone()
+        pair_code: "K7QM4PXA".clone()
+        device_name: "Line\nBreak".clone()
+        token: "sng_tok".clone()
+        device_id: "dev-9".clone()
+    }
+    let formatted = sanguine_android_core.format_config(cfg3)
+    let back = sanguine_android_core.parse_config(formatted)
+    assert back.server_url == "http://127.0.0.1:18090" && back.pair_code == "K7QM4PXA"
+    assert back.device_name == "Line Break" && back.token == "sng_tok" && back.device_id == "dev-9"
+
+    // Empty config leaves Pairing with defaults and no network commands.
+    let s3 = sanguine_android_core.AppState {}
+    sanguine_android_core.apply_config(mut s3, sanguine_android_core.AppConfig {})
+    assert s3.screen is sanguine_android_core.Screen.Pairing && !s3.want_pair && !s3.loading
+    assert s3.server_url == "http://127.0.0.1:8080" && s3.device_name == "Android Reader"
+}
+
+test "status summary is assertion-friendly and never leaks token" {
+    let s = sanguine_android_core.AppState {}
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.ServerUrlChanged("http://127.0.0.1:18090"))
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.PairCodeChanged("K7QM4PXA"))
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.Pair)
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.PairSucceeded("sng_super_secret_token", "dev-1"))
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.CatalogLoaded(sample_page()))
+    let st = sanguine_android_core.SyncStatus {
+        personal_seq: 5u64, catalog_seq: 2u64, min_retained_seq: 0u64, min_retained_catalog_seq: 0u64
+        log_epoch: "0192f0aa-bbcc-7dde-8000-112233445566".clone()
+        server_time: "2026-12-23T00:00:00Z".clone()
+        server_hlc: "00000192f0aa:0000:owner".clone()
+    }
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.StatusLoaded(st))
+    s.want_refresh = false
+    s.want_status = false
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.Idle)
+    let text = sanguine_android_core.status_summary(s)
+    assert std.text.contains(text, "state=paired\n")
+    assert std.text.contains(text, "screen=catalog\n")
+    assert std.text.contains(text, "books=2\n")
+    assert std.text.contains(text, "sync_seq=5\n")
+    assert std.text.contains(text, "catalog_seq=2\n")
+    assert std.text.contains(text, "epoch=0192f0aa\n")
+    assert std.text.contains(text, "titles=The Left Hand of Darkness; Piranesi\n")
+    assert !std.text.contains(text, "sng_super_secret_token")
+    assert !std.text.contains(text, "token=")
+}
+
+test "error/help text wraps into readable lines" {
+    let lines = sanguine_android_core.wrap_text("one two three four", 8u64)
+    assert lines.len() == 3u64
+    assert lines[0] == "one two" && lines[1] == "three" && lines[2] == "four"
+    let empty = sanguine_android_core.wrap_text("", 8u64)
+    assert empty.len() == 1u64 && empty[0].len() == 0u64
+}
+
+test "snapshot roundtrip preserves delimiters and rejects junk" {
+    let s = sanguine_android_core.AppState {
+        query: "blood | test:1".clone()
+        server_url: "http://127.0.0.1:18090".clone()
+        pair_code: "K7QM4PXA".clone()
+        device_name: "Reader | One".clone()
+        token: "sng_not_in_snapshot".clone()
+    }
+    let enc = sanguine_android_core.encode_snapshot(s)
+    let bytes = std.bytes.of_str(enc)
+    let back = sanguine_android_core.decode_snapshot(bytes.view_of())
+    assert back.query == "blood | test:1"
+    assert back.server_url == "http://127.0.0.1:18090"
+    assert back.pair_code == "K7QM4PXA" && back.device_name == "Reader | One"
+    assert back.token.len() == 0u64 && !back.bootstrapped
+    assert !std.text.contains(enc, "sng_not_in_snapshot")
+
+    let junk = std.bytes.of_str("not a snapshot")
+    let d = sanguine_android_core.decode_snapshot(junk.view_of())
+    assert d.query.len() == 0u64 && d.pair_code.len() == 0u64 && d.server_url == "http://127.0.0.1:8080"
+    let trunc = std.bytes.of_str("SA1|99:abc|")
+    let d2 = sanguine_android_core.decode_snapshot(trunc.view_of())
+    assert d2.query.len() == 0u64
+}
+
+test "draw declares Pairing and Catalog views without a host" {
+    let v: ui.View<sanguine_android_core.Msg> = ui.View.new<sanguine_android_core.Msg>(512u64, 360.0, 720.0)
+    v.begin()
+    sanguine_android_core.app_draw(sanguine_android_core.AppState {}, mut v)
+    v.finish_build()
+    let pair_nodes = v.node_count()
+    assert pair_nodes > 15u64
+
+    let s = sanguine_android_core.AppState {}
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.PairSucceeded("sng_secret", "dev-1"))
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.CatalogLoaded(sample_page()))
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.Idle)
+    let v2: ui.View<sanguine_android_core.Msg> = ui.View.new<sanguine_android_core.Msg>(512u64, 360.0, 720.0)
+    v2.begin()
+    sanguine_android_core.app_draw(s, mut v2)
+    v2.finish_build()
+    let cat_nodes = v2.node_count()
+    assert cat_nodes > 20u64
+    assert !std.text.contains(sanguine_android_core.status_summary(s), "sng_secret")
+}
+
+test "ui.android Surface routes app Msg and packs requests" {
+    let surf = ui.android.Surface.new<sanguine_android_core.Msg>(128u64, ui.tokens.Theme.Dark)
+    assert surf.requests(0u32, false) == ui.android.REQ_WANTS_FRAME
+    assert surf.requests(4096u32, true) == (ui.android.REQ_WANTS_FRAME | ui.android.REQ_WANTS_KEYBOARD | ui.android.REQ_SNAPSHOT | (4096u32 << 8))
+    assert surf.set_insets(ui.android.Insets { top: 24.0, bottom: 280.0, left: 0.0, right: 0.0 })
+    assert surf.insets.bottom == 280.0
+
+    let app = sanguine_android_core.AppState {}
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: 360 * 16, b: 720 * 16, t_ns: 1u64 }
+    ui.android.route(mut surf.inner.window, mut app, ev)
+    assert surf.inner.window.now_ns == 1u64
+}

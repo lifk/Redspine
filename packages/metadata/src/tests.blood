@@ -1,0 +1,55 @@
+namespace sanguine_metadata
+
+test "ISBN normalization validates check digits and converts ISBN-10 to ISBN-13" {
+    assert normalize_isbn("9780441013593") == Option.Some("9780441013593")
+    assert normalize_isbn("978-0-441-01359-3") == Option.Some("9780441013593")
+    assert normalize_isbn(" 0-441-01359-7 ") == Option.Some("9780441013593")
+    assert normalize_isbn("080442957X") == Option.Some("9780804429573")
+    assert normalize_isbn("0-8044-2957-x") == Option.Some("9780804429573")
+    assert normalize_isbn("9780441013594") == Option.None
+    assert normalize_isbn("0441013598") == Option.None
+    assert normalize_isbn("9770441013590") == Option.None
+    assert normalize_isbn("1234567890123") == Option.None
+    assert normalize_isbn("not-an-isbn") == Option.None
+    assert normalize_isbn("") == Option.None
+}
+
+test "OpenLibrary paths encode query values and reject empty searches" {
+    assert ol_isbn_path("9780441013593") == "/search.json?q=isbn%3A9780441013593&fields=key,title,author_name,first_publish_year,publisher,isbn,cover_i&limit=3"
+    let p = ol_search_path("The Left Hand of Darkness", "Le Guin", 3u64)?
+    assert p.starts_with("/search.json?title=The%20Left%20Hand%20of%20Darkness&author=Le%20Guin&fields=")
+    assert p.ends_with("&limit=3")
+    let p2 = ol_search_path("Dune", "", 99u64)?
+    assert p2.contains("title=Dune&fields=") && p2.ends_with("&limit=20")
+    let p3 = ol_search_path("", "Herbert", 0u64)?
+    assert p3.starts_with("/search.json?author=Herbert&fields=") && p3.ends_with("&limit=5")
+    assert (try { ol_search_path("  ", "", 5u64)?; false } catch { _ => true })
+    assert url_encode("a b/c?d=e&f") == "a%20b%2Fc%3Fd%3De%26f"
+    assert cover_url(10618463u64, "M") == "https://covers.openlibrary.org/b/id/10618463-M.jpg"
+    assert cover_url(7u64, "X") == "https://covers.openlibrary.org/b/id/7-M.jpg"
+}
+
+test "OpenLibrary fixture parses to candidates and malformed responses yield Parse errors" {
+    let fixture: [u8] = "{\"numFound\":2,\"docs\":[{\"key\":\"/works/OL1W\",\"title\":\"The Left Hand of Darkness\",\"author_name\":[\"Ursula K. Le Guin\"],\"first_publish_year\":1969,\"publisher\":[\"Ace Books\"],\"isbn\":[\"bad\",\"9780441478118\"],\"cover_i\":10618463},{\"key\":\"/works/OL2W\",\"title\":\"   \",\"author_name\":[\"Nobody\"]},{\"key\":\"/works/OL3W\",\"title\":\"Quote \\\"and\\\" unicode \\u00e9\",\"author_name\":[\"A\",\"B\"],\"isbn\":[]}]}"
+    let text: str = std.bytes.to_str(fixture) ?? ""
+    let r = parse_openlibrary(text)?
+    assert r.len() == 2u64
+    assert r[0].title == "The Left Hand of Darkness" && r[0].authors.len() == 1u64 && r[0].authors[0] == "Ursula K. Le Guin"
+    assert r[0].source == "openlibrary" && r[0].source_ref == "/works/OL1W"
+    assert r[0].publish_year == Option.Some(1969u64) && r[0].publishers[0] == "Ace Books"
+    assert r[0].isbn13 == Option.Some("9780441478118")
+    assert r[0].cover_id == Option.Some(10618463u64) && r[0].cover_url == "https://covers.openlibrary.org/b/id/10618463-M.jpg"
+    assert r[1].title == "Quote \"and\" unicode é" && r[1].authors.len() == 2u64 && r[1].isbn13 == Option.None && r[1].cover_url == ""
+    let many_pubs: [u8] = "{\"docs\":[{\"title\":\"Many\",\"publisher\":[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\",\"p6\",\"p7\",\"p8\",\"p9\",\"p10\"]}]}"
+    let mp: str = std.bytes.to_str(many_pubs) ?? ""
+    let mr = parse_openlibrary(mp)?
+    assert mr.len() == 1u64 && mr[0].publishers.len() == 8u64 && mr[0].publishers[0] == "p1" && mr[0].publishers[7] == "p8"
+    let empty = parse_openlibrary("{\"docs\":[]}")?
+    assert empty.len() == 0u64
+    let no_docs = parse_openlibrary("{}")?
+    assert no_docs.len() == 0u64
+    let bad1 = parse_openlibrary("not json")
+    assert bad1 is Result.Err
+    let bad2 = parse_openlibrary("{\"docs\":\"nope\"}")
+    assert bad2 is Result.Err
+}

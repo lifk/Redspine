@@ -1,0 +1,394 @@
+/// C ABI exports implementing pkg/ui/android/AndroidApp.h, plus app-private config/status
+/// persistence and the plain-HTTP/1.1 client used against the Blood server. All UI/model logic
+/// lives in sanguine_android_core.
+namespace sanguine_android
+
+struct AppHost {
+    surface: ui.android.Surface<sanguine_android_core.Msg>
+    state: sanguine_android_core.AppState
+}
+
+struct HttpReply {
+    connected: bool
+    status: u16
+    body: Vec<u8>
+    error: str
+}
+
+/// Native entry defined in host/bridge.c (which calls the renamed host shell
+/// blood_sanguine_native_activity_on_create compiled from native_activity.c).
+pub extern service AndroidActivityEntry {
+    fn on_create(activity: u64, saved_state: u64, saved_state_size: u64) = "blood_sanguine_activity_entry"
+}
+
+/// Public NativeActivity symbol; the Blood cdylib version script keeps only
+/// @export symbols and the Blood runtime hooks global.
+@export("ANativeActivity_onCreate")
+pub fn native_activity_on_create(activity: u64, saved_state: u64, saved_state_size: u64) needs { AndroidActivityEntry } {
+    AndroidActivityEntry.on_create(activity, saved_state, saved_state_size)
+}
+
+priv fn first_scalar(text: [u8]) -> i32 {
+    if text.len == 0u64 { return 0i32 }
+    let b0 = text[0]
+    if b0 < 0x80u8 { return b0.to_u32().to_i32() }
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 && text.len >= 2u64 {
+        let b1 = text[1]
+        if (b1 & 0xC0u8) != 0x80u8 { return 0i32 }
+        return (((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()).to_i32()
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 && text.len >= 3u64 {
+        let b1 = text[1]
+        let b2 = text[2]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return 0i32 }
+        if b0 == 0xE0u8 && b1 < 0xA0u8 { return 0i32 }
+        if b0 == 0xEDu8 && b1 >= 0xA0u8 { return 0i32 }
+        return (((b0 & 0x0Fu8).to_u32() << 12u32) | ((b1 & 0x3Fu8).to_u32() << 6u32) | (b2 & 0x3Fu8).to_u32()).to_i32()
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 && text.len >= 4u64 {
+        let b1 = text[1]
+        let b2 = text[2]
+        let b3 = text[3]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 { return 0i32 }
+        if b0 == 0xF0u8 && b1 < 0x90u8 { return 0i32 }
+        if b0 == 0xF4u8 && b1 >= 0x90u8 { return 0i32 }
+        return (((b0 & 0x07u8).to_u32() << 18u32) | ((b1 & 0x3Fu8).to_u32() << 12u32) | ((b2 & 0x3Fu8).to_u32() << 6u32) | (b3 & 0x3Fu8).to_u32()).to_i32()
+    }
+    0i32
+}
+
+// ---------------------------------------------------------------------------
+// App-private files (files/sanguine.conf, files/status.txt)
+// ---------------------------------------------------------------------------
+
+priv fn ensure_files_dir() needs { std.sys.Fs } {
+    let _: bool = try { std.sys.Fs.make_dir_all(sanguine_android_core.FILES_DIR)?; true } catch { _ => false }
+}
+
+priv fn read_config_text() -> Option<str> needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(sanguine_android_core.CONFIG_PATH)?) } catch { _ => Option.None }
+    match bytes {
+        .Some(b) => try { Option.Some(std.bytes.to_str(b.view_of())?) } catch { _ => Option.None }
+        .None => Option.None
+    }
+}
+
+priv fn write_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    ensure_files_dir()
+    try { std.sys.write_text(path, text)?; true } catch { _ => false }
+}
+
+priv fn write_status(s: sanguine_android_core.AppState) needs { std.sys.Fs } {
+    let _ = write_file(sanguine_android_core.STATUS_PATH, sanguine_android_core.status_summary(s))
+}
+
+priv fn config_from_state(s: sanguine_android_core.AppState) -> sanguine_android_core.AppConfig {
+    sanguine_android_core.AppConfig {
+        server_url: s.server_url.clone()
+        pair_code: s.pair_code.clone()
+        device_name: s.device_name.clone()
+        token: s.token.clone()
+        device_id: s.device_id.clone()
+    }
+}
+
+priv fn save_config(s: sanguine_android_core.AppState) needs { std.sys.Fs } {
+    let text = sanguine_android_core.format_config(config_from_state(s))
+    let _ = write_file(sanguine_android_core.CONFIG_PATH, text)
+}
+
+priv fn remove_config() needs { std.sys.Fs } {
+    let _: bool = try { std.sys.Fs.remove(sanguine_android_core.CONFIG_PATH)?; true } catch { _ => false }
+}
+
+priv fn bootstrap(mut s: sanguine_android_core.AppState) needs { std.sys.Fs } {
+    if s.bootstrapped { return }
+    s.bootstrapped = true
+    ensure_files_dir()
+    match read_config_text() {
+        .Some(text) => {
+            let cfg = sanguine_android_core.parse_config(text)
+            sanguine_android_core.apply_config(mut s, cfg)
+        }
+        .None => {}
+    }
+    write_status(s)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 client over std.sys.Net TCP (plain HTTP only; no TLS on Android yet)
+// ---------------------------------------------------------------------------
+
+priv fn http_request(method: str, url: str, path: str, bearer: str, body: str) -> HttpReply needs { std.sys.Net, std.sys.Clock } {
+    let parsed = match sanguine_android_core.parse_server_url(url) {
+        .Some(a) => a
+        .None => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Invalid server URL".clone() }
+    }
+    let host_header = "${parsed.host}:${parsed.port}"
+    let addr: std.sys.SocketAddr = if parsed.host == "localhost" {
+        std.sys.SocketAddr.localhost(parsed.port)
+    } else {
+        let addr_opt: Option<std.sys.SocketAddr> = try { Option.Some(std.sys.SocketAddr.parse_ip(parsed.host, parsed.port)?) } catch { _ => Option.None }
+        match addr_opt {
+            .Some(a) => a
+            .None => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Invalid server host".clone() }
+        }
+    }
+    let deadline = std.os.Timespec { sec: 5, nsec: 0 }
+    let connect_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect(addr, Option.Some(deadline))?)
+    } catch {
+        e => .Err(e)
+    }
+    let fd: std.os.Fd = match connect_res {
+        .Ok(f) => f
+        .Err(e) => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Connection failed: ${e}" }
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let auth = if bearer.len > 0u64 { "Authorization: Bearer ${bearer}\r\n" } else { "" }
+    let req = if body.len > 0u64 {
+        "${method} ${path} HTTP/1.1\r\nHost: ${host_header}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\n${auth}Connection: close\r\n\r\n${body}"
+    } else {
+        "${method} ${path} HTTP/1.1\r\nHost: ${host_header}\r\nAccept: application/json\r\n${auth}Connection: close\r\n\r\n"
+    }
+    let send_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(fd, req)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match send_res {
+        .Ok(_) => {}
+        .Err(e) => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Send failed: ${e}" }
+    }
+    let rx = std.bytes.Bytes.new()
+    let done = false
+    let read_err = ""
+    while !done {
+        let rr: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv(fd, mut rx)?)
+        } catch {
+            e => .Err(e)
+        }
+        match rr {
+            .Ok(n) => { if n == 0u64 { done = true } }
+            .Err(e) => { read_err = "Read failed: ${e}"; done = true }
+        }
+    }
+    if read_err.len > 0u64 {
+        return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: move read_err }
+    }
+    match sanguine_android_core.parse_http_response(rx.view_of()) {
+        .Some(resp) => HttpReply { connected: true, status: resp.status, body: move resp.body, error: "".clone() }
+        .None => HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Malformed HTTP response".clone() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Network command execution
+// ---------------------------------------------------------------------------
+
+priv fn do_pair(mut s: sanguine_android_core.AppState) needs { std.sys.Net, std.sys.Clock } {
+    let code = sanguine_android_core.normalize_pair_code(s.pair_code)
+    let name = if s.device_name.len == 0u64 { sanguine_android_core.DEFAULT_DEVICE_NAME.clone() } else { s.device_name.clone() }
+    s.pair_code = code.clone()
+    let body = sanguine_android_core.build_pair_request(code, name)
+    let reply = http_request("POST", s.server_url, "/api/v1/auth/pair", "", body)
+    if !reply.connected {
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.PairFailed("Pairing failed: ${reply.error}"))
+        return
+    }
+    if reply.status != 200u16 {
+        let msg = sanguine_android_core.http_error_message("Pairing", reply.status, reply.body.view_of())
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.PairFailed(move msg))
+        return
+    }
+    match sanguine_android_core.parse_pair_response(reply.body.view_of()) {
+        .Some(resp) => {
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.PairSucceeded(resp.token, resp.device_id))
+        }
+        .None => {
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.PairFailed("Pairing failed: invalid response from server".clone()))
+        }
+    }
+}
+
+priv fn do_refresh_catalog(mut s: sanguine_android_core.AppState) needs { std.sys.Net, std.sys.Clock } {
+    if s.token.len == 0u64 || !s.paired { return }
+    let reply = http_request("GET", s.server_url, "/api/v1/works?q=&limit=200", s.token, "")
+    if !reply.connected {
+        let msg = "Catalog refresh failed: ${reply.error}"
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.CatalogFailed(move msg))
+        return
+    }
+    if reply.status == 401u16 {
+        let msg = sanguine_android_core.auth_lost_message(reply.status, reply.body.view_of())
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.AuthLost(move msg))
+        return
+    }
+    if reply.status != 201u16 && reply.status != 200u16 {
+        let msg = sanguine_android_core.http_error_message("Catalog", reply.status, reply.body.view_of())
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.CatalogFailed(move msg))
+        return
+    }
+    match sanguine_android_core.parse_catalog(reply.body.view_of()) {
+        .Some(page) => {
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.CatalogLoaded(move page))
+        }
+        .None => {
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.CatalogFailed("Catalog refresh failed: invalid response from server".clone()))
+        }
+    }
+}
+
+priv fn do_fetch_status(mut s: sanguine_android_core.AppState) needs { std.sys.Net, std.sys.Clock } {
+    if s.token.len == 0u64 || !s.paired { return }
+    let reply = http_request("GET", s.server_url, "/api/v1/sync/status", s.token, "")
+    if !reply.connected {
+        let msg = "Sync status failed: ${reply.error}"
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.StatusFailed(move msg))
+        return
+    }
+    if reply.status == 401u16 {
+        let msg = sanguine_android_core.auth_lost_message(reply.status, reply.body.view_of())
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.AuthLost(move msg))
+        return
+    }
+    if reply.status != 200u16 {
+        let msg = sanguine_android_core.http_error_message("Sync status", reply.status, reply.body.view_of())
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.StatusFailed(move msg))
+        return
+    }
+    match sanguine_android_core.parse_sync_status(reply.body.view_of()) {
+        .Some(status) => {
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.StatusLoaded(move status))
+        }
+        .None => {
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.StatusFailed("Sync status failed: invalid response from server".clone()))
+        }
+    }
+}
+
+priv fn process_pending(mut s: sanguine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let guard: u64 = 0u64
+    while (s.want_pair || s.want_refresh || s.want_status || s.want_forget) && guard < 8u64 {
+        guard += 1u64
+        if s.want_forget {
+            s.want_forget = false
+            remove_config()
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.Idle)
+            continue
+        }
+        let had_token_before = s.token.len > 0u64
+        if s.want_pair {
+            s.want_pair = false
+            do_pair(mut s)
+            if s.paired && s.token.len > 0u64 { save_config(s) }
+        }
+        if s.want_refresh {
+            s.want_refresh = false
+            do_refresh_catalog(mut s)
+        }
+        if s.want_status {
+            s.want_status = false
+            do_fetch_status(mut s)
+        }
+        if had_token_before && (s.token.len == 0u64 || !s.paired) {
+            // 401/auth loss: persist the cleared token/code so relaunch does not retry it.
+            save_config(s)
+        }
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.Idle)
+    }
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.Idle)
+    write_status(s)
+}
+
+// ---------------------------------------------------------------------------
+// ABI exports
+// ---------------------------------------------------------------------------
+
+@export("blood_android_open")
+pub fn android_open(snapshot: [u8]) -> u64 {
+    let state = if snapshot.len > 0u64 { sanguine_android_core.decode_snapshot(snapshot) } else { sanguine_android_core.AppState {} }
+    let surface = ui.android.Surface.new<sanguine_android_core.Msg>(256u64, ui.tokens.Theme.Dark)
+    let host = AppHost { surface, state }
+    match std.hot.try_box_new<AppHost>(move host) {
+        .Ok(handle) => handle
+        .Err(unboxed) => {
+            let _ = move unboxed
+            0u64
+        }
+    }
+}
+
+@export("blood_android_close")
+pub fn android_close(handle: u64) -> bool {
+    if handle == 0u64 { return false }
+    match std.hot.try_box_take<AppHost>(handle) {
+        .Some(host) => {
+            let _ = host
+            true
+        }
+        .None => false
+    }
+}
+
+@export("blood_android_event")
+pub fn android_event(
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    now_ns: u64,
+    reduce_motion: bool,
+    text: [u8],
+) -> u32 {
+    let scalar = if kind == ui.engine.EV_TEXT && b <= 0 && text.len > 0u64 { first_scalar(text) } else { b }
+    let ev = ui.engine.HostEvent { kind, mods, a, b: scalar, t_ns: now_ns }
+    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } {
+        match std.hot.try_with_box_mut<AppHost, u32>(
+            handle,
+            |mut h: AppHost| -> u32 {
+                if reduce_motion { h.surface.inner.window.prefer(.Reduced) }
+                ui.android.route(mut h.surface.inner.window, mut h.state, ev)
+                bootstrap(mut h.state)
+                h.surface.inner.window.invalidate()
+                let pending = h.state.want_pair || h.state.want_refresh || h.state.want_status || h.state.want_forget
+                if pending {
+                    h.surface.frame(h.state, handle)
+                    process_pending(mut h.state)
+                    // Network results mutate state outside App.on; mark the scene dirty
+                    // and rebuild so the post-request screen is actually presented.
+                    h.surface.inner.window.invalidate()
+                } else {
+                    write_status(h.state)
+                }
+                h.surface.frame(h.state, handle)
+                let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
+                let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
+                h.surface.requests(editor_bytes, false)
+            },
+        ) {
+            .Some(req) => req
+            .None => 0u32
+        }
+    }
+}
+
+@export("blood_android_snapshot")
+pub fn android_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    if handle == 0u64 { return 0u64 }
+    let text = match std.hot.try_with_box<AppHost, str>(
+        handle,
+        |h: AppHost| -> str { sanguine_android_core.encode_snapshot(h.state) },
+    ) {
+        .Some(t) => t
+        .None => return 0u64
+    }
+    let need = text.len
+    if out.len == 0u64 { return need }
+    let n = std.num.min<u64>(out.len, need)
+    for i in 0..n { out[i] = text.byte(i) }
+    need
+}

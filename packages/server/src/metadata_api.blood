@@ -1,0 +1,117 @@
+/// Metadata lookup route backed by the OpenLibrary adapter over audited-native TLS egress.
+namespace sanguine_server
+
+@derive(std.Json)
+struct MetadataCandidateView {
+    source: str,
+    source_ref: str,
+    title: str,
+    subtitle: str,
+    authors: Vec<str>,
+    publish_year: Option<u64>,
+    publishers: Vec<str>,
+    isbn13: Option<str>,
+    cover_id: Option<u64>,
+    cover_url: str,
+}
+
+@derive(std.Json)
+struct MetadataLookupResponse {
+    candidates: Vec<MetadataCandidateView>,
+}
+
+fn metadata_query_pairs(req: http.Request) -> Option<Vec<(str, str)>> {
+    let raw: str = match (try std.text.from_utf8_slice(req.query())) {
+        .Ok(s) => s,
+        .Err(_) => return Option.None,
+    }
+    try {
+        Option.Some(http.parse_query_pairs(raw)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn metadata_error_response(e: sanguine_metadata.MetadataError) -> http.Response {
+    match e {
+        .InvalidIsbn { .. } => problem_response(422u16, "Unprocessable Content", "invalid_isbn", "ISBN-10/ISBN-13 check digit or length is invalid"),
+        .InvalidQuery { detail } => problem_response(422u16, "Unprocessable Content", "invalid_query", detail),
+        .Network { detail } => problem_response(502u16, "Bad Gateway", "provider_unavailable", detail),
+        .Http { status, .. } => {
+            let _ = status
+            problem_response(502u16, "Bad Gateway", "provider_unavailable", "OpenLibrary returned a non-200 response")
+        },
+        .Parse { detail } => problem_response(502u16, "Bad Gateway", "provider_error", detail),
+    }
+}
+
+/// GET /api/v1/metadata/lookup?q=&author=&isbn=&limit= — lookup only; creates nothing.
+pub fn handle_metadata_lookup(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, sanguine_egress.TlsNative, std.mem.Arena } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let pairs: Vec<(str, str)> = match metadata_query_pairs(req) {
+        .Some(p) => p,
+        .None => return error_400("malformed_request", "malformed query string"),
+    }
+    let q: str = "".clone()
+    let author: str = "".clone()
+    let isbn: str = "".clone()
+    let limit: u64 = 5u64
+    for i in 0..pairs.len() {
+        let k = pairs[i].0.clone()
+        let v = pairs[i].1.clone()
+        if k == "q" || k == "title" {
+            q = v.trim().clone()
+        } else if k == "author" {
+            author = v.trim().clone()
+        } else if k == "isbn" {
+            isbn = v.trim().clone()
+        } else if k == "limit" {
+            let t: str = v.trim().clone()
+            let parsed: Option<u64> = try {
+                Option.Some(std.num.parse_u64(t)?)
+            } catch {
+                _ => Option.None,
+            }
+            match parsed {
+                .Some(n) => {
+                    if n == 0u64 { return error_422("limit must be a positive integer") }
+                    limit = if n > 10u64 { 10u64 } else { n }
+                },
+                .None => return error_422("limit must be a positive integer"),
+            }
+        }
+    }
+    if isbn.len() == 0u64 && q.len() == 0u64 && author.len() == 0u64 {
+        return error_422("provide q/title or isbn")
+    }
+    let result: Result<Vec<sanguine_metadata.ProviderCandidate>, sanguine_metadata.MetadataError> = if isbn.len() > 0u64 {
+        sanguine_metadata.lookup_isbn(isbn.clone(), 10_000u32)
+    } else {
+        sanguine_metadata.lookup_search(q.clone(), author.clone(), limit, 10_000u32)
+    }
+    let cands: Vec<sanguine_metadata.ProviderCandidate> = match result {
+        .Ok(v) => v,
+        .Err(e) => return metadata_error_response(e),
+    }
+    let views: Vec<MetadataCandidateView> = Vec.with_capacity<MetadataCandidateView>(cands.len())
+    for i in 0..cands.len() {
+        let c = cands[i]
+        views.push(MetadataCandidateView {
+            source: c.source.clone(),
+            source_ref: c.source_ref.clone(),
+            title: c.title.clone(),
+            subtitle: c.subtitle.clone(),
+            authors: c.authors.clone(),
+            publish_year: c.publish_year.clone(),
+            publishers: c.publishers.clone(),
+            isbn13: c.isbn13.clone(),
+            cover_id: c.cover_id.clone(),
+            cover_url: c.cover_url.clone(),
+        })
+    }
+    http.Response.json(200u16, MetadataLookupResponse { candidates: views })
+}

@@ -25,5 +25,7 @@ All eight spikes are complete and combined: see [M1-spikes.md](M1-spikes.md) for
 | `packages/sync-store` (`sanguine_sync_store`) | [packages/sync-store/RESULTS.md](../../packages/sync-store/RESULTS.md) | **done** — 10 tests incl. snapshot JSON; replay hash parity; file-backed |
 | `packages/web` (`sanguine_web`) | [packages/web/RESULTS.md](../../packages/web/RESULTS.md) | **done** — wasm 887,632 B; 12 VM tests; real-server Firefox smoke OK |
 | `packages/egress` (`sanguine_egress`) | [packages/egress/RESULTS.md](../../packages/egress/RESULTS.md) | **done (Linux x86-64)** — 3/3 tests + 26/26 live TLS checks (local mock + public); Android ABI pending |
+| `packages/metadata` (`sanguine_metadata`) | [packages/metadata/RESULTS.md](../../packages/metadata/RESULTS.md) | **done (OpenLibrary)** — 3/3 tests + 11/11 live lookup checks via `/api/v1/metadata/lookup` |
+| `packages/android` (`sanguine_android`) | [packages/android/RESULTS.md](../../packages/android/RESULTS.md) | **wired + emulator-verified** — 13/13 core tests; APK 1,397,164 B; 56/56 runtime checks against real server (plain HTTP dev, no TLS/Keystore/IME yet) |
 
-Full M2 summary and verified numbers: [M2-product.md](M2-product.md); one-shot check script: `bash scripts/verify-m2.sh` (PASS=13 FAIL=0).
+Full M2 summary and verified numbers: [M2-product.md](M2-product.md); one-shot check script: `bash scripts/verify-m2.sh` (PASS=19 FAIL=0).
