@@ -1,0 +1,528 @@
+/// Minimal HTTP/1.1 over verified TLS: request building, bounded response framing
+/// (Content-Length, chunked, close-delimited) and strict header parsing. No redirects are
+/// followed automatically; callers inspect status and location.
+namespace sanguine_egress
+
+pub const DEFAULT_TIMEOUT_MS: u32 = 10_000u32
+pub const DEFAULT_MAX_RESPONSE: u64 = 16_777_216u64
+
+@derive(Show)
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct HttpsResponse {
+    pub status: u16,
+    pub headers: Vec<HttpHeader>,
+    pub body: Vec<u8>,
+    pub peer: str,
+}
+
+pub struct HttpsOptions {
+    pub timeout_ms: u32,
+    pub ca_file: str,
+    pub max_response_bytes: u64,
+}
+
+pub fn default_options() -> HttpsOptions {
+    HttpsOptions {
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        ca_file: "",
+        max_response_bytes: DEFAULT_MAX_RESPONSE,
+    }
+}
+
+fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity_u8(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        out.push(lc)
+        i += 1u64
+    }
+    std.bytes.to_str(out.view_of()) ?? "".clone()
+}
+
+fn header_name_ok(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 64u64 { return false }
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn header_value_ok(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() > 2048u64 { return false }
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 13u8 || c == 10u8 || c == 0u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn path_ok(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 || b.len() > 8192u64 || b[0] != 47u8 { return false }
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c <= 32u8 || c == 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn method_ok(s: str) -> bool {
+    s == "GET" || s == "POST" || s == "PUT" || s == "PATCH" || s == "DELETE" || s == "HEAD" || s == "OPTIONS"
+}
+
+fn has_body_len(method: str, body_len: u64) -> bool {
+    body_len > 0u64 || method == "POST" || method == "PUT" || method == "PATCH"
+}
+
+fn host_header(host: str, port: u32) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(host.len + 8u64)
+    b.push_str(host)
+    if port != 443u32 {
+        b.push_str(":")
+        b.push_u64(port.to_u64())
+    }
+    b.finish()
+}
+
+/// Builds an HTTP/1.1 request head; rejects CR/LF injection, invalid methods/paths and bad headers.
+pub fn build_request_head(
+    method: str,
+    host: str,
+    port: u32,
+    path: str,
+    headers: [HttpHeader],
+    body_len: u64,
+) -> str fails { EgressError } {
+    if !method_ok(method) { fail EgressError.InvalidRequest { detail: "unsupported HTTP method" } }
+    if host.len == 0u64 || host.len > 253u64 { fail EgressError.InvalidRequest { detail: "invalid host" } }
+    let hb: [u8] = host
+    let hi: u64 = 0u64
+    while hi < hb.len() {
+        let c = hb[hi]
+        if c <= 32u8 || c == 47u8 || c == 58u8 || c == 64u8 || c == 63u8 || c == 35u8 || c == 92u8 || c == 127u8 {
+            fail EgressError.InvalidRequest { detail: "invalid host character" }
+        }
+        hi += 1u64
+    }
+    if port == 0u32 || port > 65535u32 { fail EgressError.InvalidRequest { detail: "invalid port" } }
+    if !path_ok(path) { fail EgressError.InvalidRequest { detail: "invalid request path" } }
+    let b: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    b.push_str(method)
+    b.push_str(" ")
+    b.push_str(path)
+    b.push_str(" HTTP/1.1\r\nHost: ")
+    b.push_str(host_header(host, port))
+    b.push_str("\r\nUser-Agent: Sanguine/")
+    b.push_str(VERSION)
+    b.push_str("\r\nAccept: */*\r\nConnection: close\r\n")
+    let i: u64 = 0u64
+    while i < headers.len() {
+        let h = headers[i]
+        if !header_name_ok(h.name) || !header_value_ok(h.value) {
+            fail EgressError.InvalidRequest { detail: "invalid header name or value" }
+        }
+        let ln = ascii_lower(h.name)
+        if ln == "host" || ln == "content-length" || ln == "connection" || ln == "transfer-encoding" {
+            fail EgressError.InvalidRequest { detail: "reserved header set by client" }
+        }
+        b.push_str(h.name)
+        b.push_str(": ")
+        b.push_str(h.value)
+        b.push_str("\r\n")
+        i += 1u64
+    }
+    if has_body_len(method, body_len) {
+        b.push_str("Content-Length: ")
+        b.push_u64(body_len)
+        b.push_str("\r\n")
+    }
+    b.push_str("\r\n")
+    b.finish()
+}
+
+fn find_crlfcrlf(data: [u8], from: u64) -> u64 {
+    let i = from
+    if data.len() < 4u64 { return 0u64 }
+    let last = data.len() - 4u64
+    while i <= last {
+        if data[i] == 13u8 && data[i+1u64] == 10u8 && data[i+2u64] == 13u8 && data[i+3u64] == 10u8 {
+            return i + 4u64
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+fn parse_decimal(bytes: [u8]) -> i64 {
+    if bytes.len() == 0u64 || bytes.len() > 15u64 { return -1i64 }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c < 48u8 || c > 57u8 { return -1i64 }
+        v = v * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    v.to_i64()
+}
+
+fn parse_size_line(line: [u8], base: u64) -> i64 {
+    let i: u64 = 0u64
+    let v: u64 = 0u64
+    while i < line.len() {
+        let c = line[i]
+        if c == 59u8 || c == 32u8 || c == 9u8 { break }
+        let d: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if base == 16u64 && c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u64()
+        } else if base == 16u64 && c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u64()
+        } else {
+            return -1i64
+        }
+        if v > 9_223_372_036_854_775_807u64 / base { return -1i64 }
+        v = v * base + d
+        if v > 9_223_372_036_854_775_807u64 { return -1i64 }
+        i += 1u64
+    }
+    if i == 0u64 { return -1i64 }
+    v.to_i64()
+}
+
+fn find_crlf(data: [u8], from: u64) -> i64 {
+    let i = from
+    if data.len() < 2u64 { return -1i64 }
+    let last = data.len() - 2u64
+    while i <= last {
+        if data[i] == 13u8 && data[i+1u64] == 10u8 { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+fn find_byte_in(data: [u8], b: u8) -> i64 {
+    let i: u64 = 0u64
+    while i < data.len() {
+        if data[i] == b { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// Returns complete chunked body end offset (including trailers) when syntactically complete,
+/// otherwise -1. Fails ResponseTooLarge if decoded bytes exceed max_bytes.
+fn chunked_complete(raw: [u8], start: u64, max_bytes: u64) -> i64 fails { EgressError } {
+    let pos = start
+    let total: u64 = 0u64
+    loop {
+        if pos > raw.len() { return -1i64 }
+        let le = find_crlf(raw, pos)
+        if le < 0i64 { return -1i64 }
+        let leu = le.to_u64()
+        let size = parse_size_line(raw[pos..leu], 16u64)
+        if size < 0i64 { fail EgressError.HttpProto { detail: "invalid chunk size" } }
+        let su = size.to_u64()
+        pos = leu + 2u64
+        if su == 0u64 {
+            loop {
+                let te = find_crlf(raw, pos)
+                if te < 0i64 { return -1i64 }
+                let teu = te.to_u64()
+                if teu == pos { return (teu + 2u64).to_i64() }
+                pos = teu + 2u64
+            }
+        }
+        if su > max_bytes || total > max_bytes - su {
+            fail EgressError.ResponseTooLarge { limit: max_bytes }
+        }
+        if raw.len() < pos + su + 2u64 { return -1i64 }
+        let end = pos + su
+        if raw[end] != 13u8 || raw[end+1u64] != 10u8 {
+            fail EgressError.HttpProto { detail: "chunk missing CRLF" }
+        }
+        total += su
+        pos = end + 2u64
+    }
+}
+
+fn decode_chunked(raw: [u8], start: u64, max_bytes: u64) -> Vec<u8> fails { EgressError } {
+    let end_total = chunked_complete(raw, start, max_bytes)?
+    if end_total < 0i64 { fail EgressError.HttpProto { detail: "incomplete chunked body" } }
+    let out: Vec<u8> = Vec.with_capacity_u8(4096u64)
+    let pos = start
+    loop {
+        let le = find_crlf(raw, pos)
+        if le < 0i64 { fail EgressError.HttpProto { detail: "invalid chunk framing" } }
+        let leu = le.to_u64()
+        let size = parse_size_line(raw[pos..leu], 16u64)
+        if size < 0i64 { fail EgressError.HttpProto { detail: "invalid chunk size" } }
+        let su = size.to_u64()
+        pos = leu + 2u64
+        if su == 0u64 { break }
+        let end = pos + su
+        if end + 2u64 > raw.len() { fail EgressError.HttpProto { detail: "truncated chunk" } }
+        out.push_bytes(raw[pos..end])
+        pos = end + 2u64
+    }
+    out
+}
+
+fn has_header(headers: [HttpHeader], want: str) -> bool {
+    let i: u64 = 0u64
+    while i < headers.len() {
+        if headers[i].name == want { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn header_contains(headers: [HttpHeader], want: str, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < headers.len() {
+        if headers[i].name == want && headers[i].value.contains(needle) { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn check_content_length(headers: [HttpHeader], max_bytes: u64) -> i64 fails { EgressError } {
+    let i: u64 = 0u64
+    let found: i64 = -1i64
+    while i < headers.len() {
+        let h = headers[i]
+        if h.name == "content-length" {
+            let v = parse_size_line(h.value, 10u64)
+            if v < 0i64 { fail EgressError.HttpProto { detail: "invalid Content-Length" } }
+            if found >= 0i64 && found != v { fail EgressError.HttpProto { detail: "conflicting Content-Length" } }
+            found = v
+        }
+        i += 1u64
+    }
+    if found > max_bytes.to_i64() { fail EgressError.ResponseTooLarge { limit: max_bytes } }
+    found
+}
+
+fn parse_head_bytes(head: [u8]) -> (u16, Vec<HttpHeader>) fails { EgressError } {
+    let status_line_end = find_crlf(head, 0u64)
+    if status_line_end < 0i64 { fail EgressError.HttpProto { detail: "missing status line" } }
+    let sle = status_line_end.to_u64()
+    let status_line = std.bytes.to_str(head[0..sle]) ?? { fail EgressError.HttpProto { detail: "non-UTF-8 status line" } }
+    let sb: [u8] = status_line
+    if sb.len() < 12u64 { fail EgressError.HttpProto { detail: "short status line" } }
+    if !(sb[0] == 72u8 && sb[1] == 84u8 && sb[2] == 84u8 && sb[3] == 80u8 && sb[4] == 47u8 && sb[5] == 49u8 && sb[6] == 46u8) {
+        fail EgressError.HttpProto { detail: "unsupported HTTP version" }
+    }
+    if sb[8] != 32u8 { fail EgressError.HttpProto { detail: "malformed status line" } }
+    let code = parse_size_line(head[9u64..12u64], 10u64)
+    if code < 100i64 || code > 599i64 { fail EgressError.HttpProto { detail: "invalid status code" } }
+    if sb.len > 12u64 && sb[12] != 32u8 { fail EgressError.HttpProto { detail: "malformed status line" } }
+    let headers: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    let pos = sle + 2u64
+    while pos < head.len() {
+        let le = find_crlf(head, pos)
+        if le < 0i64 { fail EgressError.HttpProto { detail: "malformed header line" } }
+        let leu = le.to_u64()
+        if leu == pos {
+            pos = leu + 2u64
+            continue
+        }
+        let line = head[pos..leu]
+        let colon_i = find_byte_in(line, 58u8)
+        if colon_i <= 0i64 { fail EgressError.HttpProto { detail: "header missing colon" } }
+        let colon = colon_i.to_u64()
+        let raw_name = std.bytes.to_str(line[0..colon]) ?? { fail EgressError.HttpProto { detail: "non-UTF-8 header name" } }
+        let name = ascii_lower(raw_name)
+        if !header_name_ok(name) { fail EgressError.HttpProto { detail: "invalid header name" } }
+        let raw_val = std.bytes.to_str(line[colon + 1u64..line.len()]) ?? { fail EgressError.HttpProto { detail: "non-UTF-8 header value" } }
+        let vb: [u8] = raw_val
+        let trimmed = std.bytes.trim_ascii(vb)
+        let value = std.bytes.to_str(trimmed) ?? "".clone()
+        if !header_value_ok(value) { fail EgressError.HttpProto { detail: "invalid header value" } }
+        headers.push(HttpHeader { name: name, value: value })
+        pos = leu + 2u64
+    }
+    (code.to_u16(), headers)
+}
+
+fn status_has_no_body(status: u16) -> bool {
+    (status >= 100u16 && status < 200u16) || status == 204u16 || status == 304u16
+}
+
+/// Parses a complete raw HTTP response (headers + full wire body). method controls HEAD
+/// framing. Exposed for unit tests and buffered callers.
+pub fn parse_http_response(raw: [u8], method: str, max_bytes: u64) -> HttpsResponse fails { EgressError } {
+    let hdr_end = find_crlfcrlf(raw, 0u64)
+    if hdr_end == 0u64 || hdr_end > MAX_HEADER_BYTES { fail EgressError.HttpProto { detail: "missing or oversized headers" } }
+    let (status, headers) = parse_head_bytes(raw[0..hdr_end - 2u64])?
+    let body_start = hdr_end
+    let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
+    if method == "HEAD" || status_has_no_body(status) {
+        return HttpsResponse { status: status, headers: headers, body: empty, peer: "".clone() }
+    }
+    if header_contains(headers.view_of(), "transfer-encoding", "chunked") {
+        let body = decode_chunked(raw, body_start, max_bytes)?
+        return HttpsResponse { status: status, headers: headers, body: body, peer: "".clone() }
+    }
+    if has_header(headers.view_of(), "transfer-encoding") {
+        fail EgressError.HttpProto { detail: "unsupported Transfer-Encoding" }
+    }
+    let cl = check_content_length(headers.view_of(), max_bytes)?
+    if cl >= 0i64 {
+        let want = cl.to_u64()
+        if raw.len() < body_start + want { fail EgressError.HttpProto { detail: "truncated Content-Length body" } }
+        let body: Vec<u8> = Vec.with_capacity_u8(want)
+        body.push_bytes(raw[body_start..body_start + want])
+        return HttpsResponse { status: status, headers: headers, body: body, peer: "".clone() }
+    }
+    let rem = raw.len() - body_start
+    if rem > max_bytes { fail EgressError.ResponseTooLarge { limit: max_bytes } }
+    let body: Vec<u8> = Vec.with_capacity_u8(rem)
+    body.push_bytes(raw[body_start..raw.len()])
+    HttpsResponse { status: status, headers: headers, body: body, peer: "".clone() }
+}
+
+pub fn header_value(resp: HttpsResponse, name: str) -> Option<str> {
+    let want = ascii_lower(name)
+    let i: u64 = 0u64
+    while i < resp.headers.len() {
+        let h = resp.headers[i]
+        if h.name == want {
+            return .Some(h.value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Performs one HTTPS request over a freshly verified TLS connection. Never falls back to
+/// plaintext; caller supplies explicit limits and optional CA bundle.
+pub fn https_request(
+    method: str,
+    host: str,
+    port: u32,
+    path: str,
+    headers: [HttpHeader],
+    body: [u8],
+    opts: HttpsOptions,
+) -> HttpsResponse needs { TlsNative, std.mem.Arena } fails { EgressError } {
+    let use_body = has_body_len(method, body.len())
+    let send_len: u64 = if use_body { body.len() } else { 0u64 }
+    let head = build_request_head(method, host, port, path, headers, send_len)?
+    let head_bytes: [u8] = head
+    let stream = connect(host, port, opts.timeout_ms, opts.ca_file.clone())?
+    let raw: Vec<u8> = Vec.with_capacity_u8(4096u64)
+    let hdr_end: u64 = 0u64
+    let parsed_hdr: bool = false
+    let status: u16 = 0u16
+    let resp_headers: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    let content_len: i64 = -1i64
+    let chunked: bool = false
+    let complete: bool = false
+    let eof: bool = false
+    let hard_cap: u64 = opts.max_response_bytes + MAX_HEADER_BYTES + 65_536u64
+    let rbuf: Vec<u8> = Vec.filled(READ_CHUNK, 0u8)
+    let out: HttpsResponse = try {
+        write_all(stream, head_bytes)?
+        if send_len > 0u64 { write_all(stream, body)? }
+        while !complete && !eof {
+            let n = read_some(stream, mut rbuf.slice_mut(0u64, READ_CHUNK))?
+            if n == 0i64 {
+                eof = true
+                break
+            }
+            raw.push_bytes(rbuf.view_of()[0..n.to_u64()])
+            if raw.len() > hard_cap {
+                fail EgressError.ResponseTooLarge { limit: opts.max_response_bytes }
+            }
+            if !parsed_hdr {
+                let he = find_crlfcrlf(raw.view_of(), 0u64)
+                if he > 0u64 {
+                    if he > MAX_HEADER_BYTES { fail EgressError.HttpProto { detail: "response headers too large" } }
+                    let parsed = parse_head_bytes(raw.view_of()[0..he - 2u64])?
+                    status = parsed.0
+                    resp_headers = parsed.1
+                    hdr_end = he
+                    parsed_hdr = true
+                    if !(method == "HEAD" || status_has_no_body(status)) {
+                        chunked = header_contains(resp_headers.view_of(), "transfer-encoding", "chunked")
+                        if has_header(resp_headers.view_of(), "transfer-encoding") && !chunked {
+                            fail EgressError.HttpProto { detail: "unsupported Transfer-Encoding" }
+                        }
+                        if chunked {
+                            content_len = -1i64
+                        } else {
+                            content_len = check_content_length(resp_headers.view_of(), opts.max_response_bytes)?
+                        }
+                    }
+                }
+            }
+            if parsed_hdr {
+                if method == "HEAD" || status_has_no_body(status) {
+                    complete = true
+                } else if chunked {
+                    if chunked_complete(raw.view_of(), hdr_end, opts.max_response_bytes)? >= 0i64 { complete = true }
+                } else if content_len >= 0i64 {
+                    if raw.len() >= hdr_end + content_len.to_u64() { complete = true }
+                }
+            }
+        }
+        if !parsed_hdr { fail EgressError.HttpProto { detail: "incomplete response headers" } }
+        let raw_view: [u8] = raw.view_of()
+        let out_body: Vec<u8> = Vec.with_capacity_u8(0u64)
+        if method == "HEAD" || status_has_no_body(status) {
+            // no body
+        } else if chunked {
+            out_body = decode_chunked(raw_view, hdr_end, opts.max_response_bytes)?
+        } else if content_len >= 0i64 {
+            let want = content_len.to_u64()
+            if raw.len() < hdr_end + want { fail EgressError.HttpProto { detail: "truncated Content-Length body" } }
+            out_body = Vec.with_capacity_u8(want)
+            out_body.push_bytes(raw_view[hdr_end..hdr_end + want])
+        } else {
+            let rem = raw.len() - hdr_end
+            if rem > opts.max_response_bytes { fail EgressError.ResponseTooLarge { limit: opts.max_response_bytes } }
+            out_body = Vec.with_capacity_u8(rem)
+            out_body.push_bytes(raw_view[hdr_end..raw.len()])
+        }
+        HttpsResponse { status: status, headers: resp_headers, body: out_body, peer: stream.peer.clone() }
+    } catch {
+        e => {
+            close(mut stream)
+            fail e
+        }
+    }
+    close(mut stream)
+    out
+}
+
+pub fn get(host: str, path: str, opts: HttpsOptions) -> HttpsResponse needs { TlsNative, std.mem.Arena } fails { EgressError } {
+    let no_headers: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
+    https_request("GET", host, 443u32, path, no_headers.view_of(), empty.view_of(), opts)?
+}
+
+pub fn post_json(host: str, path: str, body: str, opts: HttpsOptions) -> HttpsResponse needs { TlsNative, std.mem.Arena } fails { EgressError } {
+    let headers: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    headers.push(HttpHeader { name: "Content-Type".clone(), value: "application/json".clone() })
+    headers.push(HttpHeader { name: "Accept".clone(), value: "application/json".clone() })
+    let b: [u8] = body
+    https_request("POST", host, 443u32, path, headers.view_of(), b, opts)?
+}

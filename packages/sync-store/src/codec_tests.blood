@@ -1,0 +1,476 @@
+namespace sanguine_sync_store
+
+const T0: u64 = 1_700_000_000_000u64
+const DEV0: str = "019b5c30-1111-7000-8000-000000000001"
+
+fn rt(op: spike_sync.Op) {
+    let json = encode_op(op)
+    let dec = match decode_op(json) {
+        .Ok(x) => x,
+        .Err(e) => {
+            let _ = e.code
+            assert false
+            return
+        },
+    }
+    assert dec.op_id == op.op_id
+    assert dec.device_id == op.device_id
+    assert dec.hlc == op.hlc
+    assert dec.base_seq == op.base_seq
+    assert dec.type_name() == op.type_name()
+    assert spike_sync.op_fingerprint(dec) == spike_sync.op_fingerprint(op)
+    assert encode_op(dec) == json
+    // Full encoding also survives wrapped in a push request body.
+    let body = "{\"device_id\":\"${DEV0}\",\"log_epoch\":\"epoch-1\",\"ops\":[${json}]}"
+    let req = match decode_ops_body(body) {
+        .Ok(x) => x,
+        .Err(e) => {
+            let _ = e.code
+            assert false
+            return
+        },
+    }
+    assert req.ops.len() == 1u64
+    assert spike_sync.op_fingerprint(req.ops[0]) == spike_sync.op_fingerprint(op)
+}
+
+fn mk_op(op_id: str, base_seq: u64, body: spike_sync.OpBody) -> spike_sync.Op {
+    spike_sync.Op {
+        op_id: op_id.clone(),
+        device_id: DEV0.clone(),
+        hlc: spike_sync.format_hlc(T0 + 10u64, 0u64, DEV0),
+        base_seq: base_seq,
+        body: body.clone(),
+    }
+}
+
+test "codec roundtrip all eleven op types" {
+    let r1 = spike_sync.Range { start: 0u64, end: 20u64 }
+    let r2 = spike_sync.Range { start: 40u64, end: 60u64 }
+
+    rt(mk_op("op-pos-fixed", 0u64, .PositionUpdate(spike_sync.PositionUpdate {
+        asset_id: "asset-a",
+        locator: spike_sync.Locator { kind: "fixed_pages", page: 42u64, global_offset: 41u64, progression_milli: 128u64 },
+        reason: "page_turn",
+        progression: 128u64,
+        total_progression: 320u64,
+    })))
+    rt(mk_op("op-pos-epub", 3u64, .PositionUpdate(spike_sync.PositionUpdate {
+        asset_id: "asset-b",
+        locator: spike_sync.Locator { kind: "epub_flow", page: 1u64, global_offset: 61120u64, progression_milli: 337u64 },
+        reason: "jump",
+    })))
+
+    rt(mk_op("op-ev", 1u64, .ReadEvidence(spike_sync.ReadEvidence {
+        asset_id: "asset-a",
+        ranges: [r1, r2],
+        source: "page_view",
+        session_id: "sess-1",
+        layout_fingerprint: "layout-a",
+    })))
+    let empty_ev_ranges: Vec<spike_sync.Range> = []
+    rt(mk_op("op-ev-min", 1u64, .ReadEvidence(spike_sync.ReadEvidence {
+        asset_id: "asset-a",
+        ranges: [r1],
+        source: "manual",
+        session_id: "",
+        layout_fingerprint: "",
+    })))
+
+    rt(mk_op("op-mask", 2u64, .ReadMask(spike_sync.ReadMask {
+        asset_id: "asset-a",
+        ranges: [r1],
+        whole: false,
+        kind: "unread",
+    })))
+    rt(mk_op("op-mask-whole", 2u64, .ReadMask(spike_sync.ReadMask {
+        asset_id: "asset-a",
+        ranges: [],
+        whole: true,
+        kind: "reset",
+    })))
+
+    rt(mk_op("op-ann-create", 4u64, .AnnotationCreate(spike_sync.AnnotationCreate {
+        annotation_id: "ann-1",
+        asset_id: "asset-b",
+        kind: "highlight",
+        anchor: "{\"href\":\"ch05.xhtml\",\"spine\":4}",
+        range: .Some(spike_sync.Range { start: 10u64, end: 25u64 }),
+        quote: "café \"quoted\" \n line",
+        note: "笔记 — ünïcode ✓",
+        style: "yellow",
+        chapter_title: "Chapter 5 — 日本語",
+        conflict_of: "",
+    })))
+    rt(mk_op("op-ann-create-norange", 4u64, .AnnotationCreate(spike_sync.AnnotationCreate {
+        annotation_id: "ann-2",
+        asset_id: "asset-b",
+        kind: "bookmark",
+        anchor: "{\"kind\":\"loc\"}",
+        range: .None,
+        quote: "",
+        note: "",
+        style: "",
+        chapter_title: "",
+        conflict_of: "ann-1",
+    })))
+
+    rt(mk_op("op-ann-patch-all", 5u64, .AnnotationPatch(spike_sync.AnnotationPatch {
+        annotation_id: "ann-1",
+        fields: spike_sync.AnnotationPatchFields {
+            note: .Some("updated note"),
+            style: .Some("blue"),
+            anchor: .Some("anchor-2"),
+            quote: .Some("new quote"),
+            range: .Some(spike_sync.Range { start: 5u64, end: 9u64 }),
+            chapter_title: .Some("Ch 6"),
+        },
+        base_seq: 7u64,
+    })))
+    rt(mk_op("op-ann-patch-some", 5u64, .AnnotationPatch(spike_sync.AnnotationPatch {
+        annotation_id: "ann-1",
+        fields: spike_sync.AnnotationPatchFields { note: .Some("only note") },
+        base_seq: 0u64,
+    })))
+
+    rt(mk_op("op-ann-delete", 6u64, .AnnotationDelete(spike_sync.AnnotationDelete {
+        annotation_id: "ann-1",
+        base_seq: 12u64,
+    })))
+
+    rt(mk_op("op-reading", 7u64, .ReadingStatePatch(spike_sync.ReadingStatePatch {
+        asset_id: "asset-a",
+        fields: spike_sync.ReadingPatchFields {
+            status: .Some("finished"),
+            rating: .Some(5u64),
+            notes: .Some("great"),
+            started_at: .Some(T0),
+            finished_at: .Some(T0 + 1000u64),
+            physical_page: .Some(300u64),
+        },
+    })))
+    rt(mk_op("op-reading-min", 7u64, .ReadingStatePatch(spike_sync.ReadingStatePatch {
+        asset_id: "asset-a",
+        fields: spike_sync.ReadingPatchFields {},
+    })))
+
+    rt(mk_op("op-col-up", 8u64, .CollectionUpsert(spike_sync.CollectionUpsert {
+        collection_id: "col-1",
+        name: .Some("Favorites"),
+        description: .Some("desc"),
+        sort_order: .Some(3u64),
+    })))
+    rt(mk_op("op-col-up-min", 8u64, .CollectionUpsert(spike_sync.CollectionUpsert {
+        collection_id: "col-2",
+        name: .None,
+        description: .None,
+        sort_order: .None,
+    })))
+
+    rt(mk_op("op-col-del", 9u64, .CollectionDelete(spike_sync.CollectionDelete {
+        collection_id: "col-1",
+    })))
+
+    rt(mk_op("op-col-item", 10u64, .CollectionItemSet(spike_sync.CollectionItemSet {
+        collection_id: "col-1",
+        work_id: "work-9",
+        present: true,
+        position: .Some(12u64),
+    })))
+    rt(mk_op("op-col-item-rm", 10u64, .CollectionItemSet(spike_sync.CollectionItemSet {
+        collection_id: "col-1",
+        work_id: "work-9",
+        present: false,
+        position: .None,
+    })))
+
+    rt(mk_op("op-session", 11u64, .SessionRecord(spike_sync.SessionRecord {
+        session_id: "sess-abc",
+        asset_id: "asset-a",
+        started_at: T0,
+        ended_at: T0 + 5000u64,
+        active_ms: 4000u64,
+        units_seen: 17u64,
+        layout_fingerprint: "fp-1",
+        start_tz_offset_minutes: -300i64,
+        end_tz_offset_minutes: 120i64,
+    })))
+    let _ = empty_ev_ranges
+}
+
+test "codec decodes representative API body and inherits device id" {
+    let body = """
+{
+  "device_id": "019b5c30-1111-7000-8000-000000000001",
+  "log_epoch": "8f1c2d9e-6a4b-4f0e-9f3d-2c1b0a998877",
+  "ops": [
+    {
+      "op_id": "019b5c31-2222-7000-8000-000000000010",
+      "type": "position.update",
+      "asset_id": "019b5c2a-3333-7000-8000-000000000020",
+      "hlc": "1797932400123-0000-019b5c30",
+      "base_seq": 412,
+      "payload": {
+        "locator": { "v": 1, "kind": "epub_flow", "href": "OEBPS/ch05.xhtml", "spine_index": 4, "local_offset": 2140, "global_offset": 61120, "progression": 0.337 },
+        "reason": "page_turn"
+      }
+    },
+    {
+      "op_id": "019b5c31-2222-7000-8000-000000000011",
+      "type": "read.evidence",
+      "asset_id": "019b5c2a-3333-7000-8000-000000000020",
+      "hlc": "1797932400450-0000-019b5c30",
+      "base_seq": 412,
+      "payload": { "ranges": [[61120, 62810]], "source": "page_view", "session_id": "019b5c31-3333-7000-8000-000000000030", "layout_fingerprint": "a17c9e2b" }
+    },
+    {
+      "op_id": "op-ann-patch-1",
+      "device_id": "019b5c30-1111-7000-8000-000000000001",
+      "type": "annotation.patch",
+      "annotation_id": "ann-1",
+      "hlc": "1797932400500-0000-019b5c30",
+      "base_seq": 412,
+      "payload": { "fields": { "note": "hello", "style": "green" }, "base_seq": 411 }
+    },
+    {
+      "op_id": "op-ann-del-1",
+      "type": "annotation.delete",
+      "hlc": "1797932400600-0000-019b5c30",
+      "base_seq": 412,
+      "payload": { "annotation_id": "ann-1" }
+    }
+  ]
+}
+"""
+    let req = decode_ops_body(body)?
+    assert req.device_id == "019b5c30-1111-7000-8000-000000000001"
+    assert req.log_epoch == "8f1c2d9e-6a4b-4f0e-9f3d-2c1b0a998877"
+    assert req.ops.len() == 4u64
+    assert req.ops[0].device_id == req.device_id
+    assert req.ops[0].base_seq == 412u64
+    match req.ops[0].body {
+        .PositionUpdate(p) => {
+            assert p.asset_id == "019b5c2a-3333-7000-8000-000000000020"
+            assert p.locator.kind == "epub_flow"
+            assert p.locator.global_offset == 61120u64
+            assert p.locator.progression_milli == 337u64
+            assert p.reason == "page_turn"
+        },
+        _ => assert false,
+    }
+    match req.ops[1].body {
+        .ReadEvidence(p) => {
+            assert p.asset_id == "019b5c2a-3333-7000-8000-000000000020"
+            assert p.ranges.len() == 1u64 && p.ranges[0].start == 61120u64 && p.ranges[0].end == 62810u64
+            assert p.source == "page_view"
+            assert p.session_id == "019b5c31-3333-7000-8000-000000000030"
+        },
+        _ => assert false,
+    }
+    match req.ops[2].body {
+        .AnnotationPatch(p) => {
+            assert p.annotation_id == "ann-1"
+            assert p.fields.note == .Some("hello")
+            assert p.fields.style == .Some("green")
+            assert p.base_seq == 411u64
+        },
+        _ => assert false,
+    }
+    assert req.ops[2].base_seq == 412u64
+    match req.ops[3].body {
+        .AnnotationDelete(p) => {
+            assert p.annotation_id == "ann-1"
+            assert p.base_seq == 412u64
+        },
+        _ => assert false,
+    }
+}
+
+fn body_with_op(op_json: str) -> str {
+    "{\"device_id\":\"${DEV0}\",\"log_epoch\":\"e1\",\"ops\":[${op_json}]}"
+}
+
+fn err_code(json: str) -> str {
+    let r = decode_ops_body(json)
+    match r {
+        .Err(e) => e.code,
+        .Ok(_) => "",
+    }
+}
+
+test "codec rejects malformed JSON, unknown fields, bad types and invalid ranges" {
+    assert err_code("{not json") == "malformed_json"
+    assert err_code("[]") == "invalid_type"
+    assert err_code("{\"device_id\":\"${DEV0}\",\"log_epoch\":\"e\",\"ops\":[],\"extra\":1}") == "unknown_field"
+    assert err_code("{\"log_epoch\":\"e\",\"ops\":[]}") == "missing_field"
+    assert err_code("{\"device_id\":\"\",\"log_epoch\":\"e\",\"ops\":[]}") == "invalid_value"
+    assert err_code("{\"device_id\":\"${DEV0}\",\"log_epoch\":\"e\",\"ops\":{}}") == "invalid_type"
+
+    // unknown op type and missing payload/hlc/op_id
+    assert err_code(body_with_op("{\"op_id\":\"o1\",\"type\":\"bogus.type\",\"hlc\":\"1-0000-00000000\",\"payload\":{}}")) == "unknown_op_type"
+    assert err_code(body_with_op("{\"type\":\"annotation.delete\",\"hlc\":\"1-0000-00000000\",\"payload\":{\"annotation_id\":\"a\"}}")) == "missing_field"
+    assert err_code(body_with_op("{\"op_id\":\"o1\",\"type\":\"annotation.delete\",\"payload\":{\"annotation_id\":\"a\"}}")) == "missing_field"
+    assert err_code(body_with_op("{\"op_id\":\"o1\",\"type\":\"annotation.delete\",\"hlc\":\"1-0000-00000000\"}")) == "missing_field"
+
+    // payload unknown field / missing field / wrong type
+    assert err_code(body_with_op("{\"op_id\":\"o1\",\"type\":\"read.evidence\",\"hlc\":\"1-0000-00000000\",\"payload\":{\"asset_id\":\"a\",\"ranges\":[[0,1]],\"source\":\"manual\",\"typo\":1}}")) == "unknown_field"
+    assert err_code(body_with_op("{\"op_id\":\"o1\",\"type\":\"read.evidence\",\"hlc\":\"1-0000-00000000\",\"payload\":{\"asset_id\":\"a\",\"source\":\"manual\"}}")) == "missing_field"
+    assert err_code(body_with_op("{\"op_id\":\"o1\",\"type\":\"read.evidence\",\"hlc\":\"1-0000-00000000\",\"payload\":{\"asset_id\":\"a\",\"ranges\":\"bad\",\"source\":\"manual\"}}")) == "invalid_type"
+    assert err_code(body_with_op("{\"op_id\":\"o1\",\"type\":\"read.mask\",\"hlc\":\"1-0000-00000000\",\"payload\":{\"asset_id\":\"a\",\"kind\":\"unread\"}}")) == "invalid_range"
+    assert err_code(body_with_op("{\"op_id\":\"o1\",\"type\":\"reading_state.patch\",\"hlc\":\"1-0000-00000000\",\"payload\":{\"asset_id\":\"a\",\"fields\":{\"rating\":\"five\"}}}")) == "invalid_type"
+
+    // ranges: empty, reversed, zero length, >2 elements, negative, float
+    assert err_code(body_with_op("{\"op_id\":\"o1\",\"type\":\"read.evidence\",\"hlc\":\"1-0000-00000000\",\"payload\":{\"asset_id\":\"a\",\"ranges\":[],\"source\":\"manual\"}}")) == "invalid_range"
+    assert err_code(body_with_op("{\"op_id\":\"o1\",\"type\":\"read.evidence\",\"hlc\":\"1-0000-00000000\",\"payload\":{\"asset_id\":\"a\",\"ranges\":[[5,5]],\"source\":\"manual\"}}")) == "invalid_range"
+    assert err_code(body_with_op("{\"op_id\":\"o1\",\"type\":\"read.evidence\",\"hlc\":\"1-0000-00000000\",\"payload\":{\"asset_id\":\"a\",\"ranges\":[[8,3]],\"source\":\"manual\"}}")) == "invalid_range"
+    assert err_code(body_with_op("{\"op_id\":\"o1\",\"type\":\"read.evidence\",\"hlc\":\"1-0000-00000000\",\"payload\":{\"asset_id\":\"a\",\"ranges\":[[0,1,2]],\"source\":\"manual\"}}")) == "invalid_range"
+    assert err_code(body_with_op("{\"op_id\":\"o1\",\"type\":\"read.evidence\",\"hlc\":\"1-0000-00000000\",\"payload\":{\"asset_id\":\"a\",\"ranges\":[[-1,2]],\"source\":\"manual\"}}")) == "invalid_number"
+    assert err_code(body_with_op("{\"op_id\":\"o1\",\"type\":\"read.evidence\",\"hlc\":\"1-0000-00000000\",\"payload\":{\"asset_id\":\"a\",\"ranges\":[[1.5,2]],\"source\":\"manual\"}}")) == "invalid_number"
+    assert err_code("{bad") == "malformed_json"
+}
+
+test "codec handles unicode and optional locator hints" {
+    let op = mk_op("op-unicode", 0u64, .AnnotationCreate(spike_sync.AnnotationCreate {
+        annotation_id: "ann-ü",
+        asset_id: "asset-a",
+        kind: "note",
+        anchor: "{\"text\":\"日本語\"}",
+        range: .None,
+        quote: "« citation » 😀",
+        note: "line1\nline2\ttab \"quotes\" \\ slash",
+        style: "pink",
+        chapter_title: "第1章",
+        conflict_of: "",
+    }))
+    let json = encode_op(op)
+    let dec = decode_op(json)?
+    assert spike_sync.op_fingerprint(dec) == spike_sync.op_fingerprint(op)
+    assert json.contains("日本語")
+    let json2 = "{\"device_id\":\"${DEV0}\",\"log_epoch\":\"e\",\"ops\":[{\"op_id\":\"o1\",\"type\":\"position.update\",\"hlc\":\"1-0000-00000000\",\"payload\":{\"asset_id\":\"a\",\"locator\":{\"kind\":\"fixed_pages\",\"page\":7,\"excerpt\":\"hi\",\"zoom\":1.5},\"reason\":\"open\"}}]}"
+    let req = decode_ops_body(json2)?
+    match req.ops[0].body {
+        .PositionUpdate(p) => {
+            assert p.locator.page == 7u64
+            assert p.locator.global_offset == 0u64
+            assert p.locator.progression_milli == 0u64
+            assert p.progression == 0u64 && p.total_progression == 0u64
+        },
+        _ => assert false,
+    }
+}
+
+test "codec encodes push, pull and stored op responses" {
+    let r = spike_sync.Range { start: 1u64, end: 3u64 }
+    let op = mk_op("op-1", 2u64, .ReadEvidence(spike_sync.ReadEvidence {
+        asset_id: "asset-a", ranges: [r], source: "page_view", session_id: "", layout_fingerprint: "",
+    }))
+    let stored = spike_sync.StoredOp {
+        seq: 4u64,
+        op: op.clone(),
+        fingerprint: spike_sync.op_fingerprint(op),
+        server_received_at_ms: 1_700_000_000_500u64,
+    }
+    let rec_json = encode_op_record(stored)
+    let rv = std.json.Value.parse(rec_json)?
+    assert rv.get("seq")?.as_u64() == .Some(4u64)
+    assert rv.get("device_id")?.as_str() == .Some(DEV0)
+    assert rv.get("type")?.as_str() == .Some("read.evidence")
+    assert rv.get("server_received_at")?.as_str() == .Some("2023-11-14T22:13:20.500Z")
+    assert rv.get("payload")?.get("ranges")?.kind() is .Array
+    assert encode_stored_op(stored) == rec_json
+
+    // decode stored row full-op wrapper
+    let row = SyncOpRow {
+        seq: 4u64,
+        op_id: "op-1",
+        op_type: "read.evidence",
+        device_id: "",
+        hlc: op.hlc.clone(),
+        base_seq: 2u64,
+        payload_json: encode_op(op),
+        server_received_at_ms: 1_700_000_000_500u64,
+    }
+    let dec = decode_stored_row(row)?
+    assert dec.seq == 4u64
+    assert spike_sync.op_fingerprint(dec.op) == spike_sync.op_fingerprint(op)
+    // row mismatch detected
+    let badrow = SyncOpRow {
+        seq: 4u64, op_id: "other", op_type: "read.evidence", device_id: "",
+        hlc: op.hlc.clone(), base_seq: 2u64, payload_json: encode_op(op),
+        server_received_at_ms: 1_700_000_000_500u64,
+    }
+    let bad = decode_stored_row(badrow)
+    assert bad.is_err()
+    match bad { .Err(e) => assert e.code == "row_mismatch", .Ok(_) => assert false }
+
+    let resp = spike_sync.PushResponse {
+        status: 200u64,
+        error_code: "",
+        accepted: [spike_sync.AcceptedOp { op_id: "op-1", seq: 4u64 }],
+        duplicates: [spike_sync.AcceptedOp { op_id: "op-0", seq: 3u64 }],
+        rejected: [spike_sync.RejectedOp { op_id: "op-bad", code: "range_out_of_bounds", retryable: false, detail: "asset-a" }],
+        conflict_copies: [spike_sync.ConflictCopy { op_id: "op-patch", annotation_id: "conflict-9", conflict_of: "ann-1" }],
+        server_seq: 4u64,
+        server_hlc: "1797932400500-0000-00000000",
+        server_time_ms: 1_700_000_000_500u64,
+        log_epoch: "epoch-1",
+        max_ops: 500u64,
+    }
+    let push_json = encode_push_response(resp)
+    let pv = std.json.Value.parse(push_json)?
+    assert pv.get("accepted")?.at(0)?.get("seq")?.as_u64() == .Some(4u64)
+    assert pv.get("duplicates")?.at(0)?.get("op_id")?.as_str() == .Some("op-0")
+    assert pv.get("rejected")?.at(0)?.get("retryable")?.as_bool() == .Some(false)
+    assert pv.get("rejected")?.at(0)?.get("detail")?.as_str() == .Some("asset-a")
+    assert pv.get("conflict_copies")?.at(0)?.get("annotation_id")?.as_str() == .Some("conflict-9")
+    assert pv.get("server_seq")?.as_u64() == .Some(4u64)
+    assert pv.get("server_time")?.as_str() == .Some("2023-11-14T22:13:20.500Z")
+    assert pv.get("log_epoch")?.as_str() == .Some("epoch-1")
+
+    let err_resp = spike_sync.PushResponse {
+        status: 409u64, error_code: "epoch_mismatch", server_seq: 4u64,
+        server_hlc: "1797932400500-0000-00000000", server_time_ms: 1_700_000_000_500u64,
+        log_epoch: "epoch-2", max_ops: 500u64,
+    }
+    let ev = std.json.Value.parse(encode_push_response(err_resp))?
+    assert ev.get("status")?.as_u64() == .Some(409u64)
+    assert ev.get("code")?.as_str() == .Some("epoch_mismatch")
+    assert ev.get("error_code")?.as_str() == .Some("epoch_mismatch")
+    assert ev.get("log_epoch")?.as_str() == .Some("epoch-2")
+
+    let pull = spike_sync.PullResponse {
+        status: 200u64,
+        error_code: "",
+        ops: [stored.clone()],
+        next_cursor: 4u64,
+        has_more: true,
+        min_retained_seq: 1u64,
+        log_epoch: "epoch-1",
+        server_hlc: "1797932400500-0000-00000000",
+        server_time_ms: 1_700_000_000_500u64,
+        snapshot_seq: 0u64,
+    }
+    let pullv = std.json.Value.parse(encode_pull_response(pull))?
+    assert pullv.get("ops")?.at(0)?.get("seq")?.as_u64() == .Some(4u64)
+    assert pullv.get("ops")?.at(0)?.get("device_id")?.as_str() == .Some(DEV0)
+    assert pullv.get("ops")?.at(0)?.get("server_received_at")?.as_str() == .Some("2023-11-14T22:13:20.500Z")
+    assert pullv.get("next_cursor")?.as_u64() == .Some(4u64)
+    assert pullv.get("has_more")?.as_bool() == .Some(true)
+    assert pullv.get("snapshot_seq")?.as_u64() == .Some(0u64)
+    assert pullv.get("server_time")?.as_str() == .Some("2023-11-14T22:13:20.500Z")
+
+    let pull410 = spike_sync.PullResponse {
+        status: 410u64, error_code: "cursor_expired", next_cursor: 1u64,
+        min_retained_seq: 6u64, log_epoch: "epoch-1", snapshot_seq: 5u64,
+        server_hlc: "1797932400500-0000-00000000", server_time_ms: 1_700_000_000_500u64,
+    }
+    let p410 = std.json.Value.parse(encode_pull_response(pull410))?
+    assert p410.get("status")?.as_u64() == .Some(410u64)
+    assert p410.get("code")?.as_str() == .Some("cursor_expired")
+    assert p410.get("snapshot_seq")?.as_u64() == .Some(5u64)
+    assert p410.get("min_retained_seq")?.as_u64() == .Some(6u64)
+
+    assert iso_time_ms(0u64) == "1970-01-01T00:00:00.000Z"
+    assert iso_time_ms(500u64) == "1970-01-01T00:00:00.500Z"
+    assert iso_time_ms(1234u64) == "1970-01-01T00:00:01.234Z"
+}

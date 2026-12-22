@@ -1,0 +1,120 @@
+/// Runnable entry: Sanguine M2 server (bsqlite file DB, libsodium Argon2id auth, /admin hosting).
+///
+/// Usage: sanguine_server [--port N]
+/// Env: SANGUINE_PORT (default 8080), SANGUINE_DB (default ./data/sanguine.db),
+///      SANGUINE_WEB_DIR (default packages/web/web), SANGUINE_SECURE_COOKIE=1.
+namespace sanguine_server
+
+priv struct RunError {
+    message: str,
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            if v.len() > 0u64 { v.clone() } else { fallback.clone() }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+        },
+        .None => false,
+    }
+}
+
+priv fn parse_port(args: Vec<str>) -> u16 needs { std.sys.Env } {
+    let fallback_s: str = env_or("SANGUINE_PORT", "8080")
+    let fallback: u16 = try { std.num.parse_u64(fallback_s)?.to_u16() } catch { _ => 8080u16 }
+    for i in 0..args.len() {
+        if args[i] == "--port" && i + 1u64 < args.len() {
+            return try { std.num.parse_u64(args[i + 1u64])?.to_u16() } catch { _ => fallback }
+        }
+        if args[i].starts_with("--port=") {
+            let v: str = args[i][7u64..args[i].len()].clone()
+            return try { std.num.parse_u64(v)?.to_u16() } catch { _ => fallback }
+        }
+    }
+    fallback
+}
+
+priv fn bind_server(move config: http.ServerConfig) -> (http.BoundServer, http.ServerHandle)
+    needs { std.sys.Net } fails { RunError } {
+    http.BoundServer.bind(config) catch {
+        e => fail RunError { message: "bind failed: ${e}" },
+    }
+}
+
+priv fn run_server(port: u16) -> u8
+    needs { sql.Db, sql.sqlite.Sqlite, http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Env }
+    fails { RunError } {
+    let applied: u64 = prepare_database() catch {
+        e => fail RunError { message: "database startup failed: ${e}" },
+    }
+    let config: http.ServerConfig = http.ServerConfig {
+        addr: http.LOOPBACK,
+        port,
+        max_conns: 256u64,
+        config: http.Config {
+            max_body: 1_048_576u64,
+            max_chunked_wire: 2_097_152u64,
+            idle_ms: 15_000u64,
+            read_progress_ms: 5_000u64,
+            write_ms: 10_000u64,
+            linger_ms: 1_000u64,
+        },
+    }
+    let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(move config)?
+    defer handle.release()
+    std.sys.Stdio.eprintln("sanguine_server: listening on http://127.0.0.1:${port} (migrations applied=${applied})")
+    try {
+        srv.run()?
+        0u8
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("sanguine_server: server stopped with an error")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args()
+    let port: u16 = parse_port(args)
+    let db_path: str = env_or("SANGUINE_DB", "./data/sanguine.db")
+    let web_dir: str = env_or("SANGUINE_WEB_DIR", "packages/web/web")
+    let secure_cookie: bool = env_flag("SANGUINE_SECURE_COOKIE")
+    ensure_parent_dir(db_path)
+    try {
+        provide { SodiumSys } {
+            provide { sql.sqlite.Open(db_path, readers: 4u64, busy_ms: 5000u64) } {
+                provide { ServerEnvLive(port, secure_cookie, web_dir) } {
+                    provide {
+                        SanguineRoutes(),
+                        http.Ticker.None,
+                        http.SseHub.None,
+                        http.WorkerLane.None,
+                        http.PipeLane.None,
+                    } {
+                        run_server(port) catch {
+                            e => {
+                                std.sys.Stdio.eprintln("sanguine_server: ${e.message}")
+                                2u8
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("sanguine_server: failed to open database")
+            2u8
+        },
+    }
+}

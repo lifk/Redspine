@@ -1,0 +1,116 @@
+/// Egress CLI used by the live TLS tests: performs one HTTPS request (or raw TLS stream)
+/// and prints deterministic status/headers/body/peer lines. Never falls back to plaintext.
+namespace sanguine_egress
+
+priv fn write_line(s: str) -> bool needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn arg(i: u64, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.arg(i) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn parse_u64_arg(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s)? } catch { _ => fallback }
+}
+
+priv fn escape_line(s: str) -> str {
+    s.replace("\r", "\\r").replace("\n", "\\n")
+}
+
+priv fn body_to_text(body: [u8]) -> str {
+    if body.len() == 0u64 { return "".clone() }
+    if body.len() > 512u64 { return "<large>".clone() }
+    std.bytes.to_str(body) ?? "<binary>".clone()
+}
+
+fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, TlsNative, std.mem.Arena } {
+    let mode = arg(0u64, "")
+    if mode == "https" {
+        let method = arg(1u64, "GET")
+        let host = arg(2u64, "")
+        let port = parse_u64_arg(arg(3u64, ""), 443u64).to_u32()
+        let path = arg(4u64, "/")
+        let ca_arg = arg(5u64, "-")
+        let ca_file = if ca_arg == "-" { "".clone() } else { ca_arg.clone() }
+        let timeout = parse_u64_arg(arg(6u64, ""), 10000u64).to_u32()
+        let max_bytes = parse_u64_arg(arg(7u64, ""), 16_777_216u64)
+        let body_arg = arg(8u64, "")
+        let opts = HttpsOptions { timeout_ms: timeout, ca_file: ca_file, max_response_bytes: max_bytes }
+        let result: Result<HttpsResponse, EgressError> = try {
+            let hdrs: Vec<HttpHeader> = Vec.new<HttpHeader>()
+            let body: [u8] = body_arg
+            let use_body = method == "POST" || method == "PUT" || method == "PATCH" || body_arg.len > 0u64
+            let send: [u8] = if use_body { body } else { body }
+            if method == "POST" {
+                hdrs.push(HttpHeader { name: "Content-Type".clone(), value: "application/json".clone() })
+            }
+            .Ok(https_request(method, host, port, path, hdrs.view_of(), send, opts)?)
+        } catch {
+            e => .Err(e),
+        }
+        match result {
+            .Err(e) => {
+                let _ = write_line("error=$e")
+                2u8
+            }
+            .Ok(resp) => {
+                let _ = write_line("status=${resp.status}")
+                let _ = write_line("peer=${resp.peer}")
+                let _ = write_line("body_len=${resp.body.len()}")
+                let hs = resp.headers.view_of()
+                for i in 0..hs.len() {
+                    let _ = write_line("header:${hs[i].name}=${hs[i].value}")
+                }
+                let _ = write_line("body=${escape_line(body_to_text(resp.body.view_of()))}")
+                0u8
+            }
+        }
+    } else if mode == "stream" {
+        let host = arg(1u64, "")
+        let port = parse_u64_arg(arg(2u64, ""), 443u64).to_u32()
+        let ca_arg = arg(3u64, "-")
+        let ca_file = if ca_arg == "-" { "".clone() } else { ca_arg.clone() }
+        let timeout = parse_u64_arg(arg(4u64, ""), 10000u64).to_u32()
+        let msg = arg(5u64, "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        let result: Result<Vec<u8>, EgressError> = try {
+            let stream = connect(host, port, timeout, ca_file)?
+            let _ = write_line("peer=${stream.peer}")
+            let mb: [u8] = msg
+            write_all(stream, mb)?
+            let out: Vec<u8> = Vec.with_capacity_u8(1024u64)
+            let scratch: Vec<u8> = Vec.filled(1024u64, 0u8)
+            let done: bool = false
+            while !done {
+                let n = read_some(stream, mut scratch.slice_mut(0u64, 1024u64))?
+                if n == 0i64 { done = true } else { out.push_bytes(scratch.view_of()[0..n.to_u64()]) }
+            }
+            close(mut stream)
+            .Ok(out)
+        } catch {
+            e => .Err(e),
+        }
+        match result {
+            .Err(e) => { let _ = write_line("error=$e"); 2u8 }
+            .Ok(bytes) => {
+                let _ = write_line("read_len=${bytes.len()}")
+                let _ = write_line("read=${escape_line(body_to_text(bytes.view_of()))}")
+                0u8
+            }
+        }
+    } else {
+        let _ = write_line("usage: https <method> <host> <port> <path> <ca|-> <timeout_ms> <max_bytes> [body] | stream <host> <port> <ca|-> <timeout_ms> [request_text]")
+        2u8
+    }
+}
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { TlsNative, std.mem.Arena } {
+        run_cli()
+    }
+}

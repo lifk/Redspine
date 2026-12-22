@@ -1,0 +1,116 @@
+/// OpenSSL-backed TLS egress for Sanguine (G-TLS-EGRESS / G-ACQ-TLS).
+///
+/// Linux x86-64 links system OpenSSL 4.x (libssl/libcrypto). Android and other ABIs require
+/// per-ABI OpenSSL builds or a platform TLS bridge and are not part of this package yet.
+namespace sanguine_egress
+
+pub const VERSION: str = "0.2.0"
+pub const MAX_HEADER_BYTES: u64 = 65_536u64
+pub const READ_CHUNK: u64 = 8_192u64
+
+@derive(Eq, Show)
+pub enum EgressError {
+    InvalidRequest { detail: str }
+    Resolve { detail: str }
+    Connect { detail: str }
+    Timeout { detail: str }
+    TlsInit { detail: str }
+    Handshake { detail: str }
+    Certificate { detail: str }
+    Hostname { detail: str }
+    Io { detail: str }
+    HttpProto { detail: str }
+    ResponseTooLarge { limit: u64 }
+}
+
+priv fn err_bytes_to_str(buf: [u8], len: u64, fallback: str) -> str {
+    if len == 0u64 || len > buf.len() { return fallback.clone() }
+    std.bytes.to_str(buf[0..len]) ?? fallback.clone()
+}
+
+fn connect_error(code: i32, detail: str) -> EgressError {
+    if code == ERR_DNS { return EgressError.Resolve { detail: detail.clone() } }
+    if code == ERR_CONNECT { return EgressError.Connect { detail: detail.clone() } }
+    if code == ERR_TIMEOUT { return EgressError.Timeout { detail: detail.clone() } }
+    if code == ERR_TLS_INIT { return EgressError.TlsInit { detail: detail.clone() } }
+    if code == ERR_CERT_VERIFY { return EgressError.Certificate { detail: detail.clone() } }
+    if code == ERR_HOSTNAME { return EgressError.Hostname { detail: detail.clone() } }
+    if code == ERR_INVALID_ARG { return EgressError.InvalidRequest { detail: detail.clone() } }
+    EgressError.Handshake { detail: detail.clone() }
+}
+
+/// Owns one verified TLS connection. Close exactly once; no plaintext fallback exists.
+pub struct TlsStream {
+    priv handle: Option<std.ffi.MutPtr<u8>>,
+    pub peer: str,
+}
+
+/// Opens a TCP connection and completes a TLS 1.2+ handshake with peer verification.
+/// ca_file == "" uses the system trust store; a non-empty path is an explicit CA bundle
+/// for private/test CAs (never disables verification). Hostnames are checked with SNI and
+/// X.509 SAN matching; IP literals are checked as IP SANs with no SNI.
+pub fn connect(host: str, port: u32, timeout_ms: u32, ca_file: str) -> TlsStream needs { TlsNative, std.mem.Arena } fails { EgressError } {
+    if host.len == 0u64 || host.len > 253u64 || port == 0u32 || port > 65535u32 || timeout_ms == 0u32 {
+        fail EgressError.InvalidRequest { detail: "invalid TLS connect arguments" }
+    }
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let err_len = std.ffi.CSize.from_u64(0u64)
+    let err_code: i32 = 0i32
+    let host_bytes: [u8] = host
+    let ca_bytes: [u8] = ca_file
+    let handle = TlsNative.connect(
+        host_bytes,
+        port,
+        timeout_ms,
+        ca_bytes,
+        mut err_code,
+        mut err_buf.slice_mut(0u64, 512u64),
+        mut err_len,
+    )
+    let .Some(h) = handle else {
+        let detail = err_bytes_to_str(err_buf.view_of(), err_len.to_u64(), "TLS connect failed")
+        fail connect_error(err_code, detail)
+    }
+    let summary_buf = std.bytes.Bytes.zeroed(200u64)
+    let n = TlsNative.peer_summary(h, mut summary_buf.slice_mut(0u64, 200u64))
+    let peer = if n > 0i64 {
+        err_bytes_to_str(summary_buf.view_of(), n.to_u64(), "TLS")
+    } else {
+        "TLS".clone()
+    }
+    TlsStream { handle: .Some(h), peer: peer }
+}
+
+/// Writes all bytes; fails on IO error or timeout.
+pub fn write_all(stream: TlsStream, data: [u8]) -> () needs { TlsNative } fails { EgressError } {
+    let .Some(h) = stream.handle else { fail EgressError.InvalidRequest { detail: "stream is closed" } }
+    if data.len() == 0u64 { return }
+    let n = TlsNative.write(h, data)
+    if n < 0i64 {
+        if n == -4i64 { fail EgressError.Timeout { detail: "TLS write timed out" } }
+        fail EgressError.Io { detail: "TLS write failed" }
+    }
+    if n.to_u64() != data.len() {
+        fail EgressError.Io { detail: "short TLS write" }
+    }
+}
+
+/// Reads up to buf.len() bytes into buf; returns bytes read (>0) or 0 on clean EOF.
+pub fn read_some(stream: TlsStream, mut buf: [u8]) -> i64 needs { TlsNative } fails { EgressError } {
+    let .Some(h) = stream.handle else { fail EgressError.InvalidRequest { detail: "stream is closed" } }
+    if buf.len() == 0u64 { return 0i64 }
+    let n = TlsNative.read(h, mut buf)
+    if n < 0i64 {
+        if n == -4i64 { fail EgressError.Timeout { detail: "TLS read timed out" } }
+        fail EgressError.Io { detail: "TLS read failed" }
+    }
+    n
+}
+
+/// Shuts down TLS and closes the socket; safe to call on an already-closed stream.
+pub fn close(mut stream: TlsStream) needs { TlsNative } {
+    if stream.handle is .Some(h) {
+        TlsNative.close(h)
+    }
+    stream.handle = .None
+}

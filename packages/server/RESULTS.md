@@ -1,0 +1,241 @@
+# Sanguine M2 server core — implementation and verification results
+
+**Date:** 2026-12-22  
+**Package:** `sanguine_server` at `/home/luis/Projects/sanguine/packages/server`  
+**Compiler:** `/tmp/opencode/blood-bin/v0.0.19/blood` (Blood v0.0.19)  
+**Verdict:** Runnable loopback HTTP server backed by file-based bsqlite (WAL, synchronous=FULL, FK ON, explicit Blood timestamps), libsodium FFI Argon2id auth, persistent catalog with FTS5 + Blood ranking, pairing + Bearer devices, and `/admin` static/fallback hosting. `blood check`, `blood test packages/server` and the live Python contract test all pass.
+
+---
+
+## 1. What was built
+
+| File | Role |
+|---|---|
+| `package.blood` | Existing deps/FFI unchanged (`http`, `sql.sqlite`, `sql`, `spike_store`, `spike_sync`, libsodium symbols). Added `.Tty` to `caps`/`test_caps` because `std.os.args` via `std.sys.Host` requires it. |
+| `src/main.blood` | CLI/env config, DB open, migrations on startup, loopback `pkg/http` server run. |
+| `src/db.blood` | Explicit `now_ms`/`now_s` from `std.time.wall_ns()/1_000_000`, parent-dir creation, product migration 7, `prepare_database` (`spike_store.configure_store` + `apply_migrations` over `spike_store.migrations()` + our migration). |
+| `src/kdf.blood` | libsodium FFI boundary: `sodium_init`, `crypto_pwhash_str`, `crypto_pwhash_str_verify`; opslimit 2 / memlimit 64 MiB; `kdf_ready`, `hash_password`, `verify_password`, fixed dummy PHC hash for unknown-user timing work. |
+| `src/model.blood` | Wire DTOs (`@derive(std.Json)`, `deny_unknown_fields` + loose twins where needed), validation, RFC 9457 `problem+json` helpers, cookie formatting, RFC 3339 helpers, media-type check. |
+| `src/auth_store.blood` | `ServerEnv` service/layer (port, secure-cookie flag, web dir, in-memory per-username login limiter), persistent owner/session/pairing/device DB operations, pairing-code normalization, API role mapping (`admin` to `owner`). |
+| `src/catalog.blood` | Persistent work create/list/get/search; UUIDv7 IDs; contributor/contribution/work_search/works/catalog_log insert in one `sql.tx_write`; authors from contributions with `work_search.authors` fallback; FTS5 search via `spike_store.compute_corpus_stats()` + `search_works(q, stats, RankConfig.default())`. |
+| `src/static_admin.blood` | Safe single-segment filename allowlist, content types, disk file serving from `SANGUINE_WEB_DIR`, and built-in fallback HTML + same-origin `fallback.js` admin page. |
+| `src/api.blood` | `SanguineRoutes` `http.Exchange` layer: routing, body plans, cookie/Bearer auth, CSRF `std.crypto.ct_eq`, handlers, `on_send` security headers/CSP split for API vs admin. |
+| `src/kdf_tests.blood`, `src/model_tests.blood`, `src/api_tests.blood` | 14 Blood tests: native KDF, validation/model/static helpers, rate limiter service, in-memory TestServer API flow, pairing/Bearer/device revocation, fallback+real static admin assets, file-backed persistence across close/reopen. |
+| `live_test.py` | Python 3 stdlib live contract test; starts the release binary on a temp file DB, runs 78 checks including a real process restart, or tests an existing server with `--base-url`. |
+| `Caddyfile.sample` | Sample TLS/reverse-proxy config (not validated; Caddy absent on host). |
+
+### Configuration / CLI
+
+- `sanguine_server [--port N | --port=N]` — port defaults to `SANGUINE_PORT` or **8080**.
+- `SANGUINE_DB` — default `./data/sanguine.db`; missing parent directories are created.
+- `SANGUINE_WEB_DIR` — default `packages/web/web` relative to the process cwd; used for `/admin` static assets. Missing/incomplete directory serves the built-in fallback admin page.
+- `SANGUINE_SECURE_COOKIE=1|true|yes` — always add `Secure` to the session cookie. Also honors `X-Forwarded-Proto: https` per request for Secure cookies.
+- Binds loopback `127.0.0.1` only; TLS is expected at Caddy/nginx.
+
+### Product migration (version 7, applied by `spike_store.apply_migrations`)
+
+- `ALTER TABLE devices ADD COLUMN platform TEXT` and `app_version TEXT`
+- `user_credentials(user_id PK -> users, password_hash, updated_at)`
+- `web_session(token_hash PK, user_id, csrf_token, created_at, expires_at_s, revoked_at, last_seen_at)` + user index
+- `pairing_code(code_hash PK, user_id, expires_at_s, used_at, created_at)` + user index
+- `server_meta(key PK, value)`
+- `catalog_log(catalog_seq INTEGER PK, entity_type, entity_id, op, revision, changed_at)` + entity index
+
+Startup calls `spike_store.configure_store()` (sets `PRAGMA synchronous = FULL`, `foreign_keys = ON`; WAL/FK/busy timeout come from `sql.sqlite.Open(path, readers: 4, busy_ms: 5000)`), then `spike_store.apply_migrations` with `spike_store.migrations()` + version 7. Tests verify `journal_mode=wal`, `synchronous=2`, `foreign_keys=1`, `busy_timeout_ms=5000`. All persisted timestamps are explicit Blood millisecond values from `std.time.wall_ns()/1_000_000` (session/pairing expiry stored as Unix seconds in `*_at_s`).
+
+### Endpoints implemented
+
+| Method & path | Auth | Behavior |
+|---|---|---|
+| `GET /healthz`, `GET /api/v1/healthz` | none | `200 {status:"ok",service:"sanguine",version:"0.2.0"}`. |
+| `GET /api/v1/setup/status` | none | `200 {initialized: bool}`. |
+| `POST /api/v1/setup` | none while no user exists | JSON body cap 4 KiB, Content-Type JSON, unknown field 422, malformed 400, validation 422; username trimmed 1..64, no control chars; password 12..256 bytes; Argon2id hash; creates `users(role='admin')` + `user_credentials` + optional `server_meta` in one transaction; `201 {user:{id,username,role:"owner"}}`; `409 already_initialized` after first owner. |
+| `POST /api/v1/auth/login`, `POST /api/v1/auth/web-login` | none | JSON body cap 4 KiB; user lookup + libsodium verify (dummy verify for unknown users); 10 failures/60 s per username to `429 rate_limited` + `Retry-After: 60`; uniform `401 invalid_credentials`; creates 256-bit random session token (only SHA-256 hex stored), 128-bit CSRF token (stored), 12 h TTL, `web_session` row; sets `sanguine_admin=<token>; Path=/; Max-Age=43200; SameSite=Strict; HttpOnly` (+ `; Secure` when secure mode); `200 {user,csrf_token,expires_at}`. |
+| `GET /api/v1/auth/me` | session cookie | `200 {user,auth:"web_session",expires_at}`; `401 unauthenticated` if missing/invalid/expired/revoked. |
+| `POST /api/v1/auth/web-logout` | cookie + `X-CSRF-Token` | `403 csrf_failed`, `401`, `204` with session `revoked_at` set and clearing `Set-Cookie ... Max-Age=0`. |
+| `GET /api/v1/works?q=&limit=` | cookie session OR `Authorization: Bearer <device-token>` | `200 {items:[WorkView...],next_cursor:null}`; `WorkView {id,title,authors:[str],revision}`; nonempty `q` uses FTS5 candidates from `spike_store.search_works` in hit order; empty `q` lists non-deleted works ordered `updated_at DESC, id DESC`; limit default 50, clamped max 200, invalid/0 -> 422; authors from contributions with `work_search.authors` split fallback. |
+| `POST /api/v1/works` | cookie + CSRF | JSON body cap 32 KiB; `{title,authors,subtitle?,description?}` with unknown fields 422, malformed 400, wrong CT 415; title nonempty <=200, authors 1..50 each nonempty <=100; UUIDv7 id; one transaction inserts work (revision 1, sort_title=lower title), work_search (FTS5 trigger indexes it), contributors + author contributions, catalog_log; `201 WorkView` + `Location: /api/v1/works/<id>`. |
+| `GET /api/v1/works/{id}` | cookie OR Bearer | `200 WorkView` or `404 not_found` (only non-deleted). |
+| `POST /api/v1/devices/pairing-codes` | cookie + CSRF | Optional JSON `{ttl_seconds?}` (default/max 600 s, >600 or 0 -> 422, cap 4 KiB); 8-char uppercase code from 32-char unambiguous alphabet `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`; SHA-256 hex hash stored; `200 {code,expires_at,qr_payload:"sanguine://pair?url=http%3A%2F%2F127.0.0.1%3A<port>&code=<code>"}`. |
+| `POST /api/v1/auth/pair` | none | JSON `{code, device:{name,platform,app_version}}`, cap 4 KiB, unknown/nested unknown fields 422; code normalized (trim, uppercase, ignores hyphens/spaces), hashed lookup requires unused and unexpired; bad/reused/expired -> `401 invalid_pairing_code`; creates UUIDv7 device row with `platform`/`app_version`, 256-bit token `sng_<64 hex>` returned once, only SHA-256 hex stored; marks code used; `200 {token, device_id, user:{id,username,role:"owner"}}`. |
+| `GET /api/v1/devices` | session cookie | `200 {items:[{id,name,platform,created_at,last_seen_at,revoked_at}]}`, timestamps RFC 3339 UTC; includes revoked devices with `revoked_at` string. |
+| `DELETE /api/v1/devices/{id}` | cookie + CSRF | Revokes device row (`revoked_at`) -> `204`; missing/foreign -> `404 not_found`; CSRF missing/wrong -> `403`; idempotent for already-revoked own device. |
+| `GET /admin`, `GET /admin/`, `GET /admin/{file}` | none | Serves `index.html` and safe single-segment allowlisted assets from `SANGUINE_WEB_DIR` (`index.html`, `*.js`, `*.wasm`, `*.wgsl`, `*.css`, `*.png`, `*.svg`), correct Content-Types, `Cache-Control: no-cache`; rejects `..`, dot-leading names, slashes/encoded traversal, unknown extensions (404/400); missing/incomplete web dir serves built-in fallback HTML + same-origin `/admin/fallback.js` with login/setup/works/add-work/logout using cookie + `X-CSRF-Token`. |
+
+**Security headers:** API responses: `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `X-Sanguine-Api: v1`. Admin routes: `nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Cache-Control: no-cache`, and `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'`.
+
+**Body caps:** route bodies are buffered up to the server 1 MiB global limit and application caps are enforced before parsing (setup/login/pair 4 KiB, logout 1 KiB, works POST 32 KiB, pairing codes 4 KiB), returning RFC 9457 `application/problem+json` `413 payload_too_large` with security headers. Requests above the 1 MiB global parser limit still receive pkg/http's parser-level plain 413 (same v0.0.19 limitation as N1).
+
+---
+
+## 2. Commands and outputs
+
+Run from `/home/luis/Projects/sanguine` with `export PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH`:
+
+```sh
+blood check
+# ok: check
+# real 0m4,581s
+
+blood test packages/server
+# ok listed=0 picked=14 executed=8 passed=14 failed=0 skipped=0 refused=0 cached=6
+# real 0m5,722s
+
+blood build --release sanguine_server.main -o /tmp/opencode/sanguine-server
+# ok: built sanguine_server.main -> /tmp/opencode/sanguine-server
+# real 0m2,756s
+# -rwxr-xr-x 1 luis luis 6291776 dic 22 23:44 /tmp/opencode/sanguine-server
+```
+
+`blood lint packages/server` runs with no lint errors but reports warnings/advice in our code and deps (`silent_catch` wrappers for fallible random/IPC wrappers, `needless_clone` mostly in tests, `swappable_str_params`, unused `needs` reading in `run_server`); it is not a gate and was not made clean.
+
+### Live contract test
+
+```sh
+python3 packages/server/live_test.py --binary /tmp/opencode/sanguine-server --port 18082
+# real 0m0,809s
+# SUMMARY: 78 passed, 0 failed
+```
+
+Full output:
+
+```text
+PASS healthz 200 json
+PASS healthz security headers
+PASS api healthz 200
+PASS setup status uninitialized
+PASS setup rejects short password 422
+PASS setup rejects blank username 422
+PASS setup rejects unknown field 422
+PASS setup malformed json 400
+PASS setup wrong content type 415
+PASS setup oversized body 413 problem+json
+PASS setup creates owner 201
+PASS setup status initialized
+PASS setup closed after initialization 409
+PASS login wrong password 401 uniform
+PASS login unknown user 401 uniform
+PASS login unknown field 422
+PASS login malformed 400
+PASS login wrong content type 415
+PASS login 200 cookie + body
+PASS login Set-Cookie flags
+PASS web-login alias + X-Forwarded-Proto Secure cookie
+PASS me without cookie 401
+PASS me forged cookie 401
+PASS me with cookie 200
+PASS works GET unauthenticated 401
+PASS works GET empty catalog
+PASS works POST without CSRF 403
+PASS works POST wrong CSRF 403
+PASS works POST wrong content type 415
+PASS works POST malformed 400
+PASS works POST unknown field 422
+PASS works POST empty title 422
+PASS works POST empty authors 422
+PASS works POST small valid 201
+PASS works POST valid 201 WorkView
+PASS works POST second valid 201
+PASS works POST oversized body 413 problem+json
+PASS works list limit=2 ordered recent first
+PASS works list includes authors
+PASS works FTS5 search title finds work
+PASS works FTS5 search author finds work
+PASS works FTS5 search miss empty
+PASS works invalid limit 422
+PASS work get by id 200
+PASS work get missing 404
+PASS pairing code POST without CSRF 403
+PASS pairing code created
+PASS pair bad code 401 invalid_pairing_code
+PASS pair unknown nested field 422
+PASS pair creates device token
+PASS pair code single-use 401
+PASS Bearer works GET 200
+PASS Bearer forged token 401
+PASS Bearer work get by id 200
+PASS devices list includes paired device
+PASS admin fallback 200 html
+PASS admin CSP allows wasm host and inline styles
+PASS admin security headers
+PASS admin fallback.js 200 javascript
+PASS admin unknown extension 404
+PASS admin traversal rejected
+PASS logout without CSRF 403
+PASS restart: session persists
+PASS restart: works persist and list
+PASS restart: FTS5 search works after reopen
+PASS restart: setup still initialized
+PASS restart: device Bearer token persists
+PASS logout with CSRF 204 + clearing cookie
+PASS me after logout 401
+PASS re-login after restart works
+PASS device delete without CSRF 403
+PASS device delete 204
+PASS revoked device Bearer token 401
+PASS devices list shows revoked_at
+PASS unknown route 404 problem+json
+PASS wrong method 405 + Allow
+PASS login rate limit 429 after 10 failures
+PASS server log has no passwords/secrets
+SUMMARY: 78 passed, 0 failed
+```
+
+The live test covers health/headers, setup validation/creation/lock, login failure/validation/cookie flags/Secure via `X-Forwarded-Proto`, `/auth/me`, forged cookie, CSRF failures, work create/list/search/miss/by-id/limits/caps, oversized bodies returning problem+json 413, pairing code creation/bad code/single-use/device token, Bearer works/by-id/forged/revoked, device list/delete/CSRF, admin fallback HTML/JS/CSP/traversal/unknown asset, logout/CSRF/clear cookie, unknown route 405/404, rate-limit 429, restart persistence of session/works/FTS5/setup state/device token, and no password/token leakage in server log.
+
+### Blood tests (14 passed)
+
+- `kdf_tests.blood`: libsodium Argon2id hash prefix `$argon2id$`, verify correct/incorrect, unique salts, dummy hash rejection.
+- `model_tests.blood`: media-type parsing, cookie flags/Secure/rejection of injection, RFC 9457 problem shape, setup/login/work/pair validation bounds, RFC 3339 formatting, static filename/content-type allowlist, in-memory login limiter (10 failures/60 s + clear).
+- `api_tests.blood`:
+  - full in-memory `http.TestServer` flow: setup/login/me, CSRF, works create/list/FTS5 title+author search/by-id/validation/oversized 413, logout;
+  - pairing + Bearer works + device list/delete/revocation;
+  - static admin fallback and real MemFs bundle assets + CSP/content-types/traversal;
+  - file-backed SQLite temp DB: pragmas (WAL, synchronous=FULL, FK ON, busy 5000), migration version 7 applied then no-op on reopen, setup/session cookie/works/FTS5 search/device token all survive process/DB close and reopen.
+
+---
+
+## 3. Limitations and gaps
+
+1. **No `/api/v1/sync/*` endpoints** — intentionally out of scope (sync-store worker owns persistence/endpoints). `catalog_log` and `server_meta` are created and `catalog_log` is appended on work creation so the parent can wire sync catalog deltas.
+2. **Login/auth semantics:** per this task, both `/api/v1/auth/login` and `/api/v1/auth/web-login` create web-session cookies. Design doc 07 `2.2's device-password-login response (`token`, `device_id`) is not implemented; Android-style devices are onboarded via pairing codes today. `/api/v1/auth/me` returns the web-session shape; there is no Bearer `/me` response shape or `/api/v1/auth/logout` device route yet.
+3. **Pairing format/status:** code is 8 characters with no hyphen (alphabet excludes I/O/0/1) rather than the doc example `K7QM-4PXA`; pair input ignores hyphens/spaces and uppercases. `POST /api/v1/devices/pairing-codes` returns `200` (not 201) with QR payload for `http://127.0.0.1:<port>` and no TLS certificate `fp` parameter. Multiple unused codes per user are not automatically invalidated when a new one is issued.
+4. **Rate limiting:** in-memory fixed-window 10 failures/60 s per trimmed username in a single process; resets on restart; no per-IP bucket or persistence. Unknown-user logins run libsodium verify against a fixed dummy PHC hash for roughly constant work.
+5. **Global body limit:** requests above pkg/http's 1 MiB `max_body` receive the parser-level plain 413 (no problem+json/security headers) before the handler; endpoint caps up to that limit return proper `413 payload_too_large` problem+json.
+6. **KDF/FFI:** production auth requires system libsodium (`-lsodium`, present here). Argon2id uses opslimit 2 / memlimit 64 MiB; load/timing tuning under concurrency was not benchmarked beyond the live run (`live_test.py` total ~0.81 s including restart and 10 rate-limit failures). If libsodium init/hash fails, setup/login return `500 internal_error` with a clear detail (no in-memory or Blood KDF fallback).
+7. **Trusted proxy header:** `X-Forwarded-Proto: https` is trusted unconditionally for Secure cookies. Run behind Caddy/nginx or use `SANGUINE_SECURE_COOKIE=1`. Inbound TLS is not terminated by the Blood server.
+8. **Static admin:** `packages/web/web` bundle is not produced in this package (web worker owns it); default path is relative to cwd. All admin static assets use `Cache-Control: no-cache` (no hashed-name immutable caching, ETag or Range yet). Only single-segment basenames in the allowlist are served; unknown assets/directories 404. Fallback page is minimal same-origin JS/CSS (login, setup, works list, add work, logout) and requires a login to obtain the in-memory CSRF token; after browser reload it shows the login form again rather than recovering the CSRF token (CSRF token is deliberately not persisted in browser storage).
+9. **Catalog scope:** minimal M2 `WorkView` (id/title/authors/revision) only; no subtitle/description in responses, editions/copies/genres/tags/images/scan/lookup/upload endpoints, no PATCH/DELETE/merge, no duplicate suppression, no default genre seeding. `GET /api/v1/works` ignores unknown query params; limit >200 is clamped; `q` uses AND-only token search via spike_store ranking (Unicode/diacritic/folding limitations inherited from D1).
+10. **List ordering tie-break:** created works with identical millisecond `updated_at` order by `id DESC` per the required contract; UUIDv7 random bits mean two works created in the same millisecond may not reflect creation sequence.
+11. **Sessions/tokens:** only SHA-256 hex hashes of 64-hex session tokens / `sng_<64 hex>` device tokens / pairing codes are stored; CSRF token is stored raw in `web_session` as specified. No admin session-listing/revocation endpoint, no session rotation beyond creating a new session on each login. Login timestamps/session expiry use Unix seconds in `expires_at_s`; response `expires_at` is RFC 3339 UTC.
+12. **Operations:** no backup/restore endpoint, no job queue endpoints, no graceful signal handling beyond default process stop, no structured access logs/request IDs (N1 also lacked these); server is single-process with one bsqlite writer plus 4 WAL readers.
+13. **Reverse proxy:** `Caddyfile.sample` was not validated because Caddy is not installed on this host.
+14. **lint:** warnings noted above; `blood check` and tests are clean.
+
+
+---
+
+## M2 sync endpoint integration (2026-12-23)
+
+`packages/server/src/sync_api.blood` wires `sanguine_sync_store` into the real server (package dep added with caps `[.Clock, .Fs, .Stdio]`):
+
+| Route | Auth | Behavior |
+|---|---|---|
+| `POST /api/v1/sync/ops` | device Bearer only; body `device_id` must equal token device | Strict `decode_ops_body`; loads/replays the user's bsqlite log, pushes to S6 `Server`, persists accepted + synthetic conflict-copy ops transactionally via `persist_push_from_server`; returns sync push JSON (200) or problem+json for 400/403/409/413/415/422. |
+| `GET /api/v1/sync/ops?after=&limit=&types=&log_epoch=` | Bearer or web cookie | `load_pull_page`; 200 pull page or 410 `cursor_expired`; old `log_epoch` → 409 `epoch_mismatch`. |
+| `GET /api/v1/sync/snapshot` | Bearer or web cookie | Envelope with `snapshot_seq`, `catalog_seq`, `min_retained_seq`, `log_epoch`, server time/HLC, `catalog` (works summary + `genres: []`), `assets` (from DB), and `personal` from `sanguine_sync_store.encode_personal_state`; `ETag` = state hash + catalog seq, `If-None-Match` → 304. |
+| `GET /api/v1/sync/catalog?after=&limit=` | Bearer or web cookie | Reads `catalog_log` changes with current WorkView data (or `data:null` if missing) and `next_cursor`/`has_more`. |
+| `GET /api/v1/sync/status` | Bearer or web cookie | `personal_seq`, `catalog_seq`, `min_retained_seq`, `min_retained_catalog_seq`, `log_epoch`, `server_time`, `server_hlc`. |
+
+Server-wide `log_epoch` is lazily created as a UUIDv7 in `server_meta(key='log_epoch')`. Devices come from active `devices` rows; assets come from `assets` rows with `coord_total IS NOT NULL` (ready vs deleted flag) so future ingest-created assets work unchanged. `load_sync_server` aligns `srv.now_ms`/clock to the Blood wall clock so current-era client HLCs pass the S6 ±24h skew check.
+
+### Sync live verification
+
+```sh
+python3 packages/server/live_sync_test.py --binary /tmp/opencode/sanguine-server --port 18083
+# SUMMARY: 54 passed, 0 failed   (transcript: packages/server/evidence/sync-live.log)
+```
+
+Covers two paired devices, all 11 op types, duplicate/rejected replay, concurrent edit-vs-delete conflict copy, pull pagination/filter/410, snapshot personal state + ETag/304, catalog sync, epoch 409, validation/limits, revoked device, and full state persistence across a real server restart. Root `scripts/verify-m2.sh` runs all M2 checks: **PASS=13 FAIL=0**.
+
+Sync-phase limitations: push accepts Bearer only (web cookie is read-only for sync); asset rows must exist (no ingest/upload API yet — the test seeds one asset row directly); `load_server_catalog` replays the full log per sync request (no cache); compaction metadata only (no archive/row deletion or snapshot `state_json` materialization/gzip); snapshot catalog works are WorkView summaries, not full WorkDetail; `catalog_log` records work creation only; `min_retained_catalog_seq` is 0 and genres are empty.

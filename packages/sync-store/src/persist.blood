@@ -1,0 +1,490 @@
+/// Durable persistence on the spike_store schema tables:
+/// sync_op, processed_op, user_sync_counter, sync_snapshot.
+/// sync_op.payload_json stores the full op object from encode_op (including device_id).
+namespace sanguine_sync_store
+
+/// Build a dialect-neutral Query from a static SQL string with '?' placeholders.
+priv fn q(s: str, params: [sql.Val]) -> sql.Query {
+    let parts: Vec<str> = std.text.split(s, "?")
+    let b: sql.QueryBuilder = sql.begin(params.len(), s.len())
+    for i: u64 in 0u64..parts.len() {
+        b.lit(parts[i])
+        if i < params.len() {
+            b.push_val(params[i].clone())
+        }
+    }
+    b.finish()
+}
+
+priv fn opt_text(s: str) -> sql.Val {
+    if s.is_empty() { sql.null() } else { sql.text(s) }
+}
+
+priv fn result_json(accepted: bool, code: str, fingerprint: str) -> str {
+    let out = "{"
+    out.push("\"accepted\":")
+    if accepted { out.push("true") } else { out.push("false") }
+    out.push(",\"code\":")
+    out.push(std.json.encode(code))
+    out.push(",\"fingerprint\":")
+    out.push(std.json.encode(fingerprint))
+    out.push("}")
+    out
+}
+
+pub struct SnapshotMeta {
+    pub snapshot_seq: u64 = 0
+    pub min_retained_seq: u64 = 1
+    pub log_epoch: str = ""
+    pub created_at: u64 = 0
+}
+
+@derive(sql.Row)
+priv struct SnapshotMetaRow {
+    pub snapshot_seq: i64,
+    pub min_retained_seq: i64,
+    pub log_epoch: str,
+    pub created_at: i64,
+}
+
+@derive(sql.Row)
+priv struct SyncOpDbRow {
+    pub seq: i64,
+    pub op_id: str,
+    @sql.Row(column: "type") pub op_type: str,
+    pub hlc: str,
+    pub base_seq: i64,
+    pub payload_json: str,
+    pub server_received_at: i64,
+}
+
+@derive(sql.Row)
+priv struct ProcessedDbRow {
+    pub op_id: str,
+    pub result_json: str,
+    pub seq: Option<i64>,
+}
+
+priv fn parse_processed_result(json: str) -> (bool, str, str) {
+    let accepted = false
+    let code = ""
+    let fp = ""
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(json)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    match parsed {
+        .Some(v) => {
+            match v.get_view("accepted") {
+                .Some(x) => if x.as_bool() is .Some(b) { accepted = b },
+                .None => (),
+            }
+            match v.get_view("code") {
+                .Some(x) => if x.as_str() is .Some(s) { code = s },
+                .None => (),
+            }
+            match v.get_view("fingerprint") {
+                .Some(x) => if x.as_str() is .Some(s) { fp = s },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    (accepted, code, fp)
+}
+
+pub fn latest_snapshot_meta(user_id: str) -> Option<SnapshotMeta> needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<SnapshotMetaRow>(
+        "SELECT snapshot_seq, min_retained_seq, log_epoch, created_at FROM sync_snapshot WHERE user_id = ?",
+        [sql.text(user_id)],
+    )?
+    match row {
+        .None => .None,
+        .Some(r) => .Some(SnapshotMeta {
+            snapshot_seq: r.snapshot_seq.to_u64(),
+            min_retained_seq: r.min_retained_seq.to_u64(),
+            log_epoch: r.log_epoch.clone(),
+            created_at: r.created_at.to_u64(),
+        }),
+    }
+}
+
+pub fn current_seq(user_id: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    let next = sql.scalar_opt<i64>("SELECT next_seq FROM user_sync_counter WHERE user_id = ?", [sql.text(user_id)])?
+    let from_counter: u64 = match next {
+        .Some(v) => if v > 1i64 { (v - 1i64).to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+    let max_row = sql.scalar_opt<i64>("SELECT MAX(seq) FROM sync_op WHERE user_id = ?", [sql.text(user_id)])?
+    let from_log: u64 = match max_row {
+        .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+    if from_counter > from_log { from_counter } else { from_log }
+}
+
+/// Persist a push that was executed on an in-memory S6 Server. New accepted ops and any
+/// server-generated conflict-copy ops are taken from srv.live_ops entries with seq > prev_seq,
+/// so sequences, HLCs and synthetic payloads are exact. Atomic in one IMMEDIATE transaction.
+pub fn persist_push_from_server(
+    user_id: str,
+    srv: spike_sync.Server,
+    prev_seq: u64,
+    ops_sent: Vec<spike_sync.Op>,
+    resp: spike_sync.PushResponse,
+    now_ms: u64,
+) -> () needs { sql.Db } fails { sql.Error } {
+    if resp.status != 200u64 { return }
+    let new_ops: Vec<spike_sync.StoredOp> = Vec.with_capacity<spike_sync.StoredOp>(srv.live_ops.len())
+    for i in 0..srv.live_ops.len() {
+        if srv.live_ops[i].seq > prev_seq {
+            new_ops.push(srv.live_ops[i].clone())
+        }
+    }
+    persist_push_impl(user_id, ops_sent, resp, new_ops, srv.seq, now_ms)?
+}
+
+/// Convenience persistence for a push response without server state. Handles op_id pushes
+/// without synthetic conflict copies; if resp.conflict_copies is non-empty it fails
+/// sql.Error.Usage because the synthetic op HLC/body is only available on the Server.
+/// Prefer persist_push_from_server for conflict-copy safety.
+pub fn persist_push(
+    user_id: str,
+    ops_sent: Vec<spike_sync.Op>,
+    resp: spike_sync.PushResponse,
+    now_ms: u64,
+) -> () needs { sql.Db } fails { sql.Error } {
+    if resp.status != 200u64 { return }
+    if !resp.conflict_copies.is_empty() {
+        fail sql.Error.Usage
+    }
+    let new_ops: Vec<spike_sync.StoredOp> = Vec.with_capacity<spike_sync.StoredOp>(resp.accepted.len())
+    for i in 0..resp.accepted.len() {
+        let acc = resp.accepted[i]
+        let found = find_sent_op(ops_sent, acc.op_id)
+        match found {
+            .None => fail sql.Error.Usage,
+            .Some(op) => {
+                let fp = spike_sync.op_fingerprint(op)
+                new_ops.push(spike_sync.StoredOp {
+                    seq: acc.seq,
+                    op: op,
+                    fingerprint: fp,
+                    server_received_at_ms: now_ms,
+                })
+            },
+        }
+    }
+    persist_push_impl(user_id, ops_sent, resp, new_ops, resp.server_seq, now_ms)?
+}
+
+priv fn find_sent_op(ops: Vec<spike_sync.Op>, op_id: str) -> Option<spike_sync.Op> {
+    for i in 0..ops.len() {
+        if ops[i].op_id == op_id { return .Some(ops[i].clone()) }
+    }
+    .None
+}
+
+priv fn persist_push_impl(
+    user_id: str,
+    ops_sent: Vec<spike_sync.Op>,
+    resp: spike_sync.PushResponse,
+    new_ops: Vec<spike_sync.StoredOp>,
+    final_seq: u64,
+    now_ms: u64,
+) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        for i in 0..new_ops.len() {
+            let stored = new_ops[i]
+            let op = stored.op
+            let op_type = op.type_name()
+            let fp = stored.fingerprint
+            let payload_json = encode_op(op)
+            let aid = op_asset_id(op)
+            let cid = op_collection_id(op)
+            let anid = op_annotation_id(op)
+            let sid = op_session_id(op)
+            let _ = tx.exec(q(
+                "INSERT OR IGNORE INTO sync_op (user_id, seq, op_id, type, asset_id, collection_id, annotation_id, session_id, hlc, base_seq, payload_json, server_received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text(user_id), sql.int(stored.seq.to_i64()), sql.text(op.op_id),
+                    sql.text(op_type), opt_text(aid), opt_text(cid), opt_text(anid), opt_text(sid),
+                    sql.text(op.hlc), sql.int(op.base_seq.to_i64()), sql.text(payload_json),
+                    sql.int(stored.server_received_at_ms.to_i64()),
+                ],
+            ))?
+            let rj = result_json(true, "", fp)
+            let _ = tx.exec(q(
+                "INSERT OR IGNORE INTO processed_op (user_id, op_id, type, result_json, seq, accepted_at) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text(user_id), sql.text(op.op_id), sql.text(op_type),
+                    sql.text(rj), sql.int(stored.seq.to_i64()), sql.int(now_ms.to_i64()),
+                ],
+            ))?
+        }
+        // New permanent rejections are stored in processed_op; retryable clock_out_of_range and
+        // op_id_conflict are not recorded by S6 Server.record_rejection and must stay unrecorded.
+        for i in 0..resp.rejected.len() {
+            let rej = resp.rejected[i]
+            if rej.retryable || rej.code == "op_id_conflict" { continue }
+            let found = find_sent_op(ops_sent, rej.op_id)
+            let fp = match found {
+                .Some(op) => spike_sync.op_fingerprint(op),
+                .None => "",
+            }
+            let tname = match found {
+                .Some(op) => op.type_name(),
+                .None => "",
+            }
+            let rj = result_json(false, rej.code, fp)
+            let _ = tx.exec(q(
+                "INSERT OR IGNORE INTO processed_op (user_id, op_id, type, result_json, seq, accepted_at) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text(user_id), sql.text(rej.op_id), sql.text(tname),
+                    sql.text(rj), sql.null(), sql.int(now_ms.to_i64()),
+                ],
+            ))?
+        }
+        // monotonic next_seq
+        let want: i64 = (final_seq + 1u64).to_i64()
+        let existing = tx.scalar_opt<i64>(q("SELECT next_seq FROM user_sync_counter WHERE user_id = ?", [sql.text(user_id)]))?
+        match existing {
+            .None => {
+                let _ = tx.exec(q(
+                    "INSERT OR IGNORE INTO user_sync_counter (user_id, next_seq) VALUES (?, ?)",
+                    [sql.text(user_id), sql.int(want)],
+                ))?
+            },
+            .Some(v) => {
+                if v < want {
+                    let _ = tx.exec(q(
+                        "UPDATE user_sync_counter SET next_seq = ? WHERE user_id = ?",
+                        [sql.int(want), sql.text(user_id)],
+                    ))?
+                }
+            },
+        }
+        // Ensure snapshot metadata row exists (placeholder state_json; compaction updates it).
+        let epoch = resp.log_epoch
+        let _ = tx.exec(q(
+            "INSERT OR IGNORE INTO sync_snapshot (user_id, snapshot_seq, catalog_seq, min_retained_seq, state_json, daily_stats_json, log_epoch, created_at) VALUES (?, 0, 0, 1, '{}', '{}', ?, ?)",
+            [sql.text(user_id), sql.text(epoch), sql.int(now_ms.to_i64())],
+        ))?
+        let _ = tx.exec(q(
+            "UPDATE sync_snapshot SET log_epoch = ?, created_at = ? WHERE user_id = ?",
+            [sql.text(epoch), sql.int(now_ms.to_i64()), sql.text(user_id)],
+        ))?
+        0u64
+    })?
+}
+
+/// Replay the persisted accepted log into a fresh S6 Server: exact seqs, state, conflict
+/// copies, processed-op dedupe results and snapshot min_retained_seq metadata.
+pub fn load_server(
+    user_id: str,
+    epoch: str,
+    devices: [str],
+    assets: [(str, u64, str)],
+) -> spike_sync.Server needs { sql.Db } fails { sql.Error } {
+    let catalog: Vec<spike_sync.AssetInfo> = Vec.with_capacity<spike_sync.AssetInfo>(assets.len())
+    for i in 0..assets.len() {
+        let (asset_id, coord_total, coord_version) = assets[i]
+        catalog.push(spike_sync.AssetInfo {
+            asset_id: asset_id.clone(),
+            coord_total: coord_total,
+            coord_version: coord_version.clone(),
+            deleted: false,
+        })
+    }
+    load_server_catalog(user_id, epoch, devices, catalog)?
+}
+
+/// Same as load_server but takes AssetInfo values (allows deleted assets in catalog).
+pub fn load_server_catalog(
+    user_id: str,
+    epoch: str,
+    devices: [str],
+    assets: [spike_sync.AssetInfo],
+) -> spike_sync.Server needs { sql.Db } fails { sql.Error } {
+    let srv = spike_sync.Server.new(user_id, epoch)
+    srv.log_epoch = epoch.clone()
+    for i in 0..devices.len() {
+        srv.add_device(devices[i].clone())
+    }
+    for i in 0..assets.len() {
+        let a = assets[i]
+        srv.add_asset(a.asset_id, a.coord_total, a.coord_version)
+        if a.deleted {
+            srv.delete_asset(a.asset_id)
+        }
+    }
+    let snap = sql.query_opt<SnapshotMetaRow>(
+        "SELECT snapshot_seq, min_retained_seq, log_epoch, created_at FROM sync_snapshot WHERE user_id = ?",
+        [sql.text(user_id)],
+    )?
+    let mut_base_seq: u64 = 0
+    if snap is .Some(sm) {
+        mut_base_seq = if sm.snapshot_seq > 0i64 { sm.snapshot_seq.to_u64() } else { 0u64 }
+        srv.base_seq = mut_base_seq
+        srv.min_retained_seq = if sm.min_retained_seq > 0i64 { sm.min_retained_seq.to_u64() } else { 1u64 }
+    }
+    let rows = sql.query_as<SyncOpDbRow>(
+        "SELECT seq, op_id, type, hlc, base_seq, payload_json, server_received_at FROM sync_op WHERE user_id = ? ORDER BY seq ASC",
+        [sql.text(user_id)],
+    )?
+    let base_state = spike_sync.UserState.new()
+    let max_recv: u64 = 0u64
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let row_dto = SyncOpRow {
+            seq: row.seq.to_u64(),
+            op_id: row.op_id,
+            op_type: row.op_type,
+            device_id: "",
+            hlc: row.hlc,
+            base_seq: row.base_seq.to_u64(),
+            payload_json: row.payload_json,
+            server_received_at_ms: row.server_received_at.to_u64(),
+        }
+        let stored = match decode_stored_row(row_dto) {
+            .Ok(s) => s,
+            .Err(_) => fail sql.Error.Decode,
+        }
+        let _ = srv.state.apply(stored.op, stored.seq, srv.catalog.clone())
+        if srv.base_seq > 0u64 && stored.seq <= srv.base_seq {
+            let _ = base_state.apply(stored.op, stored.seq, srv.catalog.clone())
+        }
+        srv.seq = stored.seq
+        if stored.server_received_at_ms > max_recv { max_recv = stored.server_received_at_ms }
+        srv.live_ops.push(stored.clone())
+        srv.processed.insert(stored.op.op_id.clone(), spike_sync.ProcessedOp {
+            op_id: stored.op.op_id.clone(),
+            fingerprint: stored.fingerprint.clone(),
+            seq: stored.seq,
+            accepted: true,
+            code: "",
+        })
+    }
+    if srv.base_seq > 0u64 {
+        srv.base_state = base_state
+        if srv.base_seq > srv.seq { srv.base_seq = srv.seq }
+    }
+    // Re-record rejections and any accepted processed rows not present in sync_op.
+    let prows = sql.query_as<ProcessedDbRow>(
+        "SELECT op_id, result_json, seq FROM processed_op WHERE user_id = ?",
+        [sql.text(user_id)],
+    )?
+    for i in 0..prows.len() {
+        let prow = prows[i]
+        let (accepted, code, fp) = parse_processed_result(prow.result_json)
+        if srv.processed.contains(prow.op_id) { continue }
+        if accepted {
+            let seq = match prow.seq {
+                .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 },
+                .None => 0u64,
+            }
+            srv.processed.insert(prow.op_id.clone(), spike_sync.ProcessedOp {
+                op_id: prow.op_id.clone(),
+                fingerprint: fp,
+                seq: seq,
+                accepted: true,
+                code: "",
+            })
+        } else {
+            srv.record_rejection(prow.op_id.clone(), fp, code)
+        }
+    }
+    // Reconstruct a usable clock/time for future pushes from the latest stored receive time.
+    let now: u64 = if max_recv > 0u64 { max_recv } else { srv.now_ms }
+    srv.now_ms = now
+    srv.server_clock.physical = now
+    srv.server_clock.counter = 0
+    srv.server_hlc = spike_sync.format_hlc(now, 0u64, spike_sync.SERVER_DEVICE_ID)
+    srv
+}
+
+/// Load a page of stored ops and build a PullResponse directly from sync_op without replaying
+/// state. Matches S6 Server.pull cursor semantics (limit counts scanned rows before type filter).
+pub fn load_pull_page(
+    user_id: str,
+    epoch: str,
+    after: u64,
+    limit: u64,
+    types: [str],
+    now_ms: u64,
+) -> spike_sync.PullResponse needs { sql.Db } fails { sql.Error } {
+    let min_ret = match sql.scalar_opt<i64>("SELECT min_retained_seq FROM sync_snapshot WHERE user_id = ?", [sql.text(user_id)])? {
+        .Some(v) => if v > 1i64 { v.to_u64() } else { 1u64 },
+        .None => 1u64,
+    }
+    let srv_hlc = spike_sync.format_hlc(now_ms, 0u64, spike_sync.SERVER_DEVICE_ID)
+    let resp = spike_sync.PullResponse {
+        status: 200,
+        error_code: "",
+        ops: [],
+        next_cursor: after,
+        has_more: false,
+        min_retained_seq: min_ret,
+        log_epoch: epoch.clone(),
+        server_hlc: srv_hlc.clone(),
+        server_time_ms: now_ms,
+        snapshot_seq: min_ret - 1u64,
+    }
+    if after + 1u64 < min_ret {
+        resp.status = 410u64
+        resp.error_code = "cursor_expired"
+        return resp
+    }
+    let seq_now = current_seq(user_id)?
+    if after > seq_now {
+        resp.status = 410u64
+        resp.error_code = "cursor_expired"
+        resp.snapshot_seq = seq_now
+        return resp
+    }
+    let page_limit: u64 = if limit == 0u64 { 100u64 } else { limit }
+    let fetch_n: i64 = if page_limit < 100000u64 { (page_limit + 1u64).to_i64() } else { 100001i64 }
+    let rows = sql.query_as<SyncOpDbRow>(
+        "SELECT seq, op_id, type, hlc, base_seq, payload_json, server_received_at FROM sync_op WHERE user_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+        [sql.text(user_id), sql.int(after.to_i64()), sql.int(fetch_n)],
+    )?
+    let scanned: Vec<spike_sync.StoredOp> = Vec.with_capacity<spike_sync.StoredOp>(page_limit)
+    let cursor: u64 = after
+    let out: Vec<spike_sync.StoredOp> = Vec.with_capacity<spike_sync.StoredOp>(page_limit)
+    for i in 0..rows.len() {
+        if scanned.len() >= page_limit {
+            resp.has_more = true
+            break
+        }
+        let row = rows[i]
+        let row_dto = SyncOpRow {
+            seq: row.seq.to_u64(),
+            op_id: row.op_id,
+            op_type: row.op_type,
+            device_id: "",
+            hlc: row.hlc,
+            base_seq: row.base_seq.to_u64(),
+            payload_json: row.payload_json,
+            server_received_at_ms: row.server_received_at.to_u64(),
+        }
+        let stored = match decode_stored_row(row_dto) {
+            .Ok(s) => s,
+            .Err(_) => fail sql.Error.Decode,
+        }
+        scanned.push(stored.clone())
+        cursor = stored.seq
+        let include = if types.len() == 0 { true } else {
+            let tname = stored.op.type_name()
+            let hit = false
+            for j in 0..types.len() {
+                if types[j] == tname { hit = true }
+            }
+            hit
+        }
+        if include { out.push(stored) }
+    }
+    resp.ops = out
+    resp.next_cursor = cursor
+    resp
+}

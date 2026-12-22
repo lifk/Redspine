@@ -1,0 +1,504 @@
+/// Sync HTTP layer: durable personal ops push/pull, status, catalog changes and snapshot.
+namespace sanguine_server
+
+@derive(sql.Row)
+struct SyncDeviceRow {
+    id: str,
+}
+
+@derive(std.Json)
+struct SyncAsset {
+    asset_id: str,
+    coord_total: u64,
+    coord_version: str,
+    deleted: bool,
+}
+
+@derive(sql.Row)
+struct SyncAssetRow {
+    asset_id: str,
+    coord_total: i64,
+    coord_version: str,
+    deleted: i64,
+}
+
+@derive(std.Json)
+struct SyncStatusView {
+    personal_seq: u64,
+    catalog_seq: u64,
+    min_retained_seq: u64,
+    min_retained_catalog_seq: u64,
+    log_epoch: str,
+    server_time: str,
+    server_hlc: str,
+}
+
+@derive(std.Json)
+struct SnapshotCatalog {
+    works: Vec<WorkView>,
+    genres: Vec<WorkView>,
+    genres_revision: u64,
+    total_works: u64,
+}
+
+@derive(sql.Row)
+struct CatalogLogRow {
+    catalog_seq: i64,
+    entity_type: str,
+    entity_id: str,
+    op: str,
+    revision: i64,
+    changed_at: i64,
+}
+
+fn sync_json_ok(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+fn sync_json_problem(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/problem+json")
+}
+
+fn sync_now_u64() -> u64 needs { std.sys.Clock } {
+    let ms: i64 = now_ms()
+    if ms > 0i64 { ms.to_u64() } else { 0u64 }
+}
+
+fn sync_hlc_now(now_u: u64) -> str {
+    spike_sync.format_hlc(now_u, 0u64, spike_sync.SERVER_DEVICE_ID)
+}
+
+fn ensure_log_epoch() -> Option<str> needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let existing: Option<str> = try {
+        sql.scalar_opt<str>("SELECT value FROM server_meta WHERE key = 'log_epoch'", [])?
+    } catch {
+        _ => return Option.None,
+    }
+    match existing {
+        .Some(v) => if v.len() > 0u64 { return Option.Some(v) },
+        .None => (),
+    }
+    let new_epoch: str = try {
+        std.Uuid.v7()?.text()
+    } catch {
+        _ => return Option.None,
+    }
+    let inserted: bool = try {
+        sql.exec("INSERT OR IGNORE INTO server_meta (key, value) VALUES ('log_epoch', ?)", [sql.text(new_epoch.clone())])? >= 0i64
+    } catch {
+        _ => false,
+    }
+    if !inserted { return Option.None }
+    let stored: Option<str> = try {
+        sql.scalar_opt<str>("SELECT value FROM server_meta WHERE key = 'log_epoch'", [])?
+    } catch {
+        _ => return Option.None,
+    }
+    match stored {
+        .Some(v) => if v.len() > 0u64 { Option.Some(v) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+fn load_user_devices(user_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<SyncDeviceRow> = sql.query_as<SyncDeviceRow>(
+        "SELECT id AS id FROM devices WHERE user_id = ? AND revoked_at IS NULL ORDER BY id ASC",
+        [sql.text(user_id)],
+    )?
+    let out: Vec<str> = Vec.with_capacity<str>(rows.len())
+    for i in 0..rows.len() {
+        out.push(rows[i].id.clone())
+    }
+    out
+}
+
+fn load_sync_assets() -> Vec<SyncAsset> needs { sql.Db } fails { sql.Error } {
+    let raw: Vec<SyncAssetRow> = sql.query_as<SyncAssetRow>(
+        "SELECT id AS asset_id, COALESCE(coord_total, 0) AS coord_total, COALESCE(coord_version, CASE WHEN coord_space = 'fixed_pages' THEN 'fixed_pages' ELSE 'epub_text_v1' END) AS coord_version, CASE WHEN deleted_at IS NOT NULL OR state != 'ready' THEN 1 ELSE 0 END AS deleted FROM assets WHERE coord_total IS NOT NULL ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<SyncAsset> = Vec.with_capacity<SyncAsset>(raw.len())
+    for i in 0..raw.len() {
+        let r = raw[i]
+        out.push(SyncAsset {
+            asset_id: r.asset_id.clone(),
+            coord_total: if r.coord_total > 0i64 { r.coord_total.to_u64() } else { 0u64 },
+            coord_version: r.coord_version.clone(),
+            deleted: r.deleted != 0i64,
+        })
+    }
+    out
+}
+
+fn load_sync_server(user_id: str, epoch: str) -> Option<spike_sync.Server> needs { sql.Db, std.sys.Clock } {
+    let devices: Vec<str> = try { load_user_devices(user_id)? } catch { _ => return Option.None }
+    let assets: Vec<SyncAsset> = try { load_sync_assets()? } catch { _ => return Option.None }
+    let infos: Vec<spike_sync.AssetInfo> = Vec.with_capacity<spike_sync.AssetInfo>(assets.len())
+    for i in 0..assets.len() {
+        let a = assets[i]
+        infos.push(spike_sync.AssetInfo {
+            asset_id: a.asset_id.clone(),
+            coord_total: a.coord_total,
+            coord_version: a.coord_version.clone(),
+            deleted: a.deleted,
+        })
+    }
+    let srv: spike_sync.Server = try {
+        sanguine_sync_store.load_server_catalog(user_id, epoch, devices.view_of(), infos.view_of())?
+    } catch {
+        _ => return Option.None,
+    }
+    // Real server clock: S6 defaults to a fixed 2023 test time; align to wall clock so
+    // client HLCs in the current era are accepted (still enforcing the +24h skew limit).
+    let now_u: u64 = sync_now_u64()
+    if now_u > srv.now_ms {
+        srv.now_ms = now_u
+        srv.server_clock.physical = now_u
+        srv.server_clock.counter = 0
+        srv.server_hlc = sync_hlc_now(now_u)
+    }
+    Option.Some(srv)
+}
+
+fn catalog_max_seq() -> i64 needs { sql.Db } fails { sql.Error } {
+    let v: i64 = sql.scalar<i64>("SELECT COALESCE(MAX(catalog_seq), 0) FROM catalog_log", [])?
+    v
+}
+
+fn sync_query_pairs(req: http.Request) -> Option<Vec<(str, str)>> {
+    let raw: str = match (try std.text.from_utf8_slice(req.query())) {
+        .Ok(s) => s,
+        .Err(_) => return Option.None,
+    }
+    try {
+        Option.Some(http.parse_query_pairs(raw)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn parse_u64_param(raw: str) -> Option<u64> {
+    let t: str = raw.trim().clone()
+    if t.len() == 0u64 { return Option.None }
+    try {
+        Option.Some(std.num.parse_u64(t)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+/// POST /api/v1/sync/ops — device Bearer auth, durable push with replay/dedupe.
+pub fn handle_sync_push(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let dev: DeviceAuth = match authenticate_bearer(req) {
+        .Ok(d) => d,
+        .Unauthenticated => return error_401_code("unauthenticated", "valid device Bearer token required"),
+    }
+    if !has_json_content_type(req) { return error_415() }
+    let body: str = match json_body(req) {
+        .Some(b) => b,
+        .None => return error_400("malformed_json", "request body must be valid UTF-8 JSON"),
+    }
+    let parsed: sanguine_sync_store.SyncPushRequest = match sanguine_sync_store.decode_ops_body(body.clone()) {
+        .Ok(r) => r,
+        .Err(e) => {
+            if e.code == "batch_too_large" {
+                return problem_response(413u16, "Content Too Large", "batch_too_large", e.message.clone())
+            }
+            if e.code == "unknown_field" || e.code == "unknown_op_type" || e.code == "invalid_value" || e.code == "invalid_range" || e.code == "invalid_number" || e.code == "invalid_shape" || e.code == "missing_field" {
+                return problem_response(422u16, "Unprocessable Content", e.code.clone(), e.message.clone())
+            }
+            return problem_response(400u16, "Bad Request", e.code.clone(), e.message.clone())
+        }
+    }
+    if parsed.device_id != dev.device_id {
+        return problem_response(403u16, "Forbidden", "device_mismatch", "request device_id does not match authenticated device")
+    }
+    let epoch: str = match ensure_log_epoch() {
+        .Some(e) => e,
+        .None => return error_500(),
+    }
+    let srv: spike_sync.Server = match load_sync_server(dev.user.id.clone(), epoch.clone()) {
+        .Some(s) => s,
+        .None => return error_500(),
+    }
+    let prev_seq: u64 = srv.seq
+    let resp: spike_sync.PushResponse = srv.push(parsed.device_id.clone(), parsed.log_epoch.clone(), parsed.ops.clone())
+    if resp.status == 200u64 {
+        let now_u: u64 = sync_now_u64()
+        let persisted: bool = try {
+            sanguine_sync_store.persist_push_from_server(dev.user.id.clone(), srv, prev_seq, parsed.ops.clone(), resp.clone(), now_u)?
+            true
+        } catch {
+            _ => false,
+        }
+        if !persisted { return error_500() }
+    }
+    let json: str = sanguine_sync_store.encode_push_response(resp.clone())
+    let status: u16 = resp.status.to_u16()
+    if status == 200u16 { return sync_json_ok(200u16, json) }
+    sync_json_problem(status, json)
+}
+
+/// GET /api/v1/sync/ops?after=&limit=&types=
+pub fn handle_sync_pull(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let pairs: Vec<(str, str)> = match sync_query_pairs(req) {
+        .Some(p) => p,
+        .None => return error_400("malformed_request", "malformed query string"),
+    }
+    let after: u64 = 0u64
+    let limit: u64 = 100u64
+    let types_csv: str = "".clone()
+    let asked_epoch: str = "".clone()
+    for i in 0..pairs.len() {
+        let k = pairs[i].0.clone()
+        let v = pairs[i].1.clone()
+        if k == "after" {
+            match parse_u64_param(v) {
+                .Some(x) => after = x,
+                .None => return error_422("after must be a non-negative integer"),
+            }
+        } else if k == "limit" {
+            match parse_u64_param(v) {
+                .Some(x) => if x > 0u64 { limit = if x > 500u64 { 500u64 } else { x } },
+                .None => return error_422("limit must be a positive integer"),
+            }
+        } else if k == "types" {
+            types_csv = v.trim().clone()
+        } else if k == "log_epoch" {
+            asked_epoch = v.clone()
+        }
+    }
+    let epoch: str = match ensure_log_epoch() {
+        .Some(e) => e,
+        .None => return error_500(),
+    }
+    if asked_epoch.len() > 0u64 && asked_epoch != epoch {
+        let now_u: u64 = sync_now_u64()
+        let hlc: str = sync_hlc_now(now_u)
+        let b: std.text.Builder = std.text.Builder.with_capacity(256u64)
+        b.push_str("{\"status\":409,\"code\":\"epoch_mismatch\",\"error_code\":\"epoch_mismatch\",\"log_epoch\":")
+        b.push_str(std.json.encode(epoch.clone()))
+        b.push_str(",\"server_hlc\":")
+        b.push_str(std.json.encode(hlc.clone()))
+        b.push_str(",\"server_time\":")
+        b.push_str(std.json.encode(sanguine_sync_store.iso_time_ms(now_u)))
+        b.push_str("}")
+        return sync_json_problem(409u16, b.finish())
+    }
+    let types: Vec<str> = Vec.with_capacity<str>(4u64)
+    if types_csv.len() > 0u64 {
+        let parts: Vec<str> = std.text.split(types_csv, ",")
+        for p in parts {
+            let t: str = p.trim().clone()
+            if t.len() > 0u64 { types.push(t) }
+        }
+    }
+    let now_u: u64 = sync_now_u64()
+    let resp: spike_sync.PullResponse = try {
+        sanguine_sync_store.load_pull_page(user.id.clone(), epoch.clone(), after, limit, types.view_of(), now_u)?
+    } catch {
+        _ => return error_500(),
+    }
+    let status: u16 = resp.status.to_u16()
+    let json: str = sanguine_sync_store.encode_pull_response(resp.clone())
+    if status == 200u16 { return sync_json_ok(200u16, json) }
+    sync_json_problem(status, json)
+}
+
+/// GET /api/v1/sync/status
+pub fn handle_sync_status(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let epoch: str = match ensure_log_epoch() {
+        .Some(e) => e,
+        .None => return error_500(),
+    }
+    let seq: u64 = match (try sanguine_sync_store.current_seq(user.id.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let meta = match (try sanguine_sync_store.latest_snapshot_meta(user.id.clone())) {
+        .Ok(m) => m,
+        .Err(_) => return error_500(),
+    }
+    let min_ret: u64 = match meta {
+        .Some(m) => m.min_retained_seq,
+        .None => 1u64,
+    }
+    let cat_seq: i64 = match (try catalog_max_seq()) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let now_u: u64 = sync_now_u64()
+    let body: SyncStatusView = SyncStatusView {
+        personal_seq: seq,
+        catalog_seq: if cat_seq > 0i64 { cat_seq.to_u64() } else { 0u64 },
+        min_retained_seq: min_ret,
+        min_retained_catalog_seq: 0u64,
+        log_epoch: epoch,
+        server_time: sanguine_sync_store.iso_time_ms(now_u),
+        server_hlc: sync_hlc_now(now_u),
+    }
+    http.Response.json(200u16, body)
+}
+
+/// GET /api/v1/sync/snapshot — consistent catalog + personal baseline with ETag.
+pub fn handle_sync_snapshot(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let epoch: str = match ensure_log_epoch() {
+        .Some(e) => e,
+        .None => return error_500(),
+    }
+    let srv: spike_sync.Server = match load_sync_server(user.id.clone(), epoch.clone()) {
+        .Some(s) => s,
+        .None => return error_500(),
+    }
+    let cat_seq: i64 = match (try catalog_max_seq()) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let cat_seq_u: u64 = if cat_seq > 0i64 { cat_seq.to_u64() } else { 0u64 }
+    let hash: str = spike_sync.state_hash(srv.state)
+    let etag: str = "\"${hash}-${cat_seq_u}\""
+    match req.header("If-None-Match") {
+        .Some(v) => {
+            if v.trim() == etag {
+                return http.Response.empty(304u16).with_header("ETag", etag)
+            }
+        },
+        .None => (),
+    }
+    let works: Vec<WorkView> = match (try list_works(1000u64)) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let total_works: u64 = works.len()
+    let cat: SnapshotCatalog = SnapshotCatalog {
+        works: works.clone(),
+        genres: Vec.new<WorkView>(),
+        genres_revision: 0u64,
+        total_works: total_works,
+    }
+    let cat_json: str = std.json.encode(cat)
+    let assets: Vec<SyncAsset> = match (try load_sync_assets()) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let assets_json: str = std.json.encode(assets)
+    let personal_json: str = sanguine_sync_store.encode_personal_state(srv.state)
+    let now_u: u64 = sync_now_u64()
+    let hlc: str = sync_hlc_now(now_u)
+    let b: std.text.Builder = std.text.Builder.with_capacity(4096u64 + cat_json.len + personal_json.len)
+    b.push_str("{\"snapshot_seq\":")
+    b.push_u64(srv.seq)
+    b.push_str(",\"catalog_seq\":")
+    b.push_u64(cat_seq_u)
+    b.push_str(",\"min_retained_seq\":")
+    b.push_u64(srv.min_retained_seq)
+    b.push_str(",\"log_epoch\":")
+    b.push_str(std.json.encode(epoch.clone()))
+    b.push_str(",\"server_time\":")
+    b.push_str(std.json.encode(sanguine_sync_store.iso_time_ms(now_u)))
+    b.push_str(",\"server_hlc\":")
+    b.push_str(std.json.encode(hlc.clone()))
+    b.push_str(",\"catalog\":")
+    b.push_str(cat_json)
+    b.push_str(",\"assets\":")
+    b.push_str(assets_json)
+    b.push_str(",\"personal\":")
+    b.push_str(personal_json)
+    b.push_str("}")
+    let resp: http.Response = sync_json_ok(200u16, b.finish())
+    resp.with_header("ETag", etag)
+}
+
+/// GET /api/v1/sync/catalog?after=&limit=
+pub fn handle_sync_catalog(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let pairs: Vec<(str, str)> = match sync_query_pairs(req) {
+        .Some(p) => p,
+        .None => return error_400("malformed_request", "malformed query string"),
+    }
+    let after: u64 = 0u64
+    let limit: u64 = 100u64
+    for i in 0..pairs.len() {
+        if pairs[i].0 == "after" {
+            match parse_u64_param(pairs[i].1.clone()) {
+                .Some(x) => after = x,
+                .None => return error_422("after must be a non-negative integer"),
+            }
+        } else if pairs[i].0 == "limit" {
+            match parse_u64_param(pairs[i].1.clone()) {
+                .Some(x) => if x > 0u64 { limit = if x > 500u64 { 500u64 } else { x } },
+                .None => return error_422("limit must be a positive integer"),
+            }
+        }
+    }
+    let epoch: str = match ensure_log_epoch() {
+        .Some(e) => e,
+        .None => return error_500(),
+    }
+    let fetch_n: i64 = if limit < 100000u64 { (limit + 1u64).to_i64() } else { 100001i64 }
+    let rows: Vec<CatalogLogRow> = match (try sql.query_as<CatalogLogRow>(
+        "SELECT catalog_seq AS catalog_seq, entity_type AS entity_type, entity_id AS entity_id, op AS op, COALESCE(revision, 0) AS revision, changed_at AS changed_at FROM catalog_log WHERE catalog_seq > ? ORDER BY catalog_seq ASC LIMIT ?",
+        [sql.int(after.to_i64()), sql.int(fetch_n)],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let max_rows: u64 = rows.len()
+    let count: u64 = if max_rows > limit { limit } else { max_rows }
+    let has_more: bool = max_rows > limit
+    let next_cursor: u64 = if count > 0u64 { rows[count - 1u64].catalog_seq.to_u64() } else { after }
+    let b: std.text.Builder = std.text.Builder.with_capacity(4096u64)
+    b.push_str("{\"changes\":[")
+    for i in 0..count {
+        let row = rows[i]
+        if i > 0u64 { b.push_str(",") }
+        let work_opt: Option<WorkView> = try { get_work(row.entity_id.clone())? } catch { _ => Option.None }
+        b.push_str("{\"catalog_seq\":")
+        b.push_i64(row.catalog_seq)
+        b.push_str(",\"type\":")
+        b.push_str(std.json.encode(row.entity_type.clone()))
+        b.push_str(",\"id\":")
+        b.push_str(std.json.encode(row.entity_id.clone()))
+        match work_opt {
+            .Some(w) => {
+                b.push_str(",\"op\":\"upsert\",\"revision\":")
+                b.push_u64(w.revision)
+                b.push_str(",\"data\":")
+                b.push_str(std.json.encode(w))
+            },
+            .None => {
+                b.push_str(",\"op\":\"delete\",\"revision\":")
+                b.push_i64(row.revision)
+                b.push_str(",\"data\":null")
+            },
+        }
+        b.push_str("}")
+    }
+    b.push_str("],\"next_cursor\":")
+    b.push_u64(next_cursor)
+    b.push_str(",\"has_more\":")
+    b.push_bool(has_more)
+    b.push_str(",\"min_retained_catalog_seq\":0,\"genres_revision\":0,\"log_epoch\":")
+    b.push_str(std.json.encode(epoch.clone()))
+    b.push_str("}")
+    sync_json_ok(200u16, b.finish())
+}

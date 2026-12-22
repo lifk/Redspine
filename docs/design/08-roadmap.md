@@ -125,7 +125,9 @@ Mock IRC + DCC servers; Blood IRC parser/search/results/DCC logic; OpenSSL FFI f
 - Contract fixture harness + generated OpenAPI; D1 dataset + benchmarks; first `docs/measurements/M2-foundation.md`; Blood-native tests (`blood test`, property tests, deterministic layers); CI (`blood check/lint/test`, builds, benchmark).
 - Security: native KDF + TLS egress layers wired via `ffi`; secrets file; rate limits; audit of FFI wrappers.
 
-**Out of M2:** reading/sync ops, uploads/ingest, metadata providers, acquisition, Android app UI.
+**Out of M2 (original plan):** reading/sync ops, uploads/ingest, metadata providers, acquisition, Android app UI.
+
+**Status 2026-12-23:** M2 foundation and durable personal sync routes are implemented and verified early in `packages/server` + `packages/sync-store` + `packages/web` + `packages/egress` (`bash scripts/verify-m2.sh` → PASS=13 FAIL=0; see `docs/measurements/M2-product.md`). Uploads/ingest, metadata providers, acquisition worker and Android production wiring remain for M3/M4; the original M2 search-filter breadth and backup/restore jobs are still open.
 
 **Exit criteria**
 - Auth (device + web cookie/CSRF), catalog, images, search, merge contract tests pass on Blood.

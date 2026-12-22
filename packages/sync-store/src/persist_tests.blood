@@ -1,0 +1,545 @@
+namespace sanguine_sync_store
+
+const P_T0: u64 = 1_700_000_000_000u64
+const P_D1: str = "019b5c30-1111-7000-8000-000000000001"
+const P_D2: str = "019b5c31-1111-7000-8000-000000000002"
+const P_EPOCH1: str = "8f1c2d9e-6a4b-4f0e-9f3d-2c1b0a998877"
+
+fn setup_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+CREATE TABLE users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'member' CHECK(role IN ('admin', 'member')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+CREATE TABLE user_sync_counter (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    next_seq INTEGER NOT NULL DEFAULT 1 CHECK(next_seq >= 1)
+);
+CREATE TABLE sync_op (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    op_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    asset_id TEXT,
+    collection_id TEXT,
+    annotation_id TEXT,
+    session_id TEXT,
+    hlc TEXT NOT NULL,
+    base_seq INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+    server_received_at INTEGER NOT NULL,
+    PRIMARY KEY(user_id, seq),
+    UNIQUE(user_id, op_id)
+);
+CREATE INDEX idx_sync_op_type ON sync_op(user_id, type, seq);
+CREATE TABLE processed_op (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    op_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    result_json TEXT NOT NULL CHECK(json_valid(result_json)),
+    seq INTEGER,
+    accepted_at INTEGER NOT NULL,
+    PRIMARY KEY(user_id, op_id)
+);
+CREATE TABLE sync_snapshot (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    snapshot_seq INTEGER NOT NULL,
+    catalog_seq INTEGER NOT NULL,
+    min_retained_seq INTEGER NOT NULL DEFAULT 1,
+    state_json TEXT NOT NULL CHECK(json_valid(state_json)),
+    daily_stats_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(daily_stats_json)),
+    log_epoch TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+""")?
+    let _ = sql.exec(
+        "INSERT INTO users (id, username, display_name, role, created_at, updated_at) VALUES ('u1', 'u1', 'User One', 'member', ?, ?)",
+        [sql.int(P_T0.to_i64()), sql.int(P_T0.to_i64())],
+    )?
+}
+
+fn mk_server(user: str, epoch: str) -> spike_sync.Server {
+    let s = spike_sync.Server.new(user, epoch)
+    s.add_device(P_D1)
+    s.add_device(P_D2)
+    s.add_asset("asset-a", 100u64, "fixed_pages")
+    s
+}
+
+fn op_at(op_id: str, dev: str, ms: u64, base: u64, body: spike_sync.OpBody) -> spike_sync.Op {
+    spike_sync.Op {
+        op_id: op_id.clone(),
+        device_id: dev.clone(),
+        hlc: spike_sync.format_hlc(ms, 0u64, dev),
+        base_seq: base,
+        body: body.clone(),
+    }
+}
+
+fn rng(start: u64, end: u64) -> Vec<spike_sync.Range> {
+    let rs: Vec<spike_sync.Range> = [spike_sync.Range { start: start, end: end }]
+    rs
+}
+
+fn ev_body(start: u64, end: u64, source: str) -> spike_sync.OpBody {
+    .ReadEvidence(spike_sync.ReadEvidence {
+        asset_id: "asset-a",
+        ranges: rng(start, end),
+        source: source.clone(),
+        session_id: "sess-ev",
+        layout_fingerprint: "lay-1",
+    })
+}
+
+fn push_persist(
+    user: str,
+    mut srv: spike_sync.Server,
+    dev: str,
+    epoch: str,
+    ops: Vec<spike_sync.Op>,
+    now_ms: u64,
+) -> spike_sync.PushResponse needs { sql.Db } fails { sql.Error } {
+    let prev = srv.seq
+    let resp = srv.push(dev, epoch, ops)
+    if resp.status == 200u64 {
+        persist_push_from_server(user, srv, prev, ops, resp, now_ms)?
+    }
+    resp
+}
+
+fn build_main_scenario(mut srv: spike_sync.Server, user: str) -> (spike_sync.Server, str) needs { sql.Db } fails { sql.Error } {
+    let copy_id = ""
+    // Batch 1 (d1): position, evidence, annotation create.
+    let b1: Vec<spike_sync.Op> = [
+        op_at("op-pos-1", P_D1, P_T0 + 10u64, 0u64, .PositionUpdate(spike_sync.PositionUpdate {
+            asset_id: "asset-a",
+            locator: spike_sync.Locator { kind: "fixed_pages", page: 5u64, global_offset: 4u64, progression_milli: 40u64 },
+            reason: "open", progression: 5u64, total_progression: 100u64,
+        })),
+        op_at("op-ev-1", P_D1, P_T0 + 11u64, 0u64, ev_body(0u64, 20u64, "page_view")),
+        op_at("op-ann-1", P_D1, P_T0 + 12u64, 0u64, .AnnotationCreate(spike_sync.AnnotationCreate {
+            annotation_id: "ann-1", asset_id: "asset-a", kind: "highlight",
+            anchor: "{\"href\":\"ch1.xhtml\"}", range: .Some(spike_sync.Range { start: 0u64, end: 10u64 }),
+            quote: "Hello", note: "first", style: "yellow", chapter_title: "Ch 1", conflict_of: "",
+        })),
+    ]
+    let r1 = push_persist(user, mut srv, P_D1, P_EPOCH1, b1, P_T0 + 100u64)?
+    assert r1.status == 200u64 && r1.accepted.len() == 3u64
+    assert r1.accepted[0].seq == 1u64 && r1.accepted[1].seq == 2u64 && r1.accepted[2].seq == 3u64
+    let ev1_seq = r1.accepted[1].seq
+
+    // Batch 2 (d2): evidence, mask, second device position, reading state, collection + item, session.
+    let b2: Vec<spike_sync.Op> = [
+        op_at("op-ev-2", P_D2, P_T0 + 20u64, 3u64, ev_body(40u64, 60u64, "page_view")),
+        op_at("op-mask-1", P_D2, P_T0 + 21u64, 3u64, .ReadMask(spike_sync.ReadMask {
+            asset_id: "asset-a", ranges: rng(0u64, 10u64), whole: false, kind: "unread",
+        })),
+        op_at("op-pos-2", P_D2, P_T0 + 22u64, 3u64, .PositionUpdate(spike_sync.PositionUpdate {
+            asset_id: "asset-a",
+            locator: spike_sync.Locator { kind: "fixed_pages", page: 61u64, global_offset: 60u64, progression_milli: 600u64 },
+            reason: "jump", progression: 61u64, total_progression: 100u64,
+        })),
+        op_at("op-reading-1", P_D2, P_T0 + 23u64, 3u64, .ReadingStatePatch(spike_sync.ReadingStatePatch {
+            asset_id: "asset-a",
+            fields: spike_sync.ReadingPatchFields {
+                status: .Some("reading"), rating: .Some(4u64), notes: .Some("notes"),
+                started_at: .Some(P_T0 + 20u64), finished_at: .None, physical_page: .None,
+            },
+        })),
+        op_at("op-col-up-1", P_D2, P_T0 + 24u64, 3u64, .CollectionUpsert(spike_sync.CollectionUpsert {
+            collection_id: "col-1", name: .Some("Favorites"), description: .Some("desc"), sort_order: .Some(1u64),
+        })),
+        op_at("op-col-item-1", P_D2, P_T0 + 25u64, 3u64, .CollectionItemSet(spike_sync.CollectionItemSet {
+            collection_id: "col-1", work_id: "work-1", present: true, position: .Some(2u64),
+        })),
+        op_at("op-session-1", P_D2, P_T0 + 26u64, 3u64, .SessionRecord(spike_sync.SessionRecord {
+            session_id: "sess-1", asset_id: "asset-a", started_at: P_T0 + 100u64, ended_at: P_T0 + 5100u64,
+            active_ms: 4000u64, units_seen: 20u64, layout_fingerprint: "lay-1",
+            start_tz_offset_minutes: 60i64, end_tz_offset_minutes: 60i64,
+        })),
+    ]
+    let r2 = push_persist(user, mut srv, P_D2, P_EPOCH1, b2, P_T0 + 101u64)?
+    assert r2.status == 200u64 && r2.accepted.len() == 7u64
+    assert r2.accepted[0].seq == 4u64 && r2.accepted[6].seq == 10u64
+
+    // Batch 3 (d1): normal annotation patch + collection delete.
+    let b3: Vec<spike_sync.Op> = [
+        op_at("op-patch-1", P_D1, P_T0 + 30u64, 10u64, .AnnotationPatch(spike_sync.AnnotationPatch {
+            annotation_id: "ann-1",
+            fields: spike_sync.AnnotationPatchFields { note: .Some("updated"), style: .Some("blue") },
+            base_seq: 10u64,
+        })),
+        op_at("op-col-del-1", P_D1, P_T0 + 31u64, 10u64, .CollectionDelete(spike_sync.CollectionDelete { collection_id: "col-1" })),
+    ]
+    let r3 = push_persist(user, mut srv, P_D1, P_EPOCH1, b3, P_T0 + 102u64)?
+    assert r3.accepted.len() == 2u64 && r3.accepted[1].seq == 12u64
+
+    // Batch 4 (d2): delete annotation at seq 13.
+    let b4: Vec<spike_sync.Op> = [
+        op_at("op-ann-del-1", P_D2, P_T0 + 40u64, 10u64, .AnnotationDelete(spike_sync.AnnotationDelete {
+            annotation_id: "ann-1", base_seq: 10u64,
+        })),
+    ]
+    let r4 = push_persist(user, mut srv, P_D2, P_EPOCH1, b4, P_T0 + 103u64)?
+    assert r4.accepted.len() == 1u64 && r4.accepted[0].seq == 13u64
+
+    // Batch 5 (d1): concurrent edit against tombstone -> synthetic conflict copy at seq 15.
+    let b5: Vec<spike_sync.Op> = [
+        op_at("op-patch-conflict", P_D1, P_T0 + 50u64, 10u64, .AnnotationPatch(spike_sync.AnnotationPatch {
+            annotation_id: "ann-1",
+            fields: spike_sync.AnnotationPatchFields { note: .Some("late words") },
+            base_seq: 0u64,
+        })),
+    ]
+    let r5 = push_persist(user, mut srv, P_D1, P_EPOCH1, b5, P_T0 + 104u64)?
+    assert r5.conflict_copies.len() == 1u64
+    copy_id = r5.conflict_copies[0].annotation_id.clone()
+    assert r5.accepted[0].seq == 14u64 && r5.server_seq == 15u64
+
+    // Batch 6 (d2): accepted evidence, duplicate, permanent rejection, retryable clock rejection.
+    let b6: Vec<spike_sync.Op> = [
+        op_at("op-ev-3", P_D2, P_T0 + 60u64, 13u64, ev_body(60u64, 70u64, "page_view")),
+        op_at("op-ev-1", P_D1, P_T0 + 11u64, 0u64, ev_body(0u64, 20u64, "page_view")),
+        op_at("op-bad-1", P_D2, P_T0 + 61u64, 13u64, ev_body(90u64, 120u64, "page_view")),
+        op_at("op-retry-1", P_D2, P_T0 + 100_000_000u64, 13u64, ev_body(70u64, 80u64, "page_view")),
+    ]
+    let r6 = push_persist(user, mut srv, P_D2, P_EPOCH1, b6, P_T0 + 105u64)?
+    assert r6.accepted.len() == 1u64 && r6.accepted[0].seq == 16u64
+    assert r6.duplicates.len() == 1u64 && r6.duplicates[0].seq == ev1_seq
+    assert r6.rejected.len() == 2u64
+    assert r6.rejected[0].code == "range_out_of_bounds" && !r6.rejected[0].retryable
+    assert r6.rejected[1].code == "clock_out_of_range" && r6.rejected[1].retryable
+    (srv.clone(), copy_id)
+}
+
+test "persistence end-to-end: replay equals live server, conflict copies, cursor pages, epoch rotation" {
+    provide { sql.sqlite.Memory } {
+        setup_schema()?
+        let srv = mk_server("u1", P_EPOCH1)
+        let (final_srv, copy_id) = build_main_scenario(mut srv, "u1")?
+        assert final_srv.seq == 16u64
+        let live_hash = spike_sync.state_hash(final_srv.state)
+        let live_canon = spike_sync.canonical_state(final_srv.state)
+
+        // Database contents: 16 contiguous accepted+synthetic ops, 17 processed rows (16 + 1 reject).
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_op WHERE user_id = 'u1'", [])? == 16i64
+        assert sql.scalar<i64>("SELECT count(*) FROM processed_op WHERE user_id = 'u1'", [])? == 17i64
+        assert sql.scalar<i64>("SELECT count(*) FROM processed_op WHERE user_id = 'u1' AND json_extract(result_json, '$.accepted') = 0", [])? == 1i64
+        assert sql.scalar<i64>("SELECT count(*) FROM processed_op WHERE user_id = 'u1' AND json_extract(result_json, '$.accepted') = 0 AND json_extract(result_json, '$.code') = 'range_out_of_bounds'", [])? == 1i64
+        assert sql.scalar<i64>("SELECT json_extract(result_json, '$.accepted') FROM processed_op WHERE op_id = 'op-bad-1'", [])? == 0i64
+        assert sql.scalar_opt<i64>("SELECT seq FROM processed_op WHERE op_id = 'op-bad-1'", [])? is .None
+        assert sql.scalar<i64>("SELECT next_seq FROM user_sync_counter WHERE user_id = 'u1'", [])? == 17i64
+        assert sql.scalar<str>("SELECT json_extract(payload_json, '$.device_id') FROM sync_op WHERE seq = 1", [])? == P_D1
+        assert sql.scalar<str>("SELECT type FROM sync_op WHERE seq = 15", [])? == "annotation.create"
+        assert sql.scalar<str>("SELECT op_id FROM sync_op WHERE seq = 15", [])? == "conflict-copy:op-patch-conflict"
+        assert sql.scalar<str>("SELECT json_extract(payload_json, '$.device_id') FROM sync_op WHERE seq = 15", [])? == spike_sync.SERVER_DEVICE_ID
+        assert sql.scalar<str>("SELECT json_extract(payload_json, '$.payload.annotation_id') FROM sync_op WHERE seq = 15", [])? == copy_id
+        assert sql.scalar<str>("SELECT log_epoch FROM sync_snapshot WHERE user_id = 'u1'", [])? == P_EPOCH1
+        // retryable rejection was not recorded in processed_op
+        assert sql.scalar_opt<i64>("SELECT seq FROM processed_op WHERE op_id = 'op-retry-1'", [])? is .None
+
+        let loaded = load_server("u1", P_EPOCH1, [P_D1, P_D2], [("asset-a", 100u64, "fixed_pages")])?
+        assert loaded.user_id == "u1"
+        assert loaded.log_epoch == P_EPOCH1
+        assert loaded.seq == final_srv.seq
+        assert loaded.min_retained_seq == 1u64
+        assert loaded.processed.len() == 17u64
+        assert spike_sync.state_hash(loaded.state) == live_hash
+        assert spike_sync.canonical_state(loaded.state) == live_canon
+
+        // Read coverage: [0,20) masked on [0,10), plus [40,60) and [60,70) -> [10,20) U [40,70).
+        match loaded.state.read_states.get_view("asset-a") {
+            .Some(rs) => {
+                assert rs.covered_units == 40u64
+                assert rs.ranges.len() == 2u64
+                assert rs.ranges[0].start == 10u64 && rs.ranges[0].end == 20u64
+                assert rs.ranges[1].start == 40u64 && rs.ranges[1].end == 70u64
+                assert rs.contiguous_frontier_end == 0u64
+                assert rs.furthest_read_end == 70u64
+                assert rs.evidence.len() == 3u64
+                assert rs.masks.len() == 1u64 && rs.masks[0].kind == "unread"
+            },
+            .None => assert false,
+        }
+        assert loaded.state.positions.len() == 2u64
+        assert loaded.state.sessions.contains("sess-1")
+        match loaded.state.sessions.get_view("sess-1") {
+            .Some(s) => assert s.active_ms == 4000u64 && s.units_seen == 20u64,
+            .None => assert false,
+        }
+        match loaded.state.reading_states.get_view("asset-a") {
+            .Some(r) => {
+                assert r.status.value == "reading"
+                assert r.rating.value == 4u64
+                assert r.notes.value == "notes"
+            },
+            .None => assert false,
+        }
+        match loaded.state.collections.get_view("col-1") {
+            .Some(c) => {
+                assert c.deleted.set && c.deleted.value
+                assert c.name.value == "Favorites"
+                assert c.items.contains("work-1")
+            },
+            .None => assert false,
+        }
+        // Original annotation is tombstoned with pre-conflict fields; conflict copy carries late words.
+        match loaded.state.annotations.get_view("ann-1") {
+            .Some(a) => {
+                assert a.deleted.set && a.deleted.value
+                assert a.note.value == "updated"
+                assert a.style.value == "blue"
+            },
+            .None => assert false,
+        }
+        match loaded.state.annotations.get_view(copy_id) {
+            .Some(a) => {
+                assert a.conflict_of == "ann-1"
+                assert a.note.value == "late words"
+                assert a.style.value == "blue"
+                assert a.range.has_range && a.range.value.start == 0u64 && a.range.value.end == 10u64
+            },
+            .None => assert false,
+        }
+
+        // Duplicate / conflicting op_id / replayed rejection behavior matches the live server.
+        let dup = loaded.push(P_D1, P_EPOCH1, [op_at("op-ev-1", P_D1, P_T0 + 11u64, 0u64, ev_body(0u64, 20u64, "page_view"))])
+        assert dup.status == 200u64 && dup.accepted.len() == 0u64
+        assert dup.duplicates.len() == 1u64 && dup.duplicates[0].seq == 2u64
+
+        let conflict = loaded.push(P_D1, P_EPOCH1, [op_at("op-ev-1", P_D1, P_T0 + 70u64, 0u64, ev_body(1u64, 2u64, "manual"))])
+        assert conflict.rejected.len() == 1u64 && conflict.rejected[0].code == "op_id_conflict"
+        assert conflict.duplicates.len() == 0u64 && conflict.accepted.len() == 0u64
+
+        let rej_replay = loaded.push(P_D2, P_EPOCH1, [op_at("op-bad-1", P_D2, P_T0 + 61u64, 13u64, ev_body(90u64, 120u64, "page_view"))])
+        assert rej_replay.rejected.len() == 1u64
+        assert rej_replay.rejected[0].code == "range_out_of_bounds"
+        assert !rej_replay.rejected[0].retryable
+        assert rej_replay.rejected[0].detail == "replayed rejection"
+
+        // Cursor/page equivalence between Server.pull and load_pull_page (limit counts scanned rows).
+        let cur = 0u64
+        let done = false
+        let pages = 0u64
+        while !done {
+            let p1 = loaded.pull(cur, 3u64, [])
+            let p2 = load_pull_page("u1", P_EPOCH1, cur, 3u64, [], P_T0 + 500u64)?
+            assert p1.status == 200u64 && p2.status == 200u64
+            assert p1.next_cursor == p2.next_cursor
+            assert p1.has_more == p2.has_more
+            assert p1.ops.len() == p2.ops.len()
+            for j in 0..p1.ops.len() {
+                assert p1.ops[j].seq == p2.ops[j].seq
+                assert spike_sync.op_fingerprint(p1.ops[j].op.clone()) == spike_sync.op_fingerprint(p2.ops[j].op.clone())
+            }
+            cur = p1.next_cursor
+            pages += 1u64
+            if !p1.has_more { done = true }
+        }
+        assert pages == 6u64 && cur == 16u64
+        assert loaded.pull(16u64, 3u64, []).ops.len() == 0u64
+        assert loaded.pull(16u64, 3u64, []).next_cursor == 16u64
+        let pf1 = loaded.pull(0u64, 100u64, ["read.evidence"])
+        let pf2 = load_pull_page("u1", P_EPOCH1, 0u64, 100u64, ["read.evidence"], P_T0 + 500u64)?
+        assert pf1.ops.len() == pf2.ops.len()
+        assert pf1.next_cursor == pf2.next_cursor && pf1.next_cursor == 16u64
+        for j in 0..pf1.ops.len() {
+            assert pf1.ops[j].seq == pf2.ops[j].seq
+            assert pf1.ops[j].op.type_name() == "read.evidence"
+        }
+
+        // Retryable rejection was not persisted: after clock advance the same op is accepted.
+        let prev_retry = loaded.seq
+        loaded.advance(200_000_000u64)
+        let retried = loaded.push(P_D2, P_EPOCH1, [op_at("op-retry-1", P_D2, P_T0 + 100_000_000u64, 13u64, ev_body(70u64, 80u64, "page_view"))])
+        assert retried.accepted.len() == 1u64 && retried.accepted[0].seq == 17u64
+        persist_push_from_server("u1", loaded, prev_retry, [op_at("op-retry-1", P_D2, P_T0 + 100_000_000u64, 13u64, ev_body(70u64, 80u64, "page_view"))], retried, P_T0 + 300_000_000u64)?
+        assert current_seq("u1")? == 17u64
+
+        // 410 cursor_expired after compaction metadata (all ops retained for replay).
+        let _ = sql.exec("UPDATE sync_snapshot SET min_retained_seq = 6, snapshot_seq = 5 WHERE user_id = 'u1'", [])?
+        let p410 = load_pull_page("u1", P_EPOCH1, 4u64, 10u64, [], P_T0 + 500u64)?
+        assert p410.status == 410u64 && p410.error_code == "cursor_expired"
+        assert p410.snapshot_seq == 5u64 && p410.min_retained_seq == 6u64
+        let loaded_after = load_server("u1", P_EPOCH1, [P_D1, P_D2], [("asset-a", 100u64, "fixed_pages")])?
+        assert loaded_after.seq == 17u64
+        assert loaded_after.min_retained_seq == 6u64
+        assert spike_sync.state_hash(loaded_after.state) == spike_sync.state_hash(loaded.state)
+        let spull410 = loaded_after.pull(4u64, 10u64, [])
+        assert spull410.status == 410u64 && spull410.error_code == "cursor_expired"
+        assert spull410.snapshot_seq == 5u64 && spull410.min_retained_seq == 6u64
+        let spull5 = loaded_after.pull(5u64, 10u64, [])
+        assert spull5.status == 200u64 && spull5.ops.len() == 10u64
+        assert spull5.ops[0].seq == 6u64
+        let dpull5 = load_pull_page("u1", P_EPOCH1, 5u64, 10u64, [], P_T0 + 500u64)?
+        assert dpull5.status == 200u64 && dpull5.ops.len() == 10u64 && dpull5.ops[0].seq == 6u64
+        let p410_high = load_pull_page("u1", P_EPOCH1, 99u64, 10u64, [], P_T0 + 500u64)?
+        assert p410_high.status == 410u64 && p410_high.snapshot_seq == 17u64
+
+        // Epoch rotation: old epoch gets 409 and persists nothing; new epoch persists and reloads.
+        loaded.rotate_epoch("epoch-2")
+        let old_op = op_at("op-old-epoch", P_D1, P_T0 + 200_000_000u64, 17u64, ev_body(80u64, 90u64, "manual"))
+        let r409 = loaded.push(P_D1, P_EPOCH1, [old_op.clone()])
+        assert r409.status == 409u64 && r409.error_code == "epoch_mismatch"
+        assert r409.log_epoch == "epoch-2"
+        persist_push_from_server("u1", loaded, 17u64, [old_op.clone()], r409, P_T0 + 400_000_000u64)?
+        assert current_seq("u1")? == 17u64
+        let accepted_new = loaded.push(P_D1, "epoch-2", [old_op.clone()])
+        assert accepted_new.accepted.len() == 1u64 && accepted_new.accepted[0].seq == 18u64
+        assert accepted_new.log_epoch == "epoch-2"
+        persist_push_from_server("u1", loaded, 17u64, [old_op], accepted_new, P_T0 + 400_000_000u64)?
+        let reloaded = load_server("u1", "epoch-2", [P_D1, P_D2], [("asset-a", 100u64, "fixed_pages")])?
+        assert reloaded.log_epoch == "epoch-2"
+        assert reloaded.seq == 18u64
+        assert reloaded.min_retained_seq == 6u64
+        assert spike_sync.state_hash(reloaded.state) == spike_sync.state_hash(loaded.state)
+        let meta = latest_snapshot_meta("u1")?
+        match meta {
+            .Some(m) => {
+                assert m.log_epoch == "epoch-2"
+                assert m.min_retained_seq == 6u64
+            },
+            .None => assert false,
+        }
+        let old_again = reloaded.push(P_D1, P_EPOCH1, [op_at("op-old2", P_D1, P_T0 + 200_000_000u64, 18u64, ev_body(1u64, 2u64, "manual"))])
+        assert old_again.status == 409u64 && old_again.error_code == "epoch_mismatch"
+        // Reads after compaction metadata still return the suffix.
+        assert loaded_after.pull(5u64, 10u64, []).ops.len() == 10u64
+    }
+}
+
+test "persist_push convenience is idempotent and conflict copies require server source" {
+    provide { sql.sqlite.Memory } {
+        setup_schema()?
+        let srv = mk_server("u1", P_EPOCH1)
+        let ops: Vec<spike_sync.Op> = [
+            op_at("op-p-1", P_D1, P_T0 + 10u64, 0u64, .PositionUpdate(spike_sync.PositionUpdate {
+                asset_id: "asset-a",
+                locator: spike_sync.Locator { kind: "fixed_pages", page: 2u64, global_offset: 1u64, progression_milli: 10u64 },
+                reason: "page_turn", progression: 2u64, total_progression: 100u64,
+            })),
+        ]
+        let resp = srv.push(P_D1, P_EPOCH1, ops)
+        assert resp.status == 200u64 && resp.accepted.len() == 1u64
+        persist_push("u1", ops, resp, P_T0 + 100u64)?
+        // Re-persisting the same response is idempotent.
+        persist_push("u1", ops, resp, P_T0 + 100u64)?
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_op", [])? == 1i64
+        assert sql.scalar<i64>("SELECT count(*) FROM processed_op", [])? == 1i64
+        assert sql.scalar<i64>("SELECT next_seq FROM user_sync_counter", [])? == 2i64
+        assert sql.scalar<str>("SELECT payload_json FROM sync_op WHERE seq = 1", [])?.contains("\"op_id\":\"op-p-1\"")
+        let loaded = load_server("u1", P_EPOCH1, [P_D1, P_D2], [("asset-a", 100u64, "fixed_pages")])?
+        assert loaded.seq == srv.seq
+        assert spike_sync.state_hash(loaded.state) == spike_sync.state_hash(srv.state)
+
+        // Conflict-copy push cannot be persisted from response alone; from_server does persist it.
+        let c1: Vec<spike_sync.Op> = [
+            op_at("op-p-ann", P_D1, P_T0 + 20u64, 1u64, .AnnotationCreate(spike_sync.AnnotationCreate {
+                annotation_id: "ann-c", asset_id: "asset-a", kind: "note", anchor: "a", range: .None,
+                quote: "", note: "orig", style: "", chapter_title: "", conflict_of: "",
+            })),
+        ]
+        let rc1 = srv.push(P_D1, P_EPOCH1, c1)
+        persist_push("u1", c1, rc1, P_T0 + 101u64)?
+        let c2: Vec<spike_sync.Op> = [
+            op_at("op-p-del", P_D1, P_T0 + 30u64, 2u64, .AnnotationDelete(spike_sync.AnnotationDelete { annotation_id: "ann-c", base_seq: 2u64 })),
+        ]
+        let rc2 = srv.push(P_D1, P_EPOCH1, c2)
+        persist_push("u1", c2, rc2, P_T0 + 102u64)?
+        let c3: Vec<spike_sync.Op> = [
+            op_at("op-p-conf", P_D2, P_T0 + 40u64, 0u64, .AnnotationPatch(spike_sync.AnnotationPatch {
+                annotation_id: "ann-c",
+                fields: spike_sync.AnnotationPatchFields { note: .Some("late") },
+                base_seq: 0u64,
+            })),
+        ]
+        let prev = srv.seq
+        let rc3 = srv.push(P_D2, P_EPOCH1, c3)
+        assert rc3.conflict_copies.len() == 1u64
+        let conv: Result<u64, sql.Error> = try {
+            persist_push("u1", c3, rc3, P_T0 + 103u64)?
+            .Ok(1u64)
+        } catch { e => .Err(e) }
+        assert conv is .Err(sql.Error.Usage)
+        assert current_seq("u1")? == 3u64
+        persist_push_from_server("u1", srv, prev, c3, rc3, P_T0 + 103u64)?
+        assert current_seq("u1")? == 5u64
+        // idempotent from_server replay
+        persist_push_from_server("u1", srv, prev, c3, rc3, P_T0 + 103u64)?
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_op", [])? == 5i64
+        let loaded2 = load_server("u1", P_EPOCH1, [P_D1, P_D2], [("asset-a", 100u64, "fixed_pages")])?
+        assert loaded2.seq == srv.seq
+        assert spike_sync.state_hash(loaded2.state) == spike_sync.state_hash(srv.state)
+    }
+}
+
+test "file-backed bsqlite persistence survives reopen" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+    let root = "/tmp/opencode/sync-store-test"
+    let _ = try { std.sys.Fs.remove_tree(root)?; 0i64 } catch { std.sys.IoError { .. } => 0i64 }
+    std.sys.Fs.make_dir_all(root)?
+    let db_path = std.path.join(root, "sync.db")
+    let expected_seq = 0u64
+    let expected_hash = ""
+    let expected_conflict_id = ""
+
+    provide { sql.sqlite.Open(db_path, .{}) } {
+        setup_schema()?
+        let srv = mk_server("u1", P_EPOCH1)
+        let b1: Vec<spike_sync.Op> = [
+            op_at("f-ev-1", P_D1, P_T0 + 10u64, 0u64, ev_body(0u64, 15u64, "page_view")),
+            op_at("f-ann-1", P_D1, P_T0 + 11u64, 0u64, .AnnotationCreate(spike_sync.AnnotationCreate {
+                annotation_id: "f-ann", asset_id: "asset-a", kind: "highlight",
+                anchor: "{\"page\":1}", range: .Some(spike_sync.Range { start: 0u64, end: 5u64 }),
+                quote: "quote", note: "n", style: "yellow", chapter_title: "c1", conflict_of: "",
+            })),
+            op_at("f-del-1", P_D1, P_T0 + 12u64, 1u64, .AnnotationDelete(spike_sync.AnnotationDelete { annotation_id: "f-ann", base_seq: 1u64 })),
+        ]
+        let r1 = push_persist("u1", mut srv, P_D1, P_EPOCH1, b1, P_T0 + 100u64)?
+        assert r1.accepted.len() == 3u64
+        let b2: Vec<spike_sync.Op> = [
+            op_at("f-conf-1", P_D2, P_T0 + 20u64, 0u64, .AnnotationPatch(spike_sync.AnnotationPatch {
+                annotation_id: "f-ann",
+                fields: spike_sync.AnnotationPatchFields { note: .Some("lost words") },
+                base_seq: 0u64,
+            })),
+        ]
+        let r2 = push_persist("u1", mut srv, P_D2, P_EPOCH1, b2, P_T0 + 101u64)?
+        assert r2.conflict_copies.len() == 1u64
+        expected_conflict_id = r2.conflict_copies[0].annotation_id.clone()
+        expected_seq = srv.seq
+        expected_hash = spike_sync.state_hash(srv.state)
+        assert expected_seq == 5u64
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_op", [])? == 5i64
+    }
+
+    // Reopen a fresh connection to the same database file and replay.
+    provide { sql.sqlite.Open(db_path, .{}) } {
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_op", [])? == 5i64
+        let loaded = load_server("u1", P_EPOCH1, [P_D1, P_D2], [("asset-a", 100u64, "fixed_pages")])?
+        assert loaded.seq == expected_seq
+        assert spike_sync.state_hash(loaded.state) == expected_hash
+        match loaded.state.annotations.get_view(expected_conflict_id) {
+            .Some(a) => {
+                assert a.conflict_of == "f-ann"
+                assert a.note.value == "lost words"
+            },
+            .None => assert false,
+        }
+        match loaded.state.read_states.get_view("asset-a") {
+            .Some(rs) => {
+                assert rs.covered_units == 15u64
+                assert rs.ranges.len() == 1u64 && rs.ranges[0].start == 0u64 && rs.ranges[0].end == 15u64
+            },
+            .None => assert false,
+        }
+        let dup = loaded.push(P_D1, P_EPOCH1, [op_at("f-ev-1", P_D1, P_T0 + 10u64, 0u64, ev_body(0u64, 15u64, "page_view"))])
+        assert dup.duplicates.len() == 1u64 && dup.duplicates[0].seq == 1u64
+    }
+    }
+}

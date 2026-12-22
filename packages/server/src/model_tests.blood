@@ -1,0 +1,145 @@
+/// Pure model, validation, error, cookie, timestamp and static filename tests.
+namespace sanguine_server
+
+fn repeat_model_text(chunk: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push(chunk)
+    }
+    out
+}
+
+test "JSON media type accepts application/json parameters only" {
+    assert is_json_media_type("application/json")
+    assert is_json_media_type("application/json; charset=utf-8")
+    assert is_json_media_type("APPLICATION/JSON ; charset=UTF-8")
+    assert !is_json_media_type("text/plain")
+    assert !is_json_media_type("application/jsonx")
+    assert !is_json_media_type("")
+}
+
+test "session cookie formats HttpOnly SameSite=Strict and conditional Secure" {
+    let plain: str = session_cookie("abc123", false) ?? ""
+    assert std.text.contains(plain, "sanguine_admin=abc123")
+    assert std.text.contains(plain, "Path=/")
+    assert std.text.contains(plain, "Max-Age=43200")
+    assert std.text.contains(plain, "SameSite=Strict")
+    assert std.text.contains(plain, "HttpOnly")
+    assert !std.text.contains(plain, "Secure")
+    let secure: str = session_cookie("abc123", true) ?? ""
+    assert std.text.contains(secure, "Secure")
+    assert std.text.contains(secure, "HttpOnly")
+    let cleared: str = clear_cookie(true) ?? ""
+    assert std.text.contains(cleared, "sanguine_admin=;")
+    assert std.text.contains(cleared, "Max-Age=0")
+    assert std.text.contains(cleared, "Secure")
+    assert session_cookie("bad; value", false) is Option.None
+    assert session_cookie("bad\r\nX: y", false) is Option.None
+}
+
+test "problem responses are RFC 9457 problem+json with stable codes and headers" {
+    let r: http.Response = error_409("already_initialized", "already set up")
+    assert r.status == 409u16
+    assert r.content_type == "application/problem+json"
+    let p: Problem = std.json.decode<Problem>(std.text.from_utf8_slice(http.Body.as_bytes(r.body))?)?
+    assert p.status == 409u16
+    assert p.code == "already_initialized"
+    assert p.kind == "https://sanguine.dev/problems/already_initialized"
+    assert r.header("Cache-Control") is Option.Some("no-store")
+    let too_big: http.Response = error_413("too big")
+    assert too_big.status == 413u16
+    assert too_big.content_type == "application/problem+json"
+}
+
+fn setup_req(username: str, password: str) -> SetupRequest {
+    SetupRequest { username: username.clone(), password: password.clone(), server_name: Option.None, library_name: Option.None }
+}
+
+fn work_req(title: str, authors: Vec<str>) -> WorkCreate {
+    WorkCreate { title: title.clone(), authors: authors.clone(), subtitle: Option.None, description: Option.None }
+}
+
+fn pair_req(code: str, name: str) -> PairRequest {
+    PairRequest {
+        code: code.clone(),
+        device: DeviceInput { name: name.clone(), platform: "android".clone(), app_version: "0.1.0".clone() },
+    }
+}
+
+test "setup validation enforces trimmed username, password length and fields" {
+    assert validate_setup(setup_req("  luis  ".clone(), "correct-horse-battery".clone())) is Option.None
+    assert validate_setup(setup_req("luis".clone(), "short".clone())) is Option.Some("password must be at least 12 characters")
+    assert validate_setup(setup_req("   ".clone(), "correct-horse-battery".clone())) is Option.Some("username must be 1..64 characters")
+    assert validate_setup(setup_req(repeat_model_text("a", 65u64), "correct-horse-battery".clone())) is Option.Some("username must be 1..64 characters")
+    assert validate_setup(setup_req("luis".clone(), repeat_model_text("p", 257u64))) is Option.Some("password is too long")
+    assert validate_setup(setup_req("luis\n".clone(), "correct-horse-battery".clone())) is Option.Some("username has control characters")
+}
+
+test "work validation requires title, 1..50 authors and bounded lengths" {
+    assert validate_work_create(work_req("  Dune  ".clone(), ["Frank Herbert".clone()])) is Option.None
+    assert validate_work_create(work_req("   ".clone(), ["Frank Herbert".clone()])) is Option.Some("title must not be empty")
+    assert validate_work_create(work_req(repeat_model_text("x", 201u64), ["Frank Herbert".clone()])) is Option.Some("title is too long")
+    assert validate_work_create(work_req("Dune".clone(), Vec.new<str>())) is Option.Some("at least one author is required")
+    let empty_author: Vec<str> = ["Frank Herbert".clone(), "   ".clone()]
+    assert validate_work_create(work_req("Dune".clone(), empty_author)) is Option.Some("author name must not be empty")
+    let long_author: Vec<str> = [repeat_model_text("a", 101u64)]
+    assert validate_work_create(work_req("Dune".clone(), long_author)) is Option.Some("author name is too long")
+    let many: Vec<str> = Vec.with_capacity<str>(51u64)
+    for i in 0..51u64 {
+        let name: str = "Author "
+        std.text.push_u64(mut name, i)
+        many.push(name)
+    }
+    assert validate_work_create(work_req("Dune".clone(), many)) is Option.Some("too many authors")
+}
+
+test "pairing validation bounds code and device fields and TTL" {
+    assert validate_pair_request(pair_req("ABCD2345".clone(), "Pixel 9".clone())) is Option.None
+    assert validate_pairing_ttl(Option.None) is Option.None
+    assert validate_pairing_ttl(Option.Some(600u64)) is Option.None
+    assert validate_pairing_ttl(Option.Some(0u64)) is Option.Some("ttl_seconds must be 1..600")
+    assert validate_pairing_ttl(Option.Some(601u64)) is Option.Some("ttl_seconds must be 1..600")
+    assert validate_pair_request(pair_req("   ".clone(), "Pixel 9".clone())) is Option.Some("code must be non-empty")
+    assert validate_pair_request(pair_req("ABCD2345".clone(), "  ".clone())) is Option.Some("device.name must be 1..100 characters")
+}
+
+test "timestamp formatting produces RFC 3339 UTC with milliseconds and Z" {
+    let s: str = rfc3339_from_ms(1_700_000_000_123i64)
+    assert std.text.ends_with(s, "Z")
+    assert std.text.contains(s, ".123Z")
+    let whole: str = rfc3339_from_s(1_700_000_000u64)
+    assert std.text.ends_with(whole, ".000Z")
+}
+
+test "admin static filename allowlist accepts assets and rejects traversal/unknown types" {
+    assert content_type_for("index.html") is Option.Some("text/html; charset=utf-8")
+    assert content_type_for("app.js") is Option.Some("application/javascript; charset=utf-8")
+    assert content_type_for("app.wasm") is Option.Some("application/wasm")
+    assert content_type_for("shader.wgsl") is Option.Some("text/plain; charset=utf-8")
+    assert content_type_for("style.css") is Option.Some("text/css; charset=utf-8")
+    assert content_type_for("cover.png") is Option.Some("image/png")
+    assert content_type_for("icon.svg") is Option.Some("image/svg+xml")
+    assert content_type_for("secret.txt") is Option.None
+    assert content_type_for("other.html") is Option.None
+    assert content_type_for("../app.js") is Option.None
+    assert content_type_for("a/b.js") is Option.None
+    assert content_type_for("..") is Option.None
+    assert content_type_for(".env") is Option.None
+    assert content_type_for("") is Option.None
+    assert content_type_for("app.js%00") is Option.None
+}
+
+test "in-memory login limiter blocks after ten failures in one minute and clears" {
+    provide { ServerEnvLive(18080u16, false, "/web".clone()) } {
+        let key: str = "luis"
+        assert !ServerEnv.login_blocked(key, 500u64)
+        for i in 1..=10u64 {
+            ServerEnv.note_login_failure(key, 500u64)
+            assert !ServerEnv.login_blocked(key, 500u64) == (i < 10u64)
+        }
+        assert ServerEnv.login_blocked(key, 500u64)
+        assert !ServerEnv.login_blocked(key, 561u64)
+        ServerEnv.clear_login_failures(key)
+        assert !ServerEnv.login_blocked(key, 500u64)
+    }
+}

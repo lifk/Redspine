@@ -1,0 +1,1001 @@
+/// JSON wire codec and DTO helpers for Sanguine sync (spike_sync model).
+/// Strict request decoding: unknown fields are rejected with stable CodecError codes.
+namespace sanguine_sync_store
+
+pub struct CodecError {
+    pub code: str = ""
+    pub message: str = ""
+    pub path: str = ""
+}
+
+pub fn CodecError.show(e: CodecError) -> str {
+    "${e.code} at ${e.path}: ${e.message}"
+}
+
+/// Decoded POST /api/v1/sync/ops body. Per-op device_id defaults to the top-level device_id.
+pub struct SyncPushRequest {
+    pub device_id: str = ""
+    pub log_epoch: str = ""
+    pub ops: Vec<spike_sync.Op> = []
+}
+
+/// A sync_op row as read from SQL (payload_json is the full op object written by encode_op,
+/// or a legacy payload-only object when device_id is supplied as a fallback).
+pub struct SyncOpRow {
+    pub seq: u64 = 0
+    pub op_id: str = ""
+    pub op_type: str = ""
+    pub device_id: str = ""
+    pub hlc: str = ""
+    pub base_seq: u64 = 0
+    pub payload_json: str = ""
+    pub server_received_at_ms: u64 = 0
+}
+
+priv fn err(code: str, path: str, message: str) -> CodecError {
+    CodecError { code: code.clone(), message: message.clone(), path: path.clone() }
+}
+
+priv fn parse_json(text: str) -> std.json.Value fails { CodecError } {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail err("malformed_json", "$", "invalid JSON")
+    }
+}
+
+priv fn get_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            loop (i: u64 = n) {
+                if i == 0 { break .None }
+                else if keys.get(i - 1) == key { break .Some(values.get(i - 1).clone()) }
+                else { continue(i - 1) }
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn arr_at(v: std.json.Value, i: u64, path: str) -> std.json.Value fails { CodecError } {
+    try {
+        v.at(i)?
+    } catch {
+        NotFound { .. } => fail err("invalid_shape", path, "array index out of range")
+    }
+}
+
+priv fn check_allowed(v: std.json.Value, allowed: [str], path: str) fails { CodecError } {
+    if !(v.kind() is .Object) {
+        fail err("invalid_type", path, "expected object")
+    }
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let ok = false
+                for j in 0..allowed.len() {
+                    if allowed[j] == k { ok = true }
+                }
+                if !ok {
+                    fail err("unknown_field", "${path}.${k}", "unknown field")
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn req_str(v: std.json.Value, key: str, path: str) -> str fails { CodecError } {
+    match get_field(v, key) {
+        .None => fail err("missing_field", "${path}.${key}", "missing required field"),
+        .Some(x) => match x.as_str() {
+            .Some(s) => s,
+            .None => fail err("invalid_type", "${path}.${key}", "expected string"),
+        },
+    }
+}
+
+priv fn opt_str(v: std.json.Value, key: str, path: str) -> Option<str> fails { CodecError } {
+    match get_field(v, key) {
+        .None => .None,
+        .Some(x) => {
+            if x.is_null() {
+                .None
+            } else {
+                match x.as_str() {
+                    .Some(s) => .Some(s),
+                    .None => fail err("invalid_type", "${path}.${key}", "expected string"),
+                }
+            }
+        },
+    }
+}
+
+priv fn opt_str_or(v: std.json.Value, key: str, path: str, fallback: str) -> str fails { CodecError } {
+    match opt_str(v, key, path)? {
+        .Some(s) => s,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn opt_u64(v: std.json.Value, key: str, path: str) -> Option<u64> fails { CodecError } {
+    match get_field(v, key) {
+        .None => .None,
+        .Some(x) => {
+            if x.is_null() {
+                .None
+            } else if !x.is_number() {
+                fail err("invalid_type", "${path}.${key}", "expected unsigned integer")
+            } else {
+                match x.as_u64() {
+                    .Some(n) => .Some(n),
+                    .None => fail err("invalid_number", "${path}.${key}", "expected unsigned integer"),
+                }
+            }
+        },
+    }
+}
+
+priv fn req_u64(v: std.json.Value, key: str, path: str) -> u64 fails { CodecError } {
+    match opt_u64(v, key, path)? {
+        .Some(n) => n,
+        .None => fail err("missing_field", "${path}.${key}", "missing required field"),
+    }
+}
+
+priv fn opt_u64_or(v: std.json.Value, key: str, path: str, fallback: u64) -> u64 fails { CodecError } {
+    match opt_u64(v, key, path)? {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+priv fn opt_i64(v: std.json.Value, key: str, path: str) -> Option<i64> fails { CodecError } {
+    match get_field(v, key) {
+        .None => .None,
+        .Some(x) => {
+            if x.is_null() {
+                .None
+            } else if !x.is_number() {
+                fail err("invalid_type", "${path}.${key}", "expected signed integer")
+            } else {
+                match x.as_i64() {
+                    .Some(n) => .Some(n),
+                    .None => fail err("invalid_number", "${path}.${key}", "expected signed integer"),
+                }
+            }
+        },
+    }
+}
+
+priv fn opt_i64_or(v: std.json.Value, key: str, path: str, fallback: i64) -> i64 fails { CodecError } {
+    match opt_i64(v, key, path)? {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+priv fn opt_bool(v: std.json.Value, key: str, path: str) -> Option<bool> fails { CodecError } {
+    match get_field(v, key) {
+        .None => .None,
+        .Some(x) => {
+            if x.is_null() {
+                .None
+            } else {
+                match x.as_bool() {
+                    .Some(b) => .Some(b),
+                    .None => fail err("invalid_type", "${path}.${key}", "expected boolean"),
+                }
+            }
+        },
+    }
+}
+
+priv fn req_bool(v: std.json.Value, key: str, path: str) -> bool fails { CodecError } {
+    match opt_bool(v, key, path)? {
+        .Some(b) => b,
+        .None => fail err("missing_field", "${path}.${key}", "missing required field"),
+    }
+}
+
+priv fn decode_range(v: std.json.Value, path: str) -> spike_sync.Range fails { CodecError } {
+    if !v.is_array() {
+        fail err("invalid_type", path, "range must be [start,end]")
+    }
+    if v.len() != 2 {
+        fail err("invalid_range", path, "range must have two elements")
+    }
+    let s0 = arr_at(v, 0, path)?
+    let e0 = arr_at(v, 1, path)?
+    if !s0.is_number() || !e0.is_number() {
+        fail err("invalid_type", path, "range bounds must be numbers")
+    }
+    let start = match s0.as_u64() {
+        .Some(n) => n,
+        .None => fail err("invalid_number", path, "range start must be unsigned integer"),
+    }
+    let end = match e0.as_u64() {
+        .Some(n) => n,
+        .None => fail err("invalid_number", path, "range end must be unsigned integer"),
+    }
+    if start >= end {
+        fail err("invalid_range", path, "range start must be < end")
+    }
+    spike_sync.Range { start: start, end: end }
+}
+
+priv fn decode_ranges_list(v: std.json.Value, path: str) -> Vec<spike_sync.Range> fails { CodecError } {
+    if !v.is_array() {
+        fail err("invalid_type", path, "expected array of ranges")
+    }
+    let out: Vec<spike_sync.Range> = Vec.with_capacity<spike_sync.Range>(v.len())
+    for i in 0..v.len() {
+        let rv = arr_at(v, i, path)?
+        out.push(decode_range(rv, path)?)
+    }
+    out
+}
+
+priv fn opt_range(v: std.json.Value, key: str, path: str) -> Option<spike_sync.Range> fails { CodecError } {
+    match get_field(v, key) {
+        .None => .None,
+        .Some(x) => {
+            if x.is_null() { .None } else { .Some(decode_range(x, "${path}.${key}")?) }
+        },
+    }
+}
+
+priv fn id_from(payload: std.json.Value, op: std.json.Value, field: str, path: str) -> str fails { CodecError } {
+    match get_field(payload, field) {
+        .Some(x) => {
+            if x.is_null() {
+                req_str(op, field, path)?
+            } else {
+                match x.as_str() {
+                    .Some(s) => s,
+                    .None => fail err("invalid_type", "${path}.payload.${field}", "expected string"),
+                }
+            }
+        },
+        .None => req_str(op, field, path)?,
+    }
+}
+
+priv fn opt_id_from(payload: std.json.Value, op: std.json.Value, field: str, path: str) -> str fails { CodecError } {
+    match opt_str(payload, field, "${path}.payload")? {
+        .Some(s) => s,
+        .None => opt_str_or(op, field, path, "")?,
+    }
+}
+
+priv fn decode_locator(v: std.json.Value, path: str) -> spike_sync.Locator fails { CodecError } {
+    // Locator display hints from doc 04 §4.4 are accepted and ignored (not modeled by spike Locator).
+    check_allowed(v, ["v", "kind", "page", "global_offset", "progression_milli", "href", "spine_index", "local_offset", "progression", "excerpt", "zoom", "scroll"], path)?
+    let kind = req_str(v, "kind", path)?
+    let page = opt_u64_or(v, "page", path, 1)?
+    let global_offset = opt_u64_or(v, "global_offset", path, 0)?
+    let prog_milli = opt_u64(v, "progression_milli", path)?
+    let mut_prog_milli = 0u64
+    if prog_milli is .Some(n) {
+        mut_prog_milli = n
+    } else {
+        match get_field(v, "progression") {
+            .Some(pv) => {
+                if pv.is_number() {
+                    match pv.as_f64() {
+                        .Some(f) => {
+                            if f >= 0.0 && f <= 1.0 {
+                                mut_prog_milli = (f * 1000.0 + 0.5).to_u64()
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    spike_sync.Locator { kind: kind, page: page, global_offset: global_offset, progression_milli: mut_prog_milli }
+}
+
+priv fn decode_body(op_type: str, payload: std.json.Value, op: std.json.Value, op_base_seq: u64, path: str) -> spike_sync.OpBody fails { CodecError } {
+    let ppath = "${path}.payload"
+    if op_type == "position.update" {
+        check_allowed(payload, ["asset_id", "locator", "reason", "progression", "total_progression"], ppath)?
+        let asset_id = id_from(payload, op, "asset_id", path)?
+        let loc_val = match get_field(payload, "locator") {
+            .Some(x) => x,
+            .None => fail err("missing_field", "${ppath}.locator", "missing required field"),
+        }
+        let locator = decode_locator(loc_val, "${ppath}.locator")?
+        let reason = req_str(payload, "reason", ppath)?
+        let progression = opt_u64_or(payload, "progression", ppath, 0)?
+        let total_progression = opt_u64_or(payload, "total_progression", ppath, 0)?
+        return .PositionUpdate(spike_sync.PositionUpdate {
+            asset_id: asset_id, locator: locator, reason: reason,
+            progression: progression, total_progression: total_progression,
+        })
+    }
+    if op_type == "read.evidence" {
+        check_allowed(payload, ["asset_id", "ranges", "source", "session_id", "layout_fingerprint"], ppath)?
+        let asset_id = id_from(payload, op, "asset_id", path)?
+        let ranges_val = match get_field(payload, "ranges") {
+            .Some(x) => x,
+            .None => fail err("missing_field", "${ppath}.ranges", "missing required field"),
+        }
+        let ranges = decode_ranges_list(ranges_val, "${ppath}.ranges")?
+        if ranges.is_empty() {
+            fail err("invalid_range", "${ppath}.ranges", "ranges must not be empty")
+        }
+        let source = req_str(payload, "source", ppath)?
+        let session_id = opt_str_or(payload, "session_id", ppath, "")?
+        let layout_fingerprint = opt_str_or(payload, "layout_fingerprint", ppath, "")?
+        return .ReadEvidence(spike_sync.ReadEvidence {
+            asset_id: asset_id, ranges: ranges, source: source,
+            session_id: session_id, layout_fingerprint: layout_fingerprint,
+        })
+    }
+    if op_type == "read.mask" {
+        check_allowed(payload, ["asset_id", "ranges", "whole", "kind"], ppath)?
+        let asset_id = id_from(payload, op, "asset_id", path)?
+        let whole = match opt_bool(payload, "whole", ppath)? { .Some(b) => b, .None => false }
+        let ranges = match get_field(payload, "ranges") {
+            .Some(rv) => {
+                if rv.is_null() { [] } else { decode_ranges_list(rv, "${ppath}.ranges")? }
+            },
+            .None => [],
+        }
+        if !whole && ranges.is_empty() {
+            fail err("invalid_range", "${ppath}.ranges", "mask ranges required when whole is false")
+        }
+        let kind = req_str(payload, "kind", ppath)?
+        return .ReadMask(spike_sync.ReadMask {
+            asset_id: asset_id, ranges: ranges, whole: whole, kind: kind,
+        })
+    }
+    if op_type == "annotation.create" {
+        check_allowed(payload, ["annotation_id", "asset_id", "kind", "anchor", "range", "quote", "note", "style", "chapter_title", "conflict_of"], ppath)?
+        let annotation_id = id_from(payload, op, "annotation_id", path)?
+        let asset_id = id_from(payload, op, "asset_id", path)?
+        let kind = req_str(payload, "kind", ppath)?
+        let anchor = req_str(payload, "anchor", ppath)?
+        let range = opt_range(payload, "range", ppath)?
+        let quote = opt_str_or(payload, "quote", ppath, "")?
+        let note = opt_str_or(payload, "note", ppath, "")?
+        let style = opt_str_or(payload, "style", ppath, "")?
+        let chapter_title = opt_str_or(payload, "chapter_title", ppath, "")?
+        let conflict_of = opt_str_or(payload, "conflict_of", ppath, "")?
+        return .AnnotationCreate(spike_sync.AnnotationCreate {
+            annotation_id: annotation_id, asset_id: asset_id, kind: kind, anchor: anchor,
+            range: range, quote: quote, note: note, style: style,
+            chapter_title: chapter_title, conflict_of: conflict_of,
+        })
+    }
+    if op_type == "annotation.patch" {
+        check_allowed(payload, ["annotation_id", "fields", "base_seq"], ppath)?
+        let annotation_id = id_from(payload, op, "annotation_id", path)?
+        let fields_val = match get_field(payload, "fields") {
+            .Some(x) => x,
+            .None => fail err("missing_field", "${ppath}.fields", "missing required field"),
+        }
+        let fpath = "${ppath}.fields"
+        check_allowed(fields_val, ["note", "style", "anchor", "quote", "range", "chapter_title"], fpath)?
+        let fields = spike_sync.AnnotationPatchFields {
+            note: opt_str(fields_val, "note", fpath)?,
+            style: opt_str(fields_val, "style", fpath)?,
+            anchor: opt_str(fields_val, "anchor", fpath)?,
+            quote: opt_str(fields_val, "quote", fpath)?,
+            range: opt_range(fields_val, "range", fpath)?,
+            chapter_title: opt_str(fields_val, "chapter_title", fpath)?,
+        }
+        let body_base = opt_u64_or(payload, "base_seq", ppath, op_base_seq)?
+        return .AnnotationPatch(spike_sync.AnnotationPatch {
+            annotation_id: annotation_id, fields: fields, base_seq: body_base,
+        })
+    }
+    if op_type == "annotation.delete" {
+        check_allowed(payload, ["annotation_id", "base_seq"], ppath)?
+        let annotation_id = id_from(payload, op, "annotation_id", path)?
+        let body_base = opt_u64_or(payload, "base_seq", ppath, op_base_seq)?
+        return .AnnotationDelete(spike_sync.AnnotationDelete {
+            annotation_id: annotation_id, base_seq: body_base,
+        })
+    }
+    if op_type == "reading_state.patch" {
+        check_allowed(payload, ["asset_id", "fields"], ppath)?
+        let asset_id = id_from(payload, op, "asset_id", path)?
+        let fields_val = match get_field(payload, "fields") {
+            .Some(x) => x,
+            .None => fail err("missing_field", "${ppath}.fields", "missing required field"),
+        }
+        let fpath = "${ppath}.fields"
+        check_allowed(fields_val, ["status", "rating", "notes", "started_at", "finished_at", "physical_page"], fpath)?
+        let fields = spike_sync.ReadingPatchFields {
+            status: opt_str(fields_val, "status", fpath)?,
+            rating: opt_u64(fields_val, "rating", fpath)?,
+            notes: opt_str(fields_val, "notes", fpath)?,
+            started_at: opt_u64(fields_val, "started_at", fpath)?,
+            finished_at: opt_u64(fields_val, "finished_at", fpath)?,
+            physical_page: opt_u64(fields_val, "physical_page", fpath)?,
+        }
+        return .ReadingStatePatch(spike_sync.ReadingStatePatch { asset_id: asset_id, fields: fields })
+    }
+    if op_type == "collection.upsert" {
+        check_allowed(payload, ["collection_id", "name", "description", "sort_order"], ppath)?
+        let collection_id = id_from(payload, op, "collection_id", path)?
+        return .CollectionUpsert(spike_sync.CollectionUpsert {
+            collection_id: collection_id,
+            name: opt_str(payload, "name", ppath)?,
+            description: opt_str(payload, "description", ppath)?,
+            sort_order: opt_u64(payload, "sort_order", ppath)?,
+        })
+    }
+    if op_type == "collection.delete" {
+        check_allowed(payload, ["collection_id"], ppath)?
+        let collection_id = id_from(payload, op, "collection_id", path)?
+        return .CollectionDelete(spike_sync.CollectionDelete { collection_id: collection_id })
+    }
+    if op_type == "collection.item.set" {
+        check_allowed(payload, ["collection_id", "work_id", "present", "position"], ppath)?
+        let collection_id = id_from(payload, op, "collection_id", path)?
+        let work_id = req_str(payload, "work_id", ppath)?
+        let present = req_bool(payload, "present", ppath)?
+        return .CollectionItemSet(spike_sync.CollectionItemSet {
+            collection_id: collection_id, work_id: work_id, present: present,
+            position: opt_u64(payload, "position", ppath)?,
+        })
+    }
+    if op_type == "session.record" {
+        check_allowed(payload, ["session_id", "asset_id", "started_at", "ended_at", "active_ms", "units_seen", "layout_fingerprint", "start_tz_offset_minutes", "end_tz_offset_minutes"], ppath)?
+        let session_id = id_from(payload, op, "session_id", path)?
+        let asset_id = id_from(payload, op, "asset_id", path)?
+        return .SessionRecord(spike_sync.SessionRecord {
+            session_id: session_id, asset_id: asset_id,
+            started_at: req_u64(payload, "started_at", ppath)?,
+            ended_at: req_u64(payload, "ended_at", ppath)?,
+            active_ms: req_u64(payload, "active_ms", ppath)?,
+            units_seen: opt_u64_or(payload, "units_seen", ppath, 0)?,
+            layout_fingerprint: opt_str_or(payload, "layout_fingerprint", ppath, "")?,
+            start_tz_offset_minutes: opt_i64_or(payload, "start_tz_offset_minutes", ppath, 0)?,
+            end_tz_offset_minutes: opt_i64_or(payload, "end_tz_offset_minutes", ppath, 0)?,
+        })
+    }
+    fail err("unknown_op_type", "${path}.type", "unknown op type")
+}
+
+priv fn decode_op_value(v: std.json.Value, default_device: str, path: str) -> spike_sync.Op fails { CodecError } {
+    check_allowed(v, ["op_id", "device_id", "type", "hlc", "base_seq", "asset_id", "collection_id", "annotation_id", "session_id", "payload"], path)?
+    let op_id = req_str(v, "op_id", path)?
+    let op_type = req_str(v, "type", path)?
+    let hlc = req_str(v, "hlc", path)?
+    let base_seq = opt_u64_or(v, "base_seq", path, 0)?
+    let device_id = match opt_str(v, "device_id", path)? {
+        .Some(d) => d,
+        .None => {
+            if default_device.is_empty() {
+                fail err("missing_field", "${path}.device_id", "missing device_id")
+            }
+            default_device.clone()
+        },
+    }
+    let payload = match get_field(v, "payload") {
+        .Some(p) => p,
+        .None => fail err("missing_field", "${path}.payload", "missing required field"),
+    }
+    check_allowed(payload, ["asset_id", "collection_id", "annotation_id", "session_id", "locator", "reason", "progression", "total_progression", "ranges", "source", "layout_fingerprint", "whole", "kind", "anchor", "range", "quote", "note", "style", "chapter_title", "conflict_of", "fields", "base_seq", "name", "description", "sort_order", "work_id", "present", "position", "started_at", "ended_at", "active_ms", "units_seen", "start_tz_offset_minutes", "end_tz_offset_minutes"], "${path}.payload")?
+    let body = decode_body(op_type, payload, v, base_seq, path)?
+    spike_sync.Op { op_id: op_id, device_id: device_id, hlc: hlc, base_seq: base_seq, body: body }
+}
+
+pub fn decode_op_object(v: std.json.Value) -> Result<spike_sync.Op, CodecError> {
+    try {
+        .Ok(decode_op_value(v, "", "$")?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+pub fn decode_op(json: str) -> Result<spike_sync.Op, CodecError> {
+    try {
+        let v = parse_json(json)?
+        .Ok(decode_op_value(v, "", "$")?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+priv fn decode_ops_body_impl(body_json: str) -> SyncPushRequest fails { CodecError } {
+    let root = parse_json(body_json)?
+    check_allowed(root, ["device_id", "log_epoch", "ops"], "$")?
+    let device_id = req_str(root, "device_id", "$")?
+    if device_id.is_empty() {
+        fail err("invalid_value", "$.device_id", "device_id must not be empty")
+    }
+    let log_epoch = req_str(root, "log_epoch", "$")?
+    let ops_val = match get_field(root, "ops") {
+        .Some(x) => x,
+        .None => fail err("missing_field", "$.ops", "missing required field"),
+    }
+    if !ops_val.is_array() {
+        fail err("invalid_type", "$.ops", "expected array")
+    }
+    if ops_val.len() > 500u64 {
+        fail err("batch_too_large", "$.ops", "more than 500 ops")
+    }
+    let ops: Vec<spike_sync.Op> = Vec.with_capacity<spike_sync.Op>(ops_val.len())
+    for i in 0..ops_val.len() {
+        let ov = arr_at(ops_val, i, "$.ops")?
+        let op = decode_op_value(ov, device_id, "$.ops[${i}]")?
+        ops.push(op)
+    }
+    SyncPushRequest { device_id: device_id, log_epoch: log_epoch, ops: ops }
+}
+
+pub fn decode_ops_body(body_json: str) -> Result<SyncPushRequest, CodecError> {
+    try {
+        .Ok(decode_ops_body_impl(body_json)?)
+    } catch {
+        e => .Err(e)
+    }
+}
+
+// ---- Encoding helpers ----
+
+priv fn enc_str(mut o: str, s: str) {
+    o.push(std.json.encode(s))
+}
+
+priv fn enc_key(mut o: str, k: str) {
+    enc_str(mut o, k)
+    o.push(":")
+}
+
+priv fn enc_bool(mut o: str, b: bool) {
+    if b { o.push("true") } else { o.push("false") }
+}
+
+priv fn enc_ranges(mut o: str, ranges: Vec<spike_sync.Range>) {
+    o.push("[")
+    for i in 0..ranges.len() {
+        if i > 0u64 { o.push(",") }
+        let r = ranges[i]
+        o.push("[")
+        o.push_u64(r.start)
+        o.push(",")
+        o.push_u64(r.end)
+        o.push("]")
+    }
+    o.push("]")
+}
+
+priv fn enc_range_opt(mut o: str, r: Option<spike_sync.Range>) -> bool {
+    if r is .Some(v) {
+        o.push("[")
+        o.push_u64(v.start)
+        o.push(",")
+        o.push_u64(v.end)
+        o.push("]")
+        true
+    } else { false }
+}
+
+/// ISO-8601 UTC timestamp with millisecond precision, e.g. 2026-12-22T10:20:00.500Z.
+pub fn iso_time_ms(ms: u64) -> str {
+    let t = std.time.Timestamp { ns: ms.to_i64() * 1_000_000i64 }
+    let raw = std.time.format_rfc3339(t)
+    let dot: Option<u64> = try { .Some(raw.find(".")?) } catch { NotFound { .. } => .None }
+    let out = ""
+    if dot is .Some(d) {
+        let prefix = raw[0..d + 1u64].clone()
+        let frac = raw[d + 1u64..raw.len() - 1u64].clone()
+        out.push(prefix)
+        if frac.len() >= 3u64 {
+            out.push(frac[0..3u64])
+        } else {
+            out.push(frac)
+            while out.len() < prefix.len() + 3u64 { out.push("0") }
+        }
+        out.push("Z")
+    } else {
+        let prefix = raw[0..raw.len() - 1u64].clone()
+        out.push(prefix)
+        out.push(".000Z")
+    }
+    out
+}
+
+/// Encode just the payload object of an op (doc 04 §6.2 shape).
+pub fn encode_op_payload(op: spike_sync.Op) -> str {
+    let o = "{"
+    match op.body {
+        .PositionUpdate(p) => {
+            enc_key(mut o, "asset_id"); enc_str(mut o, p.asset_id); o.push(",")
+            enc_key(mut o, "locator")
+            let l = "{"
+            enc_key(mut l, "kind"); enc_str(mut l, p.locator.kind); l.push(",")
+            enc_key(mut l, "page"); l.push_u64(p.locator.page); l.push(",")
+            enc_key(mut l, "global_offset"); l.push_u64(p.locator.global_offset); l.push(",")
+            enc_key(mut l, "progression_milli"); l.push_u64(p.locator.progression_milli)
+            l.push("}")
+            o.push(l); o.push(",")
+            enc_key(mut o, "reason"); enc_str(mut o, p.reason); o.push(",")
+            enc_key(mut o, "progression"); o.push_u64(p.progression); o.push(",")
+            enc_key(mut o, "total_progression"); o.push_u64(p.total_progression)
+        },
+        .ReadEvidence(p) => {
+            enc_key(mut o, "asset_id"); enc_str(mut o, p.asset_id); o.push(",")
+            enc_key(mut o, "ranges"); enc_ranges(mut o, p.ranges); o.push(",")
+            enc_key(mut o, "source"); enc_str(mut o, p.source)
+            if !p.session_id.is_empty() {
+                o.push(","); enc_key(mut o, "session_id"); enc_str(mut o, p.session_id)
+            }
+            if !p.layout_fingerprint.is_empty() {
+                o.push(","); enc_key(mut o, "layout_fingerprint"); enc_str(mut o, p.layout_fingerprint)
+            }
+        },
+        .ReadMask(p) => {
+            enc_key(mut o, "asset_id"); enc_str(mut o, p.asset_id)
+            if p.whole {
+                o.push(","); enc_key(mut o, "whole"); enc_bool(mut o, true)
+                if !p.ranges.is_empty() {
+                    o.push(","); enc_key(mut o, "ranges"); enc_ranges(mut o, p.ranges)
+                }
+            } else {
+                o.push(","); enc_key(mut o, "ranges"); enc_ranges(mut o, p.ranges)
+                o.push(","); enc_key(mut o, "whole"); enc_bool(mut o, false)
+            }
+            o.push(","); enc_key(mut o, "kind"); enc_str(mut o, p.kind)
+        },
+        .AnnotationCreate(p) => {
+            enc_key(mut o, "annotation_id"); enc_str(mut o, p.annotation_id); o.push(",")
+            enc_key(mut o, "asset_id"); enc_str(mut o, p.asset_id); o.push(",")
+            enc_key(mut o, "kind"); enc_str(mut o, p.kind); o.push(",")
+            enc_key(mut o, "anchor"); enc_str(mut o, p.anchor)
+            if p.range is .Some(r) {
+                o.push(","); enc_key(mut o, "range")
+                o.push("["); o.push_u64(r.start); o.push(","); o.push_u64(r.end); o.push("]")
+            }
+            o.push(","); enc_key(mut o, "quote"); enc_str(mut o, p.quote)
+            o.push(","); enc_key(mut o, "note"); enc_str(mut o, p.note)
+            o.push(","); enc_key(mut o, "style"); enc_str(mut o, p.style)
+            o.push(","); enc_key(mut o, "chapter_title"); enc_str(mut o, p.chapter_title)
+            o.push(","); enc_key(mut o, "conflict_of"); enc_str(mut o, p.conflict_of)
+        },
+        .AnnotationPatch(p) => {
+            enc_key(mut o, "annotation_id"); enc_str(mut o, p.annotation_id); o.push(",")
+            enc_key(mut o, "fields")
+            let f = "{"
+            let first = true
+            if p.fields.note is .Some(v) {
+                enc_key(mut f, "note"); enc_str(mut f, v); first = false
+            }
+            if p.fields.style is .Some(v) {
+                if !first { f.push(",") }; enc_key(mut f, "style"); enc_str(mut f, v); first = false
+            }
+            if p.fields.anchor is .Some(v) {
+                if !first { f.push(",") }; enc_key(mut f, "anchor"); enc_str(mut f, v); first = false
+            }
+            if p.fields.quote is .Some(v) {
+                if !first { f.push(",") }; enc_key(mut f, "quote"); enc_str(mut f, v); first = false
+            }
+            if p.fields.range is .Some(v) {
+                if !first { f.push(",") }; enc_key(mut f, "range")
+                f.push("["); f.push_u64(v.start); f.push(","); f.push_u64(v.end); f.push("]"); first = false
+            }
+            if p.fields.chapter_title is .Some(v) {
+                if !first { f.push(",") }; enc_key(mut f, "chapter_title"); enc_str(mut f, v); first = false
+            }
+            f.push("}")
+            o.push(f); o.push(",")
+            enc_key(mut o, "base_seq"); o.push_u64(p.base_seq)
+        },
+        .AnnotationDelete(p) => {
+            enc_key(mut o, "annotation_id"); enc_str(mut o, p.annotation_id); o.push(",")
+            enc_key(mut o, "base_seq"); o.push_u64(p.base_seq)
+        },
+        .ReadingStatePatch(p) => {
+            enc_key(mut o, "asset_id"); enc_str(mut o, p.asset_id); o.push(",")
+            enc_key(mut o, "fields")
+            let f = "{"
+            let first = true
+            if p.fields.status is .Some(v) {
+                enc_key(mut f, "status"); enc_str(mut f, v); first = false
+            }
+            if p.fields.rating is .Some(v) {
+                if !first { f.push(",") }; enc_key(mut f, "rating"); f.push_u64(v); first = false
+            }
+            if p.fields.notes is .Some(v) {
+                if !first { f.push(",") }; enc_key(mut f, "notes"); enc_str(mut f, v); first = false
+            }
+            if p.fields.started_at is .Some(v) {
+                if !first { f.push(",") }; enc_key(mut f, "started_at"); f.push_u64(v); first = false
+            }
+            if p.fields.finished_at is .Some(v) {
+                if !first { f.push(",") }; enc_key(mut f, "finished_at"); f.push_u64(v); first = false
+            }
+            if p.fields.physical_page is .Some(v) {
+                if !first { f.push(",") }; enc_key(mut f, "physical_page"); f.push_u64(v); first = false
+            }
+            f.push("}")
+            o.push(f)
+        },
+        .CollectionUpsert(p) => {
+            enc_key(mut o, "collection_id"); enc_str(mut o, p.collection_id)
+            if p.name is .Some(v) { o.push(","); enc_key(mut o, "name"); enc_str(mut o, v) }
+            if p.description is .Some(v) { o.push(","); enc_key(mut o, "description"); enc_str(mut o, v) }
+            if p.sort_order is .Some(v) { o.push(","); enc_key(mut o, "sort_order"); o.push_u64(v) }
+        },
+        .CollectionDelete(p) => {
+            enc_key(mut o, "collection_id"); enc_str(mut o, p.collection_id)
+        },
+        .CollectionItemSet(p) => {
+            enc_key(mut o, "collection_id"); enc_str(mut o, p.collection_id); o.push(",")
+            enc_key(mut o, "work_id"); enc_str(mut o, p.work_id); o.push(",")
+            enc_key(mut o, "present"); enc_bool(mut o, p.present)
+            if p.position is .Some(v) {
+                o.push(","); enc_key(mut o, "position"); o.push_u64(v)
+            }
+        },
+        .SessionRecord(p) => {
+            enc_key(mut o, "session_id"); enc_str(mut o, p.session_id); o.push(",")
+            enc_key(mut o, "asset_id"); enc_str(mut o, p.asset_id); o.push(",")
+            enc_key(mut o, "started_at"); o.push_u64(p.started_at); o.push(",")
+            enc_key(mut o, "ended_at"); o.push_u64(p.ended_at); o.push(",")
+            enc_key(mut o, "active_ms"); o.push_u64(p.active_ms); o.push(",")
+            enc_key(mut o, "units_seen"); o.push_u64(p.units_seen); o.push(",")
+            enc_key(mut o, "layout_fingerprint"); enc_str(mut o, p.layout_fingerprint); o.push(",")
+            enc_key(mut o, "start_tz_offset_minutes"); o.push_i64(p.start_tz_offset_minutes); o.push(",")
+            enc_key(mut o, "end_tz_offset_minutes"); o.push_i64(p.end_tz_offset_minutes)
+        },
+    }
+    o.push("}")
+    o
+}
+
+/// Extract the primary identifier fields for denormalized sync_op columns.
+pub fn op_asset_id(op: spike_sync.Op) -> str {
+    match op.body {
+        .PositionUpdate(p) => p.asset_id.clone(),
+        .ReadEvidence(p) => p.asset_id.clone(),
+        .ReadMask(p) => p.asset_id.clone(),
+        .AnnotationCreate(p) => p.asset_id.clone(),
+        .ReadingStatePatch(p) => p.asset_id.clone(),
+        .SessionRecord(p) => p.asset_id.clone(),
+        _ => "",
+    }
+}
+
+pub fn op_collection_id(op: spike_sync.Op) -> str {
+    match op.body {
+        .CollectionUpsert(p) => p.collection_id.clone(),
+        .CollectionDelete(p) => p.collection_id.clone(),
+        .CollectionItemSet(p) => p.collection_id.clone(),
+        _ => "",
+    }
+}
+
+pub fn op_annotation_id(op: spike_sync.Op) -> str {
+    match op.body {
+        .AnnotationCreate(p) => p.annotation_id.clone(),
+        .AnnotationPatch(p) => p.annotation_id.clone(),
+        .AnnotationDelete(p) => p.annotation_id.clone(),
+        _ => "",
+    }
+}
+
+pub fn op_session_id(op: spike_sync.Op) -> str {
+    match op.body {
+        .SessionRecord(p) => p.session_id.clone(),
+        .ReadEvidence(p) => p.session_id.clone(),
+        _ => "",
+    }
+}
+
+/// Encode the complete op DTO stored in sync_op.payload_json and used by pull op entries.
+/// Includes top-level convenience identifier fields and the doc 04 §6.2 payload object.
+pub fn encode_op(op: spike_sync.Op) -> str {
+    let o = "{"
+    enc_key(mut o, "op_id"); enc_str(mut o, op.op_id); o.push(",")
+    enc_key(mut o, "device_id"); enc_str(mut o, op.device_id); o.push(",")
+    enc_key(mut o, "type"); enc_str(mut o, op.type_name()); o.push(",")
+    enc_key(mut o, "hlc"); enc_str(mut o, op.hlc); o.push(",")
+    enc_key(mut o, "base_seq"); o.push_u64(op.base_seq)
+    let aid = op_asset_id(op)
+    if !aid.is_empty() { o.push(","); enc_key(mut o, "asset_id"); enc_str(mut o, aid) }
+    let cid = op_collection_id(op)
+    if !cid.is_empty() { o.push(","); enc_key(mut o, "collection_id"); enc_str(mut o, cid) }
+    let anid = op_annotation_id(op)
+    if !anid.is_empty() { o.push(","); enc_key(mut o, "annotation_id"); enc_str(mut o, anid) }
+    let sid = op_session_id(op)
+    if !sid.is_empty() { o.push(","); enc_key(mut o, "session_id"); enc_str(mut o, sid) }
+    o.push(",")
+    enc_key(mut o, "payload")
+    o.push(encode_op_payload(op))
+    o.push("}")
+    o
+}
+
+/// Pull op entry / stored op record (includes additive device_id needed for LWW replay).
+pub fn encode_stored_op(stored: spike_sync.StoredOp) -> str {
+    let o = "{"
+    enc_key(mut o, "seq"); o.push_u64(stored.seq); o.push(",")
+    enc_key(mut o, "op_id"); enc_str(mut o, stored.op.op_id); o.push(",")
+    enc_key(mut o, "device_id"); enc_str(mut o, stored.op.device_id); o.push(",")
+    enc_key(mut o, "type"); enc_str(mut o, stored.op.type_name()); o.push(",")
+    let aid = op_asset_id(stored.op)
+    if !aid.is_empty() { enc_key(mut o, "asset_id"); enc_str(mut o, aid); o.push(",") }
+    let cid = op_collection_id(stored.op)
+    if !cid.is_empty() { enc_key(mut o, "collection_id"); enc_str(mut o, cid); o.push(",") }
+    let anid = op_annotation_id(stored.op)
+    if !anid.is_empty() { enc_key(mut o, "annotation_id"); enc_str(mut o, anid); o.push(",") }
+    let sid = op_session_id(stored.op)
+    if !sid.is_empty() { enc_key(mut o, "session_id"); enc_str(mut o, sid); o.push(",") }
+    enc_key(mut o, "hlc"); enc_str(mut o, stored.op.hlc); o.push(",")
+    enc_key(mut o, "base_seq"); o.push_u64(stored.op.base_seq); o.push(",")
+    enc_key(mut o, "payload")
+    o.push(encode_op_payload(stored.op))
+    o.push(",")
+    enc_key(mut o, "server_received_at"); enc_str(mut o, iso_time_ms(stored.server_received_at_ms))
+    o.push("}")
+    o
+}
+
+pub fn encode_op_record(stored: spike_sync.StoredOp) -> str {
+    encode_stored_op(stored)
+}
+
+pub fn encode_push_response(resp: spike_sync.PushResponse) -> str {
+    let o = "{"
+    if resp.status != 200u64 {
+        enc_key(mut o, "status"); o.push_u64(resp.status); o.push(",")
+        enc_key(mut o, "code"); enc_str(mut o, resp.error_code); o.push(",")
+        enc_key(mut o, "error_code"); enc_str(mut o, resp.error_code); o.push(",")
+        enc_key(mut o, "server_seq"); o.push_u64(resp.server_seq); o.push(",")
+        enc_key(mut o, "server_hlc"); enc_str(mut o, resp.server_hlc); o.push(",")
+        enc_key(mut o, "server_time"); enc_str(mut o, iso_time_ms(resp.server_time_ms)); o.push(",")
+        enc_key(mut o, "log_epoch"); enc_str(mut o, resp.log_epoch); o.push(",")
+        enc_key(mut o, "max_ops"); o.push_u64(resp.max_ops)
+        o.push("}")
+        return o
+    }
+    enc_key(mut o, "accepted"); o.push("[")
+    for i in 0..resp.accepted.len() {
+        if i > 0u64 { o.push(",") }
+        let a = resp.accepted[i]
+        let e = "{"
+        enc_key(mut e, "op_id"); enc_str(mut e, a.op_id); e.push(",")
+        enc_key(mut e, "seq"); e.push_u64(a.seq)
+        e.push("}")
+        o.push(e)
+    }
+    o.push("],")
+    enc_key(mut o, "duplicates"); o.push("[")
+    for i in 0..resp.duplicates.len() {
+        if i > 0u64 { o.push(",") }
+        let a = resp.duplicates[i]
+        let e = "{"
+        enc_key(mut e, "op_id"); enc_str(mut e, a.op_id); e.push(",")
+        enc_key(mut e, "seq"); e.push_u64(a.seq)
+        e.push("}")
+        o.push(e)
+    }
+    o.push("],")
+    enc_key(mut o, "rejected"); o.push("[")
+    for i in 0..resp.rejected.len() {
+        if i > 0u64 { o.push(",") }
+        let r = resp.rejected[i]
+        let e = "{"
+        enc_key(mut e, "op_id"); enc_str(mut e, r.op_id); e.push(",")
+        enc_key(mut e, "code"); enc_str(mut e, r.code); e.push(",")
+        enc_key(mut e, "retryable"); enc_bool(mut e, r.retryable)
+        if !r.detail.is_empty() {
+            e.push(","); enc_key(mut e, "detail"); enc_str(mut e, r.detail)
+        }
+        e.push("}")
+        o.push(e)
+    }
+    o.push("],")
+    enc_key(mut o, "conflict_copies"); o.push("[")
+    for i in 0..resp.conflict_copies.len() {
+        if i > 0u64 { o.push(",") }
+        let c = resp.conflict_copies[i]
+        let e = "{"
+        enc_key(mut e, "op_id"); enc_str(mut e, c.op_id); e.push(",")
+        enc_key(mut e, "annotation_id"); enc_str(mut e, c.annotation_id); e.push(",")
+        enc_key(mut e, "conflict_of"); enc_str(mut e, c.conflict_of)
+        e.push("}")
+        o.push(e)
+    }
+    o.push("],")
+    enc_key(mut o, "server_seq"); o.push_u64(resp.server_seq); o.push(",")
+    enc_key(mut o, "server_hlc"); enc_str(mut o, resp.server_hlc); o.push(",")
+    enc_key(mut o, "server_time"); enc_str(mut o, iso_time_ms(resp.server_time_ms)); o.push(",")
+    enc_key(mut o, "log_epoch"); enc_str(mut o, resp.log_epoch)
+    o.push("}")
+    o
+}
+
+pub fn encode_pull_response(resp: spike_sync.PullResponse) -> str {
+    let o = "{"
+    if resp.status != 200u64 {
+        enc_key(mut o, "status"); o.push_u64(resp.status); o.push(",")
+        enc_key(mut o, "code"); enc_str(mut o, resp.error_code); o.push(",")
+        enc_key(mut o, "error_code"); enc_str(mut o, resp.error_code); o.push(",")
+        enc_key(mut o, "snapshot_seq"); o.push_u64(resp.snapshot_seq); o.push(",")
+        enc_key(mut o, "min_retained_seq"); o.push_u64(resp.min_retained_seq); o.push(",")
+        enc_key(mut o, "log_epoch"); enc_str(mut o, resp.log_epoch); o.push(",")
+        enc_key(mut o, "server_hlc"); enc_str(mut o, resp.server_hlc); o.push(",")
+        enc_key(mut o, "server_time"); enc_str(mut o, iso_time_ms(resp.server_time_ms))
+        o.push("}")
+        return o
+    }
+    enc_key(mut o, "ops"); o.push("[")
+    for i in 0..resp.ops.len() {
+        if i > 0u64 { o.push(",") }
+        o.push(encode_stored_op(resp.ops[i]))
+    }
+    o.push("],")
+    enc_key(mut o, "next_cursor"); o.push_u64(resp.next_cursor); o.push(",")
+    enc_key(mut o, "has_more"); enc_bool(mut o, resp.has_more); o.push(",")
+    enc_key(mut o, "min_retained_seq"); o.push_u64(resp.min_retained_seq); o.push(",")
+    enc_key(mut o, "log_epoch"); enc_str(mut o, resp.log_epoch); o.push(",")
+    enc_key(mut o, "server_hlc"); enc_str(mut o, resp.server_hlc); o.push(",")
+    enc_key(mut o, "server_time"); enc_str(mut o, iso_time_ms(resp.server_time_ms)); o.push(",")
+    enc_key(mut o, "snapshot_seq"); o.push_u64(resp.snapshot_seq)
+    o.push("}")
+    o
+}
+
+/// Reconstruct a stored op from a sync_op row. payload_json is expected to be the full op
+/// object from encode_op; a payload-only JSON object is accepted when row.device_id is set.
+pub fn decode_stored_row_impl(row: SyncOpRow) -> spike_sync.StoredOp fails { CodecError } {
+    let v = parse_json(row.payload_json)?
+    let has_op_wrapper: bool = get_field(v, "payload") is .Some(_) && get_field(v, "type") is .Some(_)
+    let op: spike_sync.Op = if has_op_wrapper {
+        let decoded = decode_op_value(v, row.device_id, "$")?
+        if !row.op_id.is_empty() && decoded.op_id != row.op_id {
+            fail err("row_mismatch", "$.op_id", "payload op_id differs from row op_id")
+        }
+        if !row.op_type.is_empty() && decoded.type_name() != row.op_type {
+            fail err("row_mismatch", "$.type", "payload type differs from row type")
+        }
+        if !row.hlc.is_empty() && decoded.hlc != row.hlc {
+            fail err("row_mismatch", "$.hlc", "payload hlc differs from row hlc")
+        }
+        decoded
+    } else {
+        if row.device_id.is_empty() || row.op_id.is_empty() || row.op_type.is_empty() || row.hlc.is_empty() {
+            fail err("invalid_shape", "$", "payload has no op wrapper and row lacks op metadata")
+        }
+        let wrapped = "{"
+        enc_key(mut wrapped, "op_id"); enc_str(mut wrapped, row.op_id); wrapped.push(",")
+        enc_key(mut wrapped, "device_id"); enc_str(mut wrapped, row.device_id); wrapped.push(",")
+        enc_key(mut wrapped, "type"); enc_str(mut wrapped, row.op_type); wrapped.push(",")
+        enc_key(mut wrapped, "hlc"); enc_str(mut wrapped, row.hlc); wrapped.push(",")
+        enc_key(mut wrapped, "base_seq"); wrapped.push_u64(row.base_seq); wrapped.push(",")
+        enc_key(mut wrapped, "payload"); wrapped.push(row.payload_json)
+        wrapped.push("}")
+        match decode_op(wrapped) {
+            .Ok(o) => o,
+            .Err(e) => fail e,
+        }
+    }
+    let fp = spike_sync.op_fingerprint(op)
+    spike_sync.StoredOp {
+        seq: row.seq,
+        op: op,
+        fingerprint: fp,
+        server_received_at_ms: row.server_received_at_ms,
+    }
+}
+
+pub fn decode_stored_row(row: SyncOpRow) -> Result<spike_sync.StoredOp, CodecError> {
+    try {
+        .Ok(decode_stored_row_impl(row)?)
+    } catch {
+        e => .Err(e)
+    }
+}

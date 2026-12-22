@@ -1,0 +1,661 @@
+/// Pure state machine, request builders and response parsers for the Sanguine Web admin.
+/// No UI or host dependencies, so every transition is testable under `blood test --engine vm`.
+namespace sanguine_web.model
+
+@derive(Copy, Eq)
+pub enum Screen {
+    Boot
+    Setup
+    Login
+    Catalog
+}
+
+@derive(Copy, Eq)
+pub enum Await {
+    None
+    Boot
+    Setup
+    Login
+    Works
+    CreateWork
+    Logout
+}
+
+pub struct Work {
+    pub id: str
+    pub title: str
+    pub subtitle: str
+    pub authors: Vec<str>
+    pub revision: u64
+}
+
+pub struct LoginInfo {
+    pub user_name: str
+    pub user_role: str
+    pub csrf: str
+    pub expires_at: str
+}
+
+pub struct Req {
+    pub id: u64
+    pub method: str
+    pub path: str
+    pub body: str
+    pub csrf: str
+    pub kind: Await
+}
+
+pub struct Outbox {
+    pub first: Option<Req> = .None
+    pub second: Option<Req> = .None
+    pub next_id: u64 = 1u64
+    pub active_id: u64 = 0u64
+    pub active_kind: Await = .None
+}
+
+pub fn Outbox.enqueue(mut o: Outbox, method: str, path: str, body: str, csrf: str, kind: Await) -> u64 {
+    if o.first.is_some() && o.second.is_some() { return 0u64 }
+    let id = o.next_id
+    o.next_id = id + 1u64
+    let req = Req {
+        id: id,
+        method: method.clone(),
+        path: path.clone(),
+        body: body.clone(),
+        csrf: csrf.clone(),
+        kind: kind,
+    }
+    if o.first.is_none() {
+        o.first = .Some(move req)
+    } else {
+        o.second = .Some(move req)
+    }
+    id
+}
+
+pub fn Outbox.take(mut o: Outbox) -> Option<Req> {
+    let head = std.mem.take(mut o.first)
+    if o.second.is_some() {
+        o.first = std.mem.take(mut o.second)
+    }
+    match head {
+        .Some(req) => {
+            o.active_id = req.id
+            o.active_kind = req.kind
+            .Some(move req)
+        }
+        .None => .None,
+    }
+}
+
+pub struct Model {
+    pub screen: Screen = .Boot
+    pub boot_error: str = ""
+    pub setup_username: str = ""
+    pub setup_password: str = ""
+    pub setup_library: str = ""
+    pub setup_error: str = ""
+    pub setup_busy: bool = false
+    pub login_username: str = ""
+    pub login_password: str = ""
+    pub login_error: str = ""
+    pub login_busy: bool = false
+    pub library_name: str = "Sanguine Library"
+    pub server_name: str = "Sanguine server"
+    pub user_name: str = ""
+    pub user_role: str = ""
+    pub csrf: str = ""
+    pub expires_at: str = ""
+    pub search_query: str = ""
+    pub works: Vec<Work> = []
+    pub works_loading: bool = false
+    pub works_loaded: bool = false
+    pub works_error: str = ""
+    pub new_title: str = ""
+    pub new_authors: str = ""
+    pub new_subtitle: str = ""
+    pub add_error: str = ""
+    pub add_busy: bool = false
+    pub logout_busy: bool = false
+    pub outbox: Outbox = Outbox {},
+}
+
+/// Percent-encodes `q` for a URL query parameter (RFC 3986 unreserved kept, UTF-8 bytes escaped).
+pub fn encode_query(q: str) -> str {
+    let out = ""
+    let n = q.len()
+    for i in 0..n {
+        let b = q.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push(char_from_byte(b))
+        } else {
+            out.push("%")
+            out.push(hex_byte(b >> 4u8))
+            out.push(hex_byte(b & 15u8))
+        }
+    }
+    out
+}
+
+priv fn hex_byte(n: u8) -> str {
+    if n < 10u8 { char_from_byte(48u8 + n) } else { char_from_byte(55u8 + n) }
+}
+
+priv fn char_from_byte(b: u8) -> str {
+    match b {
+        97u8 => "a", 98u8 => "b", 99u8 => "c", 100u8 => "d", 101u8 => "e", 102u8 => "f",
+        103u8 => "g", 104u8 => "h", 105u8 => "i", 106u8 => "j", 107u8 => "k", 108u8 => "l",
+        109u8 => "m", 110u8 => "n", 111u8 => "o", 112u8 => "p", 113u8 => "q", 114u8 => "r",
+        115u8 => "s", 116u8 => "t", 117u8 => "u", 118u8 => "v", 119u8 => "w", 120u8 => "x",
+        121u8 => "y", 122u8 => "z",
+        65u8 => "A", 66u8 => "B", 67u8 => "C", 68u8 => "D", 69u8 => "E", 70u8 => "F",
+        71u8 => "G", 72u8 => "H", 73u8 => "I", 74u8 => "J", 75u8 => "K", 76u8 => "L",
+        77u8 => "M", 78u8 => "N", 79u8 => "O", 80u8 => "P", 81u8 => "Q", 82u8 => "R",
+        83u8 => "S", 84u8 => "T", 85u8 => "U", 86u8 => "V", 87u8 => "W", 88u8 => "X",
+        89u8 => "Y", 90u8 => "Z",
+        48u8 => "0", 49u8 => "1", 50u8 => "2", 51u8 => "3", 52u8 => "4", 53u8 => "5",
+        54u8 => "6", 55u8 => "7", 56u8 => "8", 57u8 => "9",
+        45u8 => "-", 95u8 => "_", 46u8 => ".", 126u8 => "~",
+        32u8 => " ",
+        _ => "?",
+    }
+}
+
+pub fn join_authors(authors: Vec<str>) -> str {
+    std.text.join(authors, ", ")
+}
+
+/// Splits a comma-separated author list, trimming whitespace and dropping empty entries.
+pub fn split_authors(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = raw.split(",")
+    for part in parts {
+        let t = part.trim()
+        if t.len() > 0 { out.push(t) }
+    }
+    out
+}
+
+pub fn validate_setup(username: str, password: str) -> str {
+    let u = username.trim()
+    if u.len() == 0 { return "Username is required" }
+    if password.len() == 0 { return "Password is required" }
+    if password.len() < 12u64 { return "Password must be at least 12 characters" }
+    ""
+}
+
+pub fn validate_login(username: str, password: str) -> str {
+    if username.trim().len() == 0 { return "Username is required" }
+    if password.len() == 0 { return "Password is required" }
+    ""
+}
+
+pub fn validate_add(title: str, authors_raw: str) -> str {
+    if title.trim().len() == 0 { return "Title is required" }
+    if split_authors(authors_raw).len() == 0 { return "At least one author is required" }
+    ""
+}
+
+pub fn json_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn setup_body(username: str, password: str, library_name: str) -> str {
+    let o = std.json.object()
+    o.push("username", json_str(username))
+    o.push("password", json_str(password))
+    let lib = library_name.trim()
+    if lib.len() > 0 {
+        o.push("library_name", json_str(lib))
+    }
+    o.finish().encode()
+}
+
+pub fn login_body(username: str, password: str) -> str {
+    let o = std.json.object()
+    o.push("username", json_str(username))
+    o.push("password", json_str(password))
+    o.finish().encode()
+}
+
+pub fn work_body(title: str, authors_raw: str, subtitle: str) -> str {
+    let o = std.json.object()
+    o.push("title", json_str(title.trim()))
+    let authors = split_authors(authors_raw)
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for a in authors {
+        std.buf.push(mut list, json_str(a))
+    }
+    o.push("authors", std.json.Value.List { items: move list })
+    let sub = subtitle.trim()
+    if sub.len() > 0 {
+        o.push("subtitle", json_str(sub))
+    }
+    o.finish().encode()
+}
+
+pub fn works_path(q: str) -> str {
+    let s = "/api/v1/works?q="
+    s.push(encode_query(q))
+    s
+}
+
+pub fn request_json(req: Req) -> str {
+    let o = std.json.object()
+    o.push("id", std.json.Value.from_u64(req.id))
+    o.push("method", json_str(req.method))
+    o.push("path", json_str(req.path))
+    o.push("body", json_str(req.body))
+    o.push("csrf", json_str(req.csrf))
+    o.finish().encode()
+}
+
+/// Extracts a human-readable error from an RFC 9457 problem+json body.
+pub fn problem_message(status: u32, body: str, fallback: str) -> str {
+    let parsed = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return fallback.clone() }
+    let code = field_str(parsed, "code")
+    if code == "invalid_credentials" { return "Invalid username or password" }
+    if code == "csrf_failed" { return "Security token rejected. Please sign in again." }
+    if code == "already_initialized" { return "Server is already initialized. Please sign in." }
+    if code == "validation_failed" {
+        let fields = parsed.get("fields") ?? std.json.Value.Null
+        if fields is .Object { return fields_message(fields, fallback.clone()) }
+    }
+    let detail = field_str(parsed, "detail")
+    if detail.len() > 0 { return detail }
+    let msg = field_str(parsed, "message")
+    if msg.len() > 0 { return msg }
+    let title = field_str(parsed, "title")
+    if title.len() > 0 { return title }
+    if status == 0u32 { return fallback.clone() }
+    let s = "Request failed (${status})"
+    s
+}
+
+priv fn fields_message(v: std.json.Value, fallback: str) -> str {
+    match v {
+        .Object { keys, values } => {
+            if values.len() == 0 { return fallback.clone() }
+            let first = values.get(0u64)
+            if first.as_str() is .Some(s) { return s }
+            fallback.clone()
+        }
+        _ => fallback.clone(),
+    }
+}
+
+pub fn field_str(v: std.json.Value, key: str) -> str {
+    if v is .Object {
+        match v.get_view(key) {
+            .Some(x) => {
+                if x.as_str() is .Some(s) { return s.clone() }
+                ""
+            }
+            .None => "",
+        }
+    } else {
+        ""
+    }
+}
+
+pub fn field_u64(v: std.json.Value, key: str) -> u64 {
+    if v is .Object {
+        match v.get_view(key) {
+            .Some(x) => x.as_u64() ?? 0u64,
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+}
+
+pub fn parse_initialized(body: str) -> Option<bool> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    if v is .Object {
+        if v.get_view("initialized") is .Some(x) {
+            if x.as_bool() is .Some(b) { return .Some(b) }
+        }
+    }
+    .None
+}
+
+pub fn parse_login(body: str) -> Option<LoginInfo> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    let user = match v.get_view("user") {
+        .Some(u) => u.clone(),
+        .None => return .None,
+    }
+    let username = field_str(user, "username")
+    if username.len() == 0 { return .None }
+    let role = field_str(user, "role")
+    let csrf = field_str(v, "csrf_token")
+    if csrf.len() == 0 { return .None }
+    let expires = field_str(v, "expires_at")
+    .Some(LoginInfo { user_name: username, user_role: role, csrf: csrf, expires_at: expires })
+}
+
+pub fn parse_work(v: std.json.Value) -> Option<Work> {
+    let title = field_str(v, "title")
+    let id = field_str(v, "id")
+    if title.len() == 0 && id.len() == 0 { return .None }
+    let subtitle = field_str(v, "subtitle")
+    let revision = field_u64(v, "revision")
+    let authors: Vec<str> = []
+    if v is .Object {
+        if v.get_view("authors") is .Some(av) {
+            if av is .List {
+                let n = av.len()
+                for i in 0..n {
+                    let item = av.at(i) ?? std.json.Value.Null
+                    if item.as_str() is .Some(s) {
+                        authors.push(s)
+                    } else if item is .Object {
+                        let name = field_str(item, "name")
+                        if name.len() > 0 { authors.push(name) }
+                    }
+                }
+            }
+        }
+    }
+    .Some(Work { id: id, title: title, subtitle: subtitle, authors: authors, revision: revision })
+}
+
+pub fn parse_works(body: str) -> Option<Vec<Work>> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    let items = match v.get_view("items") {
+        .Some(x) => x.clone(),
+        .None => return .None,
+    }
+    if !(items is .List) { return .None }
+    let out: Vec<Work> = []
+    let n = items.len()
+    for i in 0..n {
+        let raw = items.at(i) ?? std.json.Value.Null
+        if parse_work(raw) is .Some(w) { out.push(w) }
+    }
+    .Some(out)
+}
+
+pub fn parse_single_work(body: str) -> Option<Work> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    parse_work(v)
+}
+
+// ---- State transitions ----
+
+pub fn Model.boot(mut m: Model) {
+    m.screen = .Boot
+    m.boot_error = ""
+    let _ = m.outbox.enqueue("GET", "/api/v1/setup/status", "", "", .Boot)
+}
+
+pub fn Model.submit_setup(mut m: Model) {
+    if m.setup_busy { return }
+    let err = validate_setup(m.setup_username, m.setup_password)
+    if err.len() > 0 {
+        m.setup_error = err
+        return
+    }
+    m.setup_error = ""
+    m.setup_busy = true
+    let body = setup_body(m.setup_username.trim(), m.setup_password, m.setup_library)
+    let id = m.outbox.enqueue("POST", "/api/v1/setup", body, "", .Setup)
+    if id == 0u64 {
+        m.setup_busy = false
+        m.setup_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.submit_login(mut m: Model) {
+    if m.login_busy { return }
+    let err = validate_login(m.login_username, m.login_password)
+    if err.len() > 0 {
+        m.login_error = err
+        return
+    }
+    m.login_error = ""
+    m.login_busy = true
+    let body = login_body(m.login_username.trim(), m.login_password)
+    let id = m.outbox.enqueue("POST", "/api/v1/auth/web-login", body, "", .Login)
+    if id == 0u64 {
+        m.login_busy = false
+        m.login_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_works(mut m: Model) {
+    if m.screen != .Catalog { return }
+    if m.works_loading { return }
+    m.works_loading = true
+    m.works_error = ""
+    let path = works_path(m.search_query)
+    let id = m.outbox.enqueue("GET", path, "", "", .Works)
+    if id == 0u64 {
+        m.works_loading = false
+        m.works_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.submit_add(mut m: Model) {
+    if m.add_busy { return }
+    let err = validate_add(m.new_title, m.new_authors)
+    if err.len() > 0 {
+        m.add_error = err
+        return
+    }
+    m.add_error = ""
+    m.add_busy = true
+    let body = work_body(m.new_title, m.new_authors, m.new_subtitle)
+    let id = m.outbox.enqueue("POST", "/api/v1/works", body, m.csrf, .CreateWork)
+    if id == 0u64 {
+        m.add_busy = false
+        m.add_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.sign_out(mut m: Model) {
+    if m.logout_busy { return }
+    m.logout_busy = true
+    let id = m.outbox.enqueue("POST", "/api/v1/auth/web-logout", "", m.csrf, .Logout)
+    if id == 0u64 {
+        m.logout_busy = false
+        m.login_error = "Could not sign out: a request is already in progress"
+    }
+}
+
+pub fn Model.clear_session(mut m: Model, message: str) {
+    m.screen = .Login
+    m.boot_error = ""
+    m.setup_username = ""
+    m.setup_password = ""
+    m.setup_library = ""
+    m.setup_error = ""
+    m.setup_busy = false
+    m.login_username = ""
+    m.login_password = ""
+    m.login_error = message.clone()
+    m.login_busy = false
+    m.user_name = ""
+    m.user_role = ""
+    m.csrf = ""
+    m.expires_at = ""
+    m.search_query = ""
+    m.works.clear()
+    m.works_loading = false
+    m.works_loaded = false
+    m.works_error = ""
+    m.new_title = ""
+    m.new_authors = ""
+    m.new_subtitle = ""
+    m.add_error = ""
+    m.add_busy = false
+    m.logout_busy = false
+}
+
+pub fn Model.on_response(mut m: Model, status: u32, body: str) {
+    let kind = m.outbox.active_kind
+    m.outbox.active_kind = .None
+    m.outbox.active_id = 0u64
+    match kind {
+        .Boot => m.on_boot(status, body)
+        .Setup => m.on_setup(status, body)
+        .Login => m.on_login(status, body)
+        .Works => m.on_works(status, body)
+        .CreateWork => m.on_create(status, body)
+        .Logout => m.on_logout(status, body)
+        .None => {}
+    }
+}
+
+priv fn Model.on_boot(mut m: Model, status: u32, body: str) {
+    if status != 200u32 {
+        m.boot_error = problem_message(status, body, "Could not reach the Sanguine server")
+        return
+    }
+    match parse_initialized(body) {
+        .Some(true) => {
+            m.screen = .Login
+            m.boot_error = ""
+        }
+        .Some(false) => {
+            m.screen = .Setup
+            m.boot_error = ""
+        }
+        .None => {
+            m.boot_error = "Unexpected response from server"
+        }
+    }
+}
+
+priv fn Model.on_setup(mut m: Model, status: u32, body: str) {
+    m.setup_busy = false
+    if status == 201u32 {
+        let lib = ""
+        lib.push(m.setup_library.trim())
+        if lib.len() > 0 {
+            m.library_name = move lib
+        }
+        m.screen = .Login
+        m.login_username = m.setup_username.trim()
+        m.login_password = m.setup_password.clone()
+        m.login_error = ""
+        m.login_busy = true
+        m.setup_password = ""
+        m.setup_error = ""
+        let lb = login_body(m.login_username, m.login_password)
+        let id = m.outbox.enqueue("POST", "/api/v1/auth/web-login", lb, "", .Login)
+        if id == 0u64 {
+            m.login_busy = false
+            m.login_error = "Setup succeeded, but sign-in could not start"
+        }
+    } else {
+        m.setup_error = problem_message(status, body, "Could not create the library")
+    }
+}
+
+priv fn Model.on_login(mut m: Model, status: u32, body: str) {
+    m.login_busy = false
+    if status == 200u32 {
+        match parse_login(body) {
+            .Some(info) => {
+                m.screen = .Catalog
+                m.user_name = info.user_name
+                m.user_role = info.user_role
+                m.csrf = info.csrf
+                m.expires_at = info.expires_at
+                m.login_password = ""
+                m.login_error = ""
+                m.works.clear()
+                m.works_loaded = false
+                m.works_loading = true
+                m.works_error = ""
+                m.search_query = ""
+                m.new_title = ""
+                m.new_authors = ""
+                m.new_subtitle = ""
+                m.add_error = ""
+                m.add_busy = false
+                let path = works_path("")
+                let id = m.outbox.enqueue("GET", path, "", "", .Works)
+                if id == 0u64 {
+                    m.works_loading = false
+                    m.works_error = "Could not start loading the catalog"
+                }
+            }
+            .None => {
+                m.login_error = "Unexpected response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.login_error = "Invalid username or password"
+    } else {
+        m.login_error = problem_message(status, body, "Sign in failed")
+    }
+}
+
+priv fn Model.on_works(mut m: Model, status: u32, body: str) {
+    m.works_loading = false
+    if status == 200u32 {
+        match parse_works(body) {
+            .Some(items) => {
+                m.works = move items
+                m.works_loaded = true
+                m.works_error = ""
+            }
+            .None => {
+                m.works_loaded = true
+                m.works_error = "Unexpected response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.works_loaded = true
+    m.works_error = problem_message(status, body, "Could not load the catalog")
+}
+
+priv fn Model.on_create(mut m: Model, status: u32, body: str) {
+    m.add_busy = false
+    if status == 201u32 || status == 200u32 {
+        m.add_error = ""
+        m.new_title = ""
+        m.new_authors = ""
+        m.new_subtitle = ""
+        m.search_query = ""
+        m.works_loading = true
+        m.works_error = ""
+        let path = works_path("")
+        let id = m.outbox.enqueue("GET", path, "", "", .Works)
+        if id == 0u64 {
+            m.works_loading = false
+            m.works_error = "Book saved, but the catalog refresh could not start"
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.add_error = problem_message(status, body, "Could not add the book")
+}
+
+priv fn Model.on_logout(mut m: Model, status: u32, body: str) {
+    if status == 204u32 || status == 200u32 || status == 401u32 {
+        m.clear_session("")
+        return
+    }
+    let msg = problem_message(status, body, "Server sign-out failed")
+    m.clear_session(msg)
+}
+
+/// Applies a search/refresh request when the user submits the catalog search field.
+pub fn Model.search(mut m: Model) {
+    if m.screen != .Catalog { return }
+    m.refresh_works()
+}

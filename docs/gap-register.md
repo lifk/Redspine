@@ -21,4 +21,14 @@
 | G-BARCODE | ISBN/EAN-13 camera capture + decoder | Thin native platform bridge (NDK Camera2/JNI) + vetted native decoder; Blood owns scan queue/review UI | Wrap ZXing-C++/NDK or minimal Java CameraX shim if needed | `android` scan, M4 | 30 real ISBN barcodes, first-scan/latency targets, permission denial | Pure-Blood/native Blood camera+barcode package |
 | G-ACQ-TLS | IRC TLS without unaudited Blood TLS | — | OpenSSL via `packages/ffi` inside `acquire-worker`; honest cert validation; no `pkg/tls` in prod | `acquire` | Mock TLS server tests, cert failure tests, live smoke if upstream accepts | Audited Blood TLS |
 
+## M2 progress (2026-12-23)
+
+- **G-TLS-EGRESS / G-ACQ-TLS transport:** `packages/egress` (`sanguine_egress`) implements OpenSSL FFI HTTPS + raw TLS stream on Linux x86-64 with system trust store, SNI, chain + hostname verification, no skip-verify, no plaintext fallback. Verified by 3 Blood tests + 26 live checks (local mock CA/expired/self-signed/hostname-mismatch/no-plaintext plus public `example.com`, `api.github.com`, badssl) — see `packages/egress/RESULTS.md`. Android ABIs and wiring into the acquire worker loop remain open.
+- **G-ANDROID-HOST runtime:** S4 APK launch/render/touch/scroll/offline toggle/rotation PASS on an Android 15 API 35 emulator (x86_64 Play Store image + ARM64 translation); IME text entry and Back handling remain stock-host gaps; no physical arm64 device yet — see `spikes/s4-android/artifacts/runtime/SUMMARY.txt`.
+- **G-KDF:** `packages/server` uses libsodium FFI `crypto_pwhash_str`/`_verify` Argon2id for setup/login; 78/78 live auth/catalog checks pass (see `packages/server/RESULTS.md`).
+- **G-FTS-RANK / G-HTTP-EDGE / G-BACKUP (partial):** persistent bsqlite catalog+FTS5 search, problem+json/CSRF/cookies/body caps, and `/admin` static bundle + fallback are wired in `packages/server`; backup/upload/range APIs remain open.
+- **Sync persistence:** `packages/sync-store` + server `/api/v1/sync/*` routes pass 54/54 live checks including snapshot ETag, conflict copies, 410/409 and restart replay; compaction/archive and partial indexes remain open.
+- **G-ANDROID-HOST runtime details + Web admin:** see `spikes/s4-android/artifacts/runtime/SUMMARY.txt` and `packages/web/RESULTS.md`; Android production app wiring remains open.
+- **M2 summary:** `docs/measurements/M2-product.md` (`bash scripts/verify-m2.sh` → PASS=13 FAIL=0).
+
 **Out of scope for this register:** Blood compiler/stdlib bugs we report upstream but do not work around in Sanguine; temporary spike code under `/tmp` or unmerged branches.

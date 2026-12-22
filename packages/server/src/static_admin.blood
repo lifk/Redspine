@@ -1,0 +1,380 @@
+/// Static admin hosting and the built-in minimal admin fallback page.
+namespace sanguine_server
+
+pub const FALLBACK_HTML: str = """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sanguine Admin</title>
+<style>
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+body { margin: 0; padding: 1.5rem; max-width: 52rem; margin-inline: auto; line-height: 1.45; }
+header { display: flex; align-items: baseline; gap: 1rem; border-bottom: 1px solid #8886; margin-bottom: 1.5rem; }
+h1 { margin: 0 0 0.25rem; font-size: 1.6rem; letter-spacing: 0.02em; color: #a3232b; }
+h2 { font-size: 1.1rem; margin: 0 0 0.75rem; }
+section { border: 1px solid #8886; border-radius: 0.6rem; padding: 1rem; margin-bottom: 1rem; }
+label { display: flex; flex-direction: column; gap: 0.25rem; margin-bottom: 0.75rem; font-size: 0.9rem; }
+input, textarea, button { font: inherit; padding: 0.45rem 0.55rem; border-radius: 0.35rem; border: 1px solid #8888; }
+button { cursor: pointer; background: #a3232b; color: white; border-color: #a3232b; }
+button.secondary { background: transparent; color: inherit; border-color: #8888; }
+input, textarea { width: 100%; box-sizing: border-box; }
+.row { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+ul { list-style: none; padding: 0; margin: 0; }
+li { padding: 0.55rem 0; border-bottom: 1px solid #8884; }
+li small { display: block; opacity: 0.75; }
+#message { min-height: 1.4rem; color: #a3232b; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+<h1>Sanguine</h1>
+<p id="status">Loading...</p>
+</header>
+<main>
+<section id="setup-panel" hidden>
+<h2>First-run setup</h2>
+<form id="setup-form">
+<label>Owner username <input id="setup-username" autocomplete="username" maxlength="64" required></label>
+<label>Password (at least 12 characters) <input id="setup-password" type="password" autocomplete="new-password" minlength="12" required></label>
+<label>Server name (optional) <input id="setup-server-name" maxlength="128"></label>
+<label>Library name (optional) <input id="setup-library-name" maxlength="128"></label>
+<button type="submit">Create server</button>
+</form>
+</section>
+<section id="login-panel" hidden>
+<h2>Sign in</h2>
+<form id="login-form">
+<label>Username <input id="login-username" autocomplete="username" maxlength="64" required></label>
+<label>Password <input id="login-password" type="password" autocomplete="current-password" required></label>
+<button type="submit">Sign in</button>
+</form>
+</section>
+<section id="app-panel" hidden>
+<div class="row">
+<h2>Catalog</h2>
+<button id="logout-button" class="secondary" type="button">Sign out</button>
+</div>
+<form id="work-form">
+<label>Title <input id="work-title" maxlength="200" required></label>
+<label>Authors (comma separated) <input id="work-authors" required></label>
+<label>Description (optional) <textarea id="work-description" rows="2"></textarea></label>
+<button type="submit">Add work</button>
+</form>
+<h2 style="margin-top: 1rem;">Works</h2>
+<ul id="works-list"></ul>
+</section>
+<p id="message" role="status"></p>
+</main>
+<script src="/admin/fallback.js" defer></script>
+</body>
+</html>
+"""
+
+pub const FALLBACK_JS: str = """
+(function () {
+  'use strict';
+  var csrf = null;
+  function el(id) { return document.getElementById(id); }
+  function show(id, on) { var n = el(id); if (n) { n.hidden = !on; } }
+  function msg(text) { var n = el('message'); if (n) { n.textContent = text || ''; } }
+  function api(path, method, body) {
+    var headers = {};
+    if (body !== undefined && body !== null) { headers['Content-Type'] = 'application/json'; }
+    if (csrf) { headers['X-CSRF-Token'] = csrf; }
+    var opts = { method: method || 'GET', headers: headers, credentials: 'same-origin' };
+    if (body !== undefined && body !== null) { opts.body = JSON.stringify(body); }
+    return fetch(path, opts).then(function (res) {
+      if (res.status === 204) { return null; }
+      return res.text().then(function (text) {
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+        if (!res.ok) {
+          var detail = (data && (data.detail || data.code)) || ('HTTP ' + res.status);
+          var err = new Error(detail);
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      });
+    });
+  }
+  function renderWorks(page) {
+    var list = el('works-list');
+    if (!list) { return; }
+    list.textContent = '';
+    var items = (page && page.items) ? page.items : [];
+    if (items.length === 0) {
+      var empty = document.createElement('li');
+      empty.textContent = 'No works yet.';
+      list.appendChild(empty);
+      return;
+    }
+    items.forEach(function (w) {
+      var li = document.createElement('li');
+      var title = document.createElement('strong');
+      title.textContent = w.title || '(untitled)';
+      li.appendChild(title);
+      var meta = document.createElement('small');
+      var authors = (w.authors || []).join(', ');
+      meta.textContent = (authors ? authors + ' - ' : '') + 'revision ' + w.revision;
+      li.appendChild(meta);
+      list.appendChild(li);
+    });
+  }
+  function loadWorks() {
+    return api('/api/v1/works?limit=50').then(renderWorks).catch(function (err) {
+      if (err && err.status === 401) {
+        csrf = null;
+        show('app-panel', false);
+        show('login-panel', true);
+        el('status').textContent = 'Please sign in';
+      }
+      msg(err && err.message ? err.message : 'Failed to load works');
+    });
+  }
+  function showLogin() {
+    csrf = null;
+    show('setup-panel', false);
+    show('login-panel', true);
+    show('app-panel', false);
+    el('status').textContent = 'Not signed in';
+  }
+  function start() {
+    msg('');
+    return api('/api/v1/setup/status').then(function (st) {
+      if (!st.initialized) {
+        csrf = null;
+        show('login-panel', false);
+        show('app-panel', false);
+        show('setup-panel', true);
+        el('status').textContent = 'First-run setup required';
+        return;
+      }
+      showLogin();
+    }).catch(function (err) {
+      el('status').textContent = 'Server unavailable';
+      msg(err && err.message ? err.message : 'Request failed');
+    });
+  }
+  function wire() {
+    var setupForm = el('setup-form');
+    if (setupForm) {
+      setupForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        msg('');
+        var payload = {
+          username: el('setup-username').value,
+          password: el('setup-password').value
+        };
+        var serverName = el('setup-server-name').value.trim();
+        var libraryName = el('setup-library-name').value.trim();
+        if (serverName) { payload.server_name = serverName; }
+        if (libraryName) { payload.library_name = libraryName; }
+        api('/api/v1/setup', 'POST', payload).then(function () {
+          el('setup-password').value = '';
+          msg('Setup complete. Sign in with your new owner account.');
+          showLogin();
+        }).catch(function (err) { msg(err.message); });
+      });
+    }
+    var loginForm = el('login-form');
+    if (loginForm) {
+      loginForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        msg('');
+        api('/api/v1/auth/web-login', 'POST', {
+          username: el('login-username').value,
+          password: el('login-password').value
+        }).then(function (res) {
+          csrf = res.csrf_token;
+          el('login-password').value = '';
+          show('login-panel', false);
+          show('setup-panel', false);
+          show('app-panel', true);
+          el('status').textContent = 'Signed in as ' + res.user.username;
+          return loadWorks();
+        }).catch(function (err) { msg(err.message); });
+      });
+    }
+    var workForm = el('work-form');
+    if (workForm) {
+      workForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        msg('');
+        var authors = el('work-authors').value.split(',').map(function (s) { return s.trim(); }).filter(function (s) { return s.length > 0; });
+        var payload = { title: el('work-title').value, authors: authors };
+        var desc = el('work-description').value.trim();
+        if (desc) { payload.description = desc; }
+        api('/api/v1/works', 'POST', payload).then(function () {
+          el('work-title').value = '';
+          el('work-authors').value = '';
+          el('work-description').value = '';
+          msg('Work added.');
+          return loadWorks();
+        }).catch(function (err) {
+          if (err && err.status === 401) { showLogin(); }
+          msg(err.message);
+        });
+      });
+    }
+    var logoutButton = el('logout-button');
+    if (logoutButton) {
+      logoutButton.addEventListener('click', function () {
+        msg('');
+        api('/api/v1/auth/web-logout', 'POST').then(function () {
+          showLogin();
+          msg('Signed out.');
+        }).catch(function (err) {
+          if (err && err.status === 401) { showLogin(); } else { msg(err.message); }
+        });
+      });
+    }
+  }
+  document.addEventListener('DOMContentLoaded', function () {
+    wire();
+    start();
+  });
+})();
+"""
+
+fn join_path(base: str, name: str) -> str {
+    let out: str = base.clone()
+    if out.len() > 0u64 && out.byte(out.len() - 1u64) != 47u8 {
+        out.push("/")
+    }
+    out.push(name)
+    out
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let found: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => false,
+    }
+    found
+}
+
+fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.read(path)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn valid_asset_filename(file: str) -> bool {
+    if file.len() == 0u64 || file.len() > 128u64 {
+        return false
+    }
+    if file.starts_with(".") || file.contains("..") || file.contains("/") || file.contains("\\") {
+        return false
+    }
+    for i in 0..file.len() {
+        let b: u8 = file.byte(i)
+        let ok: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 95u8 || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    if file == "index.html" {
+        return true
+    }
+    let dot: u64 = file.len()
+    for i in 0..file.len() {
+        if file.byte(i) == 46u8 {
+            dot = i
+        }
+    }
+    if dot >= file.len() - 1u64 {
+        return false
+    }
+    let ext: str = file[dot + 1u64..file.len()].clone()
+    ext == "js" || ext == "wasm" || ext == "wgsl" || ext == "css" || ext == "png" || ext == "svg"
+}
+
+pub fn content_type_for(file: str) -> Option<str> {
+    if !valid_asset_filename(file) {
+        return Option.None
+    }
+    if file == "index.html" {
+        return Option.Some("text/html; charset=utf-8".clone())
+    }
+    let dot: u64 = file.len()
+    for i in 0..file.len() {
+        if file.byte(i) == 46u8 {
+            dot = i
+        }
+    }
+    let ext: str = file[dot + 1u64..file.len()].clone()
+    let ct: str = if ext == "js" {
+        "application/javascript; charset=utf-8".clone()
+    } else if ext == "wasm" {
+        "application/wasm".clone()
+    } else if ext == "wgsl" {
+        "text/plain; charset=utf-8".clone()
+    } else if ext == "css" {
+        "text/css; charset=utf-8".clone()
+    } else if ext == "png" {
+        "image/png".clone()
+    } else if ext == "svg" {
+        "image/svg+xml".clone()
+    } else {
+        return Option.None
+    }
+    Option.Some(move ct)
+}
+
+fn fallback_html_response() -> http.Response {
+    http.Response.text(200u16, FALLBACK_HTML.clone()).with_content_type("text/html; charset=utf-8")
+}
+
+fn fallback_js_response() -> http.Response {
+    http.Response.text(200u16, FALLBACK_JS.clone()).with_content_type("application/javascript; charset=utf-8")
+}
+
+pub fn serve_admin_index() -> http.Response needs { ServerEnv, std.sys.Fs } {
+    let dir: str = ServerEnv.web_dir()
+    let path: str = join_path(dir, "index.html")
+    if file_exists(path) {
+        match read_file(path) {
+            .Some(bytes) => {
+                if bytes.len() > 0u64 {
+                    return http.Response.bytes(200u16, move bytes).with_content_type("text/html; charset=utf-8")
+                }
+            },
+            .None => (),
+        }
+    }
+    fallback_html_response()
+}
+
+pub fn serve_admin_file(file: str) -> http.Response needs { ServerEnv, std.sys.Fs } {
+    match content_type_for(file) {
+        .None => return error_404_detail("no such admin asset"),
+        .Some(ct) => {
+            let dir: str = ServerEnv.web_dir()
+            let index_path: str = join_path(dir, "index.html")
+            let index_exists: bool = file_exists(index_path)
+            let path: str = join_path(dir, file)
+            if file_exists(path) {
+                match read_file(path) {
+                    .Some(bytes) => {
+                        return http.Response.bytes(200u16, move bytes).with_content_type(ct)
+                    },
+                    .None => (),
+                }
+            }
+            if file == "fallback.js" && !index_exists {
+                return fallback_js_response()
+            }
+            if file == "index.html" {
+                return fallback_html_response()
+            }
+            error_404_detail("no such admin asset")
+        },
+    }
+}

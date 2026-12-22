@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# M2 product verification: server + sync + web admin + egress.
+# Requires Blood v0.0.19 at /tmp/opencode/blood-bin/v0.0.19/blood (override BLOOD_BIN),
+# Firefox for the headless browser smoke, and network access for public TLS checks.
+set -uo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+BLOOD_BIN="${BLOOD_BIN:-/tmp/opencode/blood-bin/v0.0.19/blood}"
+export PATH="$(dirname "$BLOOD_BIN"):$PATH"
+LOG_DIR="${M2_LOG_DIR:-/tmp/opencode/sanguine-m2-$(date +%Y%m%d-%H%M%S)}"
+mkdir -p "$LOG_DIR"
+PASS=0
+FAIL=0
+STEP_LOG="$LOG_DIR/steps.log"
+
+run_step() {
+  local name="$1"; shift
+  local out="$LOG_DIR/${name}.log"
+  if "$@" > "$out" 2>&1; then
+    PASS=$((PASS + 1))
+    printf 'PASS %-32s %s\n' "$name" "$(grep -E 'ok: check|ok listed=|SUMMARY:|TLS_LIVE_TESTS|WEB REAL SMOKE OK|^ok: built' "$out" | tail -1)" | tee -a "$STEP_LOG"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL %-32s (see %s)\n' "$name" "$out" | tee -a "$STEP_LOG"
+    tail -25 "$out" | sed 's/^/  | /' | tee -a "$STEP_LOG"
+  fi
+}
+
+run_step root_check blood check
+run_step sync_store_tests blood test packages/sync-store
+run_step server_tests blood test packages/server
+run_step egress_check bash -c "cd packages/egress && blood check ."
+run_step egress_tests bash -c "cd packages/egress && blood test ."
+run_step build_server blood build --release sanguine_server.main -o /tmp/opencode/sanguine-server
+run_step build_web_wasm bash -c "cd packages/web && blood build sanguine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm"
+run_step web_model_tests bash -c "cd packages/web && blood test src/model_tests.blood --engine vm"
+run_step build_egress_cli blood build sanguine_egress.main -o /tmp/opencode/sanguine-egress
+run_step egress_live_tls bash -c "cd packages/egress && python3 scripts/tls_live_test.py"
+run_step server_live_contract python3 packages/server/live_test.py --binary /tmp/opencode/sanguine-server --port 18082
+run_step server_live_sync python3 packages/server/live_sync_test.py --binary /tmp/opencode/sanguine-server --port 18083
+run_step web_real_smoke python3 packages/web/scripts/web_real_smoke.py
+
+echo "M2_CHECKS PASS=$PASS FAIL=$FAIL"
+echo "logs: $LOG_DIR"
+[ "$FAIL" -eq 0 ]

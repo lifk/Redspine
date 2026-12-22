@@ -1,0 +1,339 @@
+namespace sanguine_sync_store
+
+fn mk_test_key(physical: u64, counter: u64, dev: str, op: str) -> spike_sync.Key {
+    spike_sync.Key {
+        physical: physical,
+        counter: counter,
+        device_id: dev.clone(),
+        op_id: op.clone(),
+    }
+}
+
+test "snapshot empty user state is valid JSON with all keys empty arrays" {
+    let st = spike_sync.UserState.new()
+    let out = encode_personal_state(st)
+    assert out == "{\"reading_states\":[],\"positions\":[],\"read_state\":[],\"annotations\":[],\"annotation_conflicts\":[],\"collections\":[],\"sessions\":[],\"daily_stats\":[]}"
+    let v = std.json.Value.parse(out)?
+    assert v.get("reading_states")?.kind() is .Array
+    assert v.get("positions")?.kind() is .Array
+    assert v.get("read_state")?.kind() is .Array
+    assert v.get("annotations")?.kind() is .Array
+    assert v.get("annotation_conflicts")?.kind() is .Array
+    assert v.get("collections")?.kind() is .Array
+    assert v.get("sessions")?.kind() is .Array
+    assert v.get("daily_stats")?.kind() is .Array
+    assert v.get("reading_states")?.len() == 0u64
+    assert v.get("positions")?.len() == 0u64
+    assert v.get("read_state")?.len() == 0u64
+    assert v.get("annotations")?.len() == 0u64
+    assert v.get("annotation_conflicts")?.len() == 0u64
+    assert v.get("collections")?.len() == 0u64
+    assert v.get("sessions")?.len() == 0u64
+    assert v.get("daily_stats")?.len() == 0u64
+}
+
+test "snapshot populated state roundtrips Unicode, tombstones, conflicts and ordering" {
+    let st = spike_sync.UserState.new()
+
+    let k_status = mk_test_key(1_700_000_000_010u64, 2u64, "dev-a", "op-status")
+    let k_rating = mk_test_key(1_700_000_000_020u64, 0u64, "dev-a", "op-rating")
+    let k_notes = mk_test_key(1_700_000_000_030u64, 1u64, "dev-b", "op-notes")
+    let k_started = mk_test_key(1_700_000_000_040u64, 0u64, "dev-a", "op-started")
+    let k_finished = mk_test_key(1_700_000_000_050u64, 3u64, "dev-b", "op-finished")
+    let k_phys = mk_test_key(1_700_000_000_060u64, 0u64, "dev-a", "op-phys")
+    let unicorn_notes = "line1\n\"quoted\" — 笔记 ✓"
+    let unicorn_quote = "café \"quoted\"\n第二行 ✓"
+    let unicorn_note = "note with \"quotes\", \\ backslash and\nnewline — ünïcode 日本語"
+
+    st.reading_states.insert("asset-a", spike_sync.ReadingState {
+        asset_id: "asset-a",
+        status: spike_sync.StrReg { set: true, value: "reading", key: k_status.clone() },
+        rating: spike_sync.U64Reg { set: true, value: 4u64, key: k_rating.clone() },
+        notes: spike_sync.StrReg { set: true, value: unicorn_notes.clone(), key: k_notes.clone() },
+        started_at: spike_sync.U64Reg { set: true, value: 1_700_000_000_000u64, key: k_started.clone() },
+        finished_at: spike_sync.OptU64Reg { set: true, present: true, value: 1_700_000_500_000u64, key: k_finished.clone() },
+        physical_page: spike_sync.U64Reg { set: true, value: 300u64, key: k_phys.clone() },
+    })
+
+    st.positions.insert("asset-a:dev-1", spike_sync.PositionRecord {
+        asset_id: "asset-a",
+        device_id: "dev-1",
+        locator: spike_sync.Locator { kind: "epub_flow", page: 1u64, global_offset: 61120u64, progression_milli: 337u64 },
+        reason: "jump",
+        key: mk_test_key(1_700_000_000_100u64, 0u64, "dev-1", "op-pos"),
+        seq: 9u64,
+    })
+
+    let mask_old = spike_sync.MaskRec {
+        key: mk_test_key(1_700_000_000_010u64, 0u64, "dev-a", "op-mask-old"),
+        ranges: [spike_sync.Range { start: 0u64, end: 10u64 }],
+        whole: false,
+        kind: "unread",
+    }
+    let mask_new = spike_sync.MaskRec {
+        key: mk_test_key(1_700_000_000_020u64, 0u64, "dev-a", "op-mask-new"),
+        ranges: [],
+        whole: true,
+        kind: "reset",
+    }
+    st.read_states.insert("asset-a", spike_sync.ReadAssetState {
+        asset_id: "asset-a",
+        coord_total: 100u64,
+        coord_version: "fixed_pages",
+        evidence: [],
+        masks: [mask_new.clone(), mask_old.clone()],
+        ranges: [spike_sync.Range { start: 10u64, end: 20u64 }, spike_sync.Range { start: 40u64, end: 70u64 }],
+        covered_units: 40u64,
+        contiguous_frontier_end: 10u64,
+        furthest_read_end: 70u64,
+        max_visited_end: 72u64,
+        suggested_finish: true,
+    })
+
+    let k_ann_deleted = mk_test_key(1_700_000_000_300u64, 0u64, "dev-a", "op-del")
+    let k_ann_patch = mk_test_key(1_700_000_000_250u64, 1u64, "dev-b", "op-patch")
+    let k_ann_conflict_del = mk_test_key(1_700_000_000_320u64, 0u64, "dev-a", "op-del2")
+    st.annotations.insert("ann-1", spike_sync.AnnotationState {
+        annotation_id: "ann-1",
+        asset_id: "asset-a",
+        kind: "highlight",
+        anchor: spike_sync.StrReg { set: true, value: "{\"href\":\"ch05.xhtml\"}", key: k_ann_patch.clone() },
+        range: spike_sync.RangeReg { set: true, has_range: true, value: spike_sync.Range { start: 10u64, end: 25u64 }, key: k_ann_patch.clone() },
+        quote: spike_sync.StrReg { set: true, value: unicorn_quote.clone(), key: k_ann_patch.clone() },
+        note: spike_sync.StrReg { set: true, value: unicorn_note.clone(), key: k_ann_patch.clone() },
+        style: spike_sync.StrReg { set: true, value: "blue", key: k_ann_patch.clone() },
+        chapter_title: spike_sync.StrReg { set: true, value: "Chapter 5 — 日本語", key: k_ann_patch.clone() },
+        deleted: spike_sync.BoolReg { set: true, value: true, key: k_ann_deleted.clone(), tombstone_seq: 12u64 },
+        conflict_of: "",
+        created_seq: 4u64,
+        created_at_ms: 1_700_000_000_000u64,
+    })
+    st.annotations.insert("ann-conflict", spike_sync.AnnotationState {
+        annotation_id: "ann-conflict",
+        asset_id: "asset-a",
+        kind: "note",
+        anchor: spike_sync.StrReg { set: true, value: "anchor-2", key: k_ann_patch.clone() },
+        range: spike_sync.RangeReg { set: false, has_range: false, value: spike_sync.Range { start: 0u64, end: 0u64 }, key: mk_test_key(0u64, 0u64, "", "") },
+        quote: spike_sync.StrReg { set: true, value: "late words", key: k_ann_patch.clone() },
+        note: spike_sync.StrReg { set: true, value: "conflict note ✓", key: k_ann_patch.clone() },
+        style: spike_sync.StrReg { set: true, value: "yellow", key: k_ann_patch.clone() },
+        chapter_title: spike_sync.StrReg { set: true, value: "", key: k_ann_patch.clone() },
+        deleted: spike_sync.BoolReg { set: true, value: false, key: k_ann_patch.clone(), tombstone_seq: 0u64 },
+        conflict_of: "ann-1",
+        created_seq: 15u64,
+        created_at_ms: 1_700_000_000_400u64,
+    })
+    st.annotations.insert("ann-deleted-conflict", spike_sync.AnnotationState {
+        annotation_id: "ann-deleted-conflict",
+        asset_id: "asset-a",
+        kind: "note",
+        anchor: spike_sync.StrReg { set: true, value: "anchor-3", key: k_ann_patch.clone() },
+        range: spike_sync.RangeReg { set: true, has_range: true, value: spike_sync.Range { start: 1u64, end: 2u64 }, key: k_ann_patch.clone() },
+        quote: spike_sync.StrReg { set: true, value: "q", key: k_ann_patch.clone() },
+        note: spike_sync.StrReg { set: true, value: "deleted conflict", key: k_ann_patch.clone() },
+        style: spike_sync.StrReg { set: true, value: "", key: k_ann_patch.clone() },
+        chapter_title: spike_sync.StrReg { set: true, value: "", key: k_ann_patch.clone() },
+        deleted: spike_sync.BoolReg { set: true, value: true, key: k_ann_conflict_del.clone(), tombstone_seq: 16u64 },
+        conflict_of: "ann-1",
+        created_seq: 16u64,
+        created_at_ms: 1_700_000_000_500u64,
+    })
+
+    let col_items: Map<str, spike_sync.ItemReg> = Map.new()
+    col_items.insert("work-b", spike_sync.ItemReg {
+        work_id: "work-b", present: true, has_position: true, position: 2u64,
+        key: mk_test_key(1_700_000_000_700u64, 0u64, "dev-a", "op-item-b"), seq: 7u64,
+    })
+    col_items.insert("work-a", spike_sync.ItemReg {
+        work_id: "work-a", present: true, has_position: false, position: 0u64,
+        key: mk_test_key(1_700_000_000_710u64, 0u64, "dev-a", "op-item-a"), seq: 8u64,
+    })
+    col_items.insert("work-removed", spike_sync.ItemReg {
+        work_id: "work-removed", present: false, has_position: true, position: 9u64,
+        key: mk_test_key(1_700_000_000_720u64, 0u64, "dev-a", "op-item-rm"), seq: 9u64,
+    })
+    st.collections.insert("col-1", spike_sync.CollectionState {
+        collection_id: "col-1",
+        name: spike_sync.StrReg { set: true, value: "Favorites", key: mk_test_key(0u64, 0u64, "", "") },
+        description: spike_sync.StrReg { set: true, value: "desc \"quoted\" ✓", key: mk_test_key(0u64, 0u64, "", "") },
+        sort_order: spike_sync.U64Reg { set: true, value: 3u64, key: mk_test_key(0u64, 0u64, "", "") },
+        deleted: spike_sync.BoolReg { set: true, value: true, key: mk_test_key(0u64, 0u64, "", ""), tombstone_seq: 18u64 },
+        deleted_at_ms: 1_700_000_001_000u64,
+        items: col_items,
+    })
+    st.collections.insert("col-2", spike_sync.CollectionState {
+        collection_id: "col-2",
+        name: spike_sync.StrReg { set: true, value: "Later", key: mk_test_key(0u64, 0u64, "", "") },
+        description: spike_sync.StrReg { set: false, value: "", key: mk_test_key(0u64, 0u64, "", "") },
+        sort_order: spike_sync.U64Reg { set: false, value: 0u64, key: mk_test_key(0u64, 0u64, "", "") },
+        deleted: spike_sync.BoolReg { set: false, value: false, key: mk_test_key(0u64, 0u64, "", ""), tombstone_seq: 0u64 },
+        deleted_at_ms: 0u64,
+        items: Map.new(),
+    })
+
+    let flags: Vec<str> = ["overlap", "duration_over_24h"]
+    st.sessions.insert("sess-1", spike_sync.SessionState {
+        session_id: "sess-1",
+        asset_id: "asset-a",
+        device_id: "dev-1",
+        started_at: 1_700_000_000_000u64,
+        ended_at: 1_700_000_005_000u64,
+        active_ms: 4_000u64,
+        units_seen: 20u64,
+        layout_fingerprint: "fp-1",
+        start_tz_offset_minutes: -300i64,
+        end_tz_offset_minutes: 120i64,
+        flags: flags,
+        seq: 14u64,
+    })
+
+    st.daily_stats.insert("2023-11-14|-300", spike_sync.DailyStat {
+        local_date: "2023-11-14",
+        timezone_offset_minutes: -300i64,
+        active_ms: 4_000u64,
+        sessions: 1u64,
+        units_added: 20u64,
+        computed_through_seq: 14u64,
+    })
+
+    let out = encode_personal_state(st)
+    let v = std.json.Value.parse(out)?
+
+    // reading_states
+    assert v.get("reading_states")?.len() == 1u64
+    let rs = v.get("reading_states")?.at(0)?
+    assert rs.get("asset_id")?.as_str() == .Some("asset-a")
+    assert rs.get("status")?.as_str() == .Some("reading")
+    assert rs.get("rating")?.as_u64() == .Some(4u64)
+    assert rs.get("notes")?.as_str() == .Some(unicorn_notes)
+    assert rs.get("started_at")?.as_u64() == .Some(1_700_000_000_000u64)
+    assert rs.get("finished_at")?.as_u64() == .Some(1_700_000_500_000u64)
+    assert rs.get("physical_page")?.as_u64() == .Some(300u64)
+    assert rs.get("hlc")?.get("status")?.get("physical")?.as_u64() == .Some(1_700_000_000_010u64)
+    assert rs.get("hlc")?.get("status")?.get("counter")?.as_u64() == .Some(2u64)
+    assert rs.get("hlc")?.get("status")?.get("device_id")?.as_str() == .Some("dev-a")
+    assert rs.get("hlc")?.get("status")?.get("op_id")?.as_str() == .Some("op-status")
+    assert rs.get("hlc")?.get("notes")?.get("device_id")?.as_str() == .Some("dev-b")
+    assert rs.get("hlc")?.get("finished_at")?.get("op_id")?.as_str() == .Some("op-finished")
+
+    // positions
+    assert v.get("positions")?.len() == 1u64
+    let pos = v.get("positions")?.at(0)?
+    assert pos.get("asset_id")?.as_str() == .Some("asset-a")
+    assert pos.get("device_id")?.as_str() == .Some("dev-1")
+    assert pos.get("reason")?.as_str() == .Some("jump")
+    assert pos.get("seq")?.as_u64() == .Some(9u64)
+    assert pos.get("locator")?.get("kind")?.as_str() == .Some("epub_flow")
+    assert pos.get("locator")?.get("page")?.as_u64() == .Some(1u64)
+    assert pos.get("locator")?.get("global_offset")?.as_u64() == .Some(61120u64)
+    assert pos.get("locator")?.get("progression_milli")?.as_u64() == .Some(337u64)
+
+    // read_state (ranges, sorted masks)
+    assert v.get("read_state")?.len() == 1u64
+    let rd = v.get("read_state")?.at(0)?
+    assert rd.get("asset_id")?.as_str() == .Some("asset-a")
+    assert rd.get("coord_total")?.as_u64() == .Some(100u64)
+    assert rd.get("coord_version")?.as_str() == .Some("fixed_pages")
+    assert rd.get("covered_units")?.as_u64() == .Some(40u64)
+    assert rd.get("contiguous_frontier_end")?.as_u64() == .Some(10u64)
+    assert rd.get("furthest_read_end")?.as_u64() == .Some(70u64)
+    assert rd.get("max_visited_end")?.as_u64() == .Some(72u64)
+    assert rd.get("suggested_finish")?.as_bool() == .Some(true)
+    assert rd.get("ranges")?.len() == 2u64
+    assert rd.get("ranges")?.at(0)?.at(0)?.as_u64() == .Some(10u64)
+    assert rd.get("ranges")?.at(0)?.at(1)?.as_u64() == .Some(20u64)
+    assert rd.get("ranges")?.at(1)?.at(0)?.as_u64() == .Some(40u64)
+    assert rd.get("ranges")?.at(1)?.at(1)?.as_u64() == .Some(70u64)
+    assert rd.get("masks")?.len() == 2u64
+    assert rd.get("masks")?.at(0)?.get("kind")?.as_str() == .Some("unread")
+    assert rd.get("masks")?.at(0)?.get("whole")?.as_bool() == .Some(false)
+    assert rd.get("masks")?.at(0)?.get("ranges")?.at(0)?.at(1)?.as_u64() == .Some(10u64)
+    assert rd.get("masks")?.at(1)?.get("kind")?.as_str() == .Some("reset")
+    assert rd.get("masks")?.at(1)?.get("whole")?.as_bool() == .Some(true)
+    assert rd.get("masks")?.at(1)?.get("ranges")?.len() == 0u64
+
+    // annotations (all three, sorted keys; includes tombstones and conflict copy)
+    assert v.get("annotations")?.len() == 3u64
+    let an0 = v.get("annotations")?.at(0)?
+    assert an0.get("annotation_id")?.as_str() == .Some("ann-1")
+    assert an0.get("asset_id")?.as_str() == .Some("asset-a")
+    assert an0.get("kind")?.as_str() == .Some("highlight")
+    assert an0.get("anchor")?.as_str() == .Some("{\"href\":\"ch05.xhtml\"}")
+    assert an0.get("range")?.at(0)?.as_u64() == .Some(10u64)
+    assert an0.get("range")?.at(1)?.as_u64() == .Some(25u64)
+    assert an0.get("quote")?.as_str() == .Some(unicorn_quote)
+    assert an0.get("note")?.as_str() == .Some(unicorn_note)
+    assert an0.get("style")?.as_str() == .Some("blue")
+    assert an0.get("chapter_title")?.as_str() == .Some("Chapter 5 — 日本語")
+    assert an0.get("deleted")?.as_bool() == .Some(true)
+    assert an0.get("conflict_of")?.as_str() == .Some("")
+    assert an0.get("created_seq")?.as_u64() == .Some(4u64)
+    assert an0.get("created_at")?.as_u64() == .Some(1_700_000_000_000u64)
+
+    let an1 = v.get("annotations")?.at(1)?
+    assert an1.get("annotation_id")?.as_str() == .Some("ann-conflict")
+    assert an1.get("range")?.is_null()
+    assert an1.get("deleted")?.as_bool() == .Some(false)
+    assert an1.get("conflict_of")?.as_str() == .Some("ann-1")
+    assert an1.get("note")?.as_str() == .Some("conflict note ✓")
+
+    let an2 = v.get("annotations")?.at(2)?
+    assert an2.get("annotation_id")?.as_str() == .Some("ann-deleted-conflict")
+    assert an2.get("deleted")?.as_bool() == .Some(true)
+    assert an2.get("conflict_of")?.as_str() == .Some("ann-1")
+
+    // annotation_conflicts: only non-deleted non-empty conflict_of
+    assert v.get("annotation_conflicts")?.len() == 1u64
+    let cf = v.get("annotation_conflicts")?.at(0)?
+    assert cf.get("annotation_id")?.as_str() == .Some("ann-conflict")
+    assert cf.get("range")?.is_null()
+    assert cf.get("note")?.as_str() == .Some("conflict note ✓")
+
+    // collections (col-1 before col-2, tombstone kept, sorted present items only)
+    assert v.get("collections")?.len() == 2u64
+    let c0 = v.get("collections")?.at(0)?
+    assert c0.get("id")?.as_str() == .Some("col-1")
+    assert c0.get("name")?.as_str() == .Some("Favorites")
+    assert c0.get("description")?.as_str() == .Some("desc \"quoted\" ✓")
+    assert c0.get("sort_order")?.as_u64() == .Some(3u64)
+    assert c0.get("deleted")?.as_bool() == .Some(true)
+    assert c0.get("deleted_at")?.as_u64() == .Some(1_700_000_001_000u64)
+    assert c0.get("items")?.len() == 2u64
+    assert c0.get("items")?.at(0)?.get("work_id")?.as_str() == .Some("work-a")
+    assert c0.get("items")?.at(0)?.get("position")?.as_u64() == .Some(0u64)
+    assert c0.get("items")?.at(1)?.get("work_id")?.as_str() == .Some("work-b")
+    assert c0.get("items")?.at(1)?.get("position")?.as_u64() == .Some(2u64)
+    let c1 = v.get("collections")?.at(1)?
+    assert c1.get("id")?.as_str() == .Some("col-2")
+    assert c1.get("sort_order")?.as_u64() == .Some(0u64)
+    assert c1.get("deleted")?.as_bool() == .Some(false)
+    assert c1.get("items")?.len() == 0u64
+
+    // sessions (negative tz offsets and flags)
+    assert v.get("sessions")?.len() == 1u64
+    let ses = v.get("sessions")?.at(0)?
+    assert ses.get("session_id")?.as_str() == .Some("sess-1")
+    assert ses.get("asset_id")?.as_str() == .Some("asset-a")
+    assert ses.get("device_id")?.as_str() == .Some("dev-1")
+    assert ses.get("started_at")?.as_u64() == .Some(1_700_000_000_000u64)
+    assert ses.get("ended_at")?.as_u64() == .Some(1_700_000_005_000u64)
+    assert ses.get("active_ms")?.as_u64() == .Some(4_000u64)
+    assert ses.get("units_seen")?.as_u64() == .Some(20u64)
+    assert ses.get("layout_fingerprint")?.as_str() == .Some("fp-1")
+    assert ses.get("start_tz_offset_minutes")?.as_i64() == .Some(-300i64)
+    assert ses.get("end_tz_offset_minutes")?.as_i64() == .Some(120i64)
+    assert ses.get("flags")?.len() == 2u64
+    assert ses.get("flags")?.at(0)?.as_str() == .Some("overlap")
+    assert ses.get("flags")?.at(1)?.as_str() == .Some("duration_over_24h")
+    assert ses.get("seq")?.as_u64() == .Some(14u64)
+
+    // daily_stats
+    assert v.get("daily_stats")?.len() == 1u64
+    let ds = v.get("daily_stats")?.at(0)?
+    assert ds.get("local_date")?.as_str() == .Some("2023-11-14")
+    assert ds.get("timezone_offset_minutes")?.as_i64() == .Some(-300i64)
+    assert ds.get("active_ms")?.as_u64() == .Some(4_000u64)
+    assert ds.get("sessions")?.as_u64() == .Some(1u64)
+    assert ds.get("units_added")?.as_u64() == .Some(20u64)
+    assert ds.get("computed_through_seq")?.as_u64() == .Some(14u64)
+}

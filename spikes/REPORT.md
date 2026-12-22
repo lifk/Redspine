@@ -9,7 +9,7 @@
 
 - **Integration scenario: PASS.** `spike_integration` compiles at workspace root and its 2 tests pass; the runnable entry prints `INTEGRATION_OK` with deterministic counts and a BLAKE3 sync state hash.
 - **All-spikes verification: PASS.** `spikes/run-all.sh` completed with **PASS=20, FAIL=0, SKIP=1**; the single SKIP is Android on-device/emulator runtime (no device attached). Exit status 0.
-- **Spike verdicts:** S1+S2 PASS (with scope limits), D1 PASS, S6 PASS, S3 PASS on Linux x86-64 PDFium FFI (Android ABIs not built/run), A1 PASS for loopback mock/plaintext only, N1 PASS on loopback HTTP behind no live proxy, S4 build/package PASS with runtime unverified, S5 wasm/fallback PASS with browser smoke on Canvas 2D.
+- **Spike verdicts:** S1+S2 PASS (with scope limits), D1 PASS, S6 PASS, S3 PASS on Linux x86-64 PDFium FFI (Android ABIs not built/run), A1 PASS for loopback mock/plaintext only, N1 PASS on loopback HTTP behind no live proxy, S4 build/package PASS; runtime later verified on an Android 15 API 35 emulator (x86_64 Play Store image + ARM64 translation: launch/render/touch/scroll/rotation PASS, IME/Back gaps confirmed; see `spikes/s4-android/RESULTS.md` and `artifacts/runtime/`), S5 wasm/fallback PASS with browser smoke on Canvas 2D.
 
 ## Spike results
 

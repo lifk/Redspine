@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""Live M2 sync contract test against the real Blood server binary.
+
+Covers: device pairing, Bearer sync push/pull, durable dedupe/rejections, conflict copy,
+pagination + 410 cursor, status, snapshot + ETag/304, catalog sync, epoch mismatch,
+validation/limits, revoked device, and state persistence across a real process restart.
+
+Usage: python3 packages/server/live_sync_test.py --binary /tmp/opencode/sanguine-server --port 18083
+"""
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+
+PASS = 0
+FAIL = 0
+LOG = []
+
+
+def check(name, cond, detail=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        LOG.append(f"PASS {name}" + (f" [{detail}]" if detail else ""))
+    else:
+        FAIL += 1
+        LOG.append(f"FAIL {name}" + (f" [{detail}]" if detail else ""))
+
+
+def req(port, method, path, body=None, headers=None, timeout=10):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    h = dict(headers or {})
+    data = None
+    if body is not None:
+        if isinstance(body, (dict, list)):
+            data = json.dumps(body).encode()
+            h.setdefault("Content-Type", "application/json")
+        elif isinstance(body, str):
+            data = body.encode()
+        else:
+            data = body
+    conn.request(method, path, body=data, headers=h)
+    r = conn.getresponse()
+    raw = r.read()
+    hdrs = {k.lower(): v for k, v in r.getheaders()}
+    conn.close()
+    text = raw.decode("utf-8", "replace")
+    try:
+        js = json.loads(text) if text else None
+    except Exception:
+        js = None
+    return r.status, hdrs, raw, text, js
+
+
+def wait_health(port, timeout=20.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            st, _, _, _, _ = req(port, "GET", "/healthz", timeout=1)
+            if st == 200:
+                return True
+        except Exception:
+            time.sleep(0.15)
+    return False
+
+
+def start_server(binary, port, db, web_dir):
+    env = dict(os.environ)
+    env["SANGUINE_DB"] = db
+    env["SANGUINE_WEB_DIR"] = web_dir
+    logf = open(db + ".server.log", "ab")
+    p = subprocess.Popen([binary, "--port", str(port)], env=env, stdout=logf, stderr=subprocess.STDOUT)
+    if not wait_health(port):
+        p.terminate()
+        raise RuntimeError("server did not become healthy; log: " + open(db + ".server.log", "rb").read().decode("utf-8", "replace")[-2000:])
+    return p, logf
+
+
+def stop_server(p, logf):
+    p.terminate()
+    try:
+        p.wait(timeout=5)
+    except Exception:
+        p.kill()
+    logf.close()
+
+
+def cookie_from(headers):
+    sc = headers.get("set-cookie", "")
+    return sc.split(";", 1)[0]
+
+
+def hlc(ms, dev, counter=0):
+    return f"{ms}-{counter:04x}-{dev[:8]}"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--binary", default="/tmp/opencode/sanguine-server")
+    ap.add_argument("--port", type=int, default=18083)
+    ap.add_argument("--keep", action="store_true")
+    args = ap.parse_args()
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    web_dir = os.path.join(repo, "packages", "web", "web")
+    tmp = tempfile.mkdtemp(prefix="sanguine-sync-live-")
+    db = os.path.join(tmp, "sanguine.db")
+    port = args.port
+    srv, logf = start_server(args.binary, port, db, web_dir)
+    try:
+        base_ms = int(time.time() * 1000)
+        # ---- setup + login + work + pairing ----
+        st, _, _, _, js = req(port, "GET", "/api/v1/setup/status")
+        check("setup status uninitialized", st == 200 and js.get("initialized") is False)
+        st, _, _, _, js = req(port, "POST", "/api/v1/setup", {"username": "luis", "password": "sanguine-pass-123", "library_name": "Luis Library"})
+        check("setup creates owner", st == 201 and js["user"]["role"] == "owner", f"status={st}")
+        st, hdrs, _, _, js = req(port, "POST", "/api/v1/auth/web-login", {"username": "luis", "password": "sanguine-pass-123"})
+        check("web login", st == 200 and js.get("csrf_token"), f"status={st}")
+        cookie = cookie_from(hdrs)
+        csrf = js["csrf_token"]
+        web = {"Cookie": cookie, "X-CSRF-Token": csrf}
+        st, hdrs, _, _, work = req(port, "POST", "/api/v1/works", {"title": "The Left Hand of Darkness", "authors": ["Ursula K. Le Guin"]}, headers=web)
+        check("create work", st == 201 and work.get("id"), f"status={st}")
+        work_id = work["id"]
+
+        def pair(name):
+            st, _, _, _, code = req(port, "POST", "/api/v1/devices/pairing-codes", {}, headers=web)
+            if st != 200:
+                raise RuntimeError(f"pairing code failed {st} {code}")
+            st, _, _, _, pr = req(port, "POST", "/api/v1/auth/pair", {"code": code["code"], "device": {"name": name, "platform": "android", "app_version": "0.2.0"}})
+            if st != 200:
+                raise RuntimeError(f"pair failed {st} {pr}")
+            return pr["token"], pr["device_id"]
+
+        tok1, dev1 = pair("Phone A")
+        tok2, dev2 = pair("Phone B")
+        check("two devices paired", tok1.startswith("sng_") and tok2.startswith("sng_") and dev1 != dev2, f"dev1={dev1} dev2={dev2}")
+
+        # Register a ready asset for the work by direct DB fixture (ingest creates these in M3).
+        asset_id = "019b5c2a-3333-7000-8000-000000000020"
+        ed_id = "019b5c2a-3333-7000-8000-000000000032"
+        copy_id = "019b5c2a-3333-7000-8000-000000000031"
+        now_ms = base_ms
+        con = sqlite3.connect(db, timeout=10)
+        con.execute("PRAGMA busy_timeout=5000")
+        con.execute("INSERT INTO editions (id, work_id, title, binding, created_at, updated_at) VALUES (?, ?, ?, 'ebook', ?, ?)", (ed_id, work_id, "The Left Hand of Darkness", now_ms, now_ms))
+        con.execute("INSERT INTO copies (id, edition_id, kind, created_at, updated_at) VALUES (?, ?, 'digital', ?, ?)", (copy_id, ed_id, now_ms, now_ms))
+        con.execute(
+            "INSERT INTO assets (id, copy_id, sha256, byte_size, format, media_type, original_filename, state, coord_space, coord_total, coord_version, created_at, updated_at) VALUES (?, ?, ?, ?, 'epub', 'application/epub+zip', 'left-hand.epub', 'ready', 'epub_text', 100, 'epub_text_v1', ?, ?)",
+            (asset_id, copy_id, hashlib.sha256(b"sync-live-fixture").hexdigest(), 3076, now_ms, now_ms),
+        )
+        con.commit()
+        con.close()
+
+        def op(op_id, dev, typ, payload, extra=None, counter=0, base=0, at_ms=None):
+            o = {"op_id": op_id, "type": typ, "hlc": hlc(at_ms if at_ms is not None else base_ms + 100, dev, counter), "base_seq": base, "payload": payload}
+            if extra:
+                o.update(extra)
+            return o
+
+        def push(token, dev, epoch, ops, raw_body=None, headers=None, expect=200, content_type="application/json"):
+            body = raw_body if raw_body is not None else json.dumps({"device_id": dev, "log_epoch": epoch, "ops": ops})
+            h = {"Authorization": f"Bearer {token}", "Content-Type": content_type}
+            if headers:
+                h.update(headers)
+            return req(port, "POST", "/api/v1/sync/ops", body, headers=h)
+
+        def bearer(token):
+            return {"Authorization": f"Bearer {token}"}
+
+        # Status obtains current epoch.
+        st, _, _, _, status0 = req(port, "GET", "/api/v1/sync/status", headers=bearer(tok1))
+        check("sync status unauthenticated 401", req(port, "GET", "/api/v1/sync/status")[0] == 401)
+        check("sync status empty", st == 200 and status0["personal_seq"] == 0 and status0["min_retained_seq"] == 1 and len(status0["log_epoch"]) > 10, str(status0))
+        epoch = status0["log_epoch"]
+        # Web cookie can read sync endpoints too.
+        st_web, _, _, _, status_web = req(port, "GET", "/api/v1/sync/status", headers={"Cookie": cookie})
+        check("sync status via web cookie", st_web == 200 and status_web["log_epoch"] == epoch)
+
+        # ---- Device 1 initial batch (7 ops) ----
+        ops1 = [
+            op("op-pos-1", dev1, "position.update", {"asset_id": asset_id, "locator": {"kind": "epub_flow", "page": 1, "global_offset": 10, "progression_milli": 100}, "reason": "page_turn", "progression": 1, "total_progression": 10}, {"asset_id": asset_id}, 1),
+            op("op-ev-1", dev1, "read.evidence", {"asset_id": asset_id, "ranges": [[0, 20]], "source": "page_view", "session_id": "sess-1", "layout_fingerprint": "lay-1"}, {"asset_id": asset_id, "session_id": "sess-1"}, 2),
+            op("op-mask-1", dev1, "read.mask", {"asset_id": asset_id, "ranges": [[5, 10]], "whole": False, "kind": "unread"}, {"asset_id": asset_id}, 3),
+            op("op-ann-1", dev1, "annotation.create", {"annotation_id": "ann-1", "asset_id": asset_id, "kind": "highlight", "anchor": "a1", "range": [2, 8], "quote": "The left hand", "note": "first note", "style": "yellow", "chapter_title": "1", "conflict_of": ""}, {"asset_id": asset_id, "annotation_id": "ann-1"}, 4),
+            op("op-col-1", dev1, "collection.upsert", {"collection_id": "col-1", "name": "Favorites", "description": "keep", "sort_order": 1}, {"collection_id": "col-1"}, 5),
+            op("op-item-1", dev1, "collection.item.set", {"collection_id": "col-1", "work_id": work_id, "present": True, "position": 1}, {"collection_id": "col-1"}, 6),
+            op("op-rs-1", dev1, "reading_state.patch", {"asset_id": asset_id, "fields": {"status": "reading", "rating": 4, "notes": "great"}}, {"asset_id": asset_id}, 7),
+            op("op-sess-1", dev1, "session.record", {"session_id": "sess-1", "asset_id": asset_id, "started_at": base_ms - 5000, "ended_at": base_ms, "active_ms": 4000, "units_seen": 20, "layout_fingerprint": "lay-1", "start_tz_offset_minutes": 60, "end_tz_offset_minutes": 60}, {"asset_id": asset_id, "session_id": "sess-1"}, 8),
+        ]
+        st, _, _, text, js = push(tok1, dev1, epoch, ops1)
+        check("push d1 batch accepted", st == 200 and len(js.get("accepted", [])) == len(ops1) and not js.get("rejected") and js["server_seq"] == len(ops1), f"status={st} body={text[:300]}")
+        seq_after_1 = js["server_seq"]
+        accepted1 = {a["op_id"]: a["seq"] for a in js["accepted"]}
+
+        # Retry -> all duplicates, same seqs, no new seq.
+        st, _, _, text, js = push(tok1, dev1, epoch, ops1)
+        check("duplicate retry returns duplicates", st == 200 and len(js.get("duplicates", [])) == len(ops1) and not js.get("accepted") and js["server_seq"] == seq_after_1, text[:300])
+        # Same op_id with different payload -> rejected op_id_conflict.
+        bad_dup = [op("op-pos-1", dev1, "position.update", {"asset_id": asset_id, "locator": {"kind": "epub_flow", "page": 2, "global_offset": 99, "progression_milli": 900}, "reason": "jump", "progression": 9, "total_progression": 10}, {"asset_id": asset_id}, 9)]
+        st, _, _, text, js = push(tok1, dev1, epoch, bad_dup)
+        check("same op_id different payload rejected", st == 200 and any(r["code"] == "op_id_conflict" for r in js.get("rejected", [])) and js["server_seq"] == seq_after_1, text[:300])
+
+        # ---- Device 2 evidence + position ----
+        ops2 = [
+            op("op-pos-2", dev2, "position.update", {"asset_id": asset_id, "locator": {"kind": "epub_flow", "page": 1, "global_offset": 25, "progression_milli": 250}, "reason": "page_turn", "progression": 2, "total_progression": 10}, {"asset_id": asset_id}, 1),
+            op("op-ev-2", dev2, "read.evidence", {"asset_id": asset_id, "ranges": [[20, 30]], "source": "page_view", "session_id": "sess-2", "layout_fingerprint": "lay-2"}, {"asset_id": asset_id}, 2),
+        ]
+        st, _, _, text, js = push(tok2, dev2, epoch, ops2)
+        check("push d2 batch accepted", st == 200 and len(js.get("accepted", [])) == 2 and js["server_seq"] == seq_after_1 + 2, text[:300])
+        seq_after_2 = js["server_seq"]
+
+        # ---- Conflict copy: d1 creates ann-c, d2 deletes, d1 patches with base_seq 0 ----
+        st, _, _, _, js = push(tok1, dev1, epoch, [op("op-ann-c-create", dev1, "annotation.create", {"annotation_id": "ann-c", "asset_id": asset_id, "kind": "note", "anchor": "a9", "quote": "", "note": "original", "style": "", "chapter_title": "", "conflict_of": ""}, {"asset_id": asset_id, "annotation_id": "ann-c"}, 10)])
+        check("create conflict target annotation", st == 200 and len(js.get("accepted", [])) == 1, str(js)[:200])
+        st, _, _, _, js = push(tok2, dev2, epoch, [op("op-ann-c-delete", dev2, "annotation.delete", {"annotation_id": "ann-c", "base_seq": 0}, {"annotation_id": "ann-c"}, 11)])
+        check("delete annotation on d2", st == 200 and len(js.get("accepted", [])) == 1, str(js)[:200])
+        st, _, _, text, js = push(tok1, dev1, epoch, [op("op-ann-c-patch", dev1, "annotation.patch", {"annotation_id": "ann-c", "fields": {"note": "late edit"}, "base_seq": 0}, {"annotation_id": "ann-c"}, 12, 0)])
+        conflict_ok = st == 200 and len(js.get("accepted", [])) == 1 and len(js.get("conflict_copies", [])) == 1 and js["conflict_copies"][0]["conflict_of"] == "ann-c"
+        check("concurrent edit-vs-delete creates conflict copy", conflict_ok and js["server_seq"] == seq_after_2 + 4, text[:400])
+        conflict_ann_id = js["conflict_copies"][0]["annotation_id"] if conflict_ok else ""
+        seq_after_conflict = js["server_seq"]
+
+        # ---- Status ----
+        st, _, _, _, status = req(port, "GET", "/api/v1/sync/status", headers=bearer(tok1))
+        check("status reflects seq", st == 200 and status["personal_seq"] == seq_after_conflict and status["catalog_seq"] >= 1 and status["min_retained_seq"] == 1 and status["log_epoch"] == epoch and status["server_time"].endswith("Z") and status["server_hlc"], str(status))
+
+        # ---- Pull pagination, filtering, 410 ----
+        got = []
+        cursor = 0
+        pages = 0
+        while True:
+            st, _, _, text, js = req(port, "GET", f"/api/v1/sync/ops?after={cursor}&limit=3", headers=bearer(tok1))
+            check(f"pull page {pages} 200", st == 200, text[:200])
+            if st != 200:
+                break
+            pages += 1
+            got += [o["seq"] for o in js["ops"]]
+            if not js["has_more"]:
+                cursor = js["next_cursor"]
+                break
+            cursor = js["next_cursor"]
+        check("pagination yields contiguous ops 1..seq", got == list(range(1, seq_after_conflict + 1)), f"{got}")
+        st, _, _, _, js = req(port, "GET", f"/api/v1/sync/ops?after={seq_after_conflict}", headers=bearer(tok1))
+        check("empty pull stays at cursor", st == 200 and js["ops"] == [] and js["next_cursor"] == seq_after_conflict and js["has_more"] is False, str(js)[:200])
+        st, _, _, text, js = req(port, "GET", f"/api/v1/sync/ops?after={seq_after_conflict + 50}", headers=bearer(tok1))
+        check("pull after beyond seq -> 410 cursor_expired", st == 410 and js.get("code") == "cursor_expired", f"status={st} {text[:200]}")
+        st, _, _, _, js = req(port, "GET", "/api/v1/sync/ops?after=0&limit=100&types=read.evidence", headers=bearer(tok1))
+        check("pull type filter read.evidence", st == 200 and len(js["ops"]) == 2 and all(o["type"] == "read.evidence" for o in js["ops"]), str([o["type"] for o in js.get("ops", [])]))
+
+        # ---- Snapshot + ETag ----
+        st, hdrs, _, text, snap = req(port, "GET", "/api/v1/sync/snapshot", headers=bearer(tok1))
+        etag = hdrs.get("etag")
+        ok = st == 200 and snap["snapshot_seq"] == seq_after_conflict and snap["log_epoch"] == epoch and etag and snap["catalog"]["works"] and snap["assets"]
+        check("snapshot envelope + catalog + assets + etag", bool(ok), f"status={st} etag={etag} text={text[:200]}")
+        personal = snap.get("personal", {}) if isinstance(snap, dict) else {}
+        anns = {a["annotation_id"]: a for a in personal.get("annotations", [])}
+        rstates = {r["asset_id"]: r for r in personal.get("read_state", [])}
+        positions = personal.get("positions", [])
+        colls = personal.get("collections", [])
+        rstates_ok = asset_id in rstates and rstates[asset_id]["covered_units"] == 25 and rstates[asset_id]["ranges"] == [[0, 5], [10, 30]] and rstates[asset_id]["masks"] and rstates[asset_id]["contiguous_frontier_end"] == 5 and rstates[asset_id]["furthest_read_end"] == 30
+        check("snapshot personal read_state/masks", rstates_ok, str(rstates.get(asset_id, {}))[:300])
+        check("snapshot personal positions for both devices", len(positions) >= 2 and {p["device_id"] for p in positions} >= {dev1, dev2}, str(positions)[:300])
+        check("snapshot annotations include deleted original + conflict copy", anns.get("ann-1", {}).get("note") == "first note" and anns.get("ann-c", {}).get("deleted") is True and conflict_ann_id in anns and anns[conflict_ann_id].get("conflict_of") == "ann-c" and anns[conflict_ann_id].get("deleted") is False and any(c["annotation_id"] == conflict_ann_id for c in personal.get("annotation_conflicts", [])), str(anns)[:500])
+        check("snapshot collections/reading/sessions", any(c["id"] == "col-1" and any(it["work_id"] == work_id for it in c["items"]) for c in colls) and personal.get("reading_states") and personal.get("sessions") and personal.get("daily_stats") is not None, str(colls)[:200])
+        st, hdrs, raw, _, _ = req(port, "GET", "/api/v1/sync/snapshot", headers={"Authorization": f"Bearer {tok1}", "If-None-Match": etag or ""})
+        check("snapshot If-None-Match -> 304 empty", st == 304 and raw == b"", f"status={st} len={len(raw)}")
+
+        # ---- Catalog sync ----
+        st, _, _, text, cat = req(port, "GET", "/api/v1/sync/catalog?after=0", headers=bearer(tok1))
+        ch = cat.get("changes", []) if isinstance(cat, dict) else []
+        check("catalog sync returns work change", st == 200 and any(c["id"] == work_id and c["op"] == "upsert" and c["data"]["title"] == "The Left Hand of Darkness" for c in ch) and cat["next_cursor"] >= 1, text[:300])
+        st, _, _, _, cat2 = req(port, "GET", f"/api/v1/sync/catalog?after={cat['next_cursor']}", headers=bearer(tok1))
+        check("catalog sync empty after latest", st == 200 and cat2["changes"] == [] and cat2["has_more"] is False)
+
+        # ---- Epoch mismatch ----
+        old_epoch = "00000000-0000-7000-8000-00000000dead"
+        st, _, _, text, js = push(tok1, dev1, old_epoch, [op("op-epoch-1", dev1, "position.update", {"asset_id": asset_id, "locator": {"kind": "epub_flow", "page": 1, "global_offset": 15, "progression_milli": 150}, "reason": "open", "progression": 2, "total_progression": 10}, {"asset_id": asset_id}, 20)])
+        check("push old epoch -> 409 epoch_mismatch", st == 409 and js.get("code") == "epoch_mismatch" and js.get("error_code") == "epoch_mismatch" and js.get("log_epoch") == epoch, f"status={st} {text[:300]}")
+        st, _, _, _, status_after_epoch = req(port, "GET", "/api/v1/sync/status", headers=bearer(tok1))
+        check("epoch mismatch did not advance seq", status_after_epoch["personal_seq"] == seq_after_conflict)
+        st, _, _, text, js = push(tok1, dev1, epoch, [op("op-epoch-1", dev1, "position.update", {"asset_id": asset_id, "locator": {"kind": "epub_flow", "page": 1, "global_offset": 15, "progression_milli": 150}, "reason": "open", "progression": 2, "total_progression": 10}, {"asset_id": asset_id}, 20)])
+        check("re-push with current epoch accepted", st == 200 and len(js.get("accepted", [])) == 1 and js["server_seq"] == seq_after_conflict + 1, text[:300])
+        seq_after_epoch_ok = js["server_seq"]
+
+        # ---- Validation / limits ----
+        bad_range = [op("op-bad-range", dev1, "read.evidence", {"asset_id": asset_id, "ranges": [[90, 101]], "source": "page_view"}, {"asset_id": asset_id}, 21)]
+        st, _, _, text, js = push(tok1, dev1, epoch, bad_range)
+        check("invalid evidence range rejected not clamped", st == 200 and any(r["op_id"] == "op-bad-range" and r["code"] == "range_out_of_bounds" for r in js.get("rejected", [])) and status_seq(port, tok1) == seq_after_epoch_ok, text[:300])
+        unknown_asset = [op("op-bad-asset", dev1, "position.update", {"asset_id": "missing-asset", "locator": {"kind": "epub_flow", "page": 1, "global_offset": 0, "progression_milli": 0}, "reason": "open", "progression": 0, "total_progression": 10}, {"asset_id": "missing-asset"}, 22)]
+        st, _, _, text, js = push(tok1, dev1, epoch, unknown_asset)
+        check("unknown asset rejected", st == 200 and any(r["op_id"] == "op-bad-asset" and r["code"] == "asset_not_found" for r in js.get("rejected", [])), text[:300])
+        st, hdrs, _, text, js = push(tok1, dev1, epoch, [], raw_body="{bad json")
+        check("malformed push JSON -> 400 problem+json", st == 400 and "application/problem+json" in hdrs.get("content-type", "") and (js or {}).get("code") == "malformed_json", f"status={st} {text[:200]}")
+        unknown_req_ops = [dict(op("op-unk", dev1, "position.update", {"asset_id": asset_id, "locator": {"kind": "epub_flow"}, "reason": "open"}, {"asset_id": asset_id}, 23), bogus=1)]
+        st, _, _, text, js = push(tok1, dev1, epoch, unknown_req_ops)
+        check("unknown op field -> 422", st == 422 and js.get("code") == "unknown_field", f"status={st} {text[:200]}")
+        st, _, _, text, js = push(tok1, dev1, epoch, ops1, content_type="text/plain")
+        check("wrong content type -> 415", st == 415, f"status={st}")
+        st, _, _, text, js = push(tok1, dev2, epoch, [])
+        check("body device mismatch -> 403", st == 403 and js.get("code") == "device_mismatch", f"status={st} {text[:200]}")
+        st, _, _, text, _ = req(port, "POST", "/api/v1/sync/ops", json.dumps({"device_id": dev1, "log_epoch": epoch, "ops": []}), headers={"Content-Type": "application/json"})
+        check("push without bearer -> 401", st == 401, f"status={st}")
+        big_ops = [op(f"op-big-{i}", dev1, "position.update", {"asset_id": asset_id, "locator": {"kind": "epub_flow", "page": 1, "global_offset": 0, "progression_milli": 0}, "reason": "open", "progression": 0, "total_progression": 10}, {"asset_id": asset_id}, 30) for i in range(501)]
+        st, _, _, text, js = push(tok1, dev1, epoch, big_ops)
+        check("501 ops -> 413 batch_too_large", st == 413 and js.get("code") == "batch_too_large", f"status={st} {text[:200]}")
+
+        # ---- Revoke device 2 ----
+        st, _, _, _, _ = req(port, "DELETE", f"/api/v1/devices/{dev2}", headers=web)
+        check("delete d2 via web", st == 204, f"status={st}")
+        st, _, _, _, _ = req(port, "GET", "/api/v1/sync/status", headers=bearer(tok2))
+        check("revoked device bearer -> 401", st == 401, f"status={st}")
+        st, _, _, _, _ = push(tok2, dev2, epoch, [])
+        check("revoked device push -> 401", st == 401, f"status={st}")
+
+        # ---- Restart persistence ----
+        seq_before_restart = status_seq(port, tok1)
+        st, hdrs, _, _, snap_before = req(port, "GET", "/api/v1/sync/snapshot", headers=bearer(tok1))
+        etag_before = hdrs.get("etag")
+        stop_server(srv, logf)
+        srv, logf = start_server(args.binary, port, db, web_dir)
+        st, _, _, _, status_after = req(port, "GET", "/api/v1/sync/status", headers=bearer(tok1))
+        check("token + seq survive restart", st == 200 and status_after["personal_seq"] == seq_before_restart and status_after["log_epoch"] == epoch, str(status_after))
+        st, hdrs, _, text, snap_after = req(port, "GET", "/api/v1/sync/snapshot", headers=bearer(tok1))
+        check("snapshot ETag/state survive restart", st == 200 and hdrs.get("etag") == etag_before and snap_after["personal"] == snap_before["personal"], f"etag {etag_before} -> {hdrs.get('etag')}")
+        # Push after restart -> next seq, persisted; snapshot sees it.
+        st, _, _, text, js = push(tok1, dev1, epoch, [op("op-ann-2", dev1, "annotation.create", {"annotation_id": "ann-2", "asset_id": asset_id, "kind": "highlight", "anchor": "a2", "range": [10, 15], "quote": "second", "note": "after restart", "style": "blue", "chapter_title": "1", "conflict_of": ""}, {"asset_id": asset_id, "annotation_id": "ann-2"}, 40)])
+        check("push after restart accepted at next seq", st == 200 and len(js.get("accepted", [])) == 1 and js["server_seq"] == seq_before_restart + 1, text[:300])
+        st, hdrs, _, _, snap2 = req(port, "GET", "/api/v1/sync/snapshot", headers=bearer(tok1))
+        anns2 = {a["annotation_id"]: a for a in snap2["personal"]["annotations"]}
+        check("post-restart snapshot has old + new annotations + conflict copy", "ann-1" in anns2 and "ann-2" in anns2 and conflict_ann_id in anns2 and anns2["ann-2"]["note"] == "after restart", str(list(anns2))[:200])
+        st, _, _, _, pull = req(port, "GET", f"/api/v1/sync/ops?after={seq_before_restart}", headers=bearer(tok1))
+        check("pull after restart sees new op", st == 200 and len(pull["ops"]) == 1 and pull["ops"][0]["op_id"] == "op-ann-2", str(pull)[:200])
+        st, _, _, _, js = push(tok1, dev1, epoch, ops1)
+        check("dedupe survives restart", st == 200 and len(js.get("duplicates", [])) == len(ops1) and not js.get("accepted"), str(js)[:200])
+
+        # Server log must not contain passwords/tokens.
+        log_text = open(db + ".server.log", "rb").read().decode("utf-8", "replace")
+        check("server log has no secrets", "sanguine-pass-123" not in log_text and tok1 not in log_text and "first note" not in log_text)
+
+    finally:
+        stop_server(srv, logf)
+        if not args.keep:
+            shutil.rmtree(tmp, ignore_errors=True)
+    LOG.append(f"SUMMARY: {PASS} passed, {FAIL} failed")
+    print("\n".join(LOG))
+    sys.exit(0 if FAIL == 0 else 1)
+
+
+def status_seq(port, tok):
+    st, _, _, _, js = req(port, "GET", "/api/v1/sync/status", headers={"Authorization": f"Bearer {tok}"})
+    return js.get("personal_seq") if st == 200 else -1
+
+
+if __name__ == "__main__":
+    main()

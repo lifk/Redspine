@@ -1,0 +1,375 @@
+/// Persistent authentication, session, pairing and device operations plus in-memory login limiter.
+namespace sanguine_server
+
+@derive(Copy)
+struct FailureBucket {
+    count: u64,
+    window_start_s: u64,
+}
+
+struct RateState {
+    failures: Map<str, FailureBucket>,
+}
+
+pub service ServerEnv {
+    fn port() -> u16;
+    fn secure_cookie() -> bool;
+    fn web_dir() -> str;
+    fn login_blocked(key: str, now_s: u64) -> bool;
+    fn note_login_failure(key: str, now_s: u64);
+    fn clear_login_failures(key: str);
+}
+
+pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str): ServerEnv {
+    let state: std.sync.Mutex<RateState> = std.sync.Mutex.new<RateState>(RateState { failures: Map.new<str, FailureBucket>() })
+
+    fn port() -> u16 {
+        port
+    }
+
+    fn secure_cookie() -> bool {
+        secure_cookie
+    }
+
+    fn web_dir() -> str {
+        web_dir.clone()
+    }
+
+    fn login_blocked(key: str, now_s: u64) -> bool {
+        std.sync.Mutex.with<RateState, bool>(state, |mut s: RateState| -> bool {
+            match s.failures.get_view(key) {
+                .Some(b) => {
+                    if now_s >= b.window_start_s && now_s - b.window_start_s < 60u64 {
+                        b.count >= 10u64
+                    } else {
+                        false
+                    }
+                },
+                .None => false,
+            }
+        })
+    }
+
+    fn note_login_failure(key: str, now_s: u64) {
+        std.sync.Mutex.with<RateState, ()>(state, |mut s: RateState| {
+            let next: FailureBucket = match s.failures.get_view(key) {
+                .Some(b) => {
+                    if now_s >= b.window_start_s && now_s - b.window_start_s < 60u64 {
+                        FailureBucket { count: b.count + 1u64, window_start_s: b.window_start_s }
+                    } else {
+                        FailureBucket { count: 1u64, window_start_s: now_s }
+                    }
+                },
+                .None => FailureBucket { count: 1u64, window_start_s: now_s },
+            }
+            s.failures.insert(key.clone(), move next)
+        })
+    }
+
+    fn clear_login_failures(key: str) {
+        std.sync.Mutex.with<RateState, ()>(state, |mut s: RateState| {
+            let _ = s.failures.remove(key)
+        })
+    }
+}
+
+@derive(sql.Row)
+pub struct UserRow {
+    pub id: str,
+    pub username: str,
+    pub role: str,
+}
+
+@derive(sql.Row)
+pub struct LoginUser {
+    pub id: str,
+    pub username: str,
+    pub role: str,
+    pub password_hash: str,
+}
+
+@derive(sql.Row)
+pub struct SessionRow {
+    pub token_hash: str,
+    pub user_id: str,
+    pub csrf_token: str,
+    pub expires_at_s: i64,
+    pub revoked_at: i64,
+    pub username: str,
+    pub role: str,
+}
+
+@derive(sql.Row)
+pub struct DeviceAuthRow {
+    pub id: str,
+    pub user_id: str,
+    pub username: str,
+    pub role: str,
+    pub revoked_at: i64,
+}
+
+@derive(sql.Row)
+pub struct PairCodeRow {
+    pub user_id: str,
+    pub expires_at_s: i64,
+    pub used_at: i64,
+}
+
+@derive(sql.Row)
+pub struct DeviceListRow {
+    pub id: str,
+    pub name: str,
+    pub platform: str,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub revoked_at: i64,
+}
+
+pub enum SetupOutcome {
+    Created(UserRow),
+    AlreadyInitialized,
+}
+
+pub enum PairOutcome {
+    Paired(UserRow),
+    InvalidCode,
+}
+
+pub fn api_role(db_role: str) -> str {
+    if db_role == "admin" || db_role == "owner" {
+        "owner".clone()
+    } else {
+        db_role.clone()
+    }
+}
+
+pub fn user_view(id: str, username: str, db_role: str) -> UserView {
+    UserView { id: id.clone(), username: username.clone(), role: api_role(db_role) }
+}
+
+fn opt_text(v: Option<str>) -> sql.Val {
+    match v {
+        .Some(s) => sql.text(s),
+        .None => sql.null(),
+    }
+}
+
+pub fn token_hash_hex(token: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(token)
+    std.enc.hex_str(digest)
+}
+
+pub fn user_count() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT count(*) FROM users WHERE deleted_at IS NULL", [])?
+}
+
+pub fn create_owner(
+    user_id: str,
+    username: str,
+    password_hash: str,
+    server_name: Option<str>,
+    library_name: Option<str>,
+    now_ms: i64,
+) -> SetupOutcome needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> SetupOutcome {
+        let count: i64 = tx.scalar(spike_store.q("SELECT count(*) FROM users WHERE deleted_at IS NULL", []))?
+        if count > 0i64 {
+            return SetupOutcome.AlreadyInitialized
+        }
+        let _ = tx.exec(spike_store.q(
+            "INSERT INTO users (id, username, display_name, role, created_at, updated_at) VALUES (?, ?, ?, 'admin', ?, ?)",
+            [sql.text(user_id.clone()), sql.text(username.clone()), sql.text(username.clone()), sql.int(now_ms), sql.int(now_ms)],
+        ))?
+        let _ = tx.exec(spike_store.q(
+            "INSERT INTO user_credentials (user_id, password_hash, updated_at) VALUES (?, ?, ?)",
+            [sql.text(user_id.clone()), sql.text(password_hash.clone()), sql.int(now_ms)],
+        ))?
+        match server_name {
+            .Some(v) => {
+                if v.len() > 0u64 {
+                    let _ = tx.exec(spike_store.q(
+                        "INSERT INTO server_meta (key, value) VALUES ('server_name', ?)",
+                        [sql.text(v)],
+                    ))?
+                }
+            },
+            .None => (),
+        }
+        match library_name {
+            .Some(v) => {
+                if v.len() > 0u64 {
+                    let _ = tx.exec(spike_store.q(
+                        "INSERT INTO server_meta (key, value) VALUES ('library_name', ?)",
+                        [sql.text(v)],
+                    ))?
+                }
+            },
+            .None => (),
+        }
+        SetupOutcome.Created(UserRow { id: user_id.clone(), username: username.clone(), role: "admin".clone() })
+    })?
+}
+
+pub fn find_login_user(username: str) -> Option<LoginUser> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<LoginUser>(
+        "SELECT u.id AS id, u.username AS username, u.role AS role, c.password_hash AS password_hash FROM users u JOIN user_credentials c ON c.user_id = u.id WHERE u.username = ? AND u.deleted_at IS NULL LIMIT 1",
+        [sql.text(username)],
+    )?
+}
+
+pub fn create_session(
+    token_hash: str,
+    user_id: str,
+    csrf_token: str,
+    created_ms: i64,
+    expires_at_s: u64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let expires_i: i64 = if expires_at_s > i64.MAX.to_u64() { i64.MAX } else { expires_at_s.to_i64() }
+    let changed: i64 = sql.exec(
+        "INSERT INTO web_session (token_hash, user_id, csrf_token, created_at, expires_at_s, revoked_at, last_seen_at) VALUES (?, ?, ?, ?, ?, NULL, ?)",
+        [sql.text(token_hash), sql.text(user_id), sql.text(csrf_token), sql.int(created_ms), sql.int(expires_i), sql.int(created_ms)],
+    )?
+    changed == 1i64
+}
+
+pub fn lookup_session(token_hash: str) -> Option<SessionRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<SessionRow>(
+        "SELECT s.token_hash AS token_hash, s.user_id AS user_id, s.csrf_token AS csrf_token, s.expires_at_s AS expires_at_s, COALESCE(s.revoked_at, 0) AS revoked_at, u.username AS username, u.role AS role FROM web_session s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND u.deleted_at IS NULL LIMIT 1",
+        [sql.text(token_hash)],
+    )?
+}
+
+pub fn touch_session(token_hash: str, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed: i64 = sql.exec(
+        "UPDATE web_session SET last_seen_at = ? WHERE token_hash = ?",
+        [sql.int(now_ms), sql.text(token_hash)],
+    )?
+    changed > 0i64
+}
+
+pub fn revoke_session(token_hash: str, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed: i64 = sql.exec(
+        "UPDATE web_session SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+        [sql.int(now_ms), sql.text(token_hash)],
+    )?
+    changed > 0i64
+}
+
+pub fn insert_pairing_code(
+    code_hash: str,
+    user_id: str,
+    expires_at_s: u64,
+    created_ms: i64,
+) -> bool needs { sql.Db } fails { sql.Error } {
+    let expires_i: i64 = if expires_at_s > i64.MAX.to_u64() { i64.MAX } else { expires_at_s.to_i64() }
+    let changed: i64 = sql.exec(
+        "INSERT INTO pairing_code (code_hash, user_id, expires_at_s, used_at, created_at) VALUES (?, ?, ?, NULL, ?)",
+        [sql.text(code_hash), sql.text(user_id), sql.int(expires_i), sql.int(created_ms)],
+    )?
+    changed == 1i64
+}
+
+pub fn pair_device(
+    code_hash: str,
+    device_id: str,
+    token_hash: str,
+    device_name: str,
+    platform: str,
+    app_version: str,
+    now_ms: i64,
+    now_s: u64,
+) -> PairOutcome needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> PairOutcome {
+        let code_row: Option<PairCodeRow> = tx.query_opt<PairCodeRow>(spike_store.q(
+            "SELECT user_id AS user_id, expires_at_s AS expires_at_s, COALESCE(used_at, 0) AS used_at FROM pairing_code WHERE code_hash = ? LIMIT 1",
+            [sql.text(code_hash.clone())],
+        ))?
+        let row: PairCodeRow = match code_row {
+            .Some(r) => r,
+            .None => return PairOutcome.InvalidCode,
+        }
+        if row.used_at != 0i64 || row.expires_at_s <= now_s.to_i64() {
+            return PairOutcome.InvalidCode
+        }
+        let user_opt: Option<UserRow> = tx.query_opt<UserRow>(spike_store.q(
+            "SELECT id AS id, username AS username, role AS role FROM users WHERE id = ? AND deleted_at IS NULL LIMIT 1",
+            [sql.text(row.user_id.clone())],
+        ))?
+        let user: UserRow = match user_opt {
+            .Some(u) => u,
+            .None => return PairOutcome.InvalidCode,
+        }
+        let changed: i64 = tx.exec(spike_store.q(
+            "UPDATE pairing_code SET used_at = ? WHERE code_hash = ? AND used_at IS NULL",
+            [sql.int(now_ms), sql.text(code_hash.clone())],
+        ))?
+        if changed != 1i64 {
+            return PairOutcome.InvalidCode
+        }
+        let _ = tx.exec(spike_store.q(
+            "INSERT INTO devices (id, user_id, name, token_hash, platform, app_version, last_seen_at, revoked_at, created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?)",
+            [
+                sql.text(device_id.clone()),
+                sql.text(user.id.clone()),
+                sql.text(device_name.clone()),
+                sql.text(token_hash.clone()),
+                sql.text(platform.clone()),
+                sql.text(app_version.clone()),
+                sql.int(now_ms),
+            ],
+        ))?
+        PairOutcome.Paired(user)
+    })?
+}
+
+pub fn lookup_device_auth(token_hash: str) -> Option<DeviceAuthRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<DeviceAuthRow>(
+        "SELECT d.id AS id, d.user_id AS user_id, u.username AS username, u.role AS role, COALESCE(d.revoked_at, 0) AS revoked_at FROM devices d JOIN users u ON u.id = d.user_id WHERE d.token_hash = ? AND u.deleted_at IS NULL LIMIT 1",
+        [sql.text(token_hash)],
+    )?
+}
+
+pub fn touch_device(device_id: str, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed: i64 = sql.exec(
+        "UPDATE devices SET last_seen_at = ? WHERE id = ?",
+        [sql.int(now_ms), sql.text(device_id)],
+    )?
+    changed > 0i64
+}
+
+pub fn list_devices(user_id: str) -> Vec<DeviceListRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<DeviceListRow>(
+        "SELECT id AS id, name AS name, COALESCE(platform, '') AS platform, created_at AS created_at, COALESCE(last_seen_at, 0) AS last_seen_at, COALESCE(revoked_at, 0) AS revoked_at FROM devices WHERE user_id = ? ORDER BY created_at DESC, id DESC",
+        [sql.text(user_id)],
+    )?
+}
+
+pub fn revoke_device(device_id: str, user_id: str, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed: i64 = sql.exec(
+        "UPDATE devices SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL",
+        [sql.int(now_ms), sql.text(device_id), sql.text(user_id)],
+    )?
+    if changed > 0i64 {
+        return true
+    }
+    let exists: i64 = sql.scalar<i64>(
+        "SELECT count(*) FROM devices WHERE id = ? AND user_id = ?",
+        [sql.text(device_id), sql.text(user_id)],
+    )?
+    exists > 0i64
+}
+
+/// Normalizes a pairing code input (trim, uppercase, ignore hyphens/spaces) for hashing.
+pub fn normalize_pair_code(raw: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let trimmed: str = raw.trim()
+    for i in 0..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b == 45u8 || b == 32u8 || b == 9u8 {
+            continue
+        }
+        let up: u8 = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        out.push_byte(up)
+    }
+    out.to_str() ?? ""
+}

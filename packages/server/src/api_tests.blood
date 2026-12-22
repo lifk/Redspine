@@ -1,0 +1,443 @@
+/// HTTP integration tests over pkg/http TestServer with in-memory and file-backed bsqlite.
+namespace sanguine_server
+
+priv fn repeat_text(chunk: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push(chunk)
+    }
+    out
+}
+
+priv fn header_clone(res: http.TestRes, name: str) -> str {
+    match res.header(name) {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn cookie_pair(set_cookie: str) -> str {
+    let semi: u64 = set_cookie.find(";") ?? set_cookie.len()
+    set_cookie[0..semi].clone()
+}
+
+priv fn setup_body(username: str, password: str) -> SetupRequest {
+    SetupRequest {
+        username: username.clone(),
+        password: password.clone(),
+        server_name: Option.None,
+        library_name: Option.None,
+    }
+}
+
+priv fn work_body(title: str, authors: Vec<str>) -> WorkCreate {
+    WorkCreate { title: title.clone(), authors: authors.clone(), subtitle: Option.None, description: Option.None }
+}
+
+test "HTTP flow: setup, login/me, cookie/CSRF, works FTS5, errors and logout" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+        let applied: u64 = prepare_database()?
+        assert applied == 7u64
+        provide { ServerEnvLive(18080u16, false, "/missing-web".clone()), SanguineRoutes() } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let health: http.TestRes = srv.get("/healthz")
+            assert health.status == 200u16
+            assert header_clone(health, "X-Content-Type-Options") == "nosniff"
+            assert header_clone(health, "X-Frame-Options") == "DENY"
+            assert header_clone(health, "Cache-Control") == "no-store"
+            assert header_clone(health, "Content-Security-Policy") == "default-src 'none'; frame-ancestors 'none'"
+            let h: Health = health.json<Health>()?
+            assert h.status == "ok" && h.service == "sanguine" && h.version == "0.2.0"
+
+            let st_res: http.TestRes = srv.get("/api/v1/setup/status")
+            let st_body: SetupStatus = st_res.json<SetupStatus>()?
+            assert st_body.initialized == false
+
+            let short_pw: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "short".clone())))
+            assert short_pw.status == 422u16
+            assert short_pw.json<Problem>()?.code == "validation_failed"
+
+            let unknown_setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").header("Content-Type", "application/json").body_text("{\"username\":\"luis\",\"password\":\"correct-horse-battery\",\"bogus\":1}"))
+            assert unknown_setup.status == 422u16
+            assert unknown_setup.json<Problem>()?.code == "validation_failed"
+
+            let malformed_setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").header("Content-Type", "application/json").body_text("{oops"))
+            assert malformed_setup.status == 400u16
+            assert malformed_setup.json<Problem>()?.code == "malformed_request"
+
+            let bad_ct: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").header("Content-Type", "text/plain").body_text("{}"))
+            assert bad_ct.status == 415u16
+
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let setup_body_resp: SetupResponse = setup.json<SetupResponse>()?
+            assert setup_body_resp.user.username == "luis"
+            assert setup_body_resp.user.role == "owner"
+            assert setup_body_resp.user.id.len() > 10u64
+
+            let setup_again: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("other".clone(), "correct-horse-battery".clone())))
+            assert setup_again.status == 409u16
+            assert setup_again.json<Problem>()?.code == "already_initialized"
+
+            let bad_login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/login").header("Content-Type", "application/json").body_text("{\"username\":\"luis\",\"password\":\"wrong\"}"))
+            assert bad_login.status == 401u16
+            assert bad_login.json<Problem>()?.code == "invalid_credentials"
+            assert header_clone(bad_login, "Content-Type") == "application/problem+json"
+
+            let unknown_login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/login").header("Content-Type", "application/json").body_text("{\"username\":\"luis\",\"password\":\"x\",\"bogus\":1}"))
+            assert unknown_login.status == 422u16
+            assert unknown_login.json<Problem>()?.code == "validation_failed"
+
+            let login_req: http.TestReq = http.TestReq.post("/api/v1/auth/login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() })
+            let login: http.TestRes = srv.call(login_req)
+            assert login.status == 200u16
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            assert login_body.user.username == "luis" && login_body.user.role == "owner"
+            assert login_body.csrf_token.len() == 32u64
+            assert std.text.ends_with(login_body.expires_at, ".000Z")
+            let set_cookie: str = header_clone(login, "Set-Cookie")
+            assert std.text.contains(set_cookie, "HttpOnly")
+            assert std.text.contains(set_cookie, "SameSite=Strict")
+            assert std.text.contains(set_cookie, "Path=/")
+            assert std.text.contains(set_cookie, "Max-Age=43200")
+            assert !std.text.contains(set_cookie, "Secure")
+            let cookie: str = cookie_pair(set_cookie)
+            assert std.text.starts_with(cookie, "sanguine_admin=")
+
+            let secure_login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").header("X-Forwarded-Proto", "https").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            assert secure_login.status == 200u16
+            assert std.text.contains(header_clone(secure_login, "Set-Cookie"), "Secure")
+
+            let me: http.TestRes = srv.call(http.TestReq.get("/api/v1/auth/me").header("Cookie", cookie.clone()))
+            assert me.status == 200u16
+            let me_body: MeResponse = me.json<MeResponse>()?
+            assert me_body.auth == "web_session" && me_body.user.role == "owner"
+            let me_unauth: http.TestRes = srv.get("/api/v1/auth/me")
+            assert me_unauth.status == 401u16
+            assert me_unauth.json<Problem>()?.code == "unauthenticated"
+
+            let empty_works: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone()))
+            assert empty_works.status == 200u16
+            let empty_page: CatalogPage = empty_works.json<CatalogPage>()?
+            assert empty_page.items.len() == 0u64
+            assert empty_page.next_cursor is Option.None
+
+            let work1_req: WorkCreate = WorkCreate {
+                title: "The Left Hand of Darkness".clone(),
+                authors: ["Ursula K. Le Guin".clone()],
+                subtitle: Option.Some("Hainish Cycle".clone()),
+                description: Option.Some("A lone envoy on a frozen world.".clone()),
+            }
+            let no_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).json(work1_req))
+            assert no_csrf.status == 403u16
+            assert no_csrf.json<Problem>()?.code == "csrf_failed"
+            let wrong_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", "wrong").json(work1_req))
+            assert wrong_csrf.status == 403u16
+            assert wrong_csrf.json<Problem>()?.code == "csrf_failed"
+
+            let created: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()).json(work1_req))
+            assert created.status == 201u16
+            let work1: WorkView = created.json<WorkView>()?
+            assert work1.title == "The Left Hand of Darkness"
+            assert work1.authors.len() == 1u64 && work1.authors[0] == "Ursula K. Le Guin"
+            assert work1.revision == 1u64
+            assert header_clone(created, "Location") == "/api/v1/works/${work1.id}"
+            let work1_id: str = work1.id.clone()
+
+            let second_req: WorkCreate = WorkCreate { title: "A Wizard of Earthsea".clone(), authors: ["Ada Lovelace".clone()], subtitle: Option.None, description: Option.None }
+            let created2: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()).json(second_req))
+            assert created2.status == 201u16
+            let work2: WorkView = created2.json<WorkView>()?
+            assert work2.authors[0] == "Ada Lovelace"
+
+            let list: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone()))
+            assert list.status == 200u16
+            let page: CatalogPage = list.json<CatalogPage>()?
+            assert page.items.len() == 2u64
+            assert page.next_cursor is Option.None
+
+            let search_title: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?q=darkness").header("Cookie", cookie.clone()))
+            assert search_title.status == 200u16
+            let title_page: CatalogPage = search_title.json<CatalogPage>()?
+            assert title_page.items.len() >= 1u64
+            assert title_page.items[0].id == work1_id
+            assert title_page.items[0].authors[0] == "Ursula K. Le Guin"
+
+            let search_author: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?q=Lovelace").header("Cookie", cookie.clone()))
+            let author_page: CatalogPage = search_author.json<CatalogPage>()?
+            assert author_page.items.len() == 1u64 && author_page.items[0].title == "A Wizard of Earthsea"
+
+            let search_miss: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?q=zzzznotfound").header("Cookie", cookie.clone()))
+            let miss_page: CatalogPage = search_miss.json<CatalogPage>()?
+            assert miss_page.items.len() == 0u64
+
+            let get_one: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work1_id}").header("Cookie", cookie.clone()))
+            assert get_one.status == 200u16
+            assert get_one.json<WorkView>()?.title == "The Left Hand of Darkness"
+            let get_missing: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/019b0000-0000-7000-8000-000000000000").header("Cookie", cookie.clone()))
+            assert get_missing.status == 404u16
+            assert get_missing.json<Problem>()?.code == "not_found"
+
+            let bad_work_body: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()).header("Content-Type", "application/json").body_text("{\"title\":\"X\",\"authors\":[\"A\"],\"bogus\":1}"))
+            assert bad_work_body.status == 422u16
+            let no_authors: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()).json(work_body("X".clone(), Vec.new<str>())))
+            assert no_authors.status == 422u16
+            let big_body: str = "{\"title\":\"X\",\"authors\":[\"A\"]}"
+            big_body.push(repeat_text(" ", 33000u64))
+            let too_big: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()).header("Content-Type", "application/json").body_text(big_body))
+            assert too_big.status == 413u16
+            assert header_clone(too_big, "Content-Type") == "application/problem+json"
+            assert too_big.json<Problem>()?.code == "payload_too_large"
+
+            let not_found: http.TestRes = srv.get("/nope")
+            assert not_found.status == 404u16
+            assert not_found.json<Problem>()?.code == "not_found"
+            let wrong_method: http.TestRes = srv.call(http.TestReq.delete("/api/v1/auth/me"))
+            assert wrong_method.status == 405u16
+            assert header_clone(wrong_method, "Allow").len() > 0u64
+
+            let logout_no_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-logout").header("Cookie", cookie.clone()))
+            assert logout_no_csrf.status == 403u16
+            let logout: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-logout").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()))
+            assert logout.status == 204u16
+            assert std.text.contains(header_clone(logout, "Set-Cookie"), "Max-Age=0")
+            let me_after: http.TestRes = srv.call(http.TestReq.get("/api/v1/auth/me").header("Cookie", cookie))
+            assert me_after.status == 401u16
+            assert me_after.json<Problem>()?.code == "unauthenticated"
+        }
+    }
+}
+
+test "pairing creates device, Bearer works, device list and revocation enforce CSRF" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+        let _ = prepare_database()?
+        provide { ServerEnvLive(18080u16, false, "/missing-web".clone()), SanguineRoutes() } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            let unknown_pairing_field: http.TestRes = srv.call(http.TestReq.post("/api/v1/devices/pairing-codes").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"bogus\":1}"))
+            assert unknown_pairing_field.status == 422u16
+            let bad_ttl: http.TestRes = srv.call(http.TestReq.post("/api/v1/devices/pairing-codes").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(PairingCodeRequest { ttl_seconds: Option.Some(601u64) }))
+            assert bad_ttl.status == 422u16
+
+            let no_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/devices/pairing-codes").header("Cookie", cookie.clone()).json(PairingCodeRequest { ttl_seconds: Option.None }))
+            assert no_csrf.status == 403u16
+            let code_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/devices/pairing-codes").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(PairingCodeRequest { ttl_seconds: Option.Some(300u64) }))
+            assert code_res.status == 200u16
+            let code_body: PairingCodeResponse = code_res.json<PairingCodeResponse>()?
+            assert code_body.code.len() == 8u64
+            assert std.text.starts_with(code_body.qr_payload, "sanguine://pair?url=http%3A%2F%2F127.0.0.1%3A18080&code=")
+            assert code_body.expires_at.ends_with("Z")
+
+            let bad_pair: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/pair").json(PairRequest {
+                code: "WRONGCOD".clone(),
+                device: DeviceInput { name: "Pixel 9".clone(), platform: "android".clone(), app_version: "0.1.0".clone() },
+            }))
+            assert bad_pair.status == 401u16
+            assert bad_pair.json<Problem>()?.code == "invalid_pairing_code"
+
+            let pair_req: PairRequest = PairRequest {
+                code: code_body.code.clone(),
+                device: DeviceInput { name: "Pixel 9".clone(), platform: "android".clone(), app_version: "0.1.0".clone() },
+            }
+            let paired: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/pair").json(pair_req))
+            assert paired.status == 200u16
+            let pair_body: PairResponse = paired.json<PairResponse>()?
+            assert std.text.starts_with(pair_body.token, "sng_")
+            assert pair_body.user.role == "owner"
+            let token: str = pair_body.token.clone()
+            let device_id: str = pair_body.device_id.clone()
+
+            let reuse: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/pair").json(pair_req))
+            assert reuse.status == 401u16
+            assert reuse.json<Problem>()?.code == "invalid_pairing_code"
+
+            let bearer_works: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").bearer(token.clone()))
+            assert bearer_works.status == 200u16
+            let forged_works: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").bearer("sng_bogus".clone()))
+            assert forged_works.status == 401u16
+            assert forged_works.json<Problem>()?.code == "unauthenticated"
+
+            let devices: http.TestRes = srv.call(http.TestReq.get("/api/v1/devices").header("Cookie", cookie.clone()))
+            assert devices.status == 200u16
+            let dev_list: DeviceList = devices.json<DeviceList>()?
+            assert dev_list.items.len() == 1u64
+            assert dev_list.items[0].id == device_id
+            assert dev_list.items[0].name == "Pixel 9"
+            assert dev_list.items[0].platform is Option.Some("android")
+            assert dev_list.items[0].revoked_at is Option.None
+
+            let del_no_csrf: http.TestRes = srv.call(http.TestReq.delete("/api/v1/devices/${device_id}").header("Cookie", cookie.clone()))
+            assert del_no_csrf.status == 403u16
+            let del_ok: http.TestRes = srv.call(http.TestReq.delete("/api/v1/devices/${device_id}").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert del_ok.status == 204u16
+            let bearer_after: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").bearer(token.clone()))
+            assert bearer_after.status == 401u16
+            let del_missing: http.TestRes = srv.call(http.TestReq.delete("/api/v1/devices/019b0000-0000-7000-8000-000000000000").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert del_missing.status == 404u16
+
+            let devices2: http.TestRes = srv.call(http.TestReq.get("/api/v1/devices").header("Cookie", cookie.clone()))
+            let dev_list2: DeviceList = devices2.json<DeviceList>()?
+            assert dev_list2.items[0].revoked_at is Option.Some(_)
+        }
+    }
+}
+
+test "static admin serves fallback page and safe web bundle assets with CSP" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+        provide { ServerEnvLive(18080u16, false, "/missing-web".clone()), SanguineRoutes() } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let page: http.TestRes = srv.get("/admin")
+            assert page.status == 200u16
+            assert std.text.starts_with(header_clone(page, "Content-Type"), "text/html")
+            let html: str = page.body_text()?
+            assert std.text.contains(html, "id=\"login-form\"")
+            assert std.text.contains(html, "id=\"work-form\"")
+            assert std.text.contains(html, "id=\"works-list\"")
+            assert std.text.contains(html, "/admin/fallback.js")
+            let csp: str = header_clone(page, "Content-Security-Policy")
+            assert csp == "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+            assert header_clone(page, "X-Content-Type-Options") == "nosniff"
+            assert header_clone(page, "X-Frame-Options") == "DENY"
+            assert header_clone(page, "Cache-Control") == "no-cache"
+
+            let js: http.TestRes = srv.get("/admin/fallback.js")
+            assert js.status == 200u16
+            assert std.text.starts_with(header_clone(js, "Content-Type"), "application/javascript")
+            let js_text: str = js.body_text()?
+            assert std.text.contains(js_text, "/api/v1/auth/web-login")
+            assert std.text.contains(js_text, "X-CSRF-Token")
+
+            let asset_missing: http.TestRes = srv.get("/admin/secret.txt")
+            assert asset_missing.status == 404u16
+            let traversal: http.TestRes = srv.get("/admin/..")
+            assert traversal.status == 400u16 || traversal.status == 404u16
+            let not_found: http.TestRes = srv.get("/nope")
+            assert not_found.status == 404u16
+        }
+    }
+    provide { std.sys.Random.Live, std.sys.Clock.Live, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+        std.sys.Fs.make_dir_all("/web")?
+        std.sys.Fs.write("/web/index.html", std.bytes.of_str("<html><body>real admin</body></html>"))?
+        std.sys.Fs.write("/web/app.js", std.bytes.of_str("console.log('ok');"))?
+        let wasm_bytes: Vec<u8> = Vec.with_capacity<u8>(4u64)
+        wasm_bytes.push(0u8)
+        wasm_bytes.push(97u8)
+        wasm_bytes.push(115u8)
+        wasm_bytes.push(109u8)
+        std.sys.Fs.write("/web/app.wasm", wasm_bytes)?
+        std.sys.Fs.write("/web/shader.wgsl", std.bytes.of_str("@fragment fn fs() {}"))?
+        std.sys.Fs.write("/web/style.css", std.bytes.of_str("body { color: red; }"))?
+        std.sys.Fs.write("/web/cover.png", std.bytes.of_str("PNGDATA"))?
+        std.sys.Fs.write("/web/icon.svg", std.bytes.of_str("<svg></svg>"))?
+        provide { ServerEnvLive(18080u16, false, "/web".clone()), SanguineRoutes() } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let index: http.TestRes = srv.get("/admin")
+            assert index.status == 200u16
+            assert std.text.contains(index.body_text()?, "real admin")
+            assert std.text.starts_with(header_clone(index, "Content-Type"), "text/html")
+            let index_explicit: http.TestRes = srv.get("/admin/index.html")
+            assert index_explicit.status == 200u16
+            assert std.text.contains(index_explicit.body_text()?, "real admin")
+            let js: http.TestRes = srv.get("/admin/app.js")
+            assert js.status == 200u16
+            assert std.text.starts_with(header_clone(js, "Content-Type"), "application/javascript")
+            let wasm: http.TestRes = srv.get("/admin/app.wasm")
+            assert wasm.status == 200u16
+            assert header_clone(wasm, "Content-Type") == "application/wasm"
+            assert wasm.body.len() == 4u64 && wasm.body[0] == 0u8 && wasm.body[1] == 97u8
+            let wgsl: http.TestRes = srv.get("/admin/shader.wgsl")
+            assert wgsl.status == 200u16
+            assert std.text.starts_with(header_clone(wgsl, "Content-Type"), "text/plain")
+            let css: http.TestRes = srv.get("/admin/style.css")
+            assert css.status == 200u16
+            assert std.text.starts_with(header_clone(css, "Content-Type"), "text/css")
+            let png: http.TestRes = srv.get("/admin/cover.png")
+            assert png.status == 200u16
+            assert header_clone(png, "Content-Type") == "image/png"
+            let svg: http.TestRes = srv.get("/admin/icon.svg")
+            assert svg.status == 200u16
+            assert header_clone(svg, "Content-Type") == "image/svg+xml"
+            let fallback_js_with_bundle: http.TestRes = srv.get("/admin/fallback.js")
+            assert fallback_js_with_bundle.status == 404u16
+            let missing: http.TestRes = srv.get("/admin/missing.js")
+            assert missing.status == 404u16
+            let secret: http.TestRes = srv.get("/admin/secret.txt")
+            assert secret.status == 404u16
+        }
+    }
+}
+
+test "file-backed DB persists setup, session cookie, works, FTS5 and device token across reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live, SodiumSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-server")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let db_path: str = std.path.join(root, "data/sanguine.db")
+        ensure_parent_dir(db_path)
+        let cookie: str = ""
+        let csrf: str = ""
+        let work_id: str = ""
+        let device_token: str = ""
+
+        provide { sql.sqlite.Open(db_path.clone(), readers: 2u64, busy_ms: 5000u64) } {
+            assert prepare_database()? == 7u64
+            let p: spike_store.StorePragmas = spike_store.read_pragmas()?
+            assert p.journal_mode == "wal"
+            assert p.synchronous == 2i64
+            assert p.foreign_keys == 1i64
+            assert p.busy_timeout_ms == 5000i64
+            provide { ServerEnvLive(18080u16, false, "/missing".clone()), SanguineRoutes() } {
+                let srv: http.TestServer = http.TestServer.new()?
+                let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+                assert setup.status == 201u16
+                let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+                let login_body: LoginResponse = login.json<LoginResponse>()?
+                cookie = cookie_pair(header_clone(login, "Set-Cookie"))
+                csrf = login_body.csrf_token.clone()
+                let created: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(work_body("The Left Hand of Darkness".clone(), ["Ursula K. Le Guin".clone()])))
+                assert created.status == 201u16
+                let w: WorkView = created.json<WorkView>()?
+                work_id = w.id.clone()
+                let code_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/devices/pairing-codes").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(PairingCodeRequest { ttl_seconds: Option.None }))
+                let code_body: PairingCodeResponse = code_res.json<PairingCodeResponse>()?
+                let paired: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/pair").json(PairRequest {
+                    code: code_body.code.clone(),
+                    device: DeviceInput { name: "Pixel 9".clone(), platform: "android".clone(), app_version: "0.1.0".clone() },
+                }))
+                assert paired.status == 200u16
+                device_token = paired.json<PairResponse>()?.token.clone()
+            }
+        }
+
+        provide { sql.sqlite.Open(db_path.clone(), readers: 2u64, busy_ms: 5000u64) } {
+            assert prepare_database()? == 0u64
+            let p2: spike_store.StorePragmas = spike_store.read_pragmas()?
+            assert p2.journal_mode == "wal" && p2.synchronous == 2i64 && p2.foreign_keys == 1i64
+            provide { ServerEnvLive(18080u16, false, "/missing".clone()), SanguineRoutes() } {
+                let srv: http.TestServer = http.TestServer.new()?
+                let status: http.TestRes = srv.get("/api/v1/setup/status")
+                assert status.json<SetupStatus>()?.initialized == true
+                let me: http.TestRes = srv.call(http.TestReq.get("/api/v1/auth/me").header("Cookie", cookie.clone()))
+                assert me.status == 200u16
+                let list: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone()))
+                let page: CatalogPage = list.json<CatalogPage>()?
+                assert page.items.len() == 1u64
+                assert page.items[0].id == work_id
+                assert page.items[0].authors[0] == "Ursula K. Le Guin"
+                let search: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?q=darkness").header("Cookie", cookie.clone()))
+                let hits: CatalogPage = search.json<CatalogPage>()?
+                assert hits.items.len() == 1u64 && hits.items[0].id == work_id
+                let bearer: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").bearer(device_token.clone()))
+                assert bearer.status == 200u16
+                let bearer_page: CatalogPage = bearer.json<CatalogPage>()?
+                assert bearer_page.items.len() == 1u64
+            }
+        }
+    }
+}

@@ -1,0 +1,921 @@
+/// pkg/http Exchange implementing the Sanguine M2 core API and /admin hosting.
+namespace sanguine_server
+
+priv const ROUTE_HEALTH: u32 = 1u32
+priv const ROUTE_API_HEALTH: u32 = 2u32
+priv const ROUTE_SETUP_STATUS: u32 = 3u32
+priv const ROUTE_SETUP: u32 = 4u32
+priv const ROUTE_LOGIN: u32 = 5u32
+priv const ROUTE_WEB_LOGIN: u32 = 6u32
+priv const ROUTE_WEB_LOGOUT: u32 = 7u32
+priv const ROUTE_ME: u32 = 8u32
+priv const ROUTE_WORKS_GET: u32 = 9u32
+priv const ROUTE_WORKS_POST: u32 = 10u32
+priv const ROUTE_WORK_GET: u32 = 11u32
+priv const ROUTE_PAIRING_CODES_POST: u32 = 12u32
+priv const ROUTE_PAIR_POST: u32 = 13u32
+priv const ROUTE_DEVICES_GET: u32 = 14u32
+priv const ROUTE_DEVICE_DELETE: u32 = 15u32
+priv const ROUTE_ADMIN_INDEX: u32 = 16u32
+priv const ROUTE_ADMIN_INDEX_SLASH: u32 = 17u32
+priv const ROUTE_ADMIN_FILE: u32 = 18u32
+priv const ROUTE_SYNC_OPS_PUSH: u32 = 19u32
+priv const ROUTE_SYNC_SNAPSHOT: u32 = 20u32
+priv const ROUTE_SYNC_CATALOG: u32 = 21u32
+priv const ROUTE_SYNC_STATUS: u32 = 22u32
+priv const ROUTE_SYNC_OPS_PULL: u32 = 23u32
+
+priv const API_CSP: str = "default-src 'none'; frame-ancestors 'none'"
+priv const ADMIN_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+priv const PAIRING_ALPHABET: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+struct AuthedSession {
+    token_hash: str,
+    user: UserView,
+    csrf_token: str,
+    expires_at_s: u64,
+    expires_at: str,
+}
+
+enum AuthResult {
+    Ok(AuthedSession),
+    Unauthenticated,
+}
+
+struct DeviceAuth {
+    device_id: str,
+    user: UserView,
+}
+
+enum BearerResult {
+    Ok(DeviceAuth),
+    Unauthenticated,
+}
+
+enum RequestAuth {
+    Web(AuthedSession),
+    Device(DeviceAuth),
+    None,
+}
+
+fn secure_random(n: u64) -> Option<Vec<u8>> needs { std.sys.Random } {
+    try {
+        Option.Some(std.sys.Random.bytes(n)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn new_uuid() -> Option<str> needs { std.sys.Random, std.sys.Clock } {
+    try {
+        Option.Some(std.Uuid.v7()?.text())
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn json_body(req: http.Request) -> Option<str> {
+    let bytes: [u8] = req.body_bytes()
+    if bytes.len == 0u64 {
+        return Option.None
+    }
+    try {
+        Option.Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn has_json_content_type(req: http.Request) -> bool {
+    match req.header("Content-Type") {
+        .Some(v) => is_json_media_type(v),
+        .None => false,
+    }
+}
+
+fn has_authorization_header(req: http.Request) -> bool {
+    req.header("Authorization") is .Some(_)
+}
+
+fn session_cookie_value(req: http.Request) -> Option<str> {
+    match req.header("Cookie") {
+        .Some(header) => http.Cookie.get(header, SESSION_COOKIE),
+        .None => Option.None,
+    }
+}
+
+fn csrf_ok(req: http.Request, expected: str) -> bool {
+    match req.header("X-CSRF-Token") {
+        .Some(provided) => {
+            let a: [u8] = provided
+            let b: [u8] = expected
+            a.len == b.len && a.len > 0u64 && std.crypto.ct_eq(a, b)
+        },
+        .None => false,
+    }
+}
+
+fn secure_cookie_for(req: http.Request) -> bool needs { ServerEnv } {
+    if ServerEnv.secure_cookie() {
+        return true
+    }
+    match req.header("X-Forwarded-Proto") {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            let end: u64 = t.find(",") ?? t.len()
+            let first: str = t[0..end].trim().clone()
+            first.eq_ignore_ascii_case("https")
+        },
+        .None => false,
+    }
+}
+
+fn authenticate_session(req: http.Request) -> AuthResult needs { sql.Db, std.sys.Clock } {
+    let token: str = match session_cookie_value(req) {
+        .Some(t) => t,
+        .None => return AuthResult.Unauthenticated,
+    }
+    if token.len() < 32u64 || token.len() > 128u64 {
+        return AuthResult.Unauthenticated
+    }
+    let th: str = token_hash_hex(token)
+    let now_s_val: u64 = now_s()
+    let now_ms_val: i64 = now_ms()
+    let row_opt: Option<SessionRow> = try {
+        lookup_session(th.clone())?
+    } catch {
+        _ => return AuthResult.Unauthenticated,
+    }
+    let row: SessionRow = match row_opt {
+        .Some(r) => r,
+        .None => return AuthResult.Unauthenticated,
+    }
+    if row.revoked_at != 0i64 || row.expires_at_s <= now_s_val.to_i64() {
+        return AuthResult.Unauthenticated
+    }
+    let _ = try {
+        touch_session(th.clone(), now_ms_val)?
+    } catch {
+        _ => false,
+    }
+    let user: UserView = user_view(row.user_id.clone(), row.username.clone(), row.role.clone())
+    let expires_at: str = rfc3339_from_s(row.expires_at_s.to_u64())
+    AuthResult.Ok(AuthedSession {
+        token_hash: th,
+        user,
+        csrf_token: row.csrf_token.clone(),
+        expires_at_s: row.expires_at_s.to_u64(),
+        expires_at,
+    })
+}
+
+fn authenticate_bearer(req: http.Request) -> BearerResult needs { sql.Db, std.sys.Clock } {
+    let token: str = match req.bearer() {
+        .Some(t) => t,
+        .None => return BearerResult.Unauthenticated,
+    }
+    if token.len() < 32u64 || token.len() > 200u64 {
+        return BearerResult.Unauthenticated
+    }
+    let th: str = token_hash_hex(token)
+    let row_opt: Option<DeviceAuthRow> = try {
+        lookup_device_auth(th.clone())?
+    } catch {
+        _ => return BearerResult.Unauthenticated,
+    }
+    let row: DeviceAuthRow = match row_opt {
+        .Some(r) => r,
+        .None => return BearerResult.Unauthenticated,
+    }
+    if row.revoked_at != 0i64 {
+        return BearerResult.Unauthenticated
+    }
+    let _ = try {
+        touch_device(row.id.clone(), now_ms())?
+    } catch {
+        _ => false,
+    }
+    let user: UserView = user_view(row.user_id.clone(), row.username.clone(), row.role.clone())
+    BearerResult.Ok(DeviceAuth { device_id: row.id.clone(), user })
+}
+
+fn authenticate_any(req: http.Request) -> RequestAuth needs { sql.Db, std.sys.Clock } {
+    if has_authorization_header(req) {
+        match authenticate_bearer(req) {
+            .Ok(d) => RequestAuth.Device(d),
+            .Unauthenticated => RequestAuth.None,
+        }
+    } else {
+        match authenticate_session(req) {
+            .Ok(s) => RequestAuth.Web(s),
+            .Unauthenticated => RequestAuth.None,
+        }
+    }
+}
+
+fn trim_optional_text(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(s) => {
+            let t: str = s.trim().clone()
+            if t.len() == 0u64 {
+                Option.None
+            } else {
+                Option.Some(t)
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+/// The Sanguine API + admin static hosting exchange.
+pub layer SanguineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, ServerEnv, SodiumSys } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let discard: http.BodyPlan = http.BodyPlan.Discard
+        // Bodies are buffered up to the server-wide 1 MiB limit and each handler enforces its
+        // tighter application cap, returning RFC 9457 problem+json 413 with security headers.
+        let json_buf: http.BodyPlan = http.BodyPlan.Buffer {}
+        let auth_buf: http.BodyPlan = json_buf
+        let logout_buf: http.BodyPlan = json_buf
+        let work_buf: http.BodyPlan = json_buf
+        let pairing_buf: http.BodyPlan = json_buf
+        b.add_with_plan(http.Method.Get, "/healthz", ROUTE_HEALTH, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/healthz", ROUTE_API_HEALTH, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/setup/status", ROUTE_SETUP_STATUS, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/setup", ROUTE_SETUP, auth_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/auth/login", ROUTE_LOGIN, auth_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/auth/web-login", ROUTE_WEB_LOGIN, auth_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/auth/web-logout", ROUTE_WEB_LOGOUT, logout_buf)?
+        b.add_with_plan(http.Method.Get, "/api/v1/auth/me", ROUTE_ME, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/works", ROUTE_WORKS_GET, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/works", ROUTE_WORKS_POST, work_buf)?
+        b.add_with_plan(http.Method.Get, "/api/v1/works/{id}", ROUTE_WORK_GET, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/devices/pairing-codes", ROUTE_PAIRING_CODES_POST, pairing_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/auth/pair", ROUTE_PAIR_POST, auth_buf)?
+        b.add_with_plan(http.Method.Get, "/api/v1/devices", ROUTE_DEVICES_GET, discard)?
+        b.add_with_plan(http.Method.Delete, "/api/v1/devices/{id}", ROUTE_DEVICE_DELETE, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/sync/ops", ROUTE_SYNC_OPS_PUSH, work_buf)?
+        b.add_with_plan(http.Method.Get, "/api/v1/sync/ops", ROUTE_SYNC_OPS_PULL, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/sync/snapshot", ROUTE_SYNC_SNAPSHOT, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/sync/catalog", ROUTE_SYNC_CATALOG, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/sync/status", ROUTE_SYNC_STATUS, discard)?
+        b.add_with_plan(http.Method.Get, "/admin", ROUTE_ADMIN_INDEX, discard)?
+        b.add_with_plan(http.Method.Get, "/admin/", ROUTE_ADMIN_INDEX_SLASH, discard)?
+        b.add_with_plan(http.Method.Get, "/admin/{file}", ROUTE_ADMIN_FILE, discard)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status == 405u16 {
+            return http.Outcome.Reply(error_405(req.allow))
+        }
+        if meta.route_id == http.NO_ROUTE || meta.match_status == 404u16 {
+            return http.Outcome.Reply(error_404())
+        }
+        let rid: u32 = meta.route_id
+        if rid == ROUTE_HEALTH || rid == ROUTE_API_HEALTH {
+            let h: Health = Health { status: "ok", service: SERVICE_NAME, version: SERVICE_VERSION }
+            return http.Outcome.Reply(http.Response.json(200u16, h))
+        }
+        if rid == ROUTE_SETUP_STATUS {
+            return http.Outcome.Reply(handle_setup_status())
+        }
+        if rid == ROUTE_SETUP {
+            return http.Outcome.Reply(handle_setup(req))
+        }
+        if rid == ROUTE_LOGIN || rid == ROUTE_WEB_LOGIN {
+            return http.Outcome.Reply(handle_login(req))
+        }
+        if rid == ROUTE_WEB_LOGOUT {
+            return http.Outcome.Reply(handle_logout(req))
+        }
+        if rid == ROUTE_ME {
+            return http.Outcome.Reply(handle_me(req))
+        }
+        if rid == ROUTE_WORKS_GET {
+            return http.Outcome.Reply(handle_works_get(req))
+        }
+        if rid == ROUTE_WORKS_POST {
+            return http.Outcome.Reply(handle_works_post(req))
+        }
+        if rid == ROUTE_WORK_GET {
+            return http.Outcome.Reply(handle_work_get(req))
+        }
+        if rid == ROUTE_PAIRING_CODES_POST {
+            return http.Outcome.Reply(handle_pairing_codes_post(req))
+        }
+        if rid == ROUTE_PAIR_POST {
+            return http.Outcome.Reply(handle_pair_post(req))
+        }
+        if rid == ROUTE_DEVICES_GET {
+            return http.Outcome.Reply(handle_devices_get(req))
+        }
+        if rid == ROUTE_DEVICE_DELETE {
+            return http.Outcome.Reply(handle_device_delete(req))
+        }
+        if rid == ROUTE_SYNC_OPS_PUSH {
+            return http.Outcome.Reply(handle_sync_push(req))
+        }
+        if rid == ROUTE_SYNC_OPS_PULL {
+            return http.Outcome.Reply(handle_sync_pull(req))
+        }
+        if rid == ROUTE_SYNC_SNAPSHOT {
+            return http.Outcome.Reply(handle_sync_snapshot(req))
+        }
+        if rid == ROUTE_SYNC_CATALOG {
+            return http.Outcome.Reply(handle_sync_catalog(req))
+        }
+        if rid == ROUTE_SYNC_STATUS {
+            return http.Outcome.Reply(handle_sync_status(req))
+        }
+        if rid == ROUTE_ADMIN_INDEX || rid == ROUTE_ADMIN_INDEX_SLASH {
+            return http.Outcome.Reply(serve_admin_index())
+        }
+        if rid == ROUTE_ADMIN_FILE {
+            let file: str = match req.param(0) {
+                .Some(v) => v,
+                .None => return http.Outcome.Reply(error_404_detail("no such admin asset")),
+            }
+            return http.Outcome.Reply(serve_admin_file(file))
+        }
+        http.Outcome.Reply(error_404())
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let admin_route: bool = meta.route_id == ROUTE_ADMIN_INDEX || meta.route_id == ROUTE_ADMIN_INDEX_SLASH || meta.route_id == ROUTE_ADMIN_FILE
+        head = add_header(move head, "X-Content-Type-Options", "nosniff")
+        head = add_header(move head, "Referrer-Policy", "no-referrer")
+        head = add_header(move head, "X-Frame-Options", "DENY")
+        if admin_route {
+            head = add_header(move head, "Cache-Control", "no-cache")
+            head = add_header(move head, "Content-Security-Policy", ADMIN_CSP)
+        } else {
+            head = add_header(move head, "Cache-Control", "no-store")
+            head = add_header(move head, "Content-Security-Policy", API_CSP)
+            head = add_header(move head, "X-Sanguine-Api", "v1")
+        }
+    }
+}
+
+fn add_header(move h: http.ResponseHead, name: str, value: str) -> http.ResponseHead {
+    match (try http.ResponseHead.with_header(move h, name, value)) {
+        .Ok(h2) => h2,
+        .Err(_) => http.ResponseHead.new(500u16),
+    }
+}
+
+fn handle_setup_status() -> http.Response needs { sql.Db } {
+    let count: i64 = try {
+        user_count()?
+    } catch {
+        _ => return error_500(),
+    }
+    http.Response.json(200u16, SetupStatus { initialized: count > 0i64 })
+}
+
+fn handle_setup(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, SodiumSys } {
+    if req.body_bytes().len > AUTH_BODY_MAX {
+        return error_413("request body exceeds 4 KiB")
+    }
+    if !has_json_content_type(req) {
+        return error_415()
+    }
+    let text: str = match json_body(req) {
+        .Some(t) => t,
+        .None => return error_400("malformed_request", "request body must be a non-empty UTF-8 JSON object"),
+    }
+    let setup: SetupRequest = try {
+        std.json.decode<SetupRequest>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            let loose: bool = try {
+                let _dummy: SetupRequestLoose = std.json.decode<SetupRequestLoose>(text)?
+                true
+            } catch {
+                _ => false,
+            }
+            if loose {
+                return error_422("unknown request field")
+            }
+            return error_400("malformed_request", "invalid JSON or missing/wrongly typed field")
+        },
+    }
+    match validate_setup(setup) {
+        .Some(detail) => return error_422(detail),
+        .None => (),
+    }
+    let count: i64 = try {
+        user_count()?
+    } catch {
+        _ => return error_500(),
+    }
+    if count > 0i64 {
+        return error_409("already_initialized", "server is already initialized")
+    }
+    if !kdf_ready() {
+        return problem_response(500u16, "Internal Server Error", "internal_error", "libsodium Argon2id unavailable")
+    }
+    let hash: str = match hash_password(setup.password.clone()) {
+        .Some(h) => h,
+        .None => return problem_response(500u16, "Internal Server Error", "internal_error", "password hashing failed"),
+    }
+    let user_id: str = match new_uuid() {
+        .Some(v) => v,
+        .None => return error_500(),
+    }
+    let username: str = setup.username.trim().clone()
+    let server_name: Option<str> = trim_optional_text(setup.server_name.clone())
+    let library_name: Option<str> = trim_optional_text(setup.library_name.clone())
+    let outcome: SetupOutcome = try {
+        create_owner(user_id, username.clone(), hash, server_name, library_name, now_ms())?
+    } catch {
+        _ => return error_500(),
+    }
+    match outcome {
+        .AlreadyInitialized => error_409("already_initialized", "server is already initialized"),
+        .Created(u) => {
+            let body: SetupResponse = SetupResponse { user: user_view(u.id.clone(), u.username.clone(), u.role.clone()) }
+            http.Response.json(201u16, body)
+        },
+    }
+}
+
+fn handle_login(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, ServerEnv, SodiumSys } {
+    if req.body_bytes().len > AUTH_BODY_MAX {
+        return error_413("request body exceeds 4 KiB")
+    }
+    if !has_json_content_type(req) {
+        return error_415()
+    }
+    let text: str = match json_body(req) {
+        .Some(t) => t,
+        .None => return error_400("malformed_request", "request body must be a non-empty UTF-8 JSON object"),
+    }
+    let login: LoginRequest = try {
+        std.json.decode<LoginRequest>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            let loose: bool = try {
+                let _dummy: LoginRequestLoose = std.json.decode<LoginRequestLoose>(text)?
+                true
+            } catch {
+                _ => false,
+            }
+            if loose {
+                return error_422("unknown request field")
+            }
+            return error_400("malformed_request", "invalid JSON or missing/wrongly typed field")
+        },
+    }
+    match validate_login(login) {
+        .Some(detail) => return error_422(detail),
+        .None => (),
+    }
+    if !kdf_ready() {
+        return problem_response(500u16, "Internal Server Error", "internal_error", "libsodium Argon2id unavailable")
+    }
+    let username: str = login.username.trim().clone()
+    let now_s_val: u64 = now_s()
+    let now_ms_val: i64 = now_ms()
+    if ServerEnv.login_blocked(username.clone(), now_s_val) {
+        return error_429()
+    }
+    let found: Option<LoginUser> = try {
+        find_login_user(username.clone())?
+    } catch {
+        _ => return error_500(),
+    }
+    let matched: bool = match found {
+        .Some(u) => verify_password(login.password.clone(), u.password_hash.clone()),
+        .None => {
+            let _ = verify_password(login.password.clone(), DUMMY_PASSWORD_HASH.clone())
+            false
+        },
+    }
+    let user_row: LoginUser = match found {
+        .Some(u) => u,
+        .None => {
+            if !matched {
+                ServerEnv.note_login_failure(username.clone(), now_s_val)
+            }
+            return error_401_code("invalid_credentials", "invalid username or password")
+        },
+    }
+    if !matched {
+        ServerEnv.note_login_failure(username.clone(), now_s_val)
+        return error_401_code("invalid_credentials", "invalid username or password")
+    }
+    ServerEnv.clear_login_failures(username.clone())
+    let raw_token: Vec<u8> = match secure_random(32u64) {
+        .Some(b) => b,
+        .None => return error_500(),
+    }
+    let raw_csrf: Vec<u8> = match secure_random(16u64) {
+        .Some(b) => b,
+        .None => return error_500(),
+    }
+    let token: str = std.enc.hex_str(raw_token.view_of())
+    let csrf: str = std.enc.hex_str(raw_csrf.view_of())
+    let token_hash: str = token_hash_hex(token.clone())
+    let expires_at_s: u64 = now_s_val + SESSION_TTL_S
+    let created_ok: bool = try {
+        create_session(token_hash, user_row.id.clone(), csrf.clone(), now_ms_val, expires_at_s)?
+    } catch {
+        _ => return error_500(),
+    }
+    if !created_ok {
+        return error_500()
+    }
+    let secure: bool = secure_cookie_for(req)
+    let cookie_line: str = match session_cookie(token, secure) {
+        .Some(c) => c,
+        .None => return error_500(),
+    }
+    let expires_at: str = rfc3339_from_s(expires_at_s)
+    let body: LoginResponse = LoginResponse {
+        user: user_view(user_row.id.clone(), user_row.username.clone(), user_row.role.clone()),
+        csrf_token: csrf.clone(),
+        expires_at: expires_at.clone(),
+    }
+    let r: http.Response = http.Response.json(200u16, body)
+    r.with_header("Set-Cookie", cookie_line)
+}
+
+fn handle_logout(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, ServerEnv } {
+    let sess: AuthedSession = match authenticate_session(req) {
+        .Ok(s) => s,
+        .Unauthenticated => return error_401(),
+    }
+    if !csrf_ok(req, sess.csrf_token.clone()) {
+        return error_403_csrf()
+    }
+    if req.body_bytes().len > LOGOUT_BODY_MAX {
+        return error_413("request body exceeds 1 KiB")
+    }
+    let _ = try {
+        revoke_session(sess.token_hash.clone(), now_ms())?
+    } catch {
+        _ => false,
+    }
+    let secure: bool = secure_cookie_for(req)
+    let clear: str = match clear_cookie(secure) {
+        .Some(c) => c,
+        .None => "",
+    }
+    let r: http.Response = http.Response.no_content()
+    if clear.len() > 0u64 {
+        r.with_header("Set-Cookie", clear)
+    } else {
+        r
+    }
+}
+
+fn handle_me(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let sess: AuthedSession = match authenticate_session(req) {
+        .Ok(s) => s,
+        .Unauthenticated => return error_401(),
+    }
+    let body: MeResponse = MeResponse { user: sess.user, auth: "web_session".clone(), expires_at: sess.expires_at }
+    http.Response.json(200u16, body)
+}
+
+fn handle_works_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    match authenticate_any(req) {
+        .None => return error_401(),
+        .Web(_) => (),
+        .Device(_) => (),
+    }
+    let raw_query: str = match (try std.text.from_utf8_slice(req.query())) {
+        .Ok(s) => s,
+        .Err(_) => return error_400("malformed_request", "query string is not valid UTF-8"),
+    }
+    let pairs: Vec<(str, str)> = try {
+        http.parse_query_pairs(raw_query)?
+    } catch {
+        _ => return error_400("malformed_request", "malformed query string"),
+    }
+    let q: str = ""
+    let limit: u64 = 50u64
+    for i in 0..pairs.len() {
+        if pairs[i].0 == "q" {
+            q = pairs[i].1.clone()
+        } else if pairs[i].0 == "limit" {
+            let v: str = pairs[i].1.trim().clone()
+            if v.len() == 0u64 {
+                return error_422("limit must be a positive integer")
+            }
+            let parsed: u64 = try {
+                std.num.parse_u64(v)?
+            } catch {
+                _ => return error_422("limit must be a positive integer"),
+            }
+            if parsed == 0u64 {
+                return error_422("limit must be a positive integer")
+            }
+            limit = if parsed > 200u64 { 200u64 } else { parsed }
+        }
+    }
+    let items: Vec<WorkView> = if q.trim().len() == 0u64 {
+        match (try list_works(limit)) {
+            .Ok(v) => v,
+            .Err(_) => return error_500(),
+        }
+    } else {
+        match (try search_works(q.trim().clone(), limit)) {
+            .Ok(v) => v,
+            .Err(_) => return error_500(),
+        }
+    }
+    let page: CatalogPage = CatalogPage { items, next_cursor: Option.None }
+    http.Response.json(200u16, page)
+}
+
+fn handle_work_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    match authenticate_any(req) {
+        .None => return error_401(),
+        .Web(_) => (),
+        .Device(_) => (),
+    }
+    let work_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("work not found"),
+    }
+    let work_opt: Option<WorkView> = try {
+        get_work(work_id)?
+    } catch {
+        _ => return error_500(),
+    }
+    match work_opt {
+        .Some(w) => http.Response.json(200u16, w),
+        .None => error_404_detail("work not found"),
+    }
+}
+
+fn handle_works_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let sess: AuthedSession = match authenticate_session(req) {
+        .Ok(s) => s,
+        .Unauthenticated => return error_401(),
+    }
+    if !csrf_ok(req, sess.csrf_token.clone()) {
+        return error_403_csrf()
+    }
+    if req.body_bytes().len > WORK_BODY_MAX {
+        return error_413("request body exceeds 32 KiB")
+    }
+    if !has_json_content_type(req) {
+        return error_415()
+    }
+    let text: str = match json_body(req) {
+        .Some(t) => t,
+        .None => return error_400("malformed_request", "request body must be a non-empty UTF-8 JSON object"),
+    }
+    let input: WorkCreate = try {
+        std.json.decode<WorkCreate>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            let loose: bool = try {
+                let _dummy: WorkCreateLoose = std.json.decode<WorkCreateLoose>(text)?
+                true
+            } catch {
+                _ => false,
+            }
+            if loose {
+                return error_422("unknown request field")
+            }
+            return error_400("malformed_request", "invalid JSON or missing/wrongly typed field")
+        },
+    }
+    match validate_work_create(input) {
+        .Some(detail) => return error_422(detail),
+        .None => (),
+    }
+    let work_id: str = match new_uuid() {
+        .Some(v) => v,
+        .None => return error_500(),
+    }
+    let title: str = input.title.trim().clone()
+    let authors: Vec<str> = Vec.with_capacity<str>(input.authors.len())
+    for a in input.authors {
+        authors.push(a.trim().clone())
+    }
+    let subtitle: Option<str> = trim_optional_text(input.subtitle.clone())
+    let description: Option<str> = trim_optional_text(input.description.clone())
+    let work: WorkView = try {
+        create_work(work_id.clone(), title, authors, subtitle, description, now_ms())?
+    } catch {
+        _ => return error_500(),
+    }
+    let location: str = "/api/v1/works/${work_id}"
+    let r: http.Response = http.Response.json(201u16, work)
+    r.with_header("Location", location)
+}
+
+fn make_pairing_code() -> Option<str> needs { std.sys.Random } {
+    let raw: Vec<u8> = match secure_random(8u64) {
+        .Some(b) => b,
+        .None => return Option.None,
+    }
+    let code: str = ""
+    for i in 0..8u64 {
+        let idx: u8 = raw[i] & 31u8
+        let start: u64 = idx.to_u64()
+        code.push(PAIRING_ALPHABET[start..start + 1u64])
+    }
+    Option.Some(code)
+}
+
+fn handle_pairing_codes_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, ServerEnv } {
+    let sess: AuthedSession = match authenticate_session(req) {
+        .Ok(s) => s,
+        .Unauthenticated => return error_401(),
+    }
+    if !csrf_ok(req, sess.csrf_token.clone()) {
+        return error_403_csrf()
+    }
+    let body_bytes: [u8] = req.body_bytes()
+    if body_bytes.len > PAIRING_BODY_MAX {
+        return error_413("request body exceeds 4 KiB")
+    }
+    let mut_ttl: Option<u64> = Option.None
+    if body_bytes.len > 0u64 {
+        if !has_json_content_type(req) {
+            return error_415()
+        }
+        let text: str = match json_body(req) {
+            .Some(t) => t,
+            .None => return error_400("malformed_request", "request body must be a valid UTF-8 JSON object"),
+        }
+        let input: PairingCodeRequest = try {
+            std.json.decode<PairingCodeRequest>(text)?
+        } catch {
+            std.json.Bad { .. } => {
+                let loose: bool = try {
+                    let _dummy: PairingCodeRequestLoose = std.json.decode<PairingCodeRequestLoose>(text)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if loose {
+                    return error_422("unknown request field")
+                }
+                return error_400("malformed_request", "invalid JSON or missing/wrongly typed field")
+            },
+        }
+        match validate_pairing_ttl(input.ttl_seconds) {
+            .Some(detail) => return error_422(detail),
+            .None => (),
+        }
+        mut_ttl = input.ttl_seconds
+    }
+    let ttl: u64 = match mut_ttl {
+        .Some(v) => v,
+        .None => PAIRING_TTL_S,
+    }
+    let code: str = match make_pairing_code() {
+        .Some(c) => c,
+        .None => return error_500(),
+    }
+    let code_hash: str = token_hash_hex(code.clone())
+    let now_s_val: u64 = now_s()
+    let now_ms_val: i64 = now_ms()
+    let expires_at_s: u64 = now_s_val + ttl
+    let inserted: bool = try {
+        insert_pairing_code(code_hash, sess.user.id.clone(), expires_at_s, now_ms_val)?
+    } catch {
+        _ => return error_500(),
+    }
+    if !inserted {
+        return error_500()
+    }
+    let expires_at: str = rfc3339_from_s(expires_at_s)
+    let qr_payload: str = "sanguine://pair?url=http%3A%2F%2F127.0.0.1%3A"
+    std.text.push_u64(mut qr_payload, ServerEnv.port().to_u64())
+    qr_payload.push("&code=")
+    qr_payload.push(code.clone())
+    let body: PairingCodeResponse = PairingCodeResponse { code, expires_at, qr_payload }
+    http.Response.json(200u16, body)
+}
+
+fn handle_pair_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    if req.body_bytes().len > AUTH_BODY_MAX {
+        return error_413("request body exceeds 4 KiB")
+    }
+    if !has_json_content_type(req) {
+        return error_415()
+    }
+    let text: str = match json_body(req) {
+        .Some(t) => t,
+        .None => return error_400("malformed_request", "request body must be a non-empty UTF-8 JSON object"),
+    }
+    let input: PairRequest = try {
+        std.json.decode<PairRequest>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            let loose: bool = try {
+                let _dummy: PairRequestLoose = std.json.decode<PairRequestLoose>(text)?
+                true
+            } catch {
+                _ => false,
+            }
+            if loose {
+                return error_422("unknown request field")
+            }
+            return error_400("malformed_request", "invalid JSON or missing/wrongly typed field")
+        },
+    }
+    match validate_pair_request(input) {
+        .Some(detail) => return error_422(detail),
+        .None => (),
+    }
+    let code_norm: str = normalize_pair_code(input.code.clone())
+    let code_hash: str = token_hash_hex(code_norm)
+    let device_id: str = match new_uuid() {
+        .Some(v) => v,
+        .None => return error_500(),
+    }
+    let raw_token: Vec<u8> = match secure_random(32u64) {
+        .Some(b) => b,
+        .None => return error_500(),
+    }
+    let token_hex: str = std.enc.hex_str(raw_token.view_of())
+    let token: str = "sng_"
+    token.push(token_hex)
+    let token_hash: str = token_hash_hex(token.clone())
+    let now_ms_val: i64 = now_ms()
+    let now_s_val: u64 = now_s()
+    let outcome: PairOutcome = try {
+        pair_device(
+            code_hash,
+            device_id.clone(),
+            token_hash,
+            input.device.name.trim().clone(),
+            input.device.platform.trim().clone(),
+            input.device.app_version.trim().clone(),
+            now_ms_val,
+            now_s_val,
+        )?
+    } catch {
+        _ => return error_500(),
+    }
+    match outcome {
+        .InvalidCode => error_401_code("invalid_pairing_code", "invalid, used or expired pairing code"),
+        .Paired(u) => {
+            let body: PairResponse = PairResponse {
+                token,
+                device_id,
+                user: user_view(u.id.clone(), u.username.clone(), u.role.clone()),
+            }
+            http.Response.json(200u16, body)
+        },
+    }
+}
+
+fn handle_devices_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let sess: AuthedSession = match authenticate_session(req) {
+        .Ok(s) => s,
+        .Unauthenticated => return error_401(),
+    }
+    let rows: Vec<DeviceListRow> = try {
+        list_devices(sess.user.id.clone())?
+    } catch {
+        _ => return error_500(),
+    }
+    let items: Vec<DeviceView> = Vec.with_capacity<DeviceView>(rows.len())
+    for i in 0..rows.len() {
+        let r: DeviceListRow = rows[i]
+        let platform: Option<str> = if r.platform.len() > 0u64 { Option.Some(r.platform.clone()) } else { Option.None }
+        let last_seen: Option<str> = if r.last_seen_at > 0i64 { Option.Some(rfc3339_from_ms(r.last_seen_at)) } else { Option.None }
+        let revoked: Option<str> = if r.revoked_at > 0i64 { Option.Some(rfc3339_from_ms(r.revoked_at)) } else { Option.None }
+        items.push(DeviceView {
+            id: r.id.clone(),
+            name: r.name.clone(),
+            platform,
+            created_at: rfc3339_from_ms(r.created_at),
+            last_seen_at: last_seen,
+            revoked_at: revoked,
+        })
+    }
+    http.Response.json(200u16, DeviceList { items })
+}
+
+fn handle_device_delete(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let sess: AuthedSession = match authenticate_session(req) {
+        .Ok(s) => s,
+        .Unauthenticated => return error_401(),
+    }
+    if !csrf_ok(req, sess.csrf_token.clone()) {
+        return error_403_csrf()
+    }
+    let device_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("device not found"),
+    }
+    let ok: bool = try {
+        revoke_device(device_id, sess.user.id.clone(), now_ms())?
+    } catch {
+        _ => return error_500(),
+    }
+    if ok {
+        http.Response.no_content()
+    } else {
+        error_404_detail("device not found")
+    }
+}

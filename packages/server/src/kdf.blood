@@ -1,0 +1,65 @@
+/// Password hashing boundary: libsodium Argon2id through Blood FFI (gap G-KDF).
+///
+/// Production auth uses the audited native library; tests exercise the same path.
+namespace sanguine_server
+
+pub shareable extern service SodiumSys {
+    pub fn init() -> i32 = "sodium_init";
+    pub fn pwhash_str(@ptr mut out: [u8], passwd: std.ffi.CStr, passwd_len: u64, opslimit: u64, memlimit: u64) -> i32 = "crypto_pwhash_str";
+    pub fn pwhash_str_verify(hashed: std.ffi.CStr, passwd: std.ffi.CStr, passwd_len: u64) -> i32 = "crypto_pwhash_str_verify";
+}
+
+/// libsodium interactive Argon2id cost: opslimit 2, memlimit 64 MiB.
+pub const KDF_OPSLIMIT: u64 = 2u64
+pub const KDF_MEMLIMIT: u64 = 67_108_864u64
+pub const PWHASH_BUFFER_LEN: u64 = 128u64
+
+/// Fixed PHC string used to verify unknown usernames with the same Argon2id work as known
+/// users, so login timing does not reveal account existence. Generated once for this package
+/// with libsodium crypto_pwhash_str for a throwaway password; never valid for a real user.
+pub const DUMMY_PASSWORD_HASH: str = "\x24argon2id\x24v=19\x24m=65536,t=2,p=1\x24jN3bI9teOZ+X+3T8GzlODQ\x24suY/KFMIHBtDM+VNzQUkf1DTQ1k4W2y62EgT/dJjhnw"
+
+pub fn kdf_ready() -> bool needs { SodiumSys } {
+    SodiumSys.init() >= 0i32
+}
+
+/// Hashes a password into a libsodium PHC string ($argon2id$...). Returns None if libsodium
+/// cannot be initialized or fails to hash.
+pub fn hash_password(password: str) -> Option<str> needs { SodiumSys } {
+    if SodiumSys.init() < 0i32 {
+        return Option.None
+    }
+    provide { std.mem.Arena } {
+        try {
+            let passwd: std.ffi.CStr = std.ffi.CStr.from_str(password)?
+            let out: [u8; 128] = [0u8; 128]
+            let rc: i32 = SodiumSys.pwhash_str(mut out, passwd, password.len(), KDF_OPSLIMIT, KDF_MEMLIMIT)
+            if rc != 0i32 {
+                return Option.None
+            }
+            let nul: u64 = std.bytes.find_byte(out, 0u64, 128u64, 0u8)
+            if nul == 0u64 || nul >= 128u64 {
+                return Option.None
+            }
+            Option.Some(std.text.from_utf8_slice(out[0..nul])?.clone())
+        } catch {
+            _ => Option.None,
+        }
+    }
+}
+
+/// Verifies a password against a libsodium Argon2id PHC string.
+pub fn verify_password(password: str, hashed: str) -> bool needs { SodiumSys } {
+    if SodiumSys.init() < 0i32 {
+        return false
+    }
+    provide { std.mem.Arena } {
+        try {
+            let hashed_c: std.ffi.CStr = std.ffi.CStr.from_str(hashed)?
+            let passwd_c: std.ffi.CStr = std.ffi.CStr.from_str(password)?
+            SodiumSys.pwhash_str_verify(hashed_c, passwd_c, password.len()) == 0i32
+        } catch {
+            _ => false,
+        }
+    }
+}

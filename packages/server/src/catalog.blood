@@ -1,0 +1,177 @@
+/// Persistent catalog read/write operations backed by bsqlite FTS5 and Blood-side ranking.
+namespace sanguine_server
+
+@derive(sql.Row)
+struct WorkRow {
+    id: str,
+    title: str,
+    revision: i64,
+    authors: str,
+}
+
+@derive(sql.Row)
+struct AuthorRow {
+    name: str,
+}
+
+fn clone_authors(authors: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(authors.len())
+    for a in authors {
+        out.push(a.clone())
+    }
+    out
+}
+
+/// Authors for a work from normalized contributions; falls back to the denormalized
+/// work_search.authors text split on ", " when a work has no contribution rows.
+fn authors_for_work(work_id: str, fallback: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<AuthorRow> = sql.query_as<AuthorRow>(
+        "SELECT c.name AS name FROM contributions ct JOIN contributors c ON c.id = ct.contributor_id WHERE ct.work_id = ? AND ct.role IN ('author', 'co_author') AND c.deleted_at IS NULL ORDER BY ct.role ASC, ct.position ASC, ct.id ASC",
+        [sql.text(work_id)],
+    )?
+    let out: Vec<str> = Vec.with_capacity<str>(rows.len())
+    if rows.len() > 0u64 {
+        for i in 0..rows.len() {
+            out.push(rows[i].name.clone())
+        }
+        return out
+    }
+    let parts: Vec<str> = std.text.split(fallback, ", ")
+    for p in parts {
+        let name: str = p.trim().clone()
+        if name.len() > 0u64 {
+            out.push(name)
+        }
+    }
+    out
+}
+
+fn work_from_row(r: WorkRow) -> WorkView needs { sql.Db } fails { sql.Error } {
+    let authors: Vec<str> = authors_for_work(r.id.clone(), r.authors.clone())?
+    WorkView { id: r.id.clone(), title: r.title.clone(), authors, revision: r.revision.to_u64() }
+}
+
+pub fn get_work(work_id: str) -> Option<WorkView> needs { sql.Db } fails { sql.Error } {
+    let row: Option<WorkRow> = sql.query_opt<WorkRow>(
+        "SELECT w.id AS id, w.title AS title, w.revision AS revision, COALESCE(s.authors, '') AS authors FROM works w LEFT JOIN work_search s ON s.work_id = w.id WHERE w.id = ? AND w.deleted_at IS NULL LIMIT 1",
+        [sql.text(work_id)],
+    )?
+    match row {
+        .Some(r) => Option.Some(work_from_row(r)?),
+        .None => Option.None,
+    }
+}
+
+pub fn list_works(limit: u64) -> Vec<WorkView> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<WorkRow> = sql.query_as<WorkRow>(
+        "SELECT w.id AS id, w.title AS title, w.revision AS revision, COALESCE(s.authors, '') AS authors FROM works w LEFT JOIN work_search s ON s.work_id = w.id WHERE w.deleted_at IS NULL ORDER BY w.updated_at DESC, w.id DESC LIMIT ?",
+        [sql.int(limit.to_i64())],
+    )?
+    let out: Vec<WorkView> = Vec.with_capacity<WorkView>(rows.len())
+    for i in 0..rows.len() {
+        let r: WorkRow = rows[i]
+        out.push(work_from_row(r)?)
+    }
+    out
+}
+
+pub fn search_works(query: str, limit: u64) -> Vec<WorkView> needs { sql.Db } fails { sql.Error } {
+    let stats: spike_store.CorpusStats = spike_store.compute_corpus_stats()?
+    let hits: Vec<spike_store.SearchHit> = spike_store.search_works(query, stats, spike_store.RankConfig.default())?
+    let out: Vec<WorkView> = Vec.with_capacity<WorkView>(limit)
+    for i in 0..hits.len() {
+        if out.len() >= limit {
+            break
+        }
+        let hit: spike_store.SearchHit = hits[i]
+        match get_work(hit.work_id.clone())? {
+            .Some(w) => out.push(move w),
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn create_work(
+    work_id: str,
+    title: str,
+    authors: Vec<str>,
+    subtitle: Option<str>,
+    description: Option<str>,
+    now_ms: i64,
+) -> WorkView needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+    let cids: Vec<str> = Vec.with_capacity<str>(authors.len())
+    let ctids: Vec<str> = Vec.with_capacity<str>(authors.len())
+    for _ in 0..authors.len() {
+        cids.push(std.Uuid.v7()?.text())
+        ctids.push(std.Uuid.v7()?.text())
+    }
+    let sort_title: str = std.text.lower(title.clone())
+    let subtitle_text: str = match subtitle.clone() {
+        .Some(s) => s.clone(),
+        .None => "".clone(),
+    }
+    let description_text: str = match description.clone() {
+        .Some(s) => s.clone(),
+        .None => "".clone(),
+    }
+    let subtitle_val: sql.Val = match subtitle.clone() {
+        .Some(s) => if s.len() > 0u64 { sql.text(s) } else { sql.null() },
+        .None => sql.null(),
+    }
+    let description_val: sql.Val = match description.clone() {
+        .Some(s) => if s.len() > 0u64 { sql.text(s) } else { sql.null() },
+        .None => sql.null(),
+    }
+    let authors_joined: str = ""
+    for i in 0..authors.len() {
+        if i > 0u64 {
+            authors_joined.push(", ")
+        }
+        authors_joined.push(authors[i].clone())
+    }
+    let created: bool = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let _ = tx.exec(spike_store.q(
+            "INSERT INTO works (id, title, sort_title, subtitle, description, extra, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '{}', 1, ?, ?)",
+            [
+                sql.text(work_id.clone()),
+                sql.text(title.clone()),
+                sql.text(sort_title.clone()),
+                subtitle_val.clone(),
+                description_val.clone(),
+                sql.int(now_ms),
+                sql.int(now_ms),
+            ],
+        ))?
+        let _ = tx.exec(spike_store.q(
+            "INSERT INTO work_search (work_id, title, subtitle, authors, contributors, series, genres, tags, description, updated_at) VALUES (?, ?, ?, ?, '', '', '', '', ?, ?)",
+            [
+                sql.text(work_id.clone()),
+                sql.text(title.clone()),
+                sql.text(subtitle_text.clone()),
+                sql.text(authors_joined.clone()),
+                sql.text(description_text.clone()),
+                sql.int(now_ms),
+            ],
+        ))?
+        for i in 0..authors.len() {
+            let name: str = authors[i].clone()
+            let sort_name: str = std.text.lower(name.clone())
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO contributors (id, name, sort_name, kind, created_at, updated_at) VALUES (?, ?, ?, 'person', ?, ?)",
+                [sql.text(cids[i].clone()), sql.text(name.clone()), sql.text(sort_name), sql.int(now_ms), sql.int(now_ms)],
+            ))?
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO contributions (id, contributor_id, work_id, role, position, created_at) VALUES (?, ?, ?, 'author', ?, ?)",
+                [sql.text(ctids[i].clone()), sql.text(cids[i].clone()), sql.text(work_id.clone()), sql.int(i.to_i64()), sql.int(now_ms)],
+            ))?
+        }
+        let _ = tx.exec(spike_store.q(
+            "INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'upsert', 1, ?)",
+            [sql.text(work_id.clone()), sql.int(now_ms)],
+        ))?
+        true
+    })?
+    let _ = created
+    WorkView { id: work_id.clone(), title: title.clone(), authors: clone_authors(authors.view_of()), revision: 1u64 }
+}

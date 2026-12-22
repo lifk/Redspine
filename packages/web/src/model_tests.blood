@@ -1,0 +1,228 @@
+namespace sanguine_web_tests
+
+priv fn unwrap_req(move o: Option<sanguine_web.model.Req>) -> sanguine_web.model.Req {
+    match o {
+        .Some(r) => r,
+        .None => {
+            assert false
+            sanguine_web.model.Req { id: 0u64, method: "", path: "", body: "", csrf: "", kind: .None }
+        }
+    }
+}
+
+priv fn unwrap_login(move o: Option<sanguine_web.model.LoginInfo>) -> sanguine_web.model.LoginInfo {
+    match o {
+        .Some(v) => v,
+        .None => {
+            assert false
+            sanguine_web.model.LoginInfo { user_name: "", user_role: "", csrf: "", expires_at: "" }
+        }
+    }
+}
+
+priv fn unwrap_works(move o: Option<Vec<sanguine_web.model.Work>>) -> Vec<sanguine_web.model.Work> {
+    match o {
+        .Some(v) => v,
+        .None => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn parse_val(s: str) -> std.json.Value {
+    try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => {
+        assert false
+        std.json.Value.Null
+    } }
+}
+
+test "query encoding escapes spaces and reserved characters" {
+    assert sanguine_web.model.encode_query("left hand") == "left%20hand"
+    assert sanguine_web.model.encode_query("Le Guin & Co") == "Le%20Guin%20%26%20Co"
+    assert sanguine_web.model.encode_query("a/b?c=d") == "a%2Fb%3Fc%3Dd"
+    assert sanguine_web.model.works_path("dune") == "/api/v1/works?q=dune"
+}
+
+test "author list splits, trims and drops blanks" {
+    let a = sanguine_web.model.split_authors(" Ursula K. Le Guin , , Neil Gaiman ")
+    assert a.len() == 2u64
+    assert a[0u64] == "Ursula K. Le Guin"
+    assert a[1u64] == "Neil Gaiman"
+    assert sanguine_web.model.join_authors(a) == "Ursula K. Le Guin, Neil Gaiman"
+    assert sanguine_web.model.split_authors("  , ").len() == 0u64
+}
+
+test "validation checks setup, login and add forms" {
+    assert sanguine_web.model.validate_setup("", "longenoughpass") == "Username is required"
+    assert sanguine_web.model.validate_setup("luis", "short") == "Password must be at least 12 characters"
+    assert sanguine_web.model.validate_setup("luis", "a-very-long-password") == ""
+    assert sanguine_web.model.validate_login("luis", "") == "Password is required"
+    assert sanguine_web.model.validate_login("luis", "x") == ""
+    assert sanguine_web.model.validate_add("", "Author") == "Title is required"
+    assert sanguine_web.model.validate_add("Dune", " , ") == "At least one author is required"
+    assert sanguine_web.model.validate_add("Dune", "Frank Herbert") == ""
+}
+
+test "request bodies are valid JSON with the contract fields" {
+    let setup = sanguine_web.model.setup_body("luis", "secret-password-1", "Luis Library")
+    let sv: std.json.Value = parse_val(setup)
+    assert sanguine_web.model.field_str(sv, "username") == "luis"
+    assert sanguine_web.model.field_str(sv, "password") == "secret-password-1"
+    assert sanguine_web.model.field_str(sv, "library_name") == "Luis Library"
+    let setup2 = sanguine_web.model.setup_body("luis", "secret-password-1", "")
+    let sv2: std.json.Value = parse_val(setup2)
+    assert sv2.get_view("library_name") is .None
+    let wb = sanguine_web.model.work_body("Dune", "Frank Herbert, Brian Herbert", "Deluxe")
+    let wv: std.json.Value = parse_val(wb)
+    assert sanguine_web.model.field_str(wv, "title") == "Dune"
+    assert sanguine_web.model.field_str(wv, "subtitle") == "Deluxe"
+    let authors = wv.get("authors") ?? std.json.Value.Null
+    assert authors.len() == 2u64
+    let a0 = authors.at(0u64) ?? std.json.Value.Null
+    let a1 = authors.at(1u64) ?? std.json.Value.Null
+    assert a0.as_str() == .Some("Frank Herbert")
+    assert a1.as_str() == .Some("Brian Herbert")
+}
+
+test "problem+json parsing maps stable codes and detail" {
+    assert sanguine_web.model.problem_message(401u32, "{\"code\":\"invalid_credentials\",\"detail\":\"bad\"}", "x") == "Invalid username or password"
+    assert sanguine_web.model.problem_message(403u32, "{\"code\":\"csrf_failed\"}", "x") == "Security token rejected. Please sign in again."
+    assert sanguine_web.model.problem_message(409u32, "{\"code\":\"already_initialized\"}", "x") == "Server is already initialized. Please sign in."
+    assert sanguine_web.model.problem_message(422u32, "{\"code\":\"validation_failed\",\"detail\":\"bad title\",\"fields\":{\"title\":\"title is required\"}}", "x") == "title is required"
+    assert sanguine_web.model.problem_message(500u32, "{\"code\":\"internal\",\"detail\":\"boom\"}", "x") == "boom"
+    assert sanguine_web.model.problem_message(0u32, "not json", "Network down") == "Network down"
+}
+
+test "setup status and login responses parse" {
+    assert sanguine_web.model.parse_initialized("{\"initialized\":false}") == .Some(false)
+    assert sanguine_web.model.parse_initialized("{\"initialized\":true}") == .Some(true)
+    assert sanguine_web.model.parse_initialized("{}") == .None
+    let info = unwrap_login(move sanguine_web.model.parse_login("{\"user\":{\"id\":\"u1\",\"username\":\"luis\",\"role\":\"owner\"},\"csrf_token\":\"tok-123\",\"expires_at\":\"2026-12-23T00:00:00.000Z\"}"))
+    assert info.user_name == "luis"
+    assert info.user_role == "owner"
+    assert info.csrf == "tok-123"
+    assert sanguine_web.model.parse_login("{\"user\":{\"username\":\"luis\"}}") is .None
+}
+
+test "works list parses both string and object authors" {
+    let body = "{\"items\":[{\"id\":\"w1\",\"title\":\"Dune\",\"authors\":[\"Frank Herbert\"],\"revision\":3},{\"id\":\"w2\",\"title\":\"Piranesi\",\"authors\":[{\"id\":\"a1\",\"name\":\"Susanna Clarke\",\"role\":\"author\"}],\"revision\":1}],\"next_cursor\":null}"
+    let items = unwrap_works(move sanguine_web.model.parse_works(body))
+    assert items.len() == 2u64
+    assert items[0u64].title == "Dune"
+    assert items[0u64].authors[0u64] == "Frank Herbert"
+    assert items[0u64].revision == 3u64
+    assert items[1u64].authors[0u64] == "Susanna Clarke"
+    assert sanguine_web.model.parse_works("{\"nope\":1}") is .None
+}
+
+test "boot, setup, auto-login and catalog transition through requests" {
+    let model = sanguine_web.model.Model {}
+    model.boot()
+    assert model.screen == sanguine_web.model.Screen.Boot
+    assert model.outbox.first.is_some()
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "GET"
+    assert req.path == "/api/v1/setup/status"
+    assert req.kind == sanguine_web.model.Await.Boot
+    model.on_response(200u32, "{\"initialized\":false}")
+    assert model.screen == sanguine_web.model.Screen.Setup
+    model.setup_username = "luis"
+    model.setup_password = "long-enough-password"
+    model.setup_library = "Luis Library"
+    model.submit_setup()
+    assert model.setup_busy
+    let sreq = unwrap_req(move model.outbox.take())
+    assert sreq.method == "POST"
+    assert sreq.path == "/api/v1/setup"
+    model.on_response(201u32, "{\"user\":{\"id\":\"u1\",\"username\":\"luis\",\"role\":\"owner\"}}")
+    assert model.screen == sanguine_web.model.Screen.Login
+    assert model.login_username == "luis"
+    assert model.login_password == "long-enough-password"
+    let lreq = unwrap_req(move model.outbox.take())
+    assert lreq.path == "/api/v1/auth/web-login"
+    assert sanguine_web.model.field_str(parse_val(lreq.body), "password") == "long-enough-password"
+    model.on_response(200u32, "{\"user\":{\"id\":\"u1\",\"username\":\"luis\",\"role\":\"owner\"},\"csrf_token\":\"csrf-abc\",\"expires_at\":\"2026-12-23T00:00:00.000Z\"}")
+    assert model.screen == sanguine_web.model.Screen.Catalog
+    assert model.user_name == "luis"
+    assert model.csrf == "csrf-abc"
+    assert model.login_password == ""
+    let wreq = unwrap_req(move model.outbox.take())
+    assert wreq.method == "GET"
+    assert wreq.path == "/api/v1/works?q="
+    model.on_response(200u32, "{\"items\":[{\"id\":\"w1\",\"title\":\"Dune\",\"authors\":[\"Frank Herbert\"],\"revision\":1}],\"next_cursor\":null}")
+    assert model.works_loaded
+    assert !model.works_loading
+    assert model.works.len() == 1u64
+    assert model.works[0u64].title == "Dune"
+}
+
+test "search, add with CSRF, refresh, logout and expired-session transitions" {
+    let model = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Catalog, user_name: "luis", csrf: "csrf-xyz", works_loaded: true }
+    model.search_query = "left hand"
+    model.refresh_works()
+    let sreq = unwrap_req(move model.outbox.take())
+    assert sreq.path == "/api/v1/works?q=left%20hand"
+    model.on_response(200u32, "{\"items\":[{\"id\":\"w2\",\"title\":\"The Left Hand of Darkness\",\"authors\":[\"Ursula K. Le Guin\"],\"revision\":2}],\"next_cursor\":null}")
+    assert model.works.len() == 1u64
+    assert model.works[0u64].title == "The Left Hand of Darkness"
+    model.new_title = "Piranesi"
+    model.new_authors = "Susanna Clarke"
+    model.new_subtitle = "A novel"
+    model.submit_add()
+    let creq = unwrap_req(move model.outbox.take())
+    assert creq.method == "POST"
+    assert creq.path == "/api/v1/works"
+    assert creq.csrf == "csrf-xyz"
+    let cv = parse_val(creq.body)
+    assert sanguine_web.model.field_str(cv, "title") == "Piranesi"
+    model.on_response(201u32, "{\"id\":\"w3\",\"title\":\"Piranesi\",\"authors\":[\"Susanna Clarke\"],\"revision\":1}")
+    assert model.new_title == ""
+    assert model.add_busy == false
+    let rreq = unwrap_req(move model.outbox.take())
+    assert rreq.path == "/api/v1/works?q="
+    model.on_response(200u32, "{\"items\":[{\"id\":\"w3\",\"title\":\"Piranesi\",\"authors\":[\"Susanna Clarke\"],\"revision\":1}],\"next_cursor\":null}")
+    assert model.works[0u64].title == "Piranesi"
+    model.sign_out()
+    let oreq = unwrap_req(move model.outbox.take())
+    assert oreq.method == "POST"
+    assert oreq.path == "/api/v1/auth/web-logout"
+    assert oreq.csrf == "csrf-xyz"
+    model.on_response(204u32, "")
+    assert model.screen == sanguine_web.model.Screen.Login
+    assert model.csrf == ""
+    assert model.user_name == ""
+    assert model.works.len() == 0u64
+    assert model.login_password == ""
+}
+
+test "401 on works clears session and returns to login" {
+    let model = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Catalog, user_name: "luis", csrf: "c", works_loaded: true }
+    model.refresh_works()
+    let _ = unwrap_req(move model.outbox.take())
+    model.on_response(401u32, "{\"code\":\"unauthenticated\",\"detail\":\"expired\"}")
+    assert model.screen == sanguine_web.model.Screen.Login
+    assert model.login_error.contains("expired")
+    assert model.csrf == ""
+}
+
+test "setup already initialized shows problem detail without leaving setup" {
+    let model = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Setup, setup_username: "luis", setup_password: "long-enough-password" }
+    model.submit_setup()
+    let _ = unwrap_req(move model.outbox.take())
+    model.on_response(409u32, "{\"code\":\"already_initialized\",\"detail\":\"already set up\"}")
+    assert model.screen == sanguine_web.model.Screen.Setup
+    assert !model.setup_busy
+    assert model.setup_error.contains("already initialized")
+}
+
+test "request envelope is JSON" {
+    let req = sanguine_web.model.Req { id: 7u64, method: "POST", path: "/api/v1/works", body: "{\"title\":\"Dune\"}", csrf: "tok", kind: .None }
+    let env = sanguine_web.model.request_json(req)
+    let v = parse_val(env)
+    assert sanguine_web.model.field_u64(v, "id") == 7u64
+    assert sanguine_web.model.field_str(v, "method") == "POST"
+    assert sanguine_web.model.field_str(v, "path") == "/api/v1/works"
+    assert sanguine_web.model.field_str(v, "csrf") == "tok"
+    assert sanguine_web.model.field_str(v, "body") == "{\"title\":\"Dune\"}"
+}

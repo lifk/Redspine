@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Live TLS egress verification for packages/egress.
+
+Starts local mock HTTPS/HTTP servers with the committed test-only fixtures, runs the
+compiled Blood egress CLI against them and against public endpoints (system trust store),
+and asserts certificate/hostname/expiry/limit/timeout/no-plaintext behaviour.
+"""
+import os
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PKG = HERE.parent
+FIX = PKG / "fixtures" / "tls"
+BIN = os.environ.get("EGRESS_BIN", "/tmp/opencode/sanguine-egress")
+PY = sys.executable
+
+passed = 0
+failed = 0
+lines = []
+
+
+def out(line):
+    print(line, flush=True)
+    lines.append(line)
+
+
+def start_server(cert=None, key=None, http=False):
+    args = [PY, str(HERE / "mock_tls_server.py")]
+    if http:
+        args.append("--http")
+    else:
+        args += ["--cert", str(cert), "--key", str(key)]
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    line = p.stdout.readline().strip()
+    if not line.startswith("LISTENING "):
+        err = p.stderr.read()
+        raise RuntimeError(f"mock server failed: {line} {err}")
+    return p, int(line.split()[1])
+
+
+def run_cli(args):
+    cp = subprocess.run([BIN] + args, capture_output=True, text=True, timeout=30)
+    kv = {}
+    headers = {}
+    body = ""
+    for line in cp.stdout.splitlines():
+        if line.startswith("header:") and "=" in line:
+            k, v = line[len("header:"):].split("=", 1)
+            headers[k] = v
+        elif "=" in line:
+            k, v = line.split("=", 1)
+            if k in ("body", "read"):
+                body = v
+            else:
+                kv[k] = v
+    return cp.returncode, kv, headers, body, cp.stdout.strip()
+
+
+def expect(name, args, code=0, checks=None):
+    global passed, failed
+    try:
+        rc, kv, headers, body, raw = run_cli(args)
+    except Exception as e:
+        failed += 1
+        out(f"FAIL {name}: exception {e}")
+        return None
+    ok = rc == code
+    if ok and checks:
+        ok = checks(rc, kv, headers, body, raw)
+    if ok:
+        passed += 1
+        if rc == 0:
+            out(f"PASS {name}: status={kv.get('status')} body_len={kv.get('body_len')} peer={kv.get('peer')}")
+        else:
+            out(f"PASS {name}: {raw.splitlines()[0] if raw else 'error'}")
+    else:
+        failed += 1
+        out(f"FAIL {name}: rc={rc} out={raw[:400]!r}")
+    return (rc, kv, headers, body, raw)
+
+
+def status_is(want):
+    return lambda rc, kv, h, b, raw: kv.get("status") == str(want)
+
+
+def err_is(kind):
+    return lambda rc, kv, h, b, raw: raw.startswith("error=EgressError." + kind)
+
+
+def cleanup(procs):
+    for p in procs:
+        try:
+            p.terminate()
+            p.wait(timeout=2)
+        except Exception:
+            p.kill()
+
+
+procs = []
+try:
+    valid, p_valid = start_server(FIX / "server.crt", FIX / "server.key")
+    procs.append(valid)
+    expired, p_expired = start_server(FIX / "expired.crt", FIX / "expired.key")
+    procs.append(expired)
+    selfs, p_selfs = start_server(FIX / "selfsigned.crt", FIX / "selfsigned.key")
+    procs.append(selfs)
+    wrong, p_wrong = start_server(FIX / "wronghost.crt", FIX / "wronghost.key")
+    procs.append(wrong)
+    plain, p_plain = start_server(http=True)
+    procs.append(plain)
+    ca = str(FIX / "ca.crt")
+
+    out("== local mock HTTPS with test CA ==")
+    expect("valid-ca-127.0.0.1", ["https", "GET", "127.0.0.1", str(p_valid), "/ok", ca, "5000", "1048576"],
+           checks=lambda rc, kv, h, b, raw: kv.get("status") == "200" and b == '{"ok":true,"service":"sanguine"}' and "TLSv1." in kv.get("peer", ""))
+    expect("valid-ca-localhost-sni", ["https", "GET", "localhost", str(p_valid), "/ok", ca, "5000", "1048576"],
+           checks=lambda rc, kv, h, b, raw: kv.get("status") == "200" and b == '{"ok":true,"service":"sanguine"}')
+    expect("post-json-echo", ["https", "POST", "localhost", str(p_valid), "/echo", ca, "5000", "1048576", '{"x":1}'],
+           checks=lambda rc, kv, h, b, raw: kv.get("status") == "200" and "POST" in b and "len\\\\\": 7" in b.replace('"', '\\"').replace('\\\\', '\\') or (kv.get("status") == "200" and 'len": 7' in b))
+    expect("chunked-response", ["https", "GET", "localhost", str(p_valid), "/chunked", ca, "5000", "1048576"],
+           checks=lambda rc, kv, h, b, raw: kv.get("status") == "200" and b == "hello chunked world")
+    expect("close-delimited", ["https", "GET", "localhost", str(p_valid), "/close", ca, "5000", "1048576"],
+           checks=lambda rc, kv, h, b, raw: kv.get("status") == "200" and b == "close-delimited body")
+    expect("not-found-404", ["https", "GET", "localhost", str(p_valid), "/notfound", ca, "5000", "1048576"],
+           checks=lambda rc, kv, h, b, raw: kv.get("status") == "404" and b == '{"code":"not_found"}')
+    expect("redirect-302-not-followed", ["https", "GET", "localhost", str(p_valid), "/redirect", ca, "5000", "1048576"],
+           checks=lambda rc, kv, h, b, raw: kv.get("status") == "302" and h.get("location") == "/ok")
+    expect("no-content-204", ["https", "GET", "localhost", str(p_valid), "/empty", ca, "5000", "1048576"],
+           checks=lambda rc, kv, h, b, raw: kv.get("status") == "204" and kv.get("body_len") == "0")
+    expect("head-no-body", ["https", "HEAD", "localhost", str(p_valid), "/ok", ca, "5000", "1048576"],
+           checks=lambda rc, kv, h, b, raw: kv.get("status") == "200" and kv.get("body_len") == "0")
+    expect("large-2mib", ["https", "GET", "localhost", str(p_valid), "/large", ca, "5000", "8388608"],
+           checks=lambda rc, kv, h, b, raw: kv.get("status") == "200" and kv.get("body_len") == str(2 * 1024 * 1024) and b == "<large>")
+    expect("large-over-limit", ["https", "GET", "localhost", str(p_valid), "/large", ca, "5000", "1048576"], code=2,
+           checks=err_is("ResponseTooLarge"))
+    expect("slow-timeout", ["https", "GET", "localhost", str(p_valid), "/slow", ca, "800", "1048576"], code=2,
+           checks=lambda rc, kv, h, b, raw: err_is("Timeout")(rc, kv, h, b, raw) or err_is("Io")(rc, kv, h, b, raw))
+    expect("raw-tls-stream", ["stream", "localhost", str(p_valid), ca, "5000", "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"],
+           checks=lambda rc, kv, h, b, raw: "HTTP/1.1 200 OK" in b and "sanguine" in b)
+
+    out("== certificate and hostname verification failures ==")
+    expect("untrusted-local-ca-with-system-roots", ["https", "GET", "localhost", str(p_valid), "/ok", "-", "5000", "1048576"], code=2,
+           checks=err_is("Certificate"))
+    expect("expired-cert", ["https", "GET", "localhost", str(p_expired), "/ok", ca, "5000", "1048576"], code=2,
+           checks=err_is("Certificate"))
+    expect("self-signed-cert", ["https", "GET", "localhost", str(p_selfs), "/ok", ca, "5000", "1048576"], code=2,
+           checks=err_is("Certificate"))
+    expect("hostname-mismatch", ["https", "GET", "localhost", str(p_wrong), "/ok", ca, "5000", "1048576"], code=2,
+           checks=err_is("Hostname"))
+    expect("https-to-plaintext-port-no-fallback", ["https", "GET", "localhost", str(p_plain), "/ok", ca, "3000", "1048576"], code=2,
+           checks=lambda rc, kv, h, b, raw: raw.startswith("error=EgressError.") and kv.get("status") is None)
+    expect("invalid-host-scheme", ["https", "GET", "https://example.com", "443", "/", "-", "5000", "1048576"], code=2,
+           checks=err_is("InvalidRequest"))
+    expect("connection-refused", ["https", "GET", "127.0.0.1", "1", "/", ca, "2000", "1048576"], code=2,
+           checks=err_is("Connect"))
+    expect("dns-failure", ["https", "GET", "nonexistent.invalid", "443", "/", "-", "3000", "1048576"], code=2,
+           checks=err_is("Resolve"))
+
+    out("== public HTTPS with system trust store ==")
+    expect("public-example-com", ["https", "GET", "example.com", "443", "/", "-", "10000", "1048576"],
+           checks=lambda rc, kv, h, b, raw: kv.get("status") == "200" and int(kv.get("body_len", "0")) > 100)
+    expect("public-github-api", ["https", "GET", "api.github.com", "443", "/zen", "-", "10000", "1048576"],
+           checks=lambda rc, kv, h, b, raw: kv.get("status") == "200" and int(kv.get("body_len", "0")) > 0)
+    expect("public-wrong-host", ["https", "GET", "wrong.host.badssl.com", "443", "/", "-", "10000", "1048576"], code=2,
+           checks=err_is("Hostname"))
+    expect("public-expired", ["https", "GET", "expired.badssl.com", "443", "/", "-", "10000", "1048576"], code=2,
+           checks=err_is("Certificate"))
+    expect("public-self-signed", ["https", "GET", "self-signed.badssl.com", "443", "/", "-", "10000", "1048576"], code=2,
+           checks=err_is("Certificate"))
+finally:
+    cleanup(procs)
+
+out(f"TLS_LIVE_TESTS passed={passed} failed={failed}")
+log_path = PKG / "evidence"
+log_path.mkdir(exist_ok=True)
+(log_path / "tls-live.log").write_text("\n".join(lines) + "\n")
+sys.exit(0 if failed == 0 else 1)

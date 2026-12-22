@@ -9,12 +9,21 @@
 `pkg/ui/android/host`, packaged as a `hasCode=false` `android.app.NativeActivity` APK, debug-signed,
 and verified with `apksigner`/`aapt2`/zipalign. Pure Blood checks and 4 tests pass.
 
-**Runtime launch was NOT tested.** No emulator/system image was installed and no device was
-attached (`adb devices` empty); the APK is arm64-v8a only and Blood v0.0.19 has no x86_64 Android
-target. Therefore rendering, Vulkan swapchain, touch, lifecycle/rotation, soft keyboard/IME,
-text shaping and performance are unverified on Android. In addition, source inspection shows the
-stock host has no printable-key/IME `InputConnection` path, no clipboard bridge, and a no-op
-accessibility update (see `PLATFORM-BRIDGES.md`).
+**Runtime verification on Android 15 (API 35) emulator: PASS for launch, render, touch/scroll,
+toggle, rotation and state retention.** No physical arm64 device was attached, so the arm64-only
+APK was installed on the official x86_64 Google Play API 35 image (which includes ARM64 binary
+translation) under KVM + SwiftShader. `adb install` succeeded, the `NativeActivity` launched
+cold in 572 ms, the Blood/Vulkan UI rendered and stayed alive with no crash entries. Touch
+(`Read` toggle -> `12 books · 1 read`, `Done`), vertical scroll, the Offline switch, and
+portrait/landscape rotation (layout reflows, state retained) were verified with screenshots.
+
+**Still not verified / known host gaps:** No physical arm64 device; IME text entry fails because
+the stock host never serves the Android input view (`Ignoring showSoftInput() as view=
+android.app.NativeActivity$NativeContentView is not served`), so the search field cannot accept
+text; Back moves the app to the launcher instead of being handled in-app; clipboard, insets,
+Keystore/SAF/share/camera/barcode/background bridges and TalkBack (`blood_ui_a11y_update` is a
+no-op) remain unbuilt (see `PLATFORM-BRIDGES.md`). Android framework `gfxinfo` reports 0 tracked
+frames for the native Vulkan surface; no on-device frame-time profile was measured.
 
 ## Deliverables
 
@@ -198,3 +207,30 @@ Evidence:
 5. Report upstream: Android Link section in manifests, host export preservation under the
    cdylib version script, scalar rotate intrinsic declaration, and the Linux host
    `-fno-gnu-inline-asm` / `.deplibs` conflict.
+
+## Runtime verification (2026-12-23, API 35 emulator under ARM64 translation)
+
+Environment: x86_64 host with `/dev/kvm`; AVD `sanguine35x` from
+`system-images;android-35;google_apis_playstore;x86_64`; emulator 37.3.10 headless
+(`-no-window -gpu swiftshader_indirect -memory 3072 -cores 4`). Guest `ro.product.cpu.abilist =
+x86_64,arm64-v8a`, Android 15. Full transcript: `artifacts/runtime/SUMMARY.txt`; screenshots
+`launch.png`, `read-tap2.png`, `scrolled.png`, `offline.png`, `rotated.png`, `search-typed.png`.
+
+```text
+adb install -r artifacts/sanguine-spike-debug.apk                          -> Success
+adb shell am start -W -n dev.luis.sanguine.spike/android.app.NativeActivity -> Status: ok, TotalTime: 572 ms
+pid alive after touch/scroll/rotation/back                                     -> 5755
+input tap 960 740 (Read on The Dispossessed)  -> Done + "12 books · 1 read" (read-tap2.png)
+input swipe 540 1900 540 700 300               -> list scrolled (scrolled.png)
+input tap 850 385 (Offline mode)               -> Offline badge + switch on (offline.png)
+user_rotation 1 -> landscape layout reflows, state retained (rotated.png); rotation 0 restores
+input keyevent 4 (Back)                        -> launcher focused, app pid alive (not consumed by host)
+input text dune after focusing search          -> no text delivered; logcat:
+  W/InputMethodManager: Ignoring showSoftInput() as view=...NativeContentView is not served
+meminfo: TOTAL PSS 54031 kB, TOTAL RSS 149244 kB, Native Heap 10480 kB
+logcat -b crash: empty
+```
+
+Caveats: ARM64 translation on an x86_64 image validates the arm64-v8a ABI and Vulkan/NDK path,
+not physical-device GPU drivers or arm64 performance. The stock-host IME/Back/a11y gaps are
+confirmed on-device; closing them is M2/M3 host work.

@@ -16,3 +16,14 @@ Measurements are recorded per milestone/spike with dataset, commands, tool versi
 | S6 — sync convergence fuzz | [spikes/s6-sync/RESULTS.md](../../spikes/s6-sync/RESULTS.md) | **done** — 21 tests, 8 seeds × 5 devices converge with identical state hashes |
 
 All eight spikes are complete and combined: see [M1-spikes.md](M1-spikes.md) for the verified summary and [spikes/REPORT.md](../../spikes/REPORT.md) for the full per-spike report and raw outputs. `bash spikes/run-all.sh` → PASS=20, FAIL=0, SKIP=1.
+
+## M2 product packages
+
+| Package | Record | Status |
+|---|---|---|
+| `packages/server` (`sanguine_server`) | [packages/server/RESULTS.md](../../packages/server/RESULTS.md) | **done (M2 core + sync)** — 14 tests; 78 live contract + 54 live sync checks; restart persisted |
+| `packages/sync-store` (`sanguine_sync_store`) | [packages/sync-store/RESULTS.md](../../packages/sync-store/RESULTS.md) | **done** — 10 tests incl. snapshot JSON; replay hash parity; file-backed |
+| `packages/web` (`sanguine_web`) | [packages/web/RESULTS.md](../../packages/web/RESULTS.md) | **done** — wasm 887,632 B; 12 VM tests; real-server Firefox smoke OK |
+| `packages/egress` (`sanguine_egress`) | [packages/egress/RESULTS.md](../../packages/egress/RESULTS.md) | **done (Linux x86-64)** — 3/3 tests + 26/26 live TLS checks (local mock + public); Android ABI pending |
+
+Full M2 summary and verified numbers: [M2-product.md](M2-product.md); one-shot check script: `bash scripts/verify-m2.sh` (PASS=13 FAIL=0).

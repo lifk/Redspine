@@ -1,0 +1,93 @@
+namespace sanguine_egress
+
+priv fn as_bytes(s: str) -> [u8] {
+    let b: [u8] = s
+    b
+}
+
+priv fn parse_err(s: str, method: str, max_bytes: u64) -> bool {
+    let raw: [u8] = s
+    try {
+        let _ = parse_http_response(raw, method, max_bytes)?
+        false
+    } catch {
+        _ => true,
+    }
+}
+
+test "request builder frames Host, User-Agent, Content-Length and rejects injection" {
+    let hdrs: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    hdrs.push(HttpHeader { name: "Accept".clone(), value: "application/json".clone() })
+    let get_head = build_request_head("GET", "example.com", 443u32, "/v1/books?q=dune", hdrs.view_of(), 0u64)?
+    assert get_head.contains("GET /v1/books?q=dune HTTP/1.1\r\n")
+    assert get_head.contains("\r\nHost: example.com\r\n")
+    assert !get_head.contains("Host: example.com:443")
+    assert get_head.contains("\r\nAccept: application/json\r\n")
+    assert get_head.contains("\r\nConnection: close\r\n")
+    assert !get_head.contains("Content-Length")
+    let get_port = build_request_head("GET", "localhost", 8443u32, "/ok", hdrs.view_of(), 0u64)?
+    assert get_port.contains("\r\nHost: localhost:8443\r\n")
+    let post_head = build_request_head("POST", "localhost", 8443u32, "/echo", hdrs.view_of(), 5u64)?
+    assert post_head.contains("\r\nContent-Length: 5\r\n")
+
+    // CR/LF injection in header value, reserved headers, bad method/path/host.
+    let bad: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    bad.push(HttpHeader { name: "X-Test".clone(), value: "ok\r\nInjected: yes".clone() })
+    assert (try { build_request_head("GET", "example.com", 443u32, "/", bad.view_of(), 0u64)?; false } catch { _ => true })
+    let host_hdr: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    host_hdr.push(HttpHeader { name: "Host".clone(), value: "evil.example".clone() })
+    assert (try { build_request_head("GET", "example.com", 443u32, "/", host_hdr.view_of(), 0u64)?; false } catch { _ => true })
+    assert (try { build_request_head("TRACE", "example.com", 443u32, "/", Vec.new<HttpHeader>().view_of(), 0u64)?; false } catch { _ => true })
+    assert (try { build_request_head("GET", "example.com", 443u32, "no-slash", Vec.new<HttpHeader>().view_of(), 0u64)?; false } catch { _ => true })
+    assert (try { build_request_head("GET", "example.com", 443u32, "/a b", Vec.new<HttpHeader>().view_of(), 0u64)?; false } catch { _ => true })
+    assert (try { build_request_head("GET", "exa mple.com", 443u32, "/", Vec.new<HttpHeader>().view_of(), 0u64)?; false } catch { _ => true })
+}
+
+test "parses Content-Length, chunked, close-delimited, HEAD, 204 and redirect responses" {
+    let raw1: [u8] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
+    let r1 = parse_http_response(raw1, "GET", 1024u64)?
+    assert r1.status == 200u16
+    assert r1.body.len() == 11u64
+    assert (header_value(r1, "Content-Type") ?? "") == "application/json"
+    assert (header_value(r1, "X-Missing") ?? "none") == "none"
+
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nhello \r\n7;ext=1\r\nchunked\r\n6\r\n world\r\n0\r\nX-Trailer: done\r\n\r\n"
+    let chunked_b: [u8] = chunked
+    let r2 = parse_http_response(chunked_b, "GET", 1024u64)?
+    assert r2.body.len() == 19u64
+    assert (std.bytes.to_str(r2.body.view_of()) ?? "") == "hello chunked world"
+
+    let raw3: [u8] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nclose-delimited"
+    let r3 = parse_http_response(raw3, "GET", 1024u64)?
+    assert r3.status == 200u16
+    assert (std.bytes.to_str(r3.body.view_of()) ?? "") == "close-delimited"
+
+    let raw4: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+    let r4 = parse_http_response(raw4, "HEAD", 1024u64)?
+    assert r4.body.len() == 0u64
+
+    let raw5: [u8] = "HTTP/1.1 204 No Content\r\n\r\n"
+    let r5 = parse_http_response(raw5, "GET", 1024u64)?
+    assert r5.status == 204u16 && r5.body.len() == 0u64
+
+    let raw6: [u8] = "HTTP/1.0 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\n\r\n"
+    let r6 = parse_http_response(raw6, "GET", 1024u64)?
+    assert r6.status == 302u16
+    assert (header_value(r6, "location") ?? "") == "/ok"
+}
+
+test "rejects malformed, truncated, conflicting and oversized responses" {
+    assert parse_err("garbage", "GET", 1024u64)
+    assert parse_err("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc", "GET", 1024u64)
+    assert parse_err("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n12345", "GET", 1024u64)
+    assert parse_err("HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n", "GET", 1024u64)
+    assert parse_err("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n", "GET", 10u64)
+    assert parse_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nhello", "GET", 1024u64)
+    assert parse_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\nx\r\n0\r\n\r\n", "GET", 1024u64)
+    assert parse_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", "GET", 3u64)
+    assert parse_err("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", "GET", 1024u64)
+    assert parse_err("HTTP/2 200 OK\r\nContent-Length: 0\r\n\r\n", "GET", 1024u64)
+    assert parse_err("HTTP/1.1 999 Weird\r\nContent-Length: 0\r\n\r\n", "GET", 1024u64)
+    assert parse_err("HTTP/1.1 200 OK\r\nBad Header: x\r\nContent-Length: 0\r\n\r\n", "GET", 1024u64)
+    assert parse_err("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n12345", "GET", 4u64)
+}

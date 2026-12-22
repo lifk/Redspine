@@ -1,0 +1,325 @@
+/// Pure JSON encoder for the snapshot personal state (GET /api/v1/sync/snapshot).
+/// Produces one deterministic JSON object with no trailing newline.
+namespace sanguine_sync_store
+
+priv fn snap_enc_str(mut o: str, s: str) {
+    o.push(std.json.encode(s))
+}
+
+priv fn snap_key(mut o: str, k: str) {
+    snap_enc_str(mut o, k)
+    o.push(":")
+}
+
+priv fn snap_bool(mut o: str, b: bool) {
+    if b { o.push("true") } else { o.push("false") }
+}
+
+priv fn snap_ranges(mut o: str, ranges: Vec<spike_sync.Range>) {
+    o.push("[")
+    for i in 0..ranges.len() {
+        if i > 0u64 { o.push(",") }
+        let r = ranges[i]
+        o.push("[")
+        o.push_u64(r.start)
+        o.push(",")
+        o.push_u64(r.end)
+        o.push("]")
+    }
+    o.push("]")
+}
+
+priv fn snap_range_or_null(mut o: str, set: bool, has_range: bool, r: spike_sync.Range) {
+    if set && has_range {
+        o.push("[")
+        o.push_u64(r.start)
+        o.push(",")
+        o.push_u64(r.end)
+        o.push("]")
+    } else {
+        o.push("null")
+    }
+}
+
+priv fn snap_sorted_keys<T>(m: Map<str, T>) -> Vec<str> {
+    let ks: Vec<str> = []
+    for k in m.keys_view() { ks.push(k.clone()) }
+    ks.sort()
+    ks
+}
+
+priv fn snap_enc_key_obj(mut o: str, k: spike_sync.Key) {
+    o.push("{")
+    snap_key(mut o, "physical"); o.push_u64(k.physical); o.push(",")
+    snap_key(mut o, "counter"); o.push_u64(k.counter); o.push(",")
+    snap_key(mut o, "device_id"); snap_enc_str(mut o, k.device_id); o.push(",")
+    snap_key(mut o, "op_id"); snap_enc_str(mut o, k.op_id)
+    o.push("}")
+}
+
+priv fn snap_enc_locator(mut o: str, l: spike_sync.Locator) {
+    o.push("{")
+    snap_key(mut o, "kind"); snap_enc_str(mut o, l.kind); o.push(",")
+    snap_key(mut o, "page"); o.push_u64(l.page); o.push(",")
+    snap_key(mut o, "global_offset"); o.push_u64(l.global_offset); o.push(",")
+    snap_key(mut o, "progression_milli"); o.push_u64(l.progression_milli)
+    o.push("}")
+}
+
+priv fn snap_enc_reading_state(mut o: str, r: spike_sync.ReadingState) {
+    o.push("{")
+    snap_key(mut o, "asset_id"); snap_enc_str(mut o, r.asset_id); o.push(",")
+    snap_key(mut o, "status"); snap_enc_str(mut o, r.status.value); o.push(",")
+    snap_key(mut o, "rating"); o.push_u64(r.rating.value); o.push(",")
+    snap_key(mut o, "notes"); snap_enc_str(mut o, r.notes.value); o.push(",")
+    snap_key(mut o, "started_at"); o.push_u64(r.started_at.value); o.push(",")
+    snap_key(mut o, "finished_at")
+    if r.finished_at.set && r.finished_at.present {
+        o.push_u64(r.finished_at.value)
+    } else {
+        o.push("null")
+    }
+    o.push(",")
+    snap_key(mut o, "physical_page"); o.push_u64(r.physical_page.value); o.push(",")
+    // Per-register LWW keys: {physical, counter, device_id, op_id}; unset registers carry zero keys.
+    snap_key(mut o, "hlc")
+    o.push("{")
+    snap_key(mut o, "status"); snap_enc_key_obj(mut o, r.status.key); o.push(",")
+    snap_key(mut o, "rating"); snap_enc_key_obj(mut o, r.rating.key); o.push(",")
+    snap_key(mut o, "notes"); snap_enc_key_obj(mut o, r.notes.key); o.push(",")
+    snap_key(mut o, "started_at"); snap_enc_key_obj(mut o, r.started_at.key); o.push(",")
+    snap_key(mut o, "finished_at"); snap_enc_key_obj(mut o, r.finished_at.key); o.push(",")
+    snap_key(mut o, "physical_page"); snap_enc_key_obj(mut o, r.physical_page.key)
+    o.push("}")
+    o.push("}")
+}
+
+priv fn snap_enc_position(mut o: str, p: spike_sync.PositionRecord) {
+    o.push("{")
+    snap_key(mut o, "asset_id"); snap_enc_str(mut o, p.asset_id); o.push(",")
+    snap_key(mut o, "device_id"); snap_enc_str(mut o, p.device_id); o.push(",")
+    snap_key(mut o, "locator"); snap_enc_locator(mut o, p.locator); o.push(",")
+    snap_key(mut o, "reason"); snap_enc_str(mut o, p.reason); o.push(",")
+    snap_key(mut o, "seq"); o.push_u64(p.seq)
+    o.push("}")
+}
+
+priv fn snap_enc_read_state(mut o: str, r: spike_sync.ReadAssetState) {
+    o.push("{")
+    snap_key(mut o, "asset_id"); snap_enc_str(mut o, r.asset_id); o.push(",")
+    snap_key(mut o, "coord_total"); o.push_u64(r.coord_total); o.push(",")
+    snap_key(mut o, "coord_version"); snap_enc_str(mut o, r.coord_version); o.push(",")
+    snap_key(mut o, "covered_units"); o.push_u64(r.covered_units); o.push(",")
+    snap_key(mut o, "ranges"); snap_ranges(mut o, r.ranges); o.push(",")
+    snap_key(mut o, "masks")
+    o.push("[")
+    let masks = r.masks.clone()
+    masks.sort_by { a, b => spike_sync.key_cmp(a.key, b.key) }
+    for i in 0..masks.len() {
+        if i > 0u64 { o.push(",") }
+        let m = masks[i]
+        o.push("{")
+        snap_key(mut o, "ranges"); snap_ranges(mut o, m.ranges); o.push(",")
+        snap_key(mut o, "whole"); snap_bool(mut o, m.whole); o.push(",")
+        snap_key(mut o, "kind"); snap_enc_str(mut o, m.kind)
+        o.push("}")
+    }
+    o.push("]"); o.push(",")
+    snap_key(mut o, "contiguous_frontier_end"); o.push_u64(r.contiguous_frontier_end); o.push(",")
+    snap_key(mut o, "furthest_read_end"); o.push_u64(r.furthest_read_end); o.push(",")
+    snap_key(mut o, "max_visited_end"); o.push_u64(r.max_visited_end); o.push(",")
+    snap_key(mut o, "suggested_finish"); snap_bool(mut o, r.suggested_finish)
+    o.push("}")
+}
+
+priv fn snap_enc_annotation(mut o: str, a: spike_sync.AnnotationState) {
+    o.push("{")
+    snap_key(mut o, "annotation_id"); snap_enc_str(mut o, a.annotation_id); o.push(",")
+    snap_key(mut o, "asset_id"); snap_enc_str(mut o, a.asset_id); o.push(",")
+    snap_key(mut o, "kind"); snap_enc_str(mut o, a.kind); o.push(",")
+    snap_key(mut o, "anchor"); snap_enc_str(mut o, a.anchor.value); o.push(",")
+    snap_key(mut o, "range")
+    snap_range_or_null(mut o, a.range.set, a.range.has_range, a.range.value)
+    o.push(",")
+    snap_key(mut o, "quote"); snap_enc_str(mut o, a.quote.value); o.push(",")
+    snap_key(mut o, "note"); snap_enc_str(mut o, a.note.value); o.push(",")
+    snap_key(mut o, "style"); snap_enc_str(mut o, a.style.value); o.push(",")
+    snap_key(mut o, "chapter_title"); snap_enc_str(mut o, a.chapter_title.value); o.push(",")
+    snap_key(mut o, "deleted"); snap_bool(mut o, a.deleted.set && a.deleted.value); o.push(",")
+    snap_key(mut o, "conflict_of"); snap_enc_str(mut o, a.conflict_of); o.push(",")
+    snap_key(mut o, "created_seq"); o.push_u64(a.created_seq); o.push(",")
+    snap_key(mut o, "created_at"); o.push_u64(a.created_at_ms)
+    o.push("}")
+}
+
+priv fn snap_enc_collection(mut o: str, c: spike_sync.CollectionState) {
+    o.push("{")
+    snap_key(mut o, "id"); snap_enc_str(mut o, c.collection_id); o.push(",")
+    snap_key(mut o, "name"); snap_enc_str(mut o, c.name.value); o.push(",")
+    snap_key(mut o, "description"); snap_enc_str(mut o, c.description.value); o.push(",")
+    snap_key(mut o, "sort_order"); o.push_u64(if c.sort_order.set { c.sort_order.value } else { 0u64 }); o.push(",")
+    snap_key(mut o, "deleted"); snap_bool(mut o, c.deleted.set && c.deleted.value); o.push(",")
+    snap_key(mut o, "deleted_at"); o.push_u64(c.deleted_at_ms); o.push(",")
+    snap_key(mut o, "items")
+    o.push("[")
+    let item_keys = snap_sorted_keys(c.items)
+    let first = true
+    for wk in item_keys {
+        if c.items.get_view(wk) is .Some(it) {
+            if it.present {
+                if !first { o.push(",") }
+                first = false
+                o.push("{")
+                snap_key(mut o, "work_id"); snap_enc_str(mut o, it.work_id); o.push(",")
+                snap_key(mut o, "position")
+                o.push_u64(if it.has_position { it.position } else { 0u64 })
+                o.push("}")
+            }
+        }
+    }
+    o.push("]")
+    o.push("}")
+}
+
+priv fn snap_enc_session(mut o: str, s: spike_sync.SessionState) {
+    o.push("{")
+    snap_key(mut o, "session_id"); snap_enc_str(mut o, s.session_id); o.push(",")
+    snap_key(mut o, "asset_id"); snap_enc_str(mut o, s.asset_id); o.push(",")
+    snap_key(mut o, "device_id"); snap_enc_str(mut o, s.device_id); o.push(",")
+    snap_key(mut o, "started_at"); o.push_u64(s.started_at); o.push(",")
+    snap_key(mut o, "ended_at"); o.push_u64(s.ended_at); o.push(",")
+    snap_key(mut o, "active_ms"); o.push_u64(s.active_ms); o.push(",")
+    snap_key(mut o, "units_seen"); o.push_u64(s.units_seen); o.push(",")
+    snap_key(mut o, "layout_fingerprint"); snap_enc_str(mut o, s.layout_fingerprint); o.push(",")
+    snap_key(mut o, "start_tz_offset_minutes"); o.push_i64(s.start_tz_offset_minutes); o.push(",")
+    snap_key(mut o, "end_tz_offset_minutes"); o.push_i64(s.end_tz_offset_minutes); o.push(",")
+    snap_key(mut o, "flags")
+    o.push("[")
+    for i in 0..s.flags.len() {
+        if i > 0u64 { o.push(",") }
+        snap_enc_str(mut o, s.flags[i])
+    }
+    o.push("]"); o.push(",")
+    snap_key(mut o, "seq"); o.push_u64(s.seq)
+    o.push("}")
+}
+
+priv fn snap_enc_daily_stat(mut o: str, d: spike_sync.DailyStat) {
+    o.push("{")
+    snap_key(mut o, "local_date"); snap_enc_str(mut o, d.local_date); o.push(",")
+    snap_key(mut o, "timezone_offset_minutes"); o.push_i64(d.timezone_offset_minutes); o.push(",")
+    snap_key(mut o, "active_ms"); o.push_u64(d.active_ms); o.push(",")
+    snap_key(mut o, "sessions"); o.push_u64(d.sessions); o.push(",")
+    snap_key(mut o, "units_added"); o.push_u64(d.units_added); o.push(",")
+    snap_key(mut o, "computed_through_seq"); o.push_u64(d.computed_through_seq)
+    o.push("}")
+}
+
+/// Encode the full materialized personal state as one deterministic JSON object string.
+/// Map-derived arrays are sorted by map key (collection items by work_id, present items only;
+/// read masks by LWW key). All strings use std.json.encode; numbers are plain JSON integers.
+pub fn encode_personal_state(state: spike_sync.UserState) -> str {
+    let o = "{"
+
+    snap_key(mut o, "reading_states")
+    o.push("[")
+    let rs_first = true
+    for k in snap_sorted_keys(state.reading_states) {
+        if state.reading_states.get_view(k) is .Some(r) {
+            if !rs_first { o.push(",") }
+            rs_first = false
+            snap_enc_reading_state(mut o, r.to_owned())
+        }
+    }
+    o.push("]"); o.push(",")
+
+    snap_key(mut o, "positions")
+    o.push("[")
+    let pos_first = true
+    for k in snap_sorted_keys(state.positions) {
+        if state.positions.get_view(k) is .Some(p) {
+            if !pos_first { o.push(",") }
+            pos_first = false
+            snap_enc_position(mut o, p.to_owned())
+        }
+    }
+    o.push("]"); o.push(",")
+
+    snap_key(mut o, "read_state")
+    o.push("[")
+    let read_first = true
+    for k in snap_sorted_keys(state.read_states) {
+        if state.read_states.get_view(k) is .Some(r) {
+            if !read_first { o.push(",") }
+            read_first = false
+            snap_enc_read_state(mut o, r.to_owned())
+        }
+    }
+    o.push("]"); o.push(",")
+
+    snap_key(mut o, "annotations")
+    o.push("[")
+    let ann_first = true
+    for k in snap_sorted_keys(state.annotations) {
+        if state.annotations.get_view(k) is .Some(a) {
+            if !ann_first { o.push(",") }
+            ann_first = false
+            snap_enc_annotation(mut o, a.to_owned())
+        }
+    }
+    o.push("]"); o.push(",")
+
+    snap_key(mut o, "annotation_conflicts")
+    o.push("[")
+    let cf_first = true
+    for k in snap_sorted_keys(state.annotations) {
+        if state.annotations.get_view(k) is .Some(a) {
+            let is_del = a.deleted.set && a.deleted.value
+            if !is_del && !a.conflict_of.is_empty() {
+                if !cf_first { o.push(",") }
+                cf_first = false
+                snap_enc_annotation(mut o, a.to_owned())
+            }
+        }
+    }
+    o.push("]"); o.push(",")
+
+    snap_key(mut o, "collections")
+    o.push("[")
+    let col_first = true
+    for k in snap_sorted_keys(state.collections) {
+        if state.collections.get_view(k) is .Some(c) {
+            if !col_first { o.push(",") }
+            col_first = false
+            snap_enc_collection(mut o, c.to_owned())
+        }
+    }
+    o.push("]"); o.push(",")
+
+    snap_key(mut o, "sessions")
+    o.push("[")
+    let ses_first = true
+    for k in snap_sorted_keys(state.sessions) {
+        if state.sessions.get_view(k) is .Some(s) {
+            if !ses_first { o.push(",") }
+            ses_first = false
+            snap_enc_session(mut o, s.to_owned())
+        }
+    }
+    o.push("]"); o.push(",")
+
+    snap_key(mut o, "daily_stats")
+    o.push("[")
+    let ds_first = true
+    for k in snap_sorted_keys(state.daily_stats) {
+        if state.daily_stats.get_view(k) is .Some(d) {
+            if !ds_first { o.push(",") }
+            ds_first = false
+            snap_enc_daily_stat(mut o, d.to_owned())
+        }
+    }
+    o.push("]")
+
+    o.push("}")
+    o
+}
