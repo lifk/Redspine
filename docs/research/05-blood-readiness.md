@@ -1,6 +1,6 @@
 # 05 — Blood readiness for Sanguine
 
-> **Post-decision note (2026-12-22):** the owner chose **Rust + Rune** for the reference implementation (server, web admin, Android app), superseding this note's "Go or Rust" phrasing. The Blood status facts, gates and kill criteria below still govern any future port; see design docs 03 and 05 and ADR-005/013.
+> **Post-decision note (2026-12-22):** the owner chose **Rust + Rune** for the reference implementation (server, web admin, Android app), superseding this note's "Go or Rust" phrasing. **Later on 2026-12-22 Blood v0.0.19 was publicly released**: the "no public compiler" status below is historical. See [07-blood-v0.0.19-release](07-blood-v0.0.19-release.md) for the live release assessment and updated gate status; the gates, risks and port plan below remain the baseline.
 
 **As of:** 2026-12-22 (UTC). **Tags:** `[P]` verified from primary source · `[C]` vendor/author claim, not independently verified · `[I]` inference/recommendation.
 

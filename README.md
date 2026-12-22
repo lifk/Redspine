@@ -2,7 +2,7 @@
 
 **Working title — provisional.** A self-hosted library of record plus a native Android reader that knows what you have actually read.
 
-> **Status:** design phase, 2026-12-22. These are design documents and research notes; no product code exists yet. The reference implementation is **Rust**, with **Rune** (Anomaly's Rust GPU UI framework) for the web admin and Android UI, and a thin Kotlin platform shell on Android. A path to [Blood](https://github.com/anomalyco/blood) is gated on its compiler/ecosystem; see [ADR-005](docs/decisions.md#adr-005--rust-reference-server-now-rune-ui-blood-port-gated) and [ADR-013](docs/decisions.md#adr-013--one-rust-workspace-with-rune-pinned-to-a-dev-rev).
+> **Status:** design phase, 2026-12-22. These are design documents and research notes; no product code exists yet. The reference implementation is **Rust**, with **Rune** (Anomaly's Rust GPU UI framework) for the web admin and Android UI, and a thin Kotlin platform shell on Android. **Blood v0.0.19 was publicly released on 2026-12-22** (early pre-alpha; public compiler/std/packages, crypto/TLS unaudited). The Rust implementation remains the production baseline; a timeboxed Blood core-port spike is now unblocked — see [research 07](docs/research/07-blood-v0.0.19-release.md), [ADR-005](docs/decisions.md#adr-005--rust-reference-server-now-rune-ui-blood-port-gated) and [ADR-013](docs/decisions.md#adr-013--one-rust-workspace-with-rune-pinned-to-a-dev-rev).
 
 ---
 
@@ -46,7 +46,7 @@ Sanguine is two programs and one library:
 - **Android host:** Rune runs natively on Android through a thin Kotlin host (`RuneActivity`/`RuneView`, SurfaceView + JNI) with insets, IME, TalkBack, SAF file picking and Keystore credentials built in. A tiny Sanguine Kotlin extension adds only the APIs Rune lacks today: `ScanActivity` (CameraX + ZXing), an ebook share/open-with `IntentBridge`, and an optional `PdfRenderer` bridge. All app screens are Rune.
 - **v1 reader scope (trade-off of going Rune-native):** reflowable EPUB 2/3 with a documented text-centric style subset (paragraphs, headings, emphasis, lists, blockquotes, basic tables, images, links/footnotes; paginated/scroll; themes/typography; TOC; in-book search; bookmarks; highlights/notes) and page-faithful rasterized PDF (fit/zoom/pan, TOC, bookmarks, page-exact progress; no PDF text search/annotations/TTS). Fixed-layout EPUB, CBZ/CBR comics, PDF annotations/search/TTS and TTS/dictionaries are post-v1. No Readium/Kotlin reader.
 - **Acquisition:** OpenBooks’ workflow (IRC search bot → DCC result list → chosen file via DCC) is rebuilt as an optional separate Rust helper process with explicit user configuration, verified TLS, DCC address policy, rate limits, quarantine and staged import. Off by default; Sanguine hosts no content.
-- **Blood:** as of 2026-12-22 the compiler and standard library are still not publicly released (only CLI tools are). Rust shares Blood's ownership/value/no-GC model, so pure crates are the natural first port targets; gates G1–G7 and a 2027-06-30 kill date apply. The UI stays Rune/Rust (Blood has no public Rune/Android/web UI stack).
+- **Blood:** **v0.0.19 released 2026-12-22** — public self-hosting compiler, stdlib and 87 first-party packages, including pure-Blood `bsqlite`/`sql.sqlite` (SQLite + WAL + external-content FTS5), `pkg/http` (HTTP/1.1+2, routing, typed derives), `std.crypto.Argon2`, `pkg/zip`, `pkg/xml`, `pkg/pdf`, `pkg/image` and `pkg/ui` (desktop/iOS/Android/web). We verified the Linux archive checksum, ran the compiler, built a native binary, fetched pinned packages, and passed FTS5 and HTTP-derive probes. It is **early pre-alpha**: crypto/TLS unaudited (use reverse-proxy TLS), ownership-checker gaps, no backward compatibility before 1.0, private-CI non-reproducible archives, and no HTML5/XHTML tree parser or PDF rasterizer. Rust stays the production baseline; the **B1 pure-core port spike is unblocked now**, with an optional B1.5 bsqlite/http slice; production-readiness review is 2027-06-30. UI stays Rune/Rust for now.
 
 ---
 
@@ -68,7 +68,7 @@ Sanguine is two programs and one library:
 
 ### Research (the evidence)
 
-Each research note tags facts as verified from primary sources, vendor claims, or inference, with links checked on 2026-12-22. Notes 01–05 were written before the owner's Rust + Rune direction; they remain evidence for prior art, sync design, metadata/OpenBooks and Blood gates. Note 06 records the Rune platform assessment that drove the stack choice.
+Each research note tags facts as verified from primary sources, vendor claims, or inference, with links checked on 2026-12-22. Notes 01–05 were written before the owner's Rust + Rune direction; they remain evidence for prior art, sync design, metadata/OpenBooks and Blood gates. Note 06 records the Rune platform assessment that drove the stack choice; note 07 records the live Blood v0.0.19 release investigation and updated gate status (it supersedes the release-status parts of note 05).
 
 | Doc | What it found |
 |---|---|
@@ -78,6 +78,7 @@ Each research note tags facts as verified from primary sources, vendor claims, o
 | [04 — Sync and progress](docs/research/04-sync-and-progress.md) | KOSync/OPDS Progression/CWA/Kavita/Audiobookshelf/Komga/Hardcover/StoryGraph compared; six progress models; recommended evidence + canonical intervals + masks model; protocol sketch and fuzz matrix |
 | [05 — Blood readiness](docs/research/05-blood-readiness.md) | Blood’s actual status on 2026-12-22, what anomalyco’s own Crypt reveals, gap analysis for Sanguine, staged adoption plan, gates and kill criteria. *Post-decision: reference language is Rust; gates/kill criteria still apply.* |
 | [06 — Rune platform assessment](docs/research/06-rune-platform.md) | Rune at local dev rev `b81dcab` (2026-12-19): targets, Android host and built-in APIs, Web target/CSP/Wasm, missing pieces (camera, ebook share-intent, Android native_view, EPUB/PDF engine, background scheduler), risks and Sanguine implications |
+| [07 — Blood v0.0.19 release assessment](docs/research/07-blood-v0.0.19-release.md) | Live release investigation: source/archives/checksums, hands-on compiler/FTS5/HTTP-derive probes, stdlib & package coverage (bsqlite, http, Argon2, zip/xml/pdf/ui), gate-by-gate status, production conditions, B1/B1.5 port spikes and revised review points |
 
 ---
 
@@ -95,17 +96,18 @@ The stack direction is settled (Rust workspace + Rune UI, Rune-native reader, th
 | 6 | Metadata provider keys | Open Library works without a key; Google Books key and optional Hardcover token configured in server secrets |
 | 7 | Existing Calibre library to import? | Read-only importer is v1 requirement SVR-15 |
 
-More detail in [product doc §8](docs/design/01-product.md#8-open-product-questions). Technical open questions and risks are tracked in each doc (notably [Blood gates](docs/design/03-server-architecture.md#34-adoption-gates-all-must-pass-before-crossing-each-stage), [Rune spikes](docs/design/05-android-app.md#10-spikes-before-committing-to-v1-reader-scope-m2), [acquisition open questions](docs/design/06-cataloging-and-acquisition.md#9-open-questions-and-risks)).
+More detail in [product doc §8](docs/design/01-product.md#8-open-product-questions). Technical open questions and risks are tracked in each doc (notably [Blood gates & status](docs/design/03-server-architecture.md#34-adoption-gates-and-current-status), [Rune spikes](docs/design/05-android-app.md#10-spikes-before-committing-to-v1-reader-scope-m2), [acquisition open questions](docs/design/06-cataloging-and-acquisition.md#9-open-questions-and-risks)).
 
 ---
 
 ## Status and next steps
 
-- **Done:** design docs 01–08, research notes 01–06, ADR log, design repo under `/home/luis/Projects/sanguine` (Rust + Rune pivot applied).
-- **Not started:** application code, Rune shells, CI.
+- **Done:** design docs 01–08, research notes 01–07, ADR log, design repo under `/home/luis/Projects/sanguine` (Rust + Rune pivot applied; Blood v0.0.19 release assessed).
+- **Not started:** application code, Rune shells, CI, Blood port spike.
 - **Next (M0 → M1/M2 in parallel):**
   - **M1:** scaffold the Rust workspace (pinned toolchain, lints), SQLite store + migrations + jobs, auth (device + web cookie/CSRF), catalog API, D1 benchmarks, backup/restore.
   - **M2:** pin Rune rev; prove the Rune-native EPUB flow renderer + canonical tracking (S1), selection/highlights (S2), PDF rasterizer bake-off (S3), Rune Android host/bridges (S4) and Rune Web admin login shell (S5). S1 and S3 are the load-bearing reader gates.
+  - **Blood B1 (optional, now unblocked):** timeboxed pure-core port spike (interval/mask algebra + HLC and/or `epub_text_v1`) against `contracts/reading/`; optionally a B1.5 bsqlite/FTS5 + `pkg/http` + Argon2 slice behind Caddy, benchmarked against Rust. Production stays Rust until the gates pass.
 
 ### Repository layout (current)
 
@@ -115,7 +117,7 @@ sanguine/
 └── docs/
     ├── decisions.md
     ├── design/      01-product … 08-roadmap
-    └── research/    01-library-managers … 06-rune-platform
+    └── research/    01-library-managers … 07-blood-v0.0.19-release
 ```
 
 No license has been chosen yet. The working title, package names and Rune rev are fixed before M2.

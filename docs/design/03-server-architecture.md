@@ -2,7 +2,7 @@
 
 **Status:** working draft · 2026-12-22  
 **Depends on:** [01-product](01-product.md), [02-domain-model](02-domain-model.md), [07-api-contract](07-api-contract.md).  
-**Research input:** [05-blood-readiness](../research/05-blood-readiness.md), [03-acquisition-and-metadata](../research/03-acquisition-and-metadata.md), [06-rune-platform](../research/06-rune-platform.md).
+**Research input:** [05-blood-readiness](../research/05-blood-readiness.md), [07-blood-v0.0.19-release](../research/07-blood-v0.0.19-release.md), [03-acquisition-and-metadata](../research/03-acquisition-and-metadata.md), [06-rune-platform](../research/06-rune-platform.md).
 
 ---
 
@@ -111,42 +111,46 @@ The full Blood evidence is in [05-blood-readiness](../research/05-blood-readines
 - The Blood port targets the **server and shared pure crates** first: `sanguine-core`, `sanguine-text`, range algebra, HLC/op rules, ISBN/catalogue transforms, then workers, then the HTTP/auth/SQLite edge.
 - The SQLite schema, blob formats, API contract, error codes and golden vectors stay fixed across implementations. No dual writes.
 
-### 3.3 Current Blood facts and gates (2026-12-22)
+### 3.3 Blood status after v0.0.19 (2026-12-22)
 
-- **No public compiler or standard library.** `anomalyco/blood` holds README, LICENSE and SECURITY only (created 2026-12-12, last push 2026-12-13, no releases/tags). Five CLI tools (bgrep, bfd, bdu, bjq, bawk) are downloadable; the site's "compiler and docs next week" promise has passed without a new date.
-- **Blood is real inside anomalyco through private packages.** Crypt 0.2.0+ is rebuilt in Blood (pinned compiler 0.0.4) and Psychoscript targets 0.0.18 from `anomalyco/blood-private`. Crypt's HTTP/WebSocket server, SQLite/FTS5 and TLS use unpublished SDK packages (`pkg/http`, `pkg/sqlite`, `pkg/tls`) and C libraries (libsqlite3, OpenSSL). Public `std.crypto` is labelled pre-alpha/unaudited; no password KDF was found.
-- **Consequences:** Blood can plausibly implement this server and core one day, but not today from public artifacts. Exact evidence and links: research 05.
+- **Released.** `anomalyco/blood` published public source and its first tagged release, **v0.0.19** (2026-12-22T20:38:16Z, tag commit `2d107f1`, MIT), with prebuilt Linux x86-64/arm64 and macOS arm64 archives. We verified the Linux x86-64 archive's SHA-256, ran the compiler, built a native hello binary, fetched pinned packages, and passed a pure-Blood SQLite/FTS5 probe and a `@derive(http.Api)` loopback probe. Evidence: [research 07](../research/07-blood-v0.0.19-release.md).
+- **What exists now:** self-hosting compiler + std (3.66M lines of Blood in the repo), incremental checks/tests, typed effects, ownership checking with known gaps, refinement types, property tests/model checking, docs/guides/skill; 87 first-party packages including **`bsqlite`/`sql.sqlite`** (SQLite 3 reader/writer, WAL, transactions, external-content FTS5, typed SQL), **`pkg/http`** (HTTP/1.1+2 client/server, routing, cookies, SSE, typed derive), **`std.crypto.Argon2`** (RFC 9106), `pkg/tls` (TLS 1.3), `pkg/zip`, `pkg/xml`, `pkg/pdf`, `pkg/image`, and **`pkg/ui`** for desktop, iOS, Android and web.
+- **What is still not production-grade:** early pre-alpha with no backward compatibility before 1.0; ownership checker "still accepts some unsafe programs"; `std.crypto`/TLS unaudited (vendor says do not use in production; terminate TLS in front with Caddy/nginx/HAProxy or link an audited native library); Argon2 outside constant-time checks; archives built by private CI and not byte-reproducible; only one public release; `pkg/ui.android` needs manual C23 NDK/Vulkan host compilation and is not a turnkey Android app story.
+- **Consequences for Sanguine:** Blood is now testable for the pure-core and server-slice spikes, but the production reference remains **Rust + Rune**. Do not put Blood on the network edge or in auth/storage production paths until the production gates below pass. Full assessment: research 07.
 
-### 3.4 Adoption gates (all must pass before crossing each stage)
+### 3.4 Adoption gates and current status
 
-Mirrors research 05 §4.
+Mirrors research 05 §4; status evaluated against v0.0.19 in research 07 §6.
 
-| Gate | Passing condition |
-|---|---|
-| G1 Public compiler | Official source release and tags on `anomalyco/blood` (not a private repo), MIT license, native Linux x86_64/arm64 toolchain from an official channel, reproducible build. |
-| G2 Docs + versioning | Public language reference (refinements, effects, ownership, FFI/concurrency) and stdlib API docs; explicit breaking-change policy; ≥ 2 documented official releases. |
-| G3 Data | Public `sqlite` package or documented FFI recipe with FTS5, WAL, transactions, migrations and tests; linking `libsqlite3` accepted. |
-| G4 Network + security | Public HTTP server/client and TLS 1.2+ with system trust and a named TLS implementation; security policy with advisory history; auth-grade crypto no longer "pre-alpha and unaudited" (including a password KDF or documented Argon2id FFI route). |
-| G5 Packages | Public registry or pinned, checksummed package sources; dependencies resolve without private repos; licence metadata. |
-| G6 Operations | Linux CI builds, debugger/profiler diagnostics, container/systemd packaging, structured logging story. |
-| G7 Ecosystem + proof | Public libraries or accepted plan for password KDF, EPUB/ZIP/XML, HTML sanitising, PDF metadata and images; at least one external production service and accurate docs. |
+| Gate | Passing condition | Status at v0.0.19 |
+|---|---|---|
+| G1 Public compiler | Official source release and tags on `anomalyco/blood`, MIT, native Linux x86_64/arm64 toolchain from an official channel, reproducible build. | **Pass with caveat** — source/tag/archives exist and run; builds are private-CI and not byte-reproducible. |
+| G2 Docs + versioning | Public language reference (refinements, effects, ownership, FFI/concurrency) and stdlib API docs; explicit breaking-change policy; ≥ 2 documented official releases. | **Partial** — strong docs/guides/API sigs; one public release; explicit no-backcompat-before-1.0 policy. |
+| G3 Data | Public SQLite package with FTS5, WAL, transactions, migrations and tests. | **Pass with limits** — `bsqlite`/`sql.sqlite` (WAL, savepoints, FTS5 external-content `unicode61`, ACID oracle, 99 test modules); SQL subset limits (no recursive CTE, right/full/natural joins, GLOB/REGEXP/MATCH, custom collations, other virtual tables, UTF-16, general correlated subqueries, virtual columns); test our schema/queries/perf. |
+| G4 Network + security | HTTP server/client; TLS 1.2+ with system trust and named implementation; security policy with advisory history; auth-grade crypto no longer pre-alpha/unaudited (including a password KDF or audited FFI route). | **Partial** — `pkg/http` present and usable behind a reverse proxy; Argon2 exists but crypto/TLS are unaudited and TLS lacks revocation checks/TLS 1.2. Production needs reverse-proxy TLS + an accepted Argon2 posture or audited FFI KDF. |
+| G5 Packages | Pinned, checksummed package sources; dependencies resolve without private repos; licence metadata. | **Pass** — monorepo packages + Git deps with `package.lock` commit/BLAKE3 pins and capability grants; verified `blood pkg lock`/fetch. No central registry (by design). |
+| G6 Operations | Linux CI builds, debugger/profiler diagnostics, container/systemd packaging, structured logging story. | **Partial** — full CLI (check/test/build/run/lint/profile/bench/LSP/daemon), precompiled std-store, SHA-256 archives; private-CI non-reproducible builds, pre-alpha bug/security cadence, one release. |
+| G7 Ecosystem + proof | Public libraries or accepted plan for password KDF, EPUB/ZIP/XML, HTML sanitising, PDF metadata and images; at least one external production service and accurate docs. | **Emerging** — huge first-party corpus (24 apps, 87 packages), PDF page count/text, ZIP/XML/image packages; no external production service proof yet, no HTML5/XHTML tree parser package (pkg/xml is a tokenizer), PDF rasterization not covered. |
 
 **Port stages**
 
-- **B1 — pure core (Stage 1, after G1+G2, timeboxed ≤ 2 engineer-weeks):** port one or more of `sanguine-text` normalization/manifest, `sanguine-core` interval/mask algebra + HLC, ISBN/catalogue transforms into Blood, compiled native and/or WASM, checked against the same `contracts/` fixtures. No network, no DB, no FFI. If the timebox is missed or core stdlib gaps appear, abandon porting.
-- **B2 — sandboxed workers (after G3–G6):** metadata fetch/merge worker, EPUB analysis worker or acquisition search parsing as a separate process behind JSON/stdio/RPC. The Rust host still owns HTTP/TLS, auth, SQLite and the catalog.
+- **B1 — pure core (unblocked now; timeboxed ≤ 2 engineer-weeks):** port one or more of `sanguine-text` normalization/manifest, `sanguine-core` interval/mask algebra + HLC, ISBN/catalogue transforms into Blood, compiled native and/or WASM, checked against the same `contracts/` fixtures. No network, no DB, no FFI. If the timebox is missed or core stdlib/ownership-checker friction is high, abandon porting for now and keep Rust.
+- **B1.5 — optional server-slice spike (not production):** `bsqlite`/`sql.sqlite` schema subset + FTS5 index/triggers, `pkg/http` JSON endpoints, `std.crypto.Argon2` + `std.SecureMap`, behind Caddy; benchmark and compatibility-test against our schema/API (research 07 §7.3).
+- **B2 — sandboxed workers (after G3–G6 production conditions):** metadata fetch/merge worker, EPUB analysis worker or acquisition search parsing behind JSON/stdio/RPC. Rust host still owns HTTP/TLS, auth, SQLite and the catalog.
 - **B3 — deeper extraction/analysis**, still behind the host or a sidecar.
-- **B4 — edge and storage last:** HTTP/TLS, Argon2id auth, IRC/DCC listener, SQLite ownership. Only after G7 and ≥ 6 months of stable public releases, with the Rust host as instant rollback.
+- **B4 — edge and storage last:** HTTP/TLS, Argon2id auth, IRC/DCC listener, SQLite ownership. Only after G7 and ≥ 6 months of stable public releases with production conditions met, with the Rust host as instant rollback.
 
-**Kill criteria**
+**Production conditions and review points**
 
-- No official public compiler, source and Linux toolchain by **2027-06-30** → drop Blood from the server roadmap; re-evaluate yearly only.
-- G1/G2 met, but by **2027-12-22** SQLite/TLS/HTTP are still undocumented or auth crypto is still unaudited → keep Blood to offline CLI/core helpers at most.
-- Any port needs hand-written TLS, HTTP, SQLite, EPUB or password hashing → freeze Blood as experimental; keep Rust.
-- A compiler/runtime security advisory without a timely public fix → keep Blood away from untrusted input and the network.
+- **Security:** audited or FFI-backed KDF (e.g. libsodium/argon2), TLS terminated by the reverse proxy (in-process Blood TLS stays off), clarity on ownership-checker soundness and a security-fix record.
+- **Stability:** several 0.x releases with a documented cadence; our schema/tests pass across at least two releases.
+- **Data proof:** Sanguine's schema + FTS5 queries + ACID/recovery/WAL-reader benchmark pass on `bsqlite`.
+- **Supply chain:** reproducible Linux builds or an accepted provenance policy.
+- **UI:** keep Rune/Rust for the reference app/web; a Blood UI port (pkg/ui Android/web) is a separate future spike, not part of the server port.
+- **Review points:** production-readiness review by **2027-06-30** — if the conditions above are not met, drop Blood from the production roadmap and keep it as an optional experiment/tooling. A second review by **2027-12-22** checks crypto/TLS audit status, ownership-checker fixes, bsqlite FTS5/SQL coverage and pkg/ui Android packaging.
+- A compiler/runtime security advisory without a timely public fix keeps Blood away from untrusted input and the network.
 
-If the gates never pass, the Rust implementation remains the product. Ported pure-logic slices are low-risk either way; the UI stays Rune.
-
+If the production conditions never pass, the Rust implementation remains the product. Ported pure-logic slices are low-risk either way; the UI stays Rune.
 ### 3.5 Rune pin policy
 
 - All Rune lines in the workspace use one git URL and one `rev` (e.g. a pinned 2026-12 dev commit; the exact rev is chosen in M2 and recorded in `docs/versions.md`). No floating branches.
@@ -315,7 +319,7 @@ CI gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `car
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| Blood compiler slips or changes direction | High (unreleased) | Low if gated | Rust reference; language-neutral contracts; gates G1–G7; kill date 2027-06-30; no early port; UI stays Rune. |
+| Blood slips or production gates are not reached | Medium (v0.0.19 released, pre-alpha) | Low if gated | Rust reference; pure-core port spike only against golden vectors; production gates/production-readiness review 2027-06-30; UI stays Rune. |
 | Rune is pre-release; API churn or an upstream bug blocks the app/web | High over time | Medium | Pin one `dev` rev; bumps as dedicated commits with Android+web builds and snapshot re-baseline; keep Rune behind `sanguine-ui`/entry crates; file upstream issues; budget for a fallback UI path only if a must-have is blocked. |
 | Custom Rune-native EPUB renderer is too costly or incomplete | Medium–High | High (reader core) | Narrow v1 to reflowable text-centric EPUB with a documented style subset; spike S1/S2 before M3; parse/layout in shared Rust crates; defer FXL/comics/advanced CSS; no webview fallback on Android. |
 | PDF rasterizer performance/memory/packaging | Medium | Medium | `PageRasterizer` trait; S3 corpus; primary Rust PDF backend, fallback thin Kotlin `PdfRenderer`; defined max PDF size/page count. |

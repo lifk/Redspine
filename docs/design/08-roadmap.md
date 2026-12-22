@@ -17,7 +17,7 @@ M0 Design review & owner decisions (Rust + Rune confirmed)
  ▼                     ▼
 M1 Rust server foundation ─► M3 Core client + sync + web admin ─► M4 Catalog, metadata & capture ─► M5 IRC helper ─► M6 Polish & v1
                                                                                                          │
-Blood gates watched in parallel (review 2027-06-30) ─────────────────────────────────────────────────────┘ (post-v1 port)
+Blood v0.0.19 released; B1 core-port spike can start in parallel; production review 2027-06-30 ──┘ (post-v1 port)
 ```
 
 - **M1 and M2 can run in parallel** after M0. M2 depends only on `sanguine-core`/`sanguine-text`/`sanguine-reader` prototypes and Rune — not on the full server.
@@ -198,9 +198,11 @@ Blood gates watched in parallel (review 2027-06-30) ─────────�
 ## 9. Cross-cutting tracks
 
 ### 9.1 Blood watch (does not block any milestone)
-- Rust modules sit behind the contracts (doc 03 §3). No Blood code in runtime paths until gates G1–G7 pass (research 05; doc 03 §3.4).
-- Review dates: **2027-06-30** (no public compiler/source/Linux toolchain → drop Blood from server roadmap) and **2027-12-22** (SQLite/TLS/HTTP still undocumented or crypto unaudited → keep Blood to offline/core helpers at most).
-- If gates pass: B1 pure-core port spike (≤ 2 engineer-weeks) against `contracts/reading/` and ISBN/catalogue vectors; then B2/B3 sandboxed workers; B4 edge last. UI stays Rune/Rust.
+- Rust modules sit behind the contracts (doc 03 §3). **Blood v0.0.19 was released on 2026-12-22** (public compiler, std, 87 packages including `bsqlite`/`sql.sqlite`, `pkg/http`, `std.crypto.Argon2`, `pkg/zip`, `pkg/xml`, `pkg/pdf`, `pkg/ui`); see [research 07](../research/07-blood-v0.0.19-release.md). It is early pre-alpha: unaudited crypto/TLS, ownership-checker gaps, no back-compat before 1.0, private-CI non-reproducible archives.
+- **B1 pure-core port spike is unblocked now** (≤ 2 engineer-weeks; optionally after M1/M2 has real golden vectors): port interval/mask algebra + HLC and/or `epub_text_v1` normalization/manifest to Blood against `contracts/reading/`. No Blood in production runtime paths until production gates pass.
+- Optional **B1.5 server-slice spike**: `bsqlite`/`sql.sqlite` schema/FTS5 subset + `pkg/http` API + Argon2 behind Caddy, benchmarked against the Rust implementation; this is a spike branch, not production.
+- Production conditions before any port beyond spikes: audited or FFI-backed KDF, reverse-proxy TLS, ownership-checker/security track record, several stable 0.x releases, our schema/FTS5/ACID/WAL-reader benchmark passing, acceptable build provenance. Review dates: **2027-06-30** production-readiness review (if unmet, drop Blood from the production roadmap and keep it optional/experimental) and **2027-12-22** follow-up.
+- If production conditions pass: B2/B3 sandboxed workers, B4 edge last. UI stays Rune/Rust; a Blood `pkg/ui` Android/web port is a separate future spike.
 
 ### 9.2 Rune pin and UI verification track
 - Pin one Rune `dev` rev; record in `docs/versions.md`; bumps are dedicated commits with Android APK, Rune Web dual-GPU build, headless snapshot re-baseline and reading golden suite (doc 03 §3.5).
