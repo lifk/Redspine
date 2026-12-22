@@ -1,5 +1,7 @@
 # 07 — Blood v0.0.19 release assessment (live investigation)
 
+> **Post-decision note (owner, 2026-12-22):** the purpose of Sanguine is to test Blood, so **Blood is the first choice for the server, web admin and Android app**; whatever is missing gets built in Blood or ported from Rust/other languages. This note's recommendation to keep Rust + Rune as the production baseline is therefore superseded. Its release facts, probes and gate findings remain valid as the **production-hardening checklist** and gap inventory; the Rust/Rune stack becomes donor code and a gated fallback, not the baseline. See design docs 03/05/08, ADR-005/006/009/013/014/015/016.
+
 **Investigated:** 2026-12-22 (after the release appeared on GitHub).  
 **Scope:** what actually shipped in the first public Blood release, hands-on verification in `/tmp/opencode`, and what it changes for Sanguine's gated Blood port.  
 **Tags:** `[V]` verified from release artifacts/source or by running the compiler here · `[C]` vendor/README claim, not independently verified at scale · `[I]` inference/recommendation.  

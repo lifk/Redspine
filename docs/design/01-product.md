@@ -17,7 +17,7 @@ Two programs, one product:
 
 The server also ships a **minimal web admin** for bulk work that is miserable on a phone (merging duplicates, fixing metadata, reviewing imports, configuring acquisition). It is an admin console, not a second reader.
 
-**Reference implementation:** one Rust workspace. The server is Rust; the web admin and the Android app use **Rune** (anomalyco's Rust GPU UI framework) for their UI, with a thin Kotlin platform shell on Android for Rune's host and the few native services (barcode camera, share intents, PDF rasterization if needed). The Android book renderer is Rust/Rune-native, not Readium: v1 reads reflowable EPUB 2/3 (documented style subset) and rasterized PDF pages; fixed-layout EPUB and comics follow later. This keeps view, domain, sync, layout and reader logic in Rust for the easiest eventual Blood port.
+**Reference implementation: Blood-first.** Sanguine exists to test Blood, so the server, web admin, Android app, reader and shared packages are written in **Blood** (pinned initially to v0.0.19): `pkg/http` + `bsqlite`/`sql.sqlite` on the server, `pkg/ui` web for the admin, `pkg/ui`/`ui.android` + C23/Vulkan/JNI NDK host for Android, and a Blood-native reader. Whatever Blood lacks is **built in Blood or ported** from Rust/other languages; audited native libraries are wrapped via FFI only where necessary. Rust and Rune are donor/fallback only, not a runtime baseline (ADR-005/014/016). v1 reads reflowable EPUB 2/3 (documented style subset) and rasterized PDF pages; fixed-layout EPUB and comics follow later.
 
 ### The three claims v1 must make true
 
@@ -64,7 +64,7 @@ The owner: a technical, self-hosting reader with hundreds to low thousands of bo
 4. **Reading truth is evidence-based.** Positions are per device and may jump anywhere; evidence grows only from actual visibility and is hidden only by an explicit unread/reset mask. Skipping never fills gaps.
 5. **One writer, durable jobs, boring storage.** SQLite in WAL mode, content-addressed files, an in-process durable job queue. No message broker, no Redis, no Elasticsearch, no Kubernetes.
 6. **Acquisition is a module, not the product.** IRC search/download is off by default, user-configured, rate-limited and legally the owner's responsibility. Sanguine hosts no catalog of downloadable copyrighted works.
-7. **Blood-ready, not Blood-blocked.** The reference implementation is Rust, with Rune for UI; pure domain, text-model, sync and reader logic live in shared Rust crates that map naturally onto Blood's ownership/effects model. Contracts, schemas and conformance tests stay language-neutral. The product does not wait on a compiler that has not shipped; the path to Blood is explicit and gated (see [05-blood-readiness](../research/05-blood-readiness.md), [06-rune-platform](../research/06-rune-platform.md) and [server architecture](03-server-architecture.md)).
+7. **Blood first; gaps get built or ported.** Application logic, HTTP handling, storage, sync, reader, UI and acquisition are Blood. Missing pieces follow build in Blood → port from Rust/other → audited FFI only when necessary ([ADR-014](../decisions.md), [gap register](../gap-register.md)). Blood's pre-alpha crypto/TLS and ownership-checker gaps are handled with an explicit security boundary: reverse-proxy TLS, audited native KDF/egress TLS via FFI, no Blood TLS in production ([ADR-015](../decisions.md)). Contracts, schemas and golden fixtures keep every component comparable.
 
 ---
 
@@ -83,7 +83,7 @@ The owner: a technical, self-hosting reader with hundreds to low thousands of bo
 | Reading | Explicit reading state and finished, append-only read evidence and unread/reset masks, materialized read set, per-device positions, sessions, annotations (highlights, notes, bookmarks) with conflict copies, derived coverage/frontier/furthest/suggestion, stats. |
 | Sync | Personal op log: batched idempotent push, per-user sequence cursors, snapshots and compaction, HLC merge, log epoch; shared catalog change log; per-field LWW for annotations and state. |
 | Acquisition | Optional OpenBooks-style IRC search and DCC download helper process with durable queue, rate limits, quarantine, extraction and hand-off to ingest. Network/channel/bot/nick are user-configured; the module is off by default. Search UI exposed through API and Android. |
-| Administration | One-owner setup, device pairing, token management, provider keys, inbox, jobs, backup/restore. Web admin is a Rune Web (Wasm) console served same-origin by the server; no separate Node toolchain. |
+| Administration | One-owner setup, device pairing, token management, provider keys, inbox, jobs, backup/restore. Web admin is a **Blood Web** console (`pkg/ui` web wasm, fallback Blood server-rendered HTML) served same-origin by the server; no Node toolchain, no Rune baseline. |
 | API | Versioned JSON over HTTPS, file download with range/ETag, cover endpoints. OpenAPI document generated from the contract. |
 
 **Android reader**
@@ -91,7 +91,7 @@ The owner: a technical, self-hosting reader with hundreds to low thousands of bo
 | Area | v1 behaviour |
 |---|---|
 | Library | Search, filter (genre/tag/collection/format/ownership/status), sort, covers, book detail with editions/copies/files, continue-reading shelf. |
-| Reader | Rune-native UI. Reflowable EPUB 2/3 with a documented supported-style subset (paragraphs, headings, emphasis, lists, blockquotes, basic tables, images, links/footnotes; arbitrary CSS layout/JS ignored), paginated and scroll modes, themes, typography, margins, brightness, TOC, in-book search, bookmarks, highlights/notes. PDF: page-faithful rasterized pages with fit/zoom/pan, paginated/continuous, TOC, bookmarks and page-exact progress; PDF text search/highlights/notes/TTS are later. Fixed-layout EPUB, CBZ and CBR/comics are post-v1. |
+| Reader | Blood-native UI (`pkg/ui` Android). Reflowable EPUB 2/3 with a documented supported-style subset (paragraphs, headings, emphasis, lists, blockquotes, basic tables, images, links/footnotes; arbitrary CSS layout/JS ignored), paginated and scroll modes, themes, typography, margins, brightness, TOC, in-book search, bookmarks, highlights/notes. PDF: page-faithful rasterized pages with fit/zoom/pan, paginated/continuous, TOC, bookmarks and page-exact progress; PDF text search/highlights/notes/TTS are later. Fixed-layout EPUB, CBZ and CBR/comics are post-v1. |
 | Tracking | Visibility sampling with dwell → canonical text/page evidence; navigation positions; local read set; durable outbox; sync; read map; sessions; stats. |
 | Quick add | Continuous ISBN barcode scanning, offline queue, confirm/add-another-copy flow, manual ISBN entry. |
 | Import | Share/open-with ebook file, upload from device, pick from Downloads (SAF); progress and failure surfaced. |
@@ -180,18 +180,18 @@ Normative details, merge rules and worked examples are in [doc 04](04-reading-sy
 | SVR-10 | Acquisition module: OpenBooks-style IRC search, queued DCC download, rate limiting, safe extraction, staged import; user-configured and disabled until configured. No hardcoded upstream network, channel, bot or nick. |
 | SVR-11 | Durable job queue for enrichment, ingest processing, covers and acquisition with retries, backoff, cancellation and observable state. |
 | SVR-12 | Auth: owner setup, one-time pairing codes, hashed device tokens, revoke device; web admin uses an HttpOnly session cookie + CSRF token; all non-health endpoints require auth. |
-| SVR-13 | Rune Web admin covers inbox/import review, duplicate merge, metadata edit/lock, genre management, acquisition configuration and queue, device management, backup/jobs status. |
+| SVR-13 | Blood Web admin covers inbox/import review, duplicate merge, metadata edit/lock, genre management, acquisition configuration and queue, device management, backup/jobs status. |
 | SVR-14 | Backup produces a consistent SQLite snapshot + blob manifest; restore is documented and tested. |
 | SVR-15 | Import from a Calibre library or CSV/JSON as a migration path (read-only on the source; no Calibre DB writes). |
 
 | ID | Android requirement |
 |---|---|
 | AND-01 | Pair with server via URL + one-time code (QR or manual); store token in Keystore; support self-signed CA if the user installed it. |
-| AND-02 | Library browse/search/filter/sort and book detail work from an on-device SQLite mirror (Rust, same schema ideas as the server); downloaded assets are readable with no network. |
+| AND-02 | Library browse/search/filter/sort and book detail work from an on-device bsqlite mirror (Blood, same schema ideas as the server); downloaded assets are readable with no network. |
 | AND-03 | Open reflowable EPUB 2/3 (supported style subset) and PDF; fixed-layout EPUB/CBZ/CBR are post-v1 and fail with a clear "not supported yet" state. PDF v1 is page-faithful page rendering with fit/zoom/pan, TOC, bookmarks and page-exact progress; in-PDF search/highlights/notes/TTS are explicitly out. |
-| AND-04 | Reader (Rune UI): TOC, scrubber with read-coverage overlay, typography/theme/margins/brightness, paginated and scroll modes, bookmarks, highlights and notes (EPUB; PDF later), EPUB in-book search, notes list. |
-| AND-05 | Progress capture takes visible canonical ranges directly from the Rune-native reader layout (EPUB text offsets from `sanguine-reader`; PDF pages from the page viewport), qualifies units after dwell, emits zero evidence for jumps/reflow, keeps positions per device, and flushes to a durable outbox; no loss across process death beyond the last flush window. |
-| AND-06 | Quick add: continuous barcode scan (thin Kotlin ScanActivity bridge, CameraX + ZXing), lookup, add copy/new, offline queue, manual ISBN. |
+| AND-04 | Reader (Blood UI): TOC, scrubber with read-coverage overlay, typography/theme/margins/brightness, paginated and scroll modes, bookmarks, highlights and notes (EPUB; PDF later), EPUB in-book search, notes list. |
+| AND-05 | Progress capture takes visible canonical ranges directly from the Blood-native reader layout (EPUB text offsets from `sanguine-reader`; PDF pages from the page viewport), qualifies units after dwell, emits zero evidence for jumps/reflow, keeps positions per device, and flushes to a durable outbox; no loss across process death beyond the last flush window. |
+| AND-06 | Quick add: continuous barcode scan via a minimal Android platform bridge (C/JNI or vetted native decoder, Java only if an API has no NDK path), lookup, add copy/new, offline queue, manual ISBN. |
 | AND-07 | Import: share/open-with and SAF picker, chunked/resumable upload, visible progress, retry/cancel. |
 | AND-08 | Acquire screen: search, request, queue status, staged import approval. |
 | AND-09 | Stats: books finished, active time, pages for fixed-page assets, units/time for reflowable EPUB, sessions, per-book read map; all derived from synced evidence/sessions, never summing rendered pages across layouts. |
@@ -208,10 +208,10 @@ All are **[target]** until a benchmark exists; measured numbers replace them in 
 | Cold start | Ready ≤ 500 ms | Start to `/healthz` ready on D1. |
 | Ingest | 10 MB EPUB stored + hashed + parsed ≤ 1 s, excluding network metadata | Timer around pipeline stages. |
 | Metadata lookup | p95 ≤ 2.5 s with 3 providers, cached lookup ≤ 50 ms | Harness with recorded/replayed provider responses + live smoke test. |
-| Android cold start | Library first frame ≤ 800 ms on a mid-range device, cached data | Rune/Android timing instrumentation on reference device. |
-| Reader open | Previously opened local EPUB/PDF ready ≤ 1.5 s on a mid-range device | Rune/instrumented timing on reference device. |
+| Android cold start | Library first frame ≤ 800 ms on a mid-range device, cached data | Blood/Android timing instrumentation on reference device. |
+| Reader open | Previously opened local EPUB/PDF ready ≤ 1.5 s on a mid-range device | Blood/Android timing on reference device. |
 | Web admin first interactive | ≤ 2.5 s on a desktop over LAN with warm cache; cold Wasm load and bundle sizes reported | Browser performance trace on reference desktop; `docs/measurements/M2-rune-web.md`. |
-| Page interaction | No disk/network/database work on the Rune frame thread; jank < 1% over 5 min read on reference device | Rune frame timing + Perfetto on reference device. |
+| Page interaction | No disk/network/database work on the Blood UI frame thread; jank < 1% over 5 min read on reference device | Blood UI frame timing + Android profiling on reference device. |
 | Resilience | Kill app mid-read: ≤ 2 s of progress events lost; all previously flushed events survive | Fault-injection test. |
 | Scale | D1 = 5,000 works, 10,000 copies, 10,000 assets, 2,000,000 read-set intervals, 100k personal ops, 10 devices; D2 = 5× D1 for headroom | Generated fixtures, not assumptions. |
 
@@ -232,7 +232,7 @@ v1 is done when these pass on a real Android device against a real server:
 7. Add tags, a genre, and a collection on device A; device B sees them after sync; a manual metadata lock on the server survives a forced re-enrichment.
 8. Revoke device B; its next sync gets 401 and stops; device A is unaffected.
 9. Backup → wipe → restore reproduces catalog, files, coverage, annotations and job history (or documented job re-queue).
-10. Web admin (Rune Web, Wasm) loads in a supported desktop browser over HTTPS, logs in through the HttpOnly session + CSRF flow, completes import review and metadata edit, and survives reload/login expiry without exposing device tokens.
+10. Web admin (Blood Web, wasm) loads in a supported desktop browser over HTTPS, logs in through the HttpOnly session + CSRF flow, completes import review and metadata edit, and survives reload/login expiry without exposing device tokens.
 11. Every non-functional budget in §6.2 has either a passing measurement or an explicit "not yet met" note in `docs/measurements/`.
 
 ---
@@ -245,8 +245,8 @@ These do not block design; defaults are given so implementation can proceed, and
 |---|---|---|
 | Q1 | Final product/repo name and app ID | `Sanguine`, `dev.luis.sanguine` (placeholder; rename before release) |
 | Q2 | Single owner or household accounts in v1? | Data model supports many users; UI ships single-owner setup, additional users via admin later. |
-| Q3 | Web admin stack | Rune Web (Wasm) console served same-origin by the Rust server; no server-rendered templates, no Node toolchain, no web reader. |
-| Q4 | Reference implementation language while Blood matures | **Rust workspace, owner-directed 2026-12-22**: Rust server, Rune UI for web admin and Android app, thin Kotlin platform shell on Android; Blood port gated. |
+| Q3 | Web admin stack | Blood Web (`pkg/ui` web wasm) served same-origin by the Blood server; fallback Blood server-rendered HTML + minimal JS; no Rune/Node baseline, no web reader. |
+| Q4 | Reference implementation language | **Blood-first, owner-directed 2026-12-22**: Blood server, web admin, Android app and reader; gaps built/ported, audited FFI only where necessary; Rust/Rune donor/fallback only. |
 | Q5 | IRC downloads: always manual review? | Manual staged import by default; per-format auto-approve opt-in. |
 | Q6 | Formats in v1 | Reflowable EPUB 2/3 (documented style subset) + PDF. Fixed-layout EPUB, CBZ/CBR, MOBI/AZW3 show a clear "not supported yet/in v1" state and are post-v1. |
 | Q7 | Reading stats detail and retention | Sessions kept indefinitely (small); analytics computed locally/server-side; no telemetry leaves server. |

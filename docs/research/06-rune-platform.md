@@ -1,5 +1,7 @@
 # 06 — Rune platform assessment (for Rust reference implementation)
 
+> **Post-decision note (owner, 2026-12-22):** after the Blood v0.0.19 release the owner set **Blood-first** as the project rule (Sanguine exists to test Blood; missing pieces get built or ported). Rune is no longer the baseline UI: Blood `pkg/ui` (web and Android targets) is the first choice, and Rune/Rust become donor/fallback only. This note remains the evidence for Rune's capabilities and the fallback platform gaps; see design docs 03/05 and ADR-006/016.
+
 **Checked:** 2026-12-22 against the local checkout `/home/luis/Projects/rune` at commit `b81dcab121caf9adcac62bccc5574069273ea5e2` (dev, 2026-12-19) and upstream `github.com/anomalyco/rune` docs.  
 **Tags:** `[V]` verified from local source/docs · `[C]` vendor claim/README statement · `[I]` inference for Sanguine · `[R]` risk/unknown to spike.  
 **Why this note exists:** the owner directed that the server, web admin and Android app use **Rust**, with **Rune** as the UI framework, to make the reference implementation easier to port to Blood. This note records what Rune supports today so the revised design does not assume capabilities it lacks.

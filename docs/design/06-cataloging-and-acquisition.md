@@ -53,7 +53,7 @@ This document defines how books get into the library, how metadata is fetched an
 
 **Inbox path:** the server watches `$SANGUINE_HOME/inbox/` (debounced + periodic sweep); a file is considered only after its size and mtime are stable for one poll interval and it has no `.part`/`.tmp` suffix. Files are moved (same filesystem) or copied into ingestion, never deleted from inbox until analysis has durably stored the blob + staged import. Network shares/NFS are not recommended for the inbox; the docs warn (SQLite itself must live on local disk).
 
-**Analysis and staging pipeline:** all parsing lives in Rust (`sanguine-ingest` + `sanguine-text`); the same `sanguine-text` crate is used by `sanguine-reader` on Android, so ingest and app layout share one `epub_text_v1` implementation.
+**Analysis and staging pipeline:** all parsing lives in Blood (`ingest` + `text` + `xhtml` packages, `pkg/zip`, `pkg/pdf`); the same `text` package is used by `reader` on Android, so ingest and app layout share one `epub_text_v1` implementation.
 
 ```text
 receive bytes
@@ -64,7 +64,7 @@ receive bytes
        format-specific validation (EPUB container/OPF/spine; PDF parse; fixed-layout EPUB/CBZ/CBR rejected as unsupported in v1)
        DRM detection → drm_protected (reject, never remove)
        extract embedded metadata (EPUB OPF, PDF XMP/DocInfo)
-       build canonical coordinate model (doc 04 §2): epub_text_v1 manifest via sanguine-text / PDF page count
+       build canonical coordinate model (doc 04 §2): epub_text_v1 manifest via text/xhtml packages / PDF page count
        metadata lookup (embedded + providers, with timeouts)
        propose match candidates (existing work/edition) + proposed new work/edition
        auto-approve only if eligible; otherwise staged_import(needs_review)
@@ -188,7 +188,7 @@ Every provider/embedded value is stored as a `metadata_claim` (entity, field, JS
 
 ## 5. Metadata review and admin workflows
 
-- **Book detail (Rune Android app / Rune Web admin):** "Metadata sources" panel lists field → current value (source) → alternatives; buttons accept/lock; "Re-enrich" queues `metadata.enrich`; "Unlock" allows future proposals.
+- **Book detail (Blood Android app / Blood Web admin):** "Metadata sources" panel lists field → current value (source) → alternatives; buttons accept/lock; "Re-enrich" queues `metadata.enrich`; "Unlock" allows future proposals.
 - **Imports → Review:** cover, filename, format, size, hash, embedded metadata, proposed new work/edition and existing match candidates with reasons; editable fields; *Approve as new / Attach to existing / Reject*. Approving uses doc 07 §6.2; edits are saved as user claims and locks before the import is created.
 - **Duplicate Center (web admin):** groups by identifier, hash and fuzzy title/author candidates; side-by-side merge with keep choices; dismiss pair to avoid repeated suggestions.
 - **Jobs page:** enrichment, analysis, covers, backups, GC and acquisition with progress, retries, cancel, sanitized errors.

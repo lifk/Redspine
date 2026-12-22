@@ -2,7 +2,7 @@
 
 **Status:** working draft · 2026-12-22  
 **Depends on:** [02-domain-model](02-domain-model.md), [04-reading-sync](04-reading-sync.md), [06-cataloging-acquisition](06-cataloging-and-acquisition.md).  
-**Purpose:** this is the language-neutral boundary between server and clients. The Rust reference server, any Blood implementation, the Rune Web admin and the Android app are all written against it. A generated OpenAPI document must match it; when they differ, this document and the conformance tests decide, then the spec is regenerated.
+**Purpose:** this is the language-neutral boundary between server and clients. The Blood reference server, the Blood Web admin, the Blood Android app and any donor/port implementation are all written against it. A generated OpenAPI document must match it; when they differ, this document and the conformance tests decide, then the spec is regenerated.
 
 ---
 
@@ -14,7 +14,7 @@
 | Format | JSON (`application/json; charset=utf-8`) except binary uploads/downloads. Field names `snake_case`. Unknown response fields must be ignored by clients; unknown request fields are rejected with `422`. |
 | IDs | UUIDv7 strings. Server-generated unless stated (annotations, scan IDs and operation IDs are client-generated). |
 | Timestamps | UTC RFC 3339 with milliseconds (`2026-12-22T09:30:00.000Z`). Partial **dates** are strings `YYYY`, `YYYY-MM` or `YYYY-MM-DD`. |
-| Auth | Android: `Authorization: Bearer <device-token>` (256-bit random, shown once, hash stored server-side). Rune Web admin: HttpOnly `sanguine_admin` session cookie + in-memory CSRF token (`X-CSRF-Token` on unsafe methods). Unauthenticated: `/healthz`, `/auth/login`, `/auth/pair`, `/auth/web-login`, `/setup` (only while uninitialized), and static `/admin` assets. No device token is ever accepted from browser storage. |
+| Auth | Android: `Authorization: Bearer <device-token>` (256-bit random, shown once, hash stored server-side). Blood Web admin: HttpOnly `sanguine_admin` session cookie + in-memory CSRF token (`X-CSRF-Token` on unsafe methods). Unauthenticated: `/healthz`, `/auth/login`, `/auth/pair`, `/auth/web-login`, `/setup` (only while uninitialized), and static `/admin` assets. No device token is ever accepted from browser storage. |
 | Transport | HTTPS recommended via reverse proxy. Plain HTTP is allowed only with explicit `allow_insecure_http` server config; pairing payload marks it. No HSTS/CORS assumptions. |
 | Compression | Server compresses JSON and text with gzip or br when `Accept-Encoding` allows. Sync pull responses over 16 KiB must be compressed. |
 | Concurrency | Catalog REST edits use `If-Match: "<revision>"` (or `base_revision` in the body for scan convenience). Mismatch → `409 conflict` with current representation. Missing header on an update → `428 precondition_required`. Personal reading data is **not** edited with If-Match: all its writes go through `/sync/ops` and merge by the rules in doc 04. |
@@ -56,7 +56,7 @@
 `POST /api/v1/setup` is available only while no owner exists; afterwards it returns `409 already_initialized`.
 
 Request: `{ "username": "luis", "password": "...", "server_name": "library", "library_name": "Luis's library" }`  
-Response `201`: `{ "user": {id, username, role: "owner"}, "next": "login" }`. Password checked against a documented policy (length ≥ 12, no absurd composition rules); hashed with Argon2id with tuned parameters. The Rune Web admin's first-run screen calls this endpoint when `GET /api/v1/auth/me` reports `initialized: false`, then logs in through `/auth/web-login`. Setup closes permanently once the owner exists; set the server up before exposing it to untrusted networks.
+Response `201`: `{ "user": {id, username, role: "owner"}, "next": "login" }`. Password checked against a documented policy (length ≥ 12, no absurd composition rules); hashed with Argon2id (audited native FFI in production; `std.crypto.Argon2` layer for tests/dev) with tuned parameters. The Blood Web admin's first-run screen calls this endpoint when `GET /api/v1/auth/me` reports `initialized: false`, then logs in through `/auth/web-login`. Setup closes permanently once the owner exists; set the server up before exposing it to untrusted networks.
 
 ### 2.2 Device login (no browser needed)
 
@@ -85,19 +85,19 @@ The token is returned exactly once. Login failure is uniform (`invalid_credentia
 
 Pairing QR carries the certificate fingerprint when TLS is used; the app shows it during manual pairing and refuses a changed fingerprint without explicit confirmation.
 
-### 2.4 Web admin login (Rune Web)
+### 2.4 Web admin login (Blood Web)
 
 `POST /api/v1/auth/web-login`
 
 Request: `{ "username": "luis", "password": "..." }`  
 Response `200` with `Set-Cookie: sanguine_admin=<opaque>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200` and body `{ "user": { "id", "username", "role" }, "csrf_token": "...", "expires_at": "..." }`.
 
-- The session ID is a 256-bit random value stored hashed server-side; the cookie is HttpOnly (unreadable by wasm), Secure when served over HTTPS, SameSite=Strict. The CSRF token is returned in the body to the Rune Web app and kept only in wasm memory.
+- The session ID is a 256-bit random value stored hashed server-side; the cookie is HttpOnly (unreadable by wasm), Secure when served over HTTPS, SameSite=Strict. The CSRF token is returned in the body to the Blood Web app and kept only in wasm/app memory.
 - Every unsafe request (`POST`/`PATCH`/`PUT`/`DELETE`) authenticated by the cookie must include `X-CSRF-Token: <csrf_token>`; missing/mismatched token → `403 csrf_failed`. Requests with `Authorization: Bearer` are device requests and ignore cookies.
 - `GET /api/v1/auth/me` with a cookie returns `{ "user", "auth": "web_session", "expires_at" }` (with a Bearer token it returns the device shape above).
 - `POST /api/v1/auth/web-logout` revokes the session and clears the cookie (`204`). Logout is CSRF-protected as an unsafe request.
 - Max session lifetime 12 h [target]; login is rate-limited; a new login rotates the session ID. Sessions are listed/revoked in admin device/session management.
-- The Rune Web bundle is static and same-origin, so no CORS is required. `/admin` never receives device tokens; opening the admin in a browser logs in separately.
+- The Blood Web bundle is static and same-origin, so no CORS is required. `/admin` never receives device tokens; opening the admin in a browser logs in separately.
 
 ---
 
@@ -301,11 +301,11 @@ Security and etiquette limits are enforced server-side, not just in the UI: comm
 | `GET /api/v1/jobs/{id}` | Job detail with progress and sanitized errors. |
 | `POST /api/v1/jobs/{id}/retry`, `.../cancel` | Manual control; retry resets attempts for the same logical job. |
 | `GET /api/v1/healthz` | Unauthenticated liveness: `{ "status": "ok", "version": "..." }`. No library data. |
-| `GET /admin` | Rune Web admin static app (not under `/api/v1`). Missing/invalid session redirects to the app's login screen; no library data is embedded in the HTML/JS bundle. |
+| `GET /admin` | Blood Web admin static app (not under `/api/v1`): `pkg/ui` web wasm + JS host, or the server-rendered HTML fallback. The client checks session state through `/api/v1/auth/me` and shows its login screen; no library data is embedded in the HTML/JS bundle. |
 | `GET /api/v1/admin/status` | Authenticated readiness: DB integrity, disk free, blob count, queue depth, provider status, last backup time. |
 | `GET /api/v1/admin/export` | Export catalog + user data as JSON Lines/CSV bundle (not blobs) for portability. |
 | `GET /api/v1/admin/backup` info + `POST /api/v1/admin/backup` | Trigger a consistent backup; docs 03 defines on-disk layout. |
-| Web admin | Static Rune Web (Wasm, WebGPU + WebGL2 dual build) bundle served at `/admin`: `index.html`, loader JS, hashed `.wasm`/snippets, unsupported-browser fallback page, strict CSP (`script-src 'self' 'wasm-unsafe-eval'`). Not part of `/api/v1`; authenticates to `/api/v1` with the session cookie + CSRF token (§2.4). |
+| Web admin | Static Blood Web bundle served at `/admin`: `index.html`, JS host, hashed `.wasm`/assets, unsupported-browser fallback page, strict CSP (`script-src 'self' 'wasm-unsafe-eval'` as required by the wasm host; no remote scripts). Fallback is Blood server-rendered HTML + minimal JS with the same session cookie + CSRF flow (§2.4). Not part of `/api/v1`. |
 
 ---
 

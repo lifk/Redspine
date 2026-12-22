@@ -1,210 +1,203 @@
-# 05 — Android app (Sanguine Reader: Rust + Rune)
+# 05 — Android app (Sanguine Reader: Blood + Blood UI)
 
 **Status:** working draft · 2026-12-22  
-**Depends on:** [01-product](01-product.md), [04-reading-sync](04-reading-sync.md), [07-api-contract](07-api-contract.md).  
-**Research input:** [06-rune-platform](../research/06-rune-platform.md) (chosen UI stack), [02-android-readers](../research/02-android-readers.md) (reader UX/feature evidence; Readium is no longer the chosen engine), [04-sync-and-progress](../research/04-sync-and-progress.md).
+**Depends on:** [01-product](01-product.md), [04-reading-sync](04-reading-sync.md), [07-api-contract](07-api-contract.md), [03-server-architecture](03-server-architecture.md).  
+**Research input:** [07-blood-v0.0.19-release](../research/07-blood-v0.0.19-release.md), [06-rune-platform](../research/06-rune-platform.md) (fallback/donor only), [02-android-readers](../research/02-android-readers.md) (reader UX evidence), [04-sync-and-progress](../research/04-sync-and-progress.md).
 
 ---
 
 ## 1. Role and shape
 
-Sanguine Reader is a native **Rust + Rune** Android app: the offline library, the scanning/import front end and a Rune-native EPUB/PDF reader. The UI is Rune views written in Rust; Android-specific services live in a thin Kotlin shell around Rune's stock host. The app talks only to the Sanguine server's `/api/v1`.
+Sanguine Reader is a **Blood-written Android app** using Blood's own UI stack (`pkg/ui` + `pkg/ui.android` + the C23/Vulkan/JNI NDK host). The server, shared core, reader, sync and app UI are all Blood. Rust/Rune are donor code for missing pieces and a gated fallback UI option only (ADR-006/014/016), not part of the baseline.
 
-| Choice | Decision | Why |
+| Choice | Decision | Why / caveat |
 |---|---|---|
-| Language / UI | **Rust** workspace crate `sanguine-android` (cdylib) + **Rune** (pinned `dev` rev), `rune-kit` components, shared `sanguine-ui` | Owner-directed Rust + Rune stack; one UI framework for app and web admin; Rust core/reader shared with server; closest path to Blood for logic. |
-| Android host | Rune's Kotlin host (`RuneActivity`/`RuneView`, `SurfaceView` + JNI) + a small `android/` extension (`ScanActivity`, `IntentBridge`, optional `PdfRendererBridge`) | Rune has no camera, ebook share-intent or PDF rasterizer APIs today (research 06 §2); all UI and app logic stays in Rust/Rune. |
-| Reader engine | **Rune-native `sanguine-reader`**: reflowable EPUB 2/3 (documented style subset) + rasterized PDF pages | No Readium/WebView under Rune (Android `native_view` is not supported); owning layout gives exact canonical ranges for truthful progress (doc 04 §2.2). |
-| Min SDK / target | minSdk **26**; compile/target SDK pinned at M2 (Rune examples use targetSdk 35 on 2026-12-19) | Matches Rune's Android example host; modern notification/credentials APIs. |
-| Local data | `rusqlite` (bundled SQLite) mirror + Rune `Credentials` (Android Keystore) for the device token + app-private files | Same SQL philosophy as the server; persistent offline mirror/outbox; token never in plain prefs. |
-| Network | Rust `reqwest` + `rustls` (no OpenSSL) with resumable downloads/uploads | Shared API DTOs; Android-friendly TLS; offline-first. |
-| Background work | Off-thread Rust tasks (`rune::Latest`/`task`) while the process lives; resumable on return; no WorkManager in v1 | Rune's Android host has no background scheduler API; correctness does not depend on syncing while the app is closed. A thin Kotlin scheduler bridge is a later option. |
-| Barcode scanner | Thin Kotlin `ScanActivity` (CameraX + ZXing core, no Play Services) launched from Rune; results via JNI to Rust | Rune has no camera API; keeps the scanner tiny and the queue/review UI in Rune. |
-| PDF rasterizer | `PageRasterizer` trait: primary candidate Rust PDFium (`pdfium-render`); fallback thin Kotlin `PdfRenderer` bridge | Spike S3 chooses by corpus, memory, packaging and build simplicity; sync/paging logic stays in Rust either way. |
-| Blood | UI stays Rust + Rune; shared pure crates (`sanguine-core`, `sanguine-text`, range/HLC/sync rules) are the Blood-portable layer | Blood has no public Android/UI target; Rune UI is not ported. |
+| Language / UI | **Blood v0.0.19** (pinned) + **`pkg/ui`** retained GPU UI + **`ui.android`** surface driver + C23/Vulkan/JNI `NativeActivity` host | Project purpose is testing Blood; Blood's own UI now targets Android (research 07). Host is manually compiled with the NDK and packaging is a spike (S4). |
+| Android host | `pkg/ui/android/host/*.c` (native_activity, Vulkan renderer, JNI text, text atlas, bootstrap) + Blood `cdylib` entry | Zero-Java `NativeActivity`/`hasCode=false` path exists; Android target/NDK discovery exists in the compiler. Build/sign/install is not turnkey yet. |
+| Reader engine | **`sanguine-reader`** Blood package: reflowable EPUB 2/3 subset + rasterized PDF pages | No Readium/WebView; Blood has no book engine. Owning layout gives exact canonical ranges for truthful progress (doc 04 §2.2). |
+| EPUB parsing | `pkg/zip` + `pkg/xml` (tokens) + **`sanguine-xhtml`** parser/CSS subset (Blood; port/build) | XHTML tree building/CSS is a registered gap (G-XHTML); spike S1. |
+| PDF | `pkg/pdf` for page count/structure + **`PageRasterizer`** (PDFium via FFI, or platform `PdfRenderer` via JNI) | No Blood PDF rasterizer; S3 chooses the backend. |
+| Local data | **`bsqlite` + `sql` + `sql.sqlite`** file DB in app-private storage; `std.SecureMap` where needed | Same pure-Blood SQL engine as server; SQL subset limits; `synchronous=FULL`, FK ON, explicit clock. |
+| Networking | `pkg/http` client + **native TLS egress layer via FFI** (BoringSSL/OpenSSL; Android system/user CA store) | `pkg/http/tls` is unaudited Blood TLS; production uses native TLS. Resumable downloads/uploads; no Rust/reqwest. |
+| Token storage | Android Keystore through a thin JNI/Java shim or FFI-backed credential helper | No Blood Keystore API; platform shell gap; never plain prefs. |
+| Background work | `std.tasks` while the process lives; resumable uploads/sync on return; no background scheduler in v1 | Android host has no WorkManager/scheduler bridge; a minimal platform service is a later gap/port. |
+| Scanner | Blood scan queue/review UI + thin Android camera/barcode platform bridge (NDK Camera2/JNI or vetted native decoder; Java only if an API has no NDK path) | No Blood camera/barcode package; keep the bridge minimal and tracked in gap register. |
+| Blood UI text | `pkg/ui` text shaping/measurement/rendering; extend/port Rune/other text-layout ideas into `packages/reader` if public UI text primitives are insufficient | S1/S2 validate long-form text layout, pagination, selection and highlights. |
+| Fallback | If S4 (or S1) proves Blood's Android/web UI cannot meet the bar, an explicit owner decision may keep Blood for server/core/reader and use **Rune** only for the UI shell (ADR-016) | No silent fallback; donor/fallback only. |
 
-**Placeholders:** package `dev.luis.sanguine`, Rune rev, exact crate versions and targetSdk are fixed in M2 and recorded in `docs/versions.md`.
+**Placeholders:** package `dev.luis.sanguine`, pinned Blood version, Android target SDK/NDK versions are fixed in M0/M1 and recorded in `docs/versions.md`.
 
 ---
 
-## 2. Crates touching the app
+## 2. Packages touching the app
 
-| Crate / folder | Responsibility | Notes |
+| Blood package / folder | Responsibility | Notes |
 |---|---|---|
-| `sanguine-core` | Domain types, UUIDv7 helpers, HLC, interval/mask algebra, coverage/frontier math, ReaderLocator, tracking controller state machine | Pure Rust; no I/O; unit + property tests; native and wasm |
-| `sanguine-text` | `epub_text_v1` parse/normalize/manifest/hash | Shared with server ingest and `sanguine-reader`; the manifest is verified on device before tracking |
-| `sanguine-api` | DTOs, error codes, sync op types, auth payloads, client traits | Shared by server, Android client, web admin |
-| `sanguine-reader` | EPUB container/OPF/XHTML/CSS subset parser, flow tree, layout/pagination with Rune text, page index, selection hit-testing/highlight geometry, PDF page model, `PageRasterizer` trait, chapter/page caches | Engine is Rune-native; no webview; pure parts testable headlessly |
-| `sanguine-ui` | Shared Rune theme, tokens, formatting, book card, progress strip, form controls, sheets, dialogs, empty/error states | Shared with `sanguine-web` admin; `rune-kit` components where suitable |
-| `sanguine-android` | Rune app entry (`rune::android_main!`), navigation/state, library/detail/reader/scan/import/acquire/stats/settings views, app SQLite mirror, sync engine, API client, platform bridge declarations | cdylib + rlib; only crate with Android entry point |
-| `android/` | Thin Kotlin host based on Rune's `RuneActivity`/`RuneView` + `ScanActivity`, `IntentBridge`, optional `PdfRendererBridge`; manifest/resources/icons | No app screens in Kotlin; reviewed on every Rune bump |
+| `core` | Domain types, UUIDv7 helpers, HLC, interval/mask algebra, coverage/frontier math, ReaderLocator, tracking state machine | Pure Blood, `caps: []`, property tests, native + wasm |
+| `text` | `epub_text_v1` normalization/manifest/hash | Shared server ingest + reader; manifest verified on device before tracking |
+| `api` | DTOs, error codes, sync op types, auth payloads, client contracts | Shared server, app, web admin |
+| `xhtml` | Tolerant XHTML + CSS-subset parser → flow tree with canonical ranges | Built/ported in Blood; gap G-XHTML; fuzz/corpus tests |
+| `reader` | EPUB layout/pagination with Blood UI text primitives, page index, selection/hit-testing/highlight geometry, PDF page model, `PageRasterizer` trait, bounded caches | No webview; pure parts testable headlessly with `pkg/ui` headless hosts |
+| `ui` | Shared Blood UI theme, tokens, formatting, book card, progress strip, forms, sheets, dialogs, empty/error states | Shared with `web` admin; `ui.kit` where suitable |
+| `android` | `ui.android` entry (cdylib), navigation/state, library/detail/reader/scan/import/acquire/stats/settings views, local bsqlite mirror, sync engine, API client, platform bridge declarations | Blood-only app logic; Android entry crate |
+| `ffi` | Native boundaries: TLS egress, KDF/token helpers, PDFium wrapper, Android platform bridges | Only package allowed FFI with root grants; gap register + ABI tests |
+| `android/` (non-Blood host) | C23/Vulkan/JNI host from `pkg/ui/android/host`, APK manifest/resources, minimal JNI shims for OS APIs lacking an NDK path | No app screens in Java/Kotlin; each shim tracked as a gap |
 
-**Dependency rule:** `sanguine-reader` and `sanguine-core` do not depend on server crates; `sanguine-ui` does not touch SQLite/network; UI code never performs file/DB/network I/O on the frame thread.
+**Dependency rule:** `core`, `text`, `xhtml` are pure; `reader` and `ui` do not touch SQL/sockets; UI never does file/DB/network I/O on the frame/UI thread; results land via `ui.inbox`/`Cmd`s/tasks.
 
 ---
 
 ## 3. Local storage and offline model
 
-### 3.1 SQLite mirror (`rusqlite`, bundled)
+### 3.1 Local bsqlite mirror
 
-The app keeps a local SQLite database (WAL) with the same entity shapes as the server where practical, plus local-only tables:
+- Local SQLite file (`app files/sanguine.db`) via `sql.sqlite.Open` with WAL, **`synchronous=FULL`** on the writer, `foreign_keys=ON`, `busy_ms=5000`, `readers=0` or 1 (phone is single-writer/single-reader mostly), `scratch` in app cache, explicit wall clock.
+- Tables mirror server shapes where practical: `works`, `editions`, `copies`, `assets` (coord fields + manifest), `contributors`/credits, `series`, `identifiers`, `genres`/`work_genres`, `tags`/`work_tags`, `collections`/`collection_items`, image refs, `work_card` projections; personal: `reading_state`, `reading_position` (all known devices), `asset_progress`, `read_interval`, `annotations` (+ conflict copies), `reading_sessions`; sync: `pending_ops`, `sync_meta` (`device_id`, `ops_cursor`, `catalog_cursor`, `min_retained_seq`, `genres_revision`, `log_epoch`, timestamps, `needs_snapshot`), `pending_scans`, `local_uploads`; local-only: UI state, reader prefs, layout cache (bounded), download queue.
+- **Apply rules:** snapshot/ops/catalog page each apply in one bsqlite transaction, cursor advances in the same transaction. Snapshot install replaces server-mirror tables then reapplies pending outbox ops to the local view (outbox never cleared by snapshot). Pulled ops apply merge semantics locally (evidence union, HLC mask comparison, per-field LWW, session UUID dedupe, collection registers); catalog upserts replace by `revision`, deletes remove rows. Local derived read state must equal the server's computation after a completed sync; otherwise a bug with redacted diagnostic export.
+- **Migrations:** numbered SQL migrations embedded in `store`/`android` packages, applied in a transaction; fixture DB migration tests + bsqlite ACID harness on desktop; never discard pending ops/scans without exporting first.
+- **SQL subset:** avoid recursive CTE, RIGHT/FULL/NATURAL joins, GLOB/REGEXP/MATCH, custom collations, other virtual tables, UTF-16, general correlated subqueries, virtual columns. Local search uses FTS5 external-content `unicode61` + Blood-side ranking (G-FTS-RANK), with simple `LIKE`/identifier-index fallback for ISBN/short queries.
 
-- Shared catalog mirror: `works`, `editions`, `copies`, `assets` (with coord fields + manifest), `contributors`/credits, `series`, `identifiers`, `genres` + `work_genres`, `tags` + `work_tags`, `collections` + `collection_items`, image references. Denormalized `work_card` projections and cached detail JSON keep list/detail queries cheap.
-- Personal mirror: `reading_state`, `reading_position` (all known devices, including this one), `asset_progress`, `read_interval` (materialized read set from applied server state), `annotations` (+ conflict copies), `reading_sessions`.
-- Sync: `pending_ops(op_id PK, type, asset_id?, collection_id?, annotation_id?, session_id?, hlc, base_seq, payload_json, created_at, attempts, state, last_error)`, `sync_meta(device_id, ops_cursor, catalog_cursor, min_retained_seq, genres_revision, log_epoch, last_push_at, last_pull_at, needs_snapshot)`, `pending_scans(scan_id PK, isbn, scanned_at, state, result_json)`, `local_uploads(upload_id, asset info, offset, total, sha256, state)`, `provider-free notes`.
-- Local-only: `ui_state` (library filters/sort, reader settings, download state), `chapter_layout_cache` (optional derived cache keyed by asset hash + style hash + viewport; bounded by bytes/entries), `download_queue`.
+### 3.2 Files and caches
 
-**Apply rules:** snapshot, ops page and catalog page each apply in one SQLite transaction; cursors advance in the same transaction. Snapshot install replaces server-mirror tables and then reapplies still-pending outbox ops to the local view (outbox never cleared by snapshot). Pulled personal ops apply merge semantics locally (evidence union, HLC mask comparison, per-field LWW, session UUID dedupe, collection registers); catalog upserts replace by `revision`, deletes remove rows. If local derived read state disagrees with the server's recomputation after a completed sync, that is a bug; Settings exports a redacted diagnostic.
-
-**Migrations:** numbered SQL migrations embedded in the binary, applied at startup in a transaction; migration tests on fixture DBs. Because the mirror is rebuildable, a migration failure may trigger a local snapshot rebuild with user consent, but never discards pending ops/pending scans without exporting them first.
-
-**Local search:** SQLite FTS5 over cached title/authors/series/tags/identifiers (or `LIKE` fallback for short/ISBN queries if FTS5 proves noisy). Offline results are marked local; online refresh can replace them.
-
-### 3.2 Files
-
-- Downloaded assets live in app-private storage `files/library/<asset_id>/<safe_filename>`; write to `.part`, hash while downloading, verify SHA-256/size, atomic rename. Mismatch deletes the part and retries once from zero; second failure is surfaced.
-- Resumable downloads use `HEAD` ETag + `Range`; if ETag changes (new asset), restart.
-- Covers use Rune's image pipeline with a bounded memory/disk cache (target ~150 MiB [target]); metadata remains usable without covers. Chapter layout caches and decoded image caches are bounded by bytes and entries; evict on memory pressure/background.
-- Removing a download deletes only the local file; reading state/annotations stay. No automatic eviction in v1; Settings shows per-book and total storage.
-- Shared/opened imports are copied to app cache with their fd, hashed, then uploaded; cache copies are deleted after completion.
+- Downloaded assets: app-private `files/library/<asset_id>/<safe_filename>`; write `.part`, hash while downloading (SHA-256), verify size/hash, atomic rename. Mismatch deletes part and retries once; second failure surfaced.
+- Resumable downloads via `HEAD` ETag + `Range` (Blood `pkg/http` handler support built as needed); ETag change restarts.
+- Covers/images decoded through `pkg/image` (PNG/JPEG/GIF/WebP/BMP/QOI/PPM) with pixel/byte caps and a bounded cache; layout/chapter caches bounded by bytes/entries; evict on memory pressure/background (platform callback).
+- Removing a download deletes only local file; progress/annotations remain. No automatic eviction in v1; Settings shows storage.
+- Shared/opened imports are copied to app cache via the platform bridge, hashed, uploaded; cache copies removed after completion.
 
 ### 3.3 Snapshot and delta
 
-1. **Pair/login** → `GET /sync/snapshot` (compressed) → install catalog + personal baseline in one transaction; store `ops_cursor`, `catalog_cursor`, `min_retained_seq`, `log_epoch`; then start pulls. The library renders from the local mirror immediately after install.
-2. **Reconcile:** push outbox (≤ 500 ops / 1 MiB per batch) → pull `GET /sync/ops?after=<ops_cursor>` until caught up → pull `GET /sync/catalog?after=<catalog_cursor>` until caught up; if `genres_revision` changed, fetch `GET /genres`. Each page transactionally advances its cursor.
-3. **Recovery:** `410 cursor_expired` (pull) or `409 epoch_mismatch` (push) → snapshot (keep outbox/pending scans), reapply outbox optimistically, push again, continue. Network failure leaves the outbox for later.
-4. **Optimistic writes:** every reading action updates local state + appends to `pending_ops` in one transaction; the reader turns pages without waiting for the network. Echoed or pulled copies of our ops are idempotent (union/LWW/UUIDs).
+1. **Pair/login** → `GET /sync/snapshot` (compressed by server/proxy) → install catalog + personal baseline in one transaction; store `ops_cursor`, `catalog_cursor`, `min_retained_seq`, `log_epoch`; then start pulls.
+2. **Reconcile:** push outbox (≤500 ops / ≤1 MiB per batch) → pull `GET /sync/ops?after=<ops_cursor>` until caught up → pull `GET /sync/catalog?after=<catalog_cursor>` until caught up; fetch `GET /genres` when `genres_revision` changes. Each page transactionally advances its cursor.
+3. **Recovery:** `410 cursor_expired` on pull or `409 epoch_mismatch` on push → snapshot (keep outbox/pending scans), reapply outbox locally, push again, continue.
+4. **Optimistic writes:** local reading action updates local state + appends `pending_ops` in one transaction; UI never waits for network. Echoed/pulled copies are idempotent (union/LWW/UUIDs).
 
-All file, DB and network work runs off the Rune frame thread; results land as state through `Latest`/task callbacks. UI reads only in-memory state.
+All file, DB, and network work runs on worker tasks (not the UI frame); results land as state/messages via `ui.inbox`/`Cmds`/channels.
 
 ---
 
 ## 4. Sync engine
 
-- **Triggers:** app foreground/resume, connectivity regained (Rune `on_network_change`/`network_status`, requires `ACCESS_NETWORK_STATE`), after personal mutations with a short debounce (≈2 s [target] while active), reader leaving a page/flushing, and manual "Sync now". Background sync while the app is closed is **not** in v1 (no WorkManager in Rune's host); sync runs on next open/resume, and uploads/downloads resume from recorded offsets. This is honest for a personal reader; an optional Kotlin scheduler bridge can be added later.
-- **Order:** push outbox → pull personal ops → pull catalog. Reading data is pushed even if pull fails. Snapshot only when there is no cursor, or on 410/epoch mismatch.
-- **Outbox:** `pending_ops` carries the doc 04 §6.2 op types exactly (`position.update`, `read.evidence`, `read.mask`, `annotation.create|patch|delete`, `reading_state.patch`, `collection.upsert|delete|item.set`, `session.record`). `op_id` is assigned at enqueue; payloads are immutable after that.
-- **Coalescing:** only qualified evidence ranges are coalesced in memory before enqueueing: adjacent/overlapping `read.evidence` ranges with the same asset/source/session merge (cap ~200 ranges/op); gaps never bridge. A 40-page silent session becomes one evidence op per flush window, not 40. Other ops are never coalesced.
-- **Flush points:** qualified page evidence is flushed on leaving the page, pause/background, and at least every 2 s while qualified evidence is pending (doc 04 §4.2). Positions (`position.update`) are sent when navigation settles. Annotation and reading-state edits enqueue after their local transaction commits.
-- **Retries/clock:** network/5xx/429 → backoff + `Retry-After` (retry on next sync trigger or timer while active); 401 → stop, mark needs re-pair, keep outbox; `409 epoch_mismatch` → snapshot + re-push; `413 batch_too_large` → split; retryable `clock_out_of_range` → reset HLC physical from `server_time`, regenerate HLCs for unsent ops; permanent per-op rejection → dead-letter with diagnostic and non-blocking notice. `accepted` and `duplicates` clear the outbox row. Advance HLC on every `server_hlc`; capture local timezone offsets for sessions.
-- **Sessions:** each reader-active period creates a UUID; `active_ms` accrues only while reader content is visible and foreground; emit `session.record` at end or every 10 minutes as a fresh chunk UUID. Server flags impossible durations rather than dropping them (doc 04 §5.5).
-- **Diagnostics:** Settings → Sync shows `log_epoch`, cursors, `min_retained_seq`, pending/dead-letter counts, last push/pull, clock-skew estimate, download status, and a redacted export. Same engine is tested headlessly in Rust against a mock server and on device.
+- **Triggers:** app foreground/resume, connectivity regained (Android connectivity callback via host bridge), after personal mutations with short debounce (~2 s [target] while active), reader page flush, manual Sync now. Background sync while the app is closed is not v1; sync resumes on next open, uploads/downloads resume from recorded offsets; a minimal platform scheduler is a later gap.
+- **Order:** push outbox → pull personal ops → pull catalog. Reading data is pushed even if pull fails. Snapshot only when no cursor or on 410/epoch mismatch.
+- **Outbox:** doc 04 §6.2 op types (`position.update`, `read.evidence`, `read.mask`, `annotation.create|patch|delete`, `reading_state.patch`, `collection.upsert|delete|item.set`, `session.record`); `op_id` assigned at enqueue, payload immutable.
+- **Coalescing:** only qualified evidence ranges are coalesced in memory before enqueueing: adjacent/overlapping `read.evidence` ranges with the same asset/source/session merge (cap ~200 ranges/op); gaps never bridge. Other ops never coalesced.
+- **Flush points:** qualified page evidence flushed on leaving the page, pause/background, and at least every 2 s while pending; positions sent when navigation settles; annotation/reading-state edits enqueue after local commit.
+- **Retries/clock:** network/5xx/429 → backoff + `Retry-After` (retry on next trigger/timer while active); 401 → stop, mark needs re-pair, keep outbox; `409 epoch_mismatch` → snapshot + re-push; `413 batch_too_large` → split; retryable `clock_out_of_range` → reset HLC physical from `server_time`, regenerate HLCs for unsent ops; permanent per-op rejection → dead-letter + diagnostic + non-blocking notice. `accepted`/`duplicates` clear the outbox row. Advance HLC on every `server_hlc`; capture local timezone offsets for sessions.
+- **Sessions:** UUID per reader-active period; `active_ms` accrues only while reader content is visible and foreground; emit `session.record` at end or every 10 minutes as a fresh chunk UUID; server flags impossible durations (doc 04 §5.5).
+- **Diagnostics:** Settings → Sync shows `log_epoch`, cursors, `min_retained_seq`, pending/dead-letter counts, last push/pull, clock-skew estimate, download status, redacted export.
 
 ---
 
-## 5. Rune UI: navigation and screens
+## 5. UI: Blood `pkg/ui` on Android
 
-The app is a Rune application (`App::new(AppSpec...)` + `rune::android_main!`). State is one `AppState` (plus per-screen substates and pure selectors/regions to limit rebuilds); navigation is an enum stack with the Android Back button routed by Rune as Escape (close sheets/pages first). Large lists use `virtual_rows`; static subtrees use `memo`; expensive computations are cached with `Selector`/`Tracked`. Theme tokens and components come from `sanguine-ui`; dark/light follow the system with an in-app override. Layout respects `Cx::safe_area()`, keyboard insets and foldable display features exposed by Rune.
-
-Bottom destinations: **Library**, **Acquire**, **Stats**, **Settings**; a primary **+** action on Library opens the Add sheet (Scan ISBN, Import file, Add manually, Search & acquire). Reader is a full-screen page outside the bottom bar.
-
-- **Library (home):** top bar with sync/offline indicator and search field; filter chips/sheet (genre tree with descendant semantics, tags, collection, format, ownership, reading status, downloaded); sort; grid/list; "Continue reading" row showing cover, title, covered-fraction strip and resume point (with device/format if from another device); all books with cover, title, authors, physical/ebook/format badges and a two-tone read strip where gaps stay visible. Long-press quick actions. Empty state offers Scan ISBN / Import file.
-- **Search:** local SQLite FTS results instantly; online/server refresh when available; ISBN typed goes to the identifier index; selecting a result opens detail.
-- **Book detail:** cover header, title/subtitle/authors, status control + rating, progress panel (covered percent, resume point, furthest read, read map, "Mark as finished" with confirmation when coverage is low), primary Continue/Read (downloads first if needed), overflow (edit metadata, add copy/format, add to collection, download/remove, delete), and sections: About, Copies (physical copies with location/condition/loan/ownership; digital copies with assets/formats/sizes), Genres & tags, Highlights & notes (grouped, jump to canonical range), Metadata sources (claims/conflicts, accept suggestion, lock/unlock).
-- **Add hub / Scan:** §7. **Imports:** uploads and server staged imports with state (Uploading, Analyzing, Needs review, Duplicate, Approved, Rejected, Failed); review screen shows embedded metadata, match candidates, proposed new work/edition, editable fields, approve/reject.
-- **Acquire:** query and results (title, author, format, size, filename), request, queue state including waiting-remote, completed downloads linking to imports; disabled-module banner with link to web admin; no IRC config in the app in v1.
-- **Stats:** books finished, active time, fixed-page pages read, canonical units/time for reflowable EPUB, sessions, per-book read map, calendar heatmap; units are labelled honestly and never mix rendered EPUB pages with PDF pages.
-- **Settings:** server URL/account/device, pairing, sync now + diagnostics, downloads/storage, reader defaults (theme, font, margins, dwell threshold in an advanced section), import preferences, theme, about/version, sign out/revoke this device.
-
-**Accessibility:** use Rune roles/labels/checked/focusable state on every custom control; reader controls have accessible names and custom actions (next/previous page); progress strips carry textual descriptions; contrast checked for all themes; test TalkBack and large font/display settings on device with a written script (open → TOC → next page → select → highlight → notes → scan → import). Rune provides an Android `AccessibilityNodeProvider` and focus handling, but custom reader content must be validated, not assumed.
+- The app is a `pkg/ui` application (`ui.App<Msg>`/`Window`/`ui.Scene` + `ui.android.Surface` via `AndroidApp.h` ABI; no Java/Kotlin UI screens). State lives in one app model with pure selectors/memos; `ui.VList`/virtual rows for long lists; theme tokens/components from `packages/ui` shared with web admin.
+- **Layout/shell:** edge-to-edge, safe area/insets, soft keyboard inset (host toggles keyboard), scroll/fling/touch from `ui` input events; Android Back mapped to closing sheets/pages first; configuration/rotation and background/resume handled by the C23 `ANativeActivity` host (state/snapshot round-trip). Exact lifecycle/insets/IME behavior is validated in S4.
+- **Screens:**
+  - **Library (home):** top bar with sync/offline indicator + search; filter chips/sheet (genre tree descendants, tags, collection, format, ownership, reading status, downloaded); sort; grid/list; "Continue reading" row (cover, title, covered-fraction strip, resume point with device/format if remote); all books with cover/title/authors/ownership/format badges + two-tone read strip; long-press quick actions; empty state offers Scan ISBN / Import file.
+  - **Search:** local bsqlite FTS5 + Blood ranking, instantly; server refresh when online; ISBN identifiers direct; result opens detail.
+  - **Book detail:** cover header, title/subtitle/authors, status + rating, progress panel (covered %, resume point, furthest read, read map, "Mark as finished" confirmation when coverage low), primary Continue/Read (downloads first), overflow (edit metadata, add copy/format, add collection, download/remove, delete), sections: About, Copies (physical copies with location/condition/loan/ownership; digital copies with assets/formats/sizes), Genres & tags, Highlights & notes, Metadata sources (claims/conflicts, accept, lock/unlock).
+  - **Reader:** §6. **Add hub / Scan:** §7. **Imports:** uploads + server staged imports with state (Uploading, Analyzing, Needs review, Duplicate, Approved, Rejected, Failed), review screen (embedded metadata, candidates, choose existing/new, editable fields, approve/reject).
+  - **Acquire:** query/results (title, author, format, size, filename), request, queue state incl. waiting-remote, completed downloads linking to imports; disabled-module banner; no IRC config in app v1.
+  - **Stats:** books finished, active time, fixed-page pages read, canonical units/time for reflowable EPUB, sessions, per-book read map, calendar heatmap; units labelled honestly, never mixing rendered EPUB pages with PDF pages.
+  - **Settings:** server URL/account/device, pairing, sync now + diagnostics, downloads/storage, reader defaults (theme/font/margins, dwell threshold in advanced), import preferences, theme, about/version, sign out/revoke this device.
+- **Accessibility (gap):** `pkg/ui` has accessibility diffing and some platform bridges; Android `NativeActivity` host TalkBack integration is not documented as built-in — S4/S7 must validate and, if missing, build/port Android `AccessibilityNodeProvider`/semantics in the host or use JNI helpers. Every control gets labels/roles/states; reader custom actions (next/previous page); progress strips have textual descriptions; 200% font/display scale, contrast, reduced motion, focus order; written TalkBack script before v1.
 
 ---
 
-## 6. Rune-native reader (`sanguine-reader`)
+## 6. Blood-native reader (`sanguine-reader`)
 
-### 6.1 Why native instead of an embedded engine
+### 6.1 Why Blood-native
 
-- Rune's Android host cannot embed a `WebView`/`native_view` (research 06 §2), so a Readium-Kotlin reader would split the UI into Kotlin and break the Rust+Rune direction.
-- The canonical read model (doc 04) requires exact visible ranges. With our own layout, every laid-out text run already carries `[start, end)` canonical offsets — no DOM queries, JS bridge, CFI/quote matching or toolkit-position heuristics. Progress truth, highlight anchors and in-book search share one coordinate system.
-
-The cost is real: we build the EPUB rendering subset and PDF page layer ourselves. v1 therefore narrows formats deliberately (§6.2) and tests the renderer first (S1–S3).
+- No Readium/WebView path is available or wanted; the project tests Blood, so the reader is a Blood package using `pkg/ui` text/rendering plus our layout. Blood owns the canonical ranges, so progress truth, highlight anchors and in-book search share one coordinate model (doc 04 §2.2).
+- What Blood does not give us for free (and we must build/port): a tolerant XHTML + CSS flow parser, long-form pagination/justification/selection/highlight layout on top of `pkg/ui` text primitives, and PDF rasterization. These are the reader spikes S1–S3.
 
 ### 6.2 Supported formats and EPUB style subset (v1)
 
-**Reflowable EPUB 2/3** with:
-- Container/OPF/spine/manifest; NCX and EPUB 3 nav TOC; metadata extraction; cover; `linear="no"` items parsed but not in linear reading order; DRM-protected EPUB rejected at ingest/app open with a clear message.
-- XHTML structure: `body`, `section`/`div`/`article` blocks, `p`, `h1`–`h6`, `em`/`i`, `strong`/`b`, `u`/`s`, `sub`/`sup`, `span`, `br`, `hr`, `blockquote`, `ul`/`ol`/`li`, `pre`/`code`, `a` (internal/external/footnote links), `img` (local package images), simple `table`/`tr`/`td`/`th` (flow-preserving basic rendering), `ruby` with fallback rendering. Unknown inline elements flatten to their children; unknown block elements become generic blocks.
-- CSS subset: font family/size/weight/style, colour, background (limited), text alignment, line-height, margins/padding, text-indent, list style/indent, basic borders, image width/max-width/height, `page-break-*`/`break-*` hints, `display: none` (hidden elements stay in the canonical model but are not laid out as visible). Ignored with documented fallback: floats, absolute/fixed positioning, transforms, animations, multi-column, CSS grid/flex for page layout, generated content, web fonts as executable/remote resources. User theme/typography overrides win where appropriate.
-- **No scripts, no remote resources, no iframes/forms/audio/video** in v1; remote images are blocked and shown as placeholders. Each unsupported item is ignored safely, never executed.
+**Reflowable EPUB 2/3**:
+- Container/OPF/spine/manifest (`pkg/zip` + `sanguine-xhtml`), NCX + EPUB 3 nav TOC, metadata extraction, cover, `linear="no"` parsed but not linear; DRM-protected EPUB rejected at ingest/app open with a clear message.
+- XHTML structure: `body`, `section`/`div`/`article` blocks, `p`–`h1`–`h6`, `em`/`i`, `strong`/`b`, `u`/`s`, `sub`/`sup`, `span`, `br`, `hr`, `blockquote`, `ul`/`ol`/`li`, `pre`/`code`, `a` (internal/external/footnote), local `img`, simple `table`/`tr`/`td`/`th`, `ruby` fallback. Unknown inline elements flatten; unknown blocks become generic blocks.
+- CSS subset: font family/size/weight/style, colour, limited background, text alignment, line-height, margins/padding, text-indent, list style/indent, basic borders, image width/max-width/height, `page-break-*`/`break-*`, `display:none` (hidden elements stay in canonical model but aren't laid out visible). Ignored with documented fallback: floats, absolute/fixed positioning, transforms, animations, multi-column, grid/flex page layout, generated content, remote fonts. User theme/typography overrides win where appropriate.
+- **No scripts, no remote resources, no iframes/forms/audio/video** in v1; remote images blocked with placeholder; unsupported items ignored safely, never executed.
 
-**Not in v1 (clear "not supported yet" state):** fixed-layout EPUB, CBZ/CBR/comics, MOBI/AZW3, PDF text reflow/annotations/search/TTS. **PDF v1:** page-faithful rasterized pages with fit-width/fit-page, pinch zoom/pan, rotation, paginated/continuous modes, page slider, TOC/bookmarks if extractable, page-exact progress; no PDF text selection/highlights/search/TTS.
+**Not in v1:** fixed-layout EPUB, CBZ/CBR/comics, MOBI/AZW3, PDF reflow/annotations/search/TTS. **PDF v1:** page-faithful rasterized pages, fit-width/fit-page, pinch zoom/pan, rotation, paginated/continuous, page slider, TOC/bookmarks if extractable, page-exact progress; no text selection/highlights/search/TTS.
 
 ### 6.3 Layout and rendering pipeline
 
-1. **Open (background thread):** parse container/OPF/spine, verify the EPUB against the server manifest (doc 04 §2.2), parse the first spine item(s) and CSS subset into style trees; land an `OpenBook` state through Rune.
-2. **Flow tree:** blocks + inline runs with resolved style, link targets, image refs, canonical global ranges. Image-only spine items produce the synthetic unit.
-3. **Layout (background, Rune text engine):** shape/wrap/justify paragraphs with `rune-text` at the current content width/style; measure images (decode off-thread, cache); split flow into pages (paginated) or row layout (scroll). Each page/row index stores, per run, its canonical `[start,end)` and geometry. Pagination respects widow/orphan-ish simple rules (keep headings with next paragraph if cheap), forced breaks and images that don't fit.
-4. **Paint (Rune):** the reader view builds Rune elements/canvas draws for the current page/visible rows from the layout, with theme colours, highlights, selection and link hit areas. Page turns swap the page index; optional short animation respects reduced motion.
-5. **Caches:** bounded LRU of laid-out chapters/pages keyed by asset hash + style hash + viewport/font metrics; decoded images bounded by bytes; release on memory pressure/background. Layout invalidation on font/theme metric/margins/orientation/mode changes re-runs step 3 from the existing flow tree.
-6. **Performance:** parse/layout off the frame thread; target first page visible ≤ 300 ms [target] after opening a typical chapter, page turn ≤ 16 ms [target] for laid-out pages; measured in S1/S7.
+1. **Open (worker task):** parse EPUB via `pkg/zip` + `sanguine-xhtml`; verify per-spine weights/hashes against the server manifest with shared `text` package; parse first spine item(s) + CSS subset into style/flow trees; land `OpenBook` state via the UI inbox.
+2. **Flow tree:** blocks + inline runs with resolved style, link targets, image refs, canonical global ranges; image-only spine items get the synthetic unit.
+3. **Layout:** use `pkg/ui` text shaping/metrics/line-breaking primitives (or extend `packages/reader` with ported Rune-text/Parley-style logic if UI's public text API is too widget-oriented) at current width/style; measure images (`pkg/image` decode off-thread, cached); split flow into pages (paginated) or rows (scroll). Page/row index stores per-run canonical `[start,end)` + geometry; simple heading/keep and forced-break rules.
+4. **Paint:** draw current page/visible rows via `pkg/ui` elements/canvas with theme colours, highlights, selection, link hit areas; page turns swap page index; reduced-motion respected.
+5. **Caches:** bounded LRU of laid-out chapters/pages keyed by asset hash + style hash + viewport/font metrics; image cache bounded by bytes; evict on memory pressure/background. Layout invalidation on font/theme metrics/margins/orientation/mode re-runs step 3 from the flow tree.
+6. **Performance targets:** parse/layout off the UI/frame thread; first page visible ≤ 300 ms [target] after opening a typical chapter; page turn ≤ 16 ms [target] for laid-out pages; measured in S1/S7.
 
 ### 6.4 Reader chrome and controls
 
 - **Top bar (auto-hide):** back, chapter/title, TOC, search, overflow.
-- **Bottom bar:** label + scrubber with a coverage track (covered ranges darker, gaps lighter, current/resume marker). Dragging previews a destination; release is a jump (doc 04 reason `jump`). PDF shows "Page 120 of 320"; reflowable EPUB shows a derived label ("37% · chapter 5") and never a fake fixed page count.
-- **Navigation:** tap zones (configurable: previous/next/toggle chrome), swipe in paginated mode, optional volume-key page turns via Android key events if Rune exposes them (spike); all page turns use the controller's page-turn path, TOC/search/links/footnotes/bookmarks/scrubber/initial open use jump. No sequential gap filling — evidence comes only from layout exposure.
-- **Typography (EPUB reflow):** font family (bundled/system serif, sans, optionally OpenDyslexic later), size, line height, margins, paragraph spacing, alignment, hyphenation if Rune text supports it (otherwise off), publisher style toggle. Persist in app settings (global + per-book).
-- **Themes:** light, sepia, dark, true-black OLED + custom text/background; in-reader brightness overlay; keep-screen-on toggle via a thin host window flag (Rune exposes no such toggle in the checked rev); image dimming off by default.
-- **TOC/bookmarks:** TOC from nav/NCX; bookmark current canonical locator/range; list with chapter/excerpt; tapping is a jump.
-- **In-book search (EPUB):** search the parsed normalized text model locally (case/diacritic options later); results show chapter + excerpt; selecting maps canonical offset to the page/scroll position and jumps. No server call needed; PDF search is out.
-- **Highlights and notes (EPUB v1):** long-press + drag selection over laid-out runs; selection bar offers Highlight (colour), Note, Copy, Share; highlights paint as run background/underline; tap opens edit/delete; notes list per book/global. Anchors are canonical ranges + ReaderLocator hints + quote/context (doc 04 §5.3); conflict copies surface with a small note. This is S2.
-- **PDF controls:** fit width/page, pinch zoom, pan, rotation, paginated/continuous, page slider, TOC/outline if extractable, page bookmarks, page-exact progress; no text operations in v1.
-- **Unsupported books:** the detail screen labels the format; opening a DRM/unsupported file explains why in a dialog and offers delete/no-op, never crashes.
-- **TTS, dictionaries, translation, FXL/CBZ:** not in v1; selection menu leaves room for later.
+- **Bottom bar:** label + scrubber with coverage track (covered darker, gaps lighter, current/resume marker); drag previews destination; release is a jump. PDF: "Page 120 of 320"; EPUB: derived label ("37% · chapter 5"), never a fake fixed page count.
+- **Navigation:** tap zones (previous/next/toggle chrome, configurable), swipe in paginated mode; optional volume-key page turns if host forwards key events; all page turns use page-turn path; TOC/search/links/footnotes/bookmarks/scrubber/initial open use jump. No sequential gap filling — evidence comes only from layout exposure.
+- **Typography (EPUB reflow):** bundled/system fonts (as available through Android text host; custom font files via `pkg/ui` if supported, else gap), size, line height, margins, paragraph spacing, alignment, hyphenation if text engine supports (otherwise off), publisher style toggle; persisted per app + per book.
+- **Themes:** light, sepia, dark, true-black OLED + custom text/background; in-reader brightness overlay; keep-screen-on via host window flag; image dimming off by default.
+- **TOC/bookmarks:** nav/NCX TOC; bookmark current canonical locator/range; list with chapter/excerpt; tap = jump.
+- **In-book search (EPUB):** search normalized text model locally (optionally server-cached); results chapter + excerpt; select maps canonical offset → page/scroll and jumps. PDF search out.
+- **Highlights and notes (EPUB v1):** long-press + drag selection over laid-out runs; action bar Highlight (colour) / Note / Copy / Share; highlights paint as run background/underline; tap opens edit/delete; notes list per book/global. Anchors = canonical ranges + ReaderLocator hints + quote/context (doc 04 §5.3); conflict copies marked. This is S2.
+- **PDF controls:** fit width/page, pinch zoom, pan, rotation, paginated/continuous, page slider, TOC/bookmarks, page-exact progress; no text operations in v1.
+- **Unsupported books:** detail labels format; opening DRM/unsupported explains why and offers no-op/delete; never crashes.
+- **TTS/dictionaries/translation/FXL/CBZ:** not v1; selection menu leaves room.
 
 ### 6.5 Tracking controller
 
-`TrackingController` lives in `sanguine-core`/`sanguine-reader` and implements doc 04 §4:
+`TrackingController` lives in Blood `core`/`reader` and implements doc 04 §4:
 
-1. **Inputs from Rune reader:** reader visible (foreground, unobscured), page/row layout index (canonical ranges of visible runs), settled position + `page_turn`/`jump` reason, layout-changed, flush requests.
-2. **Exposure:** accumulate visible time per canonical unit while visible; qualify at `dwell_ms` (default 1000 ms [target]; advanced setting 500/1000/2000). Backgrounding, screen off, dialogs, page change or layout change ends accumulation; reflow starts unqualified. Scroll uses periodic exposure sampling; fast flings do not qualify.
-3. **Emit:** qualified-but-unflushed units → one `read.evidence` op (`source=page_view`, ranges, session id, layout fingerprint) on page leave/hide/flush (at least every 2 s pending [target]). Settled navigation → `position.update` with reason. A jump adds a position and zero evidence until the destination dwells.
-4. **Local state:** evidence/positions update local mirror + outbox in one SQLite transaction; UI reads local derived state (covered percent/read map/resume) immediately and offline. No `finished` automation; only derived `suggested_finish` drives a confirmation prompt.
-5. **Text model mismatch / page count mismatch:** disable evidence for that asset with a diagnostic and user notice; reading/display still works; never guess.
+1. **Inputs:** reader visible (foreground, unobscured), page/row layout index (canonical ranges of visible runs), settled position + `page_turn`/`jump` reason, layout-changed, flush requests.
+2. **Exposure:** accumulate visible time per canonical unit while visible; qualify at `dwell_ms` (default 1000 ms [target]; advanced 500/1000/2000). Backgrounding, screen-off, dialogs, page change or layout change ends accumulation; reflow starts unqualified. Scroll uses periodic exposure sampling; fast flings do not qualify.
+3. **Emit:** qualified-but-unflushed units → one `read.evidence` op (`source=page_view`, ranges, session ID, layout fingerprint) on page leave/hide/flush (at least every 2 s while pending [target]). Settled navigation → `position.update` with reason. Jump adds a position and zero evidence until destination dwells.
+4. **Local state:** local bsqlite state + outbox in one transaction; UI reads local derived state immediately/offline. No automatic `finished`; only derived `suggested_finish` drives a confirmation prompt.
+5. **Mismatch:** text-model manifest or PDF page-count mismatch disables evidence for that asset with a diagnostic + notice; reading/display works; never guess.
 
-Tests include shared golden vectors, jump-to-end invariants, reflow equivalence, outbox crashes and multi-device convergence (doc 04 §9).
+Tests: shared golden vectors, jump-to-end invariants, reflow equivalence, outbox crashes, multi-device convergence (doc 04 §8–§9), headless Blood tests + device instrumentation.
 
 ### 6.6 Selection, highlights and notes (EPUB)
 
-- Selection uses the current page/row layout: pointer down starts at a run/code-point offset, drag extends, long-press selects a word or sentence (locale-aware basic rules). Selection handles and a floating action bar are drawn in Rune (Rune's selection infrastructure patterns can be reused; no editable field required).
-- Highlight rendering splits styled runs at highlight boundaries and sets background/underline tokens; multi-page highlights can span pages and are found by canonical range when painting any page. Notes attach to the same range/locator. Copy puts plain text (with optional citation) on the clipboard via Rune.
-- Anchors never need quote re-matching because the canonical range refers to immutable asset text; quote/context are stored for export/readability. The S2 spike validates selection feel, cross-page highlight painting, CJK/RTL/combining-mark mapping, and performance; pass criterion: exact canonical ranges, no off-by-one on grapheme clusters, stable across font/rotation changes, smooth drag at 60 fps on reference device.
+- Selection uses current page/row layout: pointer down starts a run/code-point offset, drag extends, long-press selects word/sentence (locale-aware basic rules); selection handles + floating action bar are Blood UI/canvas (port Rune's selection UX ideas if helpful). 
+- Highlights split styled runs at canonical boundaries and set background/underline tokens; multi-page highlights resolve by canonical range on paint. Notes attach to same range/locator. Copy uses host clipboard via platform bridge.
+- Canonical range refers to immutable asset text, so no quote re-matching is needed; quote/context are stored for export/readability. S2 validates selection feel, cross-page highlight painting, CJK/RTL/combining-mark mapping, performance (60 fps drag [target]) and exact canonical ranges (no grapheme off-by-one, stable across font/rotation changes).
 
 ### 6.7 PDF page pipeline
 
-- `sanguine-reader` defines `PageRasterizer`: `page_count()`, `render_page(page, scale, rotation) -> RGBA bitmap + dimensions`, optional TOC extraction. Candidate backends: **Rust + PDFium** (`pdfium-render`, bundled PDFium binaries for Android ABIs) and **Kotlin `PdfRenderer` via JNI** (platform API, small shell, rasterizer only). S3 compares build/package size, ABI support, memory, speed, encrypted-PDF handling and max document size; the chosen backend is recorded and isolated.
-- Rendering happens off the frame thread; a bounded page cache (e.g. current ±1 pages at current zoom + thumbnails [target]) keeps RGBA memory under a configured ceiling. Rune displays page bitmaps at viewport fit/zoom; gestures are Rune pointer/scale events (zoom/pan live values where possible). Page turns update position/page coverage after dwell; page count is validated against `coord_total` before enabling evidence.
-- If no backend passes S3 at the agreed max PDF size, v1 lowers the documented PDF limits or defers PDF; EPUB work is unaffected.
+- `PageRasterizer`: `page_count()`, `render_page(page, scale, rotation) -> RGBA bitmap + dimensions`, optional TOC extraction. Candidate backends: **PDFium via Blood FFI** (prebuilt PDFium for Android ABIs, wrapped in `ffi`), **Android framework `PdfRenderer` via JNI** (minimal platform shim), or a ported/pure PDF renderer if one becomes available. S3 compares build/package size, ABI support, memory, speed, encrypted PDF handling, max document size; chosen backend isolated.
+- Render off UI thread; bounded page cache (current ±1 + thumbnails [target]) under a configured RGBA ceiling; display page bitmap through Blood UI/image; gestures via Blood UI pointer/scale events (zoom/pan live values where possible). Page turns update position/coverage after dwell; page count validated against `coord_total` before enabling evidence.
+- If no backend passes S3 at agreed max PDF size, lower documented limits or defer PDF to v1.1; EPUB work continues.
 
 ---
 
-## 7. Fast add: scanner and imports
+## 7. Fast add: scanner, imports and share
 
 ### 7.1 ISBN scanner
 
-- Rune opens **Add → Scan**; the Rust controller launches Kotlin `ScanActivity` via a small JNI/platform bridge. `ScanActivity` is a full-screen CameraX preview + ZXing core analyzer restricted to EAN-13 (no Google Play Services), with torch toggle, continuous scanning with a 2 s duplicate debounce, haptic/beep, and Cancel. It returns scanned ISBN strings (and optional format hint) to Rust through a callback channel; all queue/review UI is Rune.
-- The Rust controller normalizes ISBNs (ISBN-10/13, check digits, ISBN-10→13 matching), checks the local SQLite identifier index instantly, and shows "Already in your library — N copies" with Add another copy (local pending scan) or Skip. Unknown books queue as `pending_scans` offline or resolve immediately online via `POST /scans/resolve`.
-- Outcomes map to the doc 07 §5 state machine: `created` saved quietly; `copy_added` saved; `already_owned` goes to Review scans (Add copy / Different edition / Skip) and never auto-creates a copy; `ambiguous` opens candidate picker; `not_found` offers manual title/author or explicit ISBN-only save; `invalid_isbn` re-enters; provider failure keeps pending. Batches of up to 50 scans on reconnect; `scan_id` idempotent for 24 h+.
-- Camera permission is requested by `ScanActivity` (manifest `CAMERA`); denial leaves manual ISBN entry available. Scanner is not a reason to keep the camera open outside the Activity.
+- Blood UI opens Add → Scan; a **platform scanner bridge** (minimal C/JNI service, or vetted native barcode library) provides CameraX/NDK camera preview + EAN-13 decoding with continuous mode, 2 s duplicate debounce, torch toggle, haptic/beep, Cancel, returning ISBN strings to Blood. All queue/review UI in Blood. No Play Services dependency preferred; if a vetted decoder is wrapped, record it in the gap register.
+- Blood controller normalizes ISBNs (ISBN-10/13, check digits, 10→13 matching), checks local bsqlite identifier index instantly, shows "Already in your library — N copies" with Add another copy (local pending scan) or Skip. Unknown scans queue as `pending_scans` offline or resolve online via `POST /scans/resolve`.
+- Outcomes map to doc 07 §5: `created` saved quietly; `copy_added` saved; `already_owned` → Review scans (Add copy / Different edition / Skip), never auto-creates a copy; `ambiguous` candidate picker; `not_found` manual title/author or explicit ISBN-only; `invalid_isbn` re-enter; provider failure keeps pending. Batches ≤50 on reconnect; `scan_id` idempotent 24 h+.
+- Camera permission requested by the platform bridge; denial leaves manual ISBN entry. Camera not held open outside scan flow.
 
 ### 7.2 Import, share and open-with
 
-- **Share/open-with:** a thin Kotlin `IntentBridge` (in `android/`, attached to the Rune host Activity or a trampoline) accepts `ACTION_SEND`/`ACTION_VIEW` for EPUB/PDF MIME types and filename extensions, receives the `content://` URI/fd, and forwards name/size/fd to Rust via JNI. Rust copies to app cache, hashes, then uploads. (Relying on Rune's built-in incoming-URL routing is not enough for ebook content URIs; research 06 §2.)
-- **SAF picker:** Rune's `Tx::pick_file` supplies fd-backed `FileHandle`s directly; Rust hashes and uploads without an extra cache copy where possible.
-- **Upload:** create session → contiguous chunks from a worker thread with progress in Rune → complete → server returns approved / needs-review / duplicate. Resumable from recorded offset after interruption/app return; cancel removes local part and server session. Large-file Wi-Fi-only preference is a later nicety.
-- **Auto-approve:** only when the server says embedded metadata is complete and no duplicate/conflict exists and the user kept the preference enabled; otherwise the import lands in Imports → Review (proposed metadata, candidates, choose existing/new, approve/reject). The share flow deep-links to the import or book.
-- All uploads run while the app process is alive; if the user leaves, the upload resumes on return. There is no WorkManager/background upload in v1.
+- **Platform bridge (small JNI/Java or C):** receives `ACTION_SEND`/`ACTION_VIEW` for EPUB/PDF MIME types + extensions, forwards URI/fd/name/size to Blood; Blood copies to cache, hashes, uploads. (Blood `pkg/ui` Android host does not provide ebook share-in natively; gap.)
+- **File picker:** platform SAF bridge (JNI) returning fd/name/size; Blood hashes/uploads without extra copies where possible; fallback manual path not exposed.
+- **Upload:** create session → contiguous chunks from worker task with UI progress → complete → server returns approved / needs-review / duplicate. Resumable from recorded offset after interruption/app return; cancel removes local part + server session.
+- **Auto-approve:** only when server says embedded metadata is complete, no duplicate/conflict, and user kept preference; otherwise Imports → Review (proposed metadata, candidates, choose existing/new, approve/reject). Share flow deep-links to import/book.
+- Uploads run while app process lives; leaving/resuming resumes. No WorkManager/background upload v1.
 
 ---
 
 ## 8. Security, privacy and data ownership
 
-- No analytics, crash reporting, ads or third-party telemetry. Network calls go only to the configured server; provider keys stay server-side.
-- HTTPS with system trust; self-signed homelab certificates are supported through the thin Kotlin trust bridge (load Android system + user CAs into the rustls root store) or an explicit certificate/fingerprint import at pairing. QR pairing carries the certificate fingerprint and warns on mismatch. Cleartext HTTP requires explicit confirmation and a persistent warning; the app never silently downgrades HTTPS.
-- Device token is stored through Rune's AndroidKeyStore-backed `Credentials`; Android Auto Backup excludes the credentials prefs file so a restored device cannot inherit an unusable encrypted token (re-pair instead). Tokens are never logged.
-- App-private storage for downloads/cache/database; no exported components without permission; only the scanner Activity/intent bridge are exported where Android requires it (validate and whitelist MIME/types).
-- Deleting the app removes local data; server data is untouched. Removing a download never deletes server data; "Delete everywhere" is explicit owner confirmation. Screenshot blocking in the reader is not a v1 feature unless Rune exposes a supported flag (not found today).
-- Reading data (beliefs, health, politics etc. revealed by titles/progress) stays on the user's server and device; export/delete flows are provided by the server and mirrored in the app settings.
+- No analytics/crash reporting/ads/third-party telemetry. Network calls only to configured server; provider keys stay server-side.
+- **Transport:** HTTPS with **native TLS egress (BoringSSL/OpenSSL via FFI)** loading Android system + user CAs via platform bridge; QR pairing carries certificate fingerprint and warns on mismatch. Cleartext HTTP requires explicit confirmation + persistent warning; never silently downgrade.
+- **Token storage:** Android Keystore-backed key via minimal JNI shim/FFI; token never in plain prefs/logs/backups (Auto Backup exclusion for app secrets/prefs); re-pair if Keystore data can't decrypt after restore.
+- App-private storage for downloads/cache/DB; exported components only where Android requires (launcher, share/view filters) with strict MIME/type filtering; validate all incoming intents/fds.
+- Deleting app removes local data; server untouched. Removing download never deletes server data; "Delete everywhere" explicit owner confirmation. Screenshot blocking in reader not v1 unless host exposes a supported flag.
+- Reading data stays on user's server/device; export/delete flows mirrored from server settings.
 
 ---
 
@@ -212,40 +205,41 @@ Tests include shared golden vectors, jump-to-end invariants, reflow equivalence,
 
 | Area | Tests |
 |---|---|
-| Pure logic | Interval/mask algebra, coverage metrics, exposure qualification, HLC, ISBN normalization, ReaderLocator mapping, SQL migration helpers — `cargo test` + `proptest` with shared golden vectors from `contracts/reading/`. |
-| `sanguine-reader` | EPUB parsing/style-subset tests on a corpus; pagination determinism; canonical range mapping; reflow equivalence across ≥ 6 layouts; CJK/RTL/combining marks/emoji; image-only spine; malformed/unsupported/DRM files; bounded caches. Headless Rust tests for layout/tracking; Rune headless runtime tests for reader views. |
-| Local DB/sync | SQLite schema/migration tests; snapshot/ops/catalog apply transactions; outbox crash matrix; convergence with two simulated clients; 401/409/410/413/timeout paths; HLC clock fuzz. |
-| Rune UI | Headless snapshots + element-tree assertions + scripted pointer/key input for shared components and key screens (library, detail, reader chrome, review, settings) on native; Rune Android inspect socket for on-device tree/snapshot checks. |
-| Android platform | Instrumented/emulator tests for RuneActivity lifecycle/rotation/deep links, SAF pickers, Keystore credentials, `ScanActivity` (synthetic barcode frames or known test codes), `IntentBridge` with content URIs, optional PDF bridge; permission denial paths. |
-| Reader device tests | 10-book EPUB corpus + PDF corpus: open/TOC/search jump/next/prev/scrubber/link/footnote/back, font/theme/rotation/scroll switching, process death, low-memory; golden emitted evidence/positions. PDF zoom/pan/scroll/page restore/memory. |
-| Performance | Measure cold start → library first frame, reader open, chapter layout, page turn jank, memory on large EPUB/PDF, APK size; record in `docs/measurements/`. Rune frame profiling (`--profile perf` equivalent on device if available) + Android tools. |
-| Accessibility | Written TalkBack script, font scale 200% where applicable, contrast, focus order, reduced motion; manual device sign-off. |
-| Security/build | No secrets in logs/backups/exports; TLS failure and fingerprint paths; release APK not debuggable; dependency audit; Rune pin check; `cargo clippy -D warnings`. |
+| Pure Blood logic | Interval/mask algebra, coverage metrics, exposure qualification, HLC, ISBN normalization, ReaderLocator mapping — `blood test` inline/property tests with shrinking + shared golden vectors (`contracts/reading/`); `@budget` on hot paths. |
+| `xhtml`/`reader` | EPUB parsing/style-subset corpus; pagination determinism; canonical range mapping; reflow equivalence across ≥6 layouts; CJK/RTL/combining marks/emoji; image-only spine; malformed/unsupported/DRM files; bounded caches; headless UI host tests. |
+| Local DB/sync | bsqlite schema/migration tests; snapshot/ops/catalog apply transactions; outbox crash matrix; convergence with two simulated clients; 401/409/410/413/timeout paths; HLC clock fuzz. |
+| Blood UI | Headless `ui.FakeShell`/`Window.headless`/`OutlineText` + element/tree/outline assertions + scripted pointer/key input for key screens; web wasm browser tests for shared components/admin; Android emulator/device screenshots/trees where host supports debug capture. |
+| Android platform | Emulator/device tests for C23 host lifecycle/rotation/insets/Back, IME/text fields, SAF, Keystore shim, scanner bridge (synthetic codes/test images), share intent bridge, optional PDF bridge; permission denial paths. |
+| Reader device tests | 10-book EPUB corpus + PDFs: open/TOC/search jump/next/prev/scrubber/link/footnote/back, font/theme/rotation/scroll switching, process death, low memory; golden emitted evidence/positions. PDF zoom/pan/scroll/page restore/memory. |
+| Performance | Cold start → library first frame, reader open, chapter layout, page turn jank, memory on large EPUB/PDF, APK size; `blood bench`/`profile`, Android perf tools; `docs/measurements/`. |
+| Accessibility | TalkBack script, font/display scale, contrast, focus order, reduced motion; manual device sign-off (Android a11y bridge may need building/porting — S4/S7). |
+| Security/build | No secrets in logs/backups/exports; TLS failure/fingerprint paths; release APK not debuggable; dependency/gap-register review; pinned compiler + `package.lock`; `blood check`/`lint` clean. |
 
-**Quality gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, Rust tests green; Rune Android APK builds and installs; Rune Web admin builds (doc 03/08); instrumented suite green on available device/emulator; no open P0/P1 crash/data-loss bug; budgets measured or explicitly noted as unmet.
+**Quality gates:** `blood check` + `blood lint` clean; Blood tests green; Android APK builds/installs; Web admin builds (doc 03/08); instrumented/device suite green; no open P0/P1 crash/data-loss bug; budgets measured or explicitly flagged.
 
 ---
 
-## 10. Spikes before committing to v1 reader scope (M2)
+## 10. Spikes before committing to v1 (M1)
 
-Each spike writes `docs/measurements/M2-<id>.md` with a go/no-go.
+Each spike writes `docs/measurements/M1-<id>.md` with numbers and go/no-go.
 
-| # | Spike | Pass criterion | Fallback / consequence if it fails |
+| # | Spike | Pass criterion | If it fails |
 |---|---|---|---|
-| S1 | **Rune-native EPUB flow renderer + canonical tracking** on a 10-book reflowable corpus (jump/TOC/search/link/backward, font/rotation/scroll changes, process kill, large chapter, images/table) | Golden invariants pass (jump to 90% adds zero evidence until dwell; reflow adds none; same passage under ≥ 6 layouts gives identical covered code points; no sequential holes); no visual corruption on the corpus's supported styles; first page ≤ 300 ms [target] after open; page turn ≤ 16 ms [target]; memory bounded. | Narrow the supported-style contract (e.g. defer tables/ruby/advanced CSS to post-v1), optimize layout, or (last resort) revisit format scope with the owner. Do **not** switch to a Kotlin WebView reader; the Rune/Rust direction stands. |
-| S2 | **Selection, highlights and notes** over Rune-laid-out text | Exact canonical ranges for word/line/cross-page/cross-paragraph/CJK/emoji selections; no off-by-one; smooth drag/selection handles; highlights stay on the same text across font/theme/rotation/pagination changes; conflict-copy UI; 60 fps on reference device [target]. | Simplify v1 selection (e.g. word/sentence/paragraph-level selection) or improve hit-testing; highlights do not ship until exact mapping passes. |
-| S3 | **PDF rasterization**: Rust PDFium vs Kotlin `PdfRenderer` bridge on 20+ real PDFs (textbook, scanned, two-column, CJK/RTL, 100 MB+, 500+ pages) | Choose one backend; agreed max PDF opens without OOM; acceptable open/page-turn latency on reference device; zoom/pan/rotation/scroll/cutouts correct; page count matches server `coord_total`; encrypted PDFs rejected gracefully; APK size impact measured. | Lower documented PDF limits, use the other backend, or defer PDF to v1.1; EPUB work continues. |
-| S4 | **Rune Android host + thin bridges**: stock RuneActivity lifecycle/rotation/insets/Back, bundled SQLite (`rusqlite`) open/migrate, Keystore credentials, SAF fd file handles, `IntentBridge` content URI, `ScanActivity` result callback, rustls + system/user CA trust path, JNI error paths | Rotation/process death preserves reader position/outbox; credentials round-trip and are excluded from backup; pick/share flows deliver readable fds; scanner returns ISBNs reliably; HTTPS works against a self-signed server with a user CA or imported fingerprint; no leaked Activity/SurfaceView. | Adapt the Kotlin shell (still thin, no app UI); pin Rune rev or file upstream issue; scanner/intent bridge fallback to simpler Activity flows. |
-| S5 | **Rune Web admin** (shared `sanguine-ui`): dual WebGPU/WebGL2 build served at `/admin`; login cookie + CSRF; browser matrix; startup/size; keyboard focus/ARIA | Admin loads and logs in in supported desktop browsers (WebGPU and WebGL2 paths); CSP passes with `wasm-unsafe-eval`; first interactive ≤ 2.5 s LAN warm [target]; bundle sizes recorded; keyboard navigation and labels usable. | Desktop-first supported-browser message + optional native admin CLI for blocked browsers; optimize/split Wasm; web admin remains Rune Web per direction. |
-| S6 | **Sync convergence** with two devices and different layouts | Derived read set/coverage/frontier identical; per-device positions preserved; conflict copies preserved; no lost ops after kill/restart, 410 snapshot or epoch change. | Fix protocol/client; sync does not ship until green. |
-| S7 | **Performance and accessibility** soak: library scroll, reader open/layout/page turn, stats, scanner/import; TalkBack script; 200% font/display size; low-memory pressure | Budgets measured with numbers; no crashes/OOM over a 30-minute reading session; TalkBack script passes; reduced-motion respected. | Fix the highest-value measured problem, re-run; document any unmet budget with cause/plan. |
+| S4 (run first) | **Blood Android host + platform bridges**: compile `pkg/ui/android` C23/Vulkan/JNI host with NDK + Blood cdylib; package/sign/install minimal NativeActivity APK; lifecycle/rotation/insets/Back, IME/text field, touch scroll, text rendering, clipboard, perf, a11y inspection; minimal C/JNI or Java shim for Keystore/SAF/share/scanner hooks | APK installs and runs on reference Android device/emulator; 60 fps basic scroll [target]; text input/IME and lifecycle works; touch targets usable; native host size/perf recorded; gaps list with concrete build/port plans; no app screens in Java/Kotlin. | Build/fix the missing host pieces in `android/` + Blood (preferred; file upstream issues). If Blood UI Android is irrecoverable within the timebox, present measured options to owner; Rune UI fallback only by explicit decision (ADR-016), with Blood server/core/reader retained. |
+| S1 | **Blood-native EPUB flow renderer + canonical tracking** on a 10-book reflowable corpus (jump/TOC/search/link/backward, font/rotation/scroll changes, process death, large chapter, images/table) using `sanguine-xhtml` + `pkg/ui` text | Golden invariants pass (jump to 90% adds zero evidence until dwell; reflow adds none; same passage under ≥6 layouts gives identical covered code points; sequential reading has no holes); no visual corruption on corpus's supported styles; first page ≤300 ms [target] after open; page turn ≤16 ms [target]; memory bounded. | Narrow supported-style contract (defer tables/ruby/advanced CSS), optimize/port text layout from Rune-text/Parley ideas, or revisit format scope with owner. No Kotlin/Rust WebView reader. |
+| S2 | **Selection, highlights and notes** over Blood-laid-out text | Exact canonical ranges for word/line/cross-page/cross-paragraph/CJK/emoji selections; no off-by-one; smooth drag/selection handles; highlights stay on same text across font/theme/rotation/pagination; conflict-copy UI; 60 fps drag [target]. | Simplify v1 selection (word/sentence/paragraph-level) or improve hit-testing; highlights don't ship until exact mapping passes. |
+| S3 | **PDF rasterization**: PDFium via FFI vs platform `PdfRenderer` JNI bridge on 20+ real PDFs (textbook, scanned, two-column, CJK/RTL, 100 MB+, 500+ pages) | One backend chosen; agreed max PDF opens without OOM; acceptable open/page-turn latency; zoom/pan/rotation/scroll/cutouts correct; page count matches server `coord_total`; encrypted PDFs rejected gracefully; APK size impact measured. | Lower documented PDF limits, use the other backend, or defer PDF to v1.1; EPUB work continues. |
+| S5 | **Blood Web admin** (`pkg/ui` web): build wasm + JS host, serve at `/admin`; login cookie + CSRF; browser matrix; startup/size; keyboard focus/ARIA; static CSP (`wasm-unsafe-eval`) | Admin loads and logs in in supported desktop browsers; CSP passes; first interactive ≤2.5 s LAN warm [target]; bundle sizes recorded; keyboard navigation and labels usable. | Fallback to Blood `pkg/http` server-rendered HTML + minimal JS (still Blood-first); keep Blood Web as experimental admin path. |
+| S6 | **Sync convergence** with two devices and different layouts | Derived read set/coverage/frontier identical; per-device positions preserved; conflict copies preserved; no lost ops after kill/restart, 410 snapshot or epoch change. | Fix protocol/client; sync doesn't ship until green. |
+| S7 | **Performance and accessibility** soak: library scroll, reader open/layout/page turn, stats, scanner/import; TalkBack script; large font/display settings; low memory | Budgets measured; no crash/OOM over 30-minute reading session; TalkBack script passes (after building missing Android a11y bridge if needed); reduced motion respected. | Fix highest-value measured problem, re-run; document unmet budget with cause/plan. |
 
 ---
 
 ## 11. Android roadmap slice (detail in doc 08)
 
-1. **M2 — reader proof:** workspace + pinned Rune + Android hello; `sanguine-text`/`sanguine-reader` parsing and EPUB layout prototype; tracking controller + golden vectors; PDF backend bake-off; S1–S5. No full server needed beyond fixtures.
-2. **M3 — real client:** Rust server sync available; local SQLite mirror, pairing/login, snapshot + outbox + sync; library, book detail, reader chrome/settings, selection/highlights via S2 path, offline downloads, stats; S6/S7 first pass.
-3. **M4 — capture and metadata UI:** ScanActivity + pending scans/review, share/open-with IntentBridge, SAF import, resumable upload + imports review, metadata edit/conflicts, collections, Calibre/import status visibility.
-4. **M5 — acquisition UI:** search/request/queue/staged import review (server module/helper first).
-5. **M6 — polish:** accessibility sign-off, performance tuning, visual polish, release APK signed and reproducible-ish, store-independent distribution notes, docs/versions.
+1. **M1 spikes:** S4 first (Blood Android host/APK + platform gaps), then S1–S3, S5; build `xhtml` parser and reader prototype; decide go/no-go paths with owner.
+2. **M2 server foundation in Blood:** bsqlite schema/FTS5 + pkg/http API + auth; web admin login/basic catalog if S5 passes.
+3. **M3 core client + sync + reader:** pairing/login, local bsqlite mirror, snapshot/outbox/sync, library/detail, reader chrome/settings, selection/highlights via S2, offline downloads, stats; S6/S7 first pass.
+4. **M4 capture/metadata UI:** scanner bridge + pending scans/review, share/import bridge, SAF upload, imports review, metadata edit/conflicts, collections, Calibre status.
+5. **M5 acquisition UI:** search/request/queue/staged import review.
+6. **M6 polish:** accessibility sign-off, performance tuning, release APK signing/packaging, docs/versions/gap register, soak tests.
