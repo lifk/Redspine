@@ -1,0 +1,99 @@
+/// Runnable entry: loopback pkg/http server for the Sanguine N1 auth + catalog slice.
+///
+/// Usage: spike_http.main [--port N]
+/// Env: SPIKE_HTTP_PORT=18080, SPIKE_SECURE_COOKIE=1 (set behind an HTTPS reverse proxy).
+namespace spike_http;
+
+priv struct RunError {
+    message: str,
+}
+
+priv fn parse_port(args: Vec<str>) -> u16 needs { std.sys.Env } {
+    let fallback: str = match std.sys.Env.var("SPIKE_HTTP_PORT") {
+        .Some(v) => v,
+        .None => "18080",
+    }
+    for i in 0..args.len() {
+        if args[i] == "--port" && i + 1u64 < args.len() {
+            return try { std.num.parse_u64(args[i + 1u64])?.to_u16() } catch { _ => 18080u16 }
+        }
+    }
+    try { std.num.parse_u64(fallback)?.to_u16() } catch { _ => 18080u16 }
+}
+
+priv fn bind_server(move config: http.ServerConfig) -> (http.BoundServer, http.ServerHandle)
+    needs { std.sys.Net } fails { RunError } {
+    http.BoundServer.bind(config) catch {
+        e => fail RunError { message: "bind failed: ${e}" },
+    }
+}
+
+priv fn run_server(port: u16, secure_cookie: bool) -> u8
+    needs { AuthStore, http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio }
+    fails { RunError } {
+    let config: http.ServerConfig = http.ServerConfig {
+        addr: http.LOOPBACK,
+        port,
+        max_conns: 256u64,
+        config: http.Config {
+            max_body: 1_048_576u64,
+            max_chunked_wire: 2_097_152u64,
+            idle_ms: 15_000u64,
+            read_progress_ms: 5_000u64,
+            write_ms: 10_000u64,
+            linger_ms: 1_000u64,
+        },
+    }
+    let ok: bool = try {
+        let bytes: Vec<u8> = std.sys.Random.bytes(16u64)?
+        let salt: [u8; 16] = [
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]
+        AuthStore.seed_owner("luis".clone(), salt, "correct-horse-battery-staple".clone())
+    } catch {
+        _ => false,
+    }
+    if !ok {
+        fail RunError { message: "failed to seed owner (OS entropy or Argon2id error)" }
+    }
+    let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(move config)?
+    defer handle.release()
+    std.sys.Stdio.eprintln("spike_http: listening on http://127.0.0.1:${port} (owner=luis, secure_cookie=${secure_cookie})")
+    try {
+        srv.run()?
+        0u8
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("spike_http: server stopped with an error")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args()
+    let port: u16 = parse_port(args)
+    let secure_cookie: bool = match std.sys.Env.var("SPIKE_SECURE_COOKIE") {
+        .Some(v) => v == "1" || v == "true" || v == "yes",
+        .None => false,
+    }
+    provide {
+        AuthStoreMem,
+    } {
+        provide {
+            SpikeRoutes(secure_cookie),
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            run_server(port, secure_cookie) catch {
+                e => {
+                    std.sys.Stdio.eprintln("spike_http: ${e.message}")
+                    2u8
+                },
+            }
+        }
+    }
+}

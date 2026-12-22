@@ -1,0 +1,325 @@
+/// Selection hit-testing, canonical ranges (ASCII/CJK/emoji/combining), highlight splitting and
+/// cross-layout / repeated-phrase stability tests.
+namespace spike_reader.selection_tests
+
+priv fn load() -> spike_reader.epub.EpubBook needs { std.sys.Fs } fails { std.sys.IoError, spike_reader.epub.EpubError } {
+    let raw = std.sys.Fs.read("fixtures/mini.epub")?
+    spike_reader.epub.open_epub(raw.view_of())?
+}
+
+priv fn small_config() -> spike_reader.layout.LayoutConfig {
+    spike_reader.layout.LayoutConfig { viewport_width: 240u64, viewport_height: 220u64, margin: 12u64, font_size: 16u64 }
+}
+
+priv fn configs6() -> Vec<spike_reader.layout.LayoutConfig> {
+    let cs: Vec<spike_reader.layout.LayoutConfig> = []
+    cs.push(spike_reader.layout.LayoutConfig.default())
+    cs.push(spike_reader.layout.LayoutConfig { font_size: 24u64, viewport_width: 260u64, viewport_height: 230u64, margin: 10u64 })
+    cs.push(spike_reader.layout.LayoutConfig { font_size: 13u64, viewport_width: 430u64, viewport_height: 300u64, margin: 20u64, line_height_milli: 1700u64 })
+    cs.push(spike_reader.layout.LayoutConfig { font_size: 18u64, viewport_width: 220u64, viewport_height: 480u64, margin: 12u64, line_height_milli: 1500u64 })
+    cs.push(spike_reader.layout.LayoutConfig { font_size: 16u64, viewport_width: 640u64, viewport_height: 260u64, margin: 14u64 })
+    cs.push(spike_reader.layout.LayoutConfig { font_size: 28u64, viewport_width: 320u64, viewport_height: 380u64, margin: 18u64, line_height_milli: 1600u64 })
+    cs
+}
+
+priv fn start_pt(l: spike_reader.layout.Layout, cp: u64) -> spike_reader.selection.HitPoint {
+    let t = spike_reader.layout.glyph_start_pos(l, cp) ?? (0u64, 0u64, 0u64)
+    spike_reader.selection.HitPoint.new(t.0, t.1, t.2)
+}
+
+priv fn end_pt(l: spike_reader.layout.Layout, cp: u64) -> spike_reader.selection.HitPoint {
+    let t = spike_reader.layout.glyph_end_pos(l, cp) ?? (0u64, 0u64, 0u64)
+    spike_reader.selection.HitPoint.new(t.0, t.1, t.2)
+}
+
+test "hit-test maps every laid-out glyph edge to its exact canonical code-point boundary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load()?
+        let l = spike_reader.layout.lay_out(book.flows[0], small_config())
+        let checked: u64 = 0u64
+        for g in l.glyphs {
+            if g.w == 0u64 { continue }
+            let cy = g.y + g.h / 2u64
+            assert spike_reader.selection.hit_test(l, g.page, g.x, cy) is .Some(a) && a == g.cp_start
+            assert spike_reader.selection.hit_test(l, g.page, g.x + g.w, cy) is .Some(b) && b == g.cp_end
+            checked += 1u64
+        }
+        assert checked == 301u64
+        // Clicking inside a glyph picks the nearer edge (left half -> start, right half -> end).
+        let g0 = l.glyphs[0]
+        let mid_left = g0.x + g0.w / 4u64
+        let mid_right = g0.x + (g0.w * 3u64) / 4u64
+        assert spike_reader.selection.hit_test(l, g0.page, mid_left, g0.y + 1u64) is .Some(c) && c == g0.cp_start
+        assert spike_reader.selection.hit_test(l, g0.page, mid_right, g0.y + 1u64) is .Some(d) && d == g0.cp_end
+        // An image-only page has no text target.
+        let lp = spike_reader.layout.lay_out(book.flows[2], small_config())
+        assert spike_reader.selection.hit_test(lp, 0u64, 10u64, 10u64) is .None
+    }
+}
+
+test "selection between hit points across lines, paragraphs and pages is exact" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load()?
+        let text = book.flows[0].text
+        let l = spike_reader.layout.lay_out(book.flows[0], small_config())
+        assert l.page_count == 3u64
+        let off_nothing = spike_reader.flow.find_all_cp(text, "Nothing")[0]
+        let off_clocks = spike_reader.flow.find_all_cp(text, "clocks")[0]
+        let hs = off_nothing
+        let he = off_clocks + 6u64
+        let a = start_pt(l, hs)
+        let b = end_pt(l, he)
+        // Spans a heading/paragraph boundary and multiple wrapped lines.
+        assert spike_reader.selection.selection_between(l, a, b) is .Some((s, e)) && s == hs && e == he
+        let quote = spike_reader.text.cp_slice(text, hs, he)
+        assert quote.starts_with("Nothing here is hurried") && quote.ends_with("clocks")
+        assert spike_reader.text.cp_count(quote) == he - hs
+        // Dragging backwards yields the same ordered canonical range.
+        assert spike_reader.selection.selection_between(l, b, a) is .Some((s2, e2)) && s2 == hs && e2 == he
+        // Cross-page: first glyph of page 0 to last glyph of the last page.
+        let first = l.glyphs[0]
+        let last = l.glyphs[l.glyphs.len() - 1u64]
+        let p_first = spike_reader.selection.HitPoint.new(first.page, first.x, first.y + first.h / 2u64)
+        let p_last = spike_reader.selection.HitPoint.new(last.page, last.x + last.w, last.y + last.h / 2u64)
+        assert first.page == 0u64 && last.page == 2u64
+        assert spike_reader.selection.selection_between(l, p_first, p_last) is .Some((cs, ce)) && cs == 0u64 && ce == 302u64
+        let pages = spike_reader.layout.pages_for_range(l, hs, he)
+        assert pages.len() >= 2u64
+        // Direct hit-test at a glyph on page 2 returns that page's canonical offset.
+        assert spike_reader.selection.hit_test(l, last.page, last.x, last.y + last.h / 2u64) is .Some(h) && h == last.cp_start
+    }
+}
+
+test "word selection canonical ranges for ASCII, CJK, emoji, combining marks and ZWJ emoji" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load()?
+        let t1 = book.flows[0].text
+        let l = spike_reader.layout.lay_out(book.flows[0], small_config())
+        // ASCII word.
+        let off_nothing = spike_reader.flow.find_all_cp(t1, "Nothing")[0]
+        let (ws, we) = spike_reader.selection.word_range_at(t1, off_nothing + 2u64)
+        assert ws == off_nothing && we == off_nothing + 7u64
+        assert spike_reader.selection.selection_quote(t1, ws, we) == "Nothing"
+        // CJK: each ideograph is one word/code point.
+        let off_cjk = spike_reader.flow.find_all_cp(t1, "山海经")[0]
+        let (c0s, c0e) = spike_reader.selection.word_range_at(t1, off_cjk)
+        assert c0s == off_cjk && c0e == off_cjk + 1u64
+        assert spike_reader.selection.selection_quote(t1, c0s, c0e) == "山"
+        let (c1s, c1e) = spike_reader.selection.word_range_at(t1, off_cjk + 1u64)
+        assert c1s == off_cjk + 1u64 && c1e == off_cjk + 2u64
+        assert spike_reader.selection.selection_quote(t1, c1s, c1e) == "海"
+        // Layout hit selection over two CJK scalars.
+        assert spike_reader.selection.selection_between(l, start_pt(l, off_cjk), end_pt(l, off_cjk + 2u64)) is .Some((js, je)) && js == off_cjk && je == off_cjk + 2u64
+        assert spike_reader.selection.selection_quote(t1, off_cjk, off_cjk + 2u64) == "山海"
+        // Emoji: one code point (not UTF-16 surrogate pair, not 4 UTF-8 bytes).
+        let off_emoji = spike_reader.flow.find_all_cp(t1, "😀")[0]
+        let (es, ee) = spike_reader.selection.word_range_at(t1, off_emoji)
+        assert es == off_emoji && ee == off_emoji + 1u64
+        assert spike_reader.selection.selection_quote(t1, es, ee) == "😀"
+        assert spike_reader.text.cp_count("😀") == 1u64
+        // Composed café: 4 code points.
+        let off_cafe = spike_reader.flow.find_all_cp(t1, "caf\u{00E9}")[0]
+        let (fs, fe) = spike_reader.selection.word_range_at(t1, off_cafe + 3u64)
+        assert fs == off_cafe && fe == off_cafe + 4u64
+        assert spike_reader.selection.selection_quote(t1, fs, fe) == "caf\u{00E9}"
+        // Decomposed cafe + combining acute: 5 code points, selected as one cluster/word.
+        let off_decomp = spike_reader.flow.find_all_cp(t1, "cafe\u{0301}")[0]
+        let (ds, de) = spike_reader.selection.word_range_at(t1, off_decomp + 3u64)
+        assert ds == off_decomp && de == off_decomp + 5u64
+        let (ds2, de2) = spike_reader.selection.word_range_at(t1, off_decomp + 4u64)
+        assert ds2 == ds && de2 == de
+        assert spike_reader.selection.selection_quote(t1, ds, de) == "cafe\u{0301}"
+        // The layout glyph for "e + U+0301" is one cluster spanning 2 canonical scalars;
+        // edge hit-testing selects the whole grapheme and cannot split the combining mark.
+        let gs = spike_reader.layout.glyphs_in_range(l, off_decomp + 3u64, off_decomp + 5u64)
+        assert gs.len() == 1u64
+        assert gs[0].cp_start == off_decomp + 3u64 && gs[0].cp_end == off_decomp + 5u64
+        assert spike_reader.text.cp_slice(t1, gs[0].cp_start, gs[0].cp_end) == "e\u{0301}"
+        let cy = gs[0].y + gs[0].h / 2u64
+        assert spike_reader.selection.hit_test(l, gs[0].page, gs[0].x, cy) is .Some(left) && left == off_decomp + 3u64
+        assert spike_reader.selection.hit_test(l, gs[0].page, gs[0].x + gs[0].w, cy) is .Some(right) && right == off_decomp + 5u64
+        // ZWJ emoji in ch3 is one grapheme cluster spanning 3 code points.
+        let t3 = book.flows[3].text
+        let off_zwj = spike_reader.flow.find_all_cp(t3, "👩‍💻")[0]
+        let (zs, ze) = spike_reader.selection.word_range_at(t3, off_zwj)
+        assert zs == off_zwj && ze == off_zwj + 3u64
+        assert spike_reader.selection.selection_quote(t3, zs, ze) == "👩‍💻"
+        assert spike_reader.text.cp_count("👩‍💻") == 3u64
+    }
+}
+
+priv fn concatenate_pieces(pieces: [spike_reader.selection.PaintPiece]) -> str {
+    let out: str = ""
+    for p in pieces { std.text.push(mut out, p.text) }
+    out
+}
+
+priv fn count_text_runs(flow: spike_reader.flow.ChapterFlow) -> u64 {
+    let n: u64 = 0u64
+    for b in flow.blocks {
+        for r in b.runs {
+            if r.kind is .Text && !r.text.is_empty() { n += 1u64 }
+        }
+    }
+    n
+}
+
+test "highlight boundaries split styled runs exactly and keep run indices" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load()?
+        let flow = book.flows[0]
+        let text = flow.text
+        let l = spike_reader.layout.lay_out(flow, small_config())
+        let off_nothing = spike_reader.flow.find_all_cp(text, "Nothing")[0]
+        let off_every = spike_reader.flow.find_all_cp(text, "every stone")[0]
+        let hs = off_nothing + 1u64
+        let he = off_every + 7u64
+        let pieces = spike_reader.selection.split_runs_for_highlight(flow, hs, he)
+        // Pieces partition all visible text, in order.
+        assert concatenate_pieces(pieces.view_of()) == text
+        assert spike_reader.selection.highlighted_text(pieces.view_of()) == spike_reader.text.cp_slice(text, hs, he)
+        let expect: u64 = hs
+        let italic_hl: bool = false
+        let bold_hl: bool = false
+        for p in pieces {
+            assert p.end > p.start
+            assert p.text == spike_reader.text.cp_slice(text, p.start, p.end)
+            if p.highlighted {
+                assert p.start == expect
+                expect = p.end
+                if p.style.italic && !p.style.bold { italic_hl = true }
+                if p.style.bold && !p.style.italic { bold_hl = true }
+            }
+        }
+        assert expect == he
+        assert italic_hl && bold_hl
+        // Multiple runs were split at boundaries.
+        assert pieces.len() > count_text_runs(flow)
+        // piece.run_index agrees with the laid-out glyph run index for highlighted pieces.
+        for p in pieces {
+            if p.highlighted {
+                let gs = spike_reader.layout.glyphs_in_range(l, p.start, p.end)
+                assert gs.len() >= 1u64
+                assert gs[0].cp_start == p.start
+                for g in gs {
+                    assert g.run_index == p.run_index
+                    assert g.cp_start >= p.start && g.cp_end <= p.end
+                }
+            }
+        }
+        // Empty/zero-length highlight leaves every run unhighlighted and intact.
+        let none_pieces = spike_reader.selection.split_runs_for_highlight(flow, 50u64, 50u64)
+        assert spike_reader.selection.highlighted_text(none_pieces.view_of()) == ""
+        assert none_pieces.len() == count_text_runs(flow)
+        assert concatenate_pieces(none_pieces.view_of()) == text
+    }
+}
+
+test "repeated phrases resolve independently by canonical position, not quote" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load()?
+        let flow = book.flows[1]
+        let text = flow.text
+        let occ = spike_reader.flow.find_all_cp(text, "the quiet river")
+        assert occ.len() == 2u64
+        let o1 = occ[0]
+        let o2 = occ[1]
+        let plen: u64 = 15u64
+        assert o1 < o2
+        assert spike_reader.text.cp_slice(text, o1, o1 + plen) == "the quiet river"
+        assert spike_reader.text.cp_slice(text, o2, o2 + plen) == "the quiet river"
+        let l = spike_reader.layout.lay_out(flow, small_config())
+        let r1 = spike_reader.selection.highlight_rects(l, o1, o1 + plen)
+        let r2 = spike_reader.selection.highlight_rects(l, o2, o2 + plen)
+        assert r1.len() >= 1u64 && r2.len() >= 1u64
+        for r in r1 {
+            assert r.cp_start >= o1 && r.cp_end <= o1 + plen
+            assert !(r.cp_start < o2 + plen && r.cp_end > o2)
+        }
+        for r in r2 {
+            assert r.cp_start >= o2 && r.cp_end <= o2 + plen
+            assert !(r.cp_start < o1 + plen && r.cp_end > o1)
+        }
+        assert r1[0].cp_start == o1
+        assert r2[0].cp_start == o2
+        assert r1[0].cp_start != r2[0].cp_start
+        // Highlighting by range paints only the second occurrence, even though quote matches both.
+        let p2 = spike_reader.selection.split_runs_for_highlight(flow, o2, o2 + plen)
+        assert spike_reader.selection.highlighted_text(p2.view_of()) == "the quiet river"
+        let hl_start: u64 = 0u64
+        let had: bool = false
+        for p in p2 {
+            if p.highlighted {
+                if !had { hl_start = p.start; had = true }
+                assert p.start >= o2 && p.end <= o2 + plen
+            }
+        }
+        assert had && hl_start == o2
+        let p1 = spike_reader.selection.split_runs_for_highlight(flow, o1, o1 + plen)
+        let hl1: u64 = 0u64
+        let had1: bool = false
+        for p in p1 {
+            if p.highlighted {
+                if !had1 { hl1 = p.start; had1 = true }
+                assert p.start >= o1 && p.end <= o1 + plen
+            }
+        }
+        assert had1 && hl1 == o1
+    }
+}
+
+test "highlight geometry spans pages and stays on the same canonical text across six layouts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load()?
+        let flow = book.flows[0]
+        let text = flow.text
+        let hs = spike_reader.flow.find_all_cp(text, "The quiet river runs")[0]
+        let he_tail = spike_reader.flow.find_all_cp(text, "remembers the water.")[0]
+        let he = he_tail + spike_reader.text.cp_count("remembers the water.")
+        let quote = spike_reader.text.cp_slice(text, hs, he)
+        assert quote.starts_with("The quiet river runs")
+        assert quote.ends_with("remembers the water.")
+        let configs = configs6()
+        let saw_multi_page: bool = false
+        let page_placement_variants: Vec<u64> = []
+        for ci in 0..configs.len() {
+            let l = spike_reader.layout.lay_out(flow, configs[ci])
+            assert spike_reader.layout.laid_out_text_in_range(l, hs, he) == quote
+            let rects = spike_reader.selection.highlight_rects(l, hs, he)
+            assert rects.len() >= 1u64
+            // Rect canonical ranges partition [hs, he) in reading order.
+            let expect: u64 = hs
+            let pages_used: Vec<u64> = []
+            for r in rects {
+                assert r.cp_start == expect
+                assert r.cp_end > r.cp_start
+                expect = r.cp_end
+                assert r.w > 0u64 && r.h > 0u64
+                assert r.x >= l.config.margin
+                let seen: bool = false
+                for p in pages_used { if p == r.page { seen = true } }
+                if !seen { pages_used.push(r.page) }
+            }
+            assert expect == he
+            if pages_used.len() >= 2u64 { saw_multi_page = true }
+            // Pages actually carrying rects are exactly the pages intersecting the range.
+            let pfr = spike_reader.layout.pages_for_range(l, hs, he)
+            assert pages_used.len() == pfr.len()
+            for p in pages_used {
+                let found: bool = false
+                for q in pfr { if q == p { found = true } }
+                assert found
+            }
+            let seen_pc: bool = false
+            for pc in page_placement_variants { if pc == l.page_count { seen_pc = true } }
+            if !seen_pc { page_placement_variants.push(l.page_count) }
+            // Styled run splitting is layout independent and still covers the same quote.
+            let pieces = spike_reader.selection.split_runs_for_highlight(flow, hs, he)
+            assert spike_reader.selection.highlighted_text(pieces.view_of()) == quote
+            // Selection hit-test from start to end returns the same canonical range.
+            assert spike_reader.selection.selection_between(l, start_pt(l, hs), end_pt(l, he)) is .Some((ss, ee)) && ss == hs && ee == he
+        }
+        assert saw_multi_page
+        assert page_placement_variants.len() >= 3u64
+    }
+}

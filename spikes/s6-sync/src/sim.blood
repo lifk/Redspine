@@ -1,0 +1,716 @@
+namespace spike_sync
+
+pub struct SimMetrics {
+    pub seed: u64 = 0
+    pub target_ops: u64 = 0
+    pub generated_ops: u64 = 0
+    pub invalid_ops: u64 = 0
+    pub pushes: u64 = 0
+    pub duplicate_responses: u64 = 0
+    pub rejected_responses: u64 = 0
+    pub dead_letters: u64 = 0
+    pub pulls: u64 = 0
+    pub snapshots: u64 = 0
+    pub compactions: u64 = 0
+    pub epoch_resets: u64 = 0
+    pub conflict_copies_created: u64 = 0
+    pub final_seq: u64 = 0
+    pub final_covered_units: u64 = 0
+    pub final_annotations: u64 = 0
+    pub final_conflict_copies: u64 = 0
+    pub final_sessions: u64 = 0
+    pub final_collections: u64 = 0
+    pub final_history: u64 = 0
+    pub final_daily_stats: u64 = 0
+    pub replayed_duplicates: u64 = 0
+    pub all_converged: bool = false
+    pub all_hashes_equal: bool = false
+    pub reference_match: bool = false
+    pub base_suffix_match: bool = false
+    pub seq_contiguous: bool = false
+    pub valid_ops_accepted: bool = false
+    pub copies_preserved: bool = false
+    pub replay_safe: bool = false
+    pub state_hash: str = ""
+    pub client_info: str = ""
+    pub bad_valid: str = ""
+}
+
+pub fn sim_assets() -> Vec<AssetInfo> {
+    [
+        AssetInfo { asset_id: "asset-a", coord_total: 320, coord_version: "pdf_pages_v1" },
+        AssetInfo { asset_id: "asset-b", coord_total: 100, coord_version: "epub_text_v1" },
+        AssetInfo { asset_id: "asset-c", coord_total: 60, coord_version: "epub_text_v1" },
+        AssetInfo { asset_id: "asset-d", coord_total: 200, coord_version: "pdf_pages_v1" },
+    ]
+}
+
+pub fn sim_devices() -> Vec<str> {
+    [
+        "019b5c30-1111-7000-8000-000000000001",
+        "019b5c31-1111-7000-8000-000000000002",
+        "019b5c32-1111-7000-8000-000000000003",
+        "019b5c33-1111-7000-8000-000000000004",
+        "019b5c34-1111-7000-8000-000000000005",
+    ]
+}
+
+pub fn sim_client(dev: str) -> Client {
+    let c = Client.new("user-1", dev)
+    for a in sim_assets() { c.add_asset(a.asset_id, a.coord_total, a.coord_version) }
+    c
+}
+
+pub fn sim_server(epoch: str) -> Server {
+    let s = Server.new("user-1", epoch)
+    for d in sim_devices() { s.add_device(d) }
+    for a in sim_assets() { s.add_asset(a.asset_id, a.coord_total, a.coord_version) }
+    s
+}
+
+pub struct Rng {
+    pub state: u64 = 1
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    let x = (seed * 7919 + 17) % 2147483646 + 1
+    Rng { state: x }
+}
+
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.state = (r.state * 16807) % 2147483647
+    r.state
+}
+
+pub fn Rng.range(mut r: Rng, n: u64) -> u64 {
+    if n == 0 { 0 } else { r.next() % n }
+}
+
+pub fn Rng.chance(mut r: Rng, num: u64, den: u64) -> bool {
+    if den == 0 { false } else { r.range(den) < num }
+}
+
+fn sim_range(mut rng: Rng, total: u64) -> Range {
+    let start = rng.range(total)
+    let avail = total - start
+    let cap = if avail > 25 { 25 } else { avail }
+    let len = 1 + rng.range(cap)
+    Range { start: start, end: start + len }
+}
+
+fn sim_ev(asset: str, start: u64, end: u64, source: str) -> OpBody {
+    let rs: Vec<Range> = [Range { start: start, end: end }]
+    .ReadEvidence(ReadEvidence { asset_id: asset.clone(), ranges: rs, source: source.clone() })
+}
+
+pub struct GenOp {
+    pub body: OpBody
+    pub ann_add: str = ""
+}
+
+/// Random valid op body for the simulation (weighted across every op type in doc 04 §6.2).
+pub fn gen_body(mut rng: Rng, ann_ids: Vec<str>, dev_idx: u64, op_counter: u64, cursor_hint: u64, assets: Vec<AssetInfo>) -> GenOp {
+    let roll = rng.range(100)
+    let aidx = rng.range(assets.len())
+    let asset = assets[aidx].asset_id.clone()
+    let total = assets[aidx].coord_total
+    if roll < 14 {
+        let page = 1 + rng.range(total)
+        let reason = if rng.chance(50, 100) { "jump" } else if rng.chance(50, 100) { "page_turn" } else { "open" }
+        return GenOp { body: .PositionUpdate(PositionUpdate {
+            asset_id: asset,
+            locator: Locator { kind: "fixed_pages", page: page, global_offset: 0, progression_milli: 0 },
+            reason: reason,
+        }) }
+    }
+    if roll < 42 {
+        let r1 = sim_range(mut rng, total)
+        let ranges: Vec<Range> = [r1]
+        if rng.chance(20, 100) { ranges.push(sim_range(mut rng, total)) }
+        let src = if rng.chance(80, 100) { "page_view" } else if rng.chance(50, 100) { "manual" } else { "import" }
+        return GenOp { body: .ReadEvidence(ReadEvidence {
+            asset_id: asset,
+            ranges: normalize_ranges(ranges),
+            source: src,
+            session_id: if rng.chance(50, 100) { "sess-ev-${dev_idx}-${op_counter}" } else { "" },
+            layout_fingerprint: if rng.chance(50, 100) { "layout-a" } else { "" },
+        }) }
+    }
+    if roll < 54 {
+        let kind = if rng.chance(70, 100) { "unread" } else { "reset" }
+        if rng.chance(15, 100) {
+            return GenOp { body: .ReadMask(ReadMask { asset_id: asset, ranges: [], whole: true, kind: kind }) }
+        }
+        let r1 = sim_range(mut rng, total)
+        let ranges: Vec<Range> = [r1]
+        if rng.chance(25, 100) { ranges.push(sim_range(mut rng, total)) }
+        return GenOp { body: .ReadMask(ReadMask { asset_id: asset, ranges: ranges, whole: false, kind: kind }) }
+    }
+    if roll < 65 {
+        let ann_id = "ann-${dev_idx}-${op_counter}"
+        let kind = if rng.chance(60, 100) { "highlight" } else if rng.chance(50, 100) { "note" } else { "bookmark" }
+        let rg: Option<Range> = if rng.chance(75, 100) { .Some(sim_range(mut rng, total)) } else { .None }
+        return GenOp {
+            body: .AnnotationCreate(AnnotationCreate {
+                annotation_id: ann_id.clone(),
+                asset_id: asset,
+                kind: kind,
+                anchor: "anchor-${dev_idx}-${op_counter}",
+                range: rg,
+                quote: "quote text ${op_counter}",
+                note: "note ${dev_idx}-${op_counter}",
+                style: if rng.chance(50, 100) { "yellow" } else { "blue" },
+                chapter_title: "Chapter ${rng.range(10)}",
+            }),
+            ann_add: ann_id,
+        }
+    }
+    if roll < 77 {
+        if ann_ids.len() == 0 {
+            let ann_id = "ann-${dev_idx}-${op_counter}"
+            return GenOp {
+                body: .AnnotationCreate(AnnotationCreate {
+                    annotation_id: ann_id.clone(), asset_id: asset, kind: "note", anchor: "a",
+                    range: .None, quote: "q", note: "first", style: "yellow",
+                }),
+                ann_add: ann_id,
+            }
+        }
+        let aid = ann_ids[rng.range(ann_ids.len())].clone()
+        let fields = AnnotationPatchFields {}
+        if rng.chance(65, 100) { fields.note = .Some("patched note ${dev_idx}-${op_counter}") }
+        if rng.chance(45, 100) { fields.style = .Some(if rng.chance(50, 100) { "green" } else { "red" }) }
+        if rng.chance(25, 100) { fields.quote = .Some("patched quote ${op_counter}") }
+        if rng.chance(20, 100) { fields.range = .Some(sim_range(mut rng, 60)) }
+        if fields.note.is_none() && fields.style.is_none() && fields.quote.is_none() && fields.range.is_none() {
+            fields.note = .Some("fallback note ${op_counter}")
+        }
+        let base_for_conflict = if rng.chance(40, 100) { 0 } else { cursor_hint }
+        return GenOp { body: .AnnotationPatch(AnnotationPatch {
+            annotation_id: aid,
+            fields: fields,
+            base_seq: base_for_conflict,
+        }) }
+    }
+    if roll < 85 {
+        if ann_ids.len() == 0 {
+            return GenOp { body: .ReadingStatePatch(ReadingStatePatch {
+                asset_id: asset,
+                fields: ReadingPatchFields { status: .Some("reading") },
+            }) }
+        }
+        let aid = ann_ids[rng.range(ann_ids.len())].clone()
+        let base_for_delete = if rng.chance(40, 100) { 0 } else { cursor_hint }
+        return GenOp { body: .AnnotationDelete(AnnotationDelete {
+            annotation_id: aid,
+            base_seq: base_for_delete,
+        }) }
+    }
+    if roll < 91 {
+        let fields = ReadingPatchFields {}
+        let status_roll = rng.range(100)
+        if status_roll < 55 {
+            let st = if rng.chance(30, 100) { "finished" } else if rng.chance(60, 100) { "reading" } else if rng.chance(50, 100) { "paused" } else { "dnf" }
+            fields.status = .Some(st)
+        }
+        if rng.chance(35, 100) { fields.rating = .Some(1 + rng.range(5)) }
+        if rng.chance(30, 100) { fields.notes = .Some("notes ${rng.range(100)}") }
+        if rng.chance(20, 100) { fields.physical_page = .Some(1 + rng.range(300)) }
+        if rng.chance(10, 100) { fields.started_at = .Some(1_700_000_000_000 + rng.range(1_000_000)) }
+        return GenOp { body: .ReadingStatePatch(ReadingStatePatch { asset_id: asset, fields: fields }) }
+    }
+    if roll < 95 {
+        let cid = "col-${1 + rng.range(3)}"
+        let name: Option<str> = if rng.chance(70, 100) { .Some("Collection ${rng.range(10)}") } else { .None }
+        let desc: Option<str> = if rng.chance(40, 100) { .Some("desc") } else { .None }
+        let order: Option<u64> = if rng.chance(60, 100) { .Some(rng.range(100)) } else { .None }
+        return GenOp { body: .CollectionUpsert(CollectionUpsert {
+            collection_id: cid, name: name, description: desc, sort_order: order,
+        }) }
+    }
+    if roll < 97 {
+        return GenOp { body: .CollectionDelete(CollectionDelete { collection_id: "col-${1 + rng.range(3)}" }) }
+    }
+    if roll < 99 {
+        let cid = "col-${1 + rng.range(3)}"
+        let wid = "work-${1 + rng.range(8)}"
+        let present = rng.chance(75, 100)
+        let pos: Option<u64> = if rng.chance(70, 100) { .Some(rng.range(100)) } else { .None }
+        return GenOp { body: .CollectionItemSet(CollectionItemSet {
+            collection_id: cid, work_id: wid, present: present, position: pos,
+        }) }
+    }
+    let started = 1_700_000_000_000 + rng.range(5_000_000)
+    let ended = started + rng.range(3_600_000)
+    let active = rng.range(3_600_000)
+    if rng.chance(5, 100) { ended = started - 1000 }
+    if rng.chance(4, 100) { ended = started + 90_000_000; active = 90_000_000 }
+    let off = (rng.range(9).to_i64() - 4) * 60
+    GenOp { body: .SessionRecord(SessionRecord {
+        session_id: "sess-${dev_idx}-${op_counter}",
+        asset_id: asset,
+        started_at: started,
+        ended_at: ended,
+        active_ms: active,
+        units_seen: rng.range(100),
+        layout_fingerprint: "layout-${rng.range(3)}",
+        start_tz_offset_minutes: off,
+        end_tz_offset_minutes: off,
+    }) }
+}
+
+pub fn count_conflicts(st: UserState) -> u64 {
+    let n: u64 = 0
+    for a in st.annotations.values_view() {
+        if a.conflict_of.len() > 0 { n += 1 }
+    }
+    n
+}
+
+pub fn covered_total(st: UserState) -> u64 {
+    let n: u64 = 0
+    for r in st.read_states.values_view() { n += r.covered_units }
+    n
+}
+
+pub fn replay_state_from(ops: Vec<StoredOp>, assets: Map<str, AssetInfo>) -> UserState {
+    let st = UserState.new()
+    for i in 0..ops.len() {
+        st.apply(ops[i].op.clone(), ops[i].seq, assets)
+    }
+    st
+}
+
+/// Randomized 5-device convergence simulation: random op mix, reorders, duplicates,
+/// partial failures/dead letters, lost responses, compactions, one epoch restore.
+pub fn run_simulation(seed: u64) -> SimMetrics {
+    let rng = Rng.new(seed)
+    let epoch1 = "epoch-1-${seed}"
+    let epoch2 = "epoch-2-${seed}"
+    let mut_server = sim_server(epoch1)
+    let clients: Vec<Client> = []
+    for d in sim_devices() { clients.push(sim_client(d)) }
+    let assets = sim_assets()
+    let target = 180 + (seed % 4) * 30
+    let ann_ids: Vec<str> = []
+    let valid_ops: Vec<Op> = []
+    let seen_copies: Vec<str> = []
+    let generated: u64 = 0
+    let invalid_created: u64 = 0
+    let pushes: u64 = 0
+    let duplicate_responses: u64 = 0
+    let rejected_responses: u64 = 0
+    let pulls: u64 = 0
+    let compactions: u64 = 0
+    let epoch_resets: u64 = 0
+    let pushes_lost: u64 = 0
+
+    // Scripted baseline: collections exist, then a guaranteed delete-vs-edit conflict copy.
+    for j in 0..3 {
+        let cid = "col-${j + 1}"
+        let op = clients[0].enqueue_at(T0_SIM + j, 0, .CollectionUpsert(CollectionUpsert {
+            collection_id: cid,
+            name: .Some("Seed ${j + 1}"),
+            description: .Some("seed"),
+            sort_order: .Some(j),
+        }))
+        valid_ops.push(op)
+        generated += 1
+    }
+    clients[0].sync(mut mut_server, 100)
+    for di in 1..5 { clients[di].sync(mut mut_server, 100) }
+    let seed_create = clients[0].enqueue_at(T0_SIM + 10, clients[0].applied_seq, .AnnotationCreate(AnnotationCreate {
+        annotation_id: "ann-seed",
+        asset_id: "asset-a",
+        kind: "note",
+        anchor: "anchor-seed",
+        range: .None,
+        quote: "seed quote",
+        note: "seed note",
+        style: "yellow",
+    }))
+    valid_ops.push(seed_create)
+    generated += 1
+    ann_ids.push("ann-seed")
+    clients[0].sync(mut mut_server, 100)
+    let base_b = clients[1].applied_seq
+    for di in 1..5 { clients[di].sync(mut mut_server, 100) }
+    let seed_del = clients[0].enqueue_at(T0_SIM + 20, clients[0].applied_seq, .AnnotationDelete(AnnotationDelete {
+        annotation_id: "ann-seed",
+        base_seq: clients[0].applied_seq,
+    }))
+    valid_ops.push(seed_del)
+    generated += 1
+    clients[0].sync(mut mut_server, 100)
+    let seed_patch = clients[1].enqueue_at(T0_SIM + 30, base_b, .AnnotationPatch(AnnotationPatch {
+        annotation_id: "ann-seed",
+        fields: AnnotationPatchFields { note: .Some("seed conflict words") },
+        base_seq: base_b,
+    }))
+    valid_ops.push(seed_patch)
+    generated += 1
+    let seed_batch: Vec<Op> = [clients[1].outbox[0].clone()]
+    let seed_resp = clients[1].push_ops(mut mut_server, seed_batch)
+    for i in 0..seed_resp.conflict_copies.len() { seen_copies.push(seed_resp.conflict_copies[i].annotation_id.clone()) }
+    for di in 0..5 { clients[di].sync(mut mut_server, 100) }
+
+    let reset_at = target * 50 / 100
+    let thresholds: Vec<u64> = [target * 20 / 100, target * 42 / 100, target * 72 / 100, target * 88 / 100]
+    let backup: Option<Server> = .None
+    let backup_taken = false
+    let in_lost_window = false
+    let window_pushes: u64 = 0
+    let epoch_reset_done = false
+    let compact_stage: u64 = 0
+    let steps: u64 = 0
+
+    while generated < target || !epoch_reset_done {
+        if steps > 8000 { break }
+        steps += 1
+        // periodic compaction (skipped while simulating a lost-response window)
+        if compact_stage < thresholds.len() && !in_lost_window && generated >= thresholds[compact_stage] {
+            let _ = mut_server.compact()
+            compactions += 1
+            compact_stage += 1
+        }
+        // take backup and enter lost-response window
+        if !backup_taken && generated >= reset_at {
+            backup = .Some(mut_server.clone())
+            backup_taken = true
+            in_lost_window = true
+        }
+        // restore backup with new epoch once enough post-backup pushes have been committed with lost responses
+        if in_lost_window && (window_pushes >= 6 || generated >= target * 65 / 100) {
+            if backup is .Some(b) {
+                mut_server = Server.restored(b, epoch2)
+                in_lost_window = false
+                epoch_reset_done = true
+                epoch_resets += 1
+            }
+        }
+        let roll = rng.range(100)
+        if roll < 55 && generated < target {
+            let di = rng.range(5)
+            let wall = T0_SIM + 10_000 + generated * 10 + rng.range(5)
+            let base = clients[di].applied_seq
+            let gb = gen_body(mut rng, ann_ids, di, clients[di].op_counter, base, assets)
+            let op = clients[di].enqueue_at(wall, base, gb.body)
+            valid_ops.push(op)
+            generated += 1
+            if gb.ann_add.len() > 0 { ann_ids.push(gb.ann_add) }
+        } else if roll < 76 {
+            let di = rng.range(5)
+            if clients[di].outbox.len() > 0 {
+                let cap = if clients[di].outbox.len() < 8 { clients[di].outbox.len() } else { 8 }
+                let n = 1 + rng.range(cap)
+                let batch: Vec<Op> = []
+                for i in 0..n { batch.push(clients[di].outbox[i].clone()) }
+                if batch.len() > 0 && rng.chance(15, 100) { batch.push(batch[0].clone()) }
+                if rng.chance(8, 100) && !in_lost_window {
+                    let oid = clients[di].next_op_id()
+                    let hlc = clients[di].clock.tick(T0_SIM + 700_000 + steps)
+                    let inv = Op {
+                        op_id: oid,
+                        device_id: clients[di].device_id.clone(),
+                        hlc: hlc,
+                        base_seq: clients[di].applied_seq,
+                        body: sim_ev("asset-a", 310, 350, "page_view"),
+                    }
+                    batch.push(inv)
+                    invalid_created += 1
+                }
+                if batch.len() > 1 {
+                    for i in 0..batch.len() {
+                        let j = rng.range(batch.len())
+                        let tmp = batch[i].clone()
+                        batch[i] = batch[j].clone()
+                        batch[j] = tmp
+                    }
+                }
+                let dev_id = clients[di].device_id.clone()
+                let cl_epoch = clients[di].log_epoch.clone()
+                pushes += 1
+                if in_lost_window {
+                    // commit on server, then lose the response: client keeps outbox
+                    let _ = mut_server.push(dev_id, cl_epoch, batch)
+                    window_pushes += 1
+                    pushes_lost += 1
+                } else if rng.chance(6, 100) {
+                    // network drop before send
+                } else {
+                    let resp = clients[di].push_ops(mut mut_server, batch)
+                    if resp.status == 200 {
+                        duplicate_responses += resp.duplicates.len()
+                        rejected_responses += resp.rejected.len()
+                        for i in 0..resp.conflict_copies.len() {
+                            seen_copies.push(resp.conflict_copies[i].annotation_id.clone())
+                        }
+                    }
+                }
+            }
+        } else if roll < 95 {
+            let di = rng.range(5)
+            let use_sync = !in_lost_window && rng.chance(25, 100)
+            if use_sync {
+                let lim = 1 + rng.range(5)
+                let _ = clients[di].sync(mut mut_server, lim)
+            } else {
+                let lim = 1 + rng.range(5)
+                let pr = clients[di].pull_page(mut_server, lim)
+                if pr.status == 200 { pulls += 1 }
+            }
+        } else {
+            // idle / extra pull attempt
+            let di = rng.range(5)
+            let pr = clients[di].pull_page(mut_server, 3)
+            if pr.status == 200 { pulls += 1 }
+        }
+    }
+
+    // Final drain: repeated passes because a late client push can move server.seq ahead of
+    // clients that already converged earlier in the pass.
+    let drain_snapshots: u64 = 0
+    let all_synced = false
+    let drain_rounds: u64 = 0
+    while !all_synced && drain_rounds < 30 {
+        drain_rounds += 1
+        for di in 0..5 {
+            let behind = clients[di].applied_seq != mut_server.seq
+            let pending = clients[di].outbox.len() > 0
+            let epoch_off = clients[di].log_epoch != mut_server.log_epoch
+            if behind || pending || epoch_off || clients[di].epoch_mismatch || clients[di].cursor_expired {
+                let rep = clients[di].sync(mut mut_server, 100)
+                drain_snapshots += rep.snapshots
+            }
+        }
+        let ok_now = true
+        for di in 0..5 {
+            if clients[di].applied_seq != mut_server.seq { ok_now = false }
+            if clients[di].outbox.len() > 0 { ok_now = false }
+            if clients[di].log_epoch != mut_server.log_epoch { ok_now = false }
+            if clients[di].epoch_mismatch || clients[di].cursor_expired { ok_now = false }
+        }
+        if ok_now { all_synced = true }
+    }
+
+    let server_hash = state_hash(mut_server.state)
+    let all_converged = true
+    let all_hashes_equal = true
+    let snapshots: u64 = drain_snapshots
+    let dead_letters: u64 = 0
+    let replayed_dups: u64 = 0
+    for di in 0..5 {
+        if clients[di].applied_seq != mut_server.seq { all_converged = false }
+        if clients[di].log_epoch != mut_server.log_epoch { all_converged = false }
+        if clients[di].outbox.len() != 0 { all_converged = false }
+        if state_hash(clients[di].state) != server_hash { all_hashes_equal = false }
+        snapshots += clients[di].stats.snapshots
+        dead_letters += clients[di].dead_letters.len()
+        replayed_dups += clients[di].stats.duplicates
+    }
+    let client_info = ""
+    for di in 0..5 {
+        client_info.push("c")
+        client_info.push_u64(di)
+        client_info.push(":seq=")
+        client_info.push_u64(clients[di].applied_seq)
+        client_info.push(",ep=")
+        client_info.push(clients[di].log_epoch.clone())
+        client_info.push(",out=")
+        client_info.push_u64(clients[di].outbox.len())
+        client_info.push(",dead=")
+        client_info.push_u64(clients[di].dead_letters.len())
+        client_info.push(",eq=")
+        client_info.push_u64(if state_hash(clients[di].state) == server_hash { 1 } else { 0 })
+        client_info.push("; ")
+    }
+    // Fresh snapshot install match.
+    let fresh = Client.new("user-1", "019b5c39-1111-7000-8000-000000000009")
+    let snap = mut_server.snapshot()
+    fresh.install_snapshot(snap)
+    if state_hash(fresh.state) != server_hash { all_hashes_equal = false }
+
+    // Full reference replay from the final accepted log.
+    let all_ops = mut_server.all_ops_sorted()
+    let seq_contiguous = all_ops.len() == mut_server.seq
+    for i in 0..all_ops.len() {
+        if all_ops[i].seq != i + 1 { seq_contiguous = false }
+    }
+    let assets_map = mut_server.catalog.clone()
+    let ref_state = replay_state_from(all_ops.clone(), assets_map)
+    let reference_match = state_hash(ref_state) == server_hash
+
+    // Base snapshot at S + live suffix equals full replay.
+    let base_snap = mut_server.base_snapshot()
+    let base_state = base_snap.state.clone()
+    for i in 0..mut_server.live_ops.len() {
+        let stored = mut_server.live_ops[i].clone()
+        base_state.apply(stored.op, stored.seq, assets_map)
+    }
+    let base_suffix_match = state_hash(base_state) == server_hash
+
+    // Every valid generated op reached the server as accepted (never lost across epoch reset).
+    let valid_ops_accepted = true
+    let bad_valid = ""
+    for i in 0..valid_ops.len() {
+        if mut_server.processed.get_view(valid_ops[i].op_id) is .Some(p) {
+            if !p.accepted {
+                // Patches/deletes racing ahead of their create are legitimately rejected.
+                let tname = valid_ops[i].type_name()
+                if p.code != "annotation_not_found" || tname == "annotation.create" {
+                    valid_ops_accepted = false
+                    if bad_valid.len() == 0 { bad_valid = "${valid_ops[i].op_id}:${tname}:${p.code}" }
+                }
+            }
+        } else {
+            valid_ops_accepted = false
+            if bad_valid.len() == 0 { bad_valid = "${valid_ops[i].op_id}:missing" }
+        }
+    }
+    // Every conflict copy reported in a delivered push response survives in the final state.
+    let copies_preserved = true
+    for i in 0..seen_copies.len() {
+        if mut_server.state.annotations.get_view(seen_copies[i]) is .None { copies_preserved = false }
+    }
+    let final_annotations = mut_server.state.annotations.len()
+    let final_conflicts = count_conflicts(mut_server.state)
+    if final_conflicts < 1 { copies_preserved = false }
+
+    // Replay accepted ops from one device: all duplicates, no seq/state/count change.
+    let replay_batch: Vec<Op> = []
+    for i in 0..all_ops.len() {
+        if replay_batch.len() < 30 {
+            let op = all_ops[i].op.clone()
+            if op.device_id == "019b5c30-1111-7000-8000-000000000001" {
+                replay_batch.push(op)
+            }
+        }
+    }
+    let before_seq = mut_server.seq
+    let before_hash = state_hash(mut_server.state)
+    let before_cov = covered_total(mut_server.state)
+    let before_sessions = mut_server.state.sessions.len()
+    let before_stats = mut_server.state.daily_stats.len()
+    let before_hist = mut_server.state.history.len()
+    let ep = mut_server.log_epoch.clone()
+    let replay_resp = mut_server.push("019b5c30-1111-7000-8000-000000000001", ep, replay_batch)
+    let replay_dups = replay_resp.duplicates.len()
+    let replay_safe = replay_resp.status == 200 && replay_resp.accepted.len() == 0
+    if replay_resp.duplicates.len() != replay_batch.len() { replay_safe = false }
+    if mut_server.seq != before_seq { replay_safe = false }
+    if state_hash(mut_server.state) != before_hash { replay_safe = false }
+    if covered_total(mut_server.state) != before_cov { replay_safe = false }
+    if mut_server.state.sessions.len() != before_sessions { replay_safe = false }
+    if mut_server.state.annotations.len() != final_annotations { replay_safe = false }
+    if mut_server.state.daily_stats.len() != before_stats { replay_safe = false }
+    if mut_server.state.history.len() != before_hist { replay_safe = false }
+
+    SimMetrics {
+        seed: seed,
+        target_ops: target,
+        generated_ops: generated,
+        invalid_ops: invalid_created,
+        pushes: pushes,
+        duplicate_responses: duplicate_responses,
+        rejected_responses: rejected_responses,
+        dead_letters: dead_letters,
+        pulls: pulls,
+        snapshots: snapshots,
+        compactions: compactions,
+        epoch_resets: epoch_resets,
+        conflict_copies_created: seen_copies.len(),
+        final_seq: mut_server.seq,
+        final_covered_units: covered_total(mut_server.state),
+        final_annotations: final_annotations,
+        final_conflict_copies: final_conflicts,
+        final_sessions: mut_server.state.sessions.len(),
+        final_collections: mut_server.state.collections.len(),
+        final_history: mut_server.state.history.len(),
+        final_daily_stats: mut_server.state.daily_stats.len(),
+        replayed_duplicates: replay_dups,
+        all_converged: all_converged,
+        all_hashes_equal: all_hashes_equal,
+        reference_match: reference_match,
+        base_suffix_match: base_suffix_match,
+        seq_contiguous: seq_contiguous,
+        valid_ops_accepted: valid_ops_accepted,
+        copies_preserved: copies_preserved,
+        replay_safe: replay_safe,
+        state_hash: server_hash,
+        client_info: client_info,
+        bad_valid: bad_valid,
+    }
+}
+
+const T0_SIM: u64 = 1_700_000_000_000
+
+pub fn metrics_line(m: SimMetrics) -> str {
+    let s = ""
+    s.push("seed=")
+    s.push_u64(m.seed)
+    s.push(" target=")
+    s.push_u64(m.target_ops)
+    s.push(" gen=")
+    s.push_u64(m.generated_ops)
+    s.push(" invalid=")
+    s.push_u64(m.invalid_ops)
+    s.push(" pushes=")
+    s.push_u64(m.pushes)
+    s.push(" dup_resp=")
+    s.push_u64(m.duplicate_responses)
+    s.push(" rej=")
+    s.push_u64(m.rejected_responses)
+    s.push(" dead=")
+    s.push_u64(m.dead_letters)
+    s.push(" pulls=")
+    s.push_u64(m.pulls)
+    s.push(" snaps=")
+    s.push_u64(m.snapshots)
+    s.push(" comp=")
+    s.push_u64(m.compactions)
+    s.push(" epochs=")
+    s.push_u64(m.epoch_resets)
+    s.push(" cc_seen=")
+    s.push_u64(m.conflict_copies_created)
+    s.push(" seq=")
+    s.push_u64(m.final_seq)
+    s.push(" cov=")
+    s.push_u64(m.final_covered_units)
+    s.push(" ann=")
+    s.push_u64(m.final_annotations)
+    s.push(" cc_final=")
+    s.push_u64(m.final_conflict_copies)
+    s.push(" sess=")
+    s.push_u64(m.final_sessions)
+    s.push(" cols=")
+    s.push_u64(m.final_collections)
+    s.push(" hist=")
+    s.push_u64(m.final_history)
+    s.push(" stats=")
+    s.push_u64(m.final_daily_stats)
+    s.push(" replay_dup=")
+    s.push_u64(m.replayed_duplicates)
+    s.push(" conv=")
+    s.push_u64(if m.all_converged { 1 } else { 0 })
+    s.push(" hashes=")
+    s.push_u64(if m.all_hashes_equal { 1 } else { 0 })
+    s.push(" ref=")
+    s.push_u64(if m.reference_match { 1 } else { 0 })
+    s.push(" basesuffix=")
+    s.push_u64(if m.base_suffix_match { 1 } else { 0 })
+    s.push(" seqcontig=")
+    s.push_u64(if m.seq_contiguous { 1 } else { 0 })
+    s.push(" validok=")
+    s.push_u64(if m.valid_ops_accepted { 1 } else { 0 })
+    s.push(" copiesok=")
+    s.push_u64(if m.copies_preserved { 1 } else { 0 })
+    s.push(" replayok=")
+    s.push_u64(if m.replay_safe { 1 } else { 0 })
+    s.push(" hash=")
+    s.push(m.state_hash)
+    s.push(" clients=")
+    s.push(m.client_info)
+    s.push(" bad=")
+    s.push(m.bad_valid)
+    s
+}

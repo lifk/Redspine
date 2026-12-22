@@ -1,0 +1,277 @@
+/// In-memory auth/session/catalog store for the N1 spike.
+///
+/// - Passwords: Argon2id via std.crypto (unaudited; dev/test KDF layer per ADR-015).
+/// - Sessions: the cookie carries a 256-bit random token; only its SHA-256 hex digest is stored.
+/// - Every unsafe cookie request must echo the per-session CSRF token in X-CSRF-Token.
+namespace spike_http;
+
+@derive(Copy)
+struct FailureBucket {
+    count: u64,
+    window_start_s: u64,
+}
+
+struct StoredSession {
+    username: str,
+    csrf_token: str,
+    expires_at_s: u64,
+    expires_at: str,
+}
+
+pub struct SessionInfo {
+    pub username: str,
+    pub csrf_token: str,
+    pub expires_at: str,
+}
+
+struct StoreData {
+    has_user: bool,
+    username: str,
+    salt_hex: str,
+    hash_hex: str,
+    sessions: Map<str, StoredSession>,
+    works: Vec<WorkView>,
+    next_revision: u64,
+    failures: Map<str, FailureBucket>,
+}
+
+priv fn store_empty() -> StoreData {
+    let works: Vec<WorkView> = [
+        WorkView {
+            id: "019b5c1e-0000-7000-8000-000000000101",
+            title: "The Left Hand of Darkness",
+            authors: ["Ursula K. Le Guin"],
+            revision: 1u64,
+        },
+        WorkView {
+            id: "019b5c1e-0000-7000-8000-000000000102",
+            title: "A Wizard of Earthsea",
+            authors: ["Ursula K. Le Guin"],
+            revision: 1u64,
+        },
+    ]
+    StoreData {
+        has_user: false,
+        username: "",
+        salt_hex: "",
+        hash_hex: "",
+        sessions: Map.new<str, StoredSession>(),
+        works,
+        next_revision: 3u64,
+        failures: Map.new<str, FailureBucket>(),
+    }
+}
+
+/// Argon2id tag for password under the spike parameters.
+fn derive_tag(password: str, salt: [u8]) -> Option<Vec<u8>> {
+    try {
+        Option.Some(std.crypto.argon2id(password, salt, ARGON_MEM_KIB, ARGON_ITERATIONS, ARGON_PARALLELISM, ARGON_TAG_LEN)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn clone_author_slice(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..xs.len {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+pub service AuthStore {
+    fn seed_owner(username: str, salt: [u8], password: str) -> bool;
+    fn login(username: str, password: str, token_hash: str, csrf_token: str, now_s: u64, expires_at_s: u64, expires_at: str) -> Option<UserView>;
+    fn lookup(token_hash: str, now_s: u64) -> Option<SessionInfo>;
+    fn revoke(token_hash: str) -> bool;
+    fn create_work(work_id: str, title: str, authors: Vec<str>) -> WorkView;
+    fn list_works() -> Vec<WorkView>;
+    fn login_blocked(key: str, now_s: u64) -> bool;
+    fn note_login_failure(key: str, now_s: u64);
+    fn clear_login_failures(key: str);
+}
+
+pub layer AuthStoreMem: AuthStore {
+    let state: std.sync.Mutex<StoreData> = std.sync.Mutex.new<StoreData>(store_empty())
+
+    fn seed_owner(username: str, salt: [u8], password: str) -> bool {
+        let tag: Vec<u8> = match derive_tag(password, salt) {
+            .Some(t) => t,
+            .None => return false,
+        }
+        let salt_hex: str = std.enc.hex_str(salt)
+        let hash_hex: str = std.enc.hex_str(tag.view_of())
+        std.sync.Mutex.with<StoreData, ()>(state, |mut s: StoreData| {
+            s.has_user = true
+            s.username = username.clone()
+            s.salt_hex = salt_hex.clone()
+            s.hash_hex = hash_hex.clone()
+        })
+        true
+    }
+
+    fn login_blocked(key: str, now_s: u64) -> bool {
+        std.sync.Mutex.with<StoreData, bool>(state, |mut s: StoreData| -> bool {
+            match s.failures.get_view(key) {
+                .Some(b) => {
+                    if now_s >= b.window_start_s && now_s - b.window_start_s < 60u64 {
+                        b.count >= 10u64
+                    } else {
+                        false
+                    }
+                },
+                .None => false,
+            }
+        })
+    }
+
+    fn note_login_failure(key: str, now_s: u64) {
+        std.sync.Mutex.with<StoreData, ()>(state, |mut s: StoreData| {
+            let next: FailureBucket = match s.failures.get_view(key) {
+                .Some(b) => {
+                    if now_s >= b.window_start_s && now_s - b.window_start_s < 60u64 {
+                        FailureBucket { count: b.count + 1u64, window_start_s: b.window_start_s }
+                    } else {
+                        FailureBucket { count: 1u64, window_start_s: now_s }
+                    }
+                },
+                .None => FailureBucket { count: 1u64, window_start_s: now_s },
+            }
+            s.failures.insert(key.clone(), move next)
+        })
+    }
+
+    fn clear_login_failures(key: str) {
+        std.sync.Mutex.with<StoreData, ()>(state, |mut s: StoreData| {
+            let _ = s.failures.remove(key)
+        })
+    }
+
+    fn login(username: str, password: str, token_hash: str, csrf_token: str, now_s: u64, expires_at_s: u64, expires_at: str) -> Option<UserView> {
+        // Copy out what we need, then run the KDF outside the lock.
+        let (has_user, stored_name, salt_hex, hash_hex): (bool, str, str, str) =
+            std.sync.Mutex.with<StoreData, (bool, str, str, str)>(state, |mut s: StoreData| -> (bool, str, str, str) {
+                (s.has_user, s.username.clone(), s.salt_hex.clone(), s.hash_hex.clone())
+            })
+        let matched: bool = if has_user && stored_name == username {
+            let salt: Vec<u8> = try {
+                std.enc.hex_decode_vec(salt_hex)?
+            } catch {
+                std.Malformed { .. } => Vec.new<u8>(),
+            }
+            let stored_tag: Vec<u8> = try {
+                std.enc.hex_decode_vec(hash_hex)?
+            } catch {
+                std.Malformed { .. } => Vec.new<u8>(),
+            }
+            let computed: Option<Vec<u8>> = derive_tag(password, salt.view_of())
+            match computed {
+                .Some(c) => stored_tag.len() == c.len() && std.crypto.ct_eq(c.view_of(), stored_tag.view_of()),
+                .None => false,
+            }
+        } else {
+            // Run the KDF for unknown users too (dummy salt) so timing does not reveal accounts.
+            let dummy_salt: [u8; 16] = [0x5au8; 16]
+            let _ = derive_tag(password, dummy_salt);
+            false
+        }
+        if !matched {
+            return Option.None
+        }
+        let user: UserView = UserView { id: OWNER_ID.clone(), username: username.clone(), role: OWNER_ROLE.clone() }
+        std.sync.Mutex.with<StoreData, ()>(state, |mut s: StoreData| {
+            s.sessions.insert(token_hash.clone(), StoredSession {
+                username: username.clone(),
+                csrf_token: csrf_token.clone(),
+                expires_at_s,
+                expires_at: expires_at.clone(),
+            })
+        })
+        cleanup_expired(state, now_s)
+        Option.Some(move user)
+    }
+
+    fn lookup(token_hash: str, now_s: u64) -> Option<SessionInfo> {
+        std.sync.Mutex.with<StoreData, Option<SessionInfo>>(state, |mut s: StoreData| -> Option<SessionInfo> {
+            match s.sessions.get_view(token_hash) {
+                .Some(sess) => {
+                    if sess.expires_at_s <= now_s {
+                        Option.None
+                    } else {
+                        Option.Some(SessionInfo {
+                            username: sess.username.clone(),
+                            csrf_token: sess.csrf_token.clone(),
+                            expires_at: sess.expires_at.clone(),
+                        })
+                    }
+                },
+                .None => Option.None,
+            }
+        })
+    }
+
+    fn revoke(token_hash: str) -> bool {
+        std.sync.Mutex.with<StoreData, bool>(state, |mut s: StoreData| -> bool {
+            s.sessions.remove(token_hash) is Option.Some(_)
+        })
+    }
+
+    fn create_work(work_id: str, title: str, authors: Vec<str>) -> WorkView {
+        std.sync.Mutex.with<StoreData, WorkView>(state, |mut s: StoreData| -> WorkView {
+            let rev: u64 = s.next_revision
+            s.next_revision = rev + 1u64
+            let stored_authors: Vec<str> = clone_author_slice(authors.view_of())
+            let w: WorkView = WorkView {
+                id: work_id.clone(),
+                title: title.clone(),
+                authors: clone_author_slice(authors.view_of()),
+                revision: rev,
+            }
+            s.works.push(WorkView {
+                id: work_id.clone(),
+                title: title.clone(),
+                authors: stored_authors,
+                revision: rev,
+            })
+            w
+        })
+    }
+
+    fn list_works() -> Vec<WorkView> {
+        std.sync.Mutex.with<StoreData, Vec<WorkView>>(state, |mut s: StoreData| -> Vec<WorkView> {
+            let out: Vec<WorkView> = []
+            for i in 0..s.works.len() {
+                let w = s.works[i]
+                let authors: Vec<str> = []
+                for j in 0..w.authors.len() {
+                    authors.push(w.authors[j].clone())
+                }
+                out.push(WorkView {
+                    id: w.id.clone(),
+                    title: w.title.clone(),
+                    authors,
+                    revision: w.revision,
+                })
+            }
+            out
+        })
+    }
+}
+
+/// Removes expired sessions without holding the lock across KDF work.
+fn cleanup_expired(state: std.sync.Mutex<StoreData>, now_s: u64) {
+    std.sync.Mutex.with<StoreData, ()>(state, |mut s: StoreData| {
+        let keys: Vec<str> = []
+        for k in s.sessions.keys_view() {
+            if match s.sessions.get_view(k) {
+                .Some(sess) => sess.expires_at_s <= now_s,
+                .None => false,
+            } {
+                keys.push(k.clone())
+            }
+        }
+        for k in keys {
+            let _ = s.sessions.remove(k)
+        }
+    })
+}

@@ -1,0 +1,81 @@
+/// PDFium-backed `PageRasterizer` layer over the C shim. Linux x86-64 only in this spike.
+namespace spike_pdf
+
+/// Maps C shim status + PDFium error codes into the backend-neutral error type.
+pub fn map_native_error(status: i32, native_err: i32) -> RasterError {
+    if status == -2i32 {
+        if native_err == 4i32 {
+            .DocumentEncrypted
+        } else if native_err == 2i32 || native_err == 3i32 {
+            .CorruptDocument
+        } else {
+            .DocumentOpenFailed { code: native_err }
+        }
+    } else if status == -3i32 {
+        .InvalidPage { page: 0u32 }
+    } else if status == -4i32 {
+        .BitmapTooLarge { width: 0u32, height: 0u32 }
+    } else if status == -6i32 || status == -1i32 {
+        .InvalidRequest
+    } else {
+        .RenderFailed { code: status * 1000i32 + native_err }
+    }
+}
+
+pub layer PdfiumRasterizer: PageRasterizer needs { PdfiumLib } {
+    fn open(data: [u8]) -> RasterDocument fails { RasterError } {
+        let err: i32 = 0i32
+        let handle: Option<std.ffi.MutPtr<u8>> = PdfiumLib.open(data, mut err)
+        let .Some(h) = handle else {
+            fail map_native_error(-2i32, err)
+        }
+        RasterDocument { handle: .Some(h), pages: 0u32, width_pt: 0u32, height_pt: 0u32 }
+    }
+
+    fn page_count(doc: RasterDocument) -> u32 fails { RasterError } {
+        let .Some(h) = doc.handle else { fail .BackendUnavailable }
+        let pages: i32 = 0i32
+        let err: i32 = 0i32
+        let rc: i32 = PdfiumLib.page_count(h, mut pages, mut err)
+        if rc != 0i32 { fail map_native_error(rc, err) }
+        if pages < 0i32 { fail .RenderFailed { code: pages } }
+        pages.to_u32()
+    }
+
+    fn render_page(doc: RasterDocument, page: u32, scale: f64, rotation: Rotation) -> RgbaBitmap fails { RasterError } {
+        let .Some(h) = doc.handle else { fail .BackendUnavailable }
+        if !valid_scale(scale) { fail .InvalidScale }
+        let page_i: i32 = page.to_i32()
+        let deg: i32 = rotation.degrees()
+        let w: i32 = 0i32
+        let hh: i32 = 0i32
+        let err: i32 = 0i32
+        let rc: i32 = PdfiumLib.page_size(h, page_i, scale, deg, mut w, mut hh, mut err)
+        if rc != 0i32 { fail map_native_error(rc, err) }
+        if w <= 0i32 || hh <= 0i32 {
+            fail .RenderFailed { code: rc }
+        }
+        let wu: u32 = w.to_u32()
+        let hu: u32 = hh.to_u32()
+        if wu > MAX_RASTER_DIM || hu > MAX_RASTER_DIM || wu.to_u64() * hu.to_u64() > MAX_RASTER_PIXELS {
+            fail .BitmapTooLarge { width: wu, height: hu }
+        }
+        let pixels = RgbaBitmap.new(wu, hu)
+        let len: u64 = pixels.pixels.len()
+        let got_w: i32 = 0i32
+        let got_h: i32 = 0i32
+        let err2: i32 = 0i32
+        let rc2: i32 = PdfiumLib.render_page(h, page_i, scale, deg, mut pixels.pixels.slice_mut(0u64, len), mut got_w, mut got_h, mut err2)
+        if rc2 != 0i32 { fail map_native_error(rc2, err2) }
+        if got_w.to_u32() != wu || got_h.to_u32() != hu {
+            fail .RenderFailed { code: 2i32 }
+        }
+        pixels
+    }
+
+    fn close(doc: RasterDocument) {
+        if doc.handle is .Some(h) {
+            PdfiumLib.close(h)
+        }
+    }
+}

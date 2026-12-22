@@ -1,0 +1,340 @@
+/// S5 fallback path: Blood pkg/http server-rendered HTML admin.
+/// Login form -> HttpOnly/SameSite=Strict session cookie + CSRF token -> catalog page,
+/// with same-origin style + minimal progressive JS and strict CSP.
+namespace spike_web_fallback
+
+const SESSION_COOKIE: str = "sanguine_admin_sid"
+const CSP: str = "default-src 'self'; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+const ROUTE_ROOT: u32 = 1u32
+const ROUTE_HEALTH: u32 = 2u32
+const ROUTE_ADMIN: u32 = 3u32
+const ROUTE_ADMIN_SLASH: u32 = 4u32
+const ROUTE_LOGIN_GET: u32 = 5u32
+const ROUTE_LOGIN_POST: u32 = 6u32
+const ROUTE_LOGOUT: u32 = 7u32
+const ROUTE_CATALOG: u32 = 8u32
+const ROUTE_CSS: u32 = 9u32
+const ROUTE_JS: u32 = 10u32
+
+/// Pure credential check for the demo admin account.
+pub fn credentials_ok(user: str, pass: str) -> bool {
+    user == "admin" && pass == "sanguine"
+}
+
+/// Escapes HTML text/attribute metacharacters.
+pub fn escape_html(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+pub struct Session {
+    id: str
+    csrf: str
+    user: str
+    authed: bool
+}
+
+/// Catalog placeholder rows (the same fixture as the wasm app).
+pub fn catalog() -> Vec<(str, str)> {
+    [
+        ("The Left Hand of Darkness", "Ursula K. Le Guin"),
+        ("Piranesi", "Susanna Clarke"),
+        ("A Wizard of Earthsea", "Ursula K. Le Guin"),
+    ]
+}
+
+/// Pure POST CSRF check: the form token must equal the session's token in constant time.
+pub fn csrf_matches(expected: str, got: str) -> bool {
+    std.crypto.ct_eq(expected, got)
+}
+
+priv fn new_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let u: std.Uuid = std.Uuid.v4()?
+    u.text()
+}
+
+priv fn frontend_path(_req: http.Request) -> str {
+    ""
+}
+
+priv fn body_text(req: http.Request) -> str {
+    std.text.from_utf8_slice(req.body_bytes()) ?? ""
+}
+
+priv fn secure_request(req: http.Request) -> bool {
+    match req.header("X-Forwarded-Proto") {
+        .Some(v) => v == "https",
+        .None => false,
+    }
+}
+
+priv fn cookie_header(req: http.Request) -> Option<str> {
+    match req.header("Cookie") {
+        .Some(h) => http.Cookie.get(h, SESSION_COOKIE),
+        .None => Option.None,
+    }
+}
+
+priv fn page_head(title: str) -> str {
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>$title · Sanguine Admin</title>\n<link rel=\"stylesheet\" href=\"/admin/admin.css\">\n</head>\n<body>\n<main>\n"
+}
+
+priv fn login_page(csrf: str, error: str) -> str {
+    let out: str = page_head("Sign in")
+    out.push("<h1>Sanguine Admin</h1>\n")
+    out.push("<p class=\"muted\">Sign in to the Blood Web admin (server-rendered fallback).</p>\n")
+    if error.len() > 0 {
+        out.push("<p id=\"error\" role=\"alert\">${escape_html(error)}</p>\n")
+    }
+    out.push("<form method=\"post\" action=\"/admin/login\" class=\"card\">\n")
+    out.push("<input type=\"hidden\" name=\"_csrf\" value=\"${escape_html(csrf)}\">\n")
+    out.push("<label for=\"user\">Username</label>\n<input id=\"user\" name=\"user\" autocomplete=\"username\" required>\n")
+    out.push("<label for=\"pass\">Password</label>\n<input id=\"pass\" name=\"pass\" type=\"password\" autocomplete=\"current-password\" required>\n")
+    out.push("<button type=\"submit\">Sign in</button>\n</form>\n")
+    out.push("<p class=\"muted\">Demo account: admin / sanguine</p>\n")
+    out.push("<noscript><p class=\"muted\">JavaScript is optional; the admin works without it.</p></noscript>\n")
+    out.push("<script src=\"/admin/admin.js\" defer></script>\n</main>\n</body>\n</html>\n")
+    out
+}
+
+priv fn catalog_page(user: str, csrf: str) -> str {
+    let rows: Vec<(str, str)> = catalog()
+    let out: str = page_head("Catalog")
+    out.push("<header class=\"top\"><h1>Sanguine Admin</h1><span class=\"muted\">Signed in as ${escape_html(user)}</span></header>\n")
+    out.push("<section class=\"card\"><h2>Catalog</h2>\n<table><thead><tr><th>Title</th><th>Author</th></tr></thead><tbody>\n")
+    for i in 0..rows.len() {
+        out.push("<tr><td>${escape_html(rows[i].0)}</td><td>${escape_html(rows[i].1)}</td></tr>\n")
+    }
+    out.push("</tbody></table>\n<p class=\"muted\">Catalog placeholder · API wiring follows in S5/M2</p>\n")
+    out.push("<form method=\"post\" action=\"/admin/logout\" data-confirm=\"Sign out of the admin?\">\n")
+    out.push("<input type=\"hidden\" name=\"_csrf\" value=\"${escape_html(csrf)}\">\n")
+    out.push("<button type=\"submit\">Sign out</button>\n</form></section>\n")
+    out.push("<script src=\"/admin/admin.js\" defer></script>\n</main>\n</body>\n</html>\n")
+    out
+}
+
+priv fn with_security(move res: http.Response, cookie: Option<str>) -> http.Response {
+    let r: http.Response = res
+        .with_header("Content-Security-Policy", CSP)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cache-Control", "no-store")
+    match cookie {
+        .Some(c) => r.with_header("Set-Cookie", c),
+        .None => r,
+    }
+}
+
+priv fn html_reply(status: u16, body: str, cookie: Option<str>) -> http.Outcome {
+    let res: http.Response = http.Response.html(status, http.SafeHtml.raw_trusted(body.clone()))
+    http.Outcome.Reply(with_security(move res, cookie))
+}
+
+priv fn redirect(location: str, cookie: Option<str>) -> http.Outcome {
+    let res: http.Response = http.Response.status(303u16).with_header("Location", location)
+    http.Outcome.Reply(with_security(move res, cookie))
+}
+
+priv fn session_cookie(sid: str, secure: bool, max_age: Option<u64>) -> Option<str> {
+    http.Cookie.format(SESSION_COOKIE, sid, http.CookieOptions {
+        http_only: true,
+        secure: secure,
+        same_site: http.SameSite.Strict,
+        path: "/admin",
+        max_age: max_age,
+    })
+}
+
+priv fn clear_cookie(secure: bool) -> Option<str> {
+    http.Cookie.format(SESSION_COOKIE, "", http.CookieOptions {
+        http_only: true,
+        secure: secure,
+        same_site: http.SameSite.Strict,
+        path: "/admin",
+        max_age: Option.Some(0u64),
+    })
+}
+
+priv fn new_store() -> u64 {
+    std.hot.box_new<Map<str, Session>>(Map.new<str, Session>())
+}
+
+priv layer FallbackEx: http.Exchange needs { std.sys.Random } {
+    let sessions_box: u64 = new_store()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Get, "/", ROUTE_ROOT, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/healthz", ROUTE_HEALTH, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/admin", ROUTE_ADMIN, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/admin/", ROUTE_ADMIN_SLASH, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/admin/login", ROUTE_LOGIN_GET, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Post, "/admin/login", ROUTE_LOGIN_POST, http.BodyPlan.Buffer { max_bytes: Option.Some(4096u64) })?
+        b.add_with_plan(http.Method.Get, "/admin/catalog", ROUTE_CATALOG, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Post, "/admin/logout", ROUTE_LOGOUT, http.BodyPlan.Buffer { max_bytes: Option.Some(4096u64) })?
+        b.add_with_plan(http.Method.Get, "/admin/admin.css", ROUTE_CSS, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/admin/admin.js", ROUTE_JS, http.BodyPlan.Discard)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let _ = frontend_path(req)
+        let secure: bool = secure_request(req)
+        match req.route_id {
+            ROUTE_ROOT | ROUTE_HEALTH => {
+                http.Outcome.Reply(http.Response.text(200u16, "ok\n").with_header("Content-Security-Policy", CSP))
+            }
+            ROUTE_CSS => {
+                let res: http.Response = http.Response.text(200u16, ADMIN_CSS.clone()).with_content_type("text/css; charset=utf-8")
+                http.Outcome.Reply(with_security(move res, Option.None))
+            }
+            ROUTE_JS => {
+                let res: http.Response = http.Response.text(200u16, ADMIN_JS.clone()).with_content_type("application/javascript; charset=utf-8")
+                http.Outcome.Reply(with_security(move res, Option.None))
+            }
+            ROUTE_LOGIN_POST => {
+                let sessions = std.hot.box_take<Map<str, Session>>(sessions_box)
+                defer std.hot.box_put<Map<str, Session>>(sessions_box, move sessions)
+                handle_login(mut sessions, req, secure)
+            }
+            ROUTE_ADMIN | ROUTE_ADMIN_SLASH | ROUTE_LOGIN_GET => {
+                {
+                    let sessions = std.hot.box_take<Map<str, Session>>(sessions_box)
+                    defer std.hot.box_put<Map<str, Session>>(sessions_box, move sessions)
+                    match existing_session(sessions, req) {
+                        .Some(s) if s.authed => redirect("/admin/catalog", Option.None),
+                        _ => {
+                            let sid: str = new_token() ?? ""
+                            let csrf: str = new_token() ?? ""
+                            if sid.len() == 0 || csrf.len() == 0 {
+                                return http.Outcome.Reply(http.Response.text(500u16, "random unavailable\n"))
+                            }
+                            sessions.insert(sid.clone(), Session { id: sid.clone(), csrf: csrf.clone(), user: "", authed: false })
+                            let cookie = session_cookie(sid, secure, Option.Some(43200u64))
+                            html_reply(200u16, login_page(csrf, ""), cookie)
+                        }
+                    }
+                }
+            }
+            ROUTE_CATALOG => {
+                let sessions = std.hot.box_take<Map<str, Session>>(sessions_box)
+                defer std.hot.box_put<Map<str, Session>>(sessions_box, move sessions)
+                match existing_session(sessions, req) {
+                    .Some(s) if s.authed => html_reply(200u16, catalog_page(s.user, s.csrf), Option.None),
+                    _ => redirect("/admin", Option.None),
+                }
+            }
+            ROUTE_LOGOUT => {
+                let sessions = std.hot.box_take<Map<str, Session>>(sessions_box)
+                defer std.hot.box_put<Map<str, Session>>(sessions_box, move sessions)
+                let body: str = body_text(req)
+                let pairs: Vec<(str, str)> = http.Form.parse(body)
+                let got: str = http.Form.get_cloned(pairs, "_csrf") ?? ""
+                match existing_session(sessions, req) {
+                    .Some(s) if s.authed && csrf_matches(s.csrf, got) => {
+                        let _ = sessions.shift_remove(s.id)
+                        redirect("/admin", clear_cookie(secure))
+                    }
+                    _ => html_reply(403u16, "<!doctype html><h1>403 Forbidden</h1><p>Invalid session or CSRF token.</p>", Option.None),
+                }
+            }
+            _ => http.Outcome.Reply(http.Response.status(404u16)),
+        }
+    }
+}
+
+priv fn existing_session(sessions: Map<str, Session>, req: http.Request) -> Option<Session> {
+    let sid: str = match cookie_header(req) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    match sessions.lookup(sid) {
+        .Some(s) => Option.Some(s.clone()),
+        .None => Option.None,
+    }
+}
+
+priv fn handle_login(mut sessions: Map<str, Session>, req: http.Request, secure: bool) -> http.Outcome needs { std.sys.Random } {
+    let sid: str = match cookie_header(req) {
+        .Some(v) => v,
+        .None => return html_reply(403u16, "<!doctype html><h1>403 Forbidden</h1><p>Missing session cookie.</p>", Option.None),
+    }
+    let sess: Session = match sessions.lookup(sid) {
+        .Some(s) => s.clone(),
+        .None => return html_reply(403u16, "<!doctype html><h1>403 Forbidden</h1><p>Unknown session.</p>", Option.None),
+    }
+    let body: str = body_text(req)
+    let pairs: Vec<(str, str)> = http.Form.parse(body)
+    let got_csrf: str = http.Form.get_cloned(pairs, "_csrf") ?? ""
+    if !csrf_matches(sess.csrf, got_csrf) {
+        return html_reply(403u16, "<!doctype html><h1>403 Forbidden</h1><p>CSRF token mismatch.</p>", Option.None)
+    }
+    let user: str = http.Form.get_cloned(pairs, "user") ?? ""
+    let pass: str = http.Form.get_cloned(pairs, "pass") ?? ""
+    if !credentials_ok(user, pass) {
+        return html_reply(401u16, login_page(sess.csrf, "Invalid username or password"), Option.None)
+    }
+    // Rotate session id and CSRF token on successful login.
+    let _ = sessions.shift_remove(sess.id)
+    let next_sid: str = new_token() ?? ""
+    let next_csrf: str = new_token() ?? ""
+    if next_sid.len() == 0 || next_csrf.len() == 0 {
+        return http.Outcome.Reply(http.Response.text(500u16, "random unavailable\n"))
+    }
+    sessions.insert(next_sid.clone(), Session { id: next_sid.clone(), csrf: next_csrf, user: "admin", authed: true })
+    let cookie = session_cookie(next_sid, secure, Option.Some(43200u64))
+    redirect("/admin/catalog", cookie)
+}
+
+const ADMIN_CSS: str = ":root { color-scheme: dark; font: 15px/1.5 system-ui, sans-serif; color: #edeef0; background: #101012 }\n* { box-sizing: border-box }\nbody { margin: 0; padding: 32px 16px; display: grid; justify-items: center }\nmain { width: min(100%, 620px) }\nh1 { font-size: 24px; letter-spacing: -0.4px; margin: 0 0 4px }\nh2 { font-size: 18px; margin: 0 0 12px }\n.muted { color: #a2a2aa; font-size: 13px }\n.top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 16px }\n.card { background: #181a20; border: 1px solid #ffffff18; border-radius: 12px; padding: 20px; display: grid; gap: 10px }\nlabel { font-size: 13px; color: #b6b6be }\ninput { width: 100%; padding: 8px 10px; border-radius: 6px; border: 1px solid #34363f; background: #111218; color: #efeff1; font: inherit }\nbutton { justify-self: start; padding: 7px 14px; border-radius: 7px; border: 1px solid #3d4658; background: #232733; color: #eef1f6; font: inherit; cursor: pointer }\nbutton:hover { background: #2c3140 }\n#error { color: #ffb6b5 }\ntable { width: 100%; border-collapse: collapse; font-size: 14px }\nth, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #2b2d36 }\nth { color: #a2a2aa; font-weight: 600 }\n"
+
+const ADMIN_JS: str = "// Minimal progressive enhancement; the admin works without JavaScript.\ndocument.documentElement.classList.add('js');\nfor (const form of document.querySelectorAll('form[data-confirm]')) {\n  form.addEventListener('submit', e => {\n    if (!window.confirm(form.dataset.confirm || 'Are you sure?')) e.preventDefault();\n  });\n}\nconst first = document.querySelector('form input:not([type=hidden])');\nif (first) first.focus();\n"
+
+priv struct Stop { message: str }
+
+priv fn bind_server(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { Stop } {
+    http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port }) catch {
+        e => fail Stop { message: "bind failed: $e" },
+    }
+}
+
+priv fn run_fallback(port: u16) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { Stop }
+{
+    let (srv, handle) = bind_server(port)?
+    defer handle.release()
+    let bound_port: u16 = srv.port()
+    std.sys.Stdio.write_out("fallback listening on http://127.0.0.1:$bound_port/admin\n") ?? ()
+    let fault: str = provide { FallbackEx, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        try {
+            srv.run()?
+            ""
+        } catch {
+            std.sys.IoError { kind, .. } => "$kind",
+            _ => "route conflict",
+        }
+    }
+    if fault.len() > 0 { fail Stop { message: "server stopped: $fault" } }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let port: u16 = parse_port(std.os.args()) ?? 8790u16
+    try { run_fallback(port)? } catch {
+        Stop { message } => {
+            std.sys.Stdio.eprintln("fallback: $message")
+            2u8
+        },
+    }
+}
+
+pub fn parse_port(args: [str]) -> Option<u16> {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == "--port" {
+            let n: u64 = try { std.num.parse_u64(args[i + 1u64])? } catch { _ => return Option.None }
+            if n <= 65535u64 { return Option.Some(n.to_u16()) }
+            return Option.None
+        }
+        i += 1u64
+    }
+    Option.None
+}

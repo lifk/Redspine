@@ -1,0 +1,148 @@
+/// Store bootstrap, pragmas, explicit-clock helpers and migration runner.
+namespace spike_store
+
+/// Explicit wall-clock milliseconds (UTC Unix epoch) from Blood's clock effect.
+/// The store never relies on SQLite CURRENT_TIMESTAMP/CURRENT_DATE, whose bsqlite
+/// values come from the frozen deterministic 2026-12-15T16:00:00Z default clock.
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1000000i64
+}
+
+/// Milliseconds on the monotonic clock, for latency measurement.
+pub fn mono_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+/// Writer pragmas expected by Sanguine after opening a file-backed store.
+pub struct StorePragmas {
+    pub journal_mode: str,
+    pub synchronous: i64,
+    pub foreign_keys: i64,
+    pub busy_timeout_ms: i64,
+    pub page_size: i64,
+}
+
+/// Set the pragmas bsqlite/sql.sqlite do not default as needed:
+/// WAL comes from sql.sqlite.Open; we force synchronous=FULL (durable commits) and
+/// foreign_keys=ON explicitly on the writer connection (outside any transaction).
+pub fn configure_store() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
+}
+
+/// Read back effective pragmas for assertions and RESULTS evidence.
+pub fn read_pragmas() -> StorePragmas needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    let journal_mode: str = sql.sqlite.Sqlite.pragma_str("journal_mode")?
+    let synchronous: i64 = sql.sqlite.Sqlite.pragma_i64("synchronous")?
+    let foreign_keys: i64 = sql.sqlite.Sqlite.pragma_i64("foreign_keys")?
+    let busy_timeout_ms: i64 = sql.sqlite.Sqlite.pragma_i64("busy_timeout")?
+    let page_size: i64 = sql.sqlite.Sqlite.pragma_i64("page_size")?
+    StorePragmas { journal_mode, synchronous, foreign_keys, busy_timeout_ms, page_size }
+}
+
+@derive(sql.Row)
+pub struct MigrationRow {
+    pub version: i64,
+    pub checksum: str,
+}
+
+priv fn rollback_quiet() -> i64 needs { sql.Db } {
+    try {
+        sql.exec_script("ROLLBACK")?
+        0i64
+    } catch {
+        _ => 0i64
+    }
+}
+
+priv fn push_sql_quote(mut out: str, s: str) {
+    out.push("'")
+    out.push(s.replace("'", "''"))
+    out.push("'")
+}
+
+priv fn migration_script(m: sql.Migration, checksum: str) -> str {
+    let script: str = "BEGIN IMMEDIATE;\n"
+    script.push(m.up)
+    script.push("\n;INSERT INTO schema_migrations (version, name, checksum) VALUES (")
+    std.text.push_i64(mut script, m.version)
+    script.push(", ")
+    push_sql_quote(mut script, m.name)
+    script.push(", ")
+    push_sql_quote(mut script, checksum)
+    script.push(");\nCOMMIT;\n")
+    script
+}
+
+/// Apply pending forward-only migrations atomically (one transaction per version),
+/// recording version/name/SHA-256 checksum in schema_migrations.
+///
+/// This is deliberately a small Blood runner over bsqlite's script execution instead of
+/// sql.migrate: sql.migrate splits migration text on top-level semicolons and is explicitly
+/// not aware of CREATE TRIGGER ... BEGIN ...; END bodies, which our FTS5 triggers require.
+/// Already-applied checksums are verified; a changed migration fails MigrationMismatch.
+pub fn apply_migrations(migrations: [sql.Migration]) -> u64 needs { sql.Db } fails { sql.Error } {
+    if migrations.len() == 0u64 { return 0u64 }
+    sql.exec_script("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL)")?
+    let rows: Vec<MigrationRow> = sql.query_as<MigrationRow>("SELECT version, checksum FROM schema_migrations ORDER BY version ASC", [])?
+    let applied: Map<i64, str> = Map.new<i64, str>()
+    let max_applied: i64 = 0i64
+    let has_applied: bool = false
+    for i: u64 in 0u64..rows.len() {
+        let r: MigrationRow = rows[i]
+        applied.insert(r.version, r.checksum)
+        if !has_applied || r.version > max_applied {
+            has_applied = true
+            max_applied = r.version
+        }
+    }
+    let pending: Vec<u64> = Vec.with_capacity<u64>(migrations.len)
+    for i: u64 in 0u64..migrations.len() {
+        let m: sql.Migration = migrations[i]
+        let checksum: str = sql.Migration.checksum(m.up)
+        match applied.lookup(m.version) {
+            .Some(stored) => {
+                if stored != checksum { fail sql.Error.MigrationMismatch { version: m.version } }
+            },
+            .None => {
+                if has_applied && m.version < max_applied { fail sql.Error.Usage }
+                pending.push(i)
+            },
+        }
+    }
+    let count: u64 = 0u64
+    for p: u64 in 0u64..pending.len() {
+        let m: sql.Migration = migrations[pending[p]]
+        let checksum: str = sql.Migration.checksum(m.up)
+        let script: str = migration_script(m, checksum)
+        let outcome: Result<i64, sql.Error> = try {
+            sql.exec_script(script)?
+            .Ok(1i64)
+        } catch {
+            e => .Err(e)
+        }
+        match outcome {
+            .Ok(_) => { count += 1u64 },
+            .Err(e) => {
+                let _ = rollback_quiet()
+                fail e
+            },
+        }
+    }
+    count
+}
+
+/// Build a Query with positional `?` parameters for the SQLite dialect.
+/// V1 spike helper mirroring the sql.sqlite test helper: splits a static SQL
+/// string on '?' and binds each sql.Val.
+pub fn q(s: str, params: [sql.Val]) -> sql.Query {
+    let parts: Vec<str> = std.text.split(s, "?")
+    let b: sql.QueryBuilder = sql.begin(params.len(), s.len())
+    for i: u64 in 0u64..parts.len() {
+        b.lit(parts[i])
+        if i < params.len() {
+            b.push_val(params[i].clone())
+        }
+    }
+    b.finish()
+}

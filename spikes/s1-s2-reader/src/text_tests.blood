@@ -1,0 +1,96 @@
+/// Text model normalization, Unicode code-point, range algebra and hashing tests.
+namespace spike_reader.text_tests
+
+test "ascii whitespace collapse and code point counts" {
+    assert spike_reader.text.collapse_ascii_ws("  a\t\n\r b  ") == " a b "
+    assert spike_reader.text.collapse_ascii_ws("a\u{000B}\u{000C} b") == "a b"
+    assert spike_reader.text.collapse_ascii_ws("no-change") == "no-change"
+    // Non-ASCII space is not ASCII whitespace.
+    assert spike_reader.text.collapse_ascii_ws("a\u{00A0}b") == "a\u{00A0}b"
+    // Documented v0.0.19 limitation: NFC is not implemented, so e + U+0301 stays 2 scalars.
+    assert spike_reader.text.cp_count("cafe\u{0301}") == 5u64
+    assert spike_reader.text.cp_count("caf\u{00E9}") == 4u64
+    assert spike_reader.text.cp_count("a😀中") == 3u64
+    assert spike_reader.text.cp_count("👩‍💻") == 3u64
+    assert spike_reader.text.cp_count("") == 0u64
+}
+
+test "code point slicing is scalar safe for ASCII, CJK, emoji and combining marks" {
+    let s = "a😀中e\u{0301}b"
+    assert spike_reader.text.cp_count(s) == 6u64
+    assert spike_reader.text.cp_slice(s, 1u64, 3u64) == "😀中"
+    assert spike_reader.text.cp_slice(s, 3u64, 5u64) == "e\u{0301}"
+    assert spike_reader.text.cp_slice(s, 5u64, 6u64) == "b"
+    assert spike_reader.text.cp_slice(s, 0u64, 0u64) == ""
+    assert spike_reader.text.cp_slice(s, 4u64, 99u64) == "\u{0301}b"
+    assert spike_reader.text.cp_to_byte(s, 1u64) == 1u64
+    assert spike_reader.text.cp_to_byte(s, 2u64) == 5u64
+    assert spike_reader.text.byte_to_cp(s, 5u64) == 2u64
+}
+
+test "spine weights are at least one and sha256 matches FIPS vector" {
+    assert spike_reader.text.spine_weight("") == 1u64
+    assert spike_reader.text.spine_weight("x") == 1u64
+    assert spike_reader.text.spine_weight("😀") == 1u64
+    assert spike_reader.text.spine_weight("hi") == 2u64
+    assert spike_reader.text.sha256_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let empty: [u8] = []
+    assert spike_reader.text.sha256_hex(empty) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+test "manifest hash covers version, href, weight and normalized text hash" {
+    let a = spike_reader.text.spine_info(0u64, "ch1.xhtml", "hello ")
+    let b = spike_reader.text.spine_info(1u64, "plate.xhtml", "")
+    let items: Vec<spike_reader.text.SpineInfo> = [a, b]
+    let m = spike_reader.text.TextModel.finalize("epub_text_v1", items.view_of())
+    assert m.total == 7u64
+    assert m.spine[0].cumulative == 0u64
+    assert m.spine[0].weight == 6u64
+    assert m.spine[1].cumulative == 6u64
+    assert m.spine[1].weight == 1u64
+    assert m.text_model_hash.starts_with("sha256:")
+    assert m.text_model_hash.len() == 71u64
+    // Same inputs produce identical hash.
+    let items2: Vec<spike_reader.text.SpineInfo> = [spike_reader.text.spine_info(0u64, "ch1.xhtml", "hello "), spike_reader.text.spine_info(1u64, "plate.xhtml", "")]
+    let m2 = spike_reader.text.TextModel.finalize("epub_text_v1", items2.view_of())
+    assert m2.text_model_hash == m.text_model_hash
+    // Changing normalized text changes the hash.
+    let items3: Vec<spike_reader.text.SpineInfo> = [spike_reader.text.spine_info(0u64, "ch1.xhtml", "hello!"), spike_reader.text.spine_info(1u64, "plate.xhtml", "")]
+    let m3 = spike_reader.text.TextModel.finalize("epub_text_v1", items3.view_of())
+    assert m3.text_model_hash != m.text_model_hash
+    let js = spike_reader.text.TextModel.manifest_json(m)
+    assert js.contains("\"version\":\"epub_text_v1\"")
+    assert js.contains("\"total\":7")
+    assert js.contains("\"cumulative\":6")
+}
+
+test "range algebra union, subtract, frontier and normalization" {
+    let a: Vec<spike_reader.ranges.Range> = [
+        spike_reader.ranges.Range.new(0u64, 5u64),
+        spike_reader.ranges.Range.new(10u64, 20u64),
+        spike_reader.ranges.Range.new(20u64, 25u64),
+        spike_reader.ranges.Range.new(7u64, 7u64),
+    ]
+    let n = spike_reader.ranges.normalize(mut a)
+    assert n.len() == 2u64
+    assert n[0].start == 0u64 && n[0].end == 5u64
+    assert n[1].start == 10u64 && n[1].end == 25u64
+    assert spike_reader.ranges.total(n.view_of()) == 20u64
+    assert spike_reader.ranges.frontier_end(n.view_of()) == 5u64
+    assert spike_reader.ranges.last_end(n.view_of()) == 25u64
+    let mask: Vec<spike_reader.ranges.Range> = [
+        spike_reader.ranges.Range.new(2u64, 4u64),
+        spike_reader.ranges.Range.new(12u64, 16u64),
+        spike_reader.ranges.Range.new(22u64, 30u64),
+    ]
+    let left = spike_reader.ranges.subtract(n.view_of(), mask.view_of())
+    assert left.len() == 4u64
+    assert left[0].start == 0u64 && left[0].end == 2u64
+    assert left[1].start == 4u64 && left[1].end == 5u64
+    assert left[2].start == 10u64 && left[2].end == 12u64
+    assert left[3].start == 16u64 && left[3].end == 22u64
+    let u = spike_reader.ranges.union(left.view_of(), mask.view_of())
+    assert u.len() == 2u64
+    assert u[0].start == 0u64 && u[0].end == 5u64
+    assert u[1].start == 10u64 && u[1].end == 30u64
+}

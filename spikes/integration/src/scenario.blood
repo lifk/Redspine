@@ -1,0 +1,660 @@
+namespace spike_integration
+
+pub struct Outcome {
+    pub ok: bool
+    pub summary: str
+    pub error: str
+}
+
+const ASSET_EPUB: str = "asset-quiet-epub"
+const ASSET_PDF: str = "asset-quiet-pdf"
+const SYNC_USER: str = "user-1"
+const DEV_A: str = "019b5c30-1111-7000-8000-000000000001"
+const DEV_B: str = "019b5c31-1111-7000-8000-000000000012"
+const SYNC_T0: u64 = 1_700_000_000_000
+
+priv fn failed(msg: str) -> Outcome {
+    Outcome { ok: false, summary: "", error: msg.clone() }
+}
+
+fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { _ => false }
+}
+
+/// Resolve a fixture under the spikes tree regardless of the current directory.
+fn resolve_fixture(rel: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let cands: Vec<str> = []
+    if std.sys.Env.var("SANGUINE_SPIKES_DIR") is .Some(dir) {
+        cands.push(std.path.join(dir, rel.clone()))
+    }
+    if std.sys.Env.var("SANGUINE_ROOT") is .Some(root) {
+        cands.push(std.path.join(std.path.join(root, "spikes"), rel.clone()))
+    }
+    cands.push("spikes/${rel}")
+    cands.push("../${rel}")
+    cands.push(rel.clone())
+    cands.push("../../spikes/${rel}")
+    for p in cands {
+        if path_exists(p) { return .Some(p.clone()) }
+    }
+    .None
+}
+
+fn first_start(rs: [spike_reader.ranges.Range]) -> u64 {
+    if rs.len() > 0u64 { rs[0].start } else { 0u64 }
+}
+
+fn to_sync_ranges(rs: [spike_reader.ranges.Range]) -> Vec<spike_sync.Range> {
+    let out: Vec<spike_sync.Range> = Vec.with_capacity<spike_sync.Range>(rs.len())
+    for r in rs {
+        out.push(spike_sync.Range { start: r.start, end: r.end })
+    }
+    out
+}
+
+fn sync_pos_body(asset: str, page: u64, global_offset: u64, total: u64, reason: str) -> spike_sync.OpBody {
+    let prog: u64 = if total > 0u64 { global_offset * 1000u64 / total } else { 0u64 }
+    .PositionUpdate(spike_sync.PositionUpdate {
+        asset_id: asset.clone(),
+        locator: spike_sync.Locator {
+            kind: "epub_flow".clone(),
+            page,
+            global_offset,
+            progression_milli: prog,
+        },
+        reason: reason.clone(),
+        progression: prog,
+        total_progression: prog,
+    })
+}
+
+fn sync_evidence_body(asset: str, ranges: Vec<spike_sync.Range>, source: str, session_id: str, fp: str) -> spike_sync.OpBody {
+    .ReadEvidence(spike_sync.ReadEvidence {
+        asset_id: asset.clone(),
+        ranges: ranges.clone(),
+        source: source.clone(),
+        session_id: session_id.clone(),
+        layout_fingerprint: fp.clone(),
+    })
+}
+
+fn read_state_of(st: spike_sync.UserState, asset: str) -> spike_sync.ReadAssetState {
+    if st.read_states.get_view(asset) is .Some(v) { v.to_owned() }
+    else { spike_sync.ReadAssetState { asset_id: asset.clone() } }
+}
+
+fn ann_of(st: spike_sync.UserState, id: str) -> spike_sync.AnnotationState {
+    if st.annotations.get_view(id) is .Some(v) { v.to_owned() }
+    else { spike_sync.AnnotationState { annotation_id: id.clone() } }
+}
+
+fn history_has(st: spike_sync.UserState, field: str, old_value: str) -> bool {
+    for i in 0..st.history.len() {
+        let h = st.history[i]
+        if h.field == field && h.old_value == old_value { return true }
+    }
+    false
+}
+
+fn gap_overlap_units(ranges: [spike_sync.Range], gaps: [spike_reader.ranges.Range]) -> u64 {
+    let overlap: u64 = 0u64
+    for r in ranges {
+        for g in gaps {
+            if r.start < g.end && r.end > g.start {
+                let lo: u64 = if r.start > g.start { r.start } else { g.start }
+                let hi: u64 = if r.end < g.end { r.end } else { g.end }
+                overlap += hi - lo
+            }
+        }
+    }
+    overlap
+}
+
+fn add_work(id: str, title: str, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO works (id, title, sort_title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        [sql.text(id), sql.text(title), sql.text(std.text.ascii_lower_str(title)), sql.int(at), sql.int(at)],
+    )?
+}
+
+fn add_edition(id: str, work_id: str, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO editions (id, work_id, publisher, binding, page_count, created_at, updated_at) VALUES (?, ?, 'M1 Fixture Press', 'ebook', 3, ?, ?)",
+        [sql.text(id), sql.text(work_id), sql.int(at), sql.int(at)],
+    )?
+}
+
+fn add_copy(id: str, edition_id: str, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO copies (id, edition_id, kind, acquisition_source, created_at, updated_at) VALUES (?, ?, 'digital', 'upload', ?, ?)",
+        [sql.text(id), sql.text(edition_id), sql.int(at), sql.int(at)],
+    )?
+}
+
+fn add_asset(
+    id: str,
+    copy_id: str,
+    sha: str,
+    byte_size: u64,
+    format: str,
+    media_type: str,
+    filename: str,
+    coord_space: str,
+    coord_total: u64,
+    coord_version: str,
+    at: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO assets (id, copy_id, sha256, byte_size, format, media_type, original_filename, state, coord_space, coord_total, coord_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?)",
+        [
+            sql.text(id), sql.text(copy_id), sql.text(sha), sql.int(byte_size.to_i64()),
+            sql.text(format), sql.text(media_type), sql.text(filename),
+            sql.text(coord_space), sql.int(coord_total.to_i64()), sql.text(coord_version),
+            sql.int(at), sql.int(at),
+        ],
+    )?
+}
+
+fn insert_search_row(rowid: i64, work_id: str, title: str, authors: str, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT INTO work_search (search_rowid, work_id, title, authors, updated_at) VALUES (?, ?, ?, ?, ?)",
+        [sql.int(rowid), sql.text(work_id), sql.text(title), sql.text(authors), sql.int(at)],
+    )?
+}
+
+fn pdfium_lib_present() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let chosen = match std.sys.Env.var("SPIKE_PDFIUM_LIB") {
+        .Some(v) => v,
+        .None => "/tmp/opencode/pdfium-test/linux-x64/lib/libpdfium.so".clone(),
+    }
+    path_exists(chosen)
+}
+
+fn run_fake_pdf(data: [u8]) -> Result<str, str> {
+    provide { spike_pdf.FakeRasterizer(2u32, 400u32, 300u32) } {
+        let doc = try { spike_pdf.PageRasterizer.open(data)? } catch { _ => return .Err("fake open failed".clone()) }
+        let pages = try { spike_pdf.PageRasterizer.page_count(doc)? } catch { _ => return .Err("fake page count failed".clone()) }
+        if pages != 2u32 { return .Err("fake page count mismatch".clone()) }
+        let p0 = try { spike_pdf.PageRasterizer.render_page(doc, 0u32, 1.0, spike_pdf.Rotation.None)? } catch { _ => return .Err("fake render p0 failed".clone()) }
+        let p0b = try { spike_pdf.PageRasterizer.render_page(doc, 0u32, 1.0, spike_pdf.Rotation.None)? } catch { _ => return .Err("fake render p0b failed".clone()) }
+        let p1 = try { spike_pdf.PageRasterizer.render_page(doc, 1u32, 1.0, spike_pdf.Rotation.None)? } catch { _ => return .Err("fake render p1 failed".clone()) }
+        let rot = try { spike_pdf.PageRasterizer.render_page(doc, 0u32, 1.0, spike_pdf.Rotation.Cw90)? } catch { _ => return .Err("fake render rot failed".clone()) }
+        spike_pdf.PageRasterizer.close(doc)
+        if !p0.is_well_formed() || p0.width != 400u32 || p0.height != 300u32 { return .Err("fake dims mismatch".clone()) }
+        if p0.pixels.len() != 480_000u64 { return .Err("fake byte count mismatch".clone()) }
+        if p0.distinct_from_first() == 0u64 { return .Err("fake page blank".clone()) }
+        if p0.sha256_hex() != p0b.sha256_hex() { return .Err("fake render nondeterministic".clone()) }
+        if p0.sha256_hex() == p1.sha256_hex() { return .Err("fake pages identical".clone()) }
+        if rot.width != 300u32 || rot.height != 400u32 { return .Err("fake rotation dims mismatch".clone()) }
+        let line = "pages=${pages} p0=${p0.width}x${p0.height} bytes=${p0.pixels.len()} sha256=${p0.sha256_hex()} p1_sha256=${p1.sha256_hex()} rot90=${rot.width}x${rot.height}"
+        .Ok(line)
+    }
+}
+
+fn run_pdfium_pdf(data: [u8]) -> Result<str, str> needs { spike_pdf.PdfiumLib, spike_pdf.PageRasterizer } {
+    let build = spike_pdf.pdfium_build_info()
+    let doc = try { spike_pdf.PageRasterizer.open(data)? } catch { _ => return .Err("open failed".clone()) }
+    let pages = try { spike_pdf.PageRasterizer.page_count(doc)? } catch { _ => { spike_pdf.PageRasterizer.close(doc); return .Err("page count failed".clone()) } }
+    if pages != 2u32 { spike_pdf.PageRasterizer.close(doc); return .Err("page count mismatch".clone()) }
+    let p0 = try { spike_pdf.PageRasterizer.render_page(doc, 0u32, 1.0, spike_pdf.Rotation.None)? } catch { _ => { spike_pdf.PageRasterizer.close(doc); return .Err("render p0 failed".clone()) } }
+    let p0b = try { spike_pdf.PageRasterizer.render_page(doc, 0u32, 1.0, spike_pdf.Rotation.None)? } catch { _ => { spike_pdf.PageRasterizer.close(doc); return .Err("render p0b failed".clone()) } }
+    let p1 = try { spike_pdf.PageRasterizer.render_page(doc, 1u32, 1.0, spike_pdf.Rotation.None)? } catch { _ => { spike_pdf.PageRasterizer.close(doc); return .Err("render p1 failed".clone()) } }
+    spike_pdf.PageRasterizer.close(doc)
+    if !p0.is_well_formed() || p0.width != 400u32 || p0.height != 300u32 { return .Err("dims mismatch".clone()) }
+    if p0.pixels.len() != 480_000u64 { return .Err("byte count mismatch".clone()) }
+    if p0.distinct_from_first() == 0u64 { return .Err("page blank".clone()) }
+    if p0.sha256_hex() != p0b.sha256_hex() { return .Err("render nondeterministic".clone()) }
+    if p0.sha256_hex() == p1.sha256_hex() { return .Err("pages identical".clone()) }
+    let line = "pages=${pages} p0=${p0.width}x${p0.height} sha256=${p0.sha256_hex()} p1_sha256=${p1.sha256_hex()} build=${build}"
+    .Ok(line)
+}
+
+pub fn run_scenario() -> Outcome needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    sql.Db,
+    sql.sqlite.Sqlite,
+    spike_pdf.PdfiumLib,
+    spike_pdf.PageRasterizer,
+} {
+    let epub_path: str = match resolve_fixture("s1-s2-reader/fixtures/mini.epub") {
+        .Some(p) => p,
+        .None => return failed("mini.epub fixture not found"),
+    }
+    let raw = try { std.sys.Fs.read(epub_path)? } catch { _ => return failed("cannot read mini.epub") }
+    let book = try { spike_reader.epub.open_epub(raw.view_of())? } catch { _ => return failed("cannot open mini.epub") }
+    let epub_sha = spike_reader.text.sha256_hex(raw.view_of())
+
+    // S1/S2 reader: layout + dwell + jump + selection.
+    let cfg = spike_reader.layout.LayoutConfig { viewport_width: 240u64, viewport_height: 220u64, margin: 12u64, font_size: 16u64 }
+    let l = spike_reader.layout.lay_out(book.flows[0], cfg)
+    let text = book.flows[0].text
+    if l.page_count < 3u64 { return failed("expected at least 3 pages in small layout") }
+    let total = l.weight
+    let last_page = l.page_count - 1u64
+    let r0 = spike_reader.layout.page_ranges(l, 0u64)
+    let rl = spike_reader.layout.page_ranges(l, last_page)
+    let gap_ranges = spike_reader.layout.page_ranges(l, 1u64)
+    let p = spike_reader.tracking.TrackingController.new(total, 1000u64)
+    let loc0 = spike_reader.tracking.Locator.new(0u64, 0u64, 0u64)
+    spike_reader.tracking.settle(mut p, "devA", loc0, spike_reader.tracking.Reason.Open, r0.view_of(), 0u64)
+    spike_reader.tracking.tick(mut p, 1000u64)
+    spike_reader.tracking.flush(mut p, 1000u64)
+    if p.evidence.len() != 1u64 { return failed("expected page 0 evidence after dwell") }
+    let prog0 = spike_reader.tracking.progress(p)
+    let loc_end = spike_reader.tracking.Locator.new(0u64, total, total)
+    spike_reader.tracking.settle(mut p, "devA", loc_end, spike_reader.tracking.Reason.Jump, rl.view_of(), 1050u64)
+    spike_reader.tracking.flush(mut p, 1050u64)
+    spike_reader.tracking.tick(mut p, 2049u64)
+    spike_reader.tracking.flush(mut p, 2049u64)
+    if p.evidence.len() != 1u64 { return failed("jump emitted evidence before dwell") }
+    let prog_jump = spike_reader.tracking.progress(p)
+    if prog_jump.covered_units != prog0.covered_units { return failed("jump changed coverage before dwell") }
+    spike_reader.tracking.tick(mut p, 2050u64)
+    spike_reader.tracking.flush(mut p, 2050u64)
+    if p.evidence.len() != 2u64 { return failed("destination evidence missing after dwell") }
+    let prog2 = spike_reader.tracking.progress(p)
+    if prog2.suggested_finish { return failed("incomplete reading suggested finish") }
+    let gap_covered = spike_reader.ranges.total(spike_reader.ranges.union(prog2.read_ranges.view_of(), gap_ranges.view_of())) == spike_reader.ranges.total(prog2.read_ranges.view_of())
+    if gap_covered { return failed("middle page gap became covered in reader tracking") }
+    let gap_units = spike_reader.ranges.total(gap_ranges.view_of())
+
+    // Selection across lines/pages.
+    let all_nothing = spike_reader.flow.find_all_cp(text, "Nothing")
+    let all_clocks = spike_reader.flow.find_all_cp(text, "clocks")
+    if all_nothing.len() == 0u64 || all_clocks.len() == 0u64 { return failed("selection phrases not found") }
+    let hs = all_nothing[0]
+    let he = all_clocks[0] + 6u64
+    let ta = spike_reader.layout.glyph_start_pos(l, hs) ?? (0u64, 0u64, 0u64)
+    let tb = spike_reader.layout.glyph_end_pos(l, he) ?? (0u64, 0u64, 0u64)
+    let hp_a = spike_reader.selection.HitPoint.new(ta.0, ta.1, ta.2)
+    let hp_b = spike_reader.selection.HitPoint.new(tb.0, tb.1, tb.2)
+    let sel = match spike_reader.selection.selection_between(l, hp_a, hp_b) {
+        .Some(r) => r,
+        .None => return failed("selection did not resolve"),
+    }
+    let s_start = sel.0
+    let s_end = sel.1
+    if s_start != hs || s_end != he { return failed("selection canonical range mismatch") }
+    let quote = spike_reader.selection.selection_quote(text, s_start, s_end)
+    if quote.len() != s_end - s_start { return failed("selection quote length mismatch") }
+    if !quote.starts_with("Nothing here is hurried") || !quote.ends_with("clocks") { return failed("selection quote content mismatch") }
+    let sel_pages = spike_reader.layout.pages_for_range(l, s_start, s_end)
+    let sel_rects = spike_reader.selection.highlight_rects(l, s_start, s_end)
+    if sel_pages.len() < 2u64 || sel_rects.len() == 0u64 { return failed("selection not cross-page") }
+
+    // Second reader device: open the last page and dwell.
+    let pb = spike_reader.tracking.TrackingController.new(total, 1000u64)
+    let last_start = first_start(rl.view_of())
+    let loc_b = spike_reader.tracking.Locator.new(0u64, last_start, last_start)
+    spike_reader.tracking.settle(mut pb, "devB", loc_b, spike_reader.tracking.Reason.Open, rl.view_of(), 0u64)
+    spike_reader.tracking.tick(mut pb, 1000u64)
+    spike_reader.tracking.flush(mut pb, 1000u64)
+    if pb.evidence.len() != 1u64 { return failed("device B dwell produced no evidence") }
+    let prog_b = spike_reader.tracking.progress(pb)
+
+    // S3 PDF rasterizer (fake always; PDFium when its library is present).
+    let pdf_path: str = match resolve_fixture("s3-pdf/fixtures/simple_2page.pdf") {
+        .Some(p) => p,
+        .None => return failed("simple_2page.pdf fixture not found"),
+    }
+    let pdf_raw = try { std.sys.Fs.read(pdf_path)? } catch { _ => return failed("cannot read simple_2page.pdf") }
+    let pdf_sha = spike_reader.text.sha256_hex(pdf_raw.view_of())
+    let fake_line = match run_fake_pdf(pdf_raw.view_of()) {
+        .Ok(s) => s,
+        .Err(e) => return failed("fake rasterizer: ${e}"),
+    }
+    let pdfium_line: str = if pdfium_lib_present() {
+        match run_pdfium_pdf(pdf_raw.view_of()) {
+            .Ok(s) => s,
+            .Err(e) => "skipped:${e}",
+        }
+    } else {
+        "skipped:libpdfium not found".clone()
+    }
+
+    // A1 acquisition: parse fixture results + DCC offer, reject via default policy, extract fixture zip.
+    let dcc_raw = ":bookserver!srv@mock PRIVMSG Sanguine :\x01DCC SEND \"Dune.epub\" 2130706433 39209 201\x01"
+    let dcc_line = try { spike_acquire.parse_line(dcc_raw)? } catch { _ => return failed("a1 parse_line failed") }
+    let offer = try { spike_acquire.parse_dcc_send_line(dcc_line)? } catch { _ => return failed("a1 parse_dcc_send_line failed") }
+    let tracker = spike_acquire.NamesTracker.new()
+    let n1 = try { spike_acquire.parse_line(":mock.irc 353 Sanguine = #ebooks :Sanguine @bookserver +helper regularuser")? } catch { _ => return failed("a1 names line 1") }
+    let _ = tracker.feed(n1)
+    let n2 = try { spike_acquire.parse_line(":mock.irc 366 Sanguine #ebooks :End of /NAMES list.")? } catch { _ => return failed("a1 names line 2") }
+    let _ = tracker.feed(n2)
+    let default_policy = spike_acquire.DccPolicy.default()
+    let owner_allow: Vec<str> = []
+    let got_reject: Option<spike_acquire.DccReject> = try {
+        default_policy.check(offer.clone(), "bookserver", tracker, owner_allow)?
+        Option.None
+    } catch {
+        e => Option.Some(e)
+    }
+    let reject_ok = false
+    let reject_desc = "accepted".clone()
+    if got_reject is .Some(r) {
+        reject_desc = std.text.show(r)
+        if r is spike_acquire.DccReject.IpNotPublic { class: spike_acquire.IpClass.Loopback, .. } {
+            reject_ok = true
+            reject_desc = "IpNotPublic:Loopback".clone()
+        }
+    }
+    if !reject_ok { return failed("A1 default DCC policy did not reject loopback offer: ${reject_desc}") }
+
+    let results_path: str = match resolve_fixture("a1-acquire/fixtures/result_list.txt") {
+        .Some(p) => p,
+        .None => return failed("a1 result_list.txt not found"),
+    }
+    let results_text = try { std.sys.Fs.read_text(results_path)? } catch { _ => return failed("cannot read result_list.txt") }
+    let result_lines = results_text.lines()
+    let parsed_results: u64 = 0u64
+    let allowed_results: u64 = 0u64
+    let first_allowed_title = "".clone()
+    let allowed_exts: Vec<str> = ["epub", "pdf", "cbz"]
+    for ln in result_lines {
+        if ln.trim().len() == 0u64 { continue }
+        let parsed_ok: bool = try {
+            let sr = spike_acquire.parse_search_result(ln.clone())?
+            parsed_results += 1u64
+            if allowed_results == 0u64 { first_allowed_title = sr.title.clone() }
+            if spike_acquire.result_is_allowed_format(sr, allowed_exts.clone()) { allowed_results += 1u64 }
+            true
+        } catch { _ => false }
+        let _ = parsed_ok
+    }
+    if parsed_results != 2u64 || allowed_results != 2u64 { return failed("A1 result parsing counts mismatch") }
+    if first_allowed_title != "Dune" { return failed("A1 first allowed title mismatch") }
+
+    let zip_path: str = match resolve_fixture("a1-acquire/fixtures/book.zip") {
+        .Some(p) => p,
+        .None => return failed("a1 book.zip fixture not found"),
+    }
+    let zip_raw = try { std.sys.Fs.read(zip_path)? } catch { _ => return failed("cannot read book.zip") }
+    let a1_out = "/tmp/opencode/spike-integration-a1/req-001".clone()
+    let _ = try { std.sys.Fs.remove_tree("/tmp/opencode/spike-integration-a1")?; 0i64 } catch { _ => 0i64 }
+    let extracted = try {
+        spike_acquire.process_download("book.zip", zip_raw, a1_out, spike_acquire.ExtractLimits.default(), allowed_exts.clone())?
+    } catch { _ => return failed("A1 process_download failed") }
+    let extract_desc = "".clone()
+    match extracted {
+        spike_acquire.ExtractOutcome.Extracted { path: _p, entry_name, ext, size, sha256 } => {
+            if ext != "epub" || size != 89u64 || sha256 != "0e7d50a4fe645e24336298d5f1b0ae1463e39a3c96bea5759f7a5ba6848f211d" || entry_name != "Dune.epub" {
+                return failed("A1 extracted quarantine artifact mismatch")
+            }
+            extract_desc = "book.epub:${size}:${sha256}"
+        },
+        spike_acquire.ExtractOutcome.KeptArchive { .. } => return failed("A1 single-file archive was not extracted"),
+    }
+
+    // D1 store: migrations, seed, explicit fixture work/assets, FTS search.
+    let store_cfg_ok: bool = try {
+        spike_store.configure_store()?;
+        let n = spike_store.apply_migrations(spike_store.migrations())?;
+        n == 6u64
+    } catch { _ => false }
+    if !store_cfg_ok { return failed("store configure/migrations failed") }
+    let seeded = try { spike_store.seed_dataset(64u64)? } catch { _ => return failed("seed failed") }
+    let inserted: bool = try {
+        add_work("w-quiet-river", book.title.clone(), 1000i64)?;
+        add_edition("e-quiet-river", "w-quiet-river", 1000i64)?;
+        add_copy("cp-quiet-epub", "e-quiet-river", 1000i64)?;
+        add_copy("cp-quiet-pdf", "e-quiet-river", 1000i64)?;
+        add_asset(ASSET_EPUB, "cp-quiet-epub", epub_sha.clone(), raw.len(), "epub", "application/epub+zip", "mini.epub", "epub_text", book.model.total, "epub_text_v1", 1000i64)?;
+        add_asset(ASSET_PDF, "cp-quiet-pdf", pdf_sha.clone(), pdf_raw.len(), "pdf", "application/pdf", "simple_2page.pdf", "fixed_pages", 2u64, "pdf_pages_v1", 1000i64)?;
+        add_work("w-dune", first_allowed_title.clone(), 1000i64)?;
+        insert_search_row(1001i64, "w-quiet-river", book.title.clone(), "Sanguine Fixture", 1000i64)?;
+        insert_search_row(1002i64, "w-dune", first_allowed_title.clone(), "Author One", 1000i64)?;
+        true
+    } catch { _ => false }
+    if !inserted { return failed("store explicit work/asset insert failed") }
+    let stats = try { spike_store.compute_corpus_stats()? } catch { _ => return failed("stats failed") }
+    let rank_cfg = spike_store.RankConfig.default()
+    let hits = try { spike_store.search_works("quiet river", stats, rank_cfg)? } catch { _ => return failed("search failed") }
+    if hits.len() == 0u64 { return failed("search returned no hits") }
+    let quiet_found = false
+    let top_work = hits[0].work_id.clone()
+    for h in hits {
+        if h.work_id == "w-quiet-river" { quiet_found = true }
+    }
+    if !quiet_found || top_work != "w-quiet-river" { return failed("quiet river not top search hit") }
+    let dune_hits = try { spike_store.search_works(first_allowed_title.clone(), stats, rank_cfg)? } catch { _ => return failed("dune search failed") }
+    let dune_found = false
+    for h in dune_hits {
+        if h.work_id == "w-dune" { dune_found = true }
+    }
+    if !dune_found { return failed("Dune work not found by FTS search") }
+    let seeded_title = try { sql.scalar<str>("SELECT title FROM work_search WHERE work_id = 'w-000000'", [])? } catch { _ => return failed("seeded title query failed") }
+    let seeded_parts = seeded_title.split(" ")
+    let seeded_term = if seeded_parts.len() > 0u64 { seeded_parts[0].clone() } else { seeded_title.clone() }
+    let seeded_hits = try { spike_store.search_works(seeded_term, stats, rank_cfg)? } catch { _ => return failed("seeded search failed") }
+    let seeded_found = false
+    for h in seeded_hits {
+        if h.work_id == "w-000000" { seeded_found = true }
+    }
+    if !seeded_found { return failed("seeded work not found by FTS search") }
+
+    // S6 sync: two simulated devices map reader/selection/PDF results into ops.
+    let server = spike_sync.Server.new(SYNC_USER, "epoch-1")
+    server.add_device(DEV_A)
+    server.add_device(DEV_B)
+    server.add_asset(ASSET_EPUB, book.model.total, "epub_text_v1")
+    server.add_asset(ASSET_PDF, 2u64, "pdf_pages_v1")
+    let a = spike_sync.Client.new(SYNC_USER, DEV_A)
+    let b = spike_sync.Client.new(SYNC_USER, DEV_B)
+    a.add_asset(ASSET_EPUB, book.model.total, "epub_text_v1")
+    a.add_asset(ASSET_PDF, 2u64, "pdf_pages_v1")
+    b.add_asset(ASSET_EPUB, book.model.total, "epub_text_v1")
+    b.add_asset(ASSET_PDF, 2u64, "pdf_pages_v1")
+
+    let layout_fp = "small-16px-240x220-pages=${l.page_count}"
+    // Device A first pushes open + page-0 evidence + jump position (no destination evidence yet).
+    a.enqueue_at(SYNC_T0 + 10u64, 0u64, sync_pos_body(ASSET_EPUB, 0u64, 0u64, book.model.total, "open"))
+    a.enqueue_at(SYNC_T0 + 11u64, 0u64, sync_evidence_body(ASSET_EPUB, to_sync_ranges(p.evidence[0].ranges.view_of()), "page_view", "sess-A", layout_fp.clone()))
+    a.enqueue_at(SYNC_T0 + 20u64, 0u64, sync_pos_body(ASSET_EPUB, last_page, total, book.model.total, "jump"))
+    let rep_a1 = a.sync(mut server, 100u64)
+    if !rep_a1.converged { return failed("device A first sync did not converge") }
+    let rd1 = read_state_of(server.state, ASSET_EPUB)
+    if rd1.evidence.len() != 1u64 || rd1.covered_units != prog0.covered_units { return failed("jump position added evidence before dwell in sync") }
+    if rd1.max_visited_end < total { return failed("jump position not recorded in sync") }
+    if gap_overlap_units(rd1.ranges.view_of(), gap_ranges.view_of()) != 0u64 { return failed("jump covered gap in sync") }
+
+    // Device A after dwell: destination evidence + highlight annotation from selection.
+    let sync_sel = spike_sync.Range { start: s_start, end: s_end }
+    a.enqueue_at(SYNC_T0 + 30u64, a.applied_seq, sync_evidence_body(ASSET_EPUB, to_sync_ranges(p.evidence[1].ranges.view_of()), "page_view", "sess-A", layout_fp.clone()))
+    a.enqueue_at(SYNC_T0 + 40u64, a.applied_seq, .AnnotationCreate(spike_sync.AnnotationCreate {
+        annotation_id: "ann-hl-1".clone(),
+        asset_id: ASSET_EPUB.clone(),
+        kind: "highlight".clone(),
+        anchor: "spine:0:selection".clone(),
+        range: .Some(sync_sel.clone()),
+        quote: quote.clone(),
+        note: "".clone(),
+        style: "yellow".clone(),
+        chapter_title: book.title.clone(),
+        conflict_of: "".clone(),
+    }))
+    let rep_a2 = a.sync(mut server, 100u64)
+    if !rep_a2.converged || rep_a2.accepted != 2u64 { return failed("device A second sync failed") }
+    let rd2 = read_state_of(server.state, ASSET_EPUB)
+    if rd2.evidence.len() != 2u64 || rd2.covered_units != prog2.covered_units || rd2.contiguous_frontier_end != prog2.contiguous_frontier_end {
+        return failed("reader-derived sync read state mismatch for device A")
+    }
+    let ann0 = ann_of(server.state, "ann-hl-1")
+    if ann0.quote.value != quote || ann0.range.value.start != s_start || ann0.range.value.end != s_end { return failed("highlight annotation range/quote mismatch") }
+
+    // Device B offline: open last page with dwell, plus fixed-page PDF position.
+    let b_ev_ranges = to_sync_ranges(pb.evidence[0].ranges.view_of())
+    b.enqueue_at(SYNC_T0 + 100u64, 0u64, sync_pos_body(ASSET_EPUB, last_page, last_start, book.model.total, "open"))
+    b.enqueue_at(SYNC_T0 + 110u64, 0u64, sync_evidence_body(ASSET_EPUB, b_ev_ranges, "page_view", "sess-B", layout_fp.clone()))
+    b.enqueue_at(SYNC_T0 + 120u64, 0u64, .PositionUpdate(spike_sync.PositionUpdate {
+        asset_id: ASSET_PDF.clone(),
+        locator: spike_sync.Locator { kind: "fixed_pages".clone(), page: 1u64, global_offset: 0u64, progression_milli: 0u64 },
+        reason: "open".clone(),
+        progression: 0u64,
+        total_progression: 0u64,
+    }))
+    let rep_b1 = b.sync(mut server, 100u64)
+    if !rep_b1.converged || rep_b1.accepted != 3u64 { return failed("device B first sync failed") }
+    let rd3 = read_state_of(server.state, ASSET_EPUB)
+    if rd3.evidence.len() != 3u64 { return failed("two-device evidence union mismatch") }
+    if rd3.covered_units != prog2.covered_units { return failed("device B duplicated coverage or lost gap") }
+    if rd3.contiguous_frontier_end != prog2.contiguous_frontier_end { return failed("frontier mismatch after device B") }
+    if rd3.furthest_read_end != total { return failed("furthest read end mismatch") }
+    if rd3.suggested_finish { return failed("suggested finish set with gap uncovered") }
+    if gap_overlap_units(rd3.ranges.view_of(), gap_ranges.view_of()) != 0u64 { return failed("device B covered jump gap") }
+    let pdf_rd = read_state_of(server.state, ASSET_PDF)
+    if pdf_rd.coord_total != 2u64 || pdf_rd.covered_units != 0u64 || pdf_rd.max_visited_end < 1u64 { return failed("fixed-page pdf asset state mismatch") }
+    if spike_sync.state_hash(a.state) == spike_sync.state_hash(server.state) { return failed("device A unexpectedly already converged before pulling") }
+
+    // Concurrent same-field note patches: LWW keeps history.
+    let base_a = a.applied_seq
+    let base_b = b.applied_seq
+    a.enqueue_at(SYNC_T0 + 500u64, base_a, .AnnotationPatch(spike_sync.AnnotationPatch {
+        annotation_id: "ann-hl-1".clone(),
+        fields: spike_sync.AnnotationPatchFields { note: .Some("A note".clone()) },
+        base_seq: base_a,
+    }))
+    b.enqueue_at(SYNC_T0 + 600u64, base_b, .AnnotationPatch(spike_sync.AnnotationPatch {
+        annotation_id: "ann-hl-1".clone(),
+        fields: spike_sync.AnnotationPatchFields { note: .Some("B note".clone()) },
+        base_seq: base_b,
+    }))
+    let rep_a3 = a.sync(mut server, 100u64)
+    if !rep_a3.converged { return failed("device A patch sync failed") }
+    if ann_of(server.state, "ann-hl-1").note.value != "A note" { return failed("first concurrent note patch not applied") }
+    let rep_b2 = b.sync(mut server, 100u64)
+    if !rep_b2.converged { return failed("device B patch sync failed") }
+    let rep_a4 = a.sync(mut server, 100u64)
+    if !rep_a4.converged { return failed("device A reconvergence failed") }
+    let ann1 = ann_of(server.state, "ann-hl-1")
+    if ann1.note.value != "B note" { return failed("same-field LWW note winner mismatch") }
+    if !history_has(server.state, "note", "A note") { return failed("same-field conflict history missing loser value") }
+    if !history_has(a.state, "note", "A note") || !history_has(b.state, "note", "A note") { return failed("client history missing conflict loser") }
+    if ann1.quote.value != quote || ann1.range.value.start != s_start || ann1.range.value.end != s_end { return failed("highlight changed during note conflict") }
+    if spike_sync.state_hash(a.state) != spike_sync.state_hash(b.state) || spike_sync.state_hash(a.state) != spike_sync.state_hash(server.state) { return failed("clients did not converge after note LWW") }
+
+    // Delete vs concurrent edit: conflict copy preserves edited words; original stays tombstoned.
+    a.enqueue_at(SYNC_T0 + 700u64, a.applied_seq, .AnnotationCreate(spike_sync.AnnotationCreate {
+        annotation_id: "ann-note-2".clone(),
+        asset_id: ASSET_EPUB.clone(),
+        kind: "note".clone(),
+        anchor: "spine:0:selection-note".clone(),
+        range: .Some(sync_sel.clone()),
+        quote: quote.clone(),
+        note: "original".clone(),
+        style: "red".clone(),
+        chapter_title: book.title.clone(),
+        conflict_of: "".clone(),
+    }))
+    let rep_a5 = a.sync(mut server, 100u64)
+    if !rep_a5.converged { return failed("create ann-note-2 sync failed") }
+    let rep_b3 = b.sync(mut server, 100u64)
+    if !rep_b3.converged { return failed("device B pull ann-note-2 failed") }
+    let base_b_delete = b.applied_seq
+    let base_a_delete = a.applied_seq
+    a.enqueue_at(SYNC_T0 + 750u64, base_a_delete, .AnnotationDelete(spike_sync.AnnotationDelete {
+        annotation_id: "ann-note-2".clone(),
+        base_seq: base_a_delete,
+    }))
+    let rep_a6 = a.sync(mut server, 100u64)
+    if !rep_a6.converged { return failed("delete ann-note-2 sync failed") }
+    let tomb_seq = server.seq
+    b.enqueue_at(SYNC_T0 + 800u64, base_b_delete, .AnnotationPatch(spike_sync.AnnotationPatch {
+        annotation_id: "ann-note-2".clone(),
+        fields: spike_sync.AnnotationPatchFields { note: .Some("B late words".clone()), style: .Some("green".clone()) },
+        base_seq: base_b_delete,
+    }))
+    let resp_cc = b.push_once(mut server, 10u64)
+    if resp_cc.status != 200u64 || resp_cc.accepted.len() != 1u64 || resp_cc.conflict_copies.len() != 1u64 {
+        return failed("delete-vs-edit did not produce a conflict copy")
+    }
+    if resp_cc.accepted[0].seq != tomb_seq + 1u64 || resp_cc.server_seq != tomb_seq + 2u64 {
+        return failed("delete-vs-edit seq accounting mismatch")
+    }
+    let cc_id = resp_cc.conflict_copies[0].annotation_id.clone()
+    let rep_b4 = b.sync(mut server, 100u64)
+    if !rep_b4.converged { return failed("device B conflict-copy sync failed") }
+    let rep_a7 = a.sync(mut server, 100u64)
+    if !rep_a7.converged { return failed("device A conflict-copy sync failed") }
+    let orig = ann_of(server.state, "ann-note-2")
+    let copy = ann_of(server.state, cc_id)
+    if !orig.deleted.value { return failed("original annotation not tombstoned") }
+    if copy.deleted.value { return failed("conflict copy marked deleted") }
+    if copy.conflict_of != "ann-note-2" || copy.note.value != "B late words" || copy.style.value != "green" { return failed("conflict copy content mismatch") }
+    if spike_sync.state_hash(a.state) != spike_sync.state_hash(b.state) || spike_sync.state_hash(a.state) != spike_sync.state_hash(server.state) { return failed("clients did not converge after conflict copy") }
+
+    // Compaction, 410 cursor, backup/restore under a new log epoch, outbox re-push.
+    let pre_compact_seq = server.seq
+    let pre_compact_hash = spike_sync.state_hash(server.state)
+    let comp = server.compact()
+    if comp.snapshot_seq != pre_compact_seq || comp.min_retained_seq != pre_compact_seq + 1u64 || comp.archived_ops != pre_compact_seq { return failed("compaction result mismatch") }
+    let expired = server.pull(0u64, 10u64, Vec.new<str>())
+    if expired.status != 410u64 || expired.error_code != "cursor_expired" || expired.snapshot_seq != comp.snapshot_seq { return failed("compacted cursor did not return 410 snapshot") }
+    let backup = server.clone()
+    b.enqueue_at(SYNC_T0 + 900u64, b.applied_seq, .AnnotationPatch(spike_sync.AnnotationPatch {
+        annotation_id: "ann-hl-1".clone(),
+        fields: spike_sync.AnnotationPatchFields { style: .Some("blue".clone()) },
+        base_seq: b.applied_seq,
+    }))
+    let lost = server.push(DEV_B, "epoch-1", [b.outbox[0].clone()])
+    if lost.status != 200u64 || lost.accepted.len() != 1u64 { return failed("simulated lost-response push failed") }
+    if b.outbox.len() != 1u64 { return failed("lost-response outbox lost the pending op") }
+    let s2 = spike_sync.Server.restored(backup, "epoch-2")
+    if s2.seq != pre_compact_seq || spike_sync.state_hash(s2.state) != pre_compact_hash { return failed("restored server backup mismatch") }
+    let resp409 = b.push_once(mut s2, 10u64)
+    if resp409.status != 409u64 || resp409.error_code != "epoch_mismatch" || resp409.log_epoch != "epoch-2" { return failed("old-epoch push did not return 409 epoch_mismatch") }
+    if b.outbox.len() != 1u64 || !b.epoch_mismatch { return failed("epoch mismatch did not preserve outbox") }
+    let rep_b5 = b.sync(mut s2, 100u64)
+    if !rep_b5.converged || rep_b5.snapshots < 1u64 { return failed("device B epoch restoration sync failed") }
+    if b.outbox.len() != 0u64 || b.applied_seq != s2.seq || s2.seq != pre_compact_seq + 1u64 || rep_b5.accepted != 1u64 { return failed("device B re-push/seq mismatch after epoch restore") }
+    if b.log_epoch != "epoch-2" { return failed("device B epoch not updated") }
+    let rep_a8 = a.sync(mut s2, 100u64)
+    if !rep_a8.converged || rep_a8.snapshots < 1u64 { return failed("device A epoch restoration sync failed") }
+    if a.log_epoch != "epoch-2" || a.applied_seq != s2.seq { return failed("device A epoch/seq mismatch") }
+    let final_hash = spike_sync.state_hash(s2.state)
+    if spike_sync.state_hash(a.state) != final_hash || spike_sync.state_hash(b.state) != final_hash { return failed("clients/server hash mismatch after epoch restore") }
+    let fresh = spike_sync.Client.new(SYNC_USER, "019b5c39-1111-7000-8000-000000000099")
+    fresh.install_snapshot(s2.snapshot())
+    if spike_sync.state_hash(fresh.state) != final_hash || fresh.applied_seq != s2.seq { return failed("fresh snapshot client hash mismatch") }
+
+    // Final invariants: gap uncovered, highlight survives, conflict copy survives, PDF fixed-page asset intact.
+    let rdf = read_state_of(s2.state, ASSET_EPUB)
+    if rdf.ranges.len() != prog2.read_ranges.len() { return failed("final read range count mismatch vs reader") }
+    if rdf.covered_units != prog2.covered_units || rdf.contiguous_frontier_end != prog2.contiguous_frontier_end { return failed("final coverage/frontier mismatch vs reader") }
+    if rdf.furthest_read_end != total { return failed("final furthest read end mismatch vs reader") }
+    if rdf.suggested_finish || rdf.evidence.len() != 3u64 { return failed("final finish suggestion or evidence count mismatch") }
+    let final_gap_overlap = gap_overlap_units(rdf.ranges.view_of(), gap_ranges.view_of())
+    if final_gap_overlap != 0u64 { return failed("jump gap became covered in final sync state") }
+    let annf = ann_of(s2.state, "ann-hl-1")
+    if annf.deleted.value || annf.quote.value != quote || annf.range.value.start != s_start || annf.range.value.end != s_end || annf.note.value != "B note" || annf.style.value != "blue" {
+        return failed("highlight did not survive compaction/epoch restore/re-push")
+    }
+    let origf = ann_of(s2.state, "ann-note-2")
+    let copyf = ann_of(s2.state, cc_id)
+    if !origf.deleted.value || copyf.deleted.value || copyf.note.value != "B late words" { return failed("conflict copy did not survive epoch restore") }
+    let pdf_final = read_state_of(s2.state, ASSET_PDF)
+    if pdf_final.coord_total != 2u64 || pdf_final.covered_units != 0u64 { return failed("pdf fixed-page asset state changed unexpectedly") }
+    if gap_overlap_units(rdf.ranges.view_of(), gap_ranges.view_of()) != 0u64 { return failed("gap overlap changed") }
+    if prog_b.covered_units == 0u64 { return failed("device B reader progress was empty") }
+    if annf.quote.value.len() != s_end - s_start { return failed("highlight quote length drifted") }
+    if a.state.annotations.len() != b.state.annotations.len() { return failed("annotation count differs between clients") }
+
+    let out = "INTEGRATION_OK"
+    out.push(" book_total=${book.model.total}")
+    out.push(" book_hash=${book.model.text_model_hash}")
+    out.push(" epub_sha=${epub_sha}")
+    out.push(" store_works=${stats.doc_count} seeded=${seeded.works} store_hits=${hits.len()} store_top=${top_work} seeded_found=${seeded_found} dune_found=${dune_found}")
+    out.push(" reader_pages=${l.page_count} reader_glyphs=${l.glyphs.len()} reader_ev=${p.evidence.len()} reader_covered=${prog2.covered_units} reader_permille=${prog2.coverage_permille} reader_frontier=${prog2.contiguous_frontier_end} reader_gap=${gap_units}")
+    out.push(" sel=[${s_start},${s_end}) sel_pages=${sel_pages.len()} sel_rects=${sel_rects.len()} quote_len=${quote.len()}")
+    out.push(" prev_covered=${prog0.covered_units} b_ev=${pb.evidence.len()} gap_after_jump=${gap_overlap_units(rd1.ranges.view_of(), gap_ranges.view_of())}")
+    out.push(" sync_seq=${s2.seq} sync_epoch=${s2.log_epoch} sync_evidence=${rdf.evidence.len()} sync_covered=${rdf.covered_units} sync_frontier=${rdf.contiguous_frontier_end} sync_gap_overlap=${final_gap_overlap} sync_ranges=${rdf.ranges.len()} sync_max_visited=${rdf.max_visited_end}")
+    out.push(" sync_a_seq=${a.applied_seq} sync_b_seq=${b.applied_seq} clients_equal=${spike_sync.state_hash(a.state) == final_hash && spike_sync.state_hash(b.state) == final_hash} snapshot_equal=${spike_sync.state_hash(fresh.state) == final_hash}")
+    out.push(" sync_ann_note=${annf.note.value} sync_ann_style=${annf.style.value} sync_ann_quote_len=${annf.quote.value.len()} conflict_copy=${cc_id} orig_deleted=${origf.deleted.value}")
+    out.push(" compact_seq=${comp.snapshot_seq} compact_archived=${comp.archived_ops} compact_min_retain=${comp.min_retained_seq} expired410=${expired.status == 410u64} epoch409=${resp409.status == 409u64} outbox_repushed=${rep_b5.accepted}")
+    out.push(" pdf_fake={${fake_line}} pdfium={${pdfium_line}} pdf_sha=${pdf_sha} pdf_asset_covered=${pdf_final.covered_units}")
+    out.push(" a1_parsed=${parsed_results} a1_allowed=${allowed_results} a1_first=${first_allowed_title} a1_reject=${reject_desc} a1_extract=${extract_desc}")
+    out.push(" state_hash=${final_hash}")
+    Outcome { ok: true, summary: out, error: "" }
+}
+

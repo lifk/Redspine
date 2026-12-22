@@ -1,0 +1,546 @@
+/// D1 store benchmark: 5,000 works / 10,000 copies on file-backed WAL
+/// sql.sqlite/bsqlite, measuring insert throughput, DB size, FTS+BM25 search
+/// latency percentiles, concurrent reader snapshot, checkpoint and backup/restore.
+namespace spike_store
+
+const TARGET_WORKS: u64 = 5000u64
+const SEED_BATCH: u64 = 200u64
+const OUT_ROOT: str = "/tmp/opencode/d1-store/run"
+
+priv fn pad_num(n: u64, width: u64) -> str {
+    let digits: str = ""
+    std.text.push_u64(mut digits, n)
+    let out: str = ""
+    let zeros: u64 = if digits.len() < width { width - digits.len() } else { 0u64 }
+    for _ in 0u64..zeros { out.push("0") }
+    out.push(digits)
+    out
+}
+
+priv fn hex64(n: u64) -> str {
+    let block: str = pad_num(n, 16u64)
+    let out: str = ""
+    for _ in 0u64..4u64 { out.push(block) }
+    out
+}
+
+priv fn words_pool() -> Vec<str> {
+    let w: Vec<str> = Vec.new<str>()
+    w.push("shadow"); w.push("darkness"); w.push("city"); w.push("sea")
+    w.push("winter"); w.push("garden"); w.push("river"); w.push("glass")
+    w.push("ember"); w.push("silent"); w.push("iron"); w.push("moon")
+    w.push("forest"); w.push("clock"); w.push("harbor"); w.push("storm")
+    w.push("silver"); w.push("song"); w.push("ash"); w.push("crown")
+    w.push("bridge"); w.push("flame"); w.push("letter"); w.push("ocean")
+    w.push("star"); w.push("wolf"); w.push("paper"); w.push("mirror")
+    w.push("tower"); w.push("rain"); w.push("stone"); w.push("wind")
+    w.push("island"); w.push("night"); w.push("candle"); w.push("market")
+    w.push("desert"); w.push("feather"); w.push("hollow"); w.push("signal")
+    w.push("beacon"); w.push("archive"); w.push("lantern"); w.push("compass")
+    w.push("meadow"); w.push("thunder"); w.push("velvet"); w.push("orchard")
+    w
+}
+
+priv fn first_pool() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("ada"); v.push("ursula"); v.push("grace"); v.push("arthur"); v.push("mary")
+    v.push("james"); v.push("octavia"); v.push("carl"); v.push("nora"); v.push("sam")
+    v
+}
+
+priv fn last_pool() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("le guin"); v.push("borges"); v.push("shelley"); v.push("clarke")
+    v.push("asimov"); v.push("butler"); v.push("sagan"); v.push("lovelace")
+    v.push("orwell"); v.push("lee"); v.push("kay"); v.push("miyazaki")
+    v
+}
+
+priv fn series_pool() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("earthsea"); v.push("hainish"); v.push("dune"); v.push("foundation")
+    v.push("discworld"); v.push("cosmere"); v.push("culture"); v.push("ringworld")
+    v.push("amber"); v.push("gormenghast"); v.push("pern"); v.push("darktower")
+    v.push("baslag"); v.push("malazan"); v.push("realm"); v.push("riverworld")
+    v.push("binti"); v.push("wayfarers"); v.push("expanse"); v.push("brokenearth")
+    v
+}
+
+priv fn genre_pool() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("science fiction"); v.push("fantasy"); v.push("mystery"); v.push("history")
+    v.push("biography"); v.push("poetry"); v.push("horror"); v.push("romance")
+    v.push("philosophy"); v.push("reference"); v.push("comics"); v.push("thriller")
+    v.push("young adult"); v.push("literary"); v.push("technical"); v.push("travel")
+    v
+}
+
+priv fn tag_pool() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("classic"); v.push("favorite"); v.push("signed"); v.push("borrowed")
+    v.push("reread"); v.push("bookclub"); v.push("library"); v.push("owned")
+    v.push("gift"); v.push("shelf"); v.push("ebook"); v.push("paperback")
+    v.push("hardcover"); v.push("award"); v.push("translated"); v.push("illustrated")
+    v
+}
+
+priv fn publisher_pool() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("Ace"); v.push("Tor"); v.push("Penguin"); v.push("Harper")
+    v.push("Orbit"); v.push("Vintage"); v.push("Scribner"); v.push("Bantam")
+    v
+}
+
+priv fn seed_reference_rows() needs { sql.Db } fails { sql.Error } {
+    let first: Vec<str> = first_pool()
+    let last: Vec<str> = last_pool()
+    let series: Vec<str> = series_pool()
+    let genres: Vec<str> = genre_pool()
+    let tags: Vec<str> = tag_pool()
+    let _ = sql.exec("INSERT INTO users (id, username, display_name, role, created_at, updated_at) VALUES ('u1', 'alice', 'Alice', 'admin', 1000, 1000)", [])?
+    let _ = sql.exec("INSERT INTO devices (id, user_id, name, token_hash, created_at) VALUES ('d1', 'u1', 'bench', 'hash-d1', 1000)", [])?
+    for i: u64 in 0u64..genres.len() {
+        let gid: str = "g-"; gid.push(pad_num(i, 3u64))
+        let slug: str = "genre-"; slug.push(pad_num(i, 3u64))
+        let _ = sql.exec(
+            "INSERT INTO genres (id, parent_id, name, slug, sort_order, created_at, updated_at) VALUES (?, NULL, ?, ?, ?, 1000, 1000)",
+            [sql.text(gid), sql.text(genres[i].clone()), sql.text(slug), sql.int(i.to_i64())],
+        )?
+    }
+    for i: u64 in 0u64..tags.len() {
+        let tid: str = "t-"; tid.push(pad_num(i, 3u64))
+        let _ = sql.exec(
+            "INSERT INTO tags (id, name, normalized, created_at, created_by) VALUES (?, ?, ?, 1000, 'u1')",
+            [sql.text(tid), sql.text(tags[i].clone()), sql.text(tags[i].clone())],
+        )?
+    }
+    for i: u64 in 0u64..series.len() {
+        let sid: str = "s-"; sid.push(pad_num(i, 3u64))
+        let _ = sql.exec(
+            "INSERT INTO series (id, name, sort_name, created_at, updated_at) VALUES (?, ?, ?, 1000, 1000)",
+            [sql.text(sid), sql.text(series[i].clone()), sql.text(series[i].clone())],
+        )?
+    }
+    for i: u64 in 0u64..120u64 {
+        let kid: str = "k-"; kid.push(pad_num(i, 3u64))
+        let nm: str = first[(i * 3u64) % first.len()].clone()
+        nm.push(" ")
+        nm.push(last[(i * 5u64) % last.len()].clone())
+        let _ = sql.exec(
+            "INSERT INTO contributors (id, name, sort_name, kind, created_at, updated_at) VALUES (?, ?, ?, 'person', 1000, 1000)",
+            [sql.text(kid), sql.text(nm.clone()), sql.text(nm)],
+        )?
+    }
+}
+
+pub struct SeedSummary {
+    pub works: u64,
+    pub copies: u64,
+    pub commits: u64,
+    pub elapsed_ms: u64,
+    pub inserted_rows: i64,
+}
+
+pub fn seed_dataset(total: u64) -> SeedSummary needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    seed_reference_rows()?
+    let words: Vec<str> = words_pool()
+    let first: Vec<str> = first_pool()
+    let last: Vec<str> = last_pool()
+    let series: Vec<str> = series_pool()
+    let genres: Vec<str> = genre_pool()
+    let tags: Vec<str> = tag_pool()
+    let publishers: Vec<str> = publisher_pool()
+    let nw: u64 = words.len()
+    let nf: u64 = first.len()
+    let nl: u64 = last.len()
+    let ns: u64 = series.len()
+    let ng: u64 = genres.len()
+    let nt: u64 = tags.len()
+    let np: u64 = publishers.len()
+    let start_ns: u64 = std.sys.Clock.now()
+    let commits: u64 = 0u64
+    let inserted: i64 = 0i64
+    let start: u64 = 0u64
+    while start < total {
+        let stop: u64 = if start + SEED_BATCH < total { start + SEED_BATCH } else { total }
+        let n: i64 = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            let n_rows: i64 = 0i64
+            for i: u64 in start..stop {
+                let wid: str = "w-"; wid.push(pad_num(i, 6u64))
+                let eid: str = "e-"; eid.push(pad_num(i, 6u64))
+                let cpid: str = "cp-"; cpid.push(pad_num(i, 6u64))
+                let cdid: str = "cd-"; cdid.push(pad_num(i, 6u64))
+                let aid: str = "a-"; aid.push(pad_num(i, 6u64))
+                let idnid: str = "idn-"; idnid.push(pad_num(i, 6u64))
+                let ktitle: u64 = 3u64 + (i % 4u64)
+                let title: str = ""
+                for j: u64 in 0u64..ktitle {
+                    if j > 0u64 { title.push(" ") }
+                    let wi: u64 = (i * 17u64 + j * 13u64 + (i / 7u64) * 5u64) % nw
+                    title.push(words[wi].clone())
+                }
+                let subtitle: str = ""
+                if i % 5u64 == 0u64 {
+                    subtitle.push("volume ")
+                    subtitle.push(pad_num(i % 97u64, 2u64))
+                }
+                let author_idx: u64 = (i * 3u64 + i / 11u64) % (nf * nl)
+                let authors: str = first[author_idx % nf].clone()
+                authors.push(" ")
+                authors.push(last[author_idx % nl].clone())
+                if i % 4u64 == 0u64 {
+                    let a2: u64 = (author_idx + 7u64) % (nf * nl)
+                    authors.push(", ")
+                    authors.push(first[a2 % nf].clone())
+                    authors.push(" ")
+                    authors.push(last[a2 % nl].clone())
+                }
+                let contributors_text: str = ""
+                if i % 3u64 == 0u64 {
+                    let k2: u64 = (i * 11u64 + 7u64) % 120u64
+                    contributors_text.push("translated by ")
+                    contributors_text.push(first[k2 % nf].clone())
+                    contributors_text.push(" ")
+                    contributors_text.push(last[k2 % nl].clone())
+                }
+                let series_name: str = ""
+                let series_id: str = ""
+                if i % 4u64 == 0u64 {
+                    let si: u64 = (i / 4u64) % ns
+                    series_name.push(series[si].clone())
+                    series_id.push("s-")
+                    series_id.push(pad_num(si, 3u64))
+                }
+                let gidx: u64 = (i * 5u64) % ng
+                let genre_name: str = genres[gidx].clone()
+                let gid: str = "g-"; gid.push(pad_num(gidx, 3u64))
+                let tag_text: str = ""
+                let tag_idx1: u64 = (i * 3u64) % nt
+                let tag_idx2: u64 = (i * 7u64 + 1u64) % nt
+                if i % 3u64 == 0u64 {
+                    tag_text.push(tags[tag_idx1].clone())
+                    if i % 5u64 == 0u64 { tag_text.push(" ") }
+                }
+                if i % 5u64 == 0u64 {
+                    tag_text.push(tags[tag_idx2].clone())
+                }
+                let desc: str = ""
+                let dlen: u64 = 14u64 + (i % 7u64)
+                for j: u64 in 0u64..dlen {
+                    if j > 0u64 { desc.push(" ") }
+                    let wi: u64 = (i * 29u64 + j * 11u64 + (i / 5u64) * 3u64) % nw
+                    desc.push(words[wi].clone())
+                }
+                let publisher: str = publishers[(i / 13u64) % np].clone()
+                let binding: str = if i % 5u64 == 0u64 { "ebook" } else if i % 2u64 == 0u64 { "paperback" } else { "hardcover" }
+                let page_count: i64 = 120i64 + (i % 480u64).to_i64()
+                let at: i64 = 1000i64 + i.to_i64()
+                let isbn: str = "978"; isbn.push(pad_num(i, 10u64))
+                let pubdate: str = "20"; pubdate.push(pad_num((i % 30u64) + 1u64, 2u64)); pubdate.push("-01-01")
+                let sha: str = hex64(i)
+
+                n_rows += tx.exec(q(
+                    "INSERT INTO works (id, title, sort_title, subtitle, description, extra, created_at, updated_at) VALUES (?, ?, ?, NULLIF(?, ''), ?, '{}', ?, ?)",
+                    [sql.text(wid.clone()), sql.text(title.clone()), sql.text(title.clone()), sql.text(subtitle.clone()), sql.text(desc.clone()), sql.int(at), sql.int(at)],
+                ))?
+                n_rows += tx.exec(q(
+                    "INSERT INTO editions (id, work_id, publisher, publication_date, language, binding, page_count, created_at, updated_at) VALUES (?, ?, ?, ?, 'en', ?, ?, ?, ?)",
+                    [sql.text(eid.clone()), sql.text(wid.clone()), sql.text(publisher), sql.text(pubdate), sql.text(binding), sql.int(page_count), sql.int(at), sql.int(at)],
+                ))?
+                n_rows += tx.exec(q(
+                    "INSERT INTO copies (id, edition_id, kind, acquisition_source, ownership_status, condition, created_at, updated_at) VALUES (?, ?, 'physical', 'purchase', 'owned', 'good', ?, ?)",
+                    [sql.text(cpid.clone()), sql.text(eid.clone()), sql.int(at), sql.int(at)],
+                ))?
+                n_rows += tx.exec(q(
+                    "INSERT INTO copies (id, edition_id, kind, acquisition_source, ownership_status, condition, created_at, updated_at) VALUES (?, ?, 'digital', 'upload', 'owned', 'unknown', ?, ?)",
+                    [sql.text(cdid.clone()), sql.text(eid.clone()), sql.int(at), sql.int(at)],
+                ))?
+                n_rows += tx.exec(q(
+                    "INSERT INTO assets (id, copy_id, sha256, byte_size, format, media_type, original_filename, state, coord_space, coord_total, coord_version, created_at, updated_at) VALUES (?, ?, ?, ?, 'epub', 'application/epub+zip', ?, 'ready', 'epub_text', ?, 'epub_text_v1', ?, ?)",
+                    [sql.text(aid.clone()), sql.text(cdid.clone()), sql.text(sha), sql.int(200000i64 + (i % 1000u64).to_i64()), sql.text(idnid.clone()), sql.int(60000i64 + (i % 20000u64).to_i64()), sql.int(at), sql.int(at)],
+                ))?
+                n_rows += tx.exec(q(
+                    "INSERT INTO identifiers (id, entity_type, entity_id, scheme, value, normalized, source, created_at) VALUES (?, 'edition', ?, 'isbn13', ?, ?, 'embedded', ?)",
+                    [sql.text(idnid.clone()), sql.text(eid.clone()), sql.text(isbn.clone()), sql.text(isbn), sql.int(at)],
+                ))?
+                let contrib_id: str = "ct-"; contrib_id.push(pad_num(i, 6u64))
+                let contributor_k: str = "k-"; contributor_k.push(pad_num(author_idx % 120u64, 3u64))
+                n_rows += tx.exec(q(
+                    "INSERT INTO contributions (id, contributor_id, work_id, role, position, created_at) VALUES (?, ?, ?, 'author', 0, ?)",
+                    [sql.text(contrib_id), sql.text(contributor_k), sql.text(wid.clone()), sql.int(at)],
+                ))?
+                if i % 3u64 == 0u64 {
+                    let ct2: str = "ct2-"; ct2.push(pad_num(i, 6u64))
+                    let k2: str = "k-"; k2.push(pad_num((i * 11u64 + 7u64) % 120u64, 3u64))
+                    n_rows += tx.exec(q(
+                        "INSERT INTO contributions (id, contributor_id, work_id, role, position, created_at) VALUES (?, ?, ?, 'translator', 0, ?)",
+                        [sql.text(ct2), sql.text(k2), sql.text(wid.clone()), sql.int(at)],
+                    ))?
+                }
+                n_rows += tx.exec(q(
+                    "INSERT INTO work_genre (work_id, genre_id, is_primary, source, created_at) VALUES (?, ?, 1, 'user', ?)",
+                    [sql.text(wid.clone()), sql.text(gid), sql.int(at)],
+                ))?
+                if i % 7u64 == 0u64 {
+                    let g2: u64 = (gidx + 3u64) % ng
+                    let gid2: str = "g-"; gid2.push(pad_num(g2, 3u64))
+                    n_rows += tx.exec(q(
+                        "INSERT INTO work_genre (work_id, genre_id, is_primary, source, created_at) VALUES (?, ?, 0, 'user', ?)",
+                        [sql.text(wid.clone()), sql.text(gid2), sql.int(at)],
+                    ))?
+                }
+                if i % 3u64 == 0u64 {
+                    let tid: str = "t-"; tid.push(pad_num(tag_idx1, 3u64))
+                    n_rows += tx.exec(q(
+                        "INSERT INTO work_tag (work_id, tag_id, created_at) VALUES (?, ?, ?)",
+                        [sql.text(wid.clone()), sql.text(tid), sql.int(at)],
+                    ))?
+                }
+                if i % 5u64 == 0u64 {
+                    let tid2: str = "t-"; tid2.push(pad_num(tag_idx2, 3u64))
+                    n_rows += tx.exec(q(
+                        "INSERT INTO work_tag (work_id, tag_id, created_at) VALUES (?, ?, ?)",
+                        [sql.text(wid.clone()), sql.text(tid2), sql.int(at)],
+                    ))?
+                }
+                if series_id.len() > 0u64 {
+                    n_rows += tx.exec(q(
+                        "INSERT INTO work_series (work_id, series_id, is_primary) VALUES (?, ?, 1)",
+                        [sql.text(wid.clone()), sql.text(series_id)],
+                    ))?
+                }
+                n_rows += tx.exec(q(
+                    "INSERT INTO work_search (search_rowid, work_id, title, subtitle, authors, contributors, series, genres, tags, description, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [sql.int((i + 1u64).to_i64()), sql.text(wid), sql.text(title), sql.text(subtitle), sql.text(authors), sql.text(contributors_text), sql.text(series_name), sql.text(genre_name), sql.text(tag_text), sql.text(desc), sql.int(at)],
+                ))?
+            }
+            n_rows
+        })?
+        commits += 1u64
+        inserted += n
+        start = stop
+    }
+    let end_ns: u64 = std.sys.Clock.now()
+    let elapsed_ms: u64 = (end_ns - start_ns) / 1000000u64
+    SeedSummary { works: total, copies: total * 2u64, commits, elapsed_ms, inserted_rows: inserted }
+}
+
+priv fn build_queries() -> Vec<str> {
+    let words: Vec<str> = words_pool()
+    let first: Vec<str> = first_pool()
+    let last: Vec<str> = last_pool()
+    let series: Vec<str> = series_pool()
+    let nw: u64 = words.len()
+    let nf: u64 = first.len()
+    let nl: u64 = last.len()
+    let ns: u64 = series.len()
+    let out: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..24u64 {
+        out.push(words[(i * 5u64) % nw].clone())
+    }
+    for i: u64 in 0u64..20u64 {
+        let qtext: str = words[(i * 7u64) % nw].clone()
+        qtext.push(" ")
+        qtext.push(words[(i * 13u64 + 5u64) % nw].clone())
+        out.push(qtext)
+    }
+    for i: u64 in 0u64..10u64 {
+        let qtext: str = first[(i * 3u64) % nf].clone()
+        qtext.push(" ")
+        qtext.push(last[(i * 5u64) % nl].clone())
+        out.push(qtext)
+    }
+    for i: u64 in 0u64..10u64 {
+        out.push(series[(i * 2u64) % ns].clone())
+    }
+    out.push("zzzznonexistent qqqqnotaword")
+    out.push("hobbiton middleearth")
+    out.push("nonexistenttoken")
+    out.push("qwertyuiop asdfghjkl")
+    out.push("zzzz")
+    out
+}
+
+priv fn percentile(sorted: [u64], pct: u64) -> u64 {
+    let n: u64 = sorted.len()
+    if n == 0u64 { return 0u64 }
+    let rank: u64 = (pct * n + 99u64) / 100u64
+    let idx: u64 = if rank > 0u64 { rank - 1u64 } else { 0u64 }
+    sorted[idx]
+}
+
+priv fn us_str(ns: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, ns / 1000u64)
+    s.push(".")
+    let frac: u64 = (ns % 1000u64) / 10u64
+    if frac < 10u64 { s.push("0") }
+    std.text.push_u64(mut s, frac)
+    s
+}
+
+priv fn concurrent_counts() -> (i64, i64) needs { sql.Db, std.tasks.Tasks } fails { sql.Error } {
+    let r1: Result<i64, sql.Error> = .Err(sql.Error.Internal)
+    let r2: Result<i64, sql.Error> = .Err(sql.Error.Internal)
+    scope {
+        let t1 = fork { sql.scalar<i64>("SELECT count(*) FROM works", [])? }
+        let t2 = fork { sql.scalar<i64>("SELECT count(*) FROM work_search", [])? }
+        r1 = std.tasks.Task.join(move t1)
+        r2 = std.tasks.Task.join(move t2)
+    }
+    let a: i64 = match r1 { .Ok(v) => v, .Err(e) => fail e }
+    let b: i64 = match r2 { .Ok(v) => v, .Err(e) => fail e }
+    (a, b)
+}
+
+priv fn file_len_opt(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.len
+    } catch {
+        _ => 0u64
+    }
+}
+
+priv fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path)?
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+}
+
+priv fn run_bench_inner() needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path: str = std.path.join(OUT_ROOT, "sanguine.db")
+
+    let stats_t0: u64 = std.sys.Clock.now()
+    let summary: SeedSummary = seed_dataset(TARGET_WORKS)?
+    let stats_t1: u64 = std.sys.Clock.now()
+    let _ = stats_t0
+    let _ = stats_t1
+    let elapsed_s: f64 = if summary.elapsed_ms > 0u64 { summary.elapsed_ms.to_f64() / 1000.0 } else { 1.0 }
+    let works_per_s: f64 = summary.works.to_f64() / elapsed_s
+    let copies_per_s: f64 = summary.copies.to_f64() / elapsed_s
+    let rows_per_s: f64 = summary.inserted_rows.to_f64() / elapsed_s
+    let db_len: u64 = file_len_opt(path)
+    let wal_len: u64 = file_len_opt(std.path.join(OUT_ROOT, "sanguine.db-wal"))
+    let line: str = "seed works=${summary.works} copies=${summary.copies} commits=${summary.commits} inserted_rows=${summary.inserted_rows} elapsed_ms=${summary.elapsed_ms} works_per_s=${works_per_s} copies_per_s=${copies_per_s} rows_per_s=${rows_per_s} db_bytes=${db_len} wal_bytes=${wal_len}\n"
+    std.sys.Stdio.write_out(line)?
+
+    let st0: u64 = std.sys.Clock.now()
+    let stats: CorpusStats = compute_corpus_stats()?
+    let st1: u64 = std.sys.Clock.now()
+    let stats_ms: u64 = (st1 - st0) / 1000000u64
+    let cfg: RankConfig = RankConfig.default()
+    let queries: Vec<str> = build_queries()
+    let lats: Vec<u64> = Vec.with_capacity<u64>(queries.len())
+    let fts_lats: Vec<u64> = Vec.with_capacity<u64>(queries.len())
+    let total_hits: u64 = 0u64
+    let max_hits: u64 = 0u64
+    let run_start: u64 = std.sys.Clock.now()
+    for qi: u64 in 0u64..queries.len() {
+        let qtext: str = queries[qi].clone()
+        let a: u64 = std.sys.Clock.now()
+        let hits = search_works(qtext.clone(), stats, cfg)?
+        let b: u64 = std.sys.Clock.now()
+        lats.push(if b >= a { b - a } else { 0u64 })
+        let len_hits: u64 = hits.len()
+        total_hits += len_hits
+        if len_hits > max_hits { max_hits = len_hits }
+        let terms = query_terms(qtext)
+        let expr: str = match_expression(terms.view_of())
+        let c: u64 = std.sys.Clock.now()
+        let _cnt: i64 = if expr.len() > 0u64 {
+            sql.scalar<i64>("SELECT count(*) FROM works_fts WHERE works_fts MATCH ?", [sql.text(expr)])?
+        } else { 0i64 }
+        let d: u64 = std.sys.Clock.now()
+        fts_lats.push(if d >= c { d - c } else { 0u64 })
+    }
+    let run_end: u64 = std.sys.Clock.now()
+    lats.sort_by(|a: u64, b: u64| -> std.Ordering { a.cmp(b) })
+    fts_lats.sort_by(|a: u64, b: u64| -> std.Ordering { a.cmp(b) })
+    let sline: str = "search queries=${queries.len()} total_hits=${total_hits} max_hits=${max_hits} stats_compute_ms=${stats_ms} elapsed_ms=${(run_end - run_start) / 1000000u64} end_to_end_p50_us=${us_str(percentile(lats.view_of(), 50u64))} end_to_end_p95_us=${us_str(percentile(lats.view_of(), 95u64))} end_to_end_p99_us=${us_str(percentile(lats.view_of(), 99u64))} fts_match_only_p50_us=${us_str(percentile(fts_lats.view_of(), 50u64))} fts_match_only_p95_us=${us_str(percentile(fts_lats.view_of(), 95u64))}\n"
+    std.sys.Stdio.write_out(sline)?
+
+    let before_works: i64 = sql.scalar<i64>("SELECT count(*) FROM works", [])?
+    let before_search: i64 = sql.scalar<i64>("SELECT count(*) FROM work_search", [])?
+    let txid: u64 = sql.Db.begin(.Immediate)?
+    let _ = sql.Db.run(
+        sql.TxScope.In(txid), sql.BatchKind.Exec,
+        "INSERT INTO works (id, title, sort_title, created_at, updated_at) VALUES ('w-canary', 'Canary Uncommitted', 'canary uncommitted', 9999, 9999)",
+        [], 0u64,
+    )?
+    let _ = sql.Db.run(
+        sql.TxScope.In(txid), sql.BatchKind.Exec,
+        "INSERT INTO work_search (search_rowid, work_id, title, updated_at) VALUES (?, 'w-canary', 'Canary Uncommitted', 9999)",
+        [sql.int(before_works + 1i64)], 0u64,
+    )?
+    let pair: (i64, i64) = concurrent_counts()?
+    let own_works: i64 = provide { sql.InTx(txid) } { sql.scalar<i64>("SELECT count(*) FROM works", [])? }
+    let own_search: i64 = provide { sql.InTx(txid) } { sql.scalar<i64>("SELECT count(*) FROM work_search", [])? }
+    sql.Db.rollback(txid)?
+    let after_works: i64 = sql.scalar<i64>("SELECT count(*) FROM works", [])?
+    let line2: str = "wal_snapshot committed_works=${before_works} committed_search=${before_search} readers_see_works=${pair.0} readers_see_search=${pair.1} writer_sees_works=${own_works} writer_sees_search=${own_search} after_rollback_works=${after_works}\n"
+    std.sys.Stdio.write_out(line2)?
+
+    let db_before_ck: u64 = file_len_opt(path)
+    let wal_before_ck: u64 = file_len_opt(std.path.join(OUT_ROOT, "sanguine.db-wal"))
+    let ck = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
+    let db_after_ck: u64 = file_len_opt(path)
+    let wal_after_ck: u64 = file_len_opt(std.path.join(OUT_ROOT, "sanguine.db-wal"))
+    let ckline: str = "checkpoint busy=${ck.busy} log=${ck.log} checkpointed=${ck.checkpointed} db_bytes_before=${db_before_ck} db_bytes_after=${db_after_ck} wal_bytes_before=${wal_before_ck} wal_bytes_after=${wal_after_ck}\n"
+    std.sys.Stdio.write_out(ckline)?
+
+    let backup_dir: str = std.path.join(OUT_ROOT, "backup")
+    let bt0: u64 = std.sys.Clock.now()
+    let m = backup_database(path, backup_dir, "sanguine.db")?
+    let bt1: u64 = std.sys.Clock.now()
+    let loaded = load_manifest(backup_dir)?
+    let backup_sha: str = sha256_file(std.path.join(backup_dir, "sanguine.db"))?
+    let restore_path: str = std.path.join(OUT_ROOT, "restored.db")
+    let _ = std.sys.Fs.copy_file(std.path.join(backup_dir, "sanguine.db"), restore_path)?
+    let restore_ok: bool = try {
+        provide { sql.sqlite.Open(restore_path, readers: 0u64, busy_ms: 5000u64) } {
+            configure_store()?
+            let integrity: str = sql.sqlite.Sqlite.pragma_str("integrity_check")?
+            let counts = table_counts()?
+            let sum_equal: bool = counts.len() == m.row_counts.len()
+            for i: u64 in 0u64..counts.len() {
+                if counts[i].rows != m.row_counts[i].rows || counts[i].table_name != m.row_counts[i].table_name {
+                    sum_equal = false
+                }
+            }
+            integrity == "ok" && sum_equal && logical_checksum()? == m.logical_checksum
+        }
+    } catch {
+        _ => false
+    }
+    let manifest_ok: bool = loaded.db_sha256 == m.db_sha256 && loaded.logical_checksum == m.logical_checksum && backup_sha == loaded.db_sha256
+    let bline: str = "backup manifest_ok=${manifest_ok} restore_equal=${restore_ok} backup_elapsed_ms=${(bt1 - bt0) / 1000000u64} schema_version=${m.schema_version} db_bytes=${m.db_byte_size} db_sha256=${m.db_sha256} logical_checksum=${m.logical_checksum} checkpoint_log=${m.checkpoint_log}\n"
+    std.sys.Stdio.write_out(bline)?
+
+    let tamper_path: str = std.path.join(OUT_ROOT, "tampered.db")
+    let _ = std.sys.Fs.copy_file(std.path.join(backup_dir, "sanguine.db"), tamper_path)?
+    let tb: Vec<u8> = std.sys.Fs.read(tamper_path)?
+    tb.push(0x00u8)
+    std.sys.Fs.write(tamper_path, tb)?
+    let tamper_sha: str = sha256_file(tamper_path)?
+    let detected: bool = tamper_sha != loaded.db_sha256
+    let tline: str = "backup_tamper_detected=${detected}\n"
+    std.sys.Stdio.write_out(tline)?
+}
+
+test "benchmark D1 store: seed 5000 works, latency percentiles, WAL snapshot, checkpoint, backup/restore" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let _ = try { std.sys.Fs.remove_tree(OUT_ROOT)?; 0i64 } catch { _ => 0i64 }
+        std.sys.Fs.make_dir_all(OUT_ROOT)?
+        let path: str = std.path.join(OUT_ROOT, "sanguine.db")
+        provide { sql.sqlite.Open(path, readers: 4u64, busy_ms: 5000u64) } {
+            configure_store()?
+            sql.sqlite.Sqlite.pragma_exec("wal_autocheckpoint = 0")?
+            assert apply_migrations(migrations())? == 6u64
+            let p = read_pragmas()?
+            assert p.journal_mode == "wal"
+            assert p.synchronous == 2i64
+            assert p.foreign_keys == 1i64
+            assert p.busy_timeout_ms == 5000i64
+            run_bench_inner()?
+        }
+    }
+}

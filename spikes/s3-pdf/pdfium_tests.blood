@@ -1,0 +1,92 @@
+namespace spike_pdf
+
+priv fn pdfium_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("fixtures/$name")?
+}
+
+priv fn open_error(data: [u8]) -> Option<RasterError> needs { PdfiumLib, PageRasterizer } {
+    try {
+        let doc = PageRasterizer.open(data)?
+        PageRasterizer.close(doc)
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn render_error(doc: RasterDocument, page: u32, scale: f64, rot: Rotation) -> RasterError needs { PageRasterizer } {
+    try {
+        let _ = PageRasterizer.render_page(doc, page, scale, rot)?
+        RasterError.InvalidRequest
+    } catch {
+        e => e,
+    }
+}
+
+test "PDFium FFI renders a real W3C one-page PDF to RGBA deterministically" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PdfiumLib, PdfiumRasterizer } {
+        assert pdfium_build_info().contains("chromium/8218")
+        let real = pdfium_fixture("real_dummy.pdf")?
+        let doc = PageRasterizer.open(real.view_of())?
+        assert PageRasterizer.page_count(doc)? == 1u32
+        let a = PageRasterizer.render_page(doc, 0u32, 1.0, Rotation.None)?
+        let b = PageRasterizer.render_page(doc, 0u32, 1.0, Rotation.None)?
+        assert a.is_well_formed()
+        assert a.width == 595u32 && a.height == 842u32 && a.pixels.len() == 2_003_960u64
+        assert a.distinct_from_first() > 0u64
+        assert a.sha256_hex() == b.sha256_hex()
+        assert a.sha256_hex().len == 64u64
+        assert a.sha256_hex() == "ea27272796d13a02896b3a9470d61eb24ef40462d8cff471c7c7a94ce154005f"
+        let total: u64 = a.width.to_u64() * a.height.to_u64()
+        for i in 0..total {
+            assert a.pixels[i * 4u64 + 3u64] == 255u8
+        }
+        // Top-left of the W3C dummy page is white; some drawn ink exists elsewhere.
+        let .Some(tl) = a.pixel(0u32, 0u32) else { assert false; return }
+        assert tl == (255u8, 255u8, 255u8, 255u8)
+        PageRasterizer.close(doc)
+    }
+}
+
+test "PDFium FFI renders both pages, rotation, scale and rejects bad page/scale" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PdfiumLib, PdfiumRasterizer } {
+        let two = pdfium_fixture("simple_2page.pdf")?
+        let doc = PageRasterizer.open(two.view_of())?
+        assert PageRasterizer.page_count(doc)? == 2u32
+        let p0 = PageRasterizer.render_page(doc, 0u32, 1.0, Rotation.None)?
+        let p1 = PageRasterizer.render_page(doc, 1u32, 1.0, Rotation.None)?
+        assert p0.width == 400u32 && p0.height == 300u32 && p0.pixels.len() == 480_000u64
+        assert p1.width == 400u32 && p1.height == 300u32 && p1.pixels.len() == 480_000u64
+        assert p0.distinct_from_first() > 0u64 && p1.distinct_from_first() > 0u64
+        assert p0.sha256_hex() != p1.sha256_hex()
+        assert p0.sha256_hex() == "31e00b8e792cac2f1ef8f1b6d5b754c381a617d709095ae018d348530b1b644c"
+        assert p1.sha256_hex() == "7b2464dde4768bec1a272391034b15431325e7d423428fa1804ddaa637ca0fef"
+        let p0r = PageRasterizer.render_page(doc, 0u32, 1.0, Rotation.Cw90)?
+        assert p0r.width == 300u32 && p0r.height == 400u32
+        assert p0r.distinct_from_first() > 0u64
+        assert p0r.sha256_hex() != p0.sha256_hex()
+        assert p0r.sha256_hex() == "76c8f4ff1185811dfde6beea638cf10eea6f1ffb6bbe8ca371cb07fc423fca1a"
+        let p0half = PageRasterizer.render_page(doc, 0u32, 0.5, Rotation.None)?
+        assert p0half.width == 200u32 && p0half.height == 150u32
+        assert render_error(doc, 2u32, 1.0, Rotation.None) is RasterError.InvalidPage { .. }
+        assert render_error(doc, 0u32, 0.0, Rotation.None) == RasterError.InvalidScale
+        assert render_error(doc, 0u32, 40.0, Rotation.None) is RasterError.BitmapTooLarge { .. }
+        PageRasterizer.close(doc)
+    }
+}
+
+test "PDFium FFI rejects encrypted, corrupt and truncated fixtures gracefully" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, PdfiumLib, PdfiumRasterizer } {
+        let enc = pdfium_fixture("encrypted_rc4.pdf")?
+        assert open_error(enc.view_of()) == .Some(RasterError.DocumentEncrypted)
+        let corrupt = pdfium_fixture("corrupt.pdf")?
+        let ce = open_error(corrupt.view_of())
+        assert ce is .Some(RasterError.CorruptDocument) || ce is .Some(RasterError.DocumentOpenFailed { .. })
+        let trunc = pdfium_fixture("truncated.pdf")?
+        let te = open_error(trunc.view_of())
+        assert te is .Some(RasterError.CorruptDocument) || te is .Some(RasterError.DocumentOpenFailed { .. })
+        let junk: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        let je = open_error(junk.view_of())
+        assert je is .Some(RasterError.CorruptDocument) || je is .Some(RasterError.DocumentOpenFailed { .. })
+    }
+}

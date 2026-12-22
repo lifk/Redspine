@@ -1,0 +1,272 @@
+/// Blood-side weighted BM25 ranking over FTS5 candidate rowids (gap G-FTS-RANK).
+///
+/// FTS5 (bsqlite) performs matching only: its MATCH grammar accepts quoted
+/// terms/phrases and prefix terms, not OR/NOT/NEAR, and exposes no bm25()
+/// auxiliary function. This module:
+///   1. sanitizes the user query into lowercase tokens and builds an AND-only
+///      quoted FTS5 MATCH expression;
+///   2. fetches candidate rowids from works_fts joined to work_search;
+///   3. scores candidates in Blood with field-weighted BM25 (title, subtitle,
+///      authors, contributors, series, genres, tags, description) using corpus
+///      document frequencies and average field token lengths, plus title
+///      all-terms and exact-title boosts;
+///   4. breaks ties deterministically by search_rowid.
+namespace spike_store
+
+@derive(Copy, Eq, Show)
+pub struct RankConfig {
+    pub k1: f64,
+    pub b: f64,
+    pub w_title: f64,
+    pub w_subtitle: f64,
+    pub w_authors: f64,
+    pub w_contributors: f64,
+    pub w_series: f64,
+    pub w_genres: f64,
+    pub w_tags: f64,
+    pub w_description: f64,
+    pub title_all_terms_bonus: f64,
+    pub exact_title_bonus: f64,
+}
+
+pub fn RankConfig.default() -> RankConfig {
+    RankConfig {
+        k1: 1.2,
+        b: 0.75,
+        w_title: 5.0,
+        w_subtitle: 2.0,
+        w_authors: 3.5,
+        w_contributors: 1.25,
+        w_series: 2.5,
+        w_genres: 0.8,
+        w_tags: 1.2,
+        w_description: 0.5,
+        title_all_terms_bonus: 2.0,
+        exact_title_bonus: 4.0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CorpusStats {
+    pub doc_count: u64,
+    pub avg_title: f64,
+    pub avg_subtitle: f64,
+    pub avg_authors: f64,
+    pub avg_contributors: f64,
+    pub avg_series: f64,
+    pub avg_genres: f64,
+    pub avg_tags: f64,
+    pub avg_description: f64,
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b >= 128u8
+}
+
+/// Tokenize text the same way for both ranking and query parsing: runs of
+/// ASCII alphanumerics or non-ASCII UTF-8 bytes, lowercased for ASCII.
+/// (FTS5 unicode61 additionally folds diacritics; a diacritic-only match can
+/// therefore have zero Blood token overlap and fall back to rowid order.)
+pub fn tokenize(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = text.byte(i)
+        if is_token_byte(b) {
+            let c: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            cur.push_byte(c)
+        } else if cur.len() > 0u64 {
+            let tok: str = cur.into_str() ?? ""
+            out.push(tok)
+            cur = std.bytes.Bytes.new()
+        }
+        i += 1u64
+    }
+    if cur.len() > 0u64 {
+        let tok: str = cur.into_str() ?? ""
+        out.push(tok)
+    }
+    out
+}
+
+/// Sanitize a user query into unique lowercase terms (max 12, max 64 bytes each).
+pub fn query_terms(raw: str) -> Vec<str> {
+    let raw_tokens: Vec<str> = tokenize(raw)
+    let out: Vec<str> = Vec.new<str>()
+    for i: u64 in 0u64..raw_tokens.len() {
+        if out.len() >= 12u64 { break }
+        let t: str = raw_tokens[i].clone()
+        if t.len() > 64u64 { continue }
+        if !out.contains(t.clone()) { out.push(t) }
+    }
+    out
+}
+
+/// Build an AND-only FTS5 MATCH expression of quoted terms. Terms are already
+/// stripped of punctuation/quotes by tokenize(), so FTS syntax injection is impossible.
+pub fn match_expression(terms: [str]) -> str {
+    let out: str = ""
+    for i: u64 in 0u64..terms.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push("\"")
+        out.push(terms[i])
+        out.push("\"")
+    }
+    out
+}
+
+pub fn one_term_expression(term: str) -> str {
+    let out: str = "\""
+    out.push(term)
+    out.push("\"")
+    out
+}
+
+@derive(sql.Row)
+pub struct SearchCandidate {
+    pub search_rowid: i64,
+    pub work_id: str,
+    pub title: str,
+    pub subtitle: str,
+    pub authors: str,
+    pub contributors: str,
+    pub series: str,
+    pub genres: str,
+    pub tags: str,
+    pub description: str,
+}
+
+pub struct SearchHit {
+    pub work_id: str,
+    pub search_rowid: i64,
+    pub title: str,
+    pub score: f64,
+}
+
+priv fn count_tf(tokens: [str], term: str) -> u64 {
+    let n: u64 = 0u64
+    for i: u64 in 0u64..tokens.len() {
+        if tokens[i] == term { n += 1u64 }
+    }
+    n
+}
+
+priv fn bm25_term(tf: u64, dl: u64, avgdl: f64, k1: f64, b: f64) -> f64 {
+    if tf == 0u64 { return 0.0 }
+    let dl_f: f64 = dl.to_f64()
+    let avg: f64 = if avgdl > 0.0 { avgdl } else { 1.0 }
+    let norm: f64 = 1.0 - b + b * (dl_f / avg)
+    let tf_f: f64 = tf.to_f64()
+    (tf_f * (k1 + 1.0)) / (tf_f + k1 * norm)
+}
+
+/// Count tokens per field across the corpus for BM25 average field lengths.
+/// Intended to be computed once after catalog load/compaction and cached by the
+/// search service; it is not part of per-query latency.
+pub fn compute_corpus_stats() -> CorpusStats needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<SearchCandidate> = sql.query_as<SearchCandidate>(
+        "SELECT search_rowid, work_id, title, subtitle, authors, contributors, series, genres, tags, description FROM work_search",
+        [],
+    )?
+    let n: u64 = rows.len()
+    let sum_title: u64 = 0u64
+    let sum_subtitle: u64 = 0u64
+    let sum_authors: u64 = 0u64
+    let sum_contributors: u64 = 0u64
+    let sum_series: u64 = 0u64
+    let sum_genres: u64 = 0u64
+    let sum_tags: u64 = 0u64
+    let sum_description: u64 = 0u64
+    for i: u64 in 0u64..n {
+        let c: SearchCandidate = rows[i]
+        sum_title += tokenize(c.title).len()
+        sum_subtitle += tokenize(c.subtitle).len()
+        sum_authors += tokenize(c.authors).len()
+        sum_contributors += tokenize(c.contributors).len()
+        sum_series += tokenize(c.series).len()
+        sum_genres += tokenize(c.genres).len()
+        sum_tags += tokenize(c.tags).len()
+        sum_description += tokenize(c.description).len()
+    }
+    let denom: f64 = if n == 0u64 { 1.0 } else { n.to_f64() }
+    CorpusStats {
+        doc_count: n,
+        avg_title: sum_title.to_f64() / denom,
+        avg_subtitle: sum_subtitle.to_f64() / denom,
+        avg_authors: sum_authors.to_f64() / denom,
+        avg_contributors: sum_contributors.to_f64() / denom,
+        avg_series: sum_series.to_f64() / denom,
+        avg_genres: sum_genres.to_f64() / denom,
+        avg_tags: sum_tags.to_f64() / denom,
+        avg_description: sum_description.to_f64() / denom,
+    }
+}
+
+/// Search work_search via FTS5 candidates and rank in Blood.
+pub fn search_works(raw: str, stats: CorpusStats, cfg: RankConfig) -> Vec<SearchHit> needs { sql.Db } fails { sql.Error } {
+    let terms: Vec<str> = query_terms(raw)
+    if terms.len() == 0u64 { return Vec.new<SearchHit>() }
+    let match_expr: str = match_expression(terms.view_of())
+    let rows: Vec<SearchCandidate> = sql.query_as<SearchCandidate>(
+        "SELECT works_fts.rowid AS search_rowid, s.work_id, s.title, s.subtitle, s.authors, s.contributors, s.series, s.genres, s.tags, s.description FROM works_fts JOIN work_search s ON s.search_rowid = works_fts.rowid WHERE works_fts MATCH ?",
+        [sql.text(match_expr)],
+    )?
+    if rows.len() == 0u64 { return Vec.new<SearchHit>() }
+    let corpus_n: u64 = if stats.doc_count > 0u64 { stats.doc_count } else { rows.len() }
+    let n_f: f64 = corpus_n.to_f64()
+    let idfs: Vec<f64> = Vec.with_capacity<f64>(terms.len())
+    let idf_sum: f64 = 0.0
+    for i: u64 in 0u64..terms.len() {
+        let df: i64 = sql.scalar<i64>(
+            "SELECT count(*) FROM works_fts WHERE works_fts MATCH ?",
+            [sql.text(one_term_expression(terms[i]))],
+        )?
+        let df_f: f64 = if df <= 0i64 { 0.0 } else { df.to_f64() }
+        let idf: f64 = std.f64.ln(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5))
+        idfs.push(idf)
+        idf_sum += idf
+    }
+    let hits: Vec<SearchHit> = Vec.with_capacity<SearchHit>(rows.len())
+    for i: u64 in 0u64..rows.len() {
+        let c: SearchCandidate = rows[i]
+        let title_toks: Vec<str> = tokenize(c.title)
+        let subtitle_toks: Vec<str> = tokenize(c.subtitle)
+        let authors_toks: Vec<str> = tokenize(c.authors)
+        let contrib_toks: Vec<str> = tokenize(c.contributors)
+        let series_toks: Vec<str> = tokenize(c.series)
+        let genres_toks: Vec<str> = tokenize(c.genres)
+        let tags_toks: Vec<str> = tokenize(c.tags)
+        let desc_toks: Vec<str> = tokenize(c.description)
+        let score: f64 = 0.0
+        let all_in_title: bool = true
+        let exact_title: bool = title_toks.len() == terms.len()
+        for qi: u64 in 0u64..terms.len() {
+            let term: str = terms[qi]
+            let idf: f64 = idfs[qi]
+            let tf_title: u64 = count_tf(title_toks.view_of(), term)
+            if tf_title == 0u64 { all_in_title = false }
+            if qi >= title_toks.len() || title_toks[qi] != term { exact_title = false }
+            score += idf * cfg.w_title * bm25_term(tf_title, title_toks.len(), stats.avg_title, cfg.k1, cfg.b)
+            score += idf * cfg.w_subtitle * bm25_term(count_tf(subtitle_toks.view_of(), term), subtitle_toks.len(), stats.avg_subtitle, cfg.k1, cfg.b)
+            score += idf * cfg.w_authors * bm25_term(count_tf(authors_toks.view_of(), term), authors_toks.len(), stats.avg_authors, cfg.k1, cfg.b)
+            score += idf * cfg.w_contributors * bm25_term(count_tf(contrib_toks.view_of(), term), contrib_toks.len(), stats.avg_contributors, cfg.k1, cfg.b)
+            score += idf * cfg.w_series * bm25_term(count_tf(series_toks.view_of(), term), series_toks.len(), stats.avg_series, cfg.k1, cfg.b)
+            score += idf * cfg.w_genres * bm25_term(count_tf(genres_toks.view_of(), term), genres_toks.len(), stats.avg_genres, cfg.k1, cfg.b)
+            score += idf * cfg.w_tags * bm25_term(count_tf(tags_toks.view_of(), term), tags_toks.len(), stats.avg_tags, cfg.k1, cfg.b)
+            score += idf * cfg.w_description * bm25_term(count_tf(desc_toks.view_of(), term), desc_toks.len(), stats.avg_description, cfg.k1, cfg.b)
+        }
+        if all_in_title { score += cfg.title_all_terms_bonus * idf_sum }
+        if exact_title { score += cfg.exact_title_bonus * idf_sum }
+        hits.push(SearchHit { work_id: c.work_id.clone(), search_rowid: c.search_rowid, title: c.title.clone(), score })
+    }
+    hits.sort_by(|a: SearchHit, b: SearchHit| -> std.Ordering {
+        if a.score > b.score { std.Ordering.Less }
+        else if a.score < b.score { std.Ordering.Greater }
+        else if a.search_rowid < b.search_rowid { std.Ordering.Less }
+        else if a.search_rowid > b.search_rowid { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    hits
+}

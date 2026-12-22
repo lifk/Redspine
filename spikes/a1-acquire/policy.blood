@@ -1,0 +1,213 @@
+/// DCC SEND acceptance policy: IPv4 class filtering, port window, server nickname trust,
+/// byte cap, offered-name handling and time budgets. Pure; the client applies it before connect.
+namespace spike_acquire
+
+/// Why an IPv4 address is or is not acceptable for a DCC connection.
+@derive(Eq, Show, Copy)
+pub enum IpClass {
+    Public
+    Unspecified
+    Loopback
+    Private
+    LinkLocal
+    CarrierGradeNat
+    Multicast
+    Broadcast
+    Reserved
+}
+
+/// Classify a 32-bit IPv4 address (network byte order as a host integer: 127.0.0.1 == 0x7f000001).
+pub fn classify_ipv4(ip: u32) -> IpClass {
+    let a: u32 = (ip >> 24u32) & 255u32
+    let b: u32 = (ip >> 16u32) & 255u32
+    let c: u32 = (ip >> 8u32) & 255u32
+    if a == 0u32 { return IpClass.Unspecified }
+    if a == 127u32 { return IpClass.Loopback }
+    if a == 10u32 || (a == 172u32 && b >= 16u32 && b <= 31u32) || (a == 192u32 && b == 168u32) {
+        return IpClass.Private
+    }
+    if a == 169u32 && b == 254u32 { return IpClass.LinkLocal }
+    if a == 100u32 && b >= 64u32 && b <= 127u32 { return IpClass.CarrierGradeNat }
+    if a >= 224u32 && a <= 239u32 { return IpClass.Multicast }
+    if a == 255u32 && b == 255u32 && c == 255u32 { return IpClass.Broadcast }
+    if a >= 240u32 { return IpClass.Reserved }
+    // Documentation, benchmarking, IETF protocol assignments and 6to4 relay anycast.
+    if a == 192u32 && b == 0u32 && (c == 0u32 || c == 2u32) { return IpClass.Reserved }
+    if a == 192u32 && b == 88u32 && c == 99u32 { return IpClass.Reserved }
+    if a == 198u32 && (b == 18u32 || b == 19u32) { return IpClass.Reserved }
+    if a == 198u32 && b == 51u32 && c == 100u32 { return IpClass.Reserved }
+    if a == 203u32 && b == 0u32 && c == 113u32 { return IpClass.Reserved }
+    IpClass.Public
+}
+
+/// Dotted-quad text for a 32-bit IPv4 address (for evidence logs).
+pub fn ipv4_text(ip: u32) -> str {
+    let a: u32 = (ip >> 24u32) & 255u32
+    let b: u32 = (ip >> 16u32) & 255u32
+    let c: u32 = (ip >> 8u32) & 255u32
+    let d: u32 = ip & 255u32
+    "$a.$b.$c.$d"
+}
+
+/// Parse a dotted quad into the DCC IPv4 integer (returns None on malformed input).
+pub fn ipv4_from_text(text: str) -> Option<u32> {
+    let parts = text.split(".")
+    if parts.len() != 4u64 { return .None }
+    let ip: u32 = 0u32
+    for p in parts {
+        if p.len() == 0u64 || p.len() > 3u64 { return .None }
+        let i: u64 = 0u64
+        while i < p.len() {
+            let b = p.byte(i)
+            if b < 48u8 || b > 57u8 { return .None }
+            i += 1u64
+        }
+        let v = std.num.parse_u64(p) catch { _ => 999u64 }
+        if v > 255u64 { return .None }
+        ip = (ip << 8u32) | v.to_u32()
+    }
+    .Some(ip)
+}
+
+/// Acceptance settings for one helper process. Defaults are production-safe.
+/// test_allow_loopback exists only so the local mock-server E2E suite can exercise the
+/// receiver; it loosens loopback only and never weakens any other check.
+@derive(Eq, Show, Copy)
+pub struct DccPolicy {
+    pub min_port: u16 = 1024u16,
+    pub max_port: u16 = 65535u16,
+    pub max_bytes: u64 = 67_108_864u64,
+    pub connect_timeout_ms: u64 = 10_000u64,
+    pub read_timeout_ms: u64 = 30_000u64,
+    pub total_timeout_ms: u64 = 300_000u64,
+    pub test_allow_loopback: bool = false,
+}
+
+pub fn DccPolicy.default() -> DccPolicy {
+    DccPolicy {}
+}
+
+/// Explicit test-only policy: same as default except loopback 127.0.0.0/8 offers are allowed.
+pub fn DccPolicy.loopback_test() -> DccPolicy {
+    DccPolicy {
+        min_port: 1024u16,
+        max_port: 65535u16,
+        max_bytes: 67_108_864u64,
+        connect_timeout_ms: 10_000u64,
+        read_timeout_ms: 30_000u64,
+        total_timeout_ms: 300_000u64,
+        test_allow_loopback: true,
+    }
+}
+
+/// Why a DCC offer was refused.
+@derive(Eq, Show)
+pub enum DccReject {
+    BadPolicy
+    SenderNotInChannel { sender: str }
+    SenderNotElevated { sender: str }
+    IpNotPublic { class: IpClass, ip: str }
+    PortOutOfRange { port: u16, min_port: u16, max_port: u16 }
+    SizeZero
+    SizeTooLarge { size: u64, max_bytes: u64 }
+    FilenameUnsafe
+}
+
+fn same_nick(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(a.trim()) == std.text.ascii_lower_str(b.trim())
+}
+
+fn nick_allowed(sender: str, allowlist: Vec<str>) -> bool {
+    for a in allowlist {
+        if a.len() > 0u64 && same_nick(a, sender) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate policy settings themselves.
+pub fn DccPolicy.valid(policy: DccPolicy) -> bool {
+    policy.min_port >= 1u16 && policy.min_port <= policy.max_port
+        && policy.max_bytes > 0u64 && policy.connect_timeout_ms > 0u64
+        && policy.read_timeout_ms > 0u64 && policy.total_timeout_ms > 0u64
+        && policy.min_port >= 1024u16
+}
+
+/// Check a parsed offer against the DCC security policy before any socket is opened.
+/// Sender must be present in the channel NAMES list AND (elevated OR in the owner allow-list).
+pub fn DccPolicy.check(
+    policy: DccPolicy,
+    offer: DccOffer,
+    sender: str,
+    names: NamesTracker,
+    allowlist: Vec<str>,
+) -> () fails { DccReject } {
+    if !DccPolicy.valid(policy) {
+        fail DccReject.BadPolicy
+    }
+    if sender.len() == 0u64 || !names.is_in_channel(sender) {
+        fail DccReject.SenderNotInChannel { sender: sender.clone() }
+    }
+    let elevated = names.is_elevated(sender)
+    if !elevated && !nick_allowed(sender, allowlist) {
+        fail DccReject.SenderNotElevated { sender: sender.clone() }
+    }
+    let clean_name = sanitize_offered_name(offer.offered_name)
+    if clean_name.len() == 0u64 || clean_name == "download" && offer.offered_name.len() == 0u64 {
+        fail DccReject.FilenameUnsafe
+    }
+    if offer.size == 0u64 {
+        fail DccReject.SizeZero
+    }
+    if offer.size > policy.max_bytes {
+        fail DccReject.SizeTooLarge { size: offer.size, max_bytes: policy.max_bytes }
+    }
+    if offer.port < policy.min_port || offer.port > policy.max_port {
+        fail DccReject.PortOutOfRange { port: offer.port, min_port: policy.min_port, max_port: policy.max_port }
+    }
+    let class = classify_ipv4(offer.ip)
+    if class != IpClass.Public {
+        if class == IpClass.Loopback && policy.test_allow_loopback {
+            return ()
+        }
+        fail DccReject.IpNotPublic { class, ip: ipv4_text(offer.ip) }
+    }
+    ()
+}
+
+/// Absolute deadlines for one DCC receive, measured in monotonic nanoseconds from start_ns.
+@derive(Eq, Show, Copy)
+pub struct Deadlines {
+    pub start_ns: u64,
+    pub connect_deadline_ns: u64,
+    pub read_deadline_ns: u64,
+    pub total_deadline_ns: u64,
+}
+
+/// Minimum assumed transfer rate for sizing the total deadline (4 KiB/s).
+pub const MIN_THROUGHPUT_BYTES_PER_S: u64 = 4_096u64
+
+/// Total receive budget: min(configured total cap, read idle timeout + transfer allowance at
+/// the minimum assumed throughput). Small files still get the idle timeout; huge files are
+/// capped by total_timeout_ms.
+pub fn DccPolicy.total_timeout_for(policy: DccPolicy, size: u64) -> u64 {
+    let transfer_ms = (size * 1_000u64 + MIN_THROUGHPUT_BYTES_PER_S - 1u64) / MIN_THROUGHPUT_BYTES_PER_S
+    let allowance = policy.read_timeout_ms + transfer_ms
+    if allowance < policy.total_timeout_ms { allowance } else { policy.total_timeout_ms }
+}
+
+/// Deadlines for an offer starting at start_ns.
+pub fn DccPolicy.deadlines(policy: DccPolicy, size: u64, start_ns: u64) -> Deadlines {
+    Deadlines {
+        start_ns,
+        connect_deadline_ns: start_ns + policy.connect_timeout_ms * 1_000_000u64,
+        read_deadline_ns: start_ns + policy.read_timeout_ms * 1_000_000u64,
+        total_deadline_ns: start_ns + DccPolicy.total_timeout_for(policy, size) * 1_000_000u64,
+    }
+}
+
+/// Remaining nanoseconds until deadline_ns (0 once reached or passed).
+pub fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { 0u64 } else { deadline_ns - now_ns }
+}

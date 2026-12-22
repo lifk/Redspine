@@ -1,0 +1,259 @@
+/// EPUB container/OPF/spine, text model, flow tree, mismatch and rejection tests.
+namespace spike_reader.epub_tests
+
+priv fn load() -> spike_reader.epub.EpubBook needs { std.sys.Fs } fails { std.sys.IoError, spike_reader.epub.EpubError } {
+    let raw = std.sys.Fs.read("fixtures/mini.epub")?
+    spike_reader.epub.open_epub(raw.view_of())?
+}
+
+priv fn has_run_text(flow: spike_reader.flow.ChapterFlow, needle: str) -> bool {
+    for b in flow.blocks {
+        for r in b.runs {
+            if r.kind is .Text && r.text.contains(needle) { return true }
+        }
+    }
+    false
+}
+
+priv fn maybe_fixed_layout_code(wire: [u8]) -> str {
+    try {
+        let _b = spike_reader.epub.open_epub(wire)?
+        "ok"
+    } catch {
+        spike_reader.epub.EpubError.FixedLayout => "fixed_layout",
+        _ => "other",
+    }
+}
+
+test "fixture manifest is deterministic and matches hardcoded golden values" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load()?
+        assert book.title == "The Quiet River"
+        assert book.opf_path == "OEBPS/content.opf"
+        assert book.model.version == "epub_text_v1"
+        assert book.model.spine.len() == 4u64
+        assert book.model.spine[0].href == "ch1.xhtml" && book.model.spine[0].weight == 302u64 && book.model.spine[0].cumulative == 0u64
+        assert book.model.spine[1].href == "ch2.xhtml" && book.model.spine[1].weight == 235u64 && book.model.spine[1].cumulative == 302u64
+        assert book.model.spine[2].href == "plate.xhtml" && book.model.spine[2].weight == 1u64 && book.model.spine[2].cumulative == 537u64
+        assert book.model.spine[3].href == "ch3.xhtml" && book.model.spine[3].weight == 166u64 && book.model.spine[3].cumulative == 538u64
+        assert book.model.total == 704u64
+        assert book.model.text_model_hash == "sha256:3fc23fae6ca794eb415834862c402ebab12c84b1dabbb6b72f366518c087b859"
+        let want_json = "{\"version\":\"epub_text_v1\",\"spine\":[{\"index\":0,\"href\":\"ch1.xhtml\",\"weight\":302,\"cumulative\":0},{\"index\":1,\"href\":\"ch2.xhtml\",\"weight\":235,\"cumulative\":302},{\"index\":2,\"href\":\"plate.xhtml\",\"weight\":1,\"cumulative\":537},{\"index\":3,\"href\":\"ch3.xhtml\",\"weight\":166,\"cumulative\":538}],\"total\":704,\"text_model_hash\":\"sha256:3fc23fae6ca794eb415834862c402ebab12c84b1dabbb6b72f366518c087b859\"}"
+        assert spike_reader.text.TextModel.manifest_json(book.model) == want_json
+        assert spike_reader.epub.verify_manifest(book, book.model) is .None
+        // Every spine item's canonical text has the recorded weight (or weight 1 synthetic).
+        for s in book.spine {
+            let n = spike_reader.text.cp_count(s.text)
+            if n == 0u64 {
+                assert s.weight == 1u64
+            } else {
+                assert s.weight == n
+            }
+        }
+    }
+}
+
+test "manifest mismatch produces a diagnostic and disables nothing silently" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load()?
+        let bad_spine: Vec<spike_reader.text.SpineInfo> = []
+        for sp in book.model.spine {
+            bad_spine.push(spike_reader.text.SpineInfo {
+                index: sp.index,
+                href: sp.href.clone(),
+                weight: sp.weight,
+                cumulative: sp.cumulative,
+                text_hash: sp.text_hash.clone(),
+            })
+        }
+        bad_spine[1].weight += 1u64
+        let expected = spike_reader.text.TextModel {
+            version: "epub_text_v1",
+            spine: bad_spine,
+            total: book.model.total + 1u64,
+            text_model_hash: book.model.text_model_hash.clone(),
+        }
+        assert spike_reader.epub.verify_manifest(book, expected) is .Some(msg) && msg.contains("total")
+        // Fix total, keep wrong weight: diagnostic names weight and href.
+        let bad_spine2: Vec<spike_reader.text.SpineInfo> = []
+        for sp in book.model.spine {
+            let w: u64 = if sp.index == 1u64 { sp.weight + 1u64 } else { sp.weight }
+            bad_spine2.push(spike_reader.text.SpineInfo {
+                index: sp.index,
+                href: sp.href.clone(),
+                weight: w,
+                cumulative: sp.cumulative,
+                text_hash: sp.text_hash.clone(),
+            })
+        }
+        let expected2 = spike_reader.text.TextModel {
+            version: "epub_text_v1",
+            spine: bad_spine2,
+            total: book.model.total,
+            text_model_hash: book.model.text_model_hash.clone(),
+        }
+        assert spike_reader.epub.verify_manifest(book, expected2) is .Some(msg2) && msg2.contains("weight") && msg2.contains("ch2.xhtml")
+        // Wrong hash for the same weight is also detected.
+        let bad_spine3: Vec<spike_reader.text.SpineInfo> = []
+        for sp in book.model.spine {
+            bad_spine3.push(spike_reader.text.SpineInfo {
+                index: sp.index,
+                href: sp.href.clone(),
+                weight: sp.weight,
+                cumulative: sp.cumulative,
+                text_hash: sp.text_hash.clone(),
+            })
+        }
+        bad_spine3[0].text_hash = "deadbeef"
+        let expected3 = spike_reader.text.TextModel {
+            version: "epub_text_v1",
+            spine: bad_spine3,
+            total: book.model.total,
+            text_model_hash: book.model.text_model_hash.clone(),
+        }
+        assert spike_reader.epub.verify_manifest(book, expected3) is .Some(msg3) && msg3.contains("hash") && msg3.contains("ch1.xhtml")
+    }
+}
+
+test "canonical text preserves inline text order, CJK, emoji, combining marks and image-only spine unit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load()?
+        let ch1 = book.spine[0].text
+        assert ch1.contains("The quiet river runs past the old mill. Nothing here is hurried, and every stone remembers the water.")
+        assert ch1.contains("山海经 是一本古老的书。😀")
+        // Composed and decomposed cafe are kept distinct (NFC not applied in v0.0.19).
+        assert ch1.contains("caf\u{00E9}")
+        assert ch1.contains("cafe\u{0301}")
+        // Empty spine item got weight 1 and no text.
+        assert book.spine[2].weight == 1u64
+        assert book.spine[2].text.is_empty()
+        assert book.flows[2].synthetic
+        assert book.flows[2].text.is_empty()
+        // Chinese characters count as one code point each, not bytes or UTF-16 units.
+        let off = spike_reader.flow.find_all_cp(ch1, "山海经")
+        assert off.len() == 1u64
+    }
+}
+
+test "flow tree carries styles, links, images and excluded hidden text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load()?
+        let f1 = book.flows[0]
+        // Find italic "Nothing" and bold "every stone".
+        let italic_found: bool = false
+        let bold_found: bool = false
+        let text_runs: u64 = 0u64
+        for b in f1.blocks {
+            for r in b.runs {
+                if r.kind is .Text {
+                    text_runs += 1u64
+                    if r.text == "Nothing" && r.style.italic && !r.style.bold { italic_found = true }
+                    if r.text == "every stone" && r.style.bold && !r.style.italic { bold_found = true }
+                    // Each run text equals the canonical slice at its range.
+                    assert r.text == spike_reader.text.cp_slice(f1.text, r.start, r.end)
+                }
+            }
+        }
+        assert italic_found && bold_found
+        assert text_runs > 0u64
+        // ch2: image run, internal footnote link and external chapter link.
+        let f2 = book.flows[1]
+        let image_found: bool = false
+        let footnote_found: bool = false
+        let next_found: bool = false
+        for b in f2.blocks {
+            for r in b.runs {
+                if r.kind is .Image && r.src == "images/plate.png" && r.alt == "A small plate" { image_found = true }
+                if r.kind is .Text && r.style.link && r.href == "#fn1" && r.text == "note" { footnote_found = true }
+                if r.kind is .Text && r.style.link && r.href == "ch3.xhtml" && r.text == "Next chapter" { next_found = true }
+            }
+        }
+        assert image_found && footnote_found && next_found
+        // ch3: display:none text stays canonical but is not laid out as a visible run.
+        let f3 = book.flows[3]
+        assert f3.text.contains("Hidden text matches not shown but stays canonical.")
+        assert has_run_text(f3, "not shown") == false
+        assert has_run_text(f3, "Hidden text matches") == true
+        assert has_run_text(f3, "but stays canonical.") == true
+        // Image-only spine has a flow image run.
+        let f4 = book.flows[2]
+        let plate_img: bool = false
+        for b in f4.blocks {
+            for r in b.runs {
+                if r.kind is .Image && r.src == "images/plate.png" { plate_img = true }
+            }
+        }
+        assert plate_img
+    }
+}
+
+test "script style noscript template are skipped; hidden display none text is canonical only" {
+    let xhtml = "<html><body><p>Visible <script>bad()</script>text</p><p style=\"display:none\">hidden</p><p>after <span style=\"display:none\">not shown</span> but stays canonical.</p><style>p{}</style><noscript>NOSCRIPTMARK</noscript><template>TMPLMARK</template></body></html>"
+    let bytes = std.bytes.of_str(xhtml)
+    let f = spike_reader.flow.build_xhtml(bytes.view_of(), "test.xhtml")?
+    assert f.text == "Visible texthiddenafter not shown but stays canonical."
+    assert f.weight == spike_reader.text.cp_count(f.text)
+    assert has_run_text(f, "bad()") == false
+    assert has_run_text(f, "NOSCRIPTMARK") == false
+    assert has_run_text(f, "TMPLMARK") == false
+    assert has_run_text(f, "hidden") == false
+    assert has_run_text(f, "not shown") == false
+    assert has_run_text(f, "Visible ") == true
+    assert has_run_text(f, "text") == true
+    assert has_run_text(f, "after ") == true
+    assert has_run_text(f, " but stays canonical.") == true
+}
+
+test "path helpers and malformed / fixed-layout EPUB rejection" {
+    assert spike_reader.epub.path_dir("OEBPS/content.opf") == "OEBPS"
+    assert spike_reader.epub.path_dir("content.opf") == ""
+    assert spike_reader.epub.join_path("OEBPS", "ch1.xhtml") == "OEBPS/ch1.xhtml"
+    assert spike_reader.epub.join_path("OEBPS", "../x/y.xhtml") == "x/y.xhtml"
+    assert spike_reader.epub.join_path("", "a/./b.xhtml") == "a/b.xhtml"
+    assert spike_reader.epub.join_path("OEBPS/text", "/OEBPS/ch1.xhtml") == "OEBPS/ch1.xhtml"
+    // Not a zip.
+    let junk: [u8] = "not a zip"
+    let bad: str = try {
+        let _b = spike_reader.epub.open_epub(junk)?
+        "ok"
+    } catch {
+        spike_reader.epub.EpubError.BadZip => "bad_zip",
+        _ => "other",
+    }
+    assert bad == "bad_zip"
+    // Fixed-layout EPUB (rendition:layout = pre-paginated) is rejected.
+    let z = zip.Archive.new()
+    let mime = std.bytes.of_str("application/epub+zip")
+    z.put("mimetype", mime.view_of(), zip.Method.Stored)?
+    let container = "<container xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"OEBPS/content.opf\"/></rootfiles></container>"
+    let cb = std.bytes.of_str(container)
+    z.put("META-INF/container.xml", cb.view_of(), zip.Method.Deflated)?
+    let opf = "<package xmlns=\"http://www.idpf.org/2007/opf\"><metadata><meta property=\"rendition:layout\">pre-paginated</meta></metadata><manifest><item id=\"c\" href=\"c.xhtml\" media-type=\"application/xhtml+xml\"/></manifest><spine><itemref idref=\"c\"/></spine></package>"
+    let ob = std.bytes.of_str(opf)
+    z.put("OEBPS/content.opf", ob.view_of(), zip.Method.Deflated)?
+    let xhtml = "<html><body><p>hi</p></body></html>"
+    let xb = std.bytes.of_str(xhtml)
+    z.put("OEBPS/c.xhtml", xb.view_of(), zip.Method.Deflated)?
+    let wire = zip.Archive.to_bytes(z)
+    assert maybe_fixed_layout_code(wire.view_of()) == "fixed_layout"
+}
+
+test "global slice and locate map spine offsets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load()?
+        // Across the synthetic plate unit between ch2 and ch3 (weight 1, no text).
+        let s = spike_reader.epub.global_slice(book, 536u64, 541u64)
+        assert s.len() == 4u64
+        assert s.ends_with("Ch")
+        assert spike_reader.epub.global_slice(book, 537u64, 538u64).is_empty()
+        assert spike_reader.epub.global_slice(book, 537u64, 541u64) == " Ch"
+        let (si, lo) = spike_reader.epub.locate_global(book, 302u64)
+        assert si == 1u64 && lo == 0u64
+        let (si2, lo2) = spike_reader.epub.locate_global(book, 537u64)
+        assert si2 == 2u64 && lo2 == 0u64
+        let (si3, lo3) = spike_reader.epub.locate_global(book, 538u64)
+        assert si3 == 3u64 && lo3 == 0u64
+        let (si4, lo4) = spike_reader.epub.locate_global(book, 99999u64)
+        assert si4 == 3u64 && lo4 == 166u64
+    }
+}

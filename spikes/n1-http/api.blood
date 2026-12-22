@@ -1,0 +1,325 @@
+/// pkg/http Exchange layer implementing the Sanguine M1 auth + catalog API slice.
+namespace spike_http;
+
+priv const ROUTE_HEALTH: u32 = 1u32;
+priv const ROUTE_API_HEALTH: u32 = 2u32;
+priv const ROUTE_LOGIN: u32 = 3u32;
+priv const ROUTE_WEB_LOGIN: u32 = 4u32;
+priv const ROUTE_WEB_LOGOUT: u32 = 5u32;
+priv const ROUTE_ME: u32 = 6u32;
+priv const ROUTE_WORKS_GET: u32 = 7u32;
+priv const ROUTE_WORKS_POST: u32 = 8u32;
+
+/// Wall-clock seconds via the live clock. Called only inside handlers, which cannot declare
+/// needs on the Exchange trait; the service rows for Clock/Random are attested by the layer's
+/// direct use of the live implementations in this spike.
+fn clock_now_s() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+
+fn rfc3339_from_s(secs: u64) -> str {
+    let ns: i64 = (secs * 1_000_000_000u64).to_i64()
+    let s: str = std.time.format_rfc3339(std.time.Timestamp { ns })
+    if std.text.contains(s, ".") { return s }
+    let out: str = s[0..s.len() - 1u64].clone()
+    out.push(".000Z")
+    out
+}
+
+fn secure_random(n: u64) -> Option<Vec<u8>> needs { std.sys.Random } {
+    try {
+        Option.Some(std.sys.Random.bytes(n)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn new_uuid() -> Option<str> needs { std.sys.Random, std.sys.Clock } {
+    try {
+        Option.Some(std.Uuid.v7()?.text())
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn token_hash_hex(token: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(token)
+    std.enc.hex_str(digest)
+}
+
+fn json_body(req: http.Request) -> Option<str> {
+    let bytes: [u8] = req.body_bytes()
+    if bytes.len == 0u64 { return Option.None }
+    try {
+        Option.Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+fn has_json_content_type(req: http.Request) -> bool {
+    match req.header("Content-Type") {
+        .Some(v) => is_json_media_type(v),
+        .None => false,
+    }
+}
+
+fn session_cookie_value(req: http.Request) -> Option<str> {
+    match req.header("Cookie") {
+        .Some(header) => http.Cookie.get(header, SESSION_COOKIE),
+        .None => Option.None,
+    }
+}
+
+/// Authenticated web session resolved from the cookie.
+struct AuthedSession {
+    token_hash: str,
+    user: UserView,
+    csrf_token: str,
+    expires_at: str,
+}
+
+enum AuthResult {
+    Ok(AuthedSession),
+    Unauthenticated,
+}
+
+fn authenticate(req: http.Request) -> AuthResult needs { AuthStore, std.sys.Clock } {
+    let token: str = match session_cookie_value(req) {
+        .Some(t) => t,
+        .None => return AuthResult.Unauthenticated,
+    }
+    if token.len() < 32u64 || token.len() > 128u64 {
+        return AuthResult.Unauthenticated
+    }
+    let th: str = token_hash_hex(token)
+    let now_s: u64 = clock_now_s()
+    match AuthStore.lookup(th, now_s) {
+        .Some(info) => AuthResult.Ok(AuthedSession {
+            token_hash: th,
+            user: UserView { id: OWNER_ID.clone(), username: info.username, role: OWNER_ROLE.clone() },
+            csrf_token: info.csrf_token,
+            expires_at: info.expires_at,
+        }),
+        .None => AuthResult.Unauthenticated,
+    }
+}
+
+fn csrf_ok(req: http.Request, expected: str) -> bool {
+    match req.header("X-CSRF-Token") {
+        .Some(provided) => {
+            let a: [u8] = provided
+            let b: [u8] = expected
+            a.len == b.len && a.len > 0u64 && std.crypto.ct_eq(a, b)
+        },
+        .None => false,
+    }
+}
+
+/// The API Exchange. secure_cookie adds "; Secure" to session cookies when TLS is terminated
+/// by the reverse proxy (SPIKE_SECURE_COOKIE=1).
+pub layer SpikeRoutes(secure_cookie: bool): http.Exchange needs { AuthStore, std.sys.Random, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let discard: http.BodyPlan = http.BodyPlan.Discard
+        let auth_buf: http.BodyPlan = http.BodyPlan.Buffer { max_bytes: Option.Some(AUTH_BODY_MAX) }
+        let logout_buf: http.BodyPlan = http.BodyPlan.Buffer { max_bytes: Option.Some(LOGOUT_BODY_MAX) }
+        let work_buf: http.BodyPlan = http.BodyPlan.Buffer { max_bytes: Option.Some(WORK_BODY_MAX) }
+        b.add_with_plan(http.Method.Get, "/healthz", ROUTE_HEALTH, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/healthz", ROUTE_API_HEALTH, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/auth/login", ROUTE_LOGIN, auth_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/auth/web-login", ROUTE_WEB_LOGIN, auth_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/auth/web-logout", ROUTE_WEB_LOGOUT, logout_buf)?
+        b.add_with_plan(http.Method.Get, "/api/v1/auth/me", ROUTE_ME, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/works", ROUTE_WORKS_GET, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/works", ROUTE_WORKS_POST, work_buf)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status == 405u16 {
+            return http.Outcome.Reply(error_405(req.allow))
+        }
+        if meta.route_id == http.NO_ROUTE || meta.match_status == 404u16 {
+            return http.Outcome.Reply(error_404())
+        }
+        let rid: u32 = meta.route_id
+        if rid == ROUTE_HEALTH || rid == ROUTE_API_HEALTH {
+            let h: Health = Health { status: "ok", service: "sanguine-spike-http", version: "0.1.0" }
+            return http.Outcome.Reply(http.Response.json(200u16, h))
+        }
+        if rid == ROUTE_LOGIN || rid == ROUTE_WEB_LOGIN {
+            return http.Outcome.Reply(handle_login(req, secure_cookie))
+        }
+        if rid == ROUTE_WEB_LOGOUT {
+            return http.Outcome.Reply(handle_logout(req, secure_cookie))
+        }
+        if rid == ROUTE_ME {
+            return http.Outcome.Reply(handle_me(req))
+        }
+        if rid == ROUTE_WORKS_GET {
+            return http.Outcome.Reply(handle_works_get(req))
+        }
+        if rid == ROUTE_WORKS_POST {
+            return http.Outcome.Reply(handle_works_post(req))
+        }
+        http.Outcome.Reply(error_404())
+    }
+
+    /// Response-header hardening applied to every exchange-produced response (including errors).
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        head = add_header(move head, "X-Content-Type-Options", "nosniff")
+        head = add_header(move head, "Cache-Control", "no-store")
+        head = add_header(move head, "Referrer-Policy", "no-referrer")
+        head = add_header(move head, "X-Frame-Options", "DENY")
+        head = add_header(move head, "Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        head = add_header(move head, "X-Sanguine-Api", "v1")
+    }
+}
+
+fn add_header(move h: http.ResponseHead, name: str, value: str) -> http.ResponseHead {
+    match (try http.ResponseHead.with_header(move h, name, value)) {
+        .Ok(h2) => h2,
+        .Err(_) => http.ResponseHead.new(500u16),
+    }
+}
+
+fn handle_login(req: http.Request, secure_cookie: bool) -> http.Response needs { AuthStore, std.sys.Random, std.sys.Clock } {
+    if !has_json_content_type(req) { return error_415() }
+    let text: str = match json_body(req) {
+        .Some(t) => t,
+        .None => return error_400("malformed_request", "request body must be a non-empty UTF-8 JSON object"),
+    }
+    let login: LoginRequest = try {
+        std.json.decode<LoginRequest>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            let loose: bool = try {
+                let _dummy: LoginRequestLoose = std.json.decode<LoginRequestLoose>(text)?
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if loose { return error_422("unknown request field") }
+            return error_400("malformed_request", "invalid JSON or missing/wrongly typed field")
+        },
+    }
+    match validate_login(login) {
+        .Some(detail) => return error_422(detail),
+        .None => (),
+    }
+    let now_s: u64 = clock_now_s()
+    let limit_key: str = login.username.clone()
+    if AuthStore.login_blocked(limit_key, now_s) {
+        return error_429()
+    }
+    let raw_token: Vec<u8> = match secure_random(32u64) {
+        .Some(b) => b,
+        .None => return problem_response(500u16, "Internal Server Error", "internal_error", "random source unavailable"),
+    }
+    let raw_csrf: Vec<u8> = match secure_random(16u64) {
+        .Some(b) => b,
+        .None => return problem_response(500u16, "Internal Server Error", "internal_error", "random source unavailable"),
+    }
+    let token: str = std.enc.hex_str(raw_token.view_of())
+    let token_hash: str = token_hash_hex(token)
+    let csrf: str = std.enc.hex_str(raw_csrf.view_of())
+    let expires_at_s: u64 = now_s + SESSION_TTL_S
+    let expires_at: str = rfc3339_from_s(expires_at_s)
+    match AuthStore.login(login.username.clone(), login.password.clone(), token_hash, csrf.clone(), now_s, expires_at_s, expires_at.clone()) {
+        .Some(user) => {
+            AuthStore.clear_login_failures(limit_key)
+            let cookie_line: str = match session_cookie(token, secure_cookie) {
+                .Some(c) => c,
+                .None => return problem_response(500u16, "Internal Server Error", "internal_error", "cookie formatting failed"),
+            }
+            let body: LoginResponse = LoginResponse { user, csrf_token: csrf.clone(), expires_at: expires_at.clone() }
+            let r: http.Response = http.Response.json(200u16, body)
+            r.with_header("Set-Cookie", cookie_line)
+        },
+        .None => {
+            AuthStore.note_login_failure(limit_key, now_s)
+            problem_response(401u16, "Unauthorized", "invalid_credentials", "invalid username or password")
+        },
+    }
+}
+
+fn handle_logout(req: http.Request, secure_cookie: bool) -> http.Response needs { AuthStore, std.sys.Clock } {
+    let sess: AuthedSession = match authenticate(req) {
+        .Ok(s) => s,
+        .Unauthenticated => return error_401(),
+    }
+    if !csrf_ok(req, sess.csrf_token) {
+        return error_403_csrf()
+    }
+    let _ = AuthStore.revoke(sess.token_hash)
+    let clear: str = match clear_cookie(secure_cookie) {
+        .Some(c) => c,
+        .None => "",
+    }
+    let r: http.Response = http.Response.no_content()
+    if clear.len() > 0u64 { r.with_header("Set-Cookie", clear) } else { r }
+}
+
+fn handle_me(req: http.Request) -> http.Response needs { AuthStore, std.sys.Clock } {
+    let sess: AuthedSession = match authenticate(req) {
+        .Ok(s) => s,
+        .Unauthenticated => return error_401(),
+    }
+    let body: MeResponse = MeResponse { user: sess.user, auth: "web_session", expires_at: sess.expires_at }
+    http.Response.json(200u16, body)
+}
+
+fn handle_works_get(req: http.Request) -> http.Response needs { AuthStore, std.sys.Clock } {
+    match authenticate(req) {
+        .Ok(_) => (),
+        .Unauthenticated => return error_401(),
+    }
+    let items: Vec<WorkView> = AuthStore.list_works()
+    let page: CatalogPage = CatalogPage { items, next_cursor: Option.None }
+    http.Response.json(200u16, page)
+}
+
+fn handle_works_post(req: http.Request) -> http.Response needs { AuthStore, std.sys.Random, std.sys.Clock } {
+    let sess: AuthedSession = match authenticate(req) {
+        .Ok(s) => s,
+        .Unauthenticated => return error_401(),
+    }
+    if !csrf_ok(req, sess.csrf_token) {
+        return error_403_csrf()
+    }
+    if !has_json_content_type(req) { return error_415() }
+    let text: str = match json_body(req) {
+        .Some(t) => t,
+        .None => return error_400("malformed_request", "request body must be a non-empty UTF-8 JSON object"),
+    }
+    let input: WorkCreate = try {
+        std.json.decode<WorkCreate>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            let loose: bool = try {
+                let _dummy: WorkCreateLoose = std.json.decode<WorkCreateLoose>(text)?
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if loose { return error_422("unknown request field") }
+            return error_400("malformed_request", "invalid JSON or missing/wrongly typed field")
+        },
+    }
+    match validate_work_create(input) {
+        .Some(detail) => return error_422(detail),
+        .None => (),
+    }
+    let id: str = match new_uuid() {
+        .Some(v) => v,
+        .None => return problem_response(500u16, "Internal Server Error", "internal_error", "id generation failed"),
+    }
+    let location: str = "/api/v1/works/${id}"
+    let authors: Vec<str> = []
+    for a in input.authors {
+        authors.push(a.trim().clone())
+    }
+    let work: WorkView = AuthStore.create_work(id, input.title.trim().clone(), authors)
+    let r: http.Response = http.Response.json(201u16, work)
+    r.with_header("Location", location)
+}

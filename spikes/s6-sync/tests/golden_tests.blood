@@ -1,0 +1,802 @@
+namespace spike_sync
+
+const T0: u64 = 1_700_000_000_000
+const DEV0: str = "019b5c30-1111-7000-8000-000000000001"
+const DEV1: str = "019b5c31-1111-7000-8000-000000000012"
+const DEV2: str = "019b5c32-1111-7000-8000-000000000013"
+const DEV3: str = "019b5c33-1111-7000-8000-000000000014"
+const DEV4: str = "019b5c34-1111-7000-8000-000000000015"
+
+fn mk_server(epoch: str) -> Server {
+    let s = Server.new("user-1", epoch)
+    s.add_device(DEV0)
+    s.add_device(DEV1)
+    s.add_device(DEV2)
+    s.add_device(DEV3)
+    s.add_device(DEV4)
+    s.add_asset("asset-a", 320, "pdf_pages_v1")
+    s.add_asset("asset-b", 100, "epub_text_v1")
+    s
+}
+
+fn mk_client(dev: str) -> Client {
+    let c = Client.new("user-1", dev)
+    c.add_asset("asset-a", 320, "pdf_pages_v1")
+    c.add_asset("asset-b", 100, "epub_text_v1")
+    c
+}
+
+fn pos_body(asset: str, page: u64, reason: str) -> OpBody {
+    .PositionUpdate(PositionUpdate {
+        asset_id: asset.clone(),
+        locator: Locator { kind: "fixed_pages", page: page, global_offset: 0, progression_milli: 0 },
+        reason: reason.clone(),
+    })
+}
+
+fn ev_body(asset: str, start: u64, end: u64, source: str) -> OpBody {
+    let rs: Vec<Range> = [Range { start: start, end: end }]
+    .ReadEvidence(ReadEvidence {
+        asset_id: asset.clone(),
+        ranges: rs,
+        source: source.clone(),
+    })
+}
+
+fn mask_body(asset: str, start: u64, end: u64, kind: str) -> OpBody {
+    let rs: Vec<Range> = [Range { start: start, end: end }]
+    .ReadMask(ReadMask {
+        asset_id: asset.clone(),
+        ranges: rs,
+        whole: false,
+        kind: kind.clone(),
+    })
+}
+
+fn whole_mask_body(asset: str, kind: str) -> OpBody {
+    .ReadMask(ReadMask {
+        asset_id: asset.clone(),
+        ranges: [],
+        whole: true,
+        kind: kind.clone(),
+    })
+}
+
+fn rs_state(c: Client, asset: str) -> ReadAssetState {
+    if c.state.read_states.get_view(asset) is .Some(v) { v.to_owned() }
+    else { ReadAssetState { asset_id: asset.clone() } }
+}
+
+fn ann_of(c: Client, id: str) -> AnnotationState {
+    if c.state.annotations.get_view(id) is .Some(v) { v.to_owned() }
+    else { AnnotationState { annotation_id: id.clone() } }
+}
+
+fn reading_of(c: Client, asset: str) -> ReadingState {
+    if c.state.reading_states.get_view(asset) is .Some(v) { v.to_owned() }
+    else { ReadingState { asset_id: asset.clone() } }
+}
+
+fn stat_of(c: Client, key: str) -> DailyStat {
+    if c.state.daily_stats.get_view(key) is .Some(v) { v.to_owned() }
+    else { DailyStat {} }
+}
+
+
+fn ann_from_server(s: Server, id: str) -> AnnotationState {
+    if s.state.annotations.get_view(id) is .Some(v) { v.to_owned() }
+    else { AnnotationState { annotation_id: id.clone() } }
+}
+
+fn sess_of(c: Client, id: str) -> SessionState {
+    if c.state.sessions.get_view(id) is .Some(v) { v.to_owned() }
+    else { SessionState { session_id: id.clone() } }
+}
+
+fn col_of(c: Client, id: str) -> CollectionState {
+    if c.state.collections.get_view(id) is .Some(v) { v.to_owned() }
+    else { CollectionState { collection_id: id.clone(), items: Map.new() } }
+}
+
+fn resume_of(c: Client, asset: str) -> PositionRecord {
+    c.state.resume_for_asset(asset) ?? PositionRecord {}
+}
+
+test "golden jump to end adds no coverage and never finishes" {
+    let s = mk_server("epoch-1")
+    let c = mk_client(DEV0)
+    c.enqueue_at(T0 + 10, 0, pos_body("asset-a", 320, "jump"))
+    let r = c.sync(mut s, 100)
+    assert r.converged
+    let st = rs_state(c, "asset-a")
+    assert st.covered_units == 0
+    assert st.ranges.len() == 0
+    assert st.contiguous_frontier_end == 0
+    assert st.furthest_read_end == 0
+    assert st.max_visited_end == 320
+    assert !st.suggested_finish
+    assert c.state.reading_states.get_view("asset-a") is .None
+    assert st.evidence.len() == 0
+    c.enqueue_at(T0 + 20, c.applied_seq, .ReadingStatePatch(ReadingStatePatch {
+        asset_id: "asset-a",
+        fields: ReadingPatchFields { status: .Some("finished") },
+    }))
+    let r2 = c.sync(mut s, 100)
+    assert r2.converged
+    let rv = reading_of(c, "asset-a")
+    assert rv.status.value == "finished"
+    assert rv.finished_at.set && rv.finished_at.present && rv.finished_at.value == T0 + 20
+    assert !rs_state(c, "asset-a").suggested_finish
+}
+
+test "golden two device evidence union positions keep resume newest" {
+    let s = mk_server("epoch-1")
+    let a = mk_client(DEV0)
+    let b = mk_client(DEV1)
+    a.enqueue_at(T0 + 10, 0, ev_body("asset-a", 0, 20, "page_view"))
+    a.enqueue_at(T0 + 11, 0, pos_body("asset-a", 20, "page_turn"))
+    b.enqueue_at(T0 + 20, 0, ev_body("asset-a", 40, 60, "page_view"))
+    b.enqueue_at(T0 + 21, 0, pos_body("asset-a", 60, "page_turn"))
+    let ra = a.sync(mut s, 100)
+    let rb = b.sync(mut s, 100)
+    assert ra.converged && rb.converged
+    let r = a.sync(mut s, 100)
+    assert r.converged
+    let st = rs_state(a, "asset-a")
+    assert st.covered_units == 40
+    assert st.ranges.len() == 2
+    assert st.ranges[0].start == 0 && st.ranges[0].end == 20
+    assert st.ranges[1].start == 40 && st.ranges[1].end == 60
+    assert st.contiguous_frontier_end == 20
+    assert st.furthest_read_end == 60
+    assert st.max_visited_end == 60
+    assert !st.suggested_finish
+    assert a.state.positions.len() == 2
+    let rp = resume_of(a, "asset-a")
+    assert rp.device_id == DEV1 && rp.locator.page == 60
+    assert rp.seq == 4
+    let gp = (a.state.resume_preferring("asset-b") ?? PositionRecord {})
+    assert gp.device_id == DEV1
+    assert state_hash(a.state) == state_hash(b.state)
+    assert state_hash(a.state) == state_hash(s.state)
+}
+
+test "golden mask hides older evidence and reread newer reappears" {
+    let s = mk_server("epoch-1")
+    let c = mk_client(DEV0)
+    c.enqueue_at(T0 + 10, 0, ev_body("asset-a", 0, 10, "page_view"))
+    assert c.sync(mut s, 100).converged
+    assert rs_state(c, "asset-a").covered_units == 10
+    c.enqueue_at(T0 + 20, c.applied_seq, mask_body("asset-a", 0, 10, "unread"))
+    assert c.sync(mut s, 100).converged
+    let st0 = rs_state(c, "asset-a")
+    assert st0.covered_units == 0 && st0.ranges.len() == 0
+    assert st0.evidence.len() == 1 && st0.masks.len() == 1
+    c.enqueue_at(T0 + 30, c.applied_seq, ev_body("asset-a", 1, 2, "page_view"))
+    assert c.sync(mut s, 100).converged
+    let st1 = rs_state(c, "asset-a")
+    assert st1.covered_units == 1
+    assert st1.ranges.len() == 1 && st1.ranges[0].start == 1 && st1.ranges[0].end == 2
+    assert st1.evidence.len() == 2
+    c.enqueue_at(T0 + 40, c.applied_seq, whole_mask_body("asset-a", "reset"))
+    assert c.sync(mut s, 100).converged
+    assert rs_state(c, "asset-a").covered_units == 0
+    c.enqueue_at(T0 + 50, c.applied_seq, ev_body("asset-a", 2, 3, "page_view"))
+    assert c.sync(mut s, 100).converged
+    let st2 = rs_state(c, "asset-a")
+    assert st2.covered_units == 1 && st2.ranges[0].start == 2 && st2.ranges[0].end == 3
+    let stale_hlc = format_hlc(T0 + 5, 0, DEV1)
+    let stale_op = Op {
+        op_id: "late-old-ev",
+        device_id: DEV1,
+        hlc: stale_hlc,
+        base_seq: 0,
+        body: ev_body("asset-a", 0, 10, "manual"),
+    }
+    let resp = s.push(DEV1, "epoch-1", [stale_op])
+    assert resp.status == 200 && resp.accepted.len() == 1
+    assert c.sync(mut s, 100).converged
+    let st3 = rs_state(c, "asset-a")
+    assert st3.evidence.len() == 4
+    assert st3.covered_units == 1 && st3.ranges[0].start == 2 && st3.ranges[0].end == 3
+}
+
+test "golden suggested finish derived but only explicit finish sets status" {
+    let s = mk_server("epoch-1")
+    let c = mk_client(DEV0)
+    c.enqueue_at(T0 + 10, 0, ev_body("asset-b", 0, 96, "page_view"))
+    assert c.sync(mut s, 100).converged
+    let st = rs_state(c, "asset-b")
+    assert st.covered_units == 96 && st.ranges[0].end == 96
+    assert !st.suggested_finish
+    c.enqueue_at(T0 + 20, c.applied_seq, ev_body("asset-b", 96, 100, "page_view"))
+    assert c.sync(mut s, 100).converged
+    let st2 = rs_state(c, "asset-b")
+    assert st2.covered_units == 100
+    assert st2.suggested_finish
+    assert c.state.reading_states.get_view("asset-b") is .None
+    c.enqueue_at(T0 + 30, c.applied_seq, .ReadingStatePatch(ReadingStatePatch {
+        asset_id: "asset-b",
+        fields: ReadingPatchFields { status: .Some("finished"), rating: .Some(5), notes: .Some("great") },
+    }))
+    assert c.sync(mut s, 100).converged
+    let v = reading_of(c, "asset-b")
+    assert v.status.value == "finished" && v.rating.value == 5 && v.notes.value == "great"
+    assert v.finished_at.present && v.finished_at.value == T0 + 30
+    assert !rs_state(c, "asset-b").suggested_finish
+    c.enqueue_at(T0 + 40, c.applied_seq, .ReadingStatePatch(ReadingStatePatch {
+        asset_id: "asset-b",
+        fields: ReadingPatchFields { status: .Some("reading") },
+    }))
+    assert c.sync(mut s, 100).converged
+    let v2 = reading_of(c, "asset-b")
+    assert v2.status.value == "reading"
+    assert v2.finished_at.set && !v2.finished_at.present
+}
+
+test "golden concurrent annotation field edits merge and same field LWW keeps history" {
+    let s = mk_server("epoch-1")
+    let a = mk_client(DEV0)
+    let b = mk_client(DEV1)
+    let create = AnnotationCreate {
+        annotation_id: "ann-1",
+        asset_id: "asset-a",
+        kind: "highlight",
+        anchor: "anchor-1",
+        range: .Some(Range { start: 10, end: 12 }),
+        quote: "hello",
+        note: "orig",
+        style: "yellow",
+    }
+    a.enqueue_at(T0 + 10, 0, .AnnotationCreate(create))
+    assert a.sync(mut s, 100).converged
+    assert b.sync(mut s, 100).converged
+    let base_a = a.applied_seq
+    let base_b = b.applied_seq
+    assert base_a == base_b
+    a.enqueue_at(T0 + 20, base_a, .AnnotationPatch(AnnotationPatch {
+        annotation_id: "ann-1",
+        fields: AnnotationPatchFields { note: .Some("A note") },
+        base_seq: base_a,
+    }))
+    b.enqueue_at(T0 + 30, base_b, .AnnotationPatch(AnnotationPatch {
+        annotation_id: "ann-1",
+        fields: AnnotationPatchFields { style: .Some("blue") },
+        base_seq: base_b,
+    }))
+    assert a.sync(mut s, 100).converged
+    assert b.sync(mut s, 100).converged
+    assert a.sync(mut s, 100).converged
+    let av = ann_of(a, "ann-1")
+    assert av.note.value == "A note" && av.style.value == "blue"
+    assert av.note.key.device_id == DEV0 && av.style.key.device_id == DEV1
+    assert !av.deleted.value
+    assert state_hash(a.state) == state_hash(b.state) && state_hash(a.state) == state_hash(s.state)
+    a.enqueue_at(T0 + 40, a.applied_seq, .AnnotationPatch(AnnotationPatch {
+        annotation_id: "ann-1",
+        fields: AnnotationPatchFields { note: .Some("early note") },
+        base_seq: a.applied_seq,
+    }))
+    b.enqueue_at(T0 + 50, b.applied_seq, .AnnotationPatch(AnnotationPatch {
+        annotation_id: "ann-1",
+        fields: AnnotationPatchFields { note: .Some("late note") },
+        base_seq: b.applied_seq,
+    }))
+    assert a.sync(mut s, 100).converged
+    assert b.sync(mut s, 100).converged
+    assert a.sync(mut s, 100).converged
+    let av2 = ann_of(a, "ann-1")
+    assert av2.note.value == "late note"
+    assert a.state.history.len() >= 2
+}
+
+test "golden delete vs concurrent edit creates conflict copy and causal restore works" {
+    let s = mk_server("epoch-1")
+    let a = mk_client(DEV0)
+    let b = mk_client(DEV1)
+    let create = AnnotationCreate {
+        annotation_id: "ann-d",
+        asset_id: "asset-a",
+        kind: "note",
+        anchor: "anchor-d",
+        range: .None,
+        quote: "q",
+        note: "original",
+        style: "red",
+    }
+    a.enqueue_at(T0 + 10, 0, .AnnotationCreate(create))
+    assert a.sync(mut s, 100).converged
+    assert b.sync(mut s, 100).converged
+    let base_b = b.applied_seq
+    a.enqueue_at(T0 + 20, a.applied_seq, .AnnotationDelete(AnnotationDelete {
+        annotation_id: "ann-d",
+        base_seq: a.applied_seq,
+    }))
+    assert a.sync(mut s, 100).converged
+    let tomb_seq = a.applied_seq
+    b.enqueue_at(T0 + 30, base_b, .AnnotationPatch(AnnotationPatch {
+        annotation_id: "ann-d",
+        fields: AnnotationPatchFields { note: .Some("B words"), style: .Some("green") },
+        base_seq: base_b,
+    }))
+    let batch: Vec<Op> = [b.outbox[0].clone()]
+    let resp = b.push_ops(mut s, batch)
+    assert resp.status == 200
+    assert resp.accepted.len() == 1 && resp.conflict_copies.len() == 1
+    let cc = resp.conflict_copies[0].clone()
+    assert cc.conflict_of == "ann-d" && cc.annotation_id.len() > 0
+    assert resp.accepted[0].seq == tomb_seq + 1
+    assert resp.server_seq == tomb_seq + 2
+    assert b.sync(mut s, 100).converged
+    assert a.sync(mut s, 100).converged
+    let ov = ann_of(a, "ann-d")
+    assert ov.deleted.value
+    let cv = ann_of(a, cc.annotation_id)
+    assert cv.conflict_of == "ann-d"
+    assert cv.note.value == "B words" && cv.style.value == "green"
+    assert cv.asset_id == "asset-a" && cv.kind == "note"
+    assert state_hash(a.state) == state_hash(b.state) && state_hash(a.state) == state_hash(s.state)
+    b.enqueue_at(T0 + 40, b.applied_seq, .AnnotationPatch(AnnotationPatch {
+        annotation_id: "ann-d",
+        fields: AnnotationPatchFields { note: .Some("restored") },
+        base_seq: b.applied_seq,
+    }))
+    assert b.sync(mut s, 100).converged
+    assert a.sync(mut s, 100).converged
+    let rv = ann_of(a, "ann-d")
+    assert !rv.deleted.value
+    assert rv.note.value == "restored"
+    assert a.state.annotations.len() == 2
+}
+
+test "golden stale position and stale field edit do not overwrite newer and invalid evidence rejected" {
+    let s = mk_server("epoch-1")
+    let newer = Op {
+        op_id: "pos-new",
+        device_id: DEV0,
+        hlc: format_hlc(T0 + 100, 0, DEV0),
+        base_seq: 0,
+        body: pos_body("asset-a", 200, "page_turn"),
+    }
+    let r = s.push(DEV0, "epoch-1", [newer])
+    assert r.status == 200 && r.accepted.len() == 1
+    let older = Op {
+        op_id: "pos-old",
+        device_id: DEV0,
+        hlc: format_hlc(T0 + 50, 0, DEV0),
+        base_seq: 0,
+        body: pos_body("asset-a", 20, "page_turn"),
+    }
+    let r2 = s.push(DEV0, "epoch-1", [older])
+    assert r2.status == 200 && r2.accepted.len() == 1
+    let pv2 = s.state.resume_for_asset("asset-a") ?? PositionRecord {}
+    assert pv2.locator.page == 200 && pv2.seq == 1
+    assert pv2.key.op_id == "pos-new"
+    // Annotation stale field edit: newer style wins, stale style accepted but ignored.
+    let create = Op {
+        op_id: "ann-c",
+        device_id: DEV0,
+        hlc: format_hlc(T0 + 110, 0, DEV0),
+        base_seq: 0,
+        body: .AnnotationCreate(AnnotationCreate {
+            annotation_id: "ann-stale", asset_id: "asset-a", kind: "highlight", anchor: "x",
+            note: "n", style: "yellow",
+        }),
+    }
+    let r3 = s.push(DEV0, "epoch-1", [create])
+    assert r3.accepted.len() == 1
+    let new_style = Op {
+        op_id: "patch-new",
+        device_id: DEV0,
+        hlc: format_hlc(T0 + 200, 0, DEV0),
+        base_seq: 1,
+        body: .AnnotationPatch(AnnotationPatch {
+            annotation_id: "ann-stale",
+            fields: AnnotationPatchFields { style: .Some("blue") },
+            base_seq: 1,
+        }),
+    }
+    let old_style = Op {
+        op_id: "patch-old",
+        device_id: DEV1,
+        hlc: format_hlc(T0 + 150, 0, DEV1),
+        base_seq: 1,
+        body: .AnnotationPatch(AnnotationPatch {
+            annotation_id: "ann-stale",
+            fields: AnnotationPatchFields { style: .Some("red") },
+            base_seq: 1,
+        }),
+    }
+    let r4 = s.push(DEV0, "epoch-1", [new_style])
+    assert r4.accepted.len() == 1
+    let r5 = s.push(DEV1, "epoch-1", [old_style])
+    assert r5.accepted.len() == 1
+    let ann_st = ann_from_server(s, "ann-stale")
+    assert ann_st.style.value == "blue"
+    // Out-of-bounds and reversed/zero-length evidence rejected, never clamped, no seq.
+    let seq_before = s.seq
+    let hash_before = state_hash(s.state)
+    let oob = Op {
+        op_id: "oob",
+        device_id: DEV0,
+        hlc: format_hlc(T0 + 300, 0, DEV0),
+        base_seq: 0,
+        body: ev_body("asset-a", 300, 400, "page_view"),
+    }
+    let rev = Op {
+        op_id: "rev",
+        device_id: DEV0,
+        hlc: format_hlc(T0 + 301, 0, DEV0),
+        base_seq: 0,
+        body: ev_body("asset-a", 10, 5, "page_view"),
+    }
+    let zero = Op {
+        op_id: "zero",
+        device_id: DEV0,
+        hlc: format_hlc(T0 + 302, 0, DEV0),
+        base_seq: 0,
+        body: ev_body("asset-a", 5, 5, "page_view"),
+    }
+    let bad = s.push(DEV0, "epoch-1", [oob, rev, zero])
+    assert bad.accepted.len() == 0 && bad.rejected.len() == 3
+    assert bad.rejected[0].code == "range_out_of_bounds"
+    assert bad.rejected[1].code == "range_invalid"
+    assert bad.rejected[2].code == "range_invalid"
+    assert s.seq == seq_before && state_hash(s.state) == hash_before
+}
+
+fn s_snapshot_client(s: Server) -> Client {
+    let c = mk_client(DEV0)
+    c.install_snapshot(s.snapshot())
+    c
+}
+
+test "golden cursor pagination exactly once with concurrent writes" {
+    let s = mk_server("epoch-1")
+    let c = mk_client(DEV0)
+    c.log_epoch = "epoch-1"
+    for i in 0..10 {
+        c.enqueue_at(T0 + 10 + i, 0, pos_body("asset-a", i + 1, "page_turn"))
+    }
+    let r = c.push_once(mut s, 20)
+    assert r.status == 200 && r.accepted.len() == 10 && r.server_seq == 10
+    let seen: Vec<u64> = []
+    let pages: u64 = 0
+    loop (cursor: u64 = 0) {
+        if pages > 20 { break }
+        let pr = s.pull(cursor, 3, [])
+        assert pr.status == 200
+        for i in 0..pr.ops.len() {
+            let sq = pr.ops[i].seq
+            assert sq > cursor
+            seen.push(sq)
+        }
+        pages += 1
+        if pages == 1 {
+            let extra: Vec<Op> = []
+            for j in 0..3 {
+                extra.push(Op {
+                    op_id: "extra-${j}",
+                    device_id: DEV1,
+                    hlc: format_hlc(T0 + 100 + j, 0, DEV1),
+                    base_seq: 0,
+                    body: pos_body("asset-a", 50 + j, "page_turn"),
+                })
+            }
+            let rr = s.push(DEV1, "epoch-1", extra)
+            assert rr.accepted.len() == 3 && rr.server_seq == 13
+        }
+        if !pr.has_more && pr.next_cursor >= s.seq { break }
+        continue(pr.next_cursor)
+    }
+    assert seen.len() == 13
+    for i in 0..seen.len() {
+        assert seen[i] == i + 1
+    }
+    let end = s.pull(13, 3, [])
+    assert end.status == 200 && end.ops.len() == 0 && end.next_cursor == 13 && !end.has_more
+}
+
+test "golden compacted cursor returns 410 and snapshot plus suffix equals full replay" {
+    let s = mk_server("epoch-1")
+    let c = mk_client(DEV0)
+    c.log_epoch = "epoch-1"
+    for i in 0..5 {
+        c.enqueue_at(T0 + 10 + i, 0, ev_body("asset-a", i * 2, i * 2 + 1, "page_view"))
+    }
+    let r = c.push_once(mut s, 20)
+    assert r.accepted.len() == 5 && r.server_seq == 5
+    let comp = s.compact()
+    assert comp.snapshot_seq == 5 && comp.min_retained_seq == 6 && comp.archived_ops == 5
+    let old = s.pull(0, 10, [])
+    assert old.status == 410 && old.error_code == "cursor_expired"
+    assert old.snapshot_seq == 5 && old.min_retained_seq == 6
+    let old2 = s.pull(4, 10, [])
+    assert old2.status == 410 && old2.snapshot_seq == 5
+    let ok_after = s.pull(5, 10, [])
+    assert ok_after.status == 200 && ok_after.ops.len() == 0 && ok_after.next_cursor == 5
+    let snap_s = s.base_snapshot()
+    assert snap_s.snapshot_seq == 5 && snap_s.state.read_states.len() == 1
+    c.enqueue_at(T0 + 100, 5, ev_body("asset-a", 20, 22, "page_view"))
+    let sync_rep = c.sync(mut s, 100)
+    assert sync_rep.converged
+    assert sync_rep.snapshots >= 1
+    assert c.applied_seq == s.seq && s.seq == 6
+    assert state_hash(c.state) == state_hash(s.state)
+    // Replay an op accepted before compaction: duplicate with original seq, no state change.
+    let old_op = s.archive_ops[0].op.clone()
+    let h_before = state_hash(s.state)
+    let replay = s.push(DEV0, "epoch-1", [old_op])
+    assert replay.duplicates.len() == 1 && replay.duplicates[0].seq == 1
+    assert replay.accepted.len() == 0 && s.seq == 6 && state_hash(s.state) == h_before
+}
+
+test "golden snapshot at every S plus suffix equals full replay" {
+    let s = mk_server("epoch-1")
+    let c = mk_client(DEV0)
+    c.log_epoch = "epoch-1"
+    let ops: Vec<Op> = []
+    for i in 0..8 {
+        let op = c.enqueue_at(T0 + 10 + i, 0, ev_body("asset-a", i * 3, i * 3 + 2, "page_view"))
+        ops.push(op)
+    }
+    // Also mix in a mask and reread.
+    let mk = c.enqueue_at(T0 + 50, 0, mask_body("asset-a", 0, 6, "unread"))
+    ops.push(mk)
+    let rr = c.push_once(mut s, 30)
+    assert rr.accepted.len() == 9 && s.seq == 9
+    let full_hash = state_hash(s.state)
+    let assets = s.catalog.clone()
+    // Build snapshot at every S by cloning state snapshots during incremental apply.
+    let snaps: Vec<Snapshot> = []
+    let rolling = UserState.new()
+    for i in 0..ops.len() {
+        rolling.apply(ops[i].clone(), i + 1, assets)
+        snaps.push(Snapshot {
+            snapshot_seq: i + 1,
+            catalog_seq: 0,
+            min_retained_seq: 1,
+            log_epoch: "epoch-1",
+            server_time_ms: T0,
+            server_hlc: "",
+            state: rolling.clone(),
+            assets: assets.clone(),
+        })
+    }
+    for s_idx in 0..snaps.len() {
+        let base = snaps[s_idx].clone()
+        let st = base.state.clone()
+        for j in s_idx + 1..ops.len() {
+            st.apply(ops[j].clone(), j + 1, assets)
+        }
+        assert state_hash(st) == full_hash
+    }
+}
+
+test "golden epoch mismatch keeps outbox and resnapshots re-pushing unseen ops" {
+    let s = mk_server("epoch-1")
+    let a = mk_client(DEV0)
+    let b = mk_client(DEV1)
+    a.enqueue_at(T0 + 10, 0, ev_body("asset-a", 0, 5, "page_view"))
+    assert a.sync(mut s, 100).converged
+    let backup = s.clone()
+    assert b.sync(mut s, 100).converged
+    b.enqueue_at(T0 + 30, 0, ev_body("asset-a", 40, 45, "page_view"))
+    let b_op = b.outbox[0].clone()
+    let lost = s.push(DEV1, "epoch-1", [b_op])
+    assert lost.status == 200 && lost.accepted.len() == 1
+    let s2 = Server.restored(backup, "epoch-2")
+    let resp = b.push_once(mut s2, 10)
+    assert resp.status == 409 && resp.error_code == "epoch_mismatch"
+    assert resp.log_epoch == "epoch-2"
+    assert b.outbox.len() == 1 && b.epoch_mismatch
+    let rep = b.sync(mut s2, 100)
+    assert rep.converged && rep.snapshots >= 1
+    assert s2.seq == 2
+    assert b.outbox.len() == 0 && b.applied_seq == 2
+    let st = rs_state(b, "asset-a")
+    assert st.covered_units == 10
+    assert a.sync(mut s2, 100).converged
+    assert state_hash(a.state) == state_hash(b.state) && state_hash(a.state) == state_hash(s2.state)
+}
+
+test "golden op id dedupe replay conflict session idempotence and clock skew" {
+    let s = mk_server("epoch-1")
+    let op1 = Op {
+        op_id: "ev-1",
+        device_id: DEV0,
+        hlc: format_hlc(T0 + 10, 0, DEV0),
+        base_seq: 0,
+        body: ev_body("asset-a", 0, 5, "page_view"),
+    }
+    let sess = Op {
+        op_id: "ses-1",
+        device_id: DEV0,
+        hlc: format_hlc(T0 + 11, 0, DEV0),
+        base_seq: 0,
+        body: .SessionRecord(SessionRecord {
+            session_id: "session-uuid-1",
+            asset_id: "asset-a",
+            started_at: T0,
+            ended_at: T0 + 60_000,
+            active_ms: 60_000,
+        }),
+    }
+    let r = s.push(DEV0, "epoch-1", [op1.clone(), op1.clone(), sess.clone()])
+    assert r.status == 200
+    assert r.accepted.len() == 2 && r.duplicates.len() == 1
+    assert r.duplicates[0].seq == 1 && r.server_seq == 2
+    let h1 = state_hash(s.state)
+    let r2 = s.push(DEV0, "epoch-1", [op1.clone(), sess.clone()])
+    assert r2.accepted.len() == 0 && r2.duplicates.len() == 2
+    assert r2.duplicates[0].seq == 1 && r2.duplicates[1].seq == 2
+    assert s.seq == 2 && state_hash(s.state) == h1
+    let conflict_op = Op {
+        op_id: "ev-1",
+        device_id: DEV0,
+        hlc: format_hlc(T0 + 12, 0, DEV0),
+        base_seq: 0,
+        body: ev_body("asset-a", 0, 9, "page_view"),
+    }
+    let r3 = s.push(DEV0, "epoch-1", [conflict_op])
+    assert r3.accepted.len() == 0 && r3.rejected.len() == 1
+    assert r3.rejected[0].code == "op_id_conflict" && !r3.rejected[0].retryable
+    assert s.seq == 2 && state_hash(s.state) == h1
+    let sess_dup = Op {
+        op_id: "ses-2",
+        device_id: DEV0,
+        hlc: format_hlc(T0 + 13, 0, DEV0),
+        base_seq: 0,
+        body: .SessionRecord(SessionRecord {
+            session_id: "session-uuid-1",
+            asset_id: "asset-a",
+            started_at: T0,
+            ended_at: T0 + 60_000,
+            active_ms: 60_000,
+        }),
+    }
+    let r4 = s.push(DEV0, "epoch-1", [sess_dup])
+    assert r4.accepted.len() == 1
+    let d = stat_of(s_snapshot_client(s), "2023-11-14|0")
+    assert d.active_ms == 60_000 && d.sessions == 1
+    let skewed = Op {
+        op_id: "ev-skew",
+        device_id: DEV0,
+        hlc: format_hlc(T0 + 25 * 3_600_000, 0, DEV0),
+        base_seq: 0,
+        body: ev_body("asset-a", 10, 12, "page_view"),
+    }
+    let r5 = s.push(DEV0, "epoch-1", [skewed])
+    assert r5.accepted.len() == 0 && r5.rejected.len() == 1
+    assert r5.rejected[0].code == "clock_out_of_range" && r5.rejected[0].retryable
+    let c2 = mk_client(DEV1)
+    c2.enqueue_at(T0 + 25 * 3_600_000, 0, ev_body("asset-a", 10, 12, "page_view"))
+    let before_seq = s.seq
+    let rep = c2.sync(mut s, 100)
+    assert rep.converged
+    assert c2.stats.clock_resets >= 1
+    assert s.seq > before_seq
+    assert state_hash(c2.state) == state_hash(s.state)
+}
+
+test "golden sessions flagged anomalies excluded and daily stats timezone" {
+    let s = mk_server("epoch-1")
+    let c = mk_client(DEV0)
+    c.enqueue_at(T0 + 10, 0, .SessionRecord(SessionRecord {
+        session_id: "sess-ok",
+        asset_id: "asset-a",
+        started_at: T0,
+        ended_at: T0 + 600_000,
+        active_ms: 600_000,
+        start_tz_offset_minutes: 120,
+        end_tz_offset_minutes: 120,
+    }))
+    assert c.sync(mut s, 100).converged
+    // Overlapping session > 5 min on another device: kept but flagged, excluded from totals.
+    let d2 = mk_client(DEV1)
+    d2.enqueue_at(T0 + 20, 0, .SessionRecord(SessionRecord {
+        session_id: "sess-overlap",
+        asset_id: "asset-a",
+        started_at: T0 + 60_000,
+        ended_at: T0 + 900_000,
+        active_ms: 840_000,
+        start_tz_offset_minutes: 0,
+        end_tz_offset_minutes: 0,
+    }))
+    assert d2.sync(mut s, 100).converged
+    // ended < started flagged too; both anomalies in one session
+    c.enqueue_at(T0 + 30, c.applied_seq, .SessionRecord(SessionRecord {
+        session_id: "sess-bad",
+        asset_id: "asset-a",
+        started_at: T0 + 1000,
+        ended_at: T0 + 500,
+        active_ms: 500,
+        start_tz_offset_minutes: 0,
+        end_tz_offset_minutes: 0,
+    }))
+    assert c.sync(mut s, 100).converged
+    let st = sess_of(c, "sess-overlap")
+    assert st.flags.len() == 1 && st.flags[0] == "overlap"
+    let bad = sess_of(c, "sess-bad")
+    assert bad.flags.contains("ended_before_started")
+    let d = stat_of(c, "2023-11-15|120")
+    assert d.local_date == "2023-11-15" && d.timezone_offset_minutes == 120
+    assert d.active_ms == 600_000 && d.sessions == 1
+    assert d.computed_through_seq == s.seq
+    assert c.state.daily_stats.len() == 1
+    // duplicate session UUID with different op_id doesn't double-count
+    c.enqueue_at(T0 + 40, c.applied_seq, .SessionRecord(SessionRecord {
+        session_id: "sess-ok",
+        asset_id: "asset-a",
+        started_at: T0,
+        ended_at: T0 + 600_000,
+        active_ms: 600_000,
+        start_tz_offset_minutes: 120,
+        end_tz_offset_minutes: 120,
+    }))
+    assert c.sync(mut s, 100).converged
+    let d2s = stat_of(c, "2023-11-15|120")
+    assert d2s.active_ms == 600_000 && d2s.sessions == 1
+}
+
+test "golden collections per item register and tombstone blocks stale add" {
+    let s = mk_server("epoch-1")
+    let a = mk_client(DEV0)
+    let b = mk_client(DEV1)
+    a.enqueue_at(T0 + 10, 0, .CollectionUpsert(CollectionUpsert {
+        collection_id: "col-1",
+        name: .Some("Favorites"),
+        description: .Some("d"),
+        sort_order: .Some(2),
+    }))
+    a.enqueue_at(T0 + 11, 0, .CollectionItemSet(CollectionItemSet {
+        collection_id: "col-1",
+        work_id: "work-1",
+        present: true,
+        position: .Some(10),
+    }))
+    assert a.sync(mut s, 100).converged
+    assert b.sync(mut s, 100).converged
+    let base_b = b.applied_seq
+    a.enqueue_at(T0 + 20, a.applied_seq, .CollectionDelete(CollectionDelete { collection_id: "col-1" }))
+    assert a.sync(mut s, 100).converged
+    // B stale offline item add with older HLC than delete tombstone is ignored.
+    b.enqueue_at(T0 + 15, base_b, .CollectionItemSet(CollectionItemSet {
+        collection_id: "col-1",
+        work_id: "work-2",
+        present: true,
+        position: .Some(5),
+    }))
+    assert b.sync(mut s, 100).converged
+    assert a.sync(mut s, 100).converged
+    let col = col_of(a, "col-1")
+    assert col.deleted.value && col.name.value == "Favorites" && col.sort_order.value == 2
+    assert col.items.get_view("work-2") is .None
+    if col.items.get_view("work-1") is .Some(it) {
+        assert it.present && it.position == 10
+    } else { assert false }
+    assert state_hash(a.state) == state_hash(b.state) && state_hash(a.state) == state_hash(s.state)
+}
+
+test "golden range algebra rejects invalid and normalizes" {
+    let rs: Vec<Range> = [
+        Range { start: 5, end: 8 },
+        Range { start: 0, end: 2 },
+        Range { start: 2, end: 4 },
+        Range { start: 6, end: 10 },
+    ]
+    let n = normalize_ranges(rs)
+    assert n.len() == 2
+    assert n[0].start == 0 && n[0].end == 4
+    assert n[1].start == 5 && n[1].end == 10
+    let ok: Vec<Range> = [Range { start: 0, end: 1 }, Range { start: 319, end: 320 }]
+    assert validate_ranges(ok, 320) == ""
+    let oob: Vec<Range> = [Range { start: 319, end: 321 }]
+    assert validate_ranges(oob, 320) == "range_out_of_bounds"
+    let rev: Vec<Range> = [Range { start: 4, end: 2 }]
+    assert validate_ranges(rev, 320) == "range_invalid"
+    let zero: Vec<Range> = [Range { start: 4, end: 4 }]
+    assert validate_ranges(zero, 320) == "range_invalid"
+    let edge: Vec<Range> = [Range { start: 0, end: 320 }]
+    assert validate_ranges(edge, 320) == ""
+}

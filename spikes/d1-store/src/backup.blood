@@ -1,0 +1,163 @@
+/// Backup/verify helpers for the D1 spike (gap G-BACKUP):
+/// quiesce (caller holds no write transaction), WAL checkpoint TRUNCATE,
+/// copy the main database file, write manifest.json with row counts,
+/// logical SHA-256 checksum and file SHA-256, then verify on restore.
+namespace spike_store
+
+pub const BACKUP_FORMAT_VERSION: i64 = 1i64
+
+@derive(Eq, Show, std.Json)
+pub struct TableCount {
+    pub table_name: str,
+    pub rows: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BackupManifest {
+    pub format_version: i64,
+    pub schema_version: i64,
+    pub created_at_ms: i64,
+    pub db_file_name: str,
+    pub db_byte_size: u64,
+    pub db_sha256: str,
+    pub logical_checksum: str,
+    pub checkpoint_busy: i64,
+    pub checkpoint_log: i64,
+    pub checkpoint_checkpointed: i64,
+    pub row_counts: Vec<TableCount>,
+}
+
+@derive(sql.Row)
+pub struct TextCell {
+    pub v: str,
+}
+
+pub fn table_names() -> Vec<str> {
+    let t: Vec<str> = Vec.new<str>()
+    t.push("users")
+    t.push("devices")
+    t.push("works")
+    t.push("editions")
+    t.push("copies")
+    t.push("assets")
+    t.push("identifiers")
+    t.push("contributors")
+    t.push("contributions")
+    t.push("series")
+    t.push("work_series")
+    t.push("genres")
+    t.push("work_genre")
+    t.push("tags")
+    t.push("work_tag")
+    t.push("work_search")
+    t.push("jobs")
+    t.push("sync_op")
+    t.push("processed_op")
+    t.push("sync_snapshot")
+    t.push("reading_position")
+    t.push("read_evidence")
+    t.push("read_mask")
+    t.push("annotation")
+    t.push("reading_state")
+    t.push("asset_progress")
+    t
+}
+
+pub fn table_counts() -> Vec<TableCount> needs { sql.Db } fails { sql.Error } {
+    let names: Vec<str> = table_names()
+    let out: Vec<TableCount> = Vec.with_capacity<TableCount>(names.len())
+    for i: u64 in 0u64..names.len() {
+        let q: str = "SELECT count(*) FROM "
+        q.push(names[i])
+        let n: i64 = sql.scalar<i64>(q, [])?
+        out.push(TableCount { table_name: names[i].clone(), rows: n })
+    }
+    out
+}
+
+pub fn schema_version() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT coalesce(max(version), 0) FROM schema_migrations", [])?
+}
+
+/// Logical fingerprint of the core tables: SHA-256 over ordered row strings
+/// (NULLs folded to empty strings) for each table. Used to compare a backup or
+/// restore without depending on physical page layout.
+pub fn logical_checksum() -> str needs { sql.Db } fails { sql.Error } {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let queries: Vec<str> = Vec.new<str>()
+    queries.push("SELECT id || '|' || title || '|' || sort_title || '|' || coalesce(subtitle, '') || '|' || coalesce(description, '') || '|' || extra || '|' || revision || '|' || updated_at AS v FROM works ORDER BY id")
+    queries.push("SELECT id || '|' || work_id || '|' || coalesce(publisher, '') || '|' || binding || '|' || coalesce(CAST(page_count AS TEXT), '') || '|' || updated_at AS v FROM editions ORDER BY id")
+    queries.push("SELECT id || '|' || edition_id || '|' || kind || '|' || ownership_status || '|' || coalesce(location, '') || '|' || revision AS v FROM copies ORDER BY id")
+    queries.push("SELECT id || '|' || copy_id || '|' || sha256 || '|' || byte_size || '|' || format || '|' || state || '|' || coalesce(coord_space, '') || '|' || coalesce(CAST(coord_total AS TEXT), '') AS v FROM assets ORDER BY id")
+    queries.push("SELECT CAST(search_rowid AS TEXT) || '|' || work_id || '|' || title || '|' || subtitle || '|' || authors || '|' || contributors || '|' || series || '|' || genres || '|' || tags || '|' || description AS v FROM work_search ORDER BY search_rowid")
+    queries.push("SELECT id || '|' || entity_type || '|' || entity_id || '|' || scheme || '|' || normalized AS v FROM identifiers ORDER BY id")
+    queries.push("SELECT id || '|' || name || '|' || sort_name || '|' || kind AS v FROM contributors ORDER BY id")
+    queries.push("SELECT work_id || '|' || coalesce(edition_id, '') || '|' || role || '|' || position || '|' || coalesce(credited_as, '') AS v FROM contributions ORDER BY work_id, contributor_id, edition_id, role, position")
+    queries.push("SELECT work_id || '|' || series_id || '|' || coalesce(position_label, '') || '|' || is_primary AS v FROM work_series ORDER BY work_id, series_id")
+    queries.push("SELECT id || '|' || coalesce(parent_id, '') || '|' || name || '|' || slug || '|' || sort_order AS v FROM genres ORDER BY id")
+    queries.push("SELECT work_id || '|' || genre_id || '|' || is_primary || '|' || source AS v FROM work_genre ORDER BY work_id, genre_id")
+    queries.push("SELECT id || '|' || name || '|' || normalized AS v FROM tags ORDER BY id")
+    queries.push("SELECT work_id || '|' || tag_id AS v FROM work_tag ORDER BY work_id, tag_id")
+    queries.push("SELECT id || '|' || kind || '|' || state || '|' || payload || '|' || attempts || '|' || run_at || '|' || updated_at AS v FROM jobs ORDER BY id")
+    queries.push("SELECT user_id || '|' || seq || '|' || op_id || '|' || type || '|' || hlc || '|' || coalesce(asset_id, '') || '|' || payload_json AS v FROM sync_op ORDER BY user_id, seq")
+    queries.push("SELECT user_id || '|' || op_id || '|' || type || '|' || result_json || '|' || coalesce(CAST(seq AS TEXT), '') AS v FROM processed_op ORDER BY user_id, op_id")
+    queries.push("SELECT user_id || '|' || snapshot_seq || '|' || catalog_seq || '|' || state_json || '|' || daily_stats_json || '|' || log_epoch AS v FROM sync_snapshot ORDER BY user_id")
+    queries.push("SELECT user_id || '|' || asset_id || '|' || device_id || '|' || locator || '|' || reason || '|' || hlc || '|' || seq AS v FROM reading_position ORDER BY user_id, asset_id, device_id")
+    queries.push("SELECT id || '|' || user_id || '|' || asset_id || '|' || start || '|' || \"end\" || '|' || source || '|' || hlc || '|' || op_id AS v FROM read_evidence ORDER BY id")
+    queries.push("SELECT id || '|' || user_id || '|' || asset_id || '|' || start || '|' || \"end\" || '|' || kind || '|' || hlc || '|' || op_id AS v FROM read_mask ORDER BY id")
+    queries.push("SELECT id || '|' || user_id || '|' || asset_id || '|' || work_id || '|' || kind || '|' || anchor || '|' || coalesce(note, '') || '|' || deleted || '|' || revision AS v FROM annotation ORDER BY id")
+    queries.push("SELECT user_id || '|' || work_id || '|' || status || '|' || coalesce(CAST(rating AS TEXT), '') || '|' || coalesce(notes, '') || '|' || field_hlc || '|' || updated_at AS v FROM reading_state ORDER BY user_id, work_id")
+    queries.push("SELECT user_id || '|' || asset_id || '|' || covered_units || '|' || contiguous_frontier_end || '|' || furthest_read_end || '|' || max_visited_end || '|' || suggested_finish AS v FROM asset_progress ORDER BY user_id, asset_id")
+    for qi: u64 in 0u64..queries.len() {
+        let rows: Vec<TextCell> = sql.query_as<TextCell>(queries[qi], [])?
+        h.update("#q")
+        for ri: u64 in 0u64..rows.len() {
+            h.update(rows[ri].v)
+            h.update("\n")
+        }
+    }
+    std.enc.hex_32(h.finish())
+}
+
+pub fn file_sha256(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path)?
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    std.enc.hex_32(digest)
+}
+
+/// Quiesce + checkpoint(TRUNCATE) + copy main DB + write manifest.json.
+/// Caller must hold no open write transaction and no concurrent writers.
+pub fn backup_database(db_path: str, backup_dir: str, db_file_name: str) -> BackupManifest needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(backup_dir)?
+    let ck: sql.sqlite.CheckpointStatus = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
+    if ck.busy != 0i64 { fail sql.Error.Busy }
+    let backup_db: str = std.path.join(backup_dir, db_file_name)
+    let _ = std.sys.Fs.copy_file(db_path, backup_db)?
+    let st: std.sys.Stat = std.sys.Fs.stat(db_path)?
+    let manifest: BackupManifest = BackupManifest {
+        format_version: BACKUP_FORMAT_VERSION,
+        schema_version: schema_version()?,
+        created_at_ms: now_ms(),
+        db_file_name: db_file_name.clone(),
+        db_byte_size: st.len,
+        db_sha256: file_sha256(db_path)?,
+        logical_checksum: logical_checksum()?,
+        checkpoint_busy: ck.busy,
+        checkpoint_log: ck.log,
+        checkpoint_checkpointed: ck.checkpointed,
+        row_counts: table_counts()?,
+    }
+    let text: str = std.json.encode_pretty(manifest)
+    text.push("\n")
+    std.sys.write_text(std.path.join(backup_dir, "manifest.json"), text)?
+    manifest
+}
+
+pub fn load_manifest(backup_dir: str) -> BackupManifest needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text: str = std.sys.Fs.read_text(std.path.join(backup_dir, "manifest.json"))?
+    std.json.decode<BackupManifest>(text)?
+}
+
+pub fn manifest_matches(m: BackupManifest) -> bool {
+    m.format_version == BACKUP_FORMAT_VERSION
+}

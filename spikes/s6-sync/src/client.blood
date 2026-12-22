@@ -1,0 +1,350 @@
+namespace spike_sync
+
+pub struct DeadLetter {
+    pub op: Op
+    pub code: str = ""
+    pub detail: str = ""
+}
+
+pub struct ClientStats {
+    pub pushes: u64 = 0
+    pub accepted: u64 = 0
+    pub duplicates: u64 = 0
+    pub rejected_retryable: u64 = 0
+    pub rejected_dead: u64 = 0
+    pub conflict_copies: u64 = 0
+    pub pulls: u64 = 0
+    pub pulled_ops: u64 = 0
+    pub snapshots: u64 = 0
+    pub epoch_mismatch_seen: u64 = 0
+    pub cursor_expired_seen: u64 = 0
+    pub clock_resets: u64 = 0
+}
+
+pub struct SyncReport {
+    pub converged: bool = false
+    pub snapshots: u64 = 0
+    pub accepted: u64 = 0
+    pub duplicates: u64 = 0
+    pub rejected_dead: u64 = 0
+    pub rejected_retryable: u64 = 0
+    pub conflict_copies: u64 = 0
+    pub pulled_ops: u64 = 0
+    pub pushed_batches: u64 = 0
+    pub pulled_pages: u64 = 0
+    pub epoch_mismatch_seen: bool = false
+    pub cursor_expired_seen: bool = false
+}
+
+pub struct Client {
+    pub user_id: str = ""
+    pub device_id: str = ""
+    pub applied_seq: u64 = 0
+    pub log_epoch: str = ""
+    pub min_retained_seq: u64 = 1
+    pub state: UserState
+    pub assets: Map<str, AssetInfo> = Map.new()
+    pub outbox: Vec<Op> = []
+    pub dead_letters: Vec<DeadLetter> = []
+    pub clock: HlcClock
+    pub server_hlc: str = ""
+    pub op_counter: u64 = 0
+    pub epoch_mismatch: bool = false
+    pub cursor_expired: bool = false
+    pub stats: ClientStats
+}
+
+pub fn str_in(xs: Vec<str>, s: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == s { return true }
+    }
+    false
+}
+
+pub fn Client.new(user_id: str, device_id: str) -> Client {
+    Client {
+        user_id: user_id.clone(),
+        device_id: device_id.clone(),
+        applied_seq: 0,
+        log_epoch: "",
+        min_retained_seq: 1,
+        state: UserState.new(),
+        assets: Map.new(),
+        outbox: [],
+        dead_letters: [],
+        clock: HlcClock.new(device_id),
+        server_hlc: "",
+        op_counter: 0,
+        epoch_mismatch: false,
+        cursor_expired: false,
+        stats: ClientStats {},
+    }
+}
+
+pub fn Client.add_asset(mut c: Client, asset_id: str, coord_total: u64, coord_version: str) {
+    c.assets.insert(asset_id.clone(), AssetInfo {
+        asset_id: asset_id.clone(),
+        coord_total: coord_total,
+        coord_version: coord_version.clone(),
+        deleted: false,
+    })
+}
+
+pub fn Client.next_op_id(mut c: Client) -> str {
+    let id = "${device_prefix(c.device_id)}-${std.text.fmt_hex_u64(c.op_counter, 8)}"
+    c.op_counter += 1
+    id
+}
+
+/// Create a client op (HLC ticked with wall_ms) and append it to the outbox.
+pub fn Client.enqueue_at(mut c: Client, wall_ms: u64, base_seq: u64, body: OpBody) -> Op {
+    let oid = c.next_op_id()
+    let hlc = c.clock.tick(wall_ms)
+    let op = Op {
+        op_id: oid,
+        device_id: c.device_id.clone(),
+        hlc: hlc,
+        base_seq: base_seq,
+        body: body.clone(),
+    }
+    c.outbox.push(op.clone())
+    op
+}
+
+fn find_sent_op(ops: Vec<Op>, op_id: str) -> Option<Op> {
+    for i in 0..ops.len() {
+        if ops[i].op_id == op_id { return .Some(ops[i].clone()) }
+    }
+    .None
+}
+
+/// Apply push results to the outbox: accepted/duplicates/non-retryable rejected leave the
+/// outbox (rejected permanent -> dead letter); retryable rejected stay. 409 keeps everything.
+pub fn Client.apply_push_response(mut c: Client, ops_sent: Vec<Op>, resp: PushResponse) {
+    if resp.status == 409 && resp.error_code == "epoch_mismatch" {
+        c.epoch_mismatch = true
+        c.stats.epoch_mismatch_seen += 1
+        return
+    }
+    if resp.status != 200 { return }
+    c.server_hlc = resp.server_hlc.clone()
+    c.clock.observe(resp.server_hlc)
+    let removed: Vec<str> = []
+    for i in 0..resp.accepted.len() {
+        removed.push(resp.accepted[i].op_id.clone())
+        c.stats.accepted += 1
+    }
+    for i in 0..resp.duplicates.len() {
+        removed.push(resp.duplicates[i].op_id.clone())
+        c.stats.duplicates += 1
+    }
+    for i in 0..resp.rejected.len() {
+        let r = resp.rejected[i].clone()
+        if r.retryable {
+            c.stats.rejected_retryable += 1
+        } else {
+            removed.push(r.op_id.clone())
+            c.stats.rejected_dead += 1
+            if find_sent_op(ops_sent, r.op_id) is .Some(op) {
+                c.dead_letters.push(DeadLetter { op: op, code: r.code, detail: r.detail })
+            }
+        }
+    }
+    c.stats.conflict_copies += resp.conflict_copies.len()
+    let kept: Vec<Op> = []
+    for i in 0..c.outbox.len() {
+        let op = c.outbox[i].clone()
+        if !str_in(removed, op.op_id) { kept.push(op) }
+    }
+    c.outbox = kept
+}
+
+pub fn Client.push_ops(mut c: Client, mut server: Server, ops: Vec<Op>) -> PushResponse {
+    c.stats.pushes += 1
+    let sent = ops.clone()
+    let resp = server.push(c.device_id, c.log_epoch, ops)
+    c.apply_push_response(sent, resp)
+    resp
+}
+
+pub fn Client.push_once(mut c: Client, mut server: Server, max_n: u64) -> PushResponse {
+    if c.outbox.is_empty() {
+        return PushResponse {
+            status: 200,
+            error_code: "",
+            accepted: [],
+            duplicates: [],
+            rejected: [],
+            conflict_copies: [],
+            server_seq: server.seq,
+            server_hlc: server.server_hlc.clone(),
+            server_time_ms: server.now_ms,
+            log_epoch: server.log_epoch.clone(),
+            max_ops: MAX_BATCH_OPS,
+        }
+    }
+    let cap = if max_n == 0 || max_n > MAX_BATCH_OPS { MAX_BATCH_OPS } else { max_n }
+    let n = if c.outbox.len() < cap { c.outbox.len() } else { cap }
+    let batch: Vec<Op> = []
+    for i in 0..n { batch.push(c.outbox[i].clone()) }
+    c.push_ops(mut server, batch)
+}
+
+/// After a retryable clock_out_of_range, adopt server time and regenerate HLCs for unsent ops.
+pub fn Client.reset_clock_after_skew(mut c: Client, server_time_ms: u64, server_hlc: str) {
+    let clk = c.clock.clone()
+    clk.reset_to_server(server_time_ms, server_hlc)
+    for i in 0..c.outbox.len() {
+        let h = clk.tick(server_time_ms)
+        c.outbox[i].hlc = h
+    }
+    c.clock = clk
+    c.server_hlc = server_hlc.clone()
+    c.stats.clock_resets += 1
+}
+
+pub fn Client.pull_page(mut c: Client, server: Server, limit: u64) -> PullResponse {
+    let empty_types: Vec<str> = []
+    let resp = server.pull(c.applied_seq, limit, empty_types)
+    if resp.status == 410 {
+        c.cursor_expired = true
+        c.stats.cursor_expired_seen += 1
+        return resp
+    }
+    if resp.status != 200 { return resp }
+    if c.log_epoch.len() > 0 && resp.log_epoch != c.log_epoch {
+        c.epoch_mismatch = true
+        c.stats.epoch_mismatch_seen += 1
+        return resp
+    }
+    if c.log_epoch.len() == 0 { c.log_epoch = resp.log_epoch.clone() }
+    let ops = resp.ops.clone()
+    for i in 0..ops.len() {
+        let stored = ops[i].clone()
+        if stored.seq <= c.applied_seq { continue }
+        if stored.seq != c.applied_seq + 1 {
+            c.cursor_expired = true
+            return resp
+        }
+        let assets = c.assets.clone()
+        c.state.apply(stored.op, stored.seq, assets)
+        c.applied_seq = stored.seq
+        c.stats.pulled_ops += 1
+    }
+    if resp.next_cursor > c.applied_seq { c.applied_seq = resp.next_cursor }
+    c.min_retained_seq = resp.min_retained_seq
+    c.server_hlc = resp.server_hlc.clone()
+    c.clock.observe(resp.server_hlc)
+    c.stats.pulls += 1
+    resp
+}
+
+/// Install a snapshot in one step: replace mirror state/cursors, preserve outbox/dead letters.
+pub fn Client.install_snapshot(mut c: Client, snap: Snapshot) {
+    c.state = snap.state.clone()
+    c.assets = snap.assets.clone()
+    c.applied_seq = snap.snapshot_seq
+    c.min_retained_seq = snap.min_retained_seq
+    c.log_epoch = snap.log_epoch.clone()
+    c.server_hlc = snap.server_hlc.clone()
+    let hlc = snap.server_hlc.clone()
+    c.clock.observe(hlc)
+    c.epoch_mismatch = false
+    c.cursor_expired = false
+    c.stats.snapshots += 1
+}
+
+pub fn Client.fetch_snapshot(mut c: Client, server: Server) {
+    let snap = server.snapshot()
+    c.install_snapshot(snap)
+}
+
+/// Reconnect loop: resnapshot on epoch/cursor mismatch (keeping outbox), push before pull,
+/// retry clock skew, paginate pull until drained.
+pub fn Client.sync(mut c: Client, mut server: Server, page_limit: u64) -> SyncReport {
+    let report = SyncReport {}
+    loop (round: u64 = 0) {
+        if round > 2000 { break }
+        let progress = false
+        let never_synced = c.log_epoch.len() == 0
+        let stale_epoch = !never_synced && c.log_epoch != server.log_epoch
+        if never_synced || c.epoch_mismatch || c.cursor_expired || stale_epoch {
+            if c.epoch_mismatch || stale_epoch { report.epoch_mismatch_seen = true }
+            if c.cursor_expired { report.cursor_expired_seen = true }
+            let snap = server.snapshot()
+            c.install_snapshot(snap)
+            report.snapshots += 1
+            progress = true
+        }
+        // push outbox (batches of <= 500)
+        let push_rounds: u64 = 0
+        while c.outbox.len() > 0 && push_rounds < 1000 {
+            push_rounds += 1
+            let batch: Vec<Op> = []
+            let n0 = if c.outbox.len() > MAX_BATCH_OPS { MAX_BATCH_OPS } else { c.outbox.len() }
+            for i in 0..n0 { batch.push(c.outbox[i].clone()) }
+            let resp = c.push_ops(mut server, batch)
+            report.pushed_batches += 1
+            if resp.status == 409 && resp.error_code == "epoch_mismatch" {
+                report.epoch_mismatch_seen = true
+                break
+            }
+            if resp.status != 200 { break }
+            report.accepted += resp.accepted.len()
+            report.duplicates += resp.duplicates.len()
+            report.conflict_copies += resp.conflict_copies.len()
+            let skew = false
+            let removable: u64 = resp.accepted.len() + resp.duplicates.len()
+            for i in 0..resp.rejected.len() {
+                let r = resp.rejected[i].clone()
+                if r.retryable {
+                    report.rejected_retryable += 1
+                    if r.code == "clock_out_of_range" { skew = true }
+                } else {
+                    report.rejected_dead += 1
+                    removable += 1
+                }
+            }
+            if skew {
+                c.reset_clock_after_skew(resp.server_time_ms, resp.server_hlc)
+                progress = true
+            } else {
+                if removable > 0 { progress = true }
+                else { break }
+            }
+        }
+        if c.epoch_mismatch {
+            continue(round + 1)
+        }
+        // pull pages until drained
+        let page_rounds: u64 = 0
+        while page_rounds < 100000 {
+            page_rounds += 1
+            let resp = c.pull_page(server, page_limit)
+            if resp.status == 410 {
+                report.cursor_expired_seen = true
+                break
+            }
+            if resp.status != 200 { break }
+            if c.epoch_mismatch {
+                report.epoch_mismatch_seen = true
+                break
+            }
+            if resp.ops.len() > 0 { progress = true }
+            report.pulled_pages += 1
+            report.pulled_ops += resp.ops.len()
+            if !resp.has_more { break }
+        }
+        if c.epoch_mismatch || c.cursor_expired {
+            if c.cursor_expired { report.cursor_expired_seen = true }
+            continue(round + 1)
+        }
+        if c.log_epoch == server.log_epoch && c.outbox.len() == 0 && c.applied_seq == server.seq {
+            report.converged = true
+            break
+        }
+        if !progress { break }
+        continue(round + 1)
+    }
+    report
+}

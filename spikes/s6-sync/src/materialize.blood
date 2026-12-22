@@ -1,0 +1,611 @@
+namespace spike_sync
+
+// ---- Register assignment (per-field LWW keyed by (hlc, device, op_id)) ----
+
+pub fn StrReg.assign(mut r: StrReg, value: str, key: Key) -> bool {
+    if !r.set || key_gt(key, r.key) {
+        r.set = true
+        r.value = value.clone()
+        r.key = key.clone()
+        true
+    } else { false }
+}
+
+pub fn U64Reg.assign(mut r: U64Reg, value: u64, key: Key) -> bool {
+    if !r.set || key_gt(key, r.key) {
+        r.set = true
+        r.value = value
+        r.key = key.clone()
+        true
+    } else { false }
+}
+
+pub fn OptU64Reg.assign_value(mut r: OptU64Reg, value: u64, key: Key) -> bool {
+    if !r.set || key_gt(key, r.key) {
+        r.set = true
+        r.present = true
+        r.value = value
+        r.key = key.clone()
+        true
+    } else { false }
+}
+
+pub fn OptU64Reg.assign_clear(mut r: OptU64Reg, key: Key) -> bool {
+    if !r.set || key_gt(key, r.key) {
+        r.set = true
+        r.present = false
+        r.value = 0
+        r.key = key.clone()
+        true
+    } else { false }
+}
+
+pub fn RangeReg.assign(mut r: RangeReg, value: Range, key: Key) -> bool {
+    if !r.set || key_gt(key, r.key) {
+        r.set = true
+        r.has_range = true
+        r.value = value
+        r.key = key.clone()
+        true
+    } else { false }
+}
+
+pub fn BoolReg.assign(mut r: BoolReg, value: bool, key: Key, seq: u64) -> bool {
+    if !r.set || key_gt(key, r.key) {
+        r.set = true
+        r.value = value
+        r.key = key.clone()
+        if value { r.tombstone_seq = seq }
+        true
+    } else { false }
+}
+
+// ---- Read set derivation ----
+
+pub fn reading_status(st: UserState, asset_id: str) -> str {
+    if st.reading_states.get_view(asset_id) is .Some(rs) {
+        if rs.status.set { return rs.status.value.clone() }
+    }
+    "unread"
+}
+
+pub fn asset_coords(assets: Map<str, AssetInfo>, asset_id: str) -> AssetInfo {
+    if assets.get_view(asset_id) is .Some(a) { a.to_owned() }
+    else { AssetInfo { asset_id: asset_id.clone(), coord_total: 0, coord_version: "", deleted: true } }
+}
+
+/// Recompute ranges/covered/frontier/furthest/max_visited/suggested_finish from
+/// raw evidence + masks with HLC-granular comparison (max evidence key > max mask key).
+pub fn rebuild_read_asset(mut rst: ReadAssetState, positions: Map<str, PositionRecord>, status: str) {
+    let total = rst.coord_total
+    let bounds: Vec<u64> = [0, total]
+    for e in rst.evidence {
+        for r in e.ranges {
+            if r.start < total { bounds.push(r.start) }
+            if r.end < total { bounds.push(r.end) }
+        }
+    }
+    for m in rst.masks {
+        for r in m.ranges {
+            if r.start < total { bounds.push(r.start) }
+            if r.end < total { bounds.push(r.end) }
+        }
+    }
+    bounds.sort_by { a, b => a.cmp(b) }
+    let uniq: Vec<u64> = []
+    for b in bounds {
+        if uniq.len() == 0 || uniq[uniq.len() - 1] != b { uniq.push(b) }
+    }
+    let out: Vec<Range> = []
+    for i in 0..uniq.len() {
+        if i + 1 >= uniq.len() { break }
+        let seg_start = uniq[i]
+        let seg_end = uniq[i + 1]
+        if seg_end <= seg_start { continue }
+        let has_ev = false
+        let ev_key = Key {}
+        for e in rst.evidence {
+            let covers = false
+            for r in e.ranges {
+                if r.start < seg_end && r.end > seg_start { covers = true }
+            }
+            if covers && (!has_ev || key_gt(e.key, ev_key)) {
+                has_ev = true
+                ev_key = e.key.clone()
+            }
+        }
+        let has_mask = false
+        let mask_key = Key {}
+        for m in rst.masks {
+            let covers = false
+            for r in m.ranges {
+                if r.start < seg_end && r.end > seg_start { covers = true }
+            }
+            if covers && (!has_mask || key_gt(m.key, mask_key)) {
+                has_mask = true
+                mask_key = m.key.clone()
+            }
+        }
+        let covered = has_ev && (!has_mask || key_gt(ev_key, mask_key))
+        if covered {
+            if out.len() > 0 && out[out.len() - 1].end == seg_start {
+                let li = out.len() - 1
+                out[li].end = seg_end
+            } else {
+                out.push(Range { start: seg_start, end: seg_end })
+            }
+        }
+    }
+    let max_visited: u64 = 0
+    for p in positions.values_view() {
+        if p.asset_id == rst.asset_id {
+            let v = p.locator.visited_end(total)
+            if v > max_visited { max_visited = v }
+        }
+    }
+    let frontier = if out.len() > 0 && out[0].start == 0 { out[0].end } else { 0 }
+    let furthest = if out.len() > 0 { out[out.len() - 1].end } else { 0 }
+    let covered_units = range_units(out)
+    let final_unit = total > 0 && furthest == total
+    let ratio_ok = total > 0 && covered_units * 100 >= total * 95
+    let suggested = status != "finished" && final_unit && ratio_ok
+    rst.ranges = out
+    rst.covered_units = covered_units
+    rst.contiguous_frontier_end = frontier
+    rst.furthest_read_end = furthest
+    rst.max_visited_end = max_visited
+    rst.suggested_finish = suggested
+}
+
+pub fn touch_and_refresh_read(mut st: UserState, assets: Map<str, AssetInfo>, asset_id: str) {
+    let info = asset_coords(assets, asset_id)
+    let rst = if st.read_states.get_view(asset_id) is .Some(v) {
+        v.to_owned()
+    } else {
+        ReadAssetState {
+            asset_id: asset_id.clone(),
+            coord_total: info.coord_total,
+            coord_version: info.coord_version.clone(),
+        }
+    }
+    if rst.coord_total != info.coord_total { rst.coord_total = info.coord_total }
+    if rst.coord_version != info.coord_version { rst.coord_version = info.coord_version.clone() }
+    let status = reading_status(st, asset_id)
+    rebuild_read_asset(mut rst, st.positions, status)
+    st.read_states.insert(asset_id.clone(), rst)
+}
+
+pub fn UserState.resume_for_asset(st: UserState, asset_id: str) -> Option<PositionRecord> {
+    let has = false
+    let best = PositionRecord {}
+    for p in st.positions.values_view() {
+        if p.asset_id == asset_id {
+            if !has || key_gt(p.key, best.key) {
+                has = true
+                best = p.clone()
+            }
+        }
+    }
+    if has { .Some(best) } else { .None }
+}
+
+pub fn UserState.resume_point(st: UserState) -> Option<PositionRecord> {
+    let has = false
+    let best = PositionRecord {}
+    for p in st.positions.values_view() {
+        if !has || key_gt(p.key, best.key) {
+            has = true
+            best = p.clone()
+        }
+    }
+    if has { .Some(best) } else { .None }
+}
+
+/// Resume point preferring positions on the currently opened asset, then global newest.
+pub fn UserState.resume_preferring(st: UserState, asset_id: str) -> Option<PositionRecord> {
+    let local = st.resume_for_asset(asset_id)
+    if local is .Some(p) { return .Some(p) }
+    st.resume_point()
+}
+
+// ---- Annotation helpers ----
+
+pub fn patch_has_fields(f: AnnotationPatchFields) -> bool {
+    f.note.is_some() || f.style.is_some() || f.anchor.is_some() || f.quote.is_some()
+        || f.range.is_some() || f.chapter_title.is_some()
+}
+
+pub fn push_ann_history(mut st: UserState, annotation_id: str, field: str, old_value: str, old_present: bool, old_key: Key, seq: u64) {
+    st.history.push(AnnotationHistoryEntry {
+        annotation_id: annotation_id.clone(),
+        field: field.clone(),
+        old_value: old_value.clone(),
+        old_present: old_present,
+        key: old_key.clone(),
+        seq: seq,
+    })
+}
+
+pub fn merge_conflict_seed(ann: AnnotationState, fields: AnnotationPatchFields, seq: u64) -> AnnotationCreate {
+    let note = ann.note.value.clone()
+    if fields.note is .Some(v) { note = v.clone() }
+    let style = ann.style.value.clone()
+    if fields.style is .Some(v) { style = v.clone() }
+    let anchor = ann.anchor.value.clone()
+    if fields.anchor is .Some(v) { anchor = v.clone() }
+    let quote = ann.quote.value.clone()
+    if fields.quote is .Some(v) { quote = v.clone() }
+    let chapter = ann.chapter_title.value.clone()
+    if fields.chapter_title is .Some(v) { chapter = v.clone() }
+    let range: Option<Range> = if fields.range is .Some(v) {
+        .Some(v)
+    } else if ann.range.has_range {
+        .Some(ann.range.value)
+    } else { .None }
+    AnnotationCreate {
+        annotation_id: "conflict-${ann.annotation_id}-${seq}",
+        asset_id: ann.asset_id.clone(),
+        kind: ann.kind.clone(),
+        anchor: anchor,
+        range: range,
+        quote: quote,
+        note: note,
+        style: style,
+        chapter_title: chapter,
+        conflict_of: ann.annotation_id.clone(),
+    }
+}
+
+pub fn apply_annotation_patch(mut st: UserState, p: AnnotationPatch, key: Key, seq: u64) -> Option<AnnotationCreate> {
+    let .Some(view_ann) = st.annotations.get_view(p.annotation_id) else { return .None }
+    let ann = view_ann.to_owned()
+    let was_tombstoned = ann.deleted.set && ann.deleted.value
+    if was_tombstoned && p.base_seq < ann.deleted.tombstone_seq {
+        if !patch_has_fields(p.fields) { return .None }
+        // Concurrent edit against tombstone: annotation stays deleted; edited fields
+        // (merged over saved fields) become a new conflict-copy annotation delivered via log.
+        return .Some(merge_conflict_seed(ann, p.fields, seq))
+    }
+    if was_tombstoned && p.base_seq >= ann.deleted.tombstone_seq {
+        // Causal restore: patch observed the tombstone, so clear deleted.
+        ann.deleted.set = true
+        ann.deleted.value = false
+        ann.deleted.key = key.clone()
+        ann.deleted.tombstone_seq = 0
+    }
+    let aid = ann.annotation_id.clone()
+    if p.fields.note is .Some(v) {
+        if ann.note.set && key_gt(key, ann.note.key) {
+            push_ann_history(mut st, aid, "note", ann.note.value, true, ann.note.key, seq)
+        }
+        ann.note.assign(v, key)
+    }
+    if p.fields.style is .Some(v) {
+        if ann.style.set && key_gt(key, ann.style.key) {
+            push_ann_history(mut st, aid, "style", ann.style.value, true, ann.style.key, seq)
+        }
+        ann.style.assign(v, key)
+    }
+    if p.fields.anchor is .Some(v) {
+        if ann.anchor.set && key_gt(key, ann.anchor.key) {
+            push_ann_history(mut st, aid, "anchor", ann.anchor.value, true, ann.anchor.key, seq)
+        }
+        ann.anchor.assign(v, key)
+    }
+    if p.fields.quote is .Some(v) {
+        if ann.quote.set && key_gt(key, ann.quote.key) {
+            push_ann_history(mut st, aid, "quote", ann.quote.value, true, ann.quote.key, seq)
+        }
+        ann.quote.assign(v, key)
+    }
+    if p.fields.chapter_title is .Some(v) {
+        if ann.chapter_title.set && key_gt(key, ann.chapter_title.key) {
+            push_ann_history(mut st, aid, "chapter_title", ann.chapter_title.value, true, ann.chapter_title.key, seq)
+        }
+        ann.chapter_title.assign(v, key)
+    }
+    if p.fields.range is .Some(v) {
+        if ann.range.set && ann.range.has_range && key_gt(key, ann.range.key) {
+            let old = "${ann.range.value.start}:${ann.range.value.end}"
+            push_ann_history(mut st, aid, "range", old, true, ann.range.key, seq)
+        }
+        ann.range.assign(v, key)
+    }
+    st.annotations.insert(ann.annotation_id.clone(), ann)
+    .None
+}
+
+// ---- Daily stats ----
+
+pub fn pad_u64(x: u64, width: u64) -> str {
+    let s = ""
+    s.push_u64(x)
+    while s.len() < width { let t = "0"; t.push(s); s = t }
+    s
+}
+
+pub fn format_local_date(day: i64) -> str {
+    let z = day + 719_468
+    let era = if z >= 0 { z / 146_097 } else { (z - 146_096) / 146_097 }
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    let y = y0 + (if m <= 2 { 1 } else { 0 })
+    let out = ""
+    if y < 0 {
+        out.push("-")
+        out.push(pad_u64((-y).to_u64(), 4))
+    } else {
+        out.push(pad_u64(y.to_u64(), 4))
+    }
+    out.push("-")
+    out.push(pad_u64(m.to_u64(), 2))
+    out.push("-")
+    out.push(pad_u64(d.to_u64(), 2))
+    out
+}
+
+pub fn session_local_date(s: SessionState) -> str {
+    let local = s.started_at.to_i64() + s.start_tz_offset_minutes * 60_000
+    let day = if local >= 0 { local / 86_400_000 } else { - ((-local + 86_399_999) / 86_400_000) }
+    format_local_date(day)
+}
+
+/// Recompute daily aggregates purely from the canonical session set (flagged excluded from totals).
+pub fn recompute_daily_stats(mut st: UserState, seq: u64) {
+    let stats: Map<str, DailyStat> = Map.new()
+    for s in st.sessions.values_view() {
+        if s.flags.len() > 0 { continue }
+        let date = session_local_date(s)
+        let key = "${date}|${s.start_tz_offset_minutes}"
+        if stats.get_view(key) is .Some(d) {
+            let nd = DailyStat {
+                local_date: d.local_date.clone(),
+                timezone_offset_minutes: d.timezone_offset_minutes,
+                active_ms: d.active_ms + s.active_ms,
+                sessions: d.sessions + 1,
+                units_added: d.units_added,
+                computed_through_seq: seq,
+            }
+            stats.insert(key.clone(), nd)
+        } else {
+            stats.insert(key.clone(), DailyStat {
+                local_date: date,
+                timezone_offset_minutes: s.start_tz_offset_minutes,
+                active_ms: s.active_ms,
+                sessions: 1,
+                units_added: 0,
+                computed_through_seq: seq,
+            })
+        }
+    }
+    st.daily_stats = stats
+}
+
+// ---- Main materialized apply ----
+
+/// Apply one accepted op at its server sequence number. Deterministic: clients replaying
+/// snapshot + log in seq order reach exactly the same state as the server.
+pub fn UserState.apply(mut st: UserState, op: Op, seq: u64, assets: Map<str, AssetInfo>) -> ApplyOutcome {
+    let key = key_of(op.hlc, op.device_id, op.op_id)
+    let outcome = ApplyOutcome.none()
+    match op.body {
+        .PositionUpdate(p) => {
+            let pk = "${p.asset_id}|${op.device_id}"
+            let replace = if st.positions.get_view(pk) is .Some(old) {
+                key_gt(key, old.key)
+            } else { true }
+            if replace {
+                st.positions.insert(pk.clone(), PositionRecord {
+                    asset_id: p.asset_id.clone(),
+                    device_id: op.device_id.clone(),
+                    locator: p.locator.clone(),
+                    reason: p.reason.clone(),
+                    key: key.clone(),
+                    seq: seq,
+                })
+                touch_and_refresh_read(mut st, assets, p.asset_id)
+            }
+        }
+        .ReadEvidence(p) => {
+            let info = asset_coords(assets, p.asset_id)
+            let rst = if st.read_states.get_view(p.asset_id) is .Some(v) {
+                v.to_owned()
+            } else {
+                ReadAssetState {
+                    asset_id: p.asset_id.clone(),
+                    coord_total: info.coord_total,
+                    coord_version: info.coord_version.clone(),
+                }
+            }
+            rst.evidence.push(EvidenceRec {
+                key: key.clone(),
+                ranges: normalize_ranges(p.ranges),
+                source: p.source.clone(),
+                session_id: p.session_id.clone(),
+                layout_fingerprint: p.layout_fingerprint.clone(),
+            })
+            st.read_states.insert(p.asset_id.clone(), rst)
+            touch_and_refresh_read(mut st, assets, p.asset_id)
+        }
+        .ReadMask(p) => {
+            let info = asset_coords(assets, p.asset_id)
+            let rst = if st.read_states.get_view(p.asset_id) is .Some(v) {
+                v.to_owned()
+            } else {
+                ReadAssetState {
+                    asset_id: p.asset_id.clone(),
+                    coord_total: info.coord_total,
+                    coord_version: info.coord_version.clone(),
+                }
+            }
+            let eff_ranges: Vec<Range> = if p.whole {
+                let whole_range: Vec<Range> = [Range { start: 0, end: info.coord_total }]
+                whole_range
+            } else {
+                normalize_ranges(p.ranges)
+            }
+            rst.masks.push(MaskRec {
+                key: key.clone(),
+                ranges: eff_ranges,
+                whole: p.whole,
+                kind: p.kind.clone(),
+            })
+            st.read_states.insert(p.asset_id.clone(), rst)
+            touch_and_refresh_read(mut st, assets, p.asset_id)
+        }
+        .AnnotationCreate(p) => {
+            let ann = AnnotationState {
+                annotation_id: p.annotation_id.clone(),
+                asset_id: p.asset_id.clone(),
+                kind: p.kind.clone(),
+                conflict_of: p.conflict_of.clone(),
+                created_seq: seq,
+                created_at_ms: key.physical,
+            }
+            ann.anchor.assign(p.anchor, key)
+            ann.quote.assign(p.quote, key)
+            ann.note.assign(p.note, key)
+            ann.style.assign(p.style, key)
+            ann.chapter_title.assign(p.chapter_title, key)
+            if p.range is .Some(r) { ann.range.assign(r, key) }
+            st.annotations.insert(p.annotation_id.clone(), ann)
+        }
+        .AnnotationPatch(p) => {
+            let conflict = apply_annotation_patch(mut st, p, key, seq)
+            if conflict is .Some(c) {
+                outcome.conflict = .Some(c)
+            }
+        }
+        .AnnotationDelete(p) => {
+            if st.annotations.get_view(p.annotation_id) is .Some(view_a) {
+                let ann = view_a.to_owned()
+                if !ann.deleted.set || key_gt(key, ann.deleted.key) {
+                    ann.deleted.set = true
+                    ann.deleted.value = true
+                    ann.deleted.key = key.clone()
+                    ann.deleted.tombstone_seq = seq
+                    st.annotations.insert(ann.annotation_id.clone(), ann)
+                }
+            }
+        }
+        .ReadingStatePatch(p) => {
+            let rs = if st.reading_states.get_view(p.asset_id) is .Some(v) {
+                v.to_owned()
+            } else {
+                ReadingState { asset_id: p.asset_id.clone() }
+            }
+            let status_won = false
+            if p.fields.status is .Some(v) {
+                status_won = rs.status.assign(v, key)
+            }
+            if p.fields.rating is .Some(v) { rs.rating.assign(v, key) }
+            if p.fields.notes is .Some(v) { rs.notes.assign(v, key) }
+            if p.fields.started_at is .Some(v) { rs.started_at.assign(v, key) }
+            if p.fields.physical_page is .Some(v) { rs.physical_page.assign(v, key) }
+            if p.fields.finished_at is .Some(v) {
+                rs.finished_at.assign_value(v, key)
+            } else if status_won {
+                if rs.status.value == "finished" {
+                    // Coherent finished transition: set finished_at if not explicitly provided.
+                    if rs.finished_at.key.op_id != key.op_id || !rs.finished_at.set {
+                        rs.finished_at.assign_value(key.physical, key)
+                    }
+                } else {
+                    // Leaving finished clears finished_at unless this op set it explicitly.
+                    rs.finished_at.assign_clear(key)
+                }
+            }
+            st.reading_states.insert(p.asset_id.clone(), rs)
+            touch_and_refresh_read(mut st, assets, p.asset_id)
+        }
+        .CollectionUpsert(p) => {
+            let c = if st.collections.get_view(p.collection_id) is .Some(v) {
+                v.to_owned()
+            } else {
+                CollectionState { collection_id: p.collection_id.clone(), items: Map.new() }
+            }
+            if p.name is .Some(v) { c.name.assign(v, key) }
+            if p.description is .Some(v) { c.description.assign(v, key) }
+            if p.sort_order is .Some(v) { c.sort_order.assign(v, key) }
+            st.collections.insert(p.collection_id.clone(), c)
+        }
+        .CollectionDelete(p) => {
+            if st.collections.get_view(p.collection_id) is .Some(view_c) {
+                let c = view_c.to_owned()
+                if !c.deleted.set || key_gt(key, c.deleted.key) {
+                    c.deleted.set = true
+                    c.deleted.value = true
+                    c.deleted.key = key.clone()
+                    c.deleted.tombstone_seq = seq
+                    c.deleted_at_ms = key.physical
+                    st.collections.insert(p.collection_id.clone(), c)
+                }
+            }
+        }
+        .CollectionItemSet(p) => {
+            if st.collections.get_view(p.collection_id) is .Some(view_c) {
+                let c = view_c.to_owned()
+                let blocked = c.deleted.set && c.deleted.value && !key_gt(key, c.deleted.key)
+                if !blocked {
+                    let replace = if c.items.get_view(p.work_id) is .Some(old) {
+                        key_gt(key, old.key)
+                    } else { true }
+                    if replace {
+                        let has_pos = p.position.is_some()
+                        let pos = p.position ?? 0
+                        c.items.insert(p.work_id.clone(), ItemReg {
+                            work_id: p.work_id.clone(),
+                            present: p.present,
+                            has_position: has_pos,
+                            position: pos,
+                            key: key.clone(),
+                            seq: seq,
+                        })
+                    }
+                }
+                st.collections.insert(p.collection_id.clone(), c)
+            }
+        }
+        .SessionRecord(p) => {
+            if st.sessions.get_view(p.session_id) is .None {
+                let flags: Vec<str> = []
+                if p.ended_at < p.started_at { flags.push("ended_before_started") }
+                let duration_bad = p.active_ms > 86_400_000
+                if p.ended_at >= p.started_at && p.ended_at - p.started_at > 86_400_000 { duration_bad = true }
+                if duration_bad { flags.push("duration_over_24h") }
+                let overlap = false
+                if p.ended_at > p.started_at {
+                    for s2 in st.sessions.values_view() {
+                        if s2.ended_at > s2.started_at {
+                            let lo = if p.started_at > s2.started_at { p.started_at } else { s2.started_at }
+                            let hi = if p.ended_at < s2.ended_at { p.ended_at } else { s2.ended_at }
+                            if hi > lo && hi - lo > 300_000 { overlap = true }
+                        }
+                    }
+                }
+                if overlap { flags.push("overlap") }
+                st.sessions.insert(p.session_id.clone(), SessionState {
+                    session_id: p.session_id.clone(),
+                    asset_id: p.asset_id.clone(),
+                    device_id: op.device_id.clone(),
+                    started_at: p.started_at,
+                    ended_at: p.ended_at,
+                    active_ms: p.active_ms,
+                    units_seen: p.units_seen,
+                    layout_fingerprint: p.layout_fingerprint.clone(),
+                    start_tz_offset_minutes: p.start_tz_offset_minutes,
+                    end_tz_offset_minutes: p.end_tz_offset_minutes,
+                    flags: flags,
+                    seq: seq,
+                })
+            }
+            recompute_daily_stats(mut st, seq)
+        }
+    }
+    outcome
+}

@@ -1,0 +1,206 @@
+/// epub_text_v1 text model: normalization, Unicode code-point counting, manifest and SHA-256.
+///
+/// Normalization contract (v0.0.19 implementation):
+///  - Each XHTML text node is normalized on its own.
+///  - Runs of ASCII whitespace (space, tab, CR, LF, FF, VT) collapse to one U+0020.
+///  - No trimming happens inside a node and no separators are inserted between nodes.
+///  - NFC is NOT applied: Blood v0.0.19 std has no Unicode normalization tables.
+///    Text is validated UTF-8. The fixture keeps one decomposed sequence (cafe + U+0301)
+///    so the limitation is visible and measured; see RESULTS.md.
+///  - Weights and ranges count Unicode scalar values (code points), never UTF-16 units or bytes.
+namespace spike_reader.text
+
+pub const MODEL_VERSION: str = "epub_text_v1"
+
+/// Collapse runs of ASCII whitespace to one U+0020; preserves all other scalars.
+pub fn collapse_ascii_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len)
+    let pending_space: bool = false
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        let is_ws: bool = b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+        if is_ws {
+            if !pending_space {
+                out.push_byte(32u8)
+                pending_space = true
+            }
+        } else {
+            out.push_byte(b)
+            pending_space = false
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Count Unicode scalar values by walking UTF-8 sequences.
+pub fn cp_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1u64 }
+    n
+}
+
+/// UTF-8 byte offset of code-point offset cp (clamped to s.len).
+pub fn cp_to_byte(s: str, cp: u64) -> u64 {
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < s.len && n < cp {
+        let b: u8 = s.byte(i)
+        if b < 128u8 { i += 1u64 }
+        else if b < 224u8 { i += 2u64 }
+        else if b < 240u8 { i += 3u64 }
+        else { i += 4u64 }
+        n += 1u64
+    }
+    if i > s.len { s.len } else { i }
+}
+
+/// Code-point offset for a UTF-8 byte offset (rounded down to a scalar boundary).
+pub fn byte_to_cp(s: str, target: u64) -> u64 {
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < s.len && i < target {
+        let b: u8 = s.byte(i)
+        if b < 128u8 { i += 1u64 }
+        else if b < 224u8 { i += 2u64 }
+        else if b < 240u8 { i += 3u64 }
+        else { i += 4u64 }
+        n += 1u64
+    }
+    n
+}
+
+/// Slice by code-point offsets [start, end), clamped. Always lands on UTF-8 boundaries.
+pub fn cp_slice(s: str, start: u64, end: u64) -> str {
+    let a: u64 = cp_to_byte(s, start)
+    let b: u64 = cp_to_byte(s, end)
+    if b <= a { return "" }
+    let out: str = ""
+    std.text.push(mut out, s[a..b])
+    out
+}
+
+pub fn hex32(d: [u8; 32]) -> str {
+    std.enc.hex_32(d)
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let d: [u8; 32] = std.crypto.sha256(data)
+    hex32(d)
+}
+
+pub fn sha256_str(s: str) -> str {
+    let b: [u8] = s
+    sha256_hex(b)
+}
+
+@derive(Eq, Show)
+pub struct SpineInfo {
+    pub index: u64
+    pub href: str
+    pub weight: u64
+    pub cumulative: u64
+    pub text_hash: str
+}
+
+@derive(Eq, Show)
+pub struct TextModel {
+    pub version: str
+    pub spine: Vec<SpineInfo>
+    pub total: u64
+    pub text_model_hash: str
+}
+
+/// Canonical hash input: version, then per spine item index, href, weight and SHA-256 of
+/// normalized text, in order, tab-separated with LF line endings.
+pub fn manifest_hash_input(version: str, items: [SpineInfo]) -> str {
+    let s: str = ""
+    std.text.push(mut s, version)
+    std.text.push(mut s, "\n")
+    for it in items {
+        std.text.push(mut s, "spine\t")
+        std.text.push_u64(mut s, it.index)
+        std.text.push(mut s, "\t")
+        std.text.push(mut s, it.href)
+        std.text.push(mut s, "\t")
+        std.text.push_u64(mut s, it.weight)
+        std.text.push(mut s, "\t")
+        std.text.push(mut s, it.text_hash)
+        std.text.push(mut s, "\n")
+    }
+    s
+}
+
+pub fn TextModel.finalize(version: str, spine: [SpineInfo]) -> TextModel {
+    let items: Vec<SpineInfo> = []
+    let cum: u64 = 0
+    for it in spine {
+        items.push(SpineInfo {
+            index: it.index,
+            href: it.href.clone(),
+            weight: it.weight,
+            cumulative: cum,
+            text_hash: it.text_hash.clone(),
+        })
+        cum += it.weight
+    }
+    let input: str = manifest_hash_input(version, items.view_of())
+    let h: str = "sha256:"
+    std.text.push(mut h, sha256_str(input))
+    TextModel { version: version.clone(), spine: items, total: cum, text_model_hash: h }
+}
+
+pub fn TextModel.manifest_json(m: TextModel) -> str {
+    let s: str = "{\"version\":\""
+    std.text.push(mut s, json_escape(m.version))
+    std.text.push(mut s, "\",\"spine\":[")
+    for i in 0..m.spine.len() {
+        let it = m.spine[i]
+        if i > 0u64 { std.text.push(mut s, ",") }
+        std.text.push(mut s, "{\"index\":")
+        std.text.push_u64(mut s, it.index)
+        std.text.push(mut s, ",\"href\":\"")
+        std.text.push(mut s, json_escape(it.href))
+        std.text.push(mut s, "\",\"weight\":")
+        std.text.push_u64(mut s, it.weight)
+        std.text.push(mut s, ",\"cumulative\":")
+        std.text.push_u64(mut s, it.cumulative)
+        std.text.push(mut s, "}")
+    }
+    std.text.push(mut s, "],\"total\":")
+    std.text.push_u64(mut s, m.total)
+    std.text.push(mut s, ",\"text_model_hash\":\"")
+    std.text.push(mut s, json_escape(m.text_model_hash))
+    std.text.push(mut s, "\"}")
+    s
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len)
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Weight of a spine item: max(1, code-point count).
+pub fn spine_weight(normalized_text: str) -> u64 {
+    let n: u64 = cp_count(normalized_text)
+    if n < 1u64 { 1u64 } else { n }
+}
+
+/// Build a SpineInfo (cumulative filled by finalize).
+pub fn spine_info(index: u64, href: str, normalized_text: str) -> SpineInfo {
+    SpineInfo {
+        index,
+        href: href.clone(),
+        weight: spine_weight(normalized_text),
+        cumulative: 0u64,
+        text_hash: sha256_str(normalized_text),
+    }
+}

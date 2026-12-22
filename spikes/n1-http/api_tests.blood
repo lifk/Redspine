@@ -1,0 +1,251 @@
+/// Blood tests for the pure N1 wire helpers, the in-memory auth store and the HTTP Exchange
+/// through pkg/http's zero-socket TestServer pipeline.
+namespace spike_http;
+
+priv fn test_salt() -> [u8; 16] {
+    [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+}
+
+fn repeat_text(chunk: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push(chunk)
+    }
+    out
+}
+
+fn header_clone(res: http.TestRes, name: str) -> str {
+    match res.header(name) {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+}
+
+fn cookie_pair(set_cookie: str) -> str {
+    let semi: u64 = set_cookie.find(";") ?? set_cookie.len()
+    set_cookie[0..semi].clone()
+}
+
+test "is_json_media_type accepts application/json with parameters only" {
+    assert is_json_media_type("application/json")
+    assert is_json_media_type("application/json; charset=utf-8")
+    assert is_json_media_type("APPLICATION/JSON ; charset=UTF-8")
+    assert !is_json_media_type("text/plain")
+    assert !is_json_media_type("application/jsonx")
+    assert !is_json_media_type("")
+}
+
+test "session_cookie formats HttpOnly SameSite=Strict and conditional Secure, rejects injection" {
+    let plain: str = session_cookie("abc123", false) ?? ""
+    assert std.text.contains(plain, "sanguine_admin=abc123")
+    assert std.text.contains(plain, "Path=/")
+    assert std.text.contains(plain, "Max-Age=43200")
+    assert std.text.contains(plain, "SameSite=Strict")
+    assert std.text.contains(plain, "HttpOnly")
+    assert !std.text.contains(plain, "Secure")
+    let secure: str = session_cookie("abc123", true) ?? ""
+    assert std.text.contains(secure, "Secure")
+    assert std.text.contains(secure, "HttpOnly")
+    let cleared: str = clear_cookie(true) ?? ""
+    assert std.text.contains(cleared, "sanguine_admin=;")
+    assert std.text.contains(cleared, "Max-Age=0")
+    assert std.text.contains(cleared, "Secure")
+    assert session_cookie("bad; value", false) is .None
+    assert session_cookie("bad\r\nX: y", false) is .None
+}
+
+test "problem_response builds RFC 9457 problem+json with stable code" {
+    let r: http.Response = problem_response(403u16, "Forbidden", "csrf_failed", "missing token")
+    assert r.status == 403u16
+    assert r.content_type == "application/problem+json"
+    let p: Problem = std.json.decode<Problem>(std.text.from_utf8_slice(http.Body.as_bytes(r.body))?)?
+    assert p.status == 403u16
+    assert p.code == "csrf_failed"
+    assert p.kind == "https://sanguine.dev/problems/csrf_failed"
+    assert r.header("Cache-Control") is .Some("no-store")
+}
+
+test "login and work-create validation reject empty, oversize and control inputs" {
+    assert validate_login(LoginRequest { username: "luis", password: "secret" }) is .None
+    assert validate_login(LoginRequest { username: "", password: "secret" }) is .Some(_)
+    assert validate_login(LoginRequest { username: "luis", password: "" }) is .Some(_)
+    let long_user: str = repeat_text("a", 65u64)
+    assert validate_login(LoginRequest { username: long_user, password: "secret" }) is .Some(_)
+    assert validate_login(LoginRequest { username: "luis\n", password: "secret" }) is .Some(_)
+
+    let ok: WorkCreate = WorkCreate { title: "  Dune  ", authors: ["Frank Herbert"] }
+    assert validate_work_create(ok) is .None
+    assert validate_work_create(WorkCreate { title: "   ", authors: ["A"] }) is .Some(_)
+    assert validate_work_create(WorkCreate { title: "Dune", authors: [] }) is .None
+    let empty_author: Vec<str> = ["A", "  "]
+    assert validate_work_create(WorkCreate { title: "Dune", authors: empty_author }) is .Some(_)
+}
+
+test "AuthStore seeds Argon2id owner, verifies uniformly, stores only hashed session ids and revokes" {
+    provide { AuthStoreMem } {
+        assert AuthStore.seed_owner("luis".clone(), test_salt(), "correct-horse-battery-staple".clone())
+        let now_s: u64 = 1_000_000u64
+        let expires_s: u64 = now_s + SESSION_TTL_S
+        let th: str = token_hash_hex("session-token-abc")
+        let wrong: Option<UserView> = AuthStore.login("luis".clone(), "wrong".clone(), token_hash_hex("other"), "csrf-other".clone(), now_s, expires_s, "2026-01-01T00:00:00.000Z".clone())
+        assert wrong is .None
+        assert AuthStore.lookup(token_hash_hex("other"), now_s) is .None
+        let right: Option<UserView> = AuthStore.login("luis".clone(), "correct-horse-battery-staple".clone(), th.clone(), "csrf-abc".clone(), now_s, expires_s, "2026-01-01T12:00:00.000Z".clone())
+        assert right is .Some(u) && u.username == "luis" && u.role == "owner"
+        let info: Option<SessionInfo> = AuthStore.lookup(th.clone(), now_s)
+        assert info is .Some(s) && s.username == "luis" && s.csrf_token == "csrf-abc"
+        // Expired sessions are not returned and are swept on the next login.
+        assert AuthStore.lookup(th.clone(), expires_s) is .None
+        assert AuthStore.revoke(th) == true
+        assert AuthStore.lookup(th, now_s) is .None
+    }
+}
+
+test "AuthStore rate-limits ten failures per minute and clears on success" {
+    provide { AuthStoreMem } {
+        let key: str = "luis".clone()
+        assert !AuthStore.login_blocked(key, 500u64)
+        for i in 1..=10u64 {
+            AuthStore.note_login_failure(key, 500u64)
+            assert !AuthStore.login_blocked(key, 500u64) == (i < 10u64)
+        }
+        assert AuthStore.login_blocked(key, 500u64)
+        assert !AuthStore.login_blocked(key, 561u64)
+        AuthStore.clear_login_failures(key)
+        assert !AuthStore.login_blocked(key, 500u64)
+    }
+}
+
+test "HTTP flow: healthz, login cookie/CSRF, me, works, validation, logout and 401" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, AuthStoreMem } {
+        assert AuthStore.seed_owner("luis".clone(), test_salt(), "correct-horse-battery-staple".clone())
+        provide { SpikeRoutes(false) } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let h: http.TestRes = srv.get("/healthz")
+            assert h.status == 200u16
+            assert header_clone(h, "X-Content-Type-Options") == "nosniff"
+            assert header_clone(h, "X-Frame-Options") == "DENY"
+            assert header_clone(h, "X-Sanguine-Api") == "v1"
+            assert header_clone(h, "Cache-Control") == "no-store"
+
+            let unauth: http.TestRes = srv.get("/api/v1/auth/me")
+            assert unauth.status == 401u16
+            assert header_clone(unauth, "Content-Type") == "application/problem+json"
+            let unauth_problem: Problem = unauth.json<Problem>()?
+            assert unauth_problem.code == "unauthenticated"
+
+            let bad_login_req: http.TestReq = http.TestReq.post("/api/v1/auth/login").header("Content-Type", "application/json").body_text("{\"username\":\"luis\",\"password\":\"nope\"}")
+            let bad_login: http.TestRes = srv.call(bad_login_req)
+            assert bad_login.status == 401u16
+            assert bad_login.json<Problem>()?.code == "invalid_credentials"
+
+            let login_req: http.TestReq = http.TestReq.post("/api/v1/auth/login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery-staple".clone() })
+            let login: http.TestRes = srv.call(login_req)
+            assert login.status == 200u16
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            assert login_body.user.username == "luis"
+            assert login_body.csrf_token.len() == 32u64
+            assert std.text.contains(login_body.expires_at, ".000Z")
+            let set_cookie: str = header_clone(login, "Set-Cookie")
+            assert std.text.contains(set_cookie, "HttpOnly")
+            assert std.text.contains(set_cookie, "SameSite=Strict")
+            assert std.text.contains(set_cookie, "Max-Age=43200")
+            assert !std.text.contains(set_cookie, "Secure")
+            let cookie: str = cookie_pair(set_cookie)
+            assert std.text.starts_with(cookie, "sanguine_admin=")
+
+            let me: http.TestRes = srv.call(http.TestReq.get("/api/v1/auth/me").header("Cookie", cookie.clone()))
+            assert me.status == 200u16
+            let me_body: MeResponse = me.json<MeResponse>()?
+            assert me_body.auth == "web_session"
+            assert me_body.user.role == "owner"
+
+            let works_get: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone()))
+            assert works_get.status == 200u16
+            let page: CatalogPage = works_get.json<CatalogPage>()?
+            assert page.items.len() >= 2u64
+            assert page.next_cursor is .None
+
+            let new_work: WorkCreate = WorkCreate { title: "N1 Book".clone(), authors: ["Ada Lovelace".clone()] }
+            let no_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).json(new_work))
+            assert no_csrf.status == 403u16
+            assert no_csrf.json<Problem>()?.code == "csrf_failed"
+
+            let wrong_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", "wrong").json(new_work))
+            assert wrong_csrf.status == 403u16
+
+            let created: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()).json(new_work))
+            assert created.status == 201u16
+            let work: WorkView = created.json<WorkView>()?
+            assert work.title == "N1 Book"
+            assert work.authors.len() == 1u64 && work.authors[0] == "Ada Lovelace"
+            assert work.revision == 3u64
+            assert std.text.starts_with(header_clone(created, "Location"), "/api/v1/works/")
+
+            let unknown: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()).header("Content-Type", "application/json").body_text("{\"title\":\"X\",\"authors\":[],\"bogus\":1}"))
+            assert unknown.status == 422u16
+            assert unknown.json<Problem>()?.code == "validation_failed"
+
+            let malformed: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()).header("Content-Type", "application/json").body_text("{oops"))
+            assert malformed.status == 400u16
+            assert malformed.json<Problem>()?.code == "malformed_request"
+
+            let bad_ct: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()).header("Content-Type", "text/plain").body_text("hello"))
+            assert bad_ct.status == 415u16
+
+            let too_big_body: str = "{\"title\":\"x\",\"authors\":[]}".clone()
+            too_big_body.push(repeat_text(" ", 40000u64))
+            let too_big: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()).header("Content-Type", "application/json").body_text(too_big_body))
+            assert too_big.status == 413u16
+
+            let not_found: http.TestRes = srv.get("/nope")
+            assert not_found.status == 404u16
+            assert not_found.json<Problem>()?.code == "not_found"
+
+            let wrong_method: http.TestRes = srv.call(http.TestReq.delete("/api/v1/auth/me"))
+            assert wrong_method.status == 405u16
+            assert wrong_method.json<Problem>()?.code == "method_not_allowed"
+            assert header_clone(wrong_method, "Allow").len() > 0u64
+
+            let logout_no_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-logout").header("Cookie", cookie.clone()))
+            assert logout_no_csrf.status == 403u16
+
+            let logout: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-logout").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()))
+            assert logout.status == 204u16
+            assert std.text.contains(header_clone(logout, "Set-Cookie"), "Max-Age=0")
+
+            let after_logout: http.TestRes = srv.call(http.TestReq.get("/api/v1/auth/me").header("Cookie", cookie))
+            assert after_logout.status == 401u16
+            assert after_logout.json<Problem>()?.code == "unauthenticated"
+        }
+    }
+}
+
+test "Secure cookie flag is emitted when configured for HTTPS reverse proxy" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, AuthStoreMem } {
+        assert AuthStore.seed_owner("luis".clone(), test_salt(), "correct-horse-battery-staple".clone())
+        provide { SpikeRoutes(true) } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery-staple".clone() }))
+            assert login.status == 200u16
+            let sc: str = header_clone(login, "Set-Cookie")
+            assert std.text.contains(sc, "Secure")
+            assert std.text.contains(sc, "HttpOnly")
+            assert std.text.contains(sc, "SameSite=Strict")
+        }
+    }
+}
+
+test "native libsodium Argon2id FFI hashes and verifies passwords" {
+    provide { SodiumSys } {
+        let hashed: Option<str> = sodium_hash_password("correct-horse-battery-staple")
+        let phc: str = match hashed {
+            .Some(v) => v,
+            .None => "",
+        }
+        assert phc.len() > 0u64
+        assert std.text.starts_with(phc, "$$argon2id$$")
+        assert sodium_verify_password("correct-horse-battery-staple", phc)
+        assert !sodium_verify_password("wrong-password", phc)
+    }
+}

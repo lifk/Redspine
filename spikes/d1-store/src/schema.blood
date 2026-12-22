@@ -1,0 +1,453 @@
+/// Embedded forward-only schema migrations for the Sanguine D1 store spike.
+///
+/// All types avoid unsupported bsqlite SQL: no recursive CTE, RIGHT/FULL/NATURAL joins,
+/// GLOB/REGEXP/MATCH, extra virtual tables, correlated subqueries or virtual columns.
+/// Timestamps are INTEGER Unix milliseconds supplied by the caller (never CURRENT_TIMESTAMP).
+namespace spike_store
+
+pub const SCHEMA_VERSION: i64 = 6i64
+
+/// Migration 1: accounts, catalog hierarchy, identifiers, contributors, series.
+priv fn mig_1_up() -> str {
+    """
+CREATE TABLE users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'member' CHECK(role IN ('admin', 'member')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+
+CREATE TABLE devices (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    last_seen_at INTEGER,
+    revoked_at INTEGER,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_devices_user ON devices(user_id);
+
+CREATE TABLE contributors (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    sort_name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'person' CHECK(kind IN ('person', 'organization', 'unknown')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+
+CREATE TABLE series (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    sort_name TEXT NOT NULL,
+    description TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+
+CREATE TABLE works (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    sort_title TEXT NOT NULL,
+    subtitle TEXT,
+    original_title TEXT,
+    original_language TEXT,
+    first_published TEXT,
+    description TEXT,
+    extra TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(extra)),
+    merged_into_id TEXT REFERENCES works(id),
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+
+CREATE TABLE editions (
+    id TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE RESTRICT,
+    title TEXT,
+    subtitle TEXT,
+    publisher TEXT,
+    imprint TEXT,
+    publication_date TEXT,
+    language TEXT,
+    binding TEXT NOT NULL DEFAULT 'unknown' CHECK(binding IN ('hardcover', 'paperback', 'mass_market', 'board_book', 'ebook', 'audiobook', 'other', 'unknown')),
+    edition_statement TEXT,
+    page_count INTEGER CHECK(page_count IS NULL OR page_count > 0),
+    duration_seconds INTEGER,
+    cover_image_id TEXT,
+    extra TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(extra)),
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+CREATE INDEX idx_editions_work ON editions(work_id);
+
+CREATE TABLE copies (
+    id TEXT PRIMARY KEY,
+    edition_id TEXT NOT NULL REFERENCES editions(id) ON DELETE RESTRICT,
+    kind TEXT NOT NULL CHECK(kind IN ('physical', 'digital')),
+    acquired_at TEXT,
+    acquisition_source TEXT NOT NULL DEFAULT 'unknown' CHECK(acquisition_source IN ('purchase', 'gift', 'inherited', 'review_copy', 'upload', 'irc', 'import_calibre', 'import_scan', 'other', 'unknown')),
+    ownership_status TEXT NOT NULL DEFAULT 'owned' CHECK(ownership_status IN ('owned', 'lent', 'borrowed', 'sold', 'lost')),
+    price_minor INTEGER,
+    currency TEXT CHECK(currency IS NULL OR length(currency) = 3),
+    condition TEXT NOT NULL DEFAULT 'unknown' CHECK(condition IN ('new', 'like_new', 'very_good', 'good', 'fair', 'poor', 'unknown')),
+    location TEXT,
+    lent_to TEXT,
+    lent_at TEXT,
+    notes TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+CREATE INDEX idx_copies_edition ON copies(edition_id);
+CREATE INDEX idx_copies_kind ON copies(kind, deleted_at);
+
+CREATE TABLE assets (
+    id TEXT PRIMARY KEY,
+    copy_id TEXT NOT NULL REFERENCES copies(id) ON DELETE CASCADE,
+    sha256 TEXT NOT NULL UNIQUE CHECK(length(sha256) = 64),
+    byte_size INTEGER NOT NULL CHECK(byte_size >= 0),
+    format TEXT NOT NULL CHECK(format IN ('epub', 'pdf', 'cbz', 'cbr', 'mobi', 'azw3', 'txt', 'other')),
+    media_type TEXT NOT NULL,
+    original_filename TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'staged' CHECK(state IN ('staged', 'ready', 'quarantined', 'missing')),
+    coord_space TEXT CHECK(coord_space IS NULL OR coord_space IN ('fixed_pages', 'epub_text')),
+    coord_total INTEGER CHECK(coord_total IS NULL OR coord_total >= 0),
+    coord_version TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+CREATE INDEX idx_assets_copy ON assets(copy_id);
+
+CREATE TABLE identifiers (
+    id TEXT PRIMARY KEY,
+    entity_type TEXT NOT NULL CHECK(entity_type IN ('work', 'edition', 'copy', 'contributor', 'series')),
+    entity_id TEXT NOT NULL,
+    scheme TEXT NOT NULL,
+    value TEXT NOT NULL,
+    normalized TEXT NOT NULL,
+    source TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(entity_type, entity_id, scheme, normalized)
+);
+CREATE INDEX idx_identifiers_lookup ON identifiers(scheme, normalized);
+
+CREATE TABLE contributions (
+    id TEXT PRIMARY KEY,
+    contributor_id TEXT NOT NULL REFERENCES contributors(id) ON DELETE RESTRICT,
+    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    edition_id TEXT REFERENCES editions(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK(role IN ('author', 'co_author', 'translator', 'editor', 'illustrator', 'narrator', 'adapter', 'introduction', 'afterword', 'other')),
+    position INTEGER NOT NULL DEFAULT 0,
+    credited_as TEXT,
+    created_at INTEGER NOT NULL,
+    UNIQUE(contributor_id, work_id, edition_id, role, position)
+);
+CREATE INDEX idx_contributions_work ON contributions(work_id, role, position);
+
+CREATE TABLE work_series (
+    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    series_id TEXT NOT NULL REFERENCES series(id) ON DELETE CASCADE,
+    position REAL,
+    position_label TEXT,
+    is_primary INTEGER NOT NULL DEFAULT 0 CHECK(is_primary IN (0, 1)),
+    PRIMARY KEY(work_id, series_id)
+);
+"""
+}
+
+/// Migration 2: genres, tags, denormalized search source table.
+priv fn mig_2_up() -> str {
+    """
+CREATE TABLE genres (
+    id TEXT PRIMARY KEY,
+    parent_id TEXT REFERENCES genres(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    description TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+CREATE UNIQUE INDEX idx_genres_slug_root ON genres(slug) WHERE parent_id IS NULL;
+CREATE UNIQUE INDEX idx_genres_slug_child ON genres(parent_id, slug) WHERE parent_id IS NOT NULL;
+
+CREATE TABLE work_genre (
+    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    genre_id TEXT NOT NULL REFERENCES genres(id) ON DELETE CASCADE,
+    is_primary INTEGER NOT NULL DEFAULT 0 CHECK(is_primary IN (0, 1)),
+    source TEXT NOT NULL DEFAULT 'user' CHECK(source IN ('user', 'import')),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(work_id, genre_id)
+);
+CREATE UNIQUE INDEX idx_work_genre_primary ON work_genre(work_id) WHERE is_primary = 1;
+CREATE INDEX idx_work_genre_genre ON work_genre(genre_id);
+
+CREATE TABLE tags (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    normalized TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    created_by TEXT REFERENCES users(id)
+);
+
+CREATE TABLE work_tag (
+    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(work_id, tag_id)
+);
+CREATE INDEX idx_work_tag_tag ON work_tag(tag_id);
+
+CREATE TABLE work_search (
+    search_rowid INTEGER PRIMARY KEY,
+    work_id TEXT NOT NULL UNIQUE REFERENCES works(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    subtitle TEXT NOT NULL DEFAULT '',
+    authors TEXT NOT NULL DEFAULT '',
+    contributors TEXT NOT NULL DEFAULT '',
+    series TEXT NOT NULL DEFAULT '',
+    genres TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_work_search_updated ON work_search(updated_at);
+"""
+}
+
+/// Migration 3: external-content FTS5 index and its sync triggers.
+/// Kept in its own migration because sql.migrate's semicolon splitter is not
+/// CREATE TRIGGER ... BEGIN ...; END aware; our store runner executes this script
+/// through bsqlite's script parser inside a transaction.
+priv fn mig_3_up() -> str {
+    """
+CREATE VIRTUAL TABLE works_fts USING fts5(
+    title,
+    subtitle,
+    authors,
+    contributors,
+    series,
+    genres,
+    tags,
+    description,
+    content='work_search',
+    content_rowid='search_rowid',
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER work_search_ai AFTER INSERT ON work_search BEGIN
+    INSERT INTO works_fts(rowid, title, subtitle, authors, contributors, series, genres, tags, description)
+    VALUES (new.search_rowid, new.title, new.subtitle, new.authors, new.contributors, new.series, new.genres, new.tags, new.description);
+END;
+
+CREATE TRIGGER work_search_ad AFTER DELETE ON work_search BEGIN
+    INSERT INTO works_fts(works_fts, rowid, title, subtitle, authors, contributors, series, genres, tags, description)
+    VALUES ('delete', old.search_rowid, old.title, old.subtitle, old.authors, old.contributors, old.series, old.genres, old.tags, old.description);
+END;
+
+CREATE TRIGGER work_search_au AFTER UPDATE ON work_search BEGIN
+    INSERT INTO works_fts(works_fts, rowid, title, subtitle, authors, contributors, series, genres, tags, description)
+    VALUES ('delete', old.search_rowid, old.title, old.subtitle, old.authors, old.contributors, old.series, old.genres, old.tags, old.description);
+    INSERT INTO works_fts(rowid, title, subtitle, authors, contributors, series, genres, tags, description)
+    VALUES (new.search_rowid, new.title, new.subtitle, new.authors, new.contributors, new.series, new.genres, new.tags, new.description);
+END;
+"""
+}
+
+/// Migration 4: durable job queue skeleton.
+priv fn mig_4_up() -> str {
+    """
+CREATE TABLE jobs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN ('queued', 'running', 'succeeded', 'failed', 'canceled', 'waiting_retry')),
+    payload TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(payload)),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3 CHECK(max_attempts > 0),
+    run_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    last_error TEXT,
+    dedupe_key TEXT,
+    progress TEXT CHECK(progress IS NULL OR json_valid(progress)),
+    lease_until INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX idx_jobs_dedupe ON jobs(dedupe_key) WHERE dedupe_key IS NOT NULL;
+CREATE INDEX idx_jobs_claim ON jobs(state, run_at, priority);
+"""
+}
+
+/// Migration 5: sync ops log, processed-op dedupe and snapshot skeleton.
+priv fn mig_5_up() -> str {
+    """
+CREATE TABLE user_sync_counter (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    next_seq INTEGER NOT NULL DEFAULT 1 CHECK(next_seq >= 1)
+);
+
+CREATE TABLE sync_op (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    op_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    asset_id TEXT,
+    collection_id TEXT,
+    annotation_id TEXT,
+    session_id TEXT,
+    hlc TEXT NOT NULL,
+    base_seq INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+    server_received_at INTEGER NOT NULL,
+    PRIMARY KEY(user_id, seq),
+    UNIQUE(user_id, op_id)
+);
+CREATE INDEX idx_sync_op_type ON sync_op(user_id, type, seq);
+
+CREATE TABLE processed_op (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    op_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    result_json TEXT NOT NULL CHECK(json_valid(result_json)),
+    seq INTEGER,
+    accepted_at INTEGER NOT NULL,
+    PRIMARY KEY(user_id, op_id)
+);
+
+CREATE TABLE sync_snapshot (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    snapshot_seq INTEGER NOT NULL,
+    catalog_seq INTEGER NOT NULL,
+    min_retained_seq INTEGER NOT NULL DEFAULT 1,
+    state_json TEXT NOT NULL CHECK(json_valid(state_json)),
+    daily_stats_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(daily_stats_json)),
+    log_epoch TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+"""
+}
+
+/// Migration 6: personal reading state, evidence/masks, annotations, derived progress.
+priv fn mig_6_up() -> str {
+    """
+CREATE TABLE reading_position (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    locator TEXT NOT NULL CHECK(json_valid(locator)),
+    reason TEXT NOT NULL CHECK(reason IN ('open', 'page_turn', 'jump', 'manual', 'import')),
+    hlc TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    PRIMARY KEY(user_id, asset_id, device_id)
+);
+
+CREATE TABLE read_evidence (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    start INTEGER NOT NULL CHECK(start >= 0),
+    "end" INTEGER NOT NULL CHECK("end" > start),
+    source TEXT NOT NULL CHECK(source IN ('page_view', 'manual', 'import')),
+    hlc TEXT NOT NULL,
+    device_id TEXT NOT NULL REFERENCES devices(id),
+    op_id TEXT NOT NULL,
+    session_id TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_read_evidence_asset ON read_evidence(user_id, asset_id, start);
+
+CREATE TABLE read_mask (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    start INTEGER NOT NULL CHECK(start >= 0),
+    "end" INTEGER NOT NULL CHECK("end" > start),
+    kind TEXT NOT NULL CHECK(kind IN ('unread', 'reset')),
+    hlc TEXT NOT NULL,
+    device_id TEXT NOT NULL REFERENCES devices(id),
+    op_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_read_mask_asset ON read_mask(user_id, asset_id, start);
+
+CREATE TABLE annotation (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('highlight', 'note', 'bookmark')),
+    anchor TEXT NOT NULL CHECK(json_valid(anchor)),
+    range_start INTEGER,
+    range_end INTEGER,
+    quote TEXT,
+    note TEXT,
+    style TEXT CHECK(style IS NULL OR style IN ('yellow', 'green', 'blue', 'pink', 'purple')),
+    chapter_title TEXT,
+    field_hlc TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(field_hlc)),
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0, 1)),
+    deleted_hlc TEXT,
+    base_seq INTEGER NOT NULL DEFAULT 0,
+    conflict_of TEXT REFERENCES annotation(id),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    CHECK(range_start IS NULL OR range_end IS NULL OR range_start < range_end)
+);
+CREATE INDEX idx_annotation_asset ON annotation(user_id, asset_id, deleted);
+
+CREATE TABLE reading_state (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    work_id TEXT NOT NULL REFERENCES works(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'unread' CHECK(status IN ('unread', 'reading', 'paused', 'finished', 'dnf')),
+    rating INTEGER CHECK(rating IS NULL OR (rating BETWEEN 1 AND 5)),
+    notes TEXT,
+    started_at INTEGER,
+    finished_at INTEGER,
+    physical_page INTEGER CHECK(physical_page IS NULL OR physical_page > 0),
+    field_hlc TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(field_hlc)),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(user_id, work_id)
+);
+
+CREATE TABLE asset_progress (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    covered_units INTEGER NOT NULL DEFAULT 0 CHECK(covered_units >= 0),
+    contiguous_frontier_end INTEGER NOT NULL DEFAULT 0 CHECK(contiguous_frontier_end >= 0),
+    furthest_read_end INTEGER NOT NULL DEFAULT 0 CHECK(furthest_read_end >= 0),
+    max_visited_end INTEGER NOT NULL DEFAULT 0 CHECK(max_visited_end >= 0),
+    suggested_finish INTEGER NOT NULL DEFAULT 0 CHECK(suggested_finish IN (0, 1)),
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(user_id, asset_id)
+);
+"""
+}
+
+/// Ordered list of forward-only schema migrations applied by `store.apply_migrations`.
+pub fn migrations() -> Vec<sql.Migration> {
+    let out: Vec<sql.Migration> = Vec.with_capacity<sql.Migration>(6u64)
+    out.push(sql.Migration { version: 1i64, name: "catalog_core", up: mig_1_up() })
+    out.push(sql.Migration { version: 2i64, name: "classification_search", up: mig_2_up() })
+    out.push(sql.Migration { version: 3i64, name: "fts5_and_triggers", up: mig_3_up() })
+    out.push(sql.Migration { version: 4i64, name: "jobs", up: mig_4_up() })
+    out.push(sql.Migration { version: 5i64, name: "sync_skeleton", up: mig_5_up() })
+    out.push(sql.Migration { version: 6i64, name: "reading_personal", up: mig_6_up() })
+    out
+}

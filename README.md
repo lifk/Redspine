@@ -108,21 +108,23 @@ More detail in [product doc §8](docs/design/01-product.md#8-open-product-questi
 
 ## Status and next steps
 
-- **Done:** design docs 01–08, research notes 01–07, ADR log, gap register v0, design repo under `/home/luis/Projects/sanguine` (Blood-first pivot applied).
-- **Not started:** application code, Blood workspace, CI, spikes.
-- **Next (M0 → M1 spikes, parallel after M0):**
-  - **M0:** pin Blood v0.0.19, lock the gap register and FFI boundary, record remaining product choices.
-  - **M1 — run S4 first:** build/install a minimal Blood `pkg/ui/android` APK with the C23 host and scope platform bridges; then **S1** Blood-native EPUB renderer + tracking, **S2** selection/highlights, **S3** PDF rasterization bake-off, **S5** Blood Web admin host, **D1** bsqlite schema/FTS5/WAL/ACID/perf, **N1** pkg/http + native KDF/TLS slice behind Caddy; **A1** mock IRC/DCC helper if time allows.
-  - **M2/M3:** Blood server foundation, then the Blood Android app, sync, Web admin and reader; S4/S1/S3/S5 go/no-go decisions come before M3.
+- **Done:** design docs 01–08, research notes 01–07, ADR log, gap register v0; **all eight M1 spikes implemented in parallel and combined** in a root Blood workspace (`workspace.blood`, 18 pinned deps) with a headless integration package.
+- **M1 result (verified):** `bash spikes/run-all.sh` → **PASS=20, FAIL=0, SKIP=1** (only SKIP: Android runtime, no device/emulator attached); combined scenario prints `INTEGRATION_OK`. Full evidence: [spikes/REPORT.md](spikes/REPORT.md) and [docs/measurements/M1-spikes.md](docs/measurements/M1-spikes.md).
+  - Headlines: N1 HTTP/auth 9 tests + 28 live checks, ~18k req/s sequential at ~7.3 MB RSS; D1 5k works/10k copies seeded in 3.75 s, search p95 22.4 ms (target ≤50 ms); S4 signed 1.02 MB arm64 NativeActivity APK with no DEX (runtime untested); S5 Blood wasm admin ran login→catalog→sign-out in headless Firefox + fallback smoke; S3 PDFium FFI rendered real PDFs (595×842 RGBA, ~0.32 ms warm); S1+S2 31 tests (704-code-point EPUB, jump-to-end zero evidence, reflow/selection goldens); S6 21 tests with 8-seed × 5-device convergence; A1 23 tests + mock IRC/DCC E2E.
+- **Not yet done / blocked:** Android on-device runtime + platform bridges (IME/a11y/Keystore/SAF/share/camera), WebGPU/headed browser + real API wiring for the wasm admin, live TLS proxy/egress FFI, D1+N1+S6 product wiring, reader `pkg/ui` shaping/fonts/NFC/CSS/corpus, PDF on Android, live IRC.
+- **Next:** M2 — wire bsqlite store + `pkg/http` + sync engine into the Blood server, move libsodium KDF into login, add native TLS egress, serve the Blood Web bundle at `/admin`; attach an Android device and close the S4 runtime/host-bridge gaps; connect S1/S2 to the Android reader UI; then M3/M4.
 
 ### Repository layout (current)
 
 ```text
 sanguine/
 ├── README.md
+├── workspace.blood / package.lock     root Blood workspace (7 product spikes + integration, 18 pinned deps)
+├── spikes/                           S1+S2, S3, S4, S5, D1, N1, A1, S6 + integration + run-all.sh + REPORT.md
 └── docs/
     ├── decisions.md
     ├── gap-register.md
+    ├── measurements/                  M1-spikes.md, per-spike links
     ├── design/      01-product … 08-roadmap
     └── research/    01-library-managers … 07-blood-v0.0.19-release
 ```

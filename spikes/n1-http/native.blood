@@ -1,0 +1,46 @@
+/// Optional native KDF boundary sketch: libsodium Argon2id (crypto_pwhash_str /
+/// crypto_pwhash_str_verify) through Blood FFI.
+///
+/// This proves the ABI boundary only. Production Sanguine auth must route the KDF through the
+/// first-party packages/ffi wrapper with pinned libsodium version + ADR-015 review (gap G-KDF);
+/// the default server path in this spike still exercises std.crypto.Argon2.
+namespace spike_http;
+
+pub shareable extern service SodiumSys {
+    pub fn init() -> i32 = "sodium_init";
+    pub fn pwhash_str(@ptr mut out: [u8], passwd: std.ffi.CStr, passwd_len: u64, opslimit: u64, memlimit: u64) -> i32 = "crypto_pwhash_str";
+    pub fn pwhash_str_verify(hashed: std.ffi.CStr, passwd: std.ffi.CStr, passwd_len: u64) -> i32 = "crypto_pwhash_str_verify";
+}
+
+/// libsodium's interactive Argon2id cost (opslimit 2, memlimit 64 MiB) for comparison with the
+/// Blood std.crypto layer's lighter dev/test parameters.
+pub fn sodium_hash_password(password: str) -> Option<str> needs { SodiumSys } {
+    if SodiumSys.init() < 0i32 { return Option.None }
+    provide { std.mem.Arena } {
+        try {
+            let passwd: std.ffi.CStr = std.ffi.CStr.from_str(password)?
+            let out: [u8; 128] = [0u8; 128]
+            let rc: i32 = SodiumSys.pwhash_str(mut out, passwd, password.len(), 2u64, 67_108_864u64)
+            if rc != 0i32 { return Option.None }
+            let nul: u64 = std.bytes.find_byte(out, 0u64, 128u64, 0u8)
+            if nul == 0u64 || nul >= 128u64 { return Option.None }
+            Option.Some(std.text.from_utf8_slice(out[0..nul])?.clone())
+        } catch {
+            std.Malformed { .. } => Option.None,
+        }
+    }
+}
+
+/// Verifies a password against a libsodium Argon2id PHC string.
+pub fn sodium_verify_password(password: str, hashed: str) -> bool needs { SodiumSys } {
+    if SodiumSys.init() < 0i32 { return false }
+    provide { std.mem.Arena } {
+        try {
+            let hashed_c: std.ffi.CStr = std.ffi.CStr.from_str(hashed)?
+            let passwd_c: std.ffi.CStr = std.ffi.CStr.from_str(password)?
+            SodiumSys.pwhash_str_verify(hashed_c, passwd_c, password.len()) == 0i32
+        } catch {
+            std.Malformed { .. } => false,
+        }
+    }
+}

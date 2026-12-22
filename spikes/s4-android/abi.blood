@@ -1,0 +1,124 @@
+/// C ABI exports implementing pkg/ui/android/AndroidApp.h, plus the
+/// ANativeActivity_onCreate bridge into the C23 host shell.
+namespace spike_android
+
+struct SpikeHost {
+    surface: ui.android.Surface<spike_core.Msg>
+    state: spike_core.SpikeState
+}
+
+/// Native entry defined in host/bridge.c (which calls the renamed host shell
+/// blood_spike_native_activity_on_create compiled from native_activity.c).
+pub extern service AndroidActivityEntry {
+    fn on_create(activity: u64, saved_state: u64, saved_state_size: u64) = "blood_spike_activity_entry"
+}
+
+/// Public NativeActivity symbol; the Blood cdylib version script keeps only
+/// @export symbols and the Blood runtime hooks global.
+@export("ANativeActivity_onCreate")
+pub fn native_activity_on_create(activity: u64, saved_state: u64, saved_state_size: u64) needs { AndroidActivityEntry } {
+    AndroidActivityEntry.on_create(activity, saved_state, saved_state_size)
+}
+
+priv fn first_scalar(text: [u8]) -> i32 {
+    if text.len == 0u64 { return 0i32 }
+    let b0 = text[0]
+    if b0 < 0x80u8 { return b0.to_u32().to_i32() }
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 && text.len >= 2u64 {
+        let b1 = text[1]
+        if (b1 & 0xC0u8) != 0x80u8 { return 0i32 }
+        return (((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()).to_i32()
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 && text.len >= 3u64 {
+        let b1 = text[1]
+        let b2 = text[2]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return 0i32 }
+        if b0 == 0xE0u8 && b1 < 0xA0u8 { return 0i32 }
+        if b0 == 0xEDu8 && b1 >= 0xA0u8 { return 0i32 }
+        return (((b0 & 0x0Fu8).to_u32() << 12u32) | ((b1 & 0x3Fu8).to_u32() << 6u32) | (b2 & 0x3Fu8).to_u32()).to_i32()
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 && text.len >= 4u64 {
+        let b1 = text[1]
+        let b2 = text[2]
+        let b3 = text[3]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 { return 0i32 }
+        if b0 == 0xF0u8 && b1 < 0x90u8 { return 0i32 }
+        if b0 == 0xF4u8 && b1 >= 0x90u8 { return 0i32 }
+        return (((b0 & 0x07u8).to_u32() << 18u32) | ((b1 & 0x3Fu8).to_u32() << 12u32) | ((b2 & 0x3Fu8).to_u32() << 6u32) | (b3 & 0x3Fu8).to_u32()).to_i32()
+    }
+    0i32
+}
+
+@export("blood_android_open")
+pub fn android_open(snapshot: [u8]) -> u64 {
+    let state = if snapshot.len > 0u64 { spike_core.decode_snapshot(snapshot) } else { spike_core.SpikeState {} }
+    let surface = ui.android.Surface.new<spike_core.Msg>(256u64, ui.tokens.Theme.Dark)
+    let host = SpikeHost { surface, state }
+    match std.hot.try_box_new<SpikeHost>(move host) {
+        .Ok(handle) => handle
+        .Err(unboxed) => {
+            let _ = move unboxed
+            0u64
+        }
+    }
+}
+
+@export("blood_android_close")
+pub fn android_close(handle: u64) -> bool {
+    if handle == 0u64 { return false }
+    match std.hot.try_box_take<SpikeHost>(handle) {
+        .Some(host) => {
+            let _ = host
+            true
+        }
+        .None => false
+    }
+}
+
+@export("blood_android_event")
+pub fn android_event(
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    now_ns: u64,
+    reduce_motion: bool,
+    text: [u8],
+) -> u32 {
+    let scalar = if kind == ui.engine.EV_TEXT && b <= 0 && text.len > 0u64 { first_scalar(text) } else { b }
+    let ev = ui.engine.HostEvent { kind, mods, a, b: scalar, t_ns: now_ns }
+    provide { ui.WindowHost } {
+        match std.hot.try_with_box_mut<SpikeHost, u32>(
+            handle,
+            |mut h: SpikeHost| -> u32 {
+                if reduce_motion { h.surface.inner.window.prefer(.Reduced) }
+                ui.android.route(mut h.surface.inner.window, mut h.state, ev)
+                h.surface.frame(h.state, handle)
+                let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
+                let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
+                h.surface.requests(editor_bytes, false)
+            },
+        ) {
+            .Some(req) => req
+            .None => 0u32
+        }
+    }
+}
+
+@export("blood_android_snapshot")
+pub fn android_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    if handle == 0u64 { return 0u64 }
+    let text = match std.hot.try_with_box<SpikeHost, str>(
+        handle,
+        |h: SpikeHost| -> str { spike_core.encode_snapshot(h.state) },
+    ) {
+        .Some(t) => t
+        .None => return 0u64
+    }
+    let need = text.len
+    if out.len == 0u64 { return need }
+    let n = std.num.min<u64>(out.len, need)
+    for i in 0..n { out[i] = text.byte(i) }
+    need
+}

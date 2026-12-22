@@ -1,0 +1,100 @@
+namespace spike_store
+
+priv fn seed_golden() needs { sql.Db } fails { sql.Error } {
+    let script: str = """
+INSERT INTO works (id, title, sort_title, created_at, updated_at) VALUES
+ ('w1', 'The Left Hand of Darkness', 'left hand of darkness', 1000, 1000),
+ ('w2', 'A Wizard of Earthsea', 'a wizard of earthsea', 1000, 1000),
+ ('w3', 'The Dispossessed', 'the dispossessed', 1000, 1000),
+ ('w4', 'Darkness at Noon', 'darkness at noon', 1000, 1000),
+ ('w5', 'Hand of Darkness', 'hand of darkness', 1000, 1000),
+ ('w6', 'Darkness Visible', 'darkness visible', 1000, 1000),
+ ('w7', 'The Darkness That Comes Before', 'the darkness that comes before', 1000, 1000),
+ ('w8', 'The Language of the Night', 'the language of the night', 1000, 1000);
+
+INSERT INTO work_search (search_rowid, work_id, title, subtitle, authors, contributors, series, genres, tags, description, updated_at) VALUES
+ (1, 'w1', 'The Left Hand of Darkness', '', 'Ursula K. Le Guin', '', 'Hainish Cycle', 'Science Fiction', 'classic', 'A lone envoy on a cold world darkness and hand imagery', 1000),
+ (2, 'w2', 'A Wizard of Earthsea', '', 'Ursula K. Le Guin', '', 'Earthsea', 'Fantasy', 'classic', 'A young mage and a shadow', 1000),
+ (3, 'w3', 'The Dispossessed', '', 'Ursula K. Le Guin', '', 'Hainish Cycle', 'Science Fiction', 'utopia', 'An ambiguous utopia in the hainish universe', 1000),
+ (4, 'w4', 'Darkness at Noon', '', 'Arthur Koestler', '', '', 'Fiction', 'political', 'A prisoner in darkness', 1000),
+ (5, 'w5', 'Hand of Darkness', '', 'Some Author', '', '', 'Fantasy', '', 'darkness hand', 1000),
+ (6, 'w6', 'Darkness Visible', '', 'William Styron', '', '', 'Memoir', '', 'a memoir of depression', 1000),
+ (7, 'w7', 'The Darkness That Comes Before', '', 'R. Scott Bakker', '', 'The Prince of Nothing', 'Fantasy', 'grimdark', 'darkness approaches', 1000),
+ (8, 'w8', 'The Language of the Night', '', 'Ursula K. Le Guin', '', '', 'Essays', '', 'essays on fantasy and science fiction', 1000);
+"""
+    sql.exec_script(script)?
+}
+
+priv fn hit_ids(hits: [SearchHit]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(hits.len())
+    for i: u64 in 0u64..hits.len() {
+        out.push(hits[i].work_id.clone())
+    }
+    out
+}
+
+priv fn ids_equal(got: [str], want: [str]) -> bool {
+    if got.len() != want.len() { return false }
+    for i: u64 in 0u64..got.len() {
+        if got[i] != want[i] { return false }
+    }
+    true
+}
+
+test "ranking golden fixture: field weights, boosts, and deterministic tie-breaks" {
+    provide { sql.sqlite.Memory } {
+        configure_store()?
+        assert apply_migrations(migrations())? == 6u64
+        seed_golden()?
+        let stats = compute_corpus_stats()?
+        assert stats.doc_count == 8u64
+        let cfg = RankConfig.default()
+
+        let d = search_works("darkness", stats, cfg)?
+        assert ids_equal(hit_ids(d.view_of()), ["w6", "w5", "w4", "w7", "w1"])
+        assert d[0].score > d[1].score
+        assert d[1].score > d[2].score
+        assert d[2].score > d[3].score
+        assert d[3].score > d[4].score
+
+        let h = search_works("hainish", stats, cfg)?
+        assert ids_equal(hit_ids(h.view_of()), ["w3", "w1"])
+
+        let lg = search_works("le guin", stats, cfg)?
+        assert ids_equal(hit_ids(lg.view_of()), ["w1", "w2", "w3", "w8"])
+        assert lg[0].score == lg[1].score
+
+        let dh = search_works("darkness hand", stats, cfg)?
+        assert ids_equal(hit_ids(dh.view_of()), ["w5", "w1"])
+
+        let f = search_works("fantasy", stats, cfg)?
+        assert ids_equal(hit_ids(f.view_of()), ["w2", "w5", "w7", "w8"])
+
+        let e = search_works("earthsea", stats, cfg)?
+        assert ids_equal(hit_ids(e.view_of()), ["w2"])
+
+        let we = search_works("wizard earthsea", stats, cfg)?
+        assert ids_equal(hit_ids(we.view_of()), ["w2"])
+
+        let none = search_works("zzzz", stats, cfg)?
+        assert none.len() == 0u64
+    }
+}
+
+test "query tokenizer and MATCH builder sanitize FTS syntax" {
+    let terms = query_terms("  Le Guin, Ursula K. le  ")
+    assert terms.len() == 4u64
+    assert terms[0] == "le"
+    assert terms[1] == "guin"
+    assert terms[2] == "ursula"
+    assert terms[3] == "k"
+    let expr = match_expression(terms.view_of())
+    assert expr == "\"le\" \"guin\" \"ursula\" \"k\""
+    assert match_expression(query_terms("darkness OR hainish").view_of()) == "\"darkness\" \"or\" \"hainish\""
+    assert match_expression(query_terms("darkness\" hainish").view_of()) == "\"darkness\" \"hainish\""
+    assert query_terms("   ").len() == 0u64
+    let repeated = query_terms("darkness darkness darkness")
+    assert repeated.len() == 1u64
+    let empty_match = match_expression(query_terms("   ").view_of())
+    assert empty_match == ""
+}

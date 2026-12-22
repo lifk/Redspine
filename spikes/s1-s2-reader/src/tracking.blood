@@ -1,0 +1,430 @@
+/// Truthful reading-tracking controller (design doc 04 §3-§4).
+/// Pure Blood, headless: caller supplies time, active/visible state and laid-out canonical ranges.
+namespace spike_reader.tracking
+
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    Open
+    PageTurn
+    Jump
+    Toc
+    Search
+    Link
+    Footnote
+    Bookmark
+    Reflow
+    Restore
+    Manual
+    Import
+}
+
+@derive(Copy, Eq, Show)
+pub enum EvidenceSource {
+    PageView
+    Manual
+    Import
+}
+
+@derive(Copy, Eq, Show)
+pub enum MaskKind {
+    Unread
+    Reset
+}
+
+@derive(Copy, Eq, Show)
+pub struct Locator {
+    pub spine_index: u64
+    pub local_offset: u64
+    pub global_offset: u64
+}
+
+pub fn Locator.new(spine_index: u64, local_offset: u64, global_offset: u64) -> Locator {
+    Locator { spine_index, local_offset, global_offset }
+}
+
+pub struct Position {
+    pub device: str
+    pub locator: Locator
+    pub reason: Reason
+    pub key: u64
+}
+
+pub struct Evidence {
+    pub key: u64
+    pub ranges: Vec<spike_reader.ranges.Range>
+    pub source: EvidenceSource
+    pub dwell_ms: u64
+    pub session_id: str
+    pub layout_fingerprint: str
+}
+
+pub struct Mask {
+    pub key: u64
+    pub ranges: Vec<spike_reader.ranges.Range>
+    pub whole: bool
+    pub kind: MaskKind
+}
+
+pub struct Progress {
+    pub read_ranges: Vec<spike_reader.ranges.Range>
+    pub covered_units: u64
+    pub coverage_permille: u64
+    pub contiguous_frontier_end: u64
+    pub furthest_read_end: u64
+    pub max_visited_end: u64
+    pub suggested_finish: bool
+    pub finished: bool
+    pub coord_total: u64
+}
+
+pub struct TrackingController {
+    pub coord_total: u64
+    pub dwell_ms: u64 = 1000
+    pub flush_interval_ms: u64 = 2000
+    pub finish_threshold_permille: u64 = 950
+    pub active: bool = true
+    pub evidence_enabled: bool = true
+    pub diagnostic: str = ""
+    pub finished: bool = false
+    pub finished_at_ms: Option<u64> = .None
+    pub session_id: str = "session-1"
+    pub layout_fingerprint: str = ""
+    pub key_counter: u64 = 0
+    pub active_since_ms: u64 = 0
+    pub exposure_ms: u64 = 0
+    pub exposure_open: bool = false
+    pub viewport_set: bool = false
+    pub current_visible: Vec<spike_reader.ranges.Range>
+    pub pending: Vec<spike_reader.ranges.Range>
+    pub pending_since_ms: u64 = 0
+    pub positions: Vec<Position>
+    pub evidence: Vec<Evidence>
+    pub masks: Vec<Mask>
+}
+
+pub fn TrackingController.new(coord_total: u64, dwell_ms: u64) -> TrackingController {
+    TrackingController {
+        coord_total,
+        dwell_ms,
+        flush_interval_ms: 2000u64,
+        finish_threshold_permille: 950u64,
+        active: true,
+        evidence_enabled: true,
+        diagnostic: "",
+        finished: false,
+        finished_at_ms: .None,
+        session_id: "session-1",
+        layout_fingerprint: "",
+        key_counter: 0u64,
+        active_since_ms: 0u64,
+        exposure_ms: 0u64,
+        exposure_open: false,
+        viewport_set: false,
+        current_visible: Vec.new<spike_reader.ranges.Range>(),
+        pending: Vec.new<spike_reader.ranges.Range>(),
+        pending_since_ms: 0u64,
+        positions: Vec.new<Position>(),
+        evidence: Vec.new<Evidence>(),
+        masks: Vec.new<Mask>(),
+    }
+}
+
+fn next_key(mut c: TrackingController, at_ms: u64) -> u64 {
+    let k: u64 = if at_ms > c.key_counter { at_ms } else { c.key_counter + 1u64 }
+    c.key_counter = k
+    k
+}
+
+fn merge_ranges(a: [spike_reader.ranges.Range], b: [spike_reader.ranges.Range]) -> Vec<spike_reader.ranges.Range> {
+    spike_reader.ranges.union(a, b)
+}
+
+priv fn copy_ranges(a: [spike_reader.ranges.Range]) -> Vec<spike_reader.ranges.Range> {
+    let out: Vec<spike_reader.ranges.Range> = []
+    for r in a { out.push(r) }
+    out
+}
+
+/// Accumulate active visibility since the last sample and qualify at dwell_ms.
+priv fn refresh_exposure(mut c: TrackingController, at_ms: u64) {
+    if !c.active || !c.exposure_open { return }
+    if at_ms > c.active_since_ms {
+        c.exposure_ms += at_ms - c.active_since_ms
+        c.active_since_ms = at_ms
+    }
+    if c.exposure_ms >= c.dwell_ms {
+        if c.evidence_enabled {
+            let merged = merge_ranges(c.pending.view_of(), c.current_visible.view_of())
+            if c.pending.is_empty() && merged.len() > 0u64 {
+                c.pending_since_ms = at_ms
+            }
+            c.pending = merged
+        }
+        c.exposure_open = false
+        c.exposure_ms = 0u64
+    }
+}
+
+pub fn flush_pending(mut c: TrackingController, at_ms: u64) {
+    if c.pending.is_empty() { return }
+    let ranges = spike_reader.ranges.normalize_clone(c.pending.view_of())
+    c.pending.clear()
+    c.pending_since_ms = 0u64
+    if ranges.len() == 0u64 { return }
+    if !c.evidence_enabled { return }
+    let key = next_key(mut c, at_ms)
+    c.evidence.push(Evidence {
+        key,
+        ranges,
+        source: EvidenceSource.PageView,
+        dwell_ms: c.dwell_ms,
+        session_id: c.session_id.clone(),
+        layout_fingerprint: c.layout_fingerprint.clone(),
+    })
+}
+
+/// End the current viewport: qualify if its dwell elapsed, flush qualified pending units, and
+/// discard unqualified exposure. Called on page turn, jump, hide and reflow.
+priv fn leave_viewport(mut c: TrackingController, at_ms: u64) {
+    refresh_exposure(mut c, at_ms)
+    if c.exposure_open {
+        // Unqualified exposure is discarded (fast fling / short view / low dwell).
+        c.exposure_open = false
+        c.exposure_ms = 0u64
+    }
+    flush_pending(mut c, at_ms)
+    c.viewport_set = false
+}
+
+fn record_position(mut c: TrackingController, device: str, locator: Locator, reason: Reason, at_ms: u64) {
+    let key = next_key(mut c, at_ms)
+    c.positions.push(Position { device: device.clone(), locator, reason, key })
+}
+
+/// Reader foreground/unobscured visibility. Hiding refreshes exposure, discards unqualified
+/// exposure and flushes any qualified units (design doc 04 §4.2).
+pub fn set_active(mut c: TrackingController, active: bool, at_ms: u64) {
+    if c.active == active { return }
+    if !active {
+        refresh_exposure(mut c, at_ms)
+        if c.exposure_open {
+            c.exposure_open = false
+            c.exposure_ms = 0u64
+        }
+        c.active = false
+        flush_pending(mut c, at_ms)
+    } else {
+        c.active = true
+        if c.viewport_set {
+            c.exposure_open = true
+            c.exposure_ms = 0u64
+            c.active_since_ms = at_ms
+        }
+    }
+}
+
+/// Settled navigation: one position.update, reset exposure, zero evidence until dwell.
+/// Page turns, jumps, TOC/search/link/footnote/bookmark/restore all use this path.
+pub fn settle(
+    mut c: TrackingController,
+    device: str,
+    locator: Locator,
+    reason: Reason,
+    visible_ranges: [spike_reader.ranges.Range],
+    at_ms: u64,
+) {
+    leave_viewport(mut c, at_ms)
+    record_position(mut c, device, locator, reason, at_ms)
+    c.current_visible = spike_reader.ranges.normalize_clone(visible_ranges)
+    c.viewport_set = true
+    c.exposure_open = c.active
+    c.exposure_ms = 0u64
+    c.active_since_ms = at_ms
+}
+
+/// Convenience for page turns.
+pub fn page_turn(
+    mut c: TrackingController,
+    device: str,
+    locator: Locator,
+    visible_ranges: [spike_reader.ranges.Range],
+    at_ms: u64,
+) {
+    settle(mut c, device, locator, Reason.PageTurn, visible_ranges, at_ms)
+}
+
+/// Reflow/font/rotation/viewport change: records position (if locator supplied), discards
+/// unqualified exposure, starts the new layout unqualified. Zero new evidence by itself.
+pub fn reflow(
+    mut c: TrackingController,
+    device: str,
+    locator: Locator,
+    visible_ranges: [spike_reader.ranges.Range],
+    at_ms: u64,
+) {
+    leave_viewport(mut c, at_ms)
+    record_position(mut c, device, locator, Reason.Reflow, at_ms)
+    c.current_visible = spike_reader.ranges.normalize_clone(visible_ranges)
+    c.viewport_set = true
+    c.exposure_open = c.active
+    c.exposure_ms = 0u64
+    c.active_since_ms = at_ms
+}
+
+/// Periodic clock tick: accumulates exposure, qualifies at dwell, and auto-flushes pending
+/// evidence after flush_interval_ms (default 2 s) without a navigation.
+pub fn tick(mut c: TrackingController, at_ms: u64) {
+    refresh_exposure(mut c, at_ms)
+    if !c.pending.is_empty() && at_ms >= c.pending_since_ms && at_ms - c.pending_since_ms >= c.flush_interval_ms {
+        flush_pending(mut c, at_ms)
+    }
+}
+
+/// Explicit flush (timer, page boundary, pause, reader hidden).
+pub fn flush(mut c: TrackingController, at_ms: u64) {
+    refresh_exposure(mut c, at_ms)
+    flush_pending(mut c, at_ms)
+}
+
+/// Explicit "mark this range read" (source=manual) or import mark (source=import). Never
+/// inferred from position or percentage.
+pub fn mark_read(
+    mut c: TrackingController,
+    ranges_in: [spike_reader.ranges.Range],
+    source: EvidenceSource,
+    at_ms: u64,
+) -> u64 {
+    let rs = spike_reader.ranges.normalize_clone(ranges_in)
+    let key = next_key(mut c, at_ms)
+    c.evidence.push(Evidence {
+        key,
+        ranges: rs,
+        source,
+        dwell_ms: c.dwell_ms,
+        session_id: c.session_id.clone(),
+        layout_fingerprint: c.layout_fingerprint.clone(),
+    })
+    key
+}
+
+/// Append a read.mask op. Hides evidence at covered points with key <= this mask key; newer
+/// evidence is visible again. Returns the mask key (HLC-like logical key).
+pub fn add_mask(
+    mut c: TrackingController,
+    ranges_in: [spike_reader.ranges.Range],
+    whole: bool,
+    kind: MaskKind,
+    at_ms: u64,
+) -> u64 {
+    let key = next_key(mut c, at_ms)
+    let ranges = if whole {
+        spike_reader.ranges.single(0u64, c.coord_total)
+    } else {
+        spike_reader.ranges.normalize_clone(ranges_in)
+    }
+    c.masks.push(Mask { key, ranges, whole, kind })
+    key
+}
+
+/// Disable evidence (e.g. text_model_mismatch) while leaving positions/display working.
+pub fn disable_evidence(mut c: TrackingController, diagnostic: str) {
+    c.evidence_enabled = false
+    c.diagnostic = diagnostic.clone()
+    c.pending.clear()
+    c.exposure_open = false
+    c.exposure_ms = 0u64
+}
+
+pub fn mark_finished(mut c: TrackingController, at_ms: u64) {
+    c.finished = true
+    c.finished_at_ms = .Some(at_ms)
+}
+
+pub fn clear_finished(mut c: TrackingController) {
+    c.finished = false
+    c.finished_at_ms = .None
+}
+
+/// Derived read set: for every point covered iff some evidence covers it with key greater than
+/// every mask covering that point.
+pub fn read_ranges(c: TrackingController) -> Vec<spike_reader.ranges.Range> {
+    let out: Vec<spike_reader.ranges.Range> = []
+    for e in c.evidence {
+        let hidden: Vec<spike_reader.ranges.Range> = []
+        for m in c.masks {
+            if m.key >= e.key {
+                if m.whole {
+                    hidden.push(spike_reader.ranges.Range { start: 0u64, end: c.coord_total })
+                } else {
+                    for r in m.ranges { hidden.push(r) }
+                }
+            }
+        }
+        let nm = spike_reader.ranges.normalize(mut hidden)
+        let visible = spike_reader.ranges.subtract(e.ranges.view_of(), nm.view_of())
+        for r in visible { out.push(r) }
+    }
+    spike_reader.ranges.normalize(mut out)
+}
+
+pub fn device_position(c: TrackingController, device: str) -> Option<Position> {
+    let best: Option<Position> = .None
+    for p in c.positions {
+        if p.device == device {
+            // positions are appended with monotonic keys; keep the newest match.
+            best = match best {
+                .None => .Some(Position { device: p.device.clone(), locator: p.locator, reason: p.reason, key: p.key }),
+                .Some(prev) => if p.key >= prev.key {
+                    .Some(Position { device: p.device.clone(), locator: p.locator, reason: p.reason, key: p.key })
+                } else { .Some(prev) },
+            }
+        }
+    }
+    best
+}
+
+/// Resume point: position with greatest key across devices.
+pub fn resume_position(c: TrackingController) -> Option<Position> {
+    let best: Option<Position> = .None
+    for p in c.positions {
+        let take = match best {
+            .None => true,
+            .Some(prev) => p.key > prev.key,
+        }
+        if take {
+            best = .Some(Position { device: p.device.clone(), locator: p.locator, reason: p.reason, key: p.key })
+        }
+    }
+    best
+}
+
+pub fn max_visited_end(c: TrackingController) -> u64 {
+    let m: u64 = 0u64
+    for p in c.positions {
+        let v: u64 = if p.locator.global_offset > c.coord_total { c.coord_total } else { p.locator.global_offset }
+        if v > m { m = v }
+    }
+    m
+}
+
+pub fn progress(c: TrackingController) -> Progress {
+    let rs = read_ranges(c)
+    let covered = spike_reader.ranges.total(rs.view_of())
+    let permille: u64 = if c.coord_total > 0u64 { covered * 1000u64 / c.coord_total } else { 0u64 }
+    let frontier = spike_reader.ranges.frontier_end(rs.view_of())
+    let furthest = spike_reader.ranges.last_end(rs.view_of())
+    let final_covered: bool = c.coord_total > 0u64 && furthest == c.coord_total && spike_reader.ranges.intersects_point(rs.view_of(), c.coord_total - 1u64)
+    let threshold_met: bool = covered * 1000u64 >= c.finish_threshold_permille * c.coord_total
+    let suggested: bool = !c.finished && final_covered && threshold_met
+    Progress {
+        read_ranges: rs,
+        covered_units: covered,
+        coverage_permille: permille,
+        contiguous_frontier_end: frontier,
+        furthest_read_end: furthest,
+        max_visited_end: max_visited_end(c),
+        suggested_finish: suggested,
+        finished: c.finished,
+        coord_total: c.coord_total,
+    }
+}

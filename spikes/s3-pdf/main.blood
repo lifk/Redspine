@@ -1,0 +1,119 @@
+/// Benchmark/probe entry point for S3: prints pkg/pdf findings, PDFium version,
+/// page-count/render latency and RGBA hashes for the real and generated fixtures.
+namespace spike_pdf
+
+priv fn write_line(s: str) -> bool needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn read_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("fixtures/$name")?
+}
+
+priv fn report_probe(name: str, data: [u8]) needs { std.sys.Stdio } {
+    let t0: u64 = std.perf.now_ns()
+    let result: Result<str, str> = try {
+        let p = inspect(data)?
+        let esc = p.text.replace("\n", "|")
+        let line = "pkg/pdf fixture=$name bytes=${data.len} pages=${p.page_count} quick=${p.quick_page_count} agree=${p.page_count_agrees} v=${p.version_major}.${p.version_minor} objects=${p.objects} streams=${p.streams} compressed=${p.compressed_objects} text_len=${p.text_len} ff=${p.form_feed_pages} text=\"$esc\""
+        .Ok(line)
+    } catch {
+        e => .Err("$name kind=${classify_error(e)} detail=${pdf.format_pdf_error(e)}"),
+    }
+    let dt: u64 = std.perf.now_ns() - t0
+    match result {
+        .Ok(line) => { let _ = write_line("$line probe_ns=$dt") },
+        .Err(line) => { let _ = write_line("$line probe_ns=$dt") },
+    }
+}
+
+priv fn percentile(sorted: [u64], pct: u64) -> u64 {
+    if sorted.len() == 0u64 { return 0u64 }
+    let idx: u64 = (sorted.len() - 1u64) * pct / 100u64
+    sorted[idx]
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let names: Vec<str> = ["real_dummy.pdf", "simple_1page.pdf", "simple_2page.pdf", "encrypted_rc4.pdf", "corrupt.pdf", "truncated.pdf"]
+    let _ = write_line("== pkg/pdf probe (blood v0.0.19) ==")
+    for i in 0..names.len() {
+        let name: str = names[i]
+        let data = read_fixture(name) catch {
+            e => { let _ = write_line("fixture=$name read_error"); return 1 }
+        }
+        report_probe(name, data.view_of())
+    }
+    provide { PdfiumLib, PdfiumRasterizer } {
+        let _ = write_line("== PDFium FFI (Linux x86-64) ==")
+        let _ = write_line("pdfium_build=${pdfium_build_info()}")
+        let names2: Vec<str> = ["real_dummy.pdf", "simple_2page.pdf", "encrypted_rc4.pdf", "corrupt.pdf", "truncated.pdf"]
+        for i in 0..names2.len() {
+            let name: str = names2[i]
+            let data = read_fixture(name) catch {
+                e => { let _ = write_line("fixture=$name read_error"); return 1 }
+            }
+            let t0: u64 = std.perf.now_ns()
+            let opened: Result<RasterDocument, RasterError> = try { .Ok(PageRasterizer.open(data.view_of())?) } catch {
+                e => .Err(e),
+            }
+            let open_ns: u64 = std.perf.now_ns() - t0
+            match opened {
+                .Err(e) => { let _ = write_line("pdfium fixture=$name open=error error=$e open_ns=$open_ns") },
+                .Ok(doc) => {
+                    let t1: u64 = std.perf.now_ns()
+                    let pc = PageRasterizer.page_count(doc) catch { e => 0u32 }
+                    let count_ns: u64 = std.perf.now_ns() - t1
+                    let _ = write_line("pdfium fixture=$name open=ok open_ns=$open_ns pages=$pc count_ns=$count_ns")
+                    PageRasterizer.close(doc)
+                },
+            }
+        }
+        // Timing and pixel hashes on the real W3C one-page PDF.
+        let real = read_fixture("real_dummy.pdf") catch { _ => return 1 }
+        let iters: u64 = 20u64
+        let opens: Vec<u64> = Vec.with_capacity(iters)
+        let counts: Vec<u64> = Vec.with_capacity(iters)
+        let renders: Vec<u64> = Vec.with_capacity(iters)
+        for i in 0..iters {
+            let t0: u64 = std.perf.now_ns()
+            let doc = PageRasterizer.open(real.view_of()) catch { _ => return 1 }
+            let t1: u64 = std.perf.now_ns()
+            opens.push(t1 - t0)
+            let pc = PageRasterizer.page_count(doc) catch { _ => 0u32 }
+            let t2: u64 = std.perf.now_ns()
+            counts.push(t2 - t1)
+            let out = PageRasterizer.render_page(doc, 0u32, 1.0, Rotation.None) catch { _ => RgbaBitmap.new(1u32, 1u32) }
+            let t3: u64 = std.perf.now_ns()
+            renders.push(t3 - t2)
+            if i == 0u64 {
+                let _ = write_line("pdfium real_dummy pages=$pc page=0 scale=1.0 dims=${out.width}x${out.height} bytes=${out.pixels.len()} nonblank=${out.distinct_from_first()} sha256=${out.sha256_hex()} fnv64=${out.fnv1a64()} well_formed=${out.is_well_formed()}")
+                let _ = write_line("pdfium real_dummy corner_pixels tl=${out.pixel(0u32,0u32)} center=${out.pixel(out.width / 2u32, out.height / 2u32)}")
+                let _ = try std.sys.Fs.write("/tmp/opencode/pdfium-test/real_dummy_595x842.rgba", out.pixels)
+            }
+            PageRasterizer.close(doc)
+        }
+        opens.sort()
+        counts.sort()
+        renders.sort()
+        let _ = write_line("latency real_dummy iters=$iters open_ms_min=${opens[0] / 1000000u64} open_ms_p50=${percentile(opens.view_of(), 50u64) / 1000000u64} count_ns_min=${counts[0]} count_ns_p50=${percentile(counts.view_of(), 50u64)} render_ms_min=${renders[0] / 1000000u64} render_ms_p50=${percentile(renders.view_of(), 50u64) / 1000000u64} render_ms_max=${renders[iters - 1u64] / 1000000u64}")
+        let _ = write_line("latency_ns open_min=${opens[0]} open_p50=${percentile(opens.view_of(), 50u64)} count_min=${counts[0]} render_min=${renders[0]} render_p50=${percentile(renders.view_of(), 50u64)}")
+
+        // Two-page generated fixture: both pages, rotation, page-count.
+        let two = read_fixture("simple_2page.pdf") catch { _ => return 1 }
+        let doc2 = PageRasterizer.open(two.view_of()) catch { _ => return 1 }
+        let n2 = PageRasterizer.page_count(doc2) catch { _ => 0u32 }
+        let p0 = PageRasterizer.render_page(doc2, 0u32, 1.0, Rotation.None) catch { _ => RgbaBitmap.new(1u32, 1u32) }
+        let p1 = PageRasterizer.render_page(doc2, 1u32, 1.0, Rotation.None) catch { _ => RgbaBitmap.new(1u32, 1u32) }
+        let p0r = PageRasterizer.render_page(doc2, 0u32, 1.0, Rotation.Cw90) catch { _ => RgbaBitmap.new(1u32, 1u32) }
+        let _ = write_line("pdfium simple_2page pages=$n2 p0=${p0.width}x${p0.height} nonblank=${p0.distinct_from_first()} sha256=${p0.sha256_hex()}")
+        let _ = write_line("pdfium simple_2page p1=${p1.width}x${p1.height} nonblank=${p1.distinct_from_first()} sha256=${p1.sha256_hex()}")
+        let _ = write_line("pdfium simple_2page p0_rot90=${p0r.width}x${p0r.height} nonblank=${p0r.distinct_from_first()} sha256=${p0r.sha256_hex()}")
+        let _ = write_line("pdfium simple_2page p0_vs_p1_equal=${p0.sha256_hex() == p1.sha256_hex()} p0_vs_rot_equal=${p0.sha256_hex() == p0r.sha256_hex()}")
+        let _ = try std.sys.Fs.write("/tmp/opencode/pdfium-test/simple_2page_p0_400x300.rgba", p0.pixels)
+        PageRasterizer.close(doc2)
+    }
+    0u8
+}

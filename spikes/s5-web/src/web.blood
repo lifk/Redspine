@@ -1,0 +1,234 @@
+/// S5 primary path: a minimal Blood Web admin (login + catalog placeholder)
+/// compiled to wasm32 and driven by pkg/ui/web's zero-npm browser host.
+namespace spike_web.web
+
+/// Pure credential check for the demo admin account.
+pub fn credentials_ok(user: str, pass: str) -> bool {
+    user == "admin" && pass == "sanguine"
+}
+
+/// Pure login transition; used by the UI and by unit tests.
+pub fn submit(move s: Model) -> Model {
+    if credentials_ok(s.username, s.password) {
+        Model { username: s.username, password: "", signed_in: true, error: "", attempts: s.attempts + 1u64 }
+    } else {
+        Model { username: s.username, password: s.password, signed_in: false, error: "Invalid username or password", attempts: s.attempts + 1u64 }
+    }
+}
+
+struct Model {
+    username: str = ""
+    password: str = ""
+    signed_in: bool = false
+    error: str = ""
+    attempts: u64 = 0u64
+}
+
+enum Msg {
+    User(str)
+    Pass(str)
+    SignIn
+    SignOut
+    ClearError
+}
+
+priv fn on_user(move value: str) -> Msg { Msg.User(move value) }
+priv fn on_pass(move value: str) -> Msg { Msg.Pass(move value) }
+
+/// Catalog placeholder rows shown after login.
+pub fn catalog_titles() -> Vec<str> {
+    ["The Left Hand of Darkness — Ursula K. Le Guin", "Piranesi — Susanna Clarke", "A Wizard of Earthsea — Ursula K. Le Guin"]
+}
+
+/// Draws the login screen or the signed-in catalog placeholder.
+pub fn draw(s: Model, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { pad: ui.Insets.all(20.0), bg: .Some(ui.Color.srgb(24u8, 26u8, 32u8, 1.0)) })
+    let title_st = v.style(ui.Style { font: ui.Font { scale: 1.4 } })
+    let heading_st = v.style(ui.Style { font: ui.Font { scale: 1.15 } })
+    let error_st = v.style(ui.Style { color: .Some(ui.Color.srgb(255u8, 130u8, 130u8, 1.0)) })
+    let muted_st = v.style(ui.Style { color: .Some(ui.Color.srgb(150u8, 156u8, 170u8, 1.0)) })
+    v.col("root", ui.Box { style: root_st, gap: 10.0, }, |mut v| {
+        v.text("title", "Sanguine Admin", title_st)
+        if s.signed_in {
+            v.text("welcome", "Signed in as ${s.username}", heading_st)
+            v.text("catalog-heading", "Catalog", heading_st)
+            let titles = catalog_titles()
+            v.text("book0", titles[0u64], ui.StyleId.none())
+            v.text("book1", titles[1u64], ui.StyleId.none())
+            v.text("book2", titles[2u64], ui.StyleId.none())
+            v.text("catalog-note", "Catalog placeholder · API wiring follows in S5/M2", muted_st)
+            v.button("signout", "Sign out", Msg.SignOut)
+        } else {
+            v.text("subtitle", "Sign in to the Blood Web admin", muted_st)
+            v.text("user-label", "Username", muted_st)
+            v.field("user", "Username", s.username, ui.FieldSpec {}, on_user)
+            v.text("pass-label", "Password", muted_st)
+            v.field("pass", "Password", s.password, ui.FieldSpec {}, on_pass)
+            if s.error.len() > 0 {
+                v.text("error", s.error, error_st)
+            }
+            v.button("signin", "Sign in", Msg.SignIn)
+            v.text("hint", "Demo account: admin / sanguine", muted_st)
+        }
+    })
+}
+
+/// Applies one message to the model.
+pub fn on(mut s: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        Msg.User(value) => {
+            s.username = move value
+            s.error = ""
+        }
+        Msg.Pass(value) => {
+            s.password = move value
+            s.error = ""
+        }
+        Msg.SignIn => {
+            let next = submit(Model { username: s.username.clone(), password: s.password.clone(), signed_in: s.signed_in, error: s.error.clone(), attempts: s.attempts })
+            s = move next
+        }
+        Msg.SignOut => {
+            s.signed_in = false
+            s.password = ""
+            s.error = ""
+        }
+        Msg.ClearError => { s.error = "" }
+    }
+    cmds
+}
+
+// ---- Wasm exports consumed by pkg/ui/web JS (window.js / host.js) ----
+
+struct State {
+    model: Model
+    surface: ui.web.Surface<Msg>
+}
+
+@export("open_surface")
+pub fn open_surface(width: f32, height: f32, reduced: bool) -> u64 {
+    std.hot.box_new<State>(State {
+        model: Model {}
+        surface: ui.web.Surface.open<Msg>(width, height, reduced)
+    })
+}
+
+@export("close_surface")
+pub fn close_surface(handle: u64) -> bool {
+    std.hot.try_box_drop<State>(handle)
+}
+
+@export("step_surface")
+pub fn step_surface(
+    handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32],
+) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let h = s.surface.step_with(mut s.model, now_ns, kind, mods, a, b, draw, on)
+    ui.web.write_header(h, mut header)
+}
+
+@export("edit_surface")
+pub fn edit_surface(
+    handle: u64, id: u64, time_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8],
+) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.surface.edit_with(mut s.model, id, time_ns, basis, command, anchor, caret, data, draw, on)
+}
+
+@export("read_surface_text")
+pub fn read_surface_text(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_text(mut out[0u64..len])
+}
+
+@export("read_surface_quads")
+pub fn read_surface_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_quads(mut out[0u64..len])
+}
+
+@export("read_surface_tris")
+pub fn read_surface_tris(handle: u64, mut out: [ui.engine.TriInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_tris(mut out[0u64..len])
+}
+
+@export("read_surface_icons")
+pub fn read_surface_icons(handle: u64, mut out: [ui.engine.IconRun]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_icons(mut out[0u64..len])
+}
+
+@export("read_surface_runs")
+pub fn read_surface_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_runs(mut out[0u64..len])
+}
+
+@export("read_surface_glyphs")
+pub fn read_surface_glyphs(handle: u64, mut out: [ui.engine.GlyphInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_glyphs(mut out[0u64..len])
+}
+
+@export("read_surface_strokes")
+pub fn read_surface_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_strokes(mut out[0u64..len])
+}
+
+@export("read_surface_images")
+pub fn read_surface_images(handle: u64, mut out: [ui.engine.ImageInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_images(mut out[0u64..len])
+}
+
+@export("read_surface_clips")
+pub fn read_surface_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_clips(mut out[0u64..len])
+}
+
+@export("read_surface_controls")
+pub fn read_surface_controls(handle: u64, mut out: [ui.engine.A11yNode]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_controls(mut out[0u64..len])
+}
+
+@export("read_surface_names")
+pub fn read_surface_names(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_names(mut out[0u64..len])
+}
+
+@export("read_surface_surfaces")
+pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_surfaces(mut out[0u64..len])
+}

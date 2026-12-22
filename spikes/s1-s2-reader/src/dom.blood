@@ -1,0 +1,240 @@
+/// Tolerant-enough XHTML/XML tree builder on pkg/xml tokens.
+namespace spike_reader.dom
+
+pub struct Attr {
+    pub name: str
+    pub value: str
+}
+
+pub struct DomNode {
+    pub is_text: bool
+    pub tag: str
+    pub text: str
+    pub attrs: Vec<Attr>
+    pub children: Vec<u64>
+}
+
+pub struct Dom {
+    pub nodes: Vec<DomNode>
+    pub root: u64
+}
+
+@derive(Eq, Show, Copy)
+pub enum ParseError {
+    Xml
+}
+
+/// Common named HTML entities. pkg/xml decodes the five XML predefined entities and numeric
+/// references; these extra names are common in EPUB XHTML without a DTD.
+pub fn decode_html_entities(s: str) -> str {
+    let out: str = s.clone()
+    out = std.text.replace(out, "&nbsp;", "\u{00A0}")
+    out = std.text.replace(out, "&mdash;", "\u{2014}")
+    out = std.text.replace(out, "&ndash;", "\u{2013}")
+    out = std.text.replace(out, "&hellip;", "\u{2026}")
+    out = std.text.replace(out, "&lsquo;", "\u{2018}")
+    out = std.text.replace(out, "&rsquo;", "\u{2019}")
+    out = std.text.replace(out, "&ldquo;", "\u{201C}")
+    out = std.text.replace(out, "&rdquo;", "\u{201D}")
+    out = std.text.replace(out, "&copy;", "\u{00A9}")
+    out
+}
+
+pub fn decode_text(bytes: [u8]) -> str {
+    let raw: str = xml.decode(bytes)
+    decode_html_entities(raw)
+}
+
+priv fn token_tag(t: xml.Token, buf: [u8]) -> str {
+    std.text.from_utf8_lossy(t.local(buf))
+}
+
+priv fn push_node(mut d: Dom, parent: u64, move node: DomNode) -> u64 {
+    let id = d.nodes.len()
+    d.nodes.push(node)
+    d.nodes[parent].children.push(id)
+    id
+}
+
+/// Strip a UTF-8 BOM if present.
+fn strip_bom(data: [u8]) -> [u8] {
+    if data.len >= 3u64 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 {
+        data[3..data.len]
+    } else {
+        data
+    }
+}
+
+/// Parse an XHTML/XML document into an arena tree. Mismatched end tags pop to the nearest
+/// matching open element; stray end tags and unknown tokens are ignored (tolerant tree builder).
+pub fn parse(data_in: [u8]) -> Dom fails { ParseError } {
+    let data = strip_bom(data_in)
+    let root = DomNode { is_text: false, tag: "#document", text: "", attrs: Vec.new<Attr>(), children: Vec.new<u64>() }
+    let nodes: Vec<DomNode> = []
+    nodes.push(root)
+    let d = Dom { nodes, root: 0u64 }
+    let stack: Vec<u64> = []
+    stack.push(0u64)
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+    let done: bool = false
+    while !done {
+        let step = try {
+            s.next()?
+        } catch {
+            _ => fail ParseError.Xml
+        }
+        match step {
+            .NeedMore => done = true,
+            .Eof => done = true,
+            .Token { token } => {
+                let buf = s.buffer()
+                match token.kind {
+                    .StartTag => {
+                        let tag = token_tag(token, buf)
+                        let attrs: Vec<Attr> = []
+                        let it = token.attrs(buf)
+                        let more: bool = true
+                        while more {
+                            match it.next(buf) {
+                                .Some(a) => {
+                                    attrs.push(Attr {
+                                        name: std.text.from_utf8_lossy(a.local(buf)),
+                                        value: decode_html_entities(a.value(buf)),
+                                    })
+                                },
+                                .None => more = false,
+                            }
+                        }
+                        let parent = stack[stack.len() - 1u64]
+                        let node = DomNode { is_text: false, tag, text: "", attrs, children: Vec.new<u64>() }
+                        let id = push_node(mut d, parent, node)
+                        stack.push(id)
+                    },
+                    .EmptyTag => {
+                        let tag = token_tag(token, buf)
+                        let attrs: Vec<Attr> = []
+                        let it = token.attrs(buf)
+                        let more: bool = true
+                        while more {
+                            match it.next(buf) {
+                                .Some(a) => {
+                                    attrs.push(Attr {
+                                        name: std.text.from_utf8_lossy(a.local(buf)),
+                                        value: decode_html_entities(a.value(buf)),
+                                    })
+                                },
+                                .None => more = false,
+                            }
+                        }
+                        let parent = stack[stack.len() - 1u64]
+                        let node = DomNode { is_text: false, tag, text: "", attrs, children: Vec.new<u64>() }
+                        let _id = push_node(mut d, parent, node)
+                    },
+                    .EndTag => {
+                        let tag = token_tag(token, buf)
+                        // Pop to the nearest matching open element, never past document root.
+                        let depth = stack.len()
+                        let found: u64 = 0u64
+                        while depth > 1u64 {
+                            let id = stack[depth - 1u64]
+                            if d.nodes[id].tag == tag {
+                                found = depth
+                                break
+                            }
+                            depth -= 1u64
+                        }
+                        if found > 0u64 {
+                            stack.truncate(found - 1u64)
+                        }
+                    },
+                    .Text => {
+                        let text = decode_text(token.content(buf))
+                        if !text.is_empty() {
+                            let parent = stack[stack.len() - 1u64]
+                            let node = DomNode { is_text: true, tag: "", text, attrs: Vec.new<Attr>(), children: Vec.new<u64>() }
+                            let _id = push_node(mut d, parent, node)
+                        }
+                    },
+                    .Cdata => {
+                        let text = std.text.from_utf8_lossy(token.content(buf))
+                        if !text.is_empty() {
+                            let parent = stack[stack.len() - 1u64]
+                            let node = DomNode { is_text: true, tag: "", text, attrs: Vec.new<Attr>(), children: Vec.new<u64>() }
+                            let _id = push_node(mut d, parent, node)
+                        }
+                    },
+                    .Comment => {},
+                    .Pi => {},
+                    .Declaration => {},
+                }
+            },
+        }
+    }
+    d
+}
+
+pub fn DomNode.attr(n: DomNode, name: str) -> Option<str> {
+    for a in n.attrs {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+/// Depth-first search for the first element with local name tag.
+pub fn Dom.find(d: Dom, tag: str) -> Option<u64> {
+    let stack: Vec<u64> = []
+    stack.push(d.root)
+    while stack.len() > 0u64 {
+        let id = stack.pop() ?? 0u64
+        let node = d.nodes[id]
+        if !node.is_text && node.tag == tag { return .Some(id) }
+        // Push children in reverse so document order is visited first.
+        let i = node.children.len()
+        while i > 0u64 {
+            i -= 1u64
+            stack.push(node.children[i])
+        }
+    }
+    .None
+}
+
+/// First descendant text content of element id (concatenated, trimmed).
+pub fn Dom.text_of(d: Dom, id: u64) -> str {
+    let out: str = ""
+    let stack: Vec<u64> = []
+    stack.push(id)
+    while stack.len() > 0u64 {
+        let nid = stack.pop() ?? 0u64
+        let node = d.nodes[nid]
+        if node.is_text {
+            std.text.push(mut out, node.text)
+        } else {
+            let i = node.children.len()
+            while i > 0u64 {
+                i -= 1u64
+                stack.push(node.children[i])
+            }
+        }
+    }
+    std.text.trim(out)
+}
+
+/// Depth-first collect all descendant elements with local name tag, document order.
+pub fn Dom.elements(d: Dom, tag: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = []
+    stack.push(d.root)
+    while stack.len() > 0u64 {
+        let id = stack.pop() ?? 0u64
+        let node = d.nodes[id]
+        if !node.is_text && node.tag == tag { out.push(id) }
+        let i = node.children.len()
+        while i > 0u64 {
+            i -= 1u64
+            stack.push(node.children[i])
+        }
+    }
+    out
+}

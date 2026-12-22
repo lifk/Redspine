@@ -1,0 +1,320 @@
+/// Sanguine Android host spike: a real ui.android screen with a header,
+/// single-line search field, switch, buttons, read progress strip and a
+/// scrolling book list. Pure UI/model code lives here; the AndroidApp.h
+/// ABI exports live in abi.blood.
+namespace spike_core
+
+pub const BASE_BOOKS: u64 = 12u64
+pub const MAX_ADDED: u64 = 8u64
+pub const NAME: str = "Sanguine Reader"
+pub const TAGLINE: str = "Blood pkg/ui + ui.android spike"
+
+/// Messages raised by the view. QueryChanged owns the new UTF-8 field value.
+pub enum Msg {
+    ToggleOffline
+    QueryChanged(str)
+    AddSample
+    ResetSamples
+    Select(u64)
+    ToggleRead(u64)
+}
+
+/// App model. Everything is owned (str + scalars), so it is std.Storable
+/// and round-trips through the host instance-state snapshot.
+pub struct SpikeState {
+    pub query: str = ""
+    pub offline: bool = false
+    pub selected: u64 = 0u64
+    pub read_mask: u64 = 0u64
+    pub added: u64 = 0u64
+}
+
+pub fn book_total(s: SpikeState) -> u64 {
+    BASE_BOOKS + s.added
+}
+
+pub fn book_title(i: u64) -> str {
+    match i {
+        0u64 => "The Left Hand of Darkness"
+        1u64 => "Dune"
+        2u64 => "Piranesi"
+        3u64 => "The Dispossessed"
+        4u64 => "Kindred"
+        5u64 => "A Wizard of Earthsea"
+        6u64 => "Small Gods"
+        7u64 => "Station Eleven"
+        8u64 => "The Master and Margarita"
+        9u64 => "Solaris"
+        10u64 => "The Secret History"
+        11u64 => "To Say Nothing of the Dog"
+        _ => "Added sample ${i - BASE_BOOKS + 1u64}"
+    }
+}
+
+pub fn book_author(i: u64) -> str {
+    match i {
+        0u64 => "Ursula K. Le Guin"
+        1u64 => "Frank Herbert"
+        2u64 => "Susanna Clarke"
+        3u64 => "Ursula K. Le Guin"
+        4u64 => "Octavia E. Butler"
+        5u64 => "Ursula K. Le Guin"
+        6u64 => "Terry Pratchett"
+        7u64 => "Emily St. John Mandel"
+        8u64 => "Mikhail Bulgakov"
+        9u64 => "Stanislaw Lem"
+        10u64 => "Donna Tartt"
+        11u64 => "Connie Willis"
+        _ => "Sanguine spike"
+    }
+}
+
+pub fn book_format(i: u64) -> str {
+    if i % 2u64 == 0u64 { "EPUB" } else { "PDF" }
+}
+
+pub fn book_subtitle(i: u64) -> str {
+    "${book_author(i)} · ${book_format(i)}"
+}
+
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Case-insensitive ASCII substring test; empty needle matches everything.
+pub fn contains_ci(hay: str, needle: str) -> bool {
+    if needle.len == 0u64 { return true }
+    if needle.len > hay.len { return false }
+    let n = needle.len
+    let limit = hay.len - n
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        while j < n && ascii_lower(hay.byte(i + j)) == ascii_lower(needle.byte(j)) { j += 1u64 }
+        if j == n { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn book_matches(i: u64, query: str) -> bool {
+    if query.len == 0u64 { return true }
+    contains_ci(book_title(i), query) || contains_ci(book_author(i), query)
+}
+
+pub fn visible_count(s: SpikeState) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..book_total(s) {
+        if book_matches(i, s.query) { n += 1u64 }
+    }
+    n
+}
+
+pub fn is_read(s: SpikeState, i: u64) -> bool {
+    if i >= 64u64 { return false }
+    (s.read_mask & (1u64 << i)) != 0u64
+}
+
+pub fn read_count(s: SpikeState) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..book_total(s) {
+        if is_read(s, i) { n += 1u64 }
+    }
+    n
+}
+
+pub fn read_fraction(s: SpikeState) -> f32 {
+    let total = book_total(s)
+    if total == 0u64 { return 0.0 }
+    read_count(s).to_f32() / total.to_f32()
+}
+
+/// Pure transition used by ui.App.on (and unit tests).
+pub fn update(mut s: SpikeState, move msg: Msg) {
+    match move msg {
+        Msg.ToggleOffline => s.offline = !s.offline
+        Msg.QueryChanged(q) => s.query = move q
+        Msg.AddSample => {
+            if s.added < MAX_ADDED { s.added += 1u64 }
+        }
+        Msg.ResetSamples => {
+            s.added = 0u64
+            s.query = ""
+        }
+        Msg.Select(i) => {
+            if i < book_total(s) { s.selected = i }
+        }
+        Msg.ToggleRead(i) => {
+            if i < book_total(s) && i < 64u64 {
+                s.read_mask = s.read_mask ^ (1u64 << i)
+            }
+        }
+    }
+}
+
+/// Compact instance-state snapshot: S4|offline|selected|read_mask|added|qlen|query.
+pub fn encode_snapshot(s: SpikeState) -> str {
+    let off = if s.offline { "1" } else { "0" }
+    "S4|${off}|${s.selected}|${s.read_mask}|${s.added}|${s.query.len}|${s.query}"
+}
+
+pub fn decode_snapshot(raw: [u8]) -> SpikeState {
+    let text = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => return SpikeState {}
+    }
+    let parts: Vec<str> = text.split("|")
+    if parts.len() < 7u64 || parts[0] != "S4" { return SpikeState {} }
+    let offline = parts[1] == "1"
+    let selected = try {
+        std.num.parse_u64(parts[2])?
+    } catch {
+        std.Overflow { .. } => return SpikeState {}
+        std.Malformed { .. } => return SpikeState {}
+    }
+    let mask = try {
+        std.num.parse_u64(parts[3])?
+    } catch {
+        std.Overflow { .. } => return SpikeState {}
+        std.Malformed { .. } => return SpikeState {}
+    }
+    let added = try {
+        std.num.parse_u64(parts[4])?
+    } catch {
+        std.Overflow { .. } => return SpikeState {}
+        std.Malformed { .. } => return SpikeState {}
+    }
+    let qlen = try {
+        std.num.parse_u64(parts[5])?
+    } catch {
+        std.Overflow { .. } => return SpikeState {}
+        std.Malformed { .. } => return SpikeState {}
+    }
+    // Re-join any '|' bytes that were part of the query field.
+    let pieces: Vec<str> = Vec.with_capacity(parts.len() - 6u64)
+    for i in 6u64..parts.len() { pieces.push(parts[i].clone()) }
+    let joined: str = std.text.join(pieces, "|")
+    if qlen != joined.len { return SpikeState {} }
+    let capped_added = std.num.min<u64>(added, MAX_ADDED)
+    let total = BASE_BOOKS + capped_added
+    SpikeState {
+        query: joined
+        offline
+        selected: if selected < total { selected } else { 0u64 }
+        read_mask: mask
+        added: capped_added
+    }
+}
+
+fn card_style(mut v: ui.View<Msg>, bg: ui.Color, border: ui.Color) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: 12.0
+        bg: .Some(bg)
+        border_w: 1.0
+        border: .Some(border)
+        clip_children: true
+    })
+}
+
+pub fn spike_draw(s: SpikeState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let page = ui.Color.srgb(16u8, 12u8, 16u8, 1.0)
+    let card = ui.Color.srgb(31u8, 24u8, 32u8, 1.0)
+    let edge = ui.Color.srgb(58u8, 46u8, 60u8, 1.0)
+    let blood = ui.Color.srgb(190u8, 44u8, 62u8, 1.0)
+    let root_st = v.style(ui.Style {
+        pad: ui.Insets.all(16.0)
+        bg: .Some(page)
+        color: .Some(t.text)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let subtitle_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let row_title_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let row_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let field_st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 8.0)
+        radius: 8.0
+        bg: .Some(card)
+        border_w: 1.0
+        border: .Some(edge)
+        color: .Some(t.text)
+        focus_for: v.scope_id().child("search")
+    })
+    let bar_st = v.style(ui.Style { corners: .Capsule, bg: .Some(edge), clip_children: true })
+    let fill_st = v.style(ui.Style { corners: .Capsule, bg: .Some(blood) })
+    let pill_bg = if s.offline { edge } else { blood }
+    let pill_st = v.style(ui.Style { corners: .Capsule, bg: .Some(pill_bg) })
+    let pill_txt = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let total = book_total(s)
+    let shown = visible_count(s)
+    let read = read_count(s)
+    let bar_w = 260.0 * read_fraction(s)
+    let count_label = if s.query.len > 0u64 {
+        "${shown} of ${total} books match \"${s.query}\""
+    } else {
+        "${total} books · ${read} read"
+    }
+    let status = if s.offline { "Offline" } else { "Online" }
+    let selected_title = if s.selected < total { book_title(s.selected) } else { "None" }
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+        v.row("header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.col("brand", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text("title", NAME, title_st)
+                v.text("tagline", TAGLINE, subtitle_st)
+            }
+            v.col("status", ui.Box { style: pill_st, pad: ui.Insets.xy(10.0, 5.0) }) { mut v =>
+                v.text("status_text", status, pill_txt)
+            }
+        }
+        v.field("search", "Search title or author", s.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st }, |move q| Msg.QueryChanged(move q))
+        ui.kit.switch(mut v, "offline", "Offline mode", s.offline, Msg.ToggleOffline, .Dark)
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            ui.kit.button(mut v, "add", "Add sample", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.AddSample)
+            ui.kit.button(mut v, "reset", "Reset", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true }, .Dark, Msg.ResetSamples)
+        }
+        v.col("progress", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("count", count_label, subtitle_st)
+            v.col("track", ui.Box { w: .Fill, h: .Fixed { pt: 8.0 }, style: bar_st }) { mut v =>
+                v.rect("fill", ui.Box { w: .Fixed { pt: bar_w }, h: .Fill, style: fill_st })
+            }
+        }
+        v.scroll("books", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
+            for i in 0..total {
+                if book_matches(i, s.query) {
+                    let picked = s.selected == i
+                    let done = is_read(s, i)
+                    let row_bg = if picked { ui.Color.srgb(48u8, 30u8, 38u8, 1.0) } else { card }
+                    let row_edge = if picked { blood } else { edge }
+                    let row_st = card_style(mut v, row_bg, row_edge)
+                    v.row_at("book", i, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st, pad: ui.Insets.all(10.0) }) { mut v =>
+                        v.col("meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.text_box("title", book_title(i), .Fill, .Fixed { pt: 21.0 }, row_title_st)
+                            v.on_click(Msg.Select(i))
+                            let sub = if done { "${book_subtitle(i)} · read" } else { book_subtitle(i) }
+                            v.text_box("sub", sub, .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                        }
+                        let open_kind: ui.kit.ButtonKind = if picked { .Secondary } else { .Ghost }
+                        let open_label = if picked { "Selected" } else { "Open" }
+                        let read_kind: ui.kit.ButtonKind = if done { .Secondary } else { .Primary }
+                        ui.kit.button(mut v, "open", open_label, ui.kit.ButtonStyle { kind: open_kind, size: .Sm }, .Dark, Msg.Select(i))
+                        ui.kit.button(mut v, "read", if done { "Done" } else { "Read" }, ui.kit.ButtonStyle { kind: read_kind, size: .Sm }, .Dark, Msg.ToggleRead(i))
+                    }
+                }
+            }
+        })
+        v.text_box("footer", "Selected: ${selected_title}", .Fill, .Fixed { pt: 20.0 }, subtitle_st)
+    }
+}
+
+impl ui.App<Msg> for SpikeState {
+    fn draw(s: SpikeState, mut v: ui.View<Msg>) {
+        spike_draw(s, mut v)
+    }
+    fn on(mut s: SpikeState, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        let _ = cmds
+        let owned: Msg = msg.clone()
+        update(mut s, move owned)
+    }
+}

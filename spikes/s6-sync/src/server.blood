@@ -1,0 +1,598 @@
+namespace spike_sync
+
+pub const MAX_BATCH_OPS: u64 = 500
+pub const FUTURE_SKEW_LIMIT_MS: u64 = 86_400_000
+pub const SERVER_DEVICE_ID: str = "00000000-0000-7000-8000-000000000000"
+
+pub struct StoredOp {
+    pub seq: u64 = 0
+    pub op: Op
+    pub fingerprint: str = ""
+    pub server_received_at_ms: u64 = 0
+}
+
+pub struct ProcessedOp {
+    pub op_id: str = ""
+    pub fingerprint: str = ""
+    pub seq: u64 = 0
+    pub accepted: bool = true
+    pub code: str = ""
+}
+
+pub struct AcceptedOp {
+    pub op_id: str = ""
+    pub seq: u64 = 0
+}
+
+pub struct RejectedOp {
+    pub op_id: str = ""
+    pub code: str = ""
+    pub retryable: bool = false
+    pub detail: str = ""
+}
+
+pub struct ConflictCopy {
+    pub op_id: str = ""
+    pub annotation_id: str = ""
+    pub conflict_of: str = ""
+}
+
+pub struct PushResponse {
+    pub status: u64 = 200
+    pub error_code: str = ""
+    pub accepted: Vec<AcceptedOp> = []
+    pub duplicates: Vec<AcceptedOp> = []
+    pub rejected: Vec<RejectedOp> = []
+    pub conflict_copies: Vec<ConflictCopy> = []
+    pub server_seq: u64 = 0
+    pub server_hlc: str = ""
+    pub server_time_ms: u64 = 0
+    pub log_epoch: str = ""
+    pub max_ops: u64 = MAX_BATCH_OPS
+}
+
+pub struct PullResponse {
+    pub status: u64 = 200
+    pub error_code: str = ""
+    pub ops: Vec<StoredOp> = []
+    pub next_cursor: u64 = 0
+    pub has_more: bool = false
+    pub min_retained_seq: u64 = 1
+    pub log_epoch: str = ""
+    pub server_hlc: str = ""
+    pub server_time_ms: u64 = 0
+    pub snapshot_seq: u64 = 0
+}
+
+pub struct Snapshot {
+    pub snapshot_seq: u64 = 0
+    pub catalog_seq: u64 = 0
+    pub min_retained_seq: u64 = 1
+    pub log_epoch: str = ""
+    pub server_time_ms: u64 = 0
+    pub server_hlc: str = ""
+    pub state: UserState
+    pub assets: Map<str, AssetInfo>
+}
+
+pub struct CompactionResult {
+    pub snapshot_seq: u64 = 0
+    pub archived_ops: u64 = 0
+    pub min_retained_seq: u64 = 1
+    pub log_epoch: str = ""
+}
+
+pub struct RejectInfo {
+    pub code: str = ""
+    pub detail: str = ""
+}
+
+pub struct Server {
+    pub user_id: str = ""
+    pub log_epoch: str = ""
+    pub now_ms: u64 = 1_700_000_000_000
+    pub server_hlc: str = ""
+    pub server_clock: HlcClock
+    pub catalog: Map<str, AssetInfo> = Map.new()
+    pub devices: Map<str, bool> = Map.new()
+    pub seq: u64 = 0
+    pub base_seq: u64 = 0
+    pub min_retained_seq: u64 = 1
+    pub base_state: UserState
+    pub state: UserState
+    pub live_ops: Vec<StoredOp> = []
+    pub archive_ops: Vec<StoredOp> = []
+    pub processed: Map<str, ProcessedOp> = Map.new()
+    pub duplicate_returns: u64 = 0
+    pub rejected_returns: u64 = 0
+    pub conflict_copy_count: u64 = 0
+    pub compaction_count: u64 = 0
+    pub push_count: u64 = 0
+}
+
+pub fn Server.new(user_id: str, log_epoch: str) -> Server {
+    let clock = HlcClock.new(SERVER_DEVICE_ID)
+    clock.physical = 1_700_000_000_000
+    clock.counter = 0
+    let initial_hlc = format_hlc(1_700_000_000_000, 0, SERVER_DEVICE_ID)
+    Server {
+        user_id: user_id.clone(),
+        log_epoch: log_epoch.clone(),
+        now_ms: 1_700_000_000_000,
+        server_hlc: initial_hlc,
+        server_clock: clock,
+        catalog: Map.new(),
+        devices: Map.new(),
+        seq: 0,
+        base_seq: 0,
+        min_retained_seq: 1,
+        base_state: UserState.new(),
+        state: UserState.new(),
+        live_ops: [],
+        archive_ops: [],
+        processed: Map.new(),
+        duplicate_returns: 0,
+        rejected_returns: 0,
+        conflict_copy_count: 0,
+        compaction_count: 0,
+        push_count: 0,
+    }
+}
+
+pub fn Server.advance(mut s: Server, ms: u64) {
+    s.now_ms += ms
+    s.server_clock.physical = s.now_ms
+    s.server_hlc = s.server_clock.tick(s.now_ms)
+}
+
+pub fn Server.refresh_clock(mut s: Server) {
+    s.now_ms += 1
+    s.server_clock.observe(s.server_hlc)
+    s.server_hlc = s.server_clock.tick(s.now_ms)
+}
+
+pub fn Server.add_device(mut s: Server, device_id: str) {
+    s.devices.insert(device_id.clone(), true)
+}
+
+pub fn Server.revoke_device(mut s: Server, device_id: str) {
+    s.devices.insert(device_id.clone(), false)
+}
+
+pub fn Server.add_asset(mut s: Server, asset_id: str, coord_total: u64, coord_version: str) {
+    s.catalog.insert(asset_id.clone(), AssetInfo {
+        asset_id: asset_id.clone(),
+        coord_total: coord_total,
+        coord_version: coord_version.clone(),
+        deleted: false,
+    })
+}
+
+pub fn Server.delete_asset(mut s: Server, asset_id: str) {
+    if s.catalog.get_view(asset_id) is .Some(a) {
+        let na = a.to_owned()
+        na.deleted = true
+        s.catalog.insert(asset_id.clone(), na)
+    }
+}
+
+pub fn asset_owned_ok(s: Server, asset_id: str) -> bool {
+    if s.catalog.get_view(asset_id) is .Some(a) {
+        !a.deleted
+    } else { false }
+}
+
+pub fn valid_source(src: str) -> bool {
+    src == "page_view" || src == "manual" || src == "import"
+}
+
+pub fn valid_mask_kind(k: str) -> bool {
+    k == "unread" || k == "reset"
+}
+
+pub fn valid_reason(r: str) -> bool {
+    r == "page_turn" || r == "jump" || r == "manual" || r == "import" || r == "open"
+}
+
+pub fn valid_annotation_kind(k: str) -> bool {
+    k == "highlight" || k == "note" || k == "bookmark"
+}
+
+pub fn valid_status(st: str) -> bool {
+    st == "unread" || st == "reading" || st == "paused" || st == "finished" || st == "dnf"
+}
+
+/// Payload and authorization validation (no seq assigned on failure; nothing is clamped).
+pub fn Server.validate_op(s: Server, op: Op, batch_device_id: str) -> Option<RejectInfo> {
+    if op.op_id.len() == 0 { return .Some(RejectInfo { code: "invalid_op_id", detail: "empty op_id" }) }
+    if op.device_id != batch_device_id {
+        return .Some(RejectInfo { code: "device_mismatch", detail: "op device_id differs from batch device_id" })
+    }
+    if parse_hlc(op.hlc) is .None {
+        return .Some(RejectInfo { code: "invalid_hlc", detail: "malformed HLC" })
+    }
+    match op.body {
+        .PositionUpdate(p) => {
+            if !asset_owned_ok(s, p.asset_id) { return .Some(RejectInfo { code: "asset_not_found", detail: p.asset_id.clone() }) }
+            if !valid_reason(p.reason) { return .Some(RejectInfo { code: "invalid_payload", detail: "bad position reason" }) }
+            if p.locator.kind != "fixed_pages" && p.locator.kind != "epub_flow" {
+                return .Some(RejectInfo { code: "invalid_payload", detail: "bad locator kind" })
+            }
+        }
+        .ReadEvidence(p) => {
+            if !asset_owned_ok(s, p.asset_id) { return .Some(RejectInfo { code: "asset_not_found", detail: p.asset_id.clone() }) }
+            if !valid_source(p.source) { return .Some(RejectInfo { code: "invalid_payload", detail: "bad evidence source" }) }
+            if p.ranges.is_empty() { return .Some(RejectInfo { code: "range_invalid", detail: "empty ranges" }) }
+            let info = asset_coords(s.catalog, p.asset_id)
+            let err = validate_ranges(p.ranges, info.coord_total)
+            if err.len() > 0 { return .Some(RejectInfo { code: err, detail: p.asset_id.clone() }) }
+        }
+        .ReadMask(p) => {
+            if !asset_owned_ok(s, p.asset_id) { return .Some(RejectInfo { code: "asset_not_found", detail: p.asset_id.clone() }) }
+            if !valid_mask_kind(p.kind) { return .Some(RejectInfo { code: "invalid_payload", detail: "bad mask kind" }) }
+            if !p.whole {
+                if p.ranges.is_empty() { return .Some(RejectInfo { code: "range_invalid", detail: "empty mask ranges" }) }
+                let info = asset_coords(s.catalog, p.asset_id)
+                let err = validate_ranges(p.ranges, info.coord_total)
+                if err.len() > 0 { return .Some(RejectInfo { code: err, detail: p.asset_id.clone() }) }
+            }
+        }
+        .AnnotationCreate(p) => {
+            if !asset_owned_ok(s, p.asset_id) { return .Some(RejectInfo { code: "asset_not_found", detail: p.asset_id.clone() }) }
+            if p.annotation_id.len() == 0 { return .Some(RejectInfo { code: "invalid_payload", detail: "empty annotation_id" }) }
+            if !valid_annotation_kind(p.kind) { return .Some(RejectInfo { code: "invalid_payload", detail: "bad annotation kind" }) }
+            if s.state.annotations.contains(p.annotation_id) {
+                return .Some(RejectInfo { code: "annotation_id_conflict", detail: p.annotation_id.clone() })
+            }
+            if p.range is .Some(r) {
+                let info = asset_coords(s.catalog, p.asset_id)
+                let err = validate_ranges([r], info.coord_total)
+                if err.len() > 0 { return .Some(RejectInfo { code: err, detail: p.annotation_id.clone() }) }
+            }
+        }
+        .AnnotationPatch(p) => {
+            if !s.state.annotations.contains(p.annotation_id) {
+                return .Some(RejectInfo { code: "annotation_not_found", detail: p.annotation_id.clone() })
+            }
+            if p.fields.range is .Some(r) {
+                if s.state.annotations.get_view(p.annotation_id) is .Some(a) {
+                    let info = asset_coords(s.catalog, a.asset_id)
+                    let err = validate_ranges([r], info.coord_total)
+                    if err.len() > 0 { return .Some(RejectInfo { code: err, detail: p.annotation_id.clone() }) }
+                }
+            }
+        }
+        .AnnotationDelete(p) => {
+            if !s.state.annotations.contains(p.annotation_id) {
+                return .Some(RejectInfo { code: "annotation_not_found", detail: p.annotation_id.clone() })
+            }
+        }
+        .ReadingStatePatch(p) => {
+            if !asset_owned_ok(s, p.asset_id) { return .Some(RejectInfo { code: "asset_not_found", detail: p.asset_id.clone() }) }
+            if p.fields.status is .Some(st) {
+                if !valid_status(st) { return .Some(RejectInfo { code: "invalid_payload", detail: "bad status" }) }
+            }
+            if p.fields.rating is .Some(r) {
+                if r < 1 || r > 5 { return .Some(RejectInfo { code: "invalid_payload", detail: "rating out of range" }) }
+            }
+        }
+        .CollectionUpsert(p) => {
+            if p.collection_id.len() == 0 { return .Some(RejectInfo { code: "invalid_payload", detail: "empty collection_id" }) }
+        }
+        .CollectionDelete(p) => {
+            if !s.state.collections.contains(p.collection_id) {
+                return .Some(RejectInfo { code: "collection_not_found", detail: p.collection_id.clone() })
+            }
+        }
+        .CollectionItemSet(p) => {
+            if !s.state.collections.contains(p.collection_id) {
+                return .Some(RejectInfo { code: "collection_not_found", detail: p.collection_id.clone() })
+            }
+            if p.work_id.len() == 0 { return .Some(RejectInfo { code: "invalid_payload", detail: "empty work_id" }) }
+        }
+        .SessionRecord(p) => {
+            if !asset_owned_ok(s, p.asset_id) { return .Some(RejectInfo { code: "asset_not_found", detail: p.asset_id.clone() }) }
+            if p.session_id.len() == 0 { return .Some(RejectInfo { code: "invalid_payload", detail: "empty session_id" }) }
+        }
+    }
+    .None
+}
+
+pub fn Server.apply_and_store(mut s: Server, op: Op, fp: str) -> Option<ConflictCopy> {
+    let seq = s.seq + 1
+    let assets = s.catalog.clone()
+    let outcome = s.state.apply(op.clone(), seq, assets)
+    s.seq = seq
+    let stored = StoredOp {
+        seq: seq,
+        op: op.clone(),
+        fingerprint: fp.clone(),
+        server_received_at_ms: s.now_ms,
+    }
+    s.live_ops.push(stored)
+    s.processed.insert(op.op_id.clone(), ProcessedOp {
+        op_id: op.op_id.clone(),
+        fingerprint: fp.clone(),
+        seq: seq,
+        accepted: true,
+        code: "",
+    })
+    let conflict: Option<ConflictCopy> = .None
+    if outcome.conflict is .Some(seed) {
+        let cid = seed.annotation_id.clone()
+        let corig = seed.conflict_of.clone()
+        let syn_hlc = s.server_clock.tick(s.now_ms)
+        s.server_hlc = syn_hlc.clone()
+        let syn_id = "conflict-copy:${op.op_id}"
+        let syn_op = Op {
+            op_id: syn_id.clone(),
+            device_id: SERVER_DEVICE_ID,
+            hlc: syn_hlc,
+            base_seq: seq,
+            body: .AnnotationCreate(seed),
+        }
+        let syn_fp = op_fingerprint(syn_op)
+        let syn_seq = s.seq + 1
+        let syn_assets = s.catalog.clone()
+        s.state.apply(syn_op.clone(), syn_seq, syn_assets)
+        s.seq = syn_seq
+        s.live_ops.push(StoredOp {
+            seq: syn_seq,
+            op: syn_op,
+            fingerprint: syn_fp.clone(),
+            server_received_at_ms: s.now_ms,
+        })
+        s.processed.insert(syn_id, ProcessedOp {
+            op_id: "conflict-copy:${op.op_id}",
+            fingerprint: syn_fp,
+            seq: syn_seq,
+            accepted: true,
+            code: "",
+        })
+        s.conflict_copy_count += 1
+        conflict = .Some(ConflictCopy { op_id: op.op_id.clone(), annotation_id: cid, conflict_of: corig })
+    }
+    conflict
+}
+
+pub fn Server.record_rejection(mut s: Server, op_id: str, fp: str, code: str) {
+    if op_id.len() > 0 {
+        s.processed.insert(op_id.clone(), ProcessedOp {
+            op_id: op_id.clone(),
+            fingerprint: fp.clone(),
+            seq: 0,
+            accepted: false,
+            code: code.clone(),
+        })
+    }
+}
+
+/// POST /sync/ops core: epoch check, batch limits, dedupe, validation, per-user seq append,
+/// materialized state update, conflict copies, idempotent replay.
+pub fn Server.push(mut s: Server, device_id: str, log_epoch: str, ops: Vec<Op>) -> PushResponse {
+    s.push_count += 1
+    s.refresh_clock()
+    let resp = PushResponse {
+        status: 200,
+        error_code: "",
+        accepted: [],
+        duplicates: [],
+        rejected: [],
+        conflict_copies: [],
+        server_seq: s.seq,
+        server_hlc: s.server_hlc.clone(),
+        server_time_ms: s.now_ms,
+        log_epoch: s.log_epoch.clone(),
+        max_ops: MAX_BATCH_OPS,
+    }
+    if log_epoch != s.log_epoch {
+        resp.status = 409
+        resp.error_code = "epoch_mismatch"
+        return resp
+    }
+    if ops.len() > MAX_BATCH_OPS {
+        resp.status = 413
+        resp.error_code = "batch_too_large"
+        return resp
+    }
+    if s.devices.get_view(device_id) is .None {
+        resp.status = 403
+        resp.error_code = "unknown_device"
+        return resp
+    }
+    let active = s.devices.get(device_id) ?? false
+    if !active {
+        resp.status = 403
+        resp.error_code = "device_revoked"
+        return resp
+    }
+    for op in ops {
+        let fp = op_fingerprint(op)
+        if s.processed.get_view(op.op_id) is .Some(prev) {
+            if prev.fingerprint == fp {
+                if prev.accepted {
+                    resp.duplicates.push(AcceptedOp { op_id: op.op_id.clone(), seq: prev.seq })
+                    s.duplicate_returns += 1
+                } else {
+                    resp.rejected.push(RejectedOp {
+                        op_id: op.op_id.clone(),
+                        code: prev.code.clone(),
+                        retryable: false,
+                        detail: "replayed rejection",
+                    })
+                    s.rejected_returns += 1
+                }
+            } else {
+                resp.rejected.push(RejectedOp {
+                    op_id: op.op_id.clone(),
+                    code: "op_id_conflict",
+                    retryable: false,
+                    detail: "same op_id with different type/payload",
+                })
+                s.rejected_returns += 1
+            }
+            continue
+        }
+        if parse_hlc(op.hlc) is .None {
+            let r = RejectedOp { op_id: op.op_id.clone(), code: "invalid_hlc", retryable: false, detail: "malformed HLC" }
+            resp.rejected.push(r)
+            s.rejected_returns += 1
+            s.record_rejection(op.op_id.clone(), fp, "invalid_hlc")
+            continue
+        }
+        let parsed = parse_hlc(op.hlc) ?? HlcParts {}
+        if parsed.physical > s.now_ms + FUTURE_SKEW_LIMIT_MS {
+            // Retryable: clock too far ahead; not recorded as processed so the op can be retried.
+            resp.rejected.push(RejectedOp {
+                op_id: op.op_id.clone(),
+                code: "clock_out_of_range",
+                retryable: true,
+                detail: "hlc physical more than 24h ahead of server time",
+            })
+            s.rejected_returns += 1
+            continue
+        }
+        let invalid = s.validate_op(op.clone(), device_id)
+        if invalid is .Some(rj) {
+            resp.rejected.push(RejectedOp {
+                op_id: op.op_id.clone(),
+                code: rj.code.clone(),
+                retryable: false,
+                detail: rj.detail.clone(),
+            })
+            s.rejected_returns += 1
+            s.record_rejection(op.op_id.clone(), fp, rj.code)
+            continue
+        }
+        let op_id = op.op_id.clone()
+        let conflict = s.apply_and_store(op, fp)
+        resp.accepted.push(AcceptedOp { op_id: op_id, seq: s.seq })
+        if conflict is .Some(c) {
+            resp.conflict_copies.push(c)
+            // If a synthetic conflict copy follows, the source op's accepted seq is its own seq.
+            // apply_and_store advanced s.seq by 2; fix the accepted entry to the source seq.
+            let n = resp.accepted.len() - 1
+            resp.accepted[n].seq = s.seq - 1
+        }
+    }
+    s.refresh_clock()
+    resp.server_seq = s.seq
+    resp.server_hlc = s.server_hlc.clone()
+    resp.server_time_ms = s.now_ms
+    resp.log_epoch = s.log_epoch.clone()
+    resp
+}
+
+pub fn Server.pull(s: Server, after: u64, limit: u64, types: Vec<str>) -> PullResponse {
+    let resp = PullResponse {
+        status: 200,
+        error_code: "",
+        ops: [],
+        next_cursor: after,
+        has_more: false,
+        min_retained_seq: s.min_retained_seq,
+        log_epoch: s.log_epoch.clone(),
+        server_hlc: s.server_hlc.clone(),
+        server_time_ms: s.now_ms,
+        snapshot_seq: s.min_retained_seq - 1,
+    }
+    if after + 1 < s.min_retained_seq {
+        resp.status = 410
+        resp.error_code = "cursor_expired"
+        return resp
+    }
+    if after > s.seq {
+        resp.status = 410
+        resp.error_code = "cursor_expired"
+        resp.snapshot_seq = s.seq
+        return resp
+    }
+    let page_limit = if limit == 0 { 100 } else { limit }
+    let out: Vec<StoredOp> = []
+    let cursor = after
+    let scanned: u64 = 0
+    for stored in s.live_ops {
+        if stored.seq <= after { continue }
+        if scanned >= page_limit {
+            resp.has_more = true
+            break
+        }
+        scanned += 1
+        cursor = stored.seq
+        let include = types.len() == 0
+        if !include {
+            let tname = stored.op.type_name()
+            for t in types {
+                if t == tname { include = true }
+            }
+        }
+        if include { out.push(stored.clone()) }
+    }
+    resp.ops = out
+    resp.next_cursor = cursor
+    resp
+}
+
+pub fn Server.snapshot(s: Server) -> Snapshot {
+    Snapshot {
+        snapshot_seq: s.seq,
+        catalog_seq: 0,
+        min_retained_seq: s.min_retained_seq,
+        log_epoch: s.log_epoch.clone(),
+        server_time_ms: s.now_ms,
+        server_hlc: s.server_hlc.clone(),
+        state: s.state.clone(),
+        assets: s.catalog.clone(),
+    }
+}
+
+/// Snapshot at the compacted base S; pulling ops with seq > S replays the suffix.
+pub fn Server.base_snapshot(s: Server) -> Snapshot {
+    Snapshot {
+        snapshot_seq: s.base_seq,
+        catalog_seq: 0,
+        min_retained_seq: s.min_retained_seq,
+        log_epoch: s.log_epoch.clone(),
+        server_time_ms: s.now_ms,
+        server_hlc: s.server_hlc.clone(),
+        state: s.base_state.clone(),
+        assets: s.catalog.clone(),
+    }
+}
+
+pub fn Server.compact(mut s: Server) -> CompactionResult {
+    let archived = s.live_ops.len()
+    for stored in s.live_ops {
+        s.archive_ops.push(stored.clone())
+    }
+    s.base_state = s.state.clone()
+    s.base_seq = s.seq
+    s.min_retained_seq = s.seq + 1
+    s.live_ops = []
+    s.compaction_count += 1
+    CompactionResult {
+        snapshot_seq: s.base_seq,
+        archived_ops: archived,
+        min_retained_seq: s.min_retained_seq,
+        log_epoch: s.log_epoch.clone(),
+    }
+}
+
+/// Restore a backup as the live server under a fresh log epoch (old epoch clients must resnapshot).
+pub fn Server.restored(backup: Server, new_epoch: str) -> Server {
+    let s = backup.clone()
+    s.log_epoch = new_epoch.clone()
+    s
+}
+
+pub fn Server.rotate_epoch(mut s: Server, new_epoch: str) {
+    s.log_epoch = new_epoch.clone()
+}
+
+pub fn Server.all_ops_sorted(s: Server) -> Vec<StoredOp> {
+    let all: Vec<StoredOp> = []
+    for a in s.archive_ops { all.push(a.clone()) }
+    for l in s.live_ops { all.push(l.clone()) }
+    all.sort_by { a, b => a.seq.cmp(b.seq) }
+    all
+}

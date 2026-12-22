@@ -1,0 +1,75 @@
+namespace spike_pdf
+
+priv fn probe_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("fixtures/$name")?
+}
+
+priv fn probe_error(data: [u8]) -> Option<pdf.Error> {
+    try {
+        let _ = inspect(data)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "pkg/pdf parses generated one/two-page fixtures and extracts text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let one = probe_fixture("simple_1page.pdf")?
+        let p1 = inspect(one.view_of())?
+        assert p1.page_count == 1u64 && p1.quick_page_count == 1u64 && p1.page_count_agrees
+        assert p1.is_14()
+        assert p1.objects >= 4u64 && p1.streams == 1u64
+        assert p1.text.contains("Sanguine S3 - page one")
+        assert p1.text.contains("Blood pkg/pdf + PDFium spike")
+        assert p1.text_len > 0u64
+        assert p1.form_feed_pages == 1u64
+
+        let two = probe_fixture("simple_2page.pdf")?
+        let p2 = inspect(two.view_of())?
+        assert p2.page_count == 2u64 && p2.quick_page_count == 2u64 && p2.page_count_agrees
+        assert p2.streams == 2u64
+        assert p2.text.contains("Sanguine S3 - page one")
+        assert p2.text.contains("Sanguine S3 - page two")
+        assert p2.text.contains("second page text")
+        assert p2.form_feed_pages == 2u64
+    }
+}
+
+test "pkg/pdf parses a real W3C FlateDecode fixture" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let real = probe_fixture("real_dummy.pdf")?
+        let p = inspect(real.view_of())?
+        assert p.page_count == 1u64 && p.quick_page_count == 1u64 && p.page_count_agrees
+        assert p.is_14()
+        assert p.objects > 0u64 && p.streams >= 1u64
+        // pkg/pdf extracts 21 raw single-byte codes for this font; it has no ToUnicode/CMap
+        // decoding, so the readable string "Dummy PDF file" is NOT recovered (documented gap).
+        assert p.text_len == 21u64
+        assert !p.text.contains("Dummy PDF file")
+    }
+}
+
+test "pkg/pdf rejects encrypted, corrupt, truncated and non-PDF input with typed errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let enc = probe_fixture("encrypted_rc4.pdf")?
+        let e = probe_error(enc.view_of())
+        assert e is .Some(.Unsupported { .. })
+        let .Some(enc_err) = e else { assert false; return }
+        assert classify_error(enc_err) is PdfFailureKind.EncryptedOrUnsupported
+        assert failure_kind(enc.view_of()) == .Some(PdfFailureKind.EncryptedOrUnsupported)
+
+        let corrupt = probe_fixture("corrupt.pdf")?
+        let cerr = probe_error(corrupt.view_of())
+        assert cerr is .Some(_)
+        let .Some(ce) = cerr else { assert false; return }
+        let ck = classify_error(ce)
+        assert ck is PdfFailureKind.Corrupt || ck is PdfFailureKind.MissingXrefOrTrailer || ck is PdfFailureKind.InvalidHeader
+
+        let trunc = probe_fixture("truncated.pdf")?
+        assert failure_kind(trunc.view_of()) is .Some(_)
+        let junk: Vec<u8> = [0x68u8, 0x65u8, 0x6cu8, 0x6cu8, 0x6fu8]
+        assert failure_kind(junk.view_of()) == .Some(PdfFailureKind.InvalidHeader)
+        assert failure_kind([]) == .Some(PdfFailureKind.InvalidHeader)
+    }
+}

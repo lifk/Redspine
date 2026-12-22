@@ -1,0 +1,127 @@
+namespace spike_sync
+
+/// Parsed HLC components. The wire HLC string is
+/// "{physical_utc_ms}-{counter_4_hex}-{device_id_first_8_hex}".
+pub struct HlcParts {
+    pub physical: u64 = 0
+    pub counter: u64 = 0
+    pub device_prefix: str = ""
+}
+
+pub fn hex_nibble(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u64()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a').to_u64() + 10) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A').to_u64() + 10) }
+    else { .None }
+}
+
+pub fn parse_hex_fixed(s: str, width: u64) -> Option<u64> {
+    if s.len() != width { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let n = hex_nibble(b) ?? return .None
+        v = v * 16 + n
+    }
+    .Some(v)
+}
+
+pub fn device_prefix(device_id: str) -> str {
+    let n = if device_id.len() >= 8 { 8 } else { device_id.len() }
+    device_id[0..n].clone()
+}
+
+pub fn format_hlc(physical: u64, counter: u64, device_id: str) -> str {
+    "${physical}-${std.text.fmt_hex_u64(counter, 4)}-${device_prefix(device_id)}"
+}
+
+pub fn parse_hlc(s: str) -> Option<HlcParts> {
+    let parts = s.split("-")
+    if parts.len() != 3 { return .None }
+    let physical = try { std.text.parse_u64(parts[0])? } catch { _ => return .None }
+    let counter = parse_hex_fixed(parts[1], 4) ?? return .None
+    if parts[2].len() != 8 { return .None }
+    if parse_hex_fixed(parts[2], 8) is .None { return .None }
+    .Some(HlcParts { physical: physical, counter: counter, device_prefix: parts[2].clone() })
+}
+
+/// Total order used for LWW registers and masks: (hlc, device_id, op_id).
+/// The HLC string contributes (physical, counter); the full device id and op id break ties.
+pub struct Key {
+    pub physical: u64 = 0
+    pub counter: u64 = 0
+    pub device_id: str = ""
+    pub op_id: str = ""
+}
+
+pub fn key_cmp(a: Key, b: Key) -> Ordering {
+    if a.physical != b.physical {
+        if a.physical < b.physical { .Less } else { .Greater }
+    } else if a.counter != b.counter {
+        if a.counter < b.counter { .Less } else { .Greater }
+    } else {
+        match std.text.cmp(a.device_id, b.device_id) {
+            .Less => .Less
+            .Equal => std.text.cmp(a.op_id, b.op_id)
+            .Greater => .Greater
+        }
+    }
+}
+
+pub fn key_gt(a: Key, b: Key) -> bool {
+    key_cmp(a, b) == .Greater
+}
+
+pub fn key_newer_or_anything(existing_set: bool, candidate: Key, existing: Key) -> bool {
+    if !existing_set { true } else { key_gt(candidate, existing) }
+}
+
+/// Client-side HLC generator/merger. Advance on send and on every server_hlc received.
+pub struct HlcClock {
+    pub physical: u64 = 0
+    pub counter: u64 = 0
+    pub device_id: str = ""
+}
+
+pub fn HlcClock.new(device_id: str) -> HlcClock {
+    HlcClock { physical: 0, counter: 0, device_id: device_id.clone() }
+}
+
+pub fn HlcClock.tick(mut c: HlcClock, wall_ms: u64) -> str {
+    if wall_ms > c.physical {
+        c.physical = wall_ms
+        c.counter = 0
+    } else {
+        c.counter += 1
+    }
+    format_hlc(c.physical, c.counter, c.device_id)
+}
+
+pub fn HlcClock.observe(mut c: HlcClock, hlc: str) {
+    let parsed = parse_hlc(hlc)
+    if parsed is .Some(p) {
+        if p.physical > c.physical {
+            c.physical = p.physical
+            c.counter = p.counter
+        } else if p.physical == c.physical {
+            if p.counter > c.counter { c.counter = p.counter }
+        }
+    }
+}
+
+/// Reset after clock_out_of_range: adopt server time/HLC, then future ticks increment.
+pub fn HlcClock.reset_to_server(mut c: HlcClock, server_time_ms: u64, server_hlc: str) {
+    c.physical = server_time_ms
+    c.counter = 0
+    c.observe(server_hlc)
+}
+
+/// Build the comparison key for an op. Assumes a well-formed HLC (validated before apply).
+pub fn key_of(op_hlc: str, device_id: str, op_id: str) -> Key {
+    let parsed = parse_hlc(op_hlc)
+    if parsed is .Some(p) {
+        Key { physical: p.physical, counter: p.counter, device_id: device_id.clone(), op_id: op_id.clone() }
+    } else {
+        Key { physical: 0, counter: 0, device_id: device_id.clone(), op_id: op_id.clone() }
+    }
+}

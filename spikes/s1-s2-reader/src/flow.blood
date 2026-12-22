@@ -1,0 +1,262 @@
+/// XHTML -> styled flow tree with exact local canonical code-point ranges.
+///
+/// Supported content subset (v0.0.19 spike):
+///  - blocks: p, h1..h6 (h6 mapped to Heading3), li, blockquote, pre, figure, hr, td/th,
+///    div/section/article/aside (generic containers); unknown blocks flatten into the current block.
+///  - inline: em/i, strong/b, u, s, code, sup, sub, a, br, img, ruby (runs flattened), span.
+///  - inline style attribute: display:none, font-weight:bold, font-style:italic, text-decoration:underline.
+///  - external CSS stylesheets are ignored (see RESULTS.md).
+namespace spike_reader.flow
+
+@derive(Copy, Eq, Show)
+pub struct InlineStyle {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub code: bool = false
+    pub sup: bool = false
+    pub sub: bool = false
+    pub link: bool = false
+    pub hidden: bool = false
+}
+
+pub fn InlineStyle.default() -> InlineStyle { InlineStyle {} }
+
+@derive(Copy, Eq, Show)
+pub enum RunKind {
+    Text
+    Image
+    Break
+}
+
+pub struct Run {
+    pub kind: RunKind
+    pub text: str
+    pub start: u64
+    pub end: u64
+    pub style: InlineStyle
+    pub href: str
+    pub src: str
+    pub alt: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum BlockKind {
+    Paragraph
+    Heading1
+    Heading2
+    Heading3
+    ListItem
+    Blockquote
+    Pre
+    Figure
+    Rule
+    TableCell
+    Generic
+}
+
+pub struct Block {
+    pub kind: BlockKind
+    pub runs: Vec<Run>
+}
+
+pub struct ChapterFlow {
+    pub href: str
+    pub text: str
+    pub weight: u64
+    pub synthetic: bool
+    pub blocks: Vec<Block>
+}
+
+struct FlowBuilder {
+    text: str
+    cursor: u64
+    blocks: Vec<Block>
+    current: Option<u64>
+}
+
+fn block_kind_for(tag: str) -> Option<BlockKind> {
+    if tag == "p" { .Some(.Paragraph) }
+    else if tag == "h1" { .Some(.Heading1) }
+    else if tag == "h2" { .Some(.Heading2) }
+    else if tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6" { .Some(.Heading3) }
+    else if tag == "li" { .Some(.ListItem) }
+    else if tag == "blockquote" { .Some(.Blockquote) }
+    else if tag == "pre" { .Some(.Pre) }
+    else if tag == "figure" || tag == "figcaption" { .Some(.Figure) }
+    else if tag == "hr" { .Some(.Rule) }
+    else if tag == "td" || tag == "th" { .Some(.TableCell) }
+    else if tag == "div" || tag == "section" || tag == "article" || tag == "aside" || tag == "body" || tag == "main" || tag == "header" || tag == "footer" || tag == "nav" || tag == "ul" || tag == "ol" || tag == "table" || tag == "tr" || tag == "ruby" || tag == "rt" || tag == "rp" {
+        .Some(.Generic)
+    } else { .None }
+}
+
+pub fn is_skipped_tag(tag: str) -> bool {
+    tag == "script" || tag == "style" || tag == "noscript" || tag == "template"
+}
+
+priv fn open_block(mut b: FlowBuilder, kind: BlockKind) -> u64 {
+    b.current = .None
+    let idx = b.blocks.len()
+    b.blocks.push(Block { kind, runs: Vec.new<Run>() })
+    b.current = .Some(idx)
+    idx
+}
+
+priv fn flush_block(mut b: FlowBuilder) {
+    b.current = .None
+}
+
+priv fn add_run(mut b: FlowBuilder, move run: Run) {
+    if b.current.is_none() {
+        let _ = open_block(mut b, BlockKind.Paragraph)
+    }
+    let idx = b.current ?? 0u64
+    b.blocks[idx].runs.push(move run)
+}
+
+priv fn apply_inline_style(st_in: InlineStyle, raw: str) -> InlineStyle {
+    let st = st_in
+    if raw.is_empty() { return st }
+    if raw.contains("display:none") || raw.contains("display: none") { st.hidden = true }
+    if raw.contains("font-weight:bold") || raw.contains("font-weight: bold") || raw.contains("font-weight:700") { st.bold = true }
+    if raw.contains("font-style:italic") || raw.contains("font-style: italic") { st.italic = true }
+    if raw.contains("text-decoration:underline") || raw.contains("text-decoration: underline") { st.underline = true }
+    st
+}
+
+priv fn style_for(tag: str, node: spike_reader.dom.DomNode, parent: InlineStyle) -> InlineStyle {
+    let st = parent
+    if tag == "em" || tag == "i" { st.italic = true }
+    else if tag == "strong" || tag == "b" { st.bold = true }
+    else if tag == "u" || tag == "s" { st.underline = true }
+    else if tag == "code" || tag == "tt" { st.code = true }
+    else if tag == "sup" { st.sup = true }
+    else if tag == "sub" { st.sub = true }
+    else if tag == "a" { st.link = true }
+    if node.attr("class") is .Some(cls) && cls.contains("hidden") { st.hidden = true }
+    if node.attr("style") is .Some(raw) { st = apply_inline_style(st, raw) }
+    if node.attr("hidden") is .Some(_) { st.hidden = true }
+    st
+}
+
+priv fn visit_children(mut b: FlowBuilder, d: spike_reader.dom.Dom, id: u64, st: InlineStyle, href: str) {
+    let node = d.nodes[id]
+    for i in 0..node.children.len() {
+        visit(mut b, d, node.children[i], st, href)
+    }
+}
+
+priv fn visit(mut b: FlowBuilder, d: spike_reader.dom.Dom, id: u64, st_in: InlineStyle, href: str) {
+    let node = d.nodes[id]
+    if node.is_text {
+        let norm: str = spike_reader.text.collapse_ascii_ws(node.text)
+        let n: u64 = spike_reader.text.cp_count(norm)
+        let start: u64 = b.cursor
+        let end: u64 = start + n
+        if n > 0u64 {
+            std.text.push(mut b.text, norm)
+            b.cursor = end
+            if !st_in.hidden {
+                let run = Run {
+                    kind: RunKind.Text,
+                    text: norm,
+                    start,
+                    end,
+                    style: st_in,
+                    href: href.clone(),
+                    src: "",
+                    alt: "",
+                }
+                add_run(mut b, move run)
+            }
+        }
+        return
+    }
+    let tag = node.tag
+    if spike_reader.flow.is_skipped_tag(tag) { return }
+    if tag == "img" {
+        let src: str = node.attr("src") ?? ""
+        let alt: str = node.attr("alt") ?? ""
+        let at: u64 = b.cursor
+        let run = Run {
+            kind: RunKind.Image,
+            text: "",
+            start: at,
+            end: at,
+            style: st_in,
+            href: href.clone(),
+            src,
+            alt,
+        }
+        add_run(mut b, move run)
+        return
+    }
+    if tag == "br" {
+        let at: u64 = b.cursor
+        let run = Run {
+            kind: RunKind.Break,
+            text: "",
+            start: at,
+            end: at,
+            style: st_in,
+            href: href.clone(),
+            src: "",
+            alt: "",
+        }
+        add_run(mut b, move run)
+        return
+    }
+    let bk = block_kind_for(tag)
+    if bk is .Some(k) {
+        let _ = open_block(mut b, k)
+    }
+    let st2 = style_for(tag, node, st_in)
+    if tag == "a" {
+        let link_href: str = node.attr("href") ?? ""
+        visit_children(mut b, d, id, st2, link_href)
+    } else {
+        visit_children(mut b, d, id, st2, href)
+    }
+    if bk is .Some(_) {
+        flush_block(mut b)
+    }
+}
+
+/// Build canonical text + flow tree for one XHTML document. Text model traversal and flow runs
+/// share this single pass, so ranges cannot drift from ChapterFlow.text.
+pub fn build_from_dom(d: spike_reader.dom.Dom, href: str) -> ChapterFlow {
+    let body = d.find("body") ?? d.root
+    let b = FlowBuilder {
+        text: "",
+        cursor: 0u64,
+        blocks: Vec.new<Block>(),
+        current: .None,
+    }
+    visit(mut b, d, body, InlineStyle.default(), "")
+    let n: u64 = spike_reader.text.cp_count(b.text)
+    let synthetic: bool = n == 0u64
+    let weight: u64 = if synthetic { 1u64 } else { n }
+    ChapterFlow { href: href.clone(), text: b.text, weight, synthetic, blocks: b.blocks }
+}
+
+pub fn build_xhtml(bytes: [u8], href: str) -> ChapterFlow fails { spike_reader.dom.ParseError } {
+    let d = spike_reader.dom.parse(bytes)?
+    build_from_dom(d, href)
+}
+
+/// Find all occurrence start offsets (code points) of needle in canonical text.
+pub fn find_all_cp(haystack: str, needle: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if needle.is_empty() { return out }
+    let hay_cp: u64 = spike_reader.text.cp_count(haystack)
+    let n_cp: u64 = spike_reader.text.cp_count(needle)
+    if n_cp > hay_cp { return out }
+    let limit: u64 = hay_cp - n_cp
+    for i in 0..=limit {
+        if spike_reader.text.cp_slice(haystack, i, i + n_cp) == needle {
+            out.push(i)
+        }
+    }
+    out
+}

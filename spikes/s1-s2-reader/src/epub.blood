@@ -1,0 +1,260 @@
+/// EPUB container -> OPF -> spine -> XHTML -> epub_text_v1 model + flow trees.
+/// Uses pkg/zip for the container and pkg/xml through spike_reader.dom for XML/XHTML.
+namespace spike_reader.epub
+
+@derive(Eq, Show, Copy)
+pub enum EpubError {
+    BadZip
+    BadContainer
+    MissingOpf
+    BadOpf
+    EmptySpine
+    MissingManifestItem
+    MissingEntry
+    FixedLayout
+    InvalidXhtml
+}
+
+pub struct ManifestItem {
+    pub id: str
+    pub href: str
+    pub path: str
+    pub media_type: str
+}
+
+pub struct SpineItem {
+    pub index: u64
+    pub href: str
+    pub path: str
+    pub weight: u64
+    pub cumulative: u64
+    pub text: str
+}
+
+pub struct EpubBook {
+    pub title: str
+    pub opf_path: str
+    pub manifest: Vec<ManifestItem>
+    pub spine: Vec<SpineItem>
+    pub flows: Vec<spike_reader.flow.ChapterFlow>
+    pub model: spike_reader.text.TextModel
+}
+
+/// Directory part of a zip path ("OEBPS/content.opf" -> "OEBPS"; "content.opf" -> "").
+pub fn path_dir(path: str) -> str {
+    let last: u64 = 0u64
+    let found: bool = false
+    for i in 0..path.len {
+        if path.byte(i) == 47u8 {
+            last = i
+            found = true
+        }
+    }
+    if !found { "" } else { path[0..last] }
+}
+
+/// Join and normalize a relative href against a base directory (handles . and .. segments).
+pub fn join_path(base: str, rel: str) -> str {
+    // Avoid str +: build with interpolation.
+    let combined: str = if rel.starts_with("/") {
+        rel[1..rel.len].clone()
+    } else if base.is_empty() {
+        rel.clone()
+    } else {
+        "${base}/${rel}"
+    }
+    let segs: Vec<str> = []
+    for part in combined.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if segs.len() > 0u64 { segs.truncate(segs.len() - 1u64) }
+        } else {
+            segs.push(part.clone())
+        }
+    }
+    let out: str = ""
+    for i in 0..segs.len() {
+        if i > 0u64 { std.text.push(mut out, "/") }
+        std.text.push(mut out, segs[i])
+    }
+    out
+}
+
+priv fn entry_bytes(archive: zip.Archive, path: str) -> Vec<u8> fails { EpubError } {
+    let b = try {
+        zip.Archive.bytes(archive, path, zip.Options.default())?
+    } catch {
+        _ => fail EpubError.MissingEntry
+    }
+    b
+}
+
+priv fn parse_xml(bytes: [u8]) -> spike_reader.dom.Dom fails { EpubError } {
+    let d = try {
+        spike_reader.dom.parse(bytes)?
+    } catch {
+        _ => fail EpubError.BadOpf
+    }
+    d
+}
+
+priv fn parse_xhtml_dom(bytes: [u8]) -> spike_reader.dom.Dom fails { EpubError } {
+    let d = try {
+        spike_reader.dom.parse(bytes)?
+    } catch {
+        _ => fail EpubError.InvalidXhtml
+    }
+    d
+}
+
+pub fn open_epub(data: [u8]) -> EpubBook fails { EpubError } {
+    let archive = try {
+        zip.Archive.from_bytes(data)?
+    } catch {
+        _ => fail EpubError.BadZip
+    }
+    // Container XML -> OPF path.
+    let container_bytes = entry_bytes(archive, "META-INF/container.xml")?
+    let cdom = try {
+        spike_reader.dom.parse(container_bytes.view_of())?
+    } catch {
+        _ => fail EpubError.BadContainer
+    }
+    let rootfile_id: Option<u64> = cdom.find("rootfile")
+    let opf_path: str = match rootfile_id {
+        .None => fail EpubError.BadContainer,
+        .Some(id) => cdom.nodes[id].attr("full-path") ?? "",
+    }
+    if opf_path.is_empty() { fail EpubError.BadContainer }
+    let opf_bytes = entry_bytes(archive, opf_path)?
+    let opf = try {
+        spike_reader.dom.parse(opf_bytes.view_of())?
+    } catch {
+        _ => fail EpubError.BadOpf
+    }
+    let opf_dir: str = path_dir(opf_path)
+    // Title from first dc:title.
+    let title_ids = opf.elements("title")
+    let title: str = if title_ids.len() > 0u64 { opf.text_of(title_ids[0]) } else { "" }
+    // Refuse fixed-layout OPF (rendition:layout = pre-paginated).
+    for mid in opf.elements("meta") {
+        let mnode = opf.nodes[mid]
+        if mnode.attr("property") is .Some(prop) && prop == "rendition:layout" {
+            if opf.text_of(mid) == "pre-paginated" { fail EpubError.FixedLayout }
+        }
+    }
+    // Manifest.
+    let manifest: Vec<ManifestItem> = []
+    for iid in opf.elements("item") {
+        let inode = opf.nodes[iid]
+        let id: str = inode.attr("id") ?? ""
+        let href: str = inode.attr("href") ?? ""
+        let media_type: str = inode.attr("media-type") ?? ""
+        if !id.is_empty() && !href.is_empty() {
+            manifest.push(ManifestItem { id, href: href.clone(), path: join_path(opf_dir, href), media_type })
+        }
+    }
+    // Spine.
+    let refs = opf.elements("itemref")
+    if refs.len() == 0u64 { fail EpubError.EmptySpine }
+    let spine: Vec<SpineItem> = []
+    let flows: Vec<spike_reader.flow.ChapterFlow> = []
+    let infos: Vec<spike_reader.text.SpineInfo> = []
+    let cumulative: u64 = 0u64
+    let sindex: u64 = 0u64
+    for rid in refs {
+        let rnode = opf.nodes[rid]
+        let idref: str = rnode.attr("idref") ?? ""
+        let found: Option<ManifestItem> = .None
+        for it in manifest {
+            if it.id == idref {
+                found = .Some(ManifestItem { id: it.id.clone(), href: it.href.clone(), path: it.path.clone(), media_type: it.media_type.clone() })
+                break
+            }
+        }
+        let mitem: ManifestItem = match found {
+            .None => fail EpubError.MissingManifestItem,
+            .Some(m) => m,
+        }
+        let xhtml_bytes = entry_bytes(archive, mitem.path)?
+        let d = parse_xhtml_dom(xhtml_bytes.view_of())?
+        let ch = spike_reader.flow.build_from_dom(d, mitem.href.clone())
+        infos.push(spike_reader.text.spine_info(sindex, mitem.href.clone(), ch.text))
+        spine.push(SpineItem {
+            index: sindex,
+            href: mitem.href.clone(),
+            path: mitem.path.clone(),
+            weight: ch.weight,
+            cumulative,
+            text: ch.text.clone(),
+        })
+        cumulative += ch.weight
+        flows.push(ch)
+        sindex += 1u64
+    }
+    let model = spike_reader.text.TextModel.finalize(spike_reader.text.MODEL_VERSION, infos.view_of())
+    EpubBook { title, opf_path, manifest, spine, flows, model }
+}
+
+/// Compare the locally recomputed model with a server manifest. Returns the first mismatch
+/// diagnostic text, or None when every version/total/spine weight/hash matches.
+pub fn verify_manifest(book: EpubBook, expected: spike_reader.text.TextModel) -> Option<str> {
+    if book.model.version != expected.version {
+        return .Some("version local=${book.model.version} manifest=${expected.version}")
+    }
+    if book.model.total != expected.total {
+        return .Some("total local=${book.model.total} manifest=${expected.total}")
+    }
+    if book.spine.len() != expected.spine.len() {
+        return .Some("spine_count local=${book.spine.len()} manifest=${expected.spine.len()}")
+    }
+    for i in 0..book.spine.len() {
+        let s = book.spine[i]
+        let e = expected.spine[i]
+        if s.href != e.href {
+            return .Some("href index=${i} local=${s.href} manifest=${e.href}")
+        }
+        if s.weight != e.weight {
+            return .Some("weight href=${s.href} local=${s.weight} manifest=${e.weight}")
+        }
+        let h: str = spike_reader.text.sha256_str(s.text)
+        if h != e.text_hash {
+            return .Some("hash href=${s.href} local=${h} manifest=${e.text_hash}")
+        }
+        if s.cumulative != e.cumulative {
+            return .Some("cumulative href=${s.href} local=${s.cumulative} manifest=${e.cumulative}")
+        }
+    }
+    .None
+}
+
+/// Slice the canonical text of a spine item/global range.
+pub fn global_slice(book: EpubBook, start: u64, end: u64) -> str {
+    let out: str = ""
+    for i in 0..book.spine.len() {
+        let s = book.spine[i]
+        let g0 = s.cumulative
+        let g1 = g0 + s.weight
+        if g1 <= start || g0 >= end { continue }
+        let l0: u64 = if start > g0 { start - g0 } else { 0u64 }
+        let l1: u64 = if end < g1 { end - g0 } else { s.weight }
+        if s.weight == 1u64 && spike_reader.text.cp_count(s.text) == 0u64 {
+            // Synthetic unit: no text.
+        } else {
+            std.text.push(mut out, spike_reader.text.cp_slice(s.text, l0, l1))
+        }
+    }
+    out
+}
+
+/// Map a global canonical offset to (spine_index, local_offset). Clamps to total.
+pub fn locate_global(book: EpubBook, offset: u64) -> (u64, u64) {
+    if book.spine.len() == 0u64 { return (0u64, 0u64) }
+    for i in 0..book.spine.len() {
+        let s = book.spine[i]
+        if offset < s.cumulative + s.weight { return (i, offset - s.cumulative) }
+    }
+    let last = book.spine.len() - 1u64
+    let s = book.spine[last]
+    (last, s.weight)
+}

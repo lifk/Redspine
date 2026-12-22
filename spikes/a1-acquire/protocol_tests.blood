@@ -1,0 +1,182 @@
+/// Unit tests for pure protocol logic.
+namespace spike_acquire
+
+fn names_of(lines: Vec<str>) -> NamesTracker fails { LineError } {
+    let t = NamesTracker.new()
+    for raw in lines {
+        let line = parse_line(raw)?
+        let _ = t.feed(line)
+    }
+    t
+}
+
+fn line_fails(raw: str) -> bool {
+    try { let _ = parse_line(raw)?; false } catch { _ => true }
+}
+
+fn result_fails(raw: str) -> bool {
+    try { let _ = parse_search_result(raw)?; false } catch { _ => true }
+}
+
+fn dcc_body_fails(raw: str) -> bool {
+    try { let _ = parse_dcc_send_body(raw)?; false } catch { _ => true }
+}
+
+fn dcc_line_fails(line: IrccLine) -> bool {
+    try { let _ = parse_dcc_send_line(line)?; false } catch { _ => true }
+}
+
+test "IRC line parser splits prefix, nick, command, params and trailing" {
+    let l = parse_line(":bookserver!~srv@host PRIVMSG #ebooks :@search dune\r\n")?
+    assert l.command == "PRIVMSG"
+    assert l.nick is .Some("bookserver")
+    assert l.prefix is .Some("bookserver!~srv@host")
+    assert l.params.len() == 1u64 && l.params[0] == "#ebooks"
+    assert l.trailing is .Some("@search dune")
+    let pong = parse_line("PING :abc123\n")?
+    assert pong.command == "PING"
+    assert pong.trailing is .Some("abc123")
+    let mid = parse_line("001 Sanguine :Welcome")?
+    assert mid.params.len() == 1u64 && mid.params[0] == "Sanguine"
+    assert mid.trailing is .Some("Welcome")
+    assert line_fails("\r\n")
+    assert line_fails(":onlyprefix")
+}
+
+test "CTCP VERSION and PING/PONG formatting is honest and exact" {
+    assert ctcp_version_payload("0.0.19") == "\x01VERSION Sanguine 0.0.19\x01"
+    assert format_ctcp_version_reply("alice", "0.0.19") == "NOTICE alice :\x01VERSION Sanguine 0.0.19\x01\r\n"
+    let reply = format_ctcp_version_reply("alice", "0.0.19")
+    assert !reply.contains("OpenBooks")
+    let req = parse_line(":alice!u@h PRIVMSG Sanguine :\x01VERSION\x01\r\n")?
+    assert ctcp_version_requester(req) is .Some("alice")
+    let not_req = parse_line(":alice!u@h PRIVMSG Sanguine :hello\r\n")?
+    assert ctcp_version_requester(not_req).is_none()
+    assert format_pong("abc123") == "PONG :abc123\r\n"
+}
+
+test "NAMES 353 chunking and 366 completion track elevated and regular nicks" {
+    let t = names_of([
+        ":srv 353 Sanguine = #ebooks :~server1 @server2 +helper",
+        ":srv 353 Sanguine = #ebooks :regular1 Sanguine regular2 %mod",
+        ":srv 366 Sanguine #ebooks :End of /NAMES list.",
+    ])?
+    assert t.complete
+    assert t.channel is .Some("#ebooks")
+    assert t.lines == 3u64
+    assert t.elevated_count() == 4u64
+    assert t.regular_count() == 3u64
+    assert t.is_elevated("server1")
+    assert t.is_elevated("SERVER2")
+    assert t.is_elevated("helper")
+    assert t.is_elevated("mod")
+    assert t.is_in_channel("Regular1")
+    assert !t.is_elevated("regular1")
+    assert !t.is_in_channel("stranger")
+    assert !t.is_elevated("stranger")
+}
+
+test "NAMES duplicate nick updates prefix and completes only on 366" {
+    let t = NamesTracker.new()
+    let _ = t.feed(parse_line(":srv 353 me = #ebooks :bob alice")?)
+    assert !t.complete
+    assert !t.is_elevated("bob")
+    let _ = t.feed(parse_line(":srv 353 me = #ebooks :+bob")?)
+    assert t.is_elevated("bob")
+    assert t.users.len() == 2u64
+    let _ = t.feed(parse_line(":srv 366 me #ebooks :End")?)
+    assert t.complete
+}
+
+test "search result parser handles grammar, dots and %hash% author prefix" {
+    let r = parse_search_result("!Oatmeal - F. Scott Fitzgerald - The Great Gatsby.epub ::INFO:: 548399")?
+    assert r.server == "Oatmeal"
+    assert r.author == "F. Scott Fitzgerald"
+    assert r.title == "The Great Gatsby"
+    assert r.ext == "epub"
+    assert r.size == 548_399u64
+    assert r.author_hash.is_none()
+    assert r.raw == "!Oatmeal - F. Scott Fitzgerald - The Great Gatsby.epub ::INFO:: 548399"
+    let h = parse_search_result("  !BookServer %abc123% Jane Doe - A.B.C.epub ::INFO:: 42  ") ?
+    assert h.author_hash is .Some("abc123")
+    assert h.author == "Jane Doe"
+    assert h.title == "A.B.C"
+    assert h.ext == "epub"
+    assert h.size == 42u64
+    assert h.raw == "!BookServer %abc123% Jane Doe - A.B.C.epub ::INFO:: 42"
+    let pdf = parse_search_result("!Srv Author - Book.PDF ::INFO:: 100")?
+    assert pdf.ext == "pdf"
+    assert result_is_allowed_format(pdf, ["epub", "pdf"])
+    assert !result_is_allowed_format(pdf, ["epub"])
+}
+
+test "search result parser rejects malformed lines" {
+    assert result_fails("hello")
+    assert result_fails("!Oatmeal - Author - Title.epub")
+    assert result_fails("!Oatmeal - Title.epub ::INFO:: 10")
+    assert result_fails("!Oatmeal Author Title.epub ::INFO:: 10")
+    assert result_fails("!Oatmeal Author - Title.epub ::INFO:: 0")
+    assert result_fails("!Oatmeal Author - Title.epub ::INFO:: 12x")
+    assert result_fails("!Oatmeal Author - Title.exe ::INFO:: 10")
+    assert result_fails("!Oatmeal Author - Title ::INFO:: 10")
+}
+
+test "search command and result echo formatting with spacing gate" {
+    assert format_search_command(" #ebooks ", "search", "  dune messiah  ") is .Some("PRIVMSG #ebooks :@search dune messiah\r\n")
+    assert format_search_command("#ebooks", "search", "").is_none()
+    assert format_search_command("#ebooks", "search", "bad\nquery").is_none()
+    assert format_search_command("ebooks", "search", "dune").is_none()
+    let r = parse_search_result("!Srv %aa11% Author - Title.epub ::INFO:: 99")?
+    assert format_result_echo("#ebooks", r) is .Some("PRIVMSG #ebooks :!Srv %aa11% Author - Title.epub ::INFO:: 99\r\n")
+    // Minimum 10 s spacing is enforced even when a smaller value is requested.
+    let gate = Pacer.search(1u64)
+    assert gate.spacing_ns == 10_000_000_000u64
+    assert gate.try_take(0u64)
+    assert !gate.try_take(9_899_000_000u64)
+    assert gate.wait_ms(9_899_000_000u64) == 101u64
+    assert !gate.try_take(9_999_999_999u64)
+    assert gate.try_take(10_000_000_000u64)
+    let slow = Pacer.search(15_000u64)
+    assert slow.spacing_ns == 15_000_000_000u64
+    let cmd = Pacer.command(500u64)
+    assert cmd.try_take(0u64)
+    assert cmd.wait_ms(250_000_000u64) == 250u64
+    assert !cmd.try_take(499_999_999u64)
+    assert cmd.try_take(500_000_000u64)
+}
+
+test "DCC SEND parser handles quoted, unquoted and framed lines" {
+    let line = parse_line(":bookserver!s@h PRIVMSG Sanguine :\x01DCC SEND \"Sanguine_results_for_dune.zip\" 2130706433 5000 1234\x01\r\n")?
+    let o = parse_dcc_send_line(line)?
+    assert o.offered_name == "Sanguine_results_for_dune.zip"
+    assert o.ip == 2_130_706_433u32
+    assert o.port == 5000u16
+    assert o.size == 1234u64
+    assert o.sender is .Some("bookserver")
+    let o2 = parse_dcc_send_body("book.epub 134744072 65000 999 token")?
+    assert o2.offered_name == "book.epub"
+    assert o2.ip == 134_744_072u32
+    assert o2.port == 65_000u16
+    assert o2.size == 999u64
+    assert dcc_body_fails("book.epub 1 2")
+    assert dcc_body_fails("\"unterminated 1 2 3")
+    assert dcc_body_fails("book.epub -1 5000 10")
+    assert dcc_body_fails("book.epub 4294967296 5000 10")
+    assert dcc_body_fails("book.epub 1 0 10")
+    assert dcc_body_fails("book.epub 1 65536 10")
+    assert dcc_body_fails("book.epub 1 5000 nope")
+    assert dcc_body_fails("book.epub 1 5000 10 a b")
+    let ordinary = parse_line(":alice!u@h PRIVMSG Sanguine :hello")?
+    assert dcc_line_fails(ordinary)
+}
+
+test "offered filename sanitation strips paths, controls and leading dots" {
+    assert sanitize_offered_name("../../etc/passwd") == "passwd"
+    assert sanitize_offered_name("passwd") == "passwd"
+    assert sanitize_offered_name("..\\..\\evil.epub") == "evil.epub"
+    assert sanitize_offered_name(".hidden.epub") == "hidden.epub"
+    assert sanitize_offered_name("bad\x01name\x7f.epub") == "badname.epub"
+    assert sanitize_offered_name("..") == "download"
+    let long = sanitize_offered_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.epub")
+    assert long.len() <= 180u64
+}

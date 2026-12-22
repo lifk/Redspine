@@ -1,0 +1,192 @@
+namespace spike_sync
+
+const T0X: u64 = 1_700_000_000_000
+const DEVA: str = "019b5c30-1111-7000-8000-000000000001"
+const DEVB: str = "019b5c31-1111-7000-8000-000000000012"
+
+fn read_state_of(st: UserState, id: str) -> ReadAssetState {
+    if st.read_states.get_view(id) is .Some(v) { v.to_owned() }
+    else { ReadAssetState { asset_id: id.clone() } }
+}
+
+test "outbox lost response replay returns duplicates and keeps counts" {
+    let s = Server.new("u1", "ep-1")
+    s.add_device(DEVA)
+    s.add_asset("a", 100, "pdf_pages_v1")
+    let c = Client.new("u1", DEVA)
+    c.add_asset("a", 100, "pdf_pages_v1")
+    c.log_epoch = "ep-1"
+    for i in 0..20 {
+        let rs: Vec<Range> = [Range { start: i * 3, end: i * 3 + 2 }]
+        c.enqueue_at(T0X + i, 0, .ReadEvidence(ReadEvidence {
+            asset_id: "a", ranges: rs, source: "page_view",
+        }))
+    }
+    assert c.outbox.len() == 20
+    let batch: Vec<Op> = []
+    for i in 0..20 { batch.push(c.outbox[i].clone()) }
+    // Server commits, response is lost: client outbox is not updated.
+    let first = s.push(DEVA, "ep-1", batch.clone())
+    assert first.accepted.len() == 20 && s.seq == 20
+    let h1 = state_hash(s.state)
+    let cov1 = covered_total(s.state)
+    assert c.outbox.len() == 20
+    // Retry the same 20 ops: all duplicates with original seqs; outbox drains.
+    let resp = c.push_ops(mut s, batch)
+    assert resp.status == 200 && resp.accepted.len() == 0 && resp.duplicates.len() == 20
+    assert resp.duplicates[0].seq == 1 && resp.duplicates[19].seq == 20
+    assert s.seq == 20 && state_hash(s.state) == h1 && covered_total(s.state) == cov1
+    assert c.outbox.len() == 0
+    // A fresh pull catches the client up with identical state.
+    let rep = c.sync(mut s, 5)
+    assert rep.converged
+    assert state_hash(c.state) == h1
+    assert c.applied_seq == 20
+}
+
+test "partial rejection dead-letters permanent and keeps retryable in outbox" {
+    let s = Server.new("u1", "ep-1")
+    s.add_device(DEVA)
+    s.add_asset("a", 100, "pdf_pages_v1")
+    let c = Client.new("u1", DEVA)
+    c.add_asset("a", 100, "pdf_pages_v1")
+    c.log_epoch = "ep-1"
+    let ok = c.enqueue_at(T0X + 10, 0, .ReadEvidence(ReadEvidence {
+        asset_id: "a", ranges: [Range { start: 0, end: 5 }], source: "page_view",
+    }))
+    let bad = c.enqueue_at(T0X + 11, 0, .ReadEvidence(ReadEvidence {
+        asset_id: "a", ranges: [Range { start: 90, end: 120 }], source: "page_view",
+    }))
+    let future = c.enqueue_at(T0X + 30 * 3_600_000, 0, .ReadEvidence(ReadEvidence {
+        asset_id: "a", ranges: [Range { start: 10, end: 20 }], source: "page_view",
+    }))
+    let future_id = future.op_id.clone()
+    let batch: Vec<Op> = [ok, bad, future]
+    let resp = c.push_ops(mut s, batch)
+    assert resp.accepted.len() == 1 && resp.rejected.len() == 2 && resp.rejected[0].code == "range_out_of_bounds"
+    assert resp.rejected[1].code == "clock_out_of_range" && resp.rejected[1].retryable
+    // Outbox retains only the retryable op; permanent rejection is dead-lettered.
+    assert c.outbox.len() == 1 && c.outbox[0].op_id == future_id
+    assert c.dead_letters.len() == 1 && c.dead_letters[0].code == "range_out_of_bounds"
+    // Sync resets clock for clock_out_of_range, retries, and converges.
+    let rep = c.sync(mut s, 100)
+    assert rep.converged
+    assert c.stats.clock_resets == 1
+    assert c.outbox.len() == 0
+    assert c.state.annotations.len() == 0
+    let r = read_state_of(s.state, "a")
+    // 0..5 and 10..20 accepted; out-of-bounds 90..120 never clamped.
+    assert r.covered_units == 15 && r.furthest_read_end == 20
+    assert state_hash(c.state) == state_hash(s.state)
+}
+
+test "random range algebra and evidence mask sweep equals pointwise reference" {
+    let rng = Rng.new(42)
+    let assets: Map<str, AssetInfo> = Map.new()
+    assets.insert("t", AssetInfo { asset_id: "t", coord_total: 24, coord_version: "fixed_pages" })
+    let st = UserState.new()
+    let ev_at: Vec<u64> = []
+    let mask_at: Vec<u64> = []
+    for u in 0..24 { ev_at.push(0); mask_at.push(0) }
+    let total_ops: u64 = 44
+    for i in 0..total_ops {
+        let rank = i + 1
+        let hlc = format_hlc(T0X + i, 0, DEVA)
+        let is_ev = rng.chance(60, 100)
+        if is_ev {
+            let ranges: Vec<Range> = []
+            let n = 1 + rng.range(3)
+            for _ in 0..n {
+                let s0 = rng.range(24)
+                let avail = 24 - s0
+                let cap = if avail > 10 { 10 } else { avail }
+                let len = 1 + rng.range(cap)
+                ranges.push(Range { start: s0, end: s0 + len })
+            }
+            for r in ranges {
+                for u in r.start..r.end { ev_at[u] = rank }
+            }
+            let op = Op {
+                op_id: "ev-${i}", device_id: DEVA, hlc: hlc, base_seq: 0,
+                body: .ReadEvidence(ReadEvidence { asset_id: "t", ranges: ranges, source: "page_view" }),
+            }
+            st.apply(op, rank, assets)
+        } else {
+            let whole = rng.chance(12, 100)
+            let kind = if rng.chance(50, 100) { "unread" } else { "reset" }
+            if whole {
+                for u in 0..24 { mask_at[u] = rank }
+                let op = Op {
+                    op_id: "mk-${i}", device_id: DEVA, hlc: hlc, base_seq: 0,
+                    body: .ReadMask(ReadMask { asset_id: "t", ranges: [], whole: true, kind: kind }),
+                }
+                st.apply(op, rank, assets)
+            } else {
+                let ranges: Vec<Range> = []
+                let n = 1 + rng.range(2)
+                for _ in 0..n {
+                    let s0 = rng.range(24)
+                    let avail = 24 - s0
+                    let cap = if avail > 8 { 8 } else { avail }
+                    let len = 1 + rng.range(cap)
+                    ranges.push(Range { start: s0, end: s0 + len })
+                }
+                for r in ranges {
+                    for u in r.start..r.end { mask_at[u] = rank }
+                }
+                let op = Op {
+                    op_id: "mk-${i}", device_id: DEVA, hlc: hlc, base_seq: 0,
+                    body: .ReadMask(ReadMask { asset_id: "t", ranges: ranges, whole: false, kind: kind }),
+                }
+                st.apply(op, rank, assets)
+            }
+        }
+        // Compare derived coverage with pointwise reference after every op.
+        let covered_ref: Vec<bool> = []
+        for u in 0..24 {
+            covered_ref.push(ev_at[u] > 0 && ev_at[u] > mask_at[u])
+        }
+        let exp: Vec<Range> = []
+        let u: u64 = 0
+        while u < 24 {
+            if covered_ref[u] {
+                let seg_start = u
+                while u < 24 && covered_ref[u] { u += 1 }
+                exp.push(Range { start: seg_start, end: u })
+            } else { u += 1 }
+        }
+        let rstate = read_state_of(st, "t")
+        assert rstate.ranges.len() == exp.len()
+        for j in 0..exp.len() {
+            assert rstate.ranges[j].start == exp[j].start && rstate.ranges[j].end == exp[j].end
+        }
+        assert rstate.covered_units == range_units(exp)
+        let frontier = if exp.len() > 0 && exp[0].start == 0 { exp[0].end } else { 0 }
+        assert rstate.contiguous_frontier_end == frontier
+        let furthest = if exp.len() > 0 { exp[exp.len() - 1].end } else { 0 }
+        assert rstate.furthest_read_end == furthest
+    }
+}
+
+test "range validator fuzz never clamps invalid input" {
+    let rng = Rng.new(77)
+    for i in 0..60 {
+        let total = 1 + rng.range(200)
+        let s0 = rng.range(total + 5)
+        let e0 = rng.range(total + 8)
+        let r = Range { start: s0, end: e0 }
+        let rs: Vec<Range> = [r]
+        let code = validate_ranges(rs, total)
+        if s0 >= e0 {
+            assert code == "range_invalid"
+        } else if e0 > total {
+            assert code == "range_out_of_bounds"
+        } else {
+            assert code == ""
+        }
+        // adjacent merge preserves union length
+        let adj: Vec<Range> = [Range { start: 0, end: 3 }, Range { start: 3, end: 5 }, Range { start: 5, end: 6 }]
+        let m = normalize_ranges(adj)
+        assert m.len() == 1 && m[0].start == 0 && m[0].end == 6
+    }
+}

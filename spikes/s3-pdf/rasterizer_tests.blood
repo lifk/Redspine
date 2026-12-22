@@ -1,0 +1,83 @@
+namespace spike_pdf
+
+priv fn expect_render_error(doc: RasterDocument, page: u32, scale: f64, rotation: Rotation) -> RasterError needs { PageRasterizer } {
+    try {
+        let _ = PageRasterizer.render_page(doc, page, scale, rotation)?
+        RasterError.InvalidRequest
+    } catch {
+        e => e,
+    }
+}
+
+priv fn backend_probe(page: u32, scale: f64, rot: Rotation) -> (u32, u32, u32, str) needs { PageRasterizer } fails { RasterError } {
+    let doc = PageRasterizer.open([])?
+    defer PageRasterizer.close(doc)
+    let n = PageRasterizer.page_count(doc)?
+    let bmp = PageRasterizer.render_page(doc, page, scale, rot)?
+    (n, bmp.width, bmp.height, bmp.sha256_hex())
+}
+
+test "fake rasterizer is deterministic, RGBA, non-blank and readable through the seam" {
+    provide { FakeRasterizer(3u32, 40u32, 20u32) } {
+        let doc = PageRasterizer.open([])?
+        assert PageRasterizer.page_count(doc)? == 3u32
+        let a = PageRasterizer.render_page(doc, 1u32, 1.0, Rotation.None)?
+        let b = PageRasterizer.render_page(doc, 1u32, 1.0, Rotation.None)?
+        assert a.is_well_formed()
+        assert a.width == 40u32 && a.height == 20u32 && a.pixels.len() == 3200u64
+        assert a.distinct_from_first() > 0u64
+        assert a.sha256_hex() == b.sha256_hex()
+        assert a.fnv1a64() == b.fnv1a64()
+        assert a.sha256_hex() == "381fdd53c5670eef25287eabca53ea1edef504bd5ad28dcd61d70e361635e3de"
+        assert a.fnv1a64() == 6366795888279157153u64
+        let .Some(px) = a.pixel(0u32, 1u32) else { assert false; return }
+        assert px == (255u8, 255u8, 0u8, 255u8)
+        let total: u64 = a.width.to_u64() * a.height.to_u64()
+        for i in 0..total {
+            assert a.pixels[i * 4u64 + 3u64] == 255u8
+        }
+        // Documented deterministic SHA-256 for this fixture/backend pair.
+        assert a.sha256_hex().len == 64u64
+        let via_seam = backend_probe(1u32, 1.0, Rotation.None)?
+        assert via_seam.0 == 3u32 && via_seam.1 == 40u32 && via_seam.2 == 20u32
+        assert via_seam.3 == a.sha256_hex()
+        PageRasterizer.close(doc)
+    }
+}
+
+test "fake rasterizer honors scale, rotation and rejects bad requests" {
+    provide { FakeRasterizer(3u32, 40u32, 20u32) } {
+        let doc = PageRasterizer.open([])?
+        let s2 = PageRasterizer.render_page(doc, 2u32, 2.0, Rotation.None)?
+        assert s2.width == 80u32 && s2.height == 40u32 && s2.pixels.len() == 12800u64
+        let r90 = PageRasterizer.render_page(doc, 2u32, 2.0, Rotation.Cw90)?
+        assert r90.width == 40u32 && r90.height == 80u32
+        assert r90.sha256_hex() != s2.sha256_hex()
+        let r180 = PageRasterizer.render_page(doc, 2u32, 2.0, Rotation.Cw180)?
+        let r270 = PageRasterizer.render_page(doc, 2u32, 2.0, Rotation.Cw270)?
+        assert r180.width == 80u32 && r180.height == 40u32
+        assert r270.width == 40u32 && r270.height == 80u32
+        assert r90.sha256_hex() != r270.sha256_hex()
+        assert expect_render_error(doc, 3u32, 1.0, Rotation.None) == RasterError.InvalidPage { page: 3u32 }
+        assert expect_render_error(doc, 0u32, 0.0, Rotation.None) == RasterError.InvalidScale
+        let zero: f64 = 0.0
+        let nan: f64 = zero / zero
+        assert expect_render_error(doc, 0u32, nan, Rotation.None) == RasterError.InvalidScale
+        assert expect_render_error(doc, 0u32, -1.0, Rotation.None) == RasterError.InvalidScale
+        let big_doc = provide { FakeRasterizer(1u32, 20000u32, 10u32) } { PageRasterizer.open([])? }
+        assert expect_render_error(big_doc, 0u32, 1.0, Rotation.None) is RasterError.BitmapTooLarge { .. }
+        let r90v = Rotation.from_degrees(90)?
+        assert r90v == Rotation.Cw90
+        assert Rotation.Cw90.degrees() == 90i32 && Rotation.Cw270.swaps_axes()
+        let bad_rot: Option<RasterError> = try { let _ = Rotation.from_degrees(45)?; .None } catch { e => .Some(e) }
+        assert bad_rot == .Some(RasterError.InvalidRotation)
+        PageRasterizer.close(doc)
+    }
+}
+
+test "fake rasterizer with zero pages refuses to open" {
+    provide { FakeRasterizer(0u32, 40u32, 20u32) } {
+        let opened: Option<RasterError> = try { let _ = PageRasterizer.open([])?; .None } catch { e => .Some(e) }
+        assert opened == .Some(RasterError.InvalidPage { page: 0u32 })
+    }
+}

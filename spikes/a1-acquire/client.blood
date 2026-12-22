@@ -1,0 +1,434 @@
+/// Acquisition helper client spike: connects to a configured IRC server, performs one search,
+/// downloads the results file and one selected book offer over DCC, and safely extracts the
+/// received archive into a quarantine request directory.
+/// Default DCC policy is strict; the local E2E mock must pass --test-loopback explicitly.
+namespace spike_acquire
+
+pub const VERSION: str = "0.0.19"
+
+@derive(Eq, Show)
+pub enum ClientError {
+    BadArgs { message: str }
+    Timeout { phase: str }
+    Eof { phase: str }
+    Protocol { reason: str }
+    Policy { reason: str }
+    Extract { reason: str }
+    NoResults
+}
+
+struct LineBuf {
+    buf: std.bytes.Bytes,
+}
+
+fn LineBuf.new() -> LineBuf {
+    LineBuf { buf: std.bytes.Bytes.new() }
+}
+
+fn LineBuf.pop_line(mut lb: LineBuf) -> Option<str> {
+    let data = lb.buf.view_of()
+    let i: u64 = 0u64
+    while i < data.len() && data[i] != 10u8 {
+        i += 1u64
+    }
+    if i >= data.len() {
+        return .None
+    }
+    let line = try {
+        std.bytes.Bytes.to_str_range(lb.buf, 0u64, i)?
+    } catch {
+        _ => "".clone(),
+    }
+    let consumed = i + 1u64
+    let rem = lb.buf.len() - consumed
+    if rem > 0u64 {
+        lb.buf.copy_within(0u64, consumed, rem)
+    }
+    lb.buf.truncate(rem)
+    .Some(line)
+}
+
+fn ceil_div_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 { 1u64 } else { (a + b - 1u64) / b }
+}
+
+fn wait_readable(fd: std.os.Fd, timeout_ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+    let events = Vec.new<std.sys.PollEvent>()
+    let n = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms * 1_000_000u64))?
+    n > 0u64
+}
+
+fn LineBuf.read_line(
+    mut lb: LineBuf,
+    fd: std.os.Fd,
+    timeout_ms: u64,
+    phase: str,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, ClientError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        if LineBuf.pop_line(mut lb) is .Some(line) {
+            return line
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail ClientError.Timeout { phase: phase.clone() }
+        }
+        let rem_ms = ceil_div_u64(deadline - now, 1_000_000u64)
+        if !wait_readable(fd, rem_ms)? {
+            fail ClientError.Timeout { phase: phase.clone() }
+        }
+        let chunk = std.bytes.Bytes.new()
+        let got = std.sys.Net.recv_upto(fd, mut chunk, 8192u64)?
+        if got == 0u64 {
+            fail ClientError.Eof { phase: phase.clone() }
+        }
+        lb.buf.push_bytes(chunk.view_of())
+    }
+}
+
+fn send_str(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Net.send(fd, bytes.view_of())?
+}
+
+fn say(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+fn allowed_ebook_formats() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("epub".clone())
+    v.push("pdf".clone())
+    v.push("cbz".clone())
+    v
+}
+
+fn no_explicit_allowlist() -> Vec<str> {
+    Vec.new<str>()
+}
+
+/// Handle PING and CTCP VERSION; returns true when the line was consumed.
+fn handle_control_lines(fd: std.os.Fd, line: IrccLine) -> bool
+    needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    if line.command == "PING" {
+        if line_argument(line) is .Some(token) {
+            send_str(fd, format_pong(token))?
+            say("EVENT pong token=$token\n")?
+            return true
+        }
+    }
+    if ctcp_version_requester(line) is .Some(who) {
+        send_str(fd, format_ctcp_version_reply(who, VERSION))?
+        say("EVENT version_reply to=$who version=Sanguine $VERSION\n")?
+        return true
+    }
+    false
+}
+
+/// Wait for the next DCC SEND offer of the requested kind while answering PING/VERSION and
+/// folding any NAMES updates into the tracker.
+fn wait_offer(
+    fd: std.os.Fd,
+    mut lb: LineBuf,
+    mut tracker: NamesTracker,
+    timeout_ms: u64,
+    want_results: bool,
+) -> DccOffer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, ClientError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail ClientError.Timeout { phase: if want_results { "results_offer".clone() } else { "book_offer".clone() } }
+        }
+        let rem_ms = ceil_div_u64(deadline - now, 1_000_000u64)
+        let raw = LineBuf.read_line(mut lb, fd, rem_ms, "wait_offer")?
+        let line = parse_line(raw) catch { e => fail ClientError.Protocol { reason: std.text.show(e) } }
+        if handle_control_lines(fd, line)? {
+            continue
+        }
+        let parsed_offer: Option<DccOffer> = try {
+            Option.Some(parse_dcc_send_line(line)?)
+        } catch {
+            _ => Option.None,
+        }
+        let _ = tracker.feed(line)
+        if parsed_offer is .Some(offer) {
+            let is_results = offer.offered_name.contains("_results_for")
+            if is_results == want_results {
+                return offer
+            }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct DccDownload {
+    pub data: Vec<u8>,
+    pub sha256: str,
+    pub size: u64,
+}
+
+fn recv_exact(
+    fd: std.os.Fd,
+    size: u64,
+    policy: DccPolicy,
+    start_ns: u64,
+    phase: str,
+) -> DccDownload needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, ClientError } {
+    let buf = std.bytes.Bytes.new()
+    let hasher = std.crypto.Sha256.new()
+    let total_deadline = start_ns + DccPolicy.total_timeout_for(policy, size) * 1_000_000u64
+    let idle_deadline = std.sys.Clock.now() + policy.read_timeout_ms * 1_000_000u64
+    while buf.len() < size {
+        let now = std.sys.Clock.now()
+        if now >= total_deadline {
+            fail ClientError.Timeout { phase: "$phase.total".clone() }
+        }
+        if now >= idle_deadline {
+            fail ClientError.Timeout { phase: "$phase.idle".clone() }
+        }
+        let wait_ns = std.num.min(total_deadline - now, idle_deadline - now)
+        let wait_ms = ceil_div_u64(wait_ns, 1_000_000u64)
+        if !wait_readable(fd, wait_ms)? {
+            continue
+        }
+        let before = buf.len()
+        let remaining = size - before
+        let got = std.sys.Net.recv_upto(fd, mut buf, remaining)?
+        if got == 0u64 {
+            fail ClientError.Eof { phase: phase.clone() }
+        }
+        hasher.update(buf.view_range(before, buf.len()))
+        idle_deadline = std.sys.Clock.now() + policy.read_timeout_ms * 1_000_000u64
+    }
+    let digest: [u8; 32] = hasher.finish()
+    let sha = std.enc.hex_str(digest)
+    let data = std.bytes.Bytes.into_vec(move buf)
+    DccDownload { data, sha256: sha, size }
+}
+
+/// Apply policy, connect to the approved IPv4:port with the connect deadline, and read exactly
+/// the declared byte size with idle and total deadlines.
+fn dcc_receive(offer: DccOffer, policy: DccPolicy, phase: str) -> DccDownload
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, ClientError } {
+    let ip = std.sys.Ipv4Addr.from_bits(offer.ip)
+    let addr = std.sys.SocketAddr.v4(ip, offer.port)
+    let sec = (policy.connect_timeout_ms / 1_000u64).to_i64()
+    let nsec = ((policy.connect_timeout_ms % 1_000u64) * 1_000_000u64).to_i64()
+    let timeout = std.os.Timespec { sec, nsec }
+    let start = std.sys.Clock.now()
+    let fd = std.sys.Net.connect(addr, .Some(timeout))?
+    defer std.sys.Net.close_quiet(move fd)
+    recv_exact(fd, offer.size, policy, start, phase)?
+}
+
+fn write_new_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Run one complete search -> results DCC -> select -> echo -> book DCC -> extract flow.
+pub fn run(
+    host: str,
+    port: u16,
+    channel: str,
+    nick: str,
+    searchbot: str,
+    query: str,
+    out_root: str,
+    allow_loopback_test: bool,
+) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { ClientError, std.sys.IoError } {
+    let policy: DccPolicy = if allow_loopback_test { DccPolicy.loopback_test() } else { DccPolicy.default() }
+    let limits = ExtractLimits.default()
+    let allowed = allowed_ebook_formats()
+    let addr = std.sys.SocketAddr.parse_ip(host, port) catch { _ => fail ClientError.BadArgs { message: "invalid host/port: $host:$port" } }
+    let connect_timeout = std.os.Timespec { sec: 10i64, nsec: 0i64 }
+    let fd = std.sys.Net.connect(addr, .Some(connect_timeout))?
+    defer std.sys.Net.close_quiet(move fd)
+    let lb = LineBuf.new()
+    let tracker = NamesTracker.new()
+
+    send_str(fd, "NICK $nick\r\nUSER $nick 0 * :Sanguine $VERSION\r\n")?
+    let registered = false
+    while !registered {
+        let raw = LineBuf.read_line(mut lb, fd, 5_000u64, "register")?
+        let line = parse_line(raw) catch { e => fail ClientError.Protocol { reason: std.text.show(e) } }
+        if handle_control_lines(fd, line)? {
+            continue
+        }
+        if line.command == "001" {
+            registered = true
+        }
+    }
+    send_str(fd, "JOIN $channel\r\n")?
+    while !tracker.complete {
+        let raw = LineBuf.read_line(mut lb, fd, 5_000u64, "names")?
+        let line = parse_line(raw) catch { e => fail ClientError.Protocol { reason: std.text.show(e) } }
+        if handle_control_lines(fd, line)? {
+            continue
+        }
+        let _ = tracker.feed(line)
+    }
+    say("EVENT names_complete channel=${tracker.channel ?? channel} elevated=${tracker.elevated_count()} regular=${tracker.regular_count()} users=${tracker.users.len()}\n")?
+
+    let search_gate = Pacer.search(10_000u64)
+    let now = std.sys.Clock.now()
+    if !search_gate.try_take(now) {
+        let wait_ms = search_gate.wait_ms(now)
+        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        let _ = search_gate.try_take(std.sys.Clock.now())
+    }
+    let search_cmd = format_search_command(channel, searchbot, query) ?? ""
+    if search_cmd.len() == 0u64 {
+        fail ClientError.BadArgs { message: "invalid search channel/bot/query" }
+    }
+    send_str(fd, search_cmd)?
+    say("EVENT search_sent query=${query.trim()}\n")?
+
+    let results_offer = wait_offer(fd, mut lb, mut tracker, 5_000u64, true)?
+    let results_sender = results_offer.sender ?? ""
+    say("EVENT results_offer sender=$results_sender name=${sanitize_offered_name(results_offer.offered_name)} size=${results_offer.size} ip=${ipv4_text(results_offer.ip)} port=${results_offer.port}\n")?
+    policy.check(results_offer, results_sender, tracker, no_explicit_allowlist()) catch { e => fail ClientError.Policy { reason: std.text.show(e) } }
+    let results_dl = dcc_receive(results_offer, policy, "results")?
+    say("EVENT results_downloaded bytes=${results_dl.size} sha256=${results_dl.sha256}\n")?
+    let results_text = std.text.from_utf8(results_dl.data) catch { _ => fail ClientError.Protocol { reason: "results file is not UTF-8 text" } }
+    let parsed_any: u64 = 0u64
+    let parsed_bad: u64 = 0u64
+    let selected: Option<SearchResult> = .None
+    for raw_line in results_text.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed.len() == 0u64 || !trimmed.starts_with("!") {
+            continue
+        }
+        let maybe: Option<SearchResult> = try {
+            Option.Some(parse_search_result(trimmed)?)
+        } catch {
+            _ => Option.None,
+        }
+        if maybe is .Some(r) {
+            parsed_any += 1u64
+            if selected.is_none() && result_is_allowed_format(r, allowed) {
+                selected = .Some(r)
+            }
+        } else {
+            parsed_bad += 1u64
+        }
+    }
+    say("EVENT results_parsed ok=$parsed_any bad=$parsed_bad\n")?
+    let chosen = match selected {
+        .Some(r) => r,
+        .None => fail ClientError.NoResults,
+    }
+    say("EVENT selected server=${chosen.server} author=${chosen.author} title=${chosen.title} ext=${chosen.ext} size=${chosen.size}\n")?
+
+    let echo_gate = Pacer.command(250u64)
+    let now2 = std.sys.Clock.now()
+    if !echo_gate.try_take(now2) {
+        let wait_ms = echo_gate.wait_ms(now2)
+        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        let _ = echo_gate.try_take(std.sys.Clock.now())
+    }
+    let echo = format_result_echo(channel, chosen) ?? ""
+    if echo.len() == 0u64 {
+        fail ClientError.Protocol { reason: "could not format result echo" }
+    }
+    send_str(fd, echo)?
+    say("EVENT echo_sent raw=${chosen.raw}\n")?
+
+    let book_offer = wait_offer(fd, mut lb, mut tracker, 5_000u64, false)?
+    let book_sender = book_offer.sender ?? ""
+    say("EVENT book_offer sender=$book_sender name=${sanitize_offered_name(book_offer.offered_name)} size=${book_offer.size} ip=${ipv4_text(book_offer.ip)} port=${book_offer.port}\n")?
+    policy.check(book_offer, book_sender, tracker, no_explicit_allowlist()) catch { e => fail ClientError.Policy { reason: std.text.show(e) } }
+    let book_dl = dcc_receive(book_offer, policy, "book")?
+    say("EVENT book_downloaded bytes=${book_dl.size} sha256=${book_dl.sha256}\n")?
+
+    let req_dir = std.path.join(out_root, "request-001")
+    std.sys.Fs.make_dir_all(req_dir)?
+    let raw_path = std.path.join(req_dir, "download.bin")
+    write_new_file(raw_path, book_dl.data.view_of())?
+    say("EVENT raw_saved path=$raw_path size=${book_dl.size} sha256=${book_dl.sha256}\n")?
+    let extract_dir = std.path.join(req_dir, "extracted")
+    let outcome = process_download(book_offer.offered_name, book_dl.data, extract_dir, limits, allowed) catch {
+        _ => fail ClientError.Extract { reason: "download rejected by archive safety or extraction policy" },
+    }
+    match outcome {
+        ExtractOutcome.Extracted { path, entry_name, ext, size, sha256 } => {
+            say("EVENT extracted kind=single path=$path entry=$entry_name ext=$ext size=$size sha256=$sha256\n")?
+        },
+        ExtractOutcome.KeptArchive { path, entries, size, sha256 } => {
+            say("EVENT extracted kind=archive path=$path entries=$entries size=$size sha256=$sha256\n")?
+        },
+    }
+    say("E2E_OK\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 7u64 || args.len() > 8u64 {
+        let usage = "usage: spike_acquire <host> <port> <channel> <nick> <searchbot> <query> <out-root> [--test-loopback]\n"
+        let b = std.bytes.of_str(usage)
+        let _ = try std.sys.Stdio.write_out(b.view_of())
+        return 2u8
+    }
+    let port = std.num.parse_u64(args[1]) catch { _ => 0u64 }
+    if port == 0u64 || port > 65_535u64 {
+        std.sys.Stdio.eprintln("spike_acquire: invalid port")
+        return 2u8
+    }
+    let allow_loopback = if args.len() == 8u64 {
+        if args[7] == "--test-loopback" {
+            true
+        } else {
+            std.sys.Stdio.eprintln("spike_acquire: unknown option ${args[7]}")
+            return 2u8
+        }
+    } else {
+        false
+    }
+    try {
+        run(args[0], port.to_u16(), args[2], args[3], args[4], args[5], args[6], allow_loopback)?
+        0u8
+    } catch {
+        ClientError.BadArgs { message } => {
+            std.sys.Stdio.eprintln("spike_acquire: $message")
+            2u8
+        },
+        ClientError.Timeout { phase } => {
+            std.sys.Stdio.eprintln("spike_acquire: timeout during $phase")
+            1u8
+        },
+        ClientError.Eof { phase } => {
+            std.sys.Stdio.eprintln("spike_acquire: connection closed during $phase")
+            1u8
+        },
+        ClientError.Protocol { reason } => {
+            std.sys.Stdio.eprintln("spike_acquire: protocol error: $reason")
+            1u8
+        },
+        ClientError.Policy { reason } => {
+            std.sys.Stdio.eprintln("spike_acquire: DCC policy rejected offer: $reason")
+            1u8
+        },
+        ClientError.Extract { reason } => {
+            std.sys.Stdio.eprintln("spike_acquire: extraction rejected download: $reason")
+            1u8
+        },
+        ClientError.NoResults => {
+            std.sys.Stdio.eprintln("spike_acquire: no allowed result in results file")
+            1u8
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("spike_acquire: I/O error")
+            1u8
+        },
+    }
+}

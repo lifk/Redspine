@@ -1,0 +1,218 @@
+/// Pure wire types, error/response helpers, cookie formatting and validation for the
+/// Sanguine N1 auth + catalog slice. No I/O or services in this module.
+namespace spike_http;
+
+/// Session cookie name (API contract doc 07 §2.4).
+pub const SESSION_COOKIE: str = "sanguine_admin";
+/// Web session lifetime: 12 hours (API contract [target]).
+pub const SESSION_TTL_S: u64 = 43_200u64;
+/// Argon2id parameters for the Blood std.crypto layer. Development/test KDF only:
+/// production uses an audited native FFI KDF (ADR-015, gap G-KDF).
+pub const ARGON_MEM_KIB: u32 = 4_096u32;
+pub const ARGON_ITERATIONS: u32 = 2u32;
+pub const ARGON_PARALLELISM: u32 = 1u32;
+pub const ARGON_TAG_LEN: u64 = 32u64;
+/// Bounded request/field limits (tightened on top of pkg/http's 1 MiB default).
+pub const AUTH_BODY_MAX: u64 = 4_096u64;
+pub const LOGOUT_BODY_MAX: u64 = 1_024u64;
+pub const WORK_BODY_MAX: u64 = 32_768u64;
+pub const USERNAME_MAX: u64 = 64u64;
+pub const PASSWORD_MAX: u64 = 256u64;
+pub const TITLE_MAX: u64 = 200u64;
+pub const AUTHOR_MAX: u64 = 100u64;
+pub const AUTHORS_MAX: u64 = 50u64;
+
+/// Stable owner identity for the in-memory spike store.
+pub const OWNER_ID: str = "019b0000-0000-7000-8000-000000000001";
+pub const OWNER_ROLE: str = "owner";
+
+@derive(std.Json)
+pub struct Problem {
+    @std.Json(rename: "type") pub kind: str,
+    pub title: str,
+    pub status: u16,
+    pub code: str,
+    pub detail: str,
+}
+
+@derive(std.Json)
+pub struct UserView {
+    pub id: str,
+    pub username: str,
+    pub role: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LoginRequest {
+    pub username: str,
+    pub password: str,
+}
+
+/// Permissive twin used only to tell an unknown field (422) from malformed JSON (400).
+@derive(std.Json)
+pub struct LoginRequestLoose {
+    pub username: str,
+    pub password: str,
+}
+
+@derive(std.Json)
+pub struct LoginResponse {
+    pub user: UserView,
+    pub csrf_token: str,
+    pub expires_at: str,
+}
+
+@derive(std.Json)
+pub struct MeResponse {
+    pub user: UserView,
+    pub auth: str,
+    pub expires_at: str,
+}
+
+@derive(std.Json)
+pub struct WorkView {
+    pub id: str,
+    pub title: str,
+    pub authors: Vec<str>,
+    pub revision: u64,
+}
+
+@derive(std.Json)
+pub struct CatalogPage {
+    pub items: Vec<WorkView>,
+    pub next_cursor: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct WorkCreate {
+    pub title: str,
+    pub authors: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct WorkCreateLoose {
+    pub title: str,
+    pub authors: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct Health {
+    pub status: str,
+    pub service: str,
+    pub version: str,
+}
+
+/// RFC 9457 problem+json response with the Sanguine stable code.
+pub fn problem_response(status: u16, title: str, code: str, detail: str) -> http.Response {
+    let p: Problem = Problem {
+        kind: "https://sanguine.dev/problems/$code",
+        title: title.clone(),
+        status,
+        code: code.clone(),
+        detail: detail.clone(),
+    }
+    let r: http.Response = http.Response.problem_json(status, p)
+    r.with_header("Cache-Control", "no-store")
+}
+
+pub fn error_400(code: str, detail: str) -> http.Response {
+    problem_response(400u16, "Bad Request", code, detail)
+}
+
+pub fn error_401() -> http.Response {
+    problem_response(401u16, "Unauthorized", "unauthenticated", "missing, invalid or expired session")
+}
+
+pub fn error_403_csrf() -> http.Response {
+    problem_response(403u16, "Forbidden", "csrf_failed", "missing or invalid X-CSRF-Token")
+}
+
+pub fn error_415() -> http.Response {
+    problem_response(415u16, "Unsupported Media Type", "unsupported_media_type", "Content-Type must be application/json")
+}
+
+pub fn error_422(detail: str) -> http.Response {
+    problem_response(422u16, "Unprocessable Content", "validation_failed", detail)
+}
+
+pub fn error_404() -> http.Response {
+    problem_response(404u16, "Not Found", "not_found", "no such route")
+}
+
+pub fn error_405(allow: str) -> http.Response {
+    let r: http.Response = problem_response(405u16, "Method Not Allowed", "method_not_allowed", "method not allowed for this route")
+    r.with_header("Allow", allow)
+}
+
+pub fn error_429() -> http.Response {
+    let r: http.Response = problem_response(429u16, "Too Many Requests", "rate_limited", "too many failed login attempts; retry later")
+    r.with_header("Retry-After", "60")
+}
+
+/// True when a Content-Type header value is application/json (parameters allowed).
+pub fn is_json_media_type(value: view str) -> bool {
+    let v: view str = value.trim()
+    let end: u64 = v.len
+    loop (i: u64 = 0u64) {
+        if i >= end { break }
+        if v.byte(i) == 59u8 {
+            let base: view str = v[0..i].trim()
+            return base.eq_ignore_ascii_case("application/json")
+        }
+        continue(i + 1u64)
+    }
+    v.eq_ignore_ascii_case("application/json")
+}
+
+/// Formats the session Set-Cookie value. Secure is enabled when behind an HTTPS reverse proxy
+/// (SPIKE_SECURE_COOKIE=1); plain loopback testing leaves it off.
+pub fn session_cookie(value: str, secure: bool) -> Option<str> {
+    http.Cookie.format(SESSION_COOKIE, value, http.CookieOptions {
+        http_only: true,
+        secure,
+        same_site: http.SameSite.Strict,
+        path: "/",
+        max_age: Option.Some(SESSION_TTL_S),
+    })
+}
+
+/// Set-Cookie value that clears the session cookie (Max-Age=0).
+pub fn clear_cookie(secure: bool) -> Option<str> {
+    http.Cookie.format(SESSION_COOKIE, "", http.CookieOptions {
+        http_only: true,
+        secure,
+        same_site: http.SameSite.Strict,
+        path: "/",
+        max_age: Option.Some(0u64),
+    })
+}
+
+/// Validates a work-create payload; returns a detail string on the first violation.
+pub fn validate_work_create(w: WorkCreate) -> Option<str> {
+    let title: view str = w.title.trim()
+    if title.len == 0u64 { return Option.Some("title must not be empty") }
+    if w.title.len() > TITLE_MAX { return Option.Some("title is too long") }
+    if w.authors.len() > AUTHORS_MAX { return Option.Some("too many authors") }
+    for a in w.authors {
+        let name: view str = a.trim()
+        if name.len == 0u64 { return Option.Some("author name must not be empty") }
+        if a.len() > AUTHOR_MAX { return Option.Some("author name is too long") }
+    }
+    Option.None
+}
+
+/// Validates login fields before KDF work.
+pub fn validate_login(l: LoginRequest) -> Option<str> {
+    if l.username.len() == 0u64 || l.username.len() > USERNAME_MAX {
+        return Option.Some("username must be 1..$USERNAME_MAX bytes")
+    }
+    if l.password.len() == 0u64 || l.password.len() > PASSWORD_MAX {
+        return Option.Some("password must be 1..$PASSWORD_MAX bytes")
+    }
+    if std.text.contains(l.username, "\n") || std.text.contains(l.username, "\r") {
+        return Option.Some("username has control characters")
+    }
+    Option.None
+}

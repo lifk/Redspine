@@ -1,0 +1,174 @@
+/// Unit tests for DCC policy: IPv4 classes, port/size/nick checks, deadlines, test-only loopback.
+namespace spike_acquire
+
+fn test_names() -> NamesTracker {
+    let t = NamesTracker.new()
+    t.channel = .Some("#ebooks")
+    t.complete = true
+    t.users.push(ChannelUser { nick: "bookserver".clone(), elevated: true, prefix: "@".clone() })
+    t.users.push(ChannelUser { nick: "ownerbot".clone(), elevated: true, prefix: "~".clone() })
+    t.users.push(ChannelUser { nick: "regular".clone(), elevated: false, prefix: "".clone() })
+    t.users.push(ChannelUser { nick: "trusted".clone(), elevated: false, prefix: "".clone() })
+    t
+}
+
+fn offer(ip_text: str, port: u16, size: u64) -> DccOffer {
+    let ip = ipv4_from_text(ip_text) ?? 0u32
+    DccOffer { offered_name: "book.epub".clone(), ip, port, size, sender: .None }
+}
+
+fn no_allow() -> Vec<str> {
+    Vec.new<str>()
+}
+
+fn allow_trusted() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("trusted".clone())
+    v
+}
+
+fn reject_code(policy: DccPolicy, o: DccOffer, sender: str, names: NamesTracker, allow: Vec<str>) -> str {
+    try {
+        let _ = policy.check(o, sender, names, allow)?
+        "accepted".clone()
+    } catch {
+        DccReject.BadPolicy => "BadPolicy".clone(),
+        DccReject.SenderNotInChannel { .. } => "SenderNotInChannel".clone(),
+        DccReject.SenderNotElevated { .. } => "SenderNotElevated".clone(),
+        DccReject.IpNotPublic { .. } => "IpNotPublic".clone(),
+        DccReject.PortOutOfRange { .. } => "PortOutOfRange".clone(),
+        DccReject.SizeZero => "SizeZero".clone(),
+        DccReject.SizeTooLarge { .. } => "SizeTooLarge".clone(),
+        DccReject.FilenameUnsafe => "FilenameUnsafe".clone(),
+    }
+}
+
+test "IPv4 classification matrix" {
+    assert classify_ipv4(0x08080808u32) == IpClass.Public
+    assert classify_ipv4(0x01010101u32) == IpClass.Public
+    assert classify_ipv4(0x5db8d822u32) == IpClass.Public
+    assert classify_ipv4(0xac200001u32) == IpClass.Public
+    assert classify_ipv4(0xac0fffffu32) == IpClass.Public
+    assert classify_ipv4(0x643fffffu32) == IpClass.Public
+    assert classify_ipv4(0x64800000u32) == IpClass.Public
+    assert classify_ipv4(0xc0a90101u32) == IpClass.Public
+    assert classify_ipv4(0xa9fd0001u32) == IpClass.Public
+    assert classify_ipv4(0xdffffffeu32) == IpClass.Public
+    assert classify_ipv4(0x00000000u32) == IpClass.Unspecified
+    assert classify_ipv4(0x00010203u32) == IpClass.Unspecified
+    assert classify_ipv4(0x7f000001u32) == IpClass.Loopback
+    assert classify_ipv4(0x7ffffffeu32) == IpClass.Loopback
+    assert classify_ipv4(0x0a000001u32) == IpClass.Private
+    assert classify_ipv4(0xac100001u32) == IpClass.Private
+    assert classify_ipv4(0xac1fffffu32) == IpClass.Private
+    assert classify_ipv4(0xc0a80101u32) == IpClass.Private
+    assert classify_ipv4(0xa9fe0101u32) == IpClass.LinkLocal
+    assert classify_ipv4(0x64400001u32) == IpClass.CarrierGradeNat
+    assert classify_ipv4(0x647fffffu32) == IpClass.CarrierGradeNat
+    assert classify_ipv4(0xe0000001u32) == IpClass.Multicast
+    assert classify_ipv4(0xefffffffu32) == IpClass.Multicast
+    assert classify_ipv4(0xffffffffu32) == IpClass.Broadcast
+    assert classify_ipv4(0xf0000001u32) == IpClass.Reserved
+    assert classify_ipv4(0xc0000001u32) == IpClass.Reserved
+    assert classify_ipv4(0xc0000201u32) == IpClass.Reserved
+    assert classify_ipv4(0xc6120001u32) == IpClass.Reserved
+    assert classify_ipv4(0xc6336401u32) == IpClass.Reserved
+    assert classify_ipv4(0xcb007101u32) == IpClass.Reserved
+    assert classify_ipv4(0xc0586301u32) == IpClass.Reserved
+}
+
+test "IPv4 integer/text helpers roundtrip" {
+    let ip = ipv4_from_text("127.0.0.1") ?? 0u32
+    assert ip == 2_130_706_433u32
+    assert ipv4_text(ip) == "127.0.0.1"
+    assert ipv4_text(0x7f000001u32) == "127.0.0.1"
+    assert ipv4_from_text("255.255.255.255") is .Some(4_294_967_295u32)
+    assert ipv4_from_text("256.0.0.1").is_none()
+    assert ipv4_from_text("1.2.3").is_none()
+    assert ipv4_from_text("a.b.c.d").is_none()
+}
+
+test "default policy rejects loopback and test policy only loosens loopback" {
+    let names = test_names()
+    let good = offer("8.8.8.8", 5000u16, 1000u64)
+    let def = DccPolicy.default()
+    assert !def.test_allow_loopback
+    assert reject_code(def, good, "bookserver", names, no_allow()) == "accepted"
+    assert reject_code(def, offer("127.0.0.1", 5000u16, 1000u64), "bookserver", names, no_allow()) == "IpNotPublic"
+    let testp = DccPolicy.loopback_test()
+    assert testp.test_allow_loopback
+    assert reject_code(testp, offer("127.0.0.1", 5000u16, 1000u64), "bookserver", names, no_allow()) == "accepted"
+    assert reject_code(testp, offer("127.9.9.9", 5000u16, 1000u64), "bookserver", names, no_allow()) == "accepted"
+    // Loopback allowance never accepts another non-public class.
+    assert reject_code(testp, offer("10.0.0.1", 5000u16, 1000u64), "bookserver", names, no_allow()) == "IpNotPublic"
+    assert reject_code(testp, offer("169.254.1.1", 5000u16, 1000u64), "bookserver", names, no_allow()) == "IpNotPublic"
+    assert reject_code(testp, offer("224.0.0.1", 5000u16, 1000u64), "bookserver", names, no_allow()) == "IpNotPublic"
+}
+
+test "DCC rejection matrix: nick, IP, port, size and policy" {
+    let names = test_names()
+    let p = DccPolicy.default()
+    let good = offer("8.8.8.8", 5000u16, 1000u64)
+    assert reject_code(p, good, "stranger", names, no_allow()) == "SenderNotInChannel"
+    assert reject_code(p, good, "regular", names, no_allow()) == "SenderNotElevated"
+    assert reject_code(p, good, "trusted", names, no_allow()) == "SenderNotElevated"
+    // Explicit owner allow-list can trust a non-elevated nick that is in the channel.
+    assert reject_code(p, good, "trusted", names, allow_trusted()) == "accepted"
+    assert reject_code(p, good, "stranger", names, allow_trusted()) == "SenderNotInChannel"
+    // Case-insensitive matching for nick and allow-list.
+    assert reject_code(p, good, "BOOKSERVER", names, no_allow()) == "accepted"
+    assert reject_code(p, offer("8.8.8.8", 1023u16, 1000u64), "bookserver", names, no_allow()) == "PortOutOfRange"
+    assert reject_code(p, offer("8.8.8.8", 0u16, 1000u64), "bookserver", names, no_allow()) == "PortOutOfRange"
+    assert reject_code(p, offer("8.8.8.8", 1024u16, 1000u64), "bookserver", names, no_allow()) == "accepted"
+    assert reject_code(p, offer("8.8.8.8", 65535u16, 1000u64), "bookserver", names, no_allow()) == "accepted"
+    assert reject_code(p, offer("8.8.8.8", 5000u16, 0u64), "bookserver", names, no_allow()) == "SizeZero"
+    assert reject_code(p, offer("8.8.8.8", 5000u16, 67_108_865u64), "bookserver", names, no_allow()) == "SizeTooLarge"
+    assert reject_code(p, offer("8.8.8.8", 5000u16, 67_108_864u64), "bookserver", names, no_allow()) == "accepted"
+    assert reject_code(p, offer("10.0.0.1", 5000u16, 1000u64), "bookserver", names, no_allow()) == "IpNotPublic"
+    assert reject_code(p, offer("172.16.0.1", 5000u16, 1000u64), "bookserver", names, no_allow()) == "IpNotPublic"
+    assert reject_code(p, offer("192.168.1.1", 5000u16, 1000u64), "bookserver", names, no_allow()) == "IpNotPublic"
+    assert reject_code(p, offer("169.254.1.1", 5000u16, 1000u64), "bookserver", names, no_allow()) == "IpNotPublic"
+    assert reject_code(p, offer("100.64.0.1", 5000u16, 1000u64), "bookserver", names, no_allow()) == "IpNotPublic"
+    assert reject_code(p, offer("224.0.0.1", 5000u16, 1000u64), "bookserver", names, no_allow()) == "IpNotPublic"
+    assert reject_code(p, offer("255.255.255.255", 5000u16, 1000u64), "bookserver", names, no_allow()) == "IpNotPublic"
+    assert reject_code(p, offer("0.0.0.0", 5000u16, 1000u64), "bookserver", names, no_allow()) == "IpNotPublic"
+    assert reject_code(p, offer("240.0.0.1", 5000u16, 1000u64), "bookserver", names, no_allow()) == "IpNotPublic"
+    // Sender on allow-list still needs every other check.
+    assert reject_code(p, offer("10.1.2.3", 5000u16, 1000u64), "trusted", names, allow_trusted()) == "IpNotPublic"
+    assert reject_code(p, offer("8.8.8.8", 80u16, 1000u64), "trusted", names, allow_trusted()) == "PortOutOfRange"
+}
+
+test "custom ports and invalid policy settings" {
+    let names = test_names()
+    let p = DccPolicy { min_port: 2000u16, max_port: 3000u16 }
+    assert reject_code(p, offer("8.8.8.8", 1999u16, 100u64), "bookserver", names, no_allow()) == "PortOutOfRange"
+    assert reject_code(p, offer("8.8.8.8", 2500u16, 100u64), "bookserver", names, no_allow()) == "accepted"
+    assert reject_code(p, offer("8.8.8.8", 3001u16, 100u64), "bookserver", names, no_allow()) == "PortOutOfRange"
+    let bad_port = DccPolicy { min_port: 500u16 }
+    assert !bad_port.valid()
+    assert reject_code(bad_port, offer("8.8.8.8", 600u16, 100u64), "bookserver", names, no_allow()) == "BadPolicy"
+    let bad_range = DccPolicy { min_port: 5000u16, max_port: 4000u16 }
+    assert reject_code(bad_range, offer("8.8.8.8", 4500u16, 100u64), "bookserver", names, no_allow()) == "BadPolicy"
+    let bad_timeout = DccPolicy { read_timeout_ms: 0u64 }
+    assert reject_code(bad_timeout, offer("8.8.8.8", 4500u16, 100u64), "bookserver", names, no_allow()) == "BadPolicy"
+    let zero_cap = DccPolicy { max_bytes: 0u64 }
+    assert reject_code(zero_cap, offer("8.8.8.8", 4500u16, 100u64), "bookserver", names, no_allow()) == "BadPolicy"
+}
+
+test "deadlines use connect, idle, throughput allowance and total cap" {
+    let p = DccPolicy.default()
+    let d = p.deadlines(1000u64, 5_000u64)
+    assert d.connect_deadline_ns == 5_000u64 + 10_000u64 * 1_000_000u64
+    assert d.read_deadline_ns == 5_000u64 + 30_000u64 * 1_000_000u64
+    // 1000 bytes at 4096 B/s = 245 ms, plus the 30 s idle budget.
+    assert DccPolicy.total_timeout_for(p, 1000u64) == 30_245u64
+    assert d.total_deadline_ns == 5_000u64 + 30_245u64 * 1_000_000u64
+    // 4 MiB at 4 KiB/s would be ~1024 s, so the 300 s total cap wins.
+    assert DccPolicy.total_timeout_for(p, 4_194_304u64) == 300_000u64
+    // Zero/small size keeps at least the idle timeout.
+    assert DccPolicy.total_timeout_for(p, 0u64) == 30_000u64
+    assert DccPolicy.total_timeout_for(p, 4_096u64) == 31_000u64
+    assert remaining_ns(100u64, 40u64) == 60u64
+    assert remaining_ns(100u64, 100u64) == 0u64
+    assert remaining_ns(100u64, 140u64) == 0u64
+}

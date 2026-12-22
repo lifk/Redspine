@@ -1,0 +1,85 @@
+/// `pkg/pdf` probe: parse, structural check, page tree and raw text extraction,
+/// plus typed error classification for corrupt/encrypted fixtures.
+namespace spike_pdf
+
+@derive(Eq, Show, Copy)
+pub enum PdfFailureKind {
+    InvalidHeader
+    MissingXrefOrTrailer
+    EncryptedOrUnsupported
+    Corrupt
+    PageTree
+    Limit
+    Other
+}
+
+@derive(Eq, Show)
+pub struct PdfProbe {
+    pub page_count: u64
+    pub quick_page_count: u64
+    pub page_count_agrees: bool
+    pub version_major: u8
+    pub version_minor: u8
+    pub objects: u64
+    pub streams: u64
+    pub compressed_objects: u64
+    pub text: str
+    pub text_len: u64
+    pub form_feed_pages: u64
+}
+
+pub fn PdfProbe.is_14(p: PdfProbe) -> bool {
+    p.version_major == 1u8 && p.version_minor == 4u8
+}
+
+pub fn inspect(data: [u8]) -> PdfProbe fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    let summary = pdf.check_doc(data, mut doc)?
+    let quick = pdf.quick_page_count(data, mut doc)?
+    let pages = pdf.collect_pages(data, mut doc)?
+    let text_buf = std.bytes.Bytes.new()
+    pdf.extract_all_text(data, mut doc, pages.view_of(), mut text_buf)?
+    let raw_text: str = match (try text_buf.to_str()) {
+        .Ok(s) => s,
+        .Err(_) => "<non-utf8 text>",
+    }
+    let ff: u64 = 0u64
+    for i in 0..text_buf.len() {
+        if text_buf.view_of()[i] == 12u8 { ff += 1u64 }
+    }
+    PdfProbe {
+        page_count: pages.len(),
+        quick_page_count: quick,
+        page_count_agrees: quick == pages.len(),
+        version_major: summary.version.major,
+        version_minor: summary.version.minor,
+        objects: summary.objects,
+        streams: summary.streams,
+        compressed_objects: summary.compressed_objects,
+        text: raw_text,
+        text_len: text_buf.len(),
+        form_feed_pages: ff,
+    }
+}
+
+pub fn classify_error(e: pdf.Error) -> PdfFailureKind {
+    match e {
+        .InvalidHeader => .InvalidHeader,
+        .MissingStartXref | .InvalidTrailer => .MissingXrefOrTrailer,
+        .Unsupported { .. } => .EncryptedOrUnsupported,
+        .InvalidXref { .. } | .InvalidObject { .. } | .InvalidStream { .. }
+        | .UnexpectedEof { .. } | .BadDecompress { .. } | .Syntax { .. } => .Corrupt,
+        .InvalidPageTree { .. } | .CycleDetected { .. } | .ObjectNotFound { .. }
+        | .InvalidPageRange { .. } => .PageTree,
+        .DepthLimitExceeded | .LimitExceeded { .. } => .Limit,
+    }
+}
+
+pub fn failure_kind(data: [u8]) -> Option<PdfFailureKind> {
+    try {
+        let _ = inspect(data)?
+        .None
+    } catch {
+        e => .Some(classify_error(e)),
+    }
+}

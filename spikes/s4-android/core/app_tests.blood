@@ -1,0 +1,87 @@
+/// Pure model, snapshot, draw-declaration, and ui.android surface tests.
+namespace spike_core_tests
+
+test "book filtering and model transitions" {
+    let s = spike_core.SpikeState {}
+    assert spike_core.book_total(s) == 12u64
+    assert spike_core.visible_count(s) == 12u64
+    assert spike_core.contains_ci("The Left Hand of Darkness", "LEFT hand")
+    assert !spike_core.contains_ci("Dune", "zzz")
+
+    spike_core.update(mut s, spike_core.Msg.QueryChanged("le guin"))
+    assert spike_core.visible_count(s) == 3u64
+    assert spike_core.book_total(s) == 12u64
+
+    spike_core.update(mut s, spike_core.Msg.AddSample)
+    assert spike_core.book_total(s) == 13u64
+    assert spike_core.visible_count(s) == 3u64
+    spike_core.update(mut s, spike_core.Msg.QueryChanged("sanguine"))
+    assert spike_core.visible_count(s) == 1u64
+
+    spike_core.update(mut s, spike_core.Msg.ToggleOffline)
+    assert s.offline
+    spike_core.update(mut s, spike_core.Msg.Select(4u64))
+    assert s.selected == 4u64
+    spike_core.update(mut s, spike_core.Msg.ToggleRead(0u64))
+    spike_core.update(mut s, spike_core.Msg.ToggleRead(4u64))
+    assert spike_core.read_count(s) == 2u64
+    assert spike_core.is_read(s, 0u64) && spike_core.is_read(s, 4u64)
+    spike_core.update(mut s, spike_core.Msg.ToggleRead(0u64))
+    assert spike_core.read_count(s) == 1u64
+
+    spike_core.update(mut s, spike_core.Msg.ResetSamples)
+    assert s.added == 0u64 && s.query.len == 0u64
+    spike_core.update(mut s, spike_core.Msg.Select(999u64))
+    assert s.selected == 4u64
+}
+
+test "snapshot roundtrip preserves state, query delimiters, and rejects junk" {
+    let s = spike_core.SpikeState {
+        query: "blood | test"
+        offline: true
+        selected: 7u64
+        read_mask: 0b101101u64
+        added: 3u64
+    }
+    let enc = spike_core.encode_snapshot(s)
+    let bytes = std.bytes.of_str(enc)
+    let back = spike_core.decode_snapshot(bytes.view_of())
+    assert back.query == "blood | test"
+    assert back.offline
+    assert back.selected == 7u64
+    assert back.read_mask == 0b101101u64
+    assert back.added == 3u64
+
+    let junk = std.bytes.of_str("not a snapshot")
+    let d = spike_core.decode_snapshot(junk.view_of())
+    assert d.query.len == 0u64 && !d.offline && d.added == 0u64 && d.selected == 0u64
+}
+
+test "draw declares the spike view without a host (no layout needed)" {
+    let v: ui.View<spike_core.Msg> = ui.View.new<spike_core.Msg>(512u64, 360.0, 720.0)
+    v.begin()
+    spike_core.spike_draw(spike_core.SpikeState {}, mut v)
+    v.finish_build()
+    let base = v.node_count()
+    assert base > 60u64
+
+    let filtered = spike_core.SpikeState { query: "dune" }
+    let v2: ui.View<spike_core.Msg> = ui.View.new<spike_core.Msg>(512u64, 360.0, 720.0)
+    v2.begin()
+    spike_core.spike_draw(filtered, mut v2)
+    v2.finish_build()
+    assert v2.node_count() < base && v2.node_count() > 20u64
+}
+
+test "ui.android Surface drives the spike Msg type and packs requests" {
+    let s = ui.android.Surface.new<spike_core.Msg>(128u64, ui.tokens.Theme.Dark)
+    assert s.requests(0u32, false) == ui.android.REQ_WANTS_FRAME
+    assert s.requests(4096u32, true) == (ui.android.REQ_WANTS_FRAME | ui.android.REQ_WANTS_KEYBOARD | ui.android.REQ_SNAPSHOT | (4096u32 << 8))
+    assert s.set_insets(ui.android.Insets { top: 24.0, bottom: 280.0, left: 0.0, right: 0.0 })
+    assert s.insets.bottom == 280.0
+
+    let app = spike_core.SpikeState {}
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: 360 * 16, b: 720 * 16, t_ns: 1u64 }
+    ui.android.route(mut s.inner.window, mut app, ev)
+    assert s.inner.window.now_ns == 1u64
+}

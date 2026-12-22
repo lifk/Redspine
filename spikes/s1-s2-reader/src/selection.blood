@@ -1,0 +1,325 @@
+/// Selection hit-testing, word selection, highlight run splitting and highlight geometry.
+/// Works entirely on canonical code-point ranges over laid-out runs.
+namespace spike_reader.selection
+
+@derive(Copy, Eq, Show)
+pub struct HitPoint {
+    pub page: u64
+    pub x: u64
+    pub y: u64
+}
+
+pub fn HitPoint.new(page: u64, x: u64, y: u64) -> HitPoint {
+    HitPoint { page, x, y }
+}
+
+fn abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// Hit-test a point on a page to the nearest canonical code-point boundary (caret offset)
+/// across laid-out grapheme glyphs. Returns None when the page has no text glyphs.
+pub fn hit_test(l: spike_reader.layout.Layout, page: u64, x: u64, y: u64) -> Option<u64> {
+    let best_line: Option<u64> = .None
+    let best_line_d: u64 = 0u64
+    for li in 0..l.lines.len() {
+        let line = l.lines[li]
+        if line.page != page || line.glyph_end <= line.glyph_start { continue }
+        let d: u64 = if y < line.y {
+            line.y - y
+        } else if y > line.y + line.h {
+            y - (line.y + line.h)
+        } else {
+            0u64
+        }
+        let better: bool = match best_line {
+            .None => true,
+            .Some(_) => d < best_line_d,
+        }
+        if better {
+            best_line = .Some(li)
+            best_line_d = d
+        }
+    }
+    let li: u64 = match best_line {
+        .None => return .None,
+        .Some(v) => v,
+    }
+    let line = l.lines[li]
+    let best_offset: Option<u64> = .None
+    let best_d: u64 = 0u64
+    for gi in line.glyph_start..line.glyph_end {
+        let g = l.glyphs[gi]
+        // Candidate 1: boundary before this glyph.
+        let d0: u64 = abs_diff(x, g.x)
+        let better0: bool = match best_offset {
+            .None => true,
+            .Some(_) => d0 < best_d,
+        }
+        if better0 {
+            best_offset = .Some(g.cp_start)
+            best_d = d0
+        }
+        // Candidate 2: boundary after this glyph.
+        let d1: u64 = abs_diff(x, g.x + g.w)
+        let better1: bool = match best_offset {
+            .None => true,
+            .Some(_) => d1 < best_d,
+        }
+        if better1 {
+            best_offset = .Some(g.cp_end)
+            best_d = d1
+        }
+    }
+    best_offset
+}
+
+/// Selection between two dragged hit-tested positions across lines, paragraphs and pages.
+/// Returns canonical [start, end) ordered by document position.
+pub fn selection_between(
+    l: spike_reader.layout.Layout,
+    anchor: HitPoint,
+    focus: HitPoint,
+) -> Option<(u64, u64)> {
+    let a = hit_test(l, anchor.page, anchor.x, anchor.y)?
+    let b = hit_test(l, focus.page, focus.x, focus.y)?
+    if a <= b { .Some((a, b)) } else { .Some((b, a)) }
+}
+
+@derive(Copy, Eq)
+struct ClusterInfo {
+    start: u64
+    end: u64
+    first: u32
+    kind: u64
+}
+
+fn is_cjk(c: u32) -> bool {
+    (c >= 0x3040u32 && c <= 0x30FFu32) ||
+    (c >= 0x3400u32 && c <= 0x4DBFu32) ||
+    (c >= 0x4E00u32 && c <= 0x9FFFu32) ||
+    (c >= 0xAC00u32 && c <= 0xD7AFu32) ||
+    (c >= 0xF900u32 && c <= 0xFAFFu32) ||
+    (c >= 0x20000u32 && c <= 0x2FA1Fu32)
+}
+
+fn cluster_kind(c: u32) -> u64 {
+    if c == 32u32 || (c >= 9u32 && c <= 13u32) { 0u64 }
+    else if (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || c == 95u32 { 1u64 }
+    else if is_cjk(c) { 2u64 }
+    else if std.text.is_alphanumeric(std.text.Char(c)) { 1u64 }
+    else { 3u64 }
+}
+
+fn clusters_of(text: str) -> Vec<ClusterInfo> {
+    let out: Vec<ClusterInfo> = []
+    let at: u64 = 0u64
+    let cp: u64 = 0u64
+    while at < text.len {
+        let nb: u64 = std.text.next_grapheme(text, at)
+        let cluster: str = text[at..nb].clone()
+        let cpc: u64 = spike_reader.text.cp_count(cluster)
+        let first: u32 = std.text.scalar_at(text, at)
+        out.push(ClusterInfo { start: cp, end: cp + cpc, first, kind: cluster_kind(first) })
+        cp += cpc
+        at = nb
+    }
+    out
+}
+
+/// Basic locale-independent word range at a canonical offset, grapheme-cluster safe:
+/// ASCII/Latin words expand over alphanumeric clusters; CJK and emoji/punctuation select one
+/// extended grapheme cluster (ZWJ emoji and combining sequences stay whole).
+pub fn word_range_at(text: str, offset: u64) -> (u64, u64) {
+    let total: u64 = spike_reader.text.cp_count(text)
+    if total == 0u64 { return (0u64, 0u64) }
+    let cs = clusters_of(text)
+    let n: u64 = cs.len()
+    if n == 0u64 { return (0u64, 0u64) }
+    let target: u64 = if offset >= total { total - 1u64 } else { offset }
+    let idx: u64 = 0u64
+    for i in 0..n {
+        if target >= cs[i].start && target < cs[i].end {
+            idx = i
+            break
+        }
+    }
+    let kind = cs[idx].kind
+    if kind == 1u64 {
+        let lo: u64 = idx
+        while lo > 0u64 && cs[lo - 1u64].kind == 1u64 { lo -= 1u64 }
+        let hi: u64 = idx
+        while hi + 1u64 < n && cs[hi + 1u64].kind == 1u64 { hi += 1u64 }
+        (cs[lo].start, cs[hi].end)
+    } else if kind == 0u64 {
+        let lo: u64 = idx
+        while lo > 0u64 && cs[lo - 1u64].kind == 0u64 { lo -= 1u64 }
+        let hi: u64 = idx
+        while hi + 1u64 < n && cs[hi + 1u64].kind == 0u64 { hi += 1u64 }
+        (cs[lo].start, cs[hi].end)
+    } else {
+        // CJK: one cluster; emoji/punctuation: one grapheme cluster.
+        (cs[idx].start, cs[idx].end)
+    }
+}
+
+pub fn selection_quote(text: str, start: u64, end: u64) -> str {
+    spike_reader.text.cp_slice(text, start, end)
+}
+
+/// One styled paint piece after splitting text runs at highlight boundaries.
+pub struct PaintPiece {
+    pub run_index: u64
+    pub block_index: u64
+    pub start: u64
+    pub end: u64
+    pub text: str
+    pub style: spike_reader.flow.InlineStyle
+    pub highlighted: bool
+}
+
+/// Split styled flow runs at canonical highlight boundaries [hl_start, hl_end). Every text run
+/// becomes one, two or three pieces whose ranges partition the run exactly; pieces inside the
+/// highlight carry highlighted=true. run_index matches layout run_index for the same run.
+pub fn split_runs_for_highlight(
+    flow: spike_reader.flow.ChapterFlow,
+    hl_start: u64,
+    hl_end: u64,
+) -> Vec<PaintPiece> {
+    let out: Vec<PaintPiece> = []
+    let run_index: u64 = 0u64
+    for bi in 0..flow.blocks.len() {
+        let block = flow.blocks[bi]
+        for run in block.runs {
+            if run.kind is .Text {
+                if run.text.is_empty() { continue }
+                let idx = run_index
+                run_index += 1u64
+                let rs: u64 = run.start
+                let re: u64 = run.end
+                let has_hl: bool = hl_end > hl_start && re > hl_start && rs < hl_end
+                if !has_hl {
+                    out.push(PaintPiece {
+                        run_index: idx,
+                        block_index: bi,
+                        start: rs,
+                        end: re,
+                        text: run.text.clone(),
+                        style: run.style,
+                        highlighted: false,
+                    })
+                } else {
+                    let a: u64 = if hl_start > rs { hl_start } else { rs }
+                    let b: u64 = if hl_end < re { hl_end } else { re }
+                    if a > rs {
+                        out.push(PaintPiece {
+                            run_index: idx,
+                            block_index: bi,
+                            start: rs,
+                            end: a,
+                            text: spike_reader.text.cp_slice(run.text, 0u64, a - rs),
+                            style: run.style,
+                            highlighted: false,
+                        })
+                    }
+                    if b > a {
+                        out.push(PaintPiece {
+                            run_index: idx,
+                            block_index: bi,
+                            start: a,
+                            end: b,
+                            text: spike_reader.text.cp_slice(run.text, a - rs, b - rs),
+                            style: run.style,
+                            highlighted: true,
+                        })
+                    }
+                    if re > b {
+                        out.push(PaintPiece {
+                            run_index: idx,
+                            block_index: bi,
+                            start: b,
+                            end: re,
+                            text: spike_reader.text.cp_slice(run.text, b - rs, re - rs),
+                            style: run.style,
+                            highlighted: false,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn highlighted_text(pieces: [PaintPiece]) -> str {
+    let out: str = ""
+    for p in pieces {
+        if p.highlighted { std.text.push(mut out, p.text) }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct HighlightRect {
+    pub page: u64
+    pub line_index: u64
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+    pub cp_start: u64
+    pub cp_end: u64
+}
+
+/// Painting geometry for a canonical highlight range: one bounding rect per laid-out line,
+/// on whatever page that line reflowed to. Cross-page highlights produce rects on each page.
+pub fn highlight_rects(
+    l: spike_reader.layout.Layout,
+    hl_start: u64,
+    hl_end: u64,
+) -> Vec<HighlightRect> {
+    let out: Vec<HighlightRect> = []
+    if hl_end <= hl_start { return out }
+    for li in 0..l.lines.len() {
+        let line = l.lines[li]
+        let first_g: Option<u64> = .None
+        let last_g: u64 = 0u64
+        for gi in line.glyph_start..line.glyph_end {
+            let g = l.glyphs[gi]
+            if g.cp_end > hl_start && g.cp_start < hl_end {
+                if first_g.is_none() { first_g = .Some(gi) }
+                last_g = gi
+            }
+        }
+        if first_g is .Some(fg) {
+            let g0 = l.glyphs[fg]
+            let g1 = l.glyphs[last_g]
+            let x: u64 = g0.x
+            let right: u64 = g1.x + g1.w
+            let w: u64 = if right >= x { right - x } else { 0u64 }
+            out.push(HighlightRect {
+                page: line.page,
+                line_index: li,
+                x,
+                y: g0.y,
+                w,
+                h: g0.h,
+                cp_start: g0.cp_start,
+                cp_end: g1.cp_end,
+            })
+        }
+    }
+    out
+}
+
+/// Reconstruct the canonical text covered by highlight rects in layout reading order.
+pub fn rects_text(l: spike_reader.layout.Layout, rect_start: u64, rect_end: u64, span_start: u64, span_end: u64) -> str {
+    let out: str = ""
+    for i in 0..l.glyphs.len() {
+        let g = l.glyphs[i]
+        if g.cp_start >= span_start && g.cp_end <= span_end && g.cp_end > rect_start && g.cp_start < rect_end {
+            std.text.push(mut out, g.text)
+        }
+    }
+    out
+}

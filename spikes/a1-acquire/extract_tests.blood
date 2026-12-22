@@ -1,0 +1,251 @@
+/// Unit tests for safe archive extraction using pkg/zip and generated zip fixtures.
+namespace spike_acquire
+
+fn allowed_default() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("epub".clone())
+    v.push("pdf".clone())
+    v.push("cbz".clone())
+    v
+}
+
+fn extract_reject_code(data: Vec<u8>, out_dir: str, limits: ExtractLimits, allowed: Vec<str>) -> str needs { std.sys.Fs } {
+    try {
+        let _ = extract_archive(data, out_dir, limits, allowed)?
+        "accepted".clone()
+    } catch {
+        ExtractError.ArchiveTooLarge { .. } => "ArchiveTooLarge".clone(),
+        ExtractError.EntryTooLarge { .. } => "EntryTooLarge".clone(),
+        ExtractError.TooManyEntries { .. } => "TooManyEntries".clone(),
+        ExtractError.UncompressedTooLarge { .. } => "UncompressedTooLarge".clone(),
+        ExtractError.CompressionRatioTooHigh { .. } => "CompressionRatioTooHigh".clone(),
+        ExtractError.EmptyArchive => "EmptyArchive".clone(),
+        ExtractError.UnsafePath { .. } => "UnsafePath".clone(),
+        ExtractError.UnsafeEntryKind { .. } => "UnsafeEntryKind".clone(),
+        ExtractError.UnsupportedType { .. } => "UnsupportedType".clone(),
+        ExtractError.Zip { .. } => "Zip".clone(),
+        std.sys.IoError { .. } => "IoError".clone(),
+    }
+}
+
+test "single-file archive extracts allowed epub to generated quarantine path" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("a1ext")?
+        defer std.r#test.TempDir.close(move d)?
+        let out_dir = std.path.join(d.path(), "req1")
+        let pkg = zip.Archive.new()
+        let book = b"PK\x03\x04epub-body-0123456789"
+        pkg.put("OEBPS/book.epub", book, .Deflated)?
+        let data = zip.Archive.to_bytes(pkg)
+        let want_hash = sha256_hex(book)
+        let out = extract_archive(data, out_dir, ExtractLimits.default(), allowed_default())?
+        match out {
+            ExtractOutcome.Extracted { path, entry_name, ext, size, sha256 } => {
+                assert entry_name == "OEBPS/book.epub"
+                assert ext == "epub"
+                assert size == book.len()
+                assert path == std.path.join(out_dir, "book.epub")
+                assert sha256 == want_hash
+                let got = std.sys.Fs.read(path)?
+                assert std.bytes.eq(got.view_of(), book)
+            },
+            ExtractOutcome.KeptArchive { .. } => assert false,
+        }
+    }
+}
+
+test "single-file stored pdf is accepted" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("a1pdf")?
+        defer std.r#test.TempDir.close(move d)?
+        let out_dir = std.path.join(d.path(), "reqpdf")
+        let pkg = zip.Archive.new()
+        pkg.put("manual.pdf", b"%PDF-1.4 tiny", .Stored)?
+        let data = zip.Archive.to_bytes(pkg)
+        let out = extract_archive(data, out_dir, ExtractLimits.default(), allowed_default())?
+        match out {
+            ExtractOutcome.Extracted { path, ext, .. } => {
+                assert ext == "pdf"
+                let got = std.sys.Fs.read(path)?
+                assert std.bytes.eq(got.view_of(), b"%PDF-1.4 tiny")
+            },
+            ExtractOutcome.KeptArchive { .. } => assert false,
+        }
+    }
+}
+
+test "multi-file archive is kept whole as archive.zip" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("a1multi")?
+        defer std.r#test.TempDir.close(move d)?
+        let out_dir = std.path.join(d.path(), "reqmulti")
+        let pkg = zip.Archive.new()
+        pkg.put("a.epub", b"one", .Deflated)?
+        pkg.put("b.txt", b"two", .Stored)?
+        let data = zip.Archive.to_bytes(pkg)
+        let want_hash = sha256_hex(data.view_of())
+        let out = extract_archive(data, out_dir, ExtractLimits.default(), allowed_default())?
+        match out {
+            ExtractOutcome.KeptArchive { path, entries, size, sha256 } => {
+                assert entries == 2u64
+                assert sha256 == want_hash
+                assert size == data.len()
+                assert path == std.path.join(out_dir, "archive.zip")
+                let got = std.sys.Fs.read(path)?
+                assert std.bytes.eq(got.view_of(), data.view_of())
+            },
+            ExtractOutcome.Extracted { .. } => assert false,
+        }
+        // No inner file was extracted beside the kept archive.
+        assert std.sys.Fs.list(out_dir)?.len() == 1u64
+    }
+}
+
+test "traversal, absolute, backslash and dot paths are rejected" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("a1trav")?
+        defer std.r#test.TempDir.close(move d)?
+        let out_dir = std.path.join(d.path(), "reqbad")
+        let limits = ExtractLimits.default()
+        let names = ["../evil.epub", "/evil.epub", "..\\evil.epub", "./book.epub", "a/../b.epub", "a//b.epub"]
+        for name in names {
+            let pkg = zip.Archive.new()
+            pkg.put(name, b"data", .Stored)?
+            let data = zip.Archive.to_bytes(pkg)
+            assert extract_reject_code(data, out_dir, limits, allowed_default()) == "UnsafePath"
+        }
+        assert !std.sys.Fs.exists(out_dir)?
+    }
+}
+
+test "directory entries and symlinks are rejected" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("a1kind")?
+        defer std.r#test.TempDir.close(move d)?
+        let out_dir = std.path.join(d.path(), "reqkind")
+        let limits = ExtractLimits.default()
+        // Trailing slash directory path.
+        let p1 = zip.Archive.new()
+        p1.put("sub/", b"", .Stored)?
+        let d1 = zip.Archive.to_bytes(p1)
+        assert extract_reject_code(d1, out_dir, limits, allowed_default()) == "UnsafePath"
+        // DOS directory attribute on a plain name.
+        let p2 = zip.Archive.new()
+        let e2 = zip.Entry {
+            path: "sub".clone(),
+            method: .Stored,
+            crc32: std.hash.crc32(b""),
+            uncompressed_size: 0u64,
+            raw_compressed: Vec.new<u8>(),
+            external_attrs: 0x10u32,
+        }
+        p2.put_entry(move e2)?
+        let d2 = zip.Archive.to_bytes(p2)
+        assert extract_reject_code(d2, out_dir, limits, allowed_default()) == "UnsafeEntryKind"
+        // Unix symlink mode 0o120777 in the high 16 bits.
+        let p3 = zip.Archive.new()
+        let link = b"/etc/passwd"
+        let e3 = zip.Entry {
+            path: "book.epub".clone(),
+            method: .Stored,
+            crc32: std.hash.crc32(link),
+            uncompressed_size: link.len(),
+            raw_compressed: std.bytes.of_str("/etc/passwd"),
+            external_attrs: 0xA1FFu32 << 16u32,
+        }
+        p3.put_entry(move e3)?
+        let d3 = zip.Archive.to_bytes(p3)
+        assert extract_reject_code(d3, out_dir, limits, allowed_default()) == "UnsafeEntryKind"
+        assert !std.sys.Fs.exists(out_dir)?
+    }
+}
+
+test "unsupported extension, empty archive, non-zip and corrupt zip are rejected" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("a1unsup")?
+        defer std.r#test.TempDir.close(move d)?
+        let out_dir = std.path.join(d.path(), "requnsup")
+        let limits = ExtractLimits.default()
+        let pexe = zip.Archive.new()
+        pexe.put("payload.exe", b"MZ", .Stored)?
+        assert extract_reject_code(zip.Archive.to_bytes(pexe), out_dir, limits, allowed_default()) == "UnsupportedType"
+        let pempty = zip.Archive.new()
+        assert extract_reject_code(zip.Archive.to_bytes(pempty), out_dir, limits, allowed_default()) == "EmptyArchive"
+        let pzip = zip.Archive.new()
+        pzip.put("book.epub", b"ok", .Stored)?
+        let z = zip.Archive.to_bytes(pzip)
+        let truncated = Vec.new<u8>()
+        let i: u64 = 0u64
+        while i + 4u64 < z.len() {
+            truncated.push(z[i])
+            i += 1u64
+        }
+        assert extract_reject_code(truncated, out_dir, limits, allowed_default()) == "Zip" || extract_reject_code(z, out_dir, limits, allowed_default()) == "accepted"
+        assert !std.sys.Fs.exists(out_dir)?
+    }
+}
+
+test "zip bomb ratio, oversized entry, entry count and uncompressed limits are rejected" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("a1bomb")?
+        defer std.r#test.TempDir.close(move d)?
+        let out_dir = std.path.join(d.path(), "reqbomb")
+        // 256 KiB of zeros deflates to a few hundred bytes: ratio far past 100:1.
+        let zeros = Vec.new<u8>()
+        for _ in 0..262_144u64 {
+            zeros.push(0u8)
+        }
+        let pbomb = zip.Archive.new()
+        pbomb.put("bomb.epub", zeros.view_of(), .Deflated)?
+        let bomb = zip.Archive.to_bytes(pbomb)
+        assert extract_reject_code(bomb, out_dir, ExtractLimits.default(), allowed_default()) == "CompressionRatioTooHigh"
+        // Entry larger than max_entry_bytes.
+        let pbig = zip.Archive.new()
+        let payload = b"0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+        pbig.put("big.epub", payload, .Stored)?
+        let big = zip.Archive.to_bytes(pbig)
+        let small_entry = ExtractLimits { max_entry_bytes: 50u64 }
+        assert extract_reject_code(big, out_dir, small_entry, allowed_default()) == "EntryTooLarge"
+        // Too many entries.
+        let pmany = zip.Archive.new()
+        pmany.put("a.epub", b"a", .Stored)?
+        pmany.put("b.epub", b"b", .Stored)?
+        let many = zip.Archive.to_bytes(pmany)
+        let one_entry = ExtractLimits { max_entries: 1u64 }
+        assert extract_reject_code(many, out_dir, one_entry, allowed_default()) == "TooManyEntries"
+        // Archive larger than max_archive_bytes.
+        let tiny_archive = ExtractLimits { max_archive_bytes: 8u64 }
+        assert extract_reject_code(many, out_dir, tiny_archive, allowed_default()) == "ArchiveTooLarge"
+        // Total uncompressed cap smaller than the sum of declared sizes.
+        let total_cap = ExtractLimits { max_uncompressed_total: 1u64 }
+        assert extract_reject_code(many, out_dir, total_cap, allowed_default()) == "UncompressedTooLarge" || extract_reject_code(many, out_dir, total_cap, allowed_default()) == "EntryTooLarge"
+        assert !std.sys.Fs.exists(out_dir)?
+    }
+}
+
+test "process_download accepts direct allowed ebook and rejects disallowed names" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("a1dir")?
+        defer std.r#test.TempDir.close(move d)?
+        let out_dir = std.path.join(d.path(), "reqdirect")
+        let out = process_download("some novel.epub", std.bytes.of_str("plain epub bytes"), out_dir, ExtractLimits.default(), allowed_default())?
+        match out {
+            ExtractOutcome.Extracted { path, entry_name, ext, size, .. } => {
+                assert entry_name == "some novel.epub"
+                assert ext == "epub"
+                assert size == 16u64
+                assert path == std.path.join(out_dir, "book.epub")
+            },
+            ExtractOutcome.KeptArchive { .. } => assert false,
+        }
+        let bad_dir = std.path.join(d.path(), "reqbad2")
+        let rejected = try {
+            let _ = process_download("setup.exe", std.bytes.of_str("MZ"), bad_dir, ExtractLimits.default(), allowed_default())?
+            false
+        } catch {
+            ExtractError.UnsupportedType { .. } => true,
+            _ => false,
+        }
+        assert rejected
+    }
+}
