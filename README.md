@@ -127,7 +127,7 @@ More detail in [product doc §8](docs/design/01-product.md#8-open-product-questi
   - `packages/egress`: OpenSSL FFI HTTPS + raw TLS stream with chain/hostname verification and no plaintext fallback (Linux x86-64).
   - `packages/metadata`: ISBN-10/13 validation + OpenLibrary search/ISBN parsing + covers, wired to `GET /api/v1/metadata/lookup`.
   - `packages/android`: product app pairs via code, stores/reuses a Keystore-encrypted Bearer token, connects over HTTPS (platform certificate + hostname verification, optional explicit CA file), renders real catalog, downloads and reads EPUBs with reflowable pagination, contents (nav/NCX/heading TOC), in-book search, page bookmarks and line-based highlight/note annotations, and reads PDFs (MVP fixed pages) with on-device PDFium rasterization + a Vulkan image pass, followed by dwell-gated evidence/position sync + resume + persistent outbox. APK builds arm64-v8a signed, no DEX, with pinned `libpdfium.so`.
-- **Verification:** offline CI gate (`REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 REDSPINE_SKIP_ANDROID=1 bash scripts/verify-m2.sh`) passes **17/17**; full local run passes **20/20**; Android runtime suites pass **57/57** (pairing/catalog), **82/82** (EPUB reader/annotations/bookmarks/contents/search), **37/37** (PDF fixed-pages reader) and **41/41** (HTTPS/TLS + Keystore) on an API 35 emulator, with **29/29** Android core tests; Web VM tests **34/34** and real-browser smoke OK (dashboard/sidebar, library grid with covers, manual work metadata edit, physical copy add/edit, work cover replace/fetch/remove/local-upload, metadata panel + Jobs screen, auto-approve toggle + async ingest job state); server tests **17/17**, live ingest **89/89**, live sync **63/63**. Benchmark: ~118.8 EPUB ingests/s, p50 7.64 ms/book ([docs/measurements/M3-ingest.md](docs/measurements/M3-ingest.md)).
+- **Verification:** offline CI gate (`REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 REDSPINE_SKIP_ANDROID=1 bash scripts/verify-m2.sh`) passes **18/18**; full local run passes **21/21** (adds public metadata/TLS checks and Android tests + APK build); Android runtime suites pass **57/57** (pairing/catalog), **82/82** (EPUB reader/annotations/bookmarks/contents/search), **37/37** (PDF fixed-pages reader) and **41/41** (HTTPS/TLS + Keystore) on an API 35 emulator, with **29/29** Android core tests; Web VM tests **34/34** and real-browser smoke OK (dashboard/sidebar, library grid with covers, manual work metadata edit, physical copy add/edit, work cover replace/fetch/remove/local-upload, metadata panel + Jobs screen, auto-approve toggle + async ingest job state); server tests **17/17**, live ingest **89/89**, live sync **63/63**. Benchmark: ~118.8 EPUB ingests/s, p50 7.64 ms/book ([docs/measurements/M3-ingest.md](docs/measurements/M3-ingest.md)).
 - **CI:** `.github/workflows/ci.yml` runs workspace check/tests, web build/tests, server live tests (offline gate), Android core tests + APK build, plus a non-blocking public-network smoke job, using pinned Blood v0.0.19 (`.blood-version`). `.github/workflows/preview.yml` builds, smoke-tests and uploads the downloadable `redspine-preview-bundle` (real server + Web admin + demo fixtures) for feedback.
 - **Still open / not production-ready:** PDF zoom/pan/rotation, PDF TOC and text search, cross-page selection/note-edit UI, Android soft-keyboard IME polish, resized cover variants and client-side crop/resize, additional metadata providers (Google Books/Hardcover), acquisition IRC worker, sync compaction/archive, physical-device Android checks. See [docs/measurements](docs/measurements/README.md) and the gap register.
 
@@ -140,6 +140,20 @@ bash scripts/preview.sh
 ```
 
 It builds the Blood server if needed, serves the real Web admin at `http://127.0.0.1:8090/admin/`, seeds an EPUB, a PDF and a catalog-only work, and prints the demo login (`demo` / `redspine-demo`) and a single-use Android pairing code. Use `--reset` for a fresh library or `--smoke` for a CI-style health/admin check. The **Preview bundle** GitHub Actions workflow builds the same thing as a downloadable `redspine-preview-bundle` artifact (self-contained `redspine-server` + `web/` + fixtures + `./scripts/preview.sh`), smoke-tests it, and uploads it on every push/PR or manual dispatch; extract it and run `./scripts/preview.sh` with no Blood toolchain required. See `.github/workflows/preview.yml` and `scripts/preview.sh`.
+
+### Backup and restore
+
+Redspine ships a dependency-free (Python 3 stdlib) backup helper for the server data directory (`redspine.db` + `blobs/`, the layout used by `scripts/preview.sh`):
+
+```bash
+# online-consistent snapshot via SQLite's backup API; the server can stay running during backup
+python3 scripts/backup.py backup --data-dir .preview/data --out .preview/backups/latest
+python3 scripts/backup.py verify --backup .preview/backups/latest
+# stop the server, then restore into a fresh directory (or pass --force to replace an existing one)
+python3 scripts/backup.py restore --backup .preview/backups/latest --data-dir .preview/data-restored
+```
+
+The backup contains `redspine.db`, `blobs/` (uploads and covers) and a `manifest.json` with SHA-256 checksums and blob count; `verify` re-checks every checksum, SQLite `integrity_check` and unlisted files, and `restore` refuses non-empty targets without `--force` and cleans stale WAL/SHM files. `scripts/backup_test.py` covers online backup, tamper detection, restore into a fresh directory and reading back assets/covers from a restarted server (22 checks, part of `scripts/verify-m2.sh`). See [docs/measurements/M14-backup-restore.md](docs/measurements/M14-backup-restore.md).
 
 ## Repository layout (current)
 
