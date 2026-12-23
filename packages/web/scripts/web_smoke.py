@@ -116,6 +116,9 @@ class Marionette:
         self.cmd("WebDriver:PerformActions", acts)
 
     def click(self, css):
+        self.cmd("WebDriver:ExecuteScript", {
+            "script": "const el = document.querySelector(arguments[0]); if (el && el.scrollIntoView) el.scrollIntoView({block:'center', inline:'nearest'});",
+            "args": [css]})
         r = self.rect(css)
         self.pointer_click(r["x"], r["y"])
 

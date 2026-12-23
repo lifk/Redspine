@@ -195,6 +195,456 @@ export function createAnnouncer(politeEl, assertiveEl) {
   return { announce, destroy }
 }
 
+const SHELL_SCREEN_META = {
+  home: { label: 'Home', nav: 'Home' },
+  catalog: { label: 'Library', nav: 'Library' },
+  work: { label: 'Book details', nav: 'Library' },
+  imports: { label: 'Imports', nav: 'Imports' },
+  jobs: { label: 'Jobs', nav: 'Jobs' },
+  devices: { label: 'Devices', nav: 'Devices' },
+  setup: { label: 'Set up', nav: '' },
+  login: { label: 'Sign in', nav: '' },
+  boot: { label: 'Loading', nav: '' },
+  shell: { label: '', nav: '' },
+  unknown: { label: '', nav: '' },
+}
+const DEFAULT_DOCUMENT_TITLE = 'Redspine Admin · Blood Web'
+const NAV_LABELS = {
+  home: 'Home',
+  library: 'Library',
+  catalog: 'Library',
+  work: 'Library',
+  imports: 'Imports',
+  jobs: 'Jobs',
+  devices: 'Devices',
+}
+
+function navLabelForValue(value) {
+  return NAV_LABELS[String(value || '').trim().toLowerCase()] || ''
+}
+
+// Derives a stable screen key, human label and active nav label from the rendered frame's
+// accessibility text/controls so host.js can keep document title, active nav state and CSS hooks
+// in sync without changing the wasm ABI or relying on any fixed screen order.
+export function deriveShellState(frame) {
+  const runs = Array.isArray(frame?.runs) ? frame.runs : []
+  let viewing = ''
+  for (const run of runs) {
+    const text = typeof run?.text === 'string' ? run.text.trim() : ''
+    if (!text) continue
+    if (text.startsWith('Viewing:')) {
+      viewing = text.slice(8).trim()
+      if (viewing) break
+    }
+  }
+  const controls = Array.isArray(frame?.controls) ? frame.controls : []
+  const names = new Set()
+  for (const c of controls) {
+    if (typeof c?.name === 'string' && c.name) names.add(c.name)
+  }
+  let screen = 'unknown'
+  if (viewing) {
+    const key = viewing.toLowerCase()
+    if (key === 'home') screen = 'home'
+    else if (key === 'library') screen = 'catalog'
+    else if (key === 'book details') screen = 'work'
+    else if (key === 'imports') screen = 'imports'
+    else if (key === 'jobs') screen = 'jobs'
+    else if (key === 'devices') screen = 'devices'
+    else screen = 'shell'
+  } else if (names.has('Create library')) {
+    screen = 'setup'
+  } else if (names.has('Sign in')) {
+    screen = 'login'
+  } else if (controls.length > 0 || runs.some(r => typeof r?.text === 'string' && r.text.includes('Connecting to the Redspine server'))) {
+    screen = 'boot'
+  }
+  const meta = SHELL_SCREEN_META[screen] || SHELL_SCREEN_META.unknown
+  const label = meta.label || viewing
+  const title = label ? `${label} · Redspine Admin` : DEFAULT_DOCUMENT_TITLE
+  return { screen, viewing, label, title, nav: meta.nav }
+}
+
+const COVER_FALLBACK_PALETTE = [
+  ['#7a2233', '#4d1420'],
+  ['#234a6b', '#142b40'],
+  ['#2c5a48', '#173528'],
+  ['#6b4a22', '#3f2b12'],
+]
+
+// CSP-safe inline SVG data URL used when a /covers/ thumbnail fails to load.
+function coverFallbackUrl(slot) {
+  const index = Math.abs(Number(slot) || 0) % COVER_FALLBACK_PALETTE.length
+  const [from, to] = COVER_FALLBACK_PALETTE[index]
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 240" preserveAspectRatio="xMidYMid slice">'
+    + `<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${from}"/><stop offset="1" stop-color="${to}"/></linearGradient></defs>`
+    + '<rect width="160" height="240" fill="url(#g)"/>'
+    + '<rect x="14" y="14" width="132" height="212" rx="8" fill="none" stroke="#fff" stroke-opacity="0.16" stroke-width="1.5"/>'
+    + '<path d="M45 92c12-6 23-6 35 0v58c-12-6-23-6-35 0z" fill="#fff" fill-opacity="0.82"/>'
+    + '<path d="M115 92c-12-6-23-6-35 0v58c12-6 23-6 35 0z" fill="#fff" fill-opacity="0.66"/>'
+    + '</svg>'
+  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)
+}
+
+function setCoverState(img, state) {
+  if (img.dataset.coverState === state) return
+  img.dataset.coverState = state
+  if (!img.classList) return
+  img.classList.toggle('is-loading', state === 'loading')
+  img.classList.toggle('is-loaded', state === 'loaded')
+  img.classList.toggle('is-error', state === 'error')
+}
+
+// Host-side progressive polish for the static admin shell: responsive DOM navigation drawer,
+// skip links, drag/drop file selection, connection state and screen-derived metadata.
+// Every hook is optional; absent markup is skipped without throwing. It never touches #access
+// controls' text/values and never installs styles (CSP style-src 'self' stays satisfied).
+function initPagePolish({ surface, access, accessOverlay, getState }) {
+  const doc = typeof document !== 'undefined' ? document : null
+  const win = typeof window !== 'undefined' ? window : null
+  const cleanups = []
+  const listen = (target, type, fn, opts) => {
+    if (!target || typeof target.addEventListener !== 'function') return
+    target.addEventListener(type, fn, opts)
+    cleanups.push(() => target.removeEventListener(type, fn, opts))
+  }
+  const focusNode = target => {
+    if (!target || typeof target.focus !== 'function') return false
+    const tag = target.tagName
+    const nativelyFocusable = tag === 'A' || tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA'
+    let temporaryTabIndex = false
+    if (!nativelyFocusable && target.getAttribute?.('tabindex') == null) {
+      target.setAttribute?.('tabindex', '-1')
+      temporaryTabIndex = true
+    }
+    try {
+      target.focus({ preventScroll: true })
+    } catch {
+      try { target.focus() } catch { return false }
+    }
+    if (temporaryTabIndex) {
+      const remove = () => {
+        target.removeAttribute?.('tabindex')
+        target.removeEventListener?.('blur', remove)
+      }
+      target.addEventListener?.('blur', remove, { once: true })
+    }
+    return true
+  }
+
+  const skipToContent = () => {
+    if (!surface) return false
+    try { surface.scrollIntoView?.({ block: 'start', behavior: 'auto' }) } catch {}
+    return focusNode(surface)
+  }
+
+  // Skip links (#surface / #main / .skip-link / [data-skip-link]) move focus to the wasm surface
+  // container instead of only changing the hash.
+  if (doc && win) {
+    const skipSelector = 'a.skip-link, a[data-skip-link], a[href="#surface"], a[href="#main"]'
+    listen(doc, 'click', e => {
+      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
+      const target = e.target
+      const link = target && typeof target.closest === 'function' ? target.closest(skipSelector) : null
+      if (!link) return
+      let href = link.getAttribute('href') || ''
+      if (link.hasAttribute('data-skip-link')) {
+        const custom = (link.getAttribute('data-skip-link') || '').trim()
+        if (custom.startsWith('#')) href = custom
+      }
+      if (!href.startsWith('#')) return
+      const id = href.slice(1)
+      if (!id) return
+      const node = doc.getElementById(id)
+      if (!node) return
+      e.preventDefault()
+      try { node.scrollIntoView?.({ block: 'start', behavior: 'auto' }) } catch {}
+      focusNode(node === access || node === accessOverlay ? surface : node)
+    })
+  }
+
+  // Optional DOM navigation links ([data-nav-screen] / [data-redspine-nav], value home/library/
+  // catalog/imports/jobs/devices) mirror clicks onto Blood's accessible mirror buttons and sync
+  // active state in applyShellState(). Links render normally if no matching mirror button exists.
+  if (doc) {
+    const navLinkSelector = '[data-nav-screen], [data-redspine-nav]'
+    listen(doc, 'click', e => {
+      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
+      const target = e.target
+      const link = target && typeof target.closest === 'function' ? target.closest(navLinkSelector) : null
+      if (!link || link.disabled || link.getAttribute('aria-disabled') === 'true') return
+      const value = link.getAttribute('data-nav-screen') ?? link.getAttribute('data-redspine-nav') ?? ''
+      const label = navLabelForValue(value)
+      if (!label) return
+      let mirror = null
+      for (const c of [access, accessOverlay]) {
+        if (!c || mirror) continue
+        for (const btn of c.querySelectorAll('button')) {
+          if (btn.getAttribute('aria-label') === label && !btn.disabled) { mirror = btn; break }
+        }
+      }
+      if (!mirror) return
+      e.preventDefault()
+      mirror.click()
+      navApi.closeNav()
+    }, true)
+  }
+
+  // Responsive navigation drawer: works with an optional DOM drawer + toggle pair while the
+  // Blood view owns the canvas. Contract: toggle ([data-nav-toggle], #nav-toggle, #sidebar-toggle,
+  // #menu-toggle, ...) with aria-expanded; drawer (#sidebar, #admin-sidebar, #nav-drawer,
+  // [data-nav-drawer], or aria-controls target). CSS hooks: .is-open on the drawer, .nav-open on
+  // <body>/<html>, .is-visible on #nav-scrim, .is-active on the toggle; drawer is inert when closed.
+  let navOpen = false
+  let lastScreen = getState?.()?.screen || ''
+  let navMql = null
+  const navApi = {
+    openNav: () => false,
+    closeNav: () => false,
+    toggleNav: () => false,
+    isNavOpen: () => false,
+  }
+  if (doc && win) {
+    const toggleSelector = '[data-nav-toggle], #nav-toggle, #sidebar-toggle, #menu-toggle, #menu-btn, #admin-menu-toggle, #nav-button, .nav-toggle'
+    const drawerSelector = '#sidebar, #admin-sidebar, #nav-drawer, #app-nav, [data-nav-drawer], [data-sidebar]'
+    const toggleSet = new Set([...doc.querySelectorAll(toggleSelector)])
+    const firstToggle = [...toggleSet][0] || null
+    let drawer = null
+    if (firstToggle) {
+      const controls = firstToggle.getAttribute('aria-controls')
+      if (controls) drawer = doc.getElementById(controls)
+      if (!drawer) {
+        const targetSel = (firstToggle.getAttribute('data-nav-target') || '').trim()
+        if (targetSel) {
+          try { drawer = doc.querySelector(targetSel) } catch {}
+        }
+      }
+    }
+    if (!drawer) drawer = doc.querySelector(drawerSelector)
+    if (drawer && drawer.id) {
+      for (const btn of doc.querySelectorAll('button[aria-controls], [role="button"][aria-controls]')) {
+        if (btn.getAttribute('aria-controls') === drawer.id && !drawer.contains(btn)) toggleSet.add(btn)
+      }
+    }
+    const toggles = [...toggleSet].filter(t => t && t !== drawer && !drawer?.contains(t))
+    if (drawer && toggles.length > 0) {
+      const body = doc.body
+      const docEl = doc.documentElement
+      const scrims = [...doc.querySelectorAll('#nav-scrim, [data-nav-scrim]')]
+      const closeBtns = [...doc.querySelectorAll('[data-nav-close], #nav-close')]
+      const addedControls = []
+      if (drawer.id) {
+        for (const t of toggles) {
+          if (!t.hasAttribute('aria-controls')) {
+            t.setAttribute('aria-controls', drawer.id)
+            addedControls.push(t)
+          }
+        }
+      }
+      const bpRaw = (toggles[0].getAttribute('data-nav-breakpoint') || doc.body?.dataset?.navBreakpoint || '').trim()
+      const bp = /^\d+$/.test(bpRaw) && Number(bpRaw) > 0 ? Number(bpRaw) : 900
+      navMql = typeof win.matchMedia === 'function' ? win.matchMedia('(min-width: ' + bp + 'px)') : null
+      const isWide = () => !!(navMql && navMql.matches)
+      const focusables = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      const emitNav = () => {
+        try {
+          if (typeof CustomEvent === 'function') doc.dispatchEvent(new CustomEvent('redspine:navchange', { detail: { open: navOpen } }))
+        } catch {}
+      }
+      const syncNavAttrs = () => {
+        const open = navOpen && !isWide()
+        drawer.classList.toggle('is-open', open)
+        try { drawer.inert = !open && !isWide() } catch {}
+        for (const t of toggles) {
+          const expanded = open ? 'true' : 'false'
+          if (t.getAttribute('aria-expanded') !== expanded) t.setAttribute('aria-expanded', expanded)
+          t.classList?.toggle('is-active', open)
+        }
+        body?.classList.toggle('nav-open', open)
+        docEl?.classList.toggle('nav-open', open)
+        for (const s of scrims) s.classList.toggle('is-visible', open)
+      }
+      const focusFirst = () => {
+        const first = typeof drawer.querySelector === 'function' ? drawer.querySelector(focusables) : null
+        if (first && typeof first.focus === 'function') {
+          try { first.focus({ preventScroll: true }) } catch {}
+        } else if (typeof drawer.focus === 'function') {
+          try { drawer.focus({ preventScroll: true }) } catch {}
+        }
+      }
+      const openNav = ({ focus = true } = {}) => {
+        if (isWide() || navOpen) return false
+        navOpen = true
+        syncNavAttrs()
+        if (focus) focusFirst()
+        emitNav()
+        return true
+      }
+      const closeNav = ({ restoreFocus = false } = {}) => {
+        if (!navOpen) return false
+        const active = doc.activeElement
+        const focusWasInside = !!(active && drawer.contains(active))
+        navOpen = false
+        syncNavAttrs()
+        if (restoreFocus && toggles[0] && typeof toggles[0].focus === 'function') {
+          try { toggles[0].focus({ preventScroll: true }) } catch {}
+        } else if (focusWasInside && active && typeof active.blur === 'function') {
+          try { active.blur() } catch {}
+        }
+        emitNav()
+        return true
+      }
+      const toggleNav = () => navOpen ? closeNav({ restoreFocus: true }) : openNav()
+      navApi.openNav = () => openNav()
+      navApi.closeNav = opts => closeNav(opts)
+      navApi.toggleNav = () => toggleNav()
+      navApi.isNavOpen = () => !!(navOpen && !isWide())
+      for (const t of toggles) {
+        listen(t, 'click', e => {
+          e.preventDefault()
+          toggleNav()
+        })
+      }
+      for (const c of closeBtns) {
+        listen(c, 'click', e => {
+          e.preventDefault()
+          closeNav({ restoreFocus: true })
+        })
+      }
+      for (const s of scrims) {
+        listen(s, 'click', e => {
+          e.preventDefault()
+          closeNav()
+        })
+      }
+      listen(doc, 'pointerdown', e => {
+        if (!navOpen) return
+        const target = e.target
+        if (!target) return
+        if (drawer.contains(target)) return
+        if (toggles.some(t => t === target || t.contains(target))) return
+        closeNav()
+      })
+      listen(drawer, 'click', e => {
+        if (!navOpen) return
+        const target = e.target
+        const action = target && typeof target.closest === 'function'
+          ? target.closest('a[href], button, [role="button"], [role="link"]')
+          : null
+        if (!action || !drawer.contains(action) || closeBtns.includes(action)) return
+        closeNav()
+      })
+      listen(win, 'keydown', e => {
+        if (!navOpen || e.key !== 'Escape' || e.isComposing) return
+        e.preventDefault()
+        e.stopPropagation()
+        closeNav({ restoreFocus: true })
+      }, true)
+      const onWide = () => {
+        if (isWide() && navOpen) closeNav()
+        syncNavAttrs()
+      }
+      if (navMql?.addEventListener) {
+        navMql.addEventListener('change', onWide)
+        cleanups.push(() => navMql.removeEventListener('change', onWide))
+      } else if (navMql?.addListener) {
+        navMql.addListener(onWide)
+        cleanups.push(() => navMql.removeListener(onWide))
+      }
+      cleanups.push(() => {
+        navOpen = false
+        drawer.classList.remove('is-open')
+        try { drawer.inert = false } catch {}
+        for (const t of toggles) t.classList?.remove('is-active')
+        for (const t of addedControls) t.removeAttribute?.('aria-controls')
+        body?.classList.remove('nav-open')
+        docEl?.classList.remove('nav-open')
+        for (const s of scrims) s.classList.remove('is-visible')
+      })
+      syncNavAttrs()
+    }
+  }
+
+  const notifyScreen = state => {
+    if (!state) return
+    const prev = lastScreen
+    lastScreen = state.screen
+    if (prev !== state.screen && navApi.isNavOpen()) navApi.closeNav()
+  }
+
+  // Connection state hook for offline styling (body.is-offline).
+  if (doc && win && doc.body) {
+    const updateOnline = () => {
+      const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+      doc.body.classList.toggle('is-offline', offline)
+    }
+    updateOnline()
+    listen(win, 'online', updateOnline)
+    listen(win, 'offline', updateOnline)
+  }
+
+  // Drag/drop selection for the upload bar: assigns the dropped file to the matching file input
+  // (image -> cover, anything else -> book) and dispatches change so the existing label hooks run.
+  if (doc) {
+    const bar = doc.getElementById('upload-bar')
+    const bookInput = doc.getElementById('upload-file')
+    const coverInput = doc.getElementById('cover-file')
+    if (bar && (bookInput || coverInput)) {
+      let dragDepth = 0
+      const setDragging = on => bar.classList.toggle('is-dragover', !!on)
+      listen(bar, 'dragenter', e => {
+        if (!e.dataTransfer) return
+        dragDepth++
+        e.preventDefault()
+        setDragging(true)
+      })
+      listen(bar, 'dragover', e => {
+        if (!e.dataTransfer) return
+        e.preventDefault()
+        try { e.dataTransfer.dropEffect = 'copy' } catch {}
+        setDragging(true)
+      })
+      listen(bar, 'dragleave', () => {
+        dragDepth = Math.max(0, dragDepth - 1)
+        if (dragDepth === 0) setDragging(false)
+      })
+      listen(bar, 'drop', e => {
+        dragDepth = 0
+        setDragging(false)
+        const files = e.dataTransfer?.files
+        if (!files || !files.length) return
+        e.preventDefault()
+        const file = files[0]
+        const looksImage = !!((file.type && file.type.startsWith('image/')) || /\.(png|jpe?g|webp)$/i.test(file.name || ''))
+        const input = looksImage && coverInput ? coverInput : (bookInput || coverInput)
+        if (!input) return
+        try {
+          if (typeof DataTransfer !== 'function') return
+          const dt = new DataTransfer()
+          dt.items.add(file)
+          input.files = dt.files
+          input.dispatchEvent(new Event('change', { bubbles: true }))
+        } catch {}
+      })
+    }
+  }
+
+  return {
+    cleanup() {
+      while (cleanups.length) {
+        const fn = cleanups.pop()
+        try { fn() } catch {}
+      }
+    },
+    notifyScreen,
+    skipToContent,
+    openNav: () => navApi.openNav(),
+    closeNav: opts => navApi.closeNav(opts),
+    toggleNav: () => navApi.toggleNav(),
+    isNavOpen: () => navApi.isNavOpen(),
+  }
+}
+
 const encoder = new TextEncoder()
 
 const ev = { resize: EV.resize, move: EV.move, down: EV.down, up: EV.up, scroll: EV.scroll, key: EV.key, cancel: EV.blur, access: EV.a11yAction }
@@ -884,6 +1334,10 @@ export async function start(opts = {}) {
   let scale = 1, serial = 0, sendSeq = 0, raf = 0, timer = 0, pointer = null, pointerCaptured = false
   let detachWindowPointer = null, observer = null, sync = null, tornDown = false
   let lastInputWasPointer = false, lastFrame = null, lastStepNow = 0
+  let pagePolish = null
+  let lastShellKey = ''
+  let lastAnnouncedScreen = null
+  const shellState = { screen: 'unknown', viewing: '', label: '', title: 'Redspine Admin · Blood Web', nav: '' }
   let showShapes = el('back-toggle')?.checked !== false, showLabels = el('labels-toggle')?.checked !== false, lastInterleaved = false
   function applyShapesVis() {
     const vis = showShapes ? 'visible' : 'hidden'
@@ -981,10 +1435,29 @@ export async function start(opts = {}) {
         img.alt = ''
         img.decoding = 'async'
         img.draggable = false
+        img.className = 'redspine-cover is-loading'
+        img.dataset.coverSlot = String(slot)
+        img.dataset.coverState = 'loading'
+        img.addEventListener('load', () => {
+          if (img.dataset.coverState === 'loading') setCoverState(img, 'loaded')
+        })
+        img.addEventListener('error', () => {
+          if (img.dataset.coverState !== 'loading') return
+          setCoverState(img, 'error')
+          if (img.classList) img.classList.add('cover-fallback')
+          img.setAttribute('src', coverFallbackUrl(slot))
+        })
         coverLayer.appendChild(img)
         coverImgs.set(slot, img)
       }
-      if (img.getAttribute('src') !== url) img.setAttribute('src', url)
+      if (img.dataset.coverUrl !== url) {
+        img.dataset.coverUrl = url
+        if (img.classList) img.classList.remove('cover-fallback')
+        setCoverState(img, 'loading')
+        img.setAttribute('src', url)
+      } else if (img.dataset.coverState === 'loading' && img.complete && img.naturalWidth > 0) {
+        setCoverState(img, 'loaded')
+      }
       img.style.display = 'block'
       img.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0)'
       img.style.width = w + 'px'
@@ -997,6 +1470,70 @@ export async function start(opts = {}) {
       img.remove()
       coverImgs.delete(slot)
     }
+  }
+
+  // Keeps host page metadata (title, screen data attributes, active nav aria-current and
+  // cross-component events) in sync with the rendered frame. DOM mutations are diffed and
+  // hard-fail-safe so optional/missing elements never break the render loop.
+  function applyShellState(frame) {
+    const next = deriveShellState(frame)
+    shellState.screen = next.screen
+    shellState.viewing = next.viewing
+    shellState.label = next.label
+    shellState.title = next.title
+    shellState.nav = next.nav
+    try {
+      const body = document.body
+      const docEl = document.documentElement
+      if (body) {
+        if (body.dataset.screen !== next.screen) body.dataset.screen = next.screen
+        const authed = AUTHENTICATED_SCREENS.has(next.screen) ? 'true' : 'false'
+        if (body.dataset.authenticated !== authed) body.dataset.authenticated = authed
+      }
+      if (docEl && docEl.dataset.screen !== next.screen) docEl.dataset.screen = next.screen
+      if (surface.dataset.screen !== next.screen) surface.dataset.screen = next.screen
+      if (document.title !== next.title) document.title = next.title
+      for (const container of [access, accessOverlay]) {
+        if (!container) continue
+        for (const btn of container.querySelectorAll('button')) {
+          const active = next.nav !== '' && btn.getAttribute('aria-label') === next.nav
+          if (active) {
+            if (btn.getAttribute('aria-current') !== 'page') btn.setAttribute('aria-current', 'page')
+          } else if (btn.hasAttribute('aria-current')) {
+            btn.removeAttribute('aria-current')
+          }
+        }
+      }
+      for (const link of document.querySelectorAll('[data-nav-screen], [data-redspine-nav]')) {
+        const value = link.getAttribute('data-nav-screen') ?? link.getAttribute('data-redspine-nav') ?? ''
+        const want = navLabelForValue(value)
+        const active = want !== '' && want === next.nav
+        if (active) {
+          if (link.getAttribute('aria-current') !== 'page') link.setAttribute('aria-current', 'page')
+          if (link.classList && !link.classList.contains('is-active')) link.classList.add('is-active')
+        } else {
+          if (link.getAttribute('aria-current') === 'page') link.removeAttribute('aria-current')
+          if (link.classList && link.classList.contains('is-active')) link.classList.remove('is-active')
+        }
+      }
+      const key = next.screen + '|' + next.viewing + '|' + next.label + '|' + next.nav
+      if (key !== lastShellKey) {
+        lastShellKey = key
+        pagePolish?.notifyScreen?.(shellState)
+        if (lastAnnouncedScreen !== null && lastAnnouncedScreen !== next.screen && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('redspine:screenchange', {
+            detail: {
+              screen: next.screen,
+              label: next.label,
+              title: next.title,
+              viewing: next.viewing,
+              previous: lastAnnouncedScreen,
+            },
+          }))
+        }
+        lastAnnouncedScreen = next.screen
+      }
+    } catch {}
   }
 
   function paint(frame) {
@@ -1034,6 +1571,8 @@ export async function start(opts = {}) {
     observer?.disconnect()
     clearSchedule()
     sync?.destroy()
+    try { pagePolish?.cleanup() } catch {}
+    pagePolish = null
     for (const img of coverImgs.values()) img.remove()
     coverImgs.clear()
     while (cleanups.length) cleanups.pop()()
@@ -1259,6 +1798,7 @@ export async function start(opts = {}) {
       frame.pointerFocus = lastInputWasPointer
       paint(frame)
       sync(frame, type === ev.down)
+      applyShellState(frame)
       pumpApi()
     } catch (err) {
       failRuntime(err, serial === 0)
@@ -1546,6 +2086,36 @@ export async function start(opts = {}) {
       access.classList.toggle('inspect', e.target.checked)
       accessOverlay.classList.toggle('inspect', e.target.checked)
     })
+    try {
+      pagePolish = initPagePolish({ surface, access, accessOverlay, getState: () => shellState })
+    } catch {
+      pagePolish = null
+    }
+    const publicApi = Object.freeze({
+      openNav: () => pagePolish?.openNav?.() ?? false,
+      closeNav: opts => pagePolish?.closeNav?.(opts) ?? false,
+      toggleNav: () => pagePolish?.toggleNav?.() ?? false,
+      isNavOpen: () => pagePolish?.isNavOpen?.() ?? false,
+      skipToContent: () => pagePolish?.skipToContent?.() ?? false,
+      getScreen: () => ({
+        screen: shellState.screen,
+        label: shellState.label,
+        title: shellState.title,
+        viewing: shellState.viewing,
+      }),
+    })
+    if (typeof window !== 'undefined') {
+      const hadApi = Object.prototype.hasOwnProperty.call(window, 'RedspineAdmin')
+      const previousApi = hadApi ? window.RedspineAdmin : undefined
+      window.RedspineAdmin = publicApi
+      cleanups.push(() => {
+        if (window.RedspineAdmin !== publicApi) return
+        if (hadApi) window.RedspineAdmin = previousApi
+        else {
+          try { delete window.RedspineAdmin } catch { window.RedspineAdmin = undefined }
+        }
+      })
+    }
     teardown.announce = announcer.announce
     if (!showShapes) applyShapesVis()
     if (!showLabels) applyLabelsVis()

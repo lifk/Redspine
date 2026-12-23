@@ -52,7 +52,7 @@ run_step() {
   local out="$LOG_DIR/${name}.log"
   if "$@" > "$out" 2>&1; then
     PASS=$((PASS + 1))
-    printf 'PASS %-32s %s\n' "$name" "$(grep -E 'ok: check|ok listed=|SUMMARY:|METADATA_LIVE_TESTS|INGEST_LIVE_TESTS|ACQUIRE_LIVE_TESTS|BACKUP_TEST_OK|TLS_LIVE_TESTS|WEB REAL SMOKE OK|^ok: built' "$out" | tail -1)" | tee -a "$STEP_LOG"
+    printf 'PASS %-32s %s\n' "$name" "$(grep -E 'ok: check|ok listed=|SUMMARY:|METADATA_LIVE_TESTS|INGEST_LIVE_TESTS|ACQUIRE_LIVE_TESTS|BACKUP_TEST_OK|CALIBRE_TEST_OK|TLS_LIVE_TESTS|WEB REAL SMOKE OK|^ok: built' "$out" | tail -1)" | tee -a "$STEP_LOG"
   else
     FAIL=$((FAIL + 1))
     printf 'FAIL %-32s (see %s)\n' "$name" "$out" | tee -a "$STEP_LOG"

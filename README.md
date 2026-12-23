@@ -82,7 +82,7 @@ Open <http://127.0.0.1:8080/admin/>. The first visit creates the owner account a
 
 **Web admin**
 
-- Grimmory/BookOrbit-inspired home dashboard (stat cards, Continue reading, Recently added covers, quick actions) and a cover-card library with search.
+- Modern warm-dark Blood Web admin (inspired by Grimmory, BookOrbit and classic reading rooms): brand header, responsive sidebar/nav, home dashboard with stat cards and Continue reading, cover-forward library grid with search, work detail hero/edition/copy/reading panels, polished Imports, Jobs, Devices and sync-log views.
 - Add books manually or via Open Library + Google Books metadata lookup; edit title, subtitle and authors on the work detail page.
 - Upload EPUB/PDF files through a chunked browser upload; background analysis extracts metadata, contents, text coordinates and embedded covers.
 - Staged Imports inbox with review/edit/approve/reject, duplicate detection, and an opt-in auto-approve toggle for complete EPUBs.
@@ -189,6 +189,7 @@ python3 scripts/calibre_import.py \
 - **Acquisition:** IRC search/DCC acquisition is implemented and stages results in Imports for manual review; it selects the first allowed result (no result picker yet), has no IRC SASL/auth options, and is tested against a local mock TLS server rather than public IRC networks.
 - **Covers:** server generates thumbnail and large JPEG variants on demand; no client-side crop, additional sizes, or WebP/AVIF output yet.
 - **Android:** emulator-verified; no physical-device test suite yet, and soft-keyboard/IME polish is open.
+- **Calibre import:** read-only migration covers EPUB/PDF assets, catalog-only records for other formats, covers and core metadata; Calibre custom columns, tags/series/ratings and full identifier mapping are not migrated.
 
 ---
 

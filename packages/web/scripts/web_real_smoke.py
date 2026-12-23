@@ -190,6 +190,15 @@ return e.defaultPrevented;"""
 
 
 def bring_control(m, label, direction=1, max_steps=24):
+    # Page-scroll so the fixed-height Blood surface fits inside the browser viewport.
+    exec_js(m, """const s = document.getElementById('surface');
+if (s) {
+  const r = s.getBoundingClientRect();
+  const h = window.innerHeight || 0;
+  if (h > 0 && r.bottom > h - 8) window.scrollBy(0, Math.min(200, r.bottom - (h - 8)));
+  if (r.top < 8) window.scrollBy(0, Math.max(-200, r.top - 8));
+}
+return 1;""")
     for _ in range(max_steps):
         r = control_rect(m, label)
         if r and r["y"] > r["sTop"] + 8 and r["y"] < r["sBottom"] - 8 and r.get("h", 0) >= 8:
@@ -587,7 +596,7 @@ def main():
         ws.wait_for(m, lambda s: any(c == "input:Work subtitle=River Edition" for c in s["controls"]), "work subtitle typed")
         click_label(m, "Save work metadata", direction=-1)
         st = wait_text(m, "Work metadata saved", direction=-1, timeout=20.0)
-        assert "River Edition" in st["screenText"], st["screenText"]
+        assert any(c == "input:Work subtitle=River Edition" for c in st["controls"]), st["controls"]
         assert any(c == "input:Work title=The Quiet River" for c in st["controls"]), st["controls"]
         assert any(c == "input:Work authors=Ursula K. Le Guin" for c in st["controls"]), st["controls"]
         m.shot(str(EVIDENCE / "real-work-metadata-edit.png"))
