@@ -1280,7 +1280,39 @@ pub fn handle_import_reject(req: http.Request) -> http.Response needs { sql.Db, 
     http.Response.no_content()
 }
 
-/// GET /api/v1/assets/{id}/file — returns original uploaded bytes (no Range support yet).
+fn parse_range_header(raw: str) -> Option<(u64, u64, bool)> {
+    let t: str = raw.trim().clone()
+    if !t.starts_with("bytes=") { return Option.None }
+    let spec: str = t[6u64..t.len].trim().clone()
+    if spec.contains(",") { return Option.None }
+    let dash: i64 = -1i64
+    for i in 0..spec.len { if spec.byte(i) == 45u8 { dash = i.to_i64() } }
+    if dash < 0i64 { return Option.None }
+    let du: u64 = dash.to_u64()
+    let left: str = spec[0..du].trim().clone()
+    let right: str = spec[du + 1u64..spec.len].trim().clone()
+    if left.len == 0u64 && right.len == 0u64 { return Option.None }
+    if left.len == 0u64 {
+        let n: Option<u64> = try { Option.Some(std.num.parse_u64(right)?) } catch { _ => Option.None }
+        return match n { .Some(v) => if v == 0u64 { Option.None } else { Option.Some((v, 0u64, true)) }, .None => Option.None }
+    }
+    let a: Option<u64> = try { Option.Some(std.num.parse_u64(left)?) } catch { _ => Option.None }
+    let start: u64 = match a { .Some(v) => v, .None => return Option.None }
+    if right.len == 0u64 { return Option.Some((start, 0u64, false)) }
+    let b: Option<u64> = try { Option.Some(std.num.parse_u64(right)?) } catch { _ => Option.None }
+    let end: u64 = match b { .Some(v) => v, .None => return Option.None }
+    if end < start { return Option.None }
+    Option.Some((start, end, false))
+}
+
+fn asset_headers(move resp: http.Response, etag: str, safe_display: str) -> http.Response {
+    resp.with_header("ETag", etag)
+        .with_header("Content-Disposition", "inline; filename=\"${safe_display}\"")
+        .with_header("Accept-Ranges", "bytes")
+        .with_header("Cache-Control", "private, no-cache")
+}
+
+/// GET/HEAD /api/v1/assets/{id}/file — original bytes with Range, ETag/304 and Accept-Ranges.
 pub fn handle_asset_file(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, ServerEnv } {
     match authenticate_any(req) {
         .Web(_) => (),
@@ -1298,12 +1330,58 @@ pub fn handle_asset_file(req: http.Request) -> http.Response needs { sql.Db, std
     }
     let asset: AssetFileRow = match row { .Some(r) => r, .None => return error_404_detail("asset not found") }
     let data: Vec<u8> = try { std.sys.Fs.read(blob_path(asset.sha256.clone()))? } catch { _ => return error_500() }
+    let total: u64 = data.len()
+    let etag: str = "\"${asset.sha256}\""
     let display: str = sanitize_upload_filename(asset.original_filename.clone()) ?? { "book.bin".clone() }
     let safe_display: str = std.text.replace(std.text.replace(display, "\"", "_"), ";", "_")
-    let etag: str = "\"${asset.sha256}\""
-    let resp: http.Response = http.Response.bytes(200u16, data)
-    resp.with_content_type(asset.media_type.clone())
-        .with_header("ETag", etag)
-        .with_header("Content-Disposition", "inline; filename=\"${safe_display}\"")
-        .with_header("Cache-Control", "private, no-cache")
+    // Conditional GET.
+    match req.header("If-None-Match") {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t == etag || t == "*" {
+                let r: http.Response = http.Response.empty(304u16)
+                return asset_headers(r, etag.clone(), safe_display.clone())
+            }
+        },
+        .None => (),
+    }
+    let range_allowed: bool = match req.header("If-Range") {
+        .Some(v) => v.trim() == etag,
+        .None => true,
+    }
+    let range_header: Option<str> = if range_allowed { req.header("Range") } else { Option.None }
+    match range_header {
+        .Some(raw) => {
+            match parse_range_header(raw) {
+                .None => {
+                    let r: http.Response = http.Response.empty(416u16)
+                    r.with_header("Content-Range", "bytes */${total}")
+                        .with_header("Accept-Ranges", "bytes")
+                        .with_header("ETag", etag)
+                },
+                .Some((a, b, is_suffix)) => {
+                    let start: u64 = if is_suffix {
+                        if a >= total { 0u64 } else { total - a }
+                    } else if a >= total { total } else { a }
+                    if start >= total {
+                        let r: http.Response = http.Response.empty(416u16)
+                        return r.with_header("Content-Range", "bytes */${total}")
+                            .with_header("Accept-Ranges", "bytes")
+                            .with_header("ETag", etag)
+                    }
+                    let end: u64 = if is_suffix { total - 1u64 } else if b == 0u64 || b >= total { total - 1u64 } else { b }
+                    let len: u64 = end - start + 1u64
+                    let part: Vec<u8> = Vec.with_capacity_u8(len)
+                    part.push_bytes(data.view_of()[start..end + 1u64])
+                    let r: http.Response = http.Response.bytes(206u16, part).with_content_type(asset.media_type.clone())
+                    let r2: http.Response = asset_headers(r, etag, safe_display)
+                    r2.with_header("Content-Range", "bytes ${start}-${end}/${total}")
+                },
+            }
+        },
+        .None => {
+            let r: http.Response = http.Response.bytes(200u16, data).with_content_type(asset.media_type.clone())
+            asset_headers(r, etag, safe_display)
+        },
+    }
 }

@@ -226,3 +226,440 @@ test "request envelope is JSON" {
     assert sanguine_web.model.field_str(v, "csrf") == "tok"
     assert sanguine_web.model.field_str(v, "body") == "{\"title\":\"Dune\"}"
 }
+
+
+priv fn unwrap_import(move o: Option<sanguine_web.model.ImportDetail>) -> sanguine_web.model.ImportDetail {
+    match o {
+        .Some(v) => v,
+        .None => {
+            assert false
+            sanguine_web.model.ImportDetail {}
+        }
+    }
+}
+
+priv fn unwrap_work_info(move o: Option<sanguine_web.model.WorkInfo>) -> sanguine_web.model.WorkInfo {
+    match o {
+        .Some(v) => v,
+        .None => {
+            assert false
+            sanguine_web.model.WorkInfo {}
+        }
+    }
+}
+
+test "import list and detail responses parse with optional and unknown fields" {
+    let body = "{\"items\":[{\"id\":\"imp-1\",\"state\":\"needs_review\",\"error_code\":null,\"filename\":\"mini.epub\",\"media_type\":\"application/epub+zip\",\"sniffed_format\":\"epub\",\"byte_size\":3076,\"sha256\":\"d8e7\",\"title\":\"The Quiet River\",\"authors\":[],\"language\":\"en\",\"publisher\":\"\",\"identifiers\":[\"urn:uuid:1\"],\"format\":\"epub\",\"coord_space\":\"epub_text\",\"coord_total\":704,\"coord_version\":\"epub_text_v1\",\"spine_count\":4,\"page_count\":null,\"text_model_hash\":\"sha256:t\",\"duplicate_asset_id\":null,\"work_id\":null,\"edition_id\":null,\"copy_id\":null,\"asset_id\":null,\"created_at\":\"t0\",\"updated_at\":\"t1\",\"unknown_future\":{\"x\":1}}],\"next_cursor\":null}"
+    let items: Vec<sanguine_web.model.ImportDetail> = match sanguine_web.model.parse_import_list(body) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            []
+        }
+    }
+    assert items.len() == 1u64
+    let it = items[0u64]
+    assert it.id == "imp-1"
+    assert it.state == "needs_review"
+    assert it.error_code == ""
+    assert it.filename == "mini.epub"
+    assert it.byte_size == 3076u64
+    assert it.title == "The Quiet River"
+    assert it.authors.len() == 0u64
+    assert it.language == "en"
+    assert it.identifiers.len() == 1u64
+    assert it.identifiers[0u64] == "urn:uuid:1"
+    assert it.format == "epub"
+    assert it.coord_space == "epub_text"
+    assert it.coord_total == 704u64
+    assert it.spine_count == 4u64
+    assert it.page_count == 0u64
+    assert it.duplicate_asset_id == ""
+    assert it.work_id == ""
+    let single = sanguine_web.model.parse_single_import("{\"id\":\"imp-2\",\"state\":\"approved\",\"authors\":[\"A\",\"B\"],\"work_id\":\"w1\",\"asset_id\":\"a1\",\"error_code\":\"weird\"}")
+    let imp = unwrap_import(single)
+    assert imp.state == "approved"
+    assert imp.authors[1u64] == "B"
+    assert imp.work_id == "w1"
+    assert imp.asset_id == "a1"
+    assert imp.error_code == "weird"
+    assert sanguine_web.model.parse_import_list("{\"items\":null}") is .None
+    assert sanguine_web.model.parse_single_import("{}") is .None
+    assert sanguine_web.model.parse_single_import("not json") is .None
+}
+
+test "import, approve, reject and lookup request builders emit contract JSON" {
+    let pv = parse_val(sanguine_web.model.import_patch_body("  The Quiet River  ", " Ada Lovelace , , Grace Hopper ", " en ", " Test Press "))
+    assert sanguine_web.model.field_str(pv, "title") == "The Quiet River"
+    assert sanguine_web.model.field_str(pv, "language") == "en"
+    assert sanguine_web.model.field_str(pv, "publisher") == "Test Press"
+    let pa = pv.get("authors") ?? std.json.Value.Null
+    assert pa.len() == 2u64
+    assert pa.at(0u64)?.as_str() == .Some("Ada Lovelace")
+    assert pa.at(1u64)?.as_str() == .Some("Grace Hopper")
+    let nv = parse_val(sanguine_web.model.approve_new_body())
+    assert sanguine_web.model.field_str(nv, "mode") == "new"
+    assert nv.get_view("work_id") is .None
+    let ev = parse_val(sanguine_web.model.approve_existing_body(" w-77 "))
+    assert sanguine_web.model.field_str(ev, "mode") == "existing"
+    assert sanguine_web.model.field_str(ev, "work_id") == "w-77"
+    let rv = parse_val(sanguine_web.model.reject_body(""))
+    assert rv.get_view("reason") is .None
+    let rv2 = parse_val(sanguine_web.model.reject_body("wrong file"))
+    assert sanguine_web.model.field_str(rv2, "reason") == "wrong file"
+    assert sanguine_web.model.import_path("imp-1") == "/api/v1/imports/imp-1"
+    assert sanguine_web.model.import_approve_path("imp-1") == "/api/v1/imports/imp-1/approve"
+    assert sanguine_web.model.import_reject_path("imp-1") == "/api/v1/imports/imp-1/reject"
+    assert sanguine_web.model.work_detail_path("w-1") == "/api/v1/works/w-1"
+    assert sanguine_web.model.metadata_path("The Quiet River", "Ursula K. Le Guin", "", 5u64) == "/api/v1/metadata/lookup?q=The%20Quiet%20River&author=Ursula%20K.%20Le%20Guin&limit=5"
+    assert sanguine_web.model.metadata_path("", "", "9780333237601", 5u64) == "/api/v1/metadata/lookup?isbn=9780333237601&limit=5"
+    assert sanguine_web.model.metadata_path("", "", "", 5u64) == "/api/v1/metadata/lookup?limit=5"
+}
+
+test "imports screen loads list, selects detail, edits and saves with CSRF" {
+    let model = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Imports, user_name: "luis", csrf: "csrf-imp" }
+    model.enter_imports()
+    assert model.imports_loading
+    assert model.all_works_loading
+    let req1 = unwrap_req(move model.outbox.take())
+    assert req1.method == "GET"
+    assert req1.path == "/api/v1/imports"
+    assert req1.kind == sanguine_web.model.Await.ImportsList
+    model.on_response(200u32, "{\"items\":[{\"id\":\"imp-1\",\"state\":\"needs_review\",\"filename\":\"mini.epub\",\"title\":\"The Quiet River\",\"authors\":[],\"coord_total\":704,\"spine_count\":4}],\"next_cursor\":null}")
+    assert model.imports_loaded
+    assert !model.imports_loading
+    assert model.imports.len() == 1u64
+    assert model.imports[0u64].coord_total == 704u64
+    let req2 = unwrap_req(move model.outbox.take())
+    assert req2.path == "/api/v1/works?q="
+    assert req2.kind == sanguine_web.model.Await.AllWorks
+    model.on_response(200u32, "{\"items\":[{\"id\":\"w1\",\"title\":\"Existing Work\",\"authors\":[\"Someone\"],\"revision\":1}],\"next_cursor\":null}")
+    assert model.all_works_loaded
+    assert model.all_works.len() == 1u64
+    assert model.works_loaded && model.works.len() == 1u64
+    assert model.works[0u64].title == "Existing Work"
+    model.select_import("imp-1")
+    assert model.selected_import_id == "imp-1"
+    assert model.import_detail_loading
+    let dreq = unwrap_req(move model.outbox.take())
+    assert dreq.method == "GET"
+    assert dreq.path == "/api/v1/imports/imp-1"
+    assert dreq.kind == sanguine_web.model.Await.ImportDetail
+    model.on_response(200u32, "{\"id\":\"imp-1\",\"state\":\"needs_review\",\"filename\":\"mini.epub\",\"title\":\"The Quiet River\",\"authors\":[],\"language\":\"en\",\"publisher\":\"\"}")
+    assert !model.import_detail_loading
+    assert model.edit_title == "The Quiet River"
+    assert model.edit_authors == ""
+    assert model.edit_language == "en"
+    model.edit_authors = ""
+    model.save_import()
+    assert model.import_save_error == "At least one author is required"
+    assert model.outbox.first.is_none()
+    model.edit_authors = "Ursula K. Le Guin, Ada Lovelace"
+    model.edit_language = "en"
+    model.edit_publisher = "Test Press"
+    model.save_import()
+    assert model.import_save_busy
+    let sreq = unwrap_req(move model.outbox.take())
+    assert sreq.method == "PATCH"
+    assert sreq.path == "/api/v1/imports/imp-1"
+    assert sreq.csrf == "csrf-imp"
+    let sv = parse_val(sreq.body)
+    assert sanguine_web.model.field_str(sv, "title") == "The Quiet River"
+    assert sanguine_web.model.field_str(sv, "language") == "en"
+    assert sanguine_web.model.field_str(sv, "publisher") == "Test Press"
+    let sa = sv.get("authors") ?? std.json.Value.Null
+    assert sa.len() == 2u64
+    model.on_response(200u32, "{\"id\":\"imp-1\",\"state\":\"needs_review\",\"title\":\"The Quiet River\",\"authors\":[\"Ursula K. Le Guin\",\"Ada Lovelace\"],\"language\":\"en\",\"publisher\":\"Test Press\",\"updated_at\":\"t2\"}")
+    assert !model.import_save_busy
+    assert model.import_save_error == ""
+    assert model.import_notice == "Saved import metadata"
+    assert model.edit_authors == "Ursula K. Le Guin, Ada Lovelace"
+    let lreq = unwrap_req(move model.outbox.take())
+    assert lreq.path == "/api/v1/imports"
+    assert lreq.kind == sanguine_web.model.Await.ImportsList
+}
+
+test "approve new and approve existing transitions and errors" {
+    let body = "{\"id\":\"imp-1\",\"state\":\"needs_review\",\"title\":\"The Quiet River\",\"authors\":[\"Ursula K. Le Guin\"]}"
+    let model = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Imports, user_name: "luis", csrf: "csrf-ap" }
+    model.selected_import_id = "imp-1"
+    model.selected_import = sanguine_web.model.parse_single_import(body)
+    model.approve_import("new", "")
+    assert model.import_approve_busy
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "POST"
+    assert req.path == "/api/v1/imports/imp-1/approve"
+    assert req.csrf == "csrf-ap"
+    assert sanguine_web.model.field_str(parse_val(req.body), "mode") == "new"
+    model.on_response(200u32, "{\"work_id\":\"w9\",\"edition_id\":\"e9\",\"copy_id\":\"c9\",\"asset_id\":\"a9\"}")
+    assert !model.import_approve_busy
+    assert model.import_approve_error == ""
+    assert model.import_notice.contains("Approved import")
+    assert model.import_notice.contains("w9")
+    assert model.import_notice.contains("a9")
+    let r1 = unwrap_req(move model.outbox.take())
+    assert r1.path == "/api/v1/imports"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    let r2 = unwrap_req(move model.outbox.take())
+    assert r2.path == "/api/v1/works?q="
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    model.approve_import("existing", "")
+    assert model.import_approve_error == "Choose a catalog work to approve into"
+    assert model.outbox.first.is_none()
+    model.import_approve_error = ""
+    model.approve_import("existing", "w-77")
+    let ereq = unwrap_req(move model.outbox.take())
+    assert ereq.path == "/api/v1/imports/imp-1/approve"
+    let ev = parse_val(ereq.body)
+    assert sanguine_web.model.field_str(ev, "mode") == "existing"
+    assert sanguine_web.model.field_str(ev, "work_id") == "w-77"
+    model.on_response(404u32, "{\"code\":\"not_found\",\"detail\":\"work not found\"}")
+    assert !model.import_approve_busy
+    assert model.import_approve_error == "work not found"
+    let rr1 = unwrap_req(move model.outbox.take())
+    assert rr1.path == "/api/v1/imports"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    let rr2 = unwrap_req(move model.outbox.take())
+    assert rr2.path == "/api/v1/works?q="
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    model.approve_import("new", "")
+    let rreq = unwrap_req(move model.outbox.take())
+    model.on_response(409u32, "{\"code\":\"import_already_approved\",\"detail\":\"already\"}")
+    assert model.import_approve_error == "This import was already approved"
+    assert model.outbox.first.is_some()
+}
+
+test "reject transitions, guard rails and conflict handling" {
+    let body = "{\"id\":\"imp-1\",\"state\":\"needs_review\",\"title\":\"The Quiet River\",\"authors\":[\"Ursula K. Le Guin\"]}"
+    let model = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Imports, csrf: "csrf-rj" }
+    model.selected_import_id = "imp-1"
+    model.selected_import = sanguine_web.model.parse_single_import(body)
+    model.reject_import()
+    assert model.import_reject_busy
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "POST"
+    assert req.path == "/api/v1/imports/imp-1/reject"
+    assert req.csrf == "csrf-rj"
+    assert req.body == "{}"
+    model.on_response(204u32, "")
+    assert !model.import_reject_busy
+    assert model.import_reject_error == ""
+    assert model.import_notice == "Import rejected"
+    let lreq = unwrap_req(move model.outbox.take())
+    assert lreq.path == "/api/v1/imports"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    model.selected_import = sanguine_web.model.parse_single_import("{\"id\":\"imp-1\",\"state\":\"approved\",\"title\":\"The Quiet River\"}")
+    model.reject_import()
+    assert model.import_reject_error == "Only imports awaiting review can be rejected"
+    assert model.outbox.first.is_none()
+    model.import_reject_error = ""
+    model.selected_import = sanguine_web.model.parse_single_import(body)
+    model.reject_import()
+    let _ = unwrap_req(move model.outbox.take())
+    model.on_response(409u32, "{\"code\":\"import_already_approved\",\"detail\":\"approved imports cannot be rejected\"}")
+    assert model.import_reject_error == "This import was already approved"
+    let r = unwrap_req(move model.outbox.take())
+    assert r.path == "/api/v1/imports"
+    model.selected_import = .None
+    model.save_import()
+    assert model.import_save_error == "Select an import to edit"
+    model.approve_import("new", "")
+    assert model.import_approve_error == "Select an import to approve"
+}
+
+test "upload bridge envelope and complete-result transitions" {
+    let model = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Imports, csrf: "csrf-up" }
+    model.submit_upload()
+    assert model.upload_busy
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "UPLOAD"
+    assert req.path == "/api/v1/uploads"
+    assert req.csrf == "csrf-up"
+    assert req.kind == sanguine_web.model.Await.Upload
+    let env = parse_val(sanguine_web.model.request_json(req))
+    assert sanguine_web.model.field_str(env, "method") == "UPLOAD"
+    assert sanguine_web.model.field_str(env, "path") == "/api/v1/uploads"
+    assert sanguine_web.model.field_str(env, "csrf") == "csrf-up"
+    model.on_response(201u32, "{\"staged_import_id\":\"imp-9\",\"state\":\"needs_review\",\"error_code\":null,\"duplicate_asset\":null}")
+    assert !model.upload_busy
+    assert model.upload_state == "needs_review"
+    assert model.upload_notice.contains("needs review")
+    assert model.selected_import_id == "imp-9"
+    let dreq = unwrap_req(move model.outbox.take())
+    assert dreq.path == "/api/v1/imports/imp-9"
+    assert dreq.kind == sanguine_web.model.Await.ImportDetail
+    let lreq = unwrap_req(move model.outbox.take())
+    assert lreq.path == "/api/v1/imports"
+    assert lreq.kind == sanguine_web.model.Await.ImportsList
+    let dup = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Imports, csrf: "c" }
+    dup.submit_upload()
+    let _ = unwrap_req(move dup.outbox.take())
+    dup.on_response(201u32, "{\"staged_import_id\":\"imp-d\",\"state\":\"duplicate\",\"duplicate_asset\":{\"id\":\"a1\",\"sha256\":\"x\",\"byte_size\":3076,\"format\":\"epub\",\"media_type\":\"application/epub+zip\",\"state\":\"ready\"},\"error_code\":null}")
+    assert dup.upload_state == "duplicate"
+    assert dup.upload_notice.contains("Already in library")
+    assert dup.upload_notice.contains("3076")
+    assert dup.upload_notice.contains("epub")
+    let failed = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Imports, csrf: "c" }
+    failed.submit_upload()
+    let _ = unwrap_req(move failed.outbox.take())
+    failed.on_response(201u32, "{\"staged_import_id\":\"imp-f\",\"state\":\"failed\",\"error_code\":\"not_epub\",\"duplicate_asset\":null}")
+    assert failed.upload_state == "failed"
+    assert failed.upload_notice.contains("Upload failed")
+    assert failed.upload_notice.contains("not_epub")
+    let err = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Imports, csrf: "c" }
+    err.submit_upload()
+    let _ = unwrap_req(move err.outbox.take())
+    err.on_response(422u32, "{\"code\":\"validation_failed\",\"detail\":\"filename is required\"}")
+    assert !err.upload_busy
+    assert err.upload_error == "filename is required"
+    assert err.upload_notice == ""
+}
+
+test "metadata lookup validation, candidates, fill and provider errors" {
+    let model = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Catalog, csrf: "csrf-md" }
+    model.lookup_metadata()
+    assert model.lookup_error == "Enter a title, author or ISBN to look up"
+    assert model.outbox.first.is_none()
+    model.lookup_title = "The Quiet River"
+    model.lookup_author = "Ursula K. Le Guin"
+    model.lookup_metadata()
+    assert model.lookup_loading
+    assert !model.lookup_done
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "GET"
+    assert req.path == "/api/v1/metadata/lookup?q=The%20Quiet%20River&author=Ursula%20K.%20Le%20Guin&limit=5"
+    assert req.kind == sanguine_web.model.Await.Metadata
+    model.on_response(200u32, "{\"candidates\":[{\"source\":\"openlibrary\",\"source_ref\":\"/works/OL1W\",\"title\":\"The Quiet River\",\"subtitle\":\"\",\"authors\":[\"Ursula K. Le Guin\"],\"publish_year\":1978,\"publishers\":[\"Macmillan\"],\"isbn13\":\"9780333237601\",\"cover_id\":13520239,\"cover_url\":\"https://covers.openlibrary.org/b/id/13520239-M.jpg\"},{\"source\":\"openlibrary\",\"source_ref\":\"/works/OL2W\",\"title\":\"Second\",\"authors\":[\"P. M. Hubbard\"],\"publish_year\":null,\"publishers\":[],\"isbn13\":null,\"cover_id\":null,\"cover_url\":\"\"}]}")
+    assert !model.lookup_loading
+    assert model.lookup_done
+    assert model.lookup_error == ""
+    assert model.lookup_candidates.len() == 2u64
+    let c = model.lookup_candidates[0u64]
+    assert c.source == "openlibrary"
+    assert c.source_ref == "/works/OL1W"
+    assert c.authors[0u64] == "Ursula K. Le Guin"
+    assert c.publish_year == 1978u64
+    assert c.publishers[0u64] == "Macmillan"
+    assert c.isbn13 == "9780333237601"
+    assert c.cover_url.contains("covers.openlibrary.org")
+    assert model.lookup_candidates[1u64].publish_year == 0u64
+    assert model.lookup_candidates[1u64].isbn13 == ""
+    model.use_candidate(0u64)
+    assert model.new_title == "The Quiet River"
+    assert model.new_authors == "Ursula K. Le Guin"
+    assert model.lookup_notice.contains("openlibrary")
+    model.new_title = "Keep"
+    model.use_candidate(99u64)
+    assert model.new_title == "Keep"
+    let err = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Catalog, csrf: "c", lookup_title: "River" }
+    err.lookup_metadata()
+    let _ = unwrap_req(move err.outbox.take())
+    err.on_response(502u32, "{\"code\":\"provider_unavailable\",\"detail\":\"OpenLibrary timed out\"}")
+    assert !err.lookup_loading
+    assert err.lookup_done
+    assert err.lookup_error.contains("Metadata provider error")
+    assert err.lookup_error.contains("OpenLibrary timed out")
+    assert err.lookup_candidates.len() == 0u64
+    let bad = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Catalog, csrf: "c", lookup_isbn: "123" }
+    bad.lookup_metadata()
+    let _ = unwrap_req(move bad.outbox.take())
+    bad.on_response(422u32, "{\"code\":\"invalid_isbn\",\"detail\":\"ISBN-10/ISBN-13 check digit or length is invalid\"}")
+    assert bad.lookup_error == "ISBN-10/ISBN-13 check digit or length is invalid"
+}
+
+test "work detail parses editions, copies and assets and opens via GET" {
+    let body = "{\"id\":\"w1\",\"title\":\"The Quiet River\",\"authors\":[\"Ursula K. Le Guin\"],\"subtitle\":null,\"description\":null,\"revision\":2,\"editions\":[{\"id\":\"e1\",\"title\":\"The Quiet River\",\"binding\":\"ebook\",\"page_count\":null,\"copies\":[{\"id\":\"c1\",\"kind\":\"digital\",\"ownership_status\":\"owned\",\"condition\":\"unknown\",\"location\":null,\"assets\":[{\"id\":\"a1\",\"sha256\":\"d8e7\",\"byte_size\":3076,\"format\":\"epub\",\"media_type\":\"application/epub+zip\",\"original_filename\":\"mini.epub\",\"state\":\"ready\",\"coord_space\":\"epub_text\",\"coord_total\":704,\"coord_version\":\"epub_text_v1\"}]}]}]}"
+    let parsed = sanguine_web.model.parse_work_info(body)
+    let d = unwrap_work_info(parsed)
+    assert d.id == "w1"
+    assert d.title == "The Quiet River"
+    assert d.authors[0u64] == "Ursula K. Le Guin"
+    assert d.subtitle == ""
+    assert d.revision == 2u64
+    assert d.editions.len() == 1u64
+    let e = d.editions[0u64]
+    assert e.binding == "ebook"
+    assert e.page_count == 0u64
+    assert e.copies.len() == 1u64
+    let a = e.copies[0u64].assets[0u64]
+    assert a.id == "a1"
+    assert a.format == "epub"
+    assert a.byte_size == 3076u64
+    assert a.coord_space == "epub_text"
+    assert a.coord_total == 704u64
+    assert a.coord_version == "epub_text_v1"
+    let model = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Catalog, csrf: "csrf-wd", works_loaded: true }
+    model.open_work("w1")
+    assert model.screen == sanguine_web.model.Screen.WorkDetail
+    assert model.work_detail_loading
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "GET"
+    assert req.path == "/api/v1/works/w1"
+    assert req.kind == sanguine_web.model.Await.WorkDetail
+    model.on_response(200u32, body)
+    assert !model.work_detail_loading
+    assert model.work_detail_loaded
+    assert model.work_detail_error == ""
+    let wd = unwrap_work_info(model.work_detail.clone())
+    assert wd.editions[0u64].copies[0u64].assets[0u64].coord_total == 704u64
+    model.enter_catalog()
+    assert model.screen == sanguine_web.model.Screen.Catalog
+    let wreq = unwrap_req(move model.outbox.take())
+    assert wreq.path == "/api/v1/works?q="
+    let bad = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Catalog, csrf: "c" }
+    bad.open_work("missing")
+    let _ = unwrap_req(move bad.outbox.take())
+    bad.on_response(404u32, "{\"code\":\"not_found\",\"detail\":\"work not found\"}")
+    assert bad.work_detail_loaded
+    assert bad.work_detail_error == "work not found"
+    assert bad.work_detail is .None
+}
+
+test "401 on imports clears session and all new screen state" {
+    let model = sanguine_web.model.Model {
+        screen: sanguine_web.model.Screen.Imports,
+        user_name: "luis",
+        csrf: "csrf-old",
+        imports_loaded: true,
+        imports_loading: false,
+        selected_import_id: "imp-1",
+        edit_title: "The Quiet River",
+        edit_authors: "Someone",
+        upload_state: "needs_review",
+        upload_notice: "Uploaded",
+        all_works_loaded: true,
+        lookup_title: "River",
+        lookup_done: true,
+        work_detail_id: "w1",
+        work_detail_loaded: true,
+    }
+    model.selected_import = sanguine_web.model.parse_single_import("{\"id\":\"imp-1\",\"state\":\"needs_review\",\"title\":\"The Quiet River\"}")
+    match sanguine_web.model.parse_lookup("{\"candidates\":[{\"source\":\"openlibrary\",\"title\":\"X\"}]}") {
+        .Some(v) => { model.lookup_candidates = move v }
+        .None => { assert false }
+    }
+    model.work_detail = sanguine_web.model.parse_work_info("{\"id\":\"w1\",\"title\":\"The Quiet River\"}")
+    model.refresh_imports()
+    let req = unwrap_req(move model.outbox.take())
+    assert req.path == "/api/v1/imports"
+    model.on_response(401u32, "{\"code\":\"unauthenticated\",\"detail\":\"expired\"}")
+    assert model.screen == sanguine_web.model.Screen.Login
+    assert model.user_name == ""
+    assert model.csrf == ""
+    assert model.login_error.contains("expired")
+    assert model.imports.len() == 0u64
+    assert !model.imports_loaded
+    assert model.selected_import_id == ""
+    assert model.selected_import is .None
+    assert model.edit_title == ""
+    assert model.edit_authors == ""
+    assert model.upload_state == ""
+    assert model.upload_notice == ""
+    assert !model.all_works_loaded
+    assert model.lookup_title == ""
+    assert model.lookup_candidates.len() == 0u64
+    assert !model.lookup_done
+    assert model.work_detail_id == ""
+    assert model.work_detail is .None
+    assert !model.work_detail_loaded
+}

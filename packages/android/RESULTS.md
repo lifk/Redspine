@@ -1,4 +1,4 @@
-# Sanguine Reader Android (v0.2.0) — product wiring results
+# Sanguine Reader Android — v0.2.0 product wiring + v0.3 EPUB reader results
 
 **Date:** 2026-12-23  
 **Package:** `packages/android` (nested workspace; excluded from the repository root workspace)  
@@ -9,6 +9,13 @@
 reuses the Bearer token in app-private storage, fetches the real `/api/v1/works` catalog and
 `/api/v1/sync/status`, handles refresh/forget/search/401/offline errors, survives relaunch and
 landscape rotation, and passes all 56 automated runtime checks plus 13 native core tests.
+
+**v0.3 addendum (same date):** the app now also opens real EPUB assets from the catalog,
+renders paginated line-text pages in a Reader screen, resumes from server reading positions,
+and syncs truthful dwell-gated reading evidence + positions through the durable outbox. The
+pure core has **20 native tests** (13 existing + 7 new), `scripts/reader_runtime_test.py`
+passes **47/47 checks** against the real server + emulator, and the legacy
+`scripts/runtime_test.py` still passes **56/56 checks**. Details are in the final section.
 
 ---
 
@@ -257,3 +264,219 @@ the end). Key evidence:
 ## Independent parent re-run (2026-12-23)
 
 Re-ran `python3 packages/android/scripts/runtime_test.py` against the freshly built `/tmp/opencode/sanguine-server` (which includes the new sync + metadata routes): exit 0, `SUMMARY: 56/56 checks passed, 0 failed`; evidence refreshed under `evidence/`. Also re-ran `./run-tests.sh`: 13/13 tests pass.
+---
+
+# v0.3.0 extension — EPUB reader and reading-progress sync (2026-12-23)
+
+**Verdict:** **Implemented and runtime-verified on the Android 15 emulator against the real
+`/tmp/opencode/sanguine-server`.** A real EPUB uploaded through the server's upload/import/approve
+pipeline downloads to app-private cache, is parsed and paginated purely in Blood, renders page
+text, syncs dwell-gated `read.evidence` + `position.update`, resumes at the server's highest-seq
+position, persists an offline outbox, and retries/clears it on Refresh. All 20 core tests, 47/47
+reader runtime checks and 56/56 existing runtime checks pass.
+
+## 1. New / changed files
+
+| Path | Purpose |
+|---|---|
+| `core/epub.blood`, `core/dom.blood`, `core/text.blood`, `core/flow.blood`, `core/layout.blood`, `core/ranges.blood` | Copied verbatim from `spikes/s1-s2-reader/src` (namespaces `spike_reader.*`): ZIP/OPF/spine/XHTML parser, `epub_text_v1` text model, flow tree, grapheme layout/pagination and range algebra. |
+| `core/package.blood`, root `package.lock` | `sanguine_android_core` now also depends on Blood `xml` and `zip`; `blood pkg lock` locked both (plus existing ui deps) in the nested workspace root lock. |
+| `core/reader.blood` | Pure reader model (`sanguine_android_core.reader`): flat `ReaderBook`/`ReaderPage` list (flow index, page index, canonical ranges via `layout.page_ranges_global`, page lines from glyphs + image placeholder, progression), `page_for_offset`, `best_position`, HLC/UUIDv7 builders, compact `position.update`/`read.evidence` JSON op builders, outbox line codec and push-body builder. |
+| `core/fixtures/mini.epub`, `core/fixtures/medium.epub` | `mini.epub` copied from the spike (The Quiet River, 704 code points, 4 spine items); `medium.epub` is a generated 2-flow EPUB (~4.5k code points) used to prove multi-page flow flattening. |
+| `core/app.blood` | Added `Screen.Reader`, `Msg.OpenBook/BackToCatalog/NextPage/PrevPage/ReaderLoaded/ReaderFailed/SyncPushed/SyncFailed`, work-detail/reading/push DTOs + parsers, EPUB selection, resume resolver, dwell/evidence + position enqueue, outbox pruning, Reader screen UI (Library, title/authors, Sync line, Page N of M + %, covered, line text boxes, Prev/Next), catalog **Read** button and extended assertion fields in `files/status.txt`. |
+| `core/reader_tests.blood` | 7 new native tests: mini.epub pagination/ranges/lines, resume highest-seq page selection, dwell rule (short vs ≥2 s), leave-reader evidence, outbox codec/push body/response clearing+rejection, JSON DTO parsing/work-detail selection/reader draw, and generated medium.epub multi-page coverage. |
+| `abi.blood` | App-private outbox load/save/remove (`files/outbox.txt`) and EPUB cache (`files/books/<asset_id>.epub`); `do_open_book` (work detail → ready EPUB → cached/downloaded bytes → parse/paginate → `/reading` resume → ReaderLoaded/Failed); `do_sync_ops` (fresh `/sync/status`, batch POST `/sync/ops`, 409 epoch refetch + one retry, response pruning); event-time `now_ns` injection for dwell; pending loop handles `want_open_book` and `want_sync`. |
+| `scripts/reader_runtime_test.py` | New end-to-end test: upload `mini.epub` via `/uploads` chunk+complete, PATCH authors `["Ursula K. Le Guin"]`, approve new work, pair app, open reader, verify pages/evidence/position/resume/prev-short-dwell/offline outbox retry, screenshots and token/log/DB checks. Uses port 18091 and `evidence/reader/`. |
+| `evidence/reader/` | `reader-runtime-test.txt` (47 checks), status/`reading-*.json`/sync JSON snapshots, `crash.log`, `app-logcat.txt`, `server.log`, and `shots/01..07*.png`. |
+
+## 2. Reader architecture
+
+- **Pagination (pure, native-testable):** `reader.reader_layout()` is the deterministic
+  `LayoutConfig` (360×520 viewport, 16 margin, 16 px font, 1400 milli line height, 500 milli
+  paragraph gap, 24 list indent). For each spine flow, `layout.lay_out(flow, cfg)` is run once
+  at open; every page is flattened into a `ReaderPage` carrying `flow_index`, `page_index`,
+  `ranges = layout.page_ranges_global(layout, page, cumulative_base)`, `global_start/end`,
+  `progression_milli = global_start * 1000 / coord_total`, and display `lines` rebuilt from
+  glyph slices (`[image: alt]` placeholder for image-only pages). `mini.epub` yields 4 pages:
+  ranges `[0,302)`, `[302,537)`, `[537,538)` (plate), `[538,704)`; the generated
+  `medium.epub` splits its first flow across ≥5 pages and retains exact canonical coverage.
+- **Open flow:** catalog card **Read** → `Msg.OpenBook(work_id)` sets `screen=reader` loading
+  state and queues `want_open_book`; ABI does `GET /api/v1/works/{id}` (Bearer), picks the
+  first `state=="ready"` asset with `format=="epub"` or `media_type=="application/epub+zip"`,
+  downloads via `GET /api/v1/assets/{asset_id}/file` (Bearer) or reuses app-private
+  `files/books/<asset_id>.epub`, parses with `spike_reader.epub.open_epub`, paginates, then
+  gets `GET /api/v1/works/{id}/reading` (Bearer) and resolves the highest-`seq` position for
+  the asset to a page via `page_for_offset` (containing offset, else nearest page start).
+  PDF-only/missing assets and EPUB parse failures produce a clear Reader error state with a
+  Library back button; 401 follows the existing auth-loss path to Pairing.
+- **Reader UI:** global header + `Library` button, book title/authors, `Sync seq N · catalog M ·
+  epoch` line with pending/offline suffix, `Page N of M · P% · covered C/T` when available,
+  page lines as text boxes in a scroll, and bottom `Prev`/`Next` buttons (disabled at ends).
+- **Truthful progress sync:** the host injects the event `now_ns`; `ReaderLoaded` sets
+  `page_shown_ns`. On `NextPage`/`PrevPage` the dwell is `now_ns - page_shown_ns`; only when
+  `dwell >= 2_000_000_000 ns` is `read.evidence` enqueued for the page being left, with its
+  canonical global ranges, `source:"page_view"`, a session id and layout fingerprint.
+  `position.update` (kind `epub_flow`, 1-based page, global_offset=page start,
+  progression_milli/progression, total_progression=1000) is always enqueued for the new page
+  with reason `page_turn`; opening emits `open` or `jump` when resuming. `BackToCatalog`
+  applies the same ≥2 s dwell rule to the visible page and leaves without a new position op.
+  Op ids are UUIDv7 derived from wall ms + op counter + device id; HLCs are
+  `<ms>-<4hex counter>-<device_id first 8 hex>` with wall clock `now_ns / 1_000_000`.
+- **Outbox + sync:** enqueued ops append to in-memory outbox marked dirty and are persisted as
+  `<op_id>\t<compact op JSON>\n` lines in `files/outbox.txt`. `want_sync` triggers
+  `GET /api/v1/sync/status` for the current `log_epoch`, then
+  `POST /api/v1/sync/ops` `{device_id, log_epoch, ops}`; a 409 refetches status and retries
+  once. On 200, accepted/duplicate/rejected op ids all clear from outbox (rejection summary and
+  code recorded in `last_sync_result`, never crashing); server_seq updates `Sync seq`.
+  Offline sync failures set `sync_error`/`sync_offline` and keep pending ops, retried on
+  startup (`bootstrap` loads outbox), Refresh, or the next open/turn. `status.txt` exposes
+  `reader_loaded`, `reader_loading`, `reader_page`, `reader_page_count`, range start/end,
+  progression, covered, resumed, excerpt, reader_error, outbox count, sync_error/offline and
+  last_sync_result; the token is never written to status/outbox/logs.
+
+## 3. Endpoints used by the app and test
+
+| Endpoint | Use |
+|---|---|
+| `POST /api/v1/auth/pair`, `GET /api/v1/works?q=&limit=200`, `GET /api/v1/sync/status` | Existing pairing, catalog and sync display unchanged. |
+| `GET /api/v1/works/{id}` (Bearer) | Work detail with editions/copies/assets; choose first ready EPUB. |
+| `GET /api/v1/assets/{asset_id}/file` (Bearer) | Download raw EPUB bytes (cached under `files/books/<asset_id>.epub`). |
+| `GET /api/v1/works/{id}/reading` (Bearer) | Highest-seq position for resume, server `covered_units`/ranges for display. |
+| `POST /api/v1/sync/ops` (Bearer) | Push batched outbox `position.update` / `read.evidence` ops; 409 epoch mismatch refetch+retry once. |
+| Test-only: `POST /api/v1/setup`, `POST /api/v1/auth/web-login`, `POST /api/v1/devices/pairing-codes`, `POST /api/v1/uploads`, `PUT /api/v1/uploads/{id}`, `POST /api/v1/uploads/{id}/complete`, `PATCH /api/v1/imports/{id}`, `POST /api/v1/imports/{id}/approve` | Real server fixture setup: upload `mini.epub`, patch authors to `Ursula K. Le Guin`, approve as new work. |
+
+## 4. Exact commands and observed outputs
+
+```sh
+cd /home/luis/Projects/sanguine/packages/android
+export PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH
+./run-tests.sh
+```
+
+`artifacts/tests.txt`:
+
+```text
+ok: check
+ok listed=0 picked=20 executed=8 passed=20 failed=0 skipped=0 refused=0 cached=12
+ok: check
+```
+
+```sh
+./build-apk.sh
+python3 scripts/reader_runtime_test.py
+python3 scripts/runtime_test.py
+```
+
+Observed build: `ok: built sanguine_android -> build/libsanguine_android.so`; APK
+`artifacts/sanguine-android-debug.apk` **1,864,108 bytes (1.8 MiB)**, SHA-256
+`1e17a8d6421a7405b82c9bca7b7fe2806586b5bde9e7df7572a59e0861ab34e8`, v3 signed, 16 KiB aligned,
+arm64-v8a, **no classes.dex**, package `dev.luis.sanguine.app` versionCode 2 / versionName 0.2.0.
+
+`evidence/reader/reader-runtime-test.txt` excerpt:
+
+```text
+uploaded mini.epub (3076 bytes sha256 d8e7bb5f65af…) -> import 01a2a1ea-ac78-7c46-802a-f4ef3ba08c25 state=needs_review
+approved import -> work 01a2a1ea-ac7d-7aca-afab-ba9e78df1680 asset 01a2a1ea-ac7d-7d5f-81b3-1d80ee6d1142
+...
+[PASS] EPUB cached app-privately under files/books/<asset>.epub — -rw------- ... 3076 ... 01a2a1ea-ac7d-7d5f-81b3-1d80ee6d1142.epub
+[PASS] reader paginated mini.epub into 4 pages — 4
+[PASS] reader starts on page 1 of 4 — page=1 range=0..302
+[PASS] Next advances to page 2 range 302..537 — page=2 range=302..537
+[PASS] server evidence ranges match page 1 canonical range — ranges=[{'start': 0, 'end': 302}]
+[PASS] server covered_units == 302 after 2s dwell on page 1 — covered=302
+[PASS] server position advanced to page 2 with locator global_offset/progression — page=2 offset=302 prog=428 reason=page_turn
+[PASS] server personal_seq increased after page turn sync — 1 -> 3
+[PASS] Prev syncs new position page 1 (short dwell) — page=1 offset=0 reason=page_turn seq=4
+[PASS] short dwell adds NO evidence range/covered units — covered=302 ranges=[{'start': 0, 'end': 302}]
+[PASS] Prev position increased position seq / personal_seq — pos_seq=3->4 personal=3->4
+[PASS] reopen resumes at server-saved page 2 offset 302 — page=2 resumed=1 range=302..537
+[PASS] resume emits position.update reason jump at saved page 2 — page=2 offset=302 reason=jump
+[PASS] offline page turn keeps reader responsive and queues ops — outbox=2 sync_error=Sync offline: Connection failed: Connection refused
+[PASS] outbox persisted to app-private files/outbox.txt — lines=2
+[PASS] Refresh retries and clears pending outbox — outbox=0 sync_error=
+[PASS] retried evidence covers page 1+2 [0,537) with 537 units — covered=537 ranges=[{'start': 0, 'end': 537}]
+[PASS] offline page 3 position flushed after retry — latest page=3 offset=537 seq=8
+[PASS] logcat crash buffer empty
+[PASS] no token in app logcat / status.txt / evidence text files
+[PASS] relaunch reused device token (no duplicate device row) — rows=1
+[PASS] server stores token hash only
+[PASS] server log contains no bearer token
+...
+SUMMARY: 47/47 checks passed, 0 failed
+```
+
+Server reading snapshots (`evidence/reader/*.json`):
+
+- after open: position `page=1, global_offset=0, reason=open, seq=1`; covered 0.
+- after ≥2 s dwell + Next: `covered_units=302`, `ranges=[{start:0,end:302}]`, frontier 302,
+  position `page=2, global_offset=302, progression_milli=428, reason=page_turn, seq=3`,
+  `personal_seq 1 -> 3`.
+- after short-dwell Prev: covered/ranges unchanged, position `page=1, global_offset=0, seq=4`.
+- after relaunch + reopen: reader `page=2, reader_resumed=1, covered=302/704`, position
+  `reason=jump`.
+- offline Next then Refresh retry: final `covered_units=537`, `ranges=[{start:0,end:537}]`,
+  frontier 537, position `page=3, global_offset=537, seq=8`, outbox 0.
+
+Legacy suite re-run: `SUMMARY: 56/56 checks passed, 0 failed` (freshly built APK; 1 device row
+for initial flow, no crashes, no token in logs/status/server log). Emulator stopped at end of
+both scripts.
+
+## 5. Screenshots (in `evidence/reader/shots/`, visually inspected)
+
+| Screenshot | Observed content |
+|---|---|
+| `01-catalog-quiet-river.png` | Catalog shows only **The Quiet River / Ursula K. Le Guin** with a full-width red **Read** button; sync line and 1 book. |
+| `02-reader-page1.png` | Reader header: Library, The Quiet River, Ursula K. Le Guin; `Sync seq 1 · catalog 1 · epoch …`; `Page 1 of 4 · 0%`; page text “The Quiet River”, “The quiet river runs past the old mill…”, “It was a bright cold day in April…”, CJK text and café/café; Prev (disabled) / Next. |
+| `03-reader-page2.png` | `Sync seq 3 …`, `Page 2 of 4 · 42%`; page 2 text “Maps and Marks”, “Before the bridge…”, “Repeated phrases: the quiet river is here…”, footnote and `[image: A small plate]`. |
+| `04-reader-page1-after-prev.png` | Page 1 again after short-dwell Prev; sync seq 4; covered still not shown (302 on server, no evidence added). |
+| `05-catalog-after-back.png` | Library back to catalog with Read button. |
+| `06-reader-resumed-page2.png` | Relaunch + reopen: `Page 2 of 4 · 42% · covered 302/704`, same page 2 text. |
+| `07-reader-offline-page3.png` | Offline page turn: sync line reads `… · offline · 2 pending`, `Page 3 of 4 · 76% · covered 302/704`, image-only page shows `[image: A plate]`, bottom Prev/Next. |
+
+## 6. Verified vs limitations
+
+**Verified**
+
+- 20 native core tests pass (13 existing + 7 new: reader pagination/ranges/lines/resume/dwell/
+  outbox/DTO/generated medium EPUB); root package check passes.
+- Fresh APK builds/signs v3 with 16 KiB alignment, arm64-v8a, no `classes.dex`; APK size/hash above.
+- Real server + emulator: upload/import/approve of `mini.epub` with authors PATCH; auto-pair;
+  catalog displays The Quiet River; Read downloads/caches EPUB and paginates to 4 pages;
+  screenshot text visually verified; page turns with dwell ≥2 s produce server evidence matching
+  canonical page ranges and increase `personal_seq`; short-dwell Prev emits a new position but
+  no evidence; relaunch + reopen resumes at saved page 2 with `reason=jump`; offline turn keeps
+  reader responsive, persists 2-op outbox, and Refresh after reconnect flushes it (covered 537,
+  ranges `[0,537)`, position page 3 offset 537); crash buffer empty, no token in logs/status/
+  evidence/server log, single device row/token hash only on relaunch.
+- Legacy `scripts/runtime_test.py`: 56/56 still pass (pairing/catalog/status/refresh/relaunch/
+  rotation/search/forget/manual-pair/401+recovery preserved).
+
+**Limitations / not verified (honest)**
+
+- **EPUB reflowable reader only.** PDF (and non-EPUB) assets are not rendered; opening a
+  PDF-only or assetless work shows `No readable EPUB asset for "<title>"… PDF reading is not
+  implemented yet` in the Reader error state (back to catalog). No PDF viewer/download UI.
+- **Text-box rendering / fixed pagination geometry.** Pages are computed by the pure spike
+  layout engine (half-em terminal-cell advances, greedy grapheme wrapping, fixed 360×520
+  geometry). Actual Vulkan font metrics/shaping differ; long lines can break mid-word (visible
+  as “N / othing” etc), images are `[image: alt]` placeholders, no real image decoding,
+  justification, hyphenation, bidi/RTL, CSS cascade, or interactive selection. Layout is
+  computed once synchronously on open on the UI thread.
+- **Simple dwell rule.** Evidence is evaluated only on Prev/Next or leaving the Reader via
+  Library; there is no timer flush without an event, no visibility/background lifecycle
+  accounting, and force-stopping while sitting on a page loses un-emitted dwell evidence.
+  Resume relies on the server reading response (no local position file); cached EPUB bytes live
+  in `files/books/<asset_id>.epub`.
+- **Basic outbox / conflicts.** Outbox is a plain app-private line file; pushes fetch
+  `/sync/status` first and retry once on 409 epoch mismatch. Accepted/duplicate/rejected op ids
+  are all dropped per the required behavior (retryable rejections are logged in
+  `last_sync_result` rather than kept), conflict-copy details are ignored, and only push is
+  implemented (no pull/snapshot merging or annotation sync).
+- **No highlights/annotations UI** yet; no notes/bookmarks/selection interactions beyond the
+  reader pages. No local reading-state patch UI.
+- **No TLS/Keystore still:** plain HTTP/1.1 only (dev cleartext), Bearer token plaintext in
+  app-private `sanguine.conf`, debug build `debuggable=true`, blocking network on UI thread with
+  the existing 5 s connect timeout/no read timeout. No physical arm64 device; emulator uses
+  ARM64 translation on x86_64 SwiftShader.
+- Status display `covered` refreshes when the book is opened (from server reading); it is not
+  re-fetched after each page turn, though `Sync seq` updates from push responses.

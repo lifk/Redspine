@@ -1,0 +1,286 @@
+/// Pure EPUB pagination, page list, resume lookup and sync outbox helpers for the
+/// Android reader. No network/host I/O lives here (tests run natively).
+namespace sanguine_android_core.reader
+
+pub const PAGE_DWELL_NS: u64 = 2_000_000_000u64
+pub const SOURCE_PAGE_VIEW: str = "page_view"
+pub const LAYOUT_FINGERPRINT: str = "epub_flow:360x520:16px"
+
+/// Layout used for the Android reader pages. Deliberately deterministic and pure.
+pub fn reader_layout() -> spike_reader.layout.LayoutConfig {
+    spike_reader.layout.LayoutConfig {
+        viewport_width: 360u64
+        viewport_height: 520u64
+        margin: 16u64
+        font_size: 16u64
+        line_height_milli: 1400u64
+        paragraph_gap_milli: 500u64
+        list_indent: 24u64
+    }
+}
+
+pub struct ReaderPage {
+    pub flow_index: u64
+    pub page_index: u64
+    pub global_start: u64
+    pub global_end: u64
+    pub progression_milli: u64
+    pub ranges: Vec<spike_reader.ranges.Range>
+    pub lines: Vec<str>
+}
+
+pub struct ReaderBook {
+    pub work_id: str = ""
+    pub asset_id: str = ""
+    pub title: str = ""
+    pub authors: str = ""
+    pub coord_total: u64 = 0u64
+    pub coord_version: str = ""
+    pub model_hash: str = ""
+    pub pages: Vec<ReaderPage> = []
+}
+
+/// Reconstruct the display lines for one page from the laid-out glyph vector. Image-only
+/// pages get a readable placeholder line so the page is never blank.
+pub fn page_lines(l: spike_reader.layout.Layout, page: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for li in 0..l.lines.len() {
+        let line = l.lines[li]
+        if line.page != page { continue }
+        let text = ""
+        for gi in line.glyph_start..line.glyph_end {
+            std.text.push(mut text, l.glyphs[gi].text)
+        }
+        out.push(text)
+    }
+    for img in l.images {
+        if img.page == page {
+            let t = "[image: "
+            std.text.push(mut t, img.alt)
+            std.text.push(mut t, "]")
+            out.push(t)
+        }
+    }
+    out
+}
+
+pub fn page_progression_milli(global_start: u64, total: u64) -> u64 {
+    if total == 0u64 { return 0u64 }
+    let v: u64 = global_start * 1000u64 / total
+    if v > 1000u64 { 1000u64 } else { v }
+}
+
+/// Lay out every spine flow, carry cumulative canonical bases, and flatten into the
+/// reader page list (flow/spine index, page index, canonical ranges, lines).
+pub fn build_reader_book(work_id: str, asset_id: str, title: str, authors: str, book: spike_reader.epub.EpubBook) -> ReaderBook {
+    let cfg = reader_layout()
+    let total: u64 = book.model.total
+    let pages: Vec<ReaderPage> = []
+    for i in 0..book.spine.len() {
+        if i >= book.flows.len() { break }
+        let base: u64 = book.spine[i].cumulative
+        let layout = spike_reader.layout.lay_out(book.flows[i], cfg)
+        for p in 0..layout.page_count {
+            let ranges = spike_reader.layout.page_ranges_global(layout, p, base)
+            let lines = page_lines(layout, p)
+            let gs: u64 = if ranges.len() > 0u64 { ranges[0].start } else { base }
+            let ge: u64 = if ranges.len() > 0u64 { ranges[ranges.len() - 1u64].end } else { base + book.spine[i].weight }
+            pages.push(ReaderPage {
+                flow_index: i
+                page_index: p
+                global_start: gs
+                global_end: ge
+                progression_milli: page_progression_milli(gs, total)
+                ranges
+                lines
+            })
+        }
+    }
+    ReaderBook {
+        work_id: work_id.clone()
+        asset_id: asset_id.clone()
+        title: if title.len > 0u64 { title } else { book.title.clone() }
+        authors: authors.clone()
+        coord_total: total
+        coord_version: book.model.version.clone()
+        model_hash: book.model.text_model_hash.clone()
+        pages
+    }
+}
+
+/// Page containing global canonical offset, else nearest page start; clamps to the last page.
+pub fn page_for_offset(book: ReaderBook, offset: u64) -> u64 {
+    let n = book.pages.len()
+    if n == 0u64 { return 0u64 }
+    for i in 0..n {
+        let p = book.pages[i]
+        for r in p.ranges {
+            if offset >= r.start && offset < r.end { return i }
+        }
+    }
+    if book.coord_total > 0u64 && offset >= book.coord_total { return n - 1u64 }
+    let best: u64 = 0u64
+    let best_dist: u64 = u64_max()
+    for i in 0..n {
+        let gs = book.pages[i].global_start
+        let dist: u64 = if offset >= gs { offset - gs } else { gs - offset }
+        if dist < best_dist {
+            best_dist = dist
+            best = i
+        }
+    }
+    best
+}
+
+pub fn u64_max() -> u64 { 0xFFFFFFFFFFFFFFFFu64 }
+
+/// One reading position as returned by GET /works/{id}/reading.
+pub struct ReadingPosition {
+    pub seq: u64 = 0u64
+    pub global_offset: u64 = 0u64
+    pub progression_milli: u64 = 0u64
+    pub device_id: str = ""
+    pub reason: str = ""
+}
+
+/// Highest-seq position across devices; none when empty.
+pub fn best_position(positions: [ReadingPosition]) -> Option<ReadingPosition> {
+    let best: Option<ReadingPosition> = .None
+    let best_seq: u64 = 0u64
+    for p in positions {
+        if best is .None || p.seq > best_seq {
+            best = .Some(ReadingPosition {
+                seq: p.seq
+                global_offset: p.global_offset
+                progression_milli: p.progression_milli
+                device_id: p.device_id.clone()
+                reason: p.reason.clone()
+            })
+            best_seq = p.seq
+        }
+    }
+    best
+}
+
+pub fn page_first_line(book: ReaderBook, page: u64) -> str {
+    if page >= book.pages.len() { return "" }
+    let lines = book.pages[page].lines
+    if lines.len() == 0u64 { return "" }
+    lines[0].clone()
+}
+
+// ---------------------------------------------------------------------------
+// Sync ops: position.update and read.evidence
+// ---------------------------------------------------------------------------
+
+pub struct OutboxOp {
+    pub op_id: str = ""
+    pub json: str = ""
+}
+
+fn jstr(s: str) -> str {
+    spike_reader.text.json_escape(s)
+}
+
+pub fn format_hlc(physical_ms: u64, counter: u64, device_id: str) -> str {
+    let n: u64 = if device_id.len >= 8u64 { 8u64 } else { device_id.len }
+    let prefix: str = device_id[0..n].clone()
+    let c: u64 = counter % 65536u64
+    "${physical_ms}-${std.text.fmt_hex_u64(c, 4u64)}-${prefix}"
+}
+
+/// Deterministic UUIDv7 text from wall-clock ms + per-op counter + device id.
+pub fn make_op_id(physical_ms: u64, counter: u64, device_id: str) -> str {
+    let seed = "${physical_ms}:${counter}:${device_id}"
+    let seed_bytes: [u8] = seed
+    let h: [u8; 32] = std.crypto.sha256(seed_bytes)
+    let rand_a: u64 = ((h[0].to_u64() << 8u64) | h[1].to_u64()) & 0xFFFu64
+    let rand_b: u64 = ((h[2].to_u64() << 56u64) | (h[3].to_u64() << 48u64) | (h[4].to_u64() << 40u64)
+        | (h[5].to_u64() << 32u64) | (h[6].to_u64() << 24u64) | (h[7].to_u64() << 16u64)
+        | (h[8].to_u64() << 8u64) | h[9].to_u64()) & 0x3FFFFFFFFFFFFFFFu64
+    let ms: u64 = physical_ms % 0x1000000000000u64
+    std.Uuid.v7_from(ms, rand_a, rand_b).text()
+}
+
+/// JSON op object for position.update (compact, one line).
+pub fn build_position_op(op_id: str, hlc: str, asset_id: str, page_one_based: u64, global_offset: u64, progression_milli: u64, reason: str) -> str {
+    let out = "{\"op_id\":\"${jstr(op_id)}\",\"type\":\"position.update\",\"hlc\":\"${jstr(hlc)}\",\"base_seq\":0,\"payload\":{"
+    std.text.push(mut out, "\"asset_id\":\"${jstr(asset_id)}\",\"locator\":{\"kind\":\"epub_flow\",\"page\":")
+    std.text.push_u64(mut out, page_one_based)
+    std.text.push(mut out, ",\"global_offset\":")
+    std.text.push_u64(mut out, global_offset)
+    std.text.push(mut out, ",\"progression_milli\":")
+    std.text.push_u64(mut out, progression_milli)
+    std.text.push(mut out, "},\"reason\":\"${jstr(reason)}\",\"progression\":")
+    std.text.push_u64(mut out, progression_milli)
+    std.text.push(mut out, ",\"total_progression\":1000}}")
+    out
+}
+
+/// JSON op object for read.evidence (compact, one line) from canonical ranges.
+pub fn build_evidence_op(op_id: str, hlc: str, asset_id: str, ranges: [spike_reader.ranges.Range], session_id: str, layout_fingerprint: str) -> str {
+    let out = "{\"op_id\":\"${jstr(op_id)}\",\"type\":\"read.evidence\",\"hlc\":\"${jstr(hlc)}\",\"base_seq\":0,\"payload\":{"
+    std.text.push(mut out, "\"asset_id\":\"${jstr(asset_id)}\",\"ranges\":[")
+    for i in 0..ranges.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        std.text.push(mut out, "[")
+        std.text.push_u64(mut out, ranges[i].start)
+        std.text.push(mut out, ",")
+        std.text.push_u64(mut out, ranges[i].end)
+        std.text.push(mut out, "]")
+    }
+    std.text.push(mut out, "],\"source\":\"${jstr(SOURCE_PAGE_VIEW)}\",\"session_id\":\"${jstr(session_id)}\",\"layout_fingerprint\":\"${jstr(layout_fingerprint)}\"}}")
+    out
+}
+
+/// Outbox persistence: one "<op_id>\t<compact op json>" line per pending op.
+pub fn encode_outbox(ops: [OutboxOp]) -> str {
+    let out = ""
+    for op in ops {
+        std.text.push(mut out, op.op_id)
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, op.json)
+        std.text.push(mut out, "\n")
+    }
+    out
+}
+
+pub fn decode_outbox(text: str) -> Vec<OutboxOp> {
+    let out: Vec<OutboxOp> = []
+    if text.len == 0u64 { return out }
+    let lines = std.text.split(text, "\n")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.len == 0u64 { continue }
+        let tab: i64 = -1i64
+        for j in 0..line.len {
+            if line.byte(j) == 9u8 { tab = j.to_i64(); break }
+        }
+        if tab <= 0i64 { continue }
+        let at = tab.to_u64()
+        let id = line[0..at].clone()
+        let json = line[at + 1u64..line.len].clone()
+        if id.len > 0u64 && json.len > 0u64 {
+            out.push(OutboxOp { op_id: id, json })
+        }
+    }
+    out
+}
+
+/// Build the POST /api/v1/sync/ops body from the given ops.
+pub fn push_body(device_id: str, log_epoch: str, ops: [OutboxOp]) -> str {
+    let out = "{\"device_id\":\"${jstr(device_id)}\",\"log_epoch\":\"${jstr(log_epoch)}\",\"ops\":["
+    for i in 0..ops.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        std.text.push(mut out, ops[i].json)
+    }
+    std.text.push(mut out, "]}")
+    out
+}
+
+pub fn op_ids_contains(ids: [str], id: str) -> bool {
+    for s in ids {
+        if s == id { return true }
+    }
+    false
+}

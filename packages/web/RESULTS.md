@@ -229,3 +229,202 @@ python3 packages/web/scripts/web_real_smoke.py
 ```
 
 Output: `evidence/web-real-smoke.txt`; screenshots `evidence/real-*.png`. This resolves the earlier "stub, not real server binary" gap for the setup/login/catalog/add/search/logout flows. Still open: WebGPU/headed matrix, reload library-name fallback, sync ops/reader UI, a11y mirror completeness.
+
+
+---
+
+## Library management extension: uploads, imports review, metadata lookup, work detail (2026-12-23)
+
+Extends the real-server Blood Web admin without changing the existing setup/login/catalog
+flows, strict CSP, zero-import wasm bundle, or CSRF-in-wasm-only rule.
+
+### Outcome
+
+- **Upload bridge (host JS + Blood state):** a host file bar (`index.html`, styled by external
+  `admin.css`) selects an EPUB/PDF; the Blood Imports screen owns the Upload button, busy/
+  notice/error state and flow. Blood queues a normal outbox envelope with method `UPLOAD`,
+  path `/api/v1/uploads` and its CSRF token. `host.js` `pumpApi()` routes `UPLOAD` to
+  `runUpload()`, which reads the browser `File` and runs:
+  1. `POST /api/v1/uploads` JSON `{filename, byte_size}` (same-origin cookie + `X-CSRF-Token`);
+  2. sequential `PUT /api/v1/uploads/{id}` raw `Blob` slices of at most 512 KiB with
+     `Content-Range: bytes start-end/total` (honours server `chunk_size`, clamped to 512 KiB);
+  3. `POST /api/v1/uploads/{id}/complete` with empty body + CSRF; a failed chunk attempts a
+     best-effort `DELETE /api/v1/uploads/{id}` cancel;
+  4. delivers the real HTTP status/body back through the existing `api_deliver` export.
+  Blood parses the complete result: `needs_review` (selects the new staged import, loads detail,
+  refreshes imports), `duplicate` (shows **"Already in library"** with format/size, selects the
+  duplicate staged row and refreshes imports), `failed` (shows error code), plus HTTP errors.
+  Network/validation failures become problem-shaped status `0` / real problem bodies.
+- **Imports review screen:** dedicated Imports view (Catalog/Imports nav, unchanged header
+  Refresh/Sign out). Lists `GET /api/v1/imports` with state/filename/format/size/title/authors/
+  coord_total/spine/pages/error_code; selecting calls `GET /api/v1/imports/{id}`. For
+  `needs_review`: editable Title/Authors (comma-separated)/Language/Publisher -> `PATCH`
+  `/api/v1/imports/{id}` with CSRF; **Approve as new work** -> `POST .../approve`
+  `{"mode":"new"}`; **Approve into existing** buttons generated from the loaded unfiltered
+  catalog works list -> `{"mode":"existing","work_id":...}`; **Reject import** -> `POST
+  .../reject` `{}` (204). Approve/reject/save refresh imports and works; approval notice
+  includes resulting `work_id`/`asset_id`; failed/duplicate/rejected/approved states render
+  read-only with explanatory notes and no edit/action controls.
+- **Metadata lookup:** Add book panel gains a metadata row (Lookup title / Lookup author /
+  Lookup metadata button) using `GET /api/v1/metadata/lookup?q=&author=&limit=5`. Loading,
+  empty, validation, and provider-error states; 502 responses are prefixed
+  "Metadata provider error". Candidates show title, authors, year, publishers, ISBN13, source,
+  and cover URL as text only (no remote images, CSP unchanged). `Use result N` fills the Add
+  book form's Title and comma-separated Authors via wasm state; lookup notice identifies source.
+  Unknown response fields are ignored by the JSON parsers.
+- **Work detail:** each catalog book has a `Details: <title>` button opening a read-only Work
+  details screen backed by `GET /api/v1/works/{id}`, showing work/edition/copy/asset metadata
+  (format, media type, byte size, state, filename, SHA-256, coord_space, coord_total units,
+  coord_version) and Back to catalog. The model also parses nested editions/copies/assets and
+  handles 401/404/errors.
+- **Scroll/keying fix:** Blood's retained scroll container could remain offset when a screen
+  remounted with shorter content (e.g. approved import). Model `view_rev` increments on screen
+  navigation, import selection, save/approve/reject/upload completion; scroll containers are
+  keyed by `<name>-<view_rev>` so they remount at top instead of leaving controls unreachable.
+- **CSP/bundle unchanged:** `index.html` still has only external `/admin/admin.css` +
+  `/admin/host.js` and the strict meta CSP (`script-src 'self' 'wasm-unsafe-eval'; style-src
+  'self'; connect-src 'self'; img-src 'self' data:`); new upload bar styling is in external
+  `admin.css`; no inline styles/scripts. `window.js` untouched; `host.js` gains only the
+  upload branch/file-label listener in addition to the existing API bridge. `surface.wasm` is
+  **zero-import** (verified by parsing the wasm sections: import section absent/count 0).
+  CSRF remains only in wasm `Model.csrf`; web storage still empty.
+
+### Files changed
+
+- `src/model.blood` — new screens/awaits, parsers (ImportDetail/Complete/Approve/Metadata/
+  WorkInfo), request builders (patch/approve/reject/metadata/work paths), transitions for
+  imports/upload/lookup/work detail, `view_rev`, full reset in `clear_session`, problem codes.
+- `src/model_tests.blood` — 9 new pure VM tests (21 total, 12 original unchanged): import list/
+  detail parsing and unknown/null fields, request body/path builders, imports list+select+PATCH
+  save with CSRF/guards, approve new/existing + 404/409, reject/guards/409, upload envelope +
+  needs_review/duplicate/failed/error states, metadata validation/candidates/fill/provider+
+  validation errors, work detail parsing/open/404, 401 reset of all new state.
+- `src/web.blood` — nav, Imports screen/editor/actions, upload panel, metadata row/results,
+  work detail screen, new messages/handlers; existing 12 test-facing flows preserved.
+- `web/host.js` — `deliverApi`, `runUpload` chunk bridge, file-label listener; normal API path
+  unchanged.
+- `web/index.html`, `web/admin.css` — external-styled upload bar/file input.
+- `scripts/web_real_smoke.py` — extended real-server Firefox smoke (see below) with wheel
+  scrolling/visibility helpers, generated EPUBs, DB assertions.
+- `web/surface.wasm` — rebuilt artifact.
+- `evidence/real-*.png`, `evidence/web-real-smoke.txt`, `evidence/web-smoke.txt` etc.
+- `scripts/stub_server.py` — **not** extended for new endpoints; default `web_smoke.py` still
+  exercises the original stub flows only (see Limitations).
+
+### Commands and outputs
+
+Run from `sanguine/packages/web` with `PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH`:
+
+```sh
+blood build sanguine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm
+# ok: built sanguine_web.web -> web/surface.wasm
+# surface.wasm 1,044,006 bytes; wasm imports = 0 (parsed sections: [1,3,4,5,6,7,9,10,11])
+
+blood test src/model_tests.blood --engine vm
+# ok listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0
+
+blood check src
+# ok: check
+
+python3 scripts/web_smoke.py
+# ... WEB SMOKE OK  (legacy stub flow: setup/login/catalog/search/add/refresh/logout/re-login)
+# evidence/web-smoke.txt
+
+python3 scripts/web_real_smoke.py
+# ... WEB REAL SMOKE OK
+# evidence/web-real-smoke.txt; screenshots evidence/real-*.png
+```
+
+`web_real_smoke.py` against `/tmp/opencode/sanguine-server` (fresh temp DB, Firefox 161
+headless/Marionette, loopback + real OpenLibrary egress) verified, in addition to the prior
+setup/login/add/search/reload flows:
+
+1. Imports screen loads empty; host file picker selects the real
+   `spikes/s1-s2-reader/fixtures/mini.epub` bytes (label `mini.epub (3076 bytes)`); **Upload
+   file** executes POST create -> PUT chunk (`bytes 0-3075/3076`) -> POST complete via the
+   bridge. Imports shows `needs_review`, **"The Quiet River"**, epub, 3076 bytes, coord_total
+   704, spine 4, and detail fields.
+2. Edit Authors to `Ursula K. Le Guin` -> **Save import** (PATCH with CSRF) shows "Saved import
+   metadata"; **Approve as new work** returns work_id/asset_id (notice includes both), selected
+   import becomes read-only approved, list shows `State: approved · work <id>`.
+3. Nav **Catalog** refreshes works and shows The Quiet River by Ursula K. Le Guin; **Details:
+   The Quiet River** calls `GET /api/v1/works/{id}` and displays the approved asset id, epub,
+   3076 bytes, SHA-256, coord_space `epub_text`, total **704 units**, version `epub_text_v1`.
+4. Back to Catalog; metadata lookup `The Quiet River` returns 5 OpenLibrary candidates (e.g.
+   "The quiet river" / Philip Maitland Hubbard / 1978 / Macmillan / ISBN 9780333237601 /
+   openlibrary) with cover URL as text and "Use result 1"; clicking it fills Title
+   `The quiet river` and Authors `Philip Maitland Hubbard` in the Add book form.
+5. Re-enter Imports (scroll remounts at top), upload the same mini.epub bytes again -> complete
+   state `duplicate`; UI shows **"Already in library (epub, 3076 bytes)"** and a duplicate
+   staged import row with read-only note; no new work/copy.
+6. Upload generated `second.epub` ("Second River", Test Author) -> needs_review; **Approve
+   into The Quiet River** (existing mode) returns the same work_id and a new asset_id; SQLite
+   shows two assets on that work (`mini.epub` 704 units, `second.epub` 96 units, both epub/
+   ready).
+7. Upload generated `third.epub` ("Third River") -> needs_review; **Reject import** (204) shows
+   "Import rejected" / read-only rejected note; no work/asset created.
+8. Final SQLite checks: works = `['Piranesi', 'The Left Hand of Darkness', 'The Quiet River']`;
+   Quiet River authors = `['Ursula K. Le Guin']`; staged states = `['approved', 'duplicate',
+   'approved', 'rejected']`; `web_session` rows 2; `document.cookie` lacks `sanguine_admin`;
+   localStorage/sessionStorage empty; no 403 csrf_failed.
+
+Screenshots added: `evidence/real-imports-empty.png`, `real-import-uploaded.png`,
+`real-import-approved.png`, `real-catalog-after-import.png`, `real-work-detail.png`,
+`real-metadata-lookup.png`, `real-metadata-filled.png`, `real-import-duplicate.png`,
+`real-import-existing-approved.png`, `real-import-rejected.png` (plus prior `real-setup`,
+`real-catalog`, `real-search`, `real-login-*`, etc. regenerated).
+
+### Artifact sizes and hashes (updated)
+
+| Artifact | Bytes | SHA-256 |
+|---|---:|---|
+| `web/surface.wasm` | 1,044,006 | `68cefeafd9a9d2c6faa97ec135b15624c080157cbcc19cb085d63902880c972f` |
+| `web/index.html` | 1,241 | `f92b9fc16d0190b8e5476ca98718a8bf80cf4263321cd11e2823d89cf80c9128` |
+| `web/host.js` | 59,728 | `b3e9949905f4ece7f8ab758aa3279ebbf643223adc107dd2b24628ac78b282e5` |
+| `web/window.js` | 14,874 | `c12c4f347e3a9b65adf6732daf1067b9027bf0571650c847f2ac710e7c754bcc` |
+| `web/admin.css` | 2,942 | `3833f1e023f0bd9858ed732b1311a8f07c75cb81ce6c9c1070af8a0c28d7f014` |
+| `web/render.js` | 42,721 | `49a528fb335730ca6138e5d201559971ad2c207d2b3d0b02bfd3fbfe9c772f6e` |
+| `web/abi.js` | 4,138 | `ff47e49d6c031cc4cb4e78885b7e9fc6a2dcb57ceb7acba3bfd9a8fffb0c5517` |
+| `web/editor.js` | 7,425 | `4d91aab651ea47ae55c2888cb21154d05db535785e6ea256674937c2bc4b0cd3` |
+| `web/trap.js` | 1,241 | `b15b8615350ac233ab4683d7dc1cffe09e19bb938b9bd2dbac726eed774de260` |
+| `web/ui.wgsl` | 34,210 | `ca6fe22d75da5661a29075faae152e68fc44f506eb202bf587656900af1635c7` |
+| Web bundle total | 1,212,526 | — |
+
+`window.js`, `render.js`, `abi.js`, `editor.js`, `trap.js`, `ui.wgsl` are unchanged stock files.
+
+### Limitations / gaps
+
+- **Upload bridge is host-assisted, single-file, single in-flight:** the native file picker is
+  a DOM input outside wasm controls; Blood owns flow/state but the host reads the `File` and
+  performs chunk fetches. Only an indeterminate "Uploading…" state is shown (no streaming
+  percent progress bar); there is no resumable upload after reload, no UI cancel button (DELETE
+  only on chunk failure), no queueing/concurrent API calls during upload, no drag-and-drop, and
+  the client/size guard mirrors the server's 32 MiB limit. `POST /uploads`'s
+  `existing_asset` hint is ignored; duplicate detection is reported after `complete` (which is
+  why duplicate uploads still transfer bytes and create a duplicate staged row).
+- **Duplicate staged rows are server metadata-poor:** the server stores duplicate staged
+  imports with default empty title (`(untitled)`) and octet-stream sniffed format; the UI
+  correctly shows all returned fields plus "Already in library" and is read-only.
+- **Imports review scope:** existing-work approval lists only the unfiltered `GET /works?q=`
+  response (server default limit 50; no in-screen search/pagination for works); no editing of
+  `identifiers`/`format`/`coord*`; no delete/undo of staged imports; reject only offered in
+  `needs_review`; failed/duplicate/rejected/approved are read-only. `next_cursor` pagination
+  is still ignored (server returns null here). No annotations or reader UI.
+- **Metadata lookup scope:** UI exposes title + author only (model/path support ISBN but no UI
+  field); fixed limit 5; candidate cover URLs are shown as text only (no remote images under
+  CSP `img-src 'self' data:`); lookup is in the Add book form only (not the import editor);
+  OpenLibrary availability/egress is required for real results; external fields unknown to the
+  model are ignored; results are in-memory only.
+- **Work detail scope:** read-only metadata; no UI download for `GET /assets/{id}/file`, no
+  work/edition/copy editing or deletion, no annotations/reader.
+- **Stub coverage:** `scripts/stub_server.py` still implements only the original
+  setup/login/catalog endpoints; new upload/imports/metadata/work-detail flows are verified
+  against the real server binary via `scripts/web_real_smoke.py`. Running the bundle against
+  the standalone stub shows the new screens but those new API calls return 404.
+- **Renderer/a11y matrix:** headless Firefox Canvas 2D only; WebGPU/headed platforms not
+  exercised; interactive controls are DOM-backed inputs/buttons, static text is mirrored to
+  `#screen-text` for observability, not a full screen-reader audit. Fixed 820px surface with
+  internal scroll; keyboard/touch/IME matrix for the new screens not audited.
+- **Scroll/keying:** screen navigation/actions reset scroll to top via `view_rev`; preserving
+  per-screen scroll across nav is intentionally traded for avoiding stale-offset unreachable
+  controls.

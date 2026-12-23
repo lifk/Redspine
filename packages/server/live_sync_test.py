@@ -275,6 +275,29 @@ def main():
         st, hdrs, raw, _, _ = req(port, "GET", "/api/v1/sync/snapshot", headers={"Authorization": f"Bearer {tok1}", "If-None-Match": etag or ""})
         check("snapshot If-None-Match -> 304 empty", st == 304 and raw == b"", f"status={st} len={len(raw)}")
 
+        # ---- Derived work reading view ----
+        st, _, _, text, rd = req(port, "GET", f"/api/v1/works/{work_id}/reading", headers=bearer(tok1))
+        ra = next((a for a in rd.get("assets", []) if a.get("asset_id") == asset_id), None) if isinstance(rd, dict) else None
+        rstate = next((r for r in rd.get("reading_states", []) if r.get("asset_id") == asset_id), None) if isinstance(rd, dict) else None
+        ranns = {a["annotation_id"]: a for a in rd.get("annotations", [])} if isinstance(rd, dict) else {}
+        ok = (st == 200 and ra is not None and ra.get("coord_total") == 704 and ra.get("covered_units") == 25
+              and ra.get("ranges") == [{"start": 0, "end": 5}, {"start": 10, "end": 30}] and len(ra.get("positions", [])) == 2
+              and rstate is not None and rstate.get("status") == "reading" and rstate.get("rating") == 4
+              and ranns.get("ann-1", {}).get("note") == "first note" and ranns.get("ann-c", {}).get("deleted") is True
+              and conflict_ann_id in ranns and ranns[conflict_ann_id].get("conflict_of") == "ann-c")
+        check("work reading view: derived coverage, positions, reading state, annotations", ok, f"status={st} {text[:300]}")
+
+        # ---- Annotations + reading overview derived views ----
+        st, _, _, text, anns = req(port, "GET", f"/api/v1/annotations?work_id={work_id}", headers=bearer(tok1))
+        aid = {a["annotation_id"]: a for a in anns.get("items", [])} if isinstance(anns, dict) else {}
+        check("annotations view returns current + conflict copy, hides deleted", st == 200 and "ann-1" in aid and conflict_ann_id in aid and "ann-c" not in aid and aid[conflict_ann_id].get("conflict_of") == "ann-c", f"status={st} {text[:240]}")
+        st, _, _, _, anns2 = req(port, "GET", f"/api/v1/annotations?asset_id={asset_id}&kind=highlight", headers=bearer(tok1))
+        check("annotations view kind/asset filter", st == 200 and len(anns2.get("items", [])) >= 1 and all(a["kind"] == "highlight" and a["asset_id"] == asset_id for a in anns2["items"]), str(anns2)[:200])
+        st, _, _, text, ov = req(port, "GET", "/api/v1/reading/overview", headers=bearer(tok1))
+        ent = next((e for e in ov.get("entries", []) if e.get("work_id") == work_id), None) if isinstance(ov, dict) else None
+        ok = st == 200 and ent is not None and ent.get("title") == "The Quiet River" and ent.get("covered_units") == 25 and ent.get("status") == "reading" and ent.get("annotation_count") == 2 and ent.get("resume_global_offset") is not None and ov["counts"]["with_progress"] >= 1
+        check("reading overview lists work progress/resume/annotation count", ok, f"status={st} {text[:300]}")
+
         # ---- Catalog sync ----
         st, _, _, text, cat = req(port, "GET", "/api/v1/sync/catalog?after=0", headers=bearer(tok1))
         ch = cat.get("changes", []) if isinstance(cat, dict) else []

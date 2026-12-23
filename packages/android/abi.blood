@@ -63,6 +63,8 @@ priv fn first_scalar(text: [u8]) -> i32 {
 
 priv fn ensure_files_dir() needs { std.sys.Fs } {
     let _: bool = try { std.sys.Fs.make_dir_all(sanguine_android_core.FILES_DIR)?; true } catch { _ => false }
+    let _: bool = try { std.sys.Fs.make_dir_all(sanguine_android_core.BOOKS_DIR)?; true } catch { _ => false }
+    let _: bool = try { std.sys.Fs.create_dir(sanguine_android_core.BOOKS_DIR)?; true } catch { _ => false }
 }
 
 priv fn read_config_text() -> Option<str> needs { std.sys.Fs } {
@@ -101,6 +103,35 @@ priv fn remove_config() needs { std.sys.Fs } {
     let _: bool = try { std.sys.Fs.remove(sanguine_android_core.CONFIG_PATH)?; true } catch { _ => false }
 }
 
+priv fn read_text_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { _ => Option.None }
+    match bytes {
+        .Some(b) => try { Option.Some(std.bytes.to_str(b.view_of())?) } catch { _ => Option.None }
+        .None => Option.None
+    }
+}
+
+priv fn load_outbox(mut s: sanguine_android_core.AppState) needs { std.sys.Fs } {
+    match read_text_path(sanguine_android_core.OUTBOX_PATH) {
+        .Some(text) => {
+            s.outbox = sanguine_android_core.reader.decode_outbox(text)
+            if s.paired && s.outbox.len() > 0u64 { s.want_sync = true }
+        }
+        .None => {}
+    }
+}
+
+priv fn save_outbox(mut s: sanguine_android_core.AppState) needs { std.sys.Fs } {
+    if !s.outbox_dirty { return }
+    let text = sanguine_android_core.reader.encode_outbox(s.outbox.view_of())
+    let _ = write_file(sanguine_android_core.OUTBOX_PATH, text)
+    s.outbox_dirty = false
+}
+
+priv fn remove_outbox_file() needs { std.sys.Fs } {
+    let _: bool = try { std.sys.Fs.remove(sanguine_android_core.OUTBOX_PATH)?; true } catch { _ => false }
+}
+
 priv fn bootstrap(mut s: sanguine_android_core.AppState) needs { std.sys.Fs } {
     if s.bootstrapped { return }
     s.bootstrapped = true
@@ -112,6 +143,7 @@ priv fn bootstrap(mut s: sanguine_android_core.AppState) needs { std.sys.Fs } {
         }
         .None => {}
     }
+    load_outbox(mut s)
     write_status(s)
 }
 
@@ -269,13 +301,235 @@ priv fn do_fetch_status(mut s: sanguine_android_core.AppState) needs { std.sys.N
     }
 }
 
+priv fn fetch_status_for_sync(mut s: sanguine_android_core.AppState) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if s.token.len == 0u64 || !s.paired { return false }
+    let reply = http_request("GET", s.server_url, "/api/v1/sync/status", s.token, "")
+    if !reply.connected {
+        let msg = "Sync offline: ${reply.error}"
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.SyncFailed(move msg))
+        return false
+    }
+    if reply.status == 401u16 {
+        let msg = sanguine_android_core.auth_lost_message(reply.status, reply.body.view_of())
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.AuthLost(move msg))
+        return false
+    }
+    if reply.status != 200u16 {
+        let msg = sanguine_android_core.http_error_message("Sync status", reply.status, reply.body.view_of())
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.SyncFailed(move msg))
+        return false
+    }
+    match sanguine_android_core.parse_sync_status(reply.body.view_of()) {
+        .Some(status) => {
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.StatusLoaded(move status))
+            s.sync_error = ""
+            s.sync_offline = false
+            true
+        }
+        .None => {
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.SyncFailed("Sync status failed: invalid response from server".clone()))
+            false
+        }
+    }
+}
+
+priv fn do_sync_ops(mut s: sanguine_android_core.AppState) needs { std.sys.Net, std.sys.Clock } {
+    if s.token.len == 0u64 || !s.paired { s.want_sync = false; return }
+    if s.outbox.len() == 0u64 { s.want_sync = false; return }
+    if !fetch_status_for_sync(mut s) {
+        s.want_sync = false
+        return
+    }
+    let n: u64 = if s.outbox.len() > 200u64 { 200u64 } else { s.outbox.len() }
+    let batch: Vec<sanguine_android_core.reader.OutboxOp> = []
+    for i in 0..n {
+        let op = s.outbox[i]
+        batch.push(sanguine_android_core.reader.OutboxOp { op_id: op.op_id.clone(), json: op.json.clone() })
+    }
+    let body = sanguine_android_core.reader.push_body(s.device_id.clone(), s.log_epoch.clone(), batch.view_of())
+    let reply = http_request("POST", s.server_url, "/api/v1/sync/ops", s.token, body)
+    if reply.connected && reply.status == 409u16 {
+        // Epoch mismatch: refetch /sync/status and retry once with the fresh epoch.
+        if fetch_status_for_sync(mut s) && s.paired {
+            let body2 = sanguine_android_core.reader.push_body(s.device_id.clone(), s.log_epoch.clone(), batch.view_of())
+            let retry = http_request("POST", s.server_url, "/api/v1/sync/ops", s.token, body2)
+            if !retry.connected {
+                let msg = "Sync offline: ${retry.error}"
+                sanguine_android_core.update(mut s, sanguine_android_core.Msg.SyncFailed(move msg))
+                return
+            }
+            if retry.status == 200u16 {
+                match sanguine_android_core.parse_push_response(retry.body.view_of()) {
+                    .Some(resp) => { sanguine_android_core.update(mut s, sanguine_android_core.Msg.SyncPushed(move resp)) }
+                    .None => { sanguine_android_core.update(mut s, sanguine_android_core.Msg.SyncFailed("Sync failed: invalid response from server".clone())) }
+                }
+                return
+            }
+            if retry.status == 401u16 {
+                let msg = sanguine_android_core.auth_lost_message(retry.status, retry.body.view_of())
+                sanguine_android_core.update(mut s, sanguine_android_core.Msg.AuthLost(move msg))
+                s.want_sync = false
+                return
+            }
+            let msg = sanguine_android_core.http_error_message("Sync", retry.status, retry.body.view_of())
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.SyncFailed(move msg))
+            return
+        }
+        s.want_sync = false
+        return
+    }
+    if !reply.connected {
+        let msg = "Sync offline: ${reply.error}"
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.SyncFailed(move msg))
+        return
+    }
+    if reply.status == 401u16 {
+        let msg = sanguine_android_core.auth_lost_message(reply.status, reply.body.view_of())
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.AuthLost(move msg))
+        s.want_sync = false
+        return
+    }
+    if reply.status != 200u16 {
+        let msg = sanguine_android_core.http_error_message("Sync", reply.status, reply.body.view_of())
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.SyncFailed(move msg))
+        return
+    }
+    match sanguine_android_core.parse_push_response(reply.body.view_of()) {
+        .Some(resp) => { sanguine_android_core.update(mut s, sanguine_android_core.Msg.SyncPushed(move resp)) }
+        .None => { sanguine_android_core.update(mut s, sanguine_android_core.Msg.SyncFailed("Sync failed: invalid response from server".clone())) }
+    }
+}
+
+priv fn do_open_book(mut s: sanguine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let work_id = s.open_work_id.clone()
+    if work_id.len == 0u64 { return }
+    let detail_path = "/api/v1/works/${work_id}"
+    let reply = http_request("GET", s.server_url, detail_path, s.token, "")
+    if !reply.connected {
+        let msg = "Open book failed: ${reply.error}"
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderFailed(move msg))
+        return
+    }
+    if reply.status == 401u16 {
+        let msg = sanguine_android_core.auth_lost_message(reply.status, reply.body.view_of())
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.AuthLost(move msg))
+        return
+    }
+    if reply.status != 200u16 {
+        let msg = sanguine_android_core.http_error_message("Open book", reply.status, reply.body.view_of())
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderFailed(move msg))
+        return
+    }
+    let detail = match sanguine_android_core.parse_work_detail(reply.body.view_of()) {
+        .Some(d) => d
+        .None => {
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderFailed("Open book failed: invalid work detail from server".clone()))
+            return
+        }
+    }
+    let title = detail.title.clone()
+    let authors_join = ""
+    for i in 0..detail.authors.len() {
+        if i > 0u64 { authors_join.push(", ") }
+        authors_join.push(detail.authors[i])
+    }
+    let has_other = sanguine_android_core.has_ready_non_epub(detail.clone())
+    let chosen = sanguine_android_core.find_ready_epub(detail)
+    let asset = match chosen {
+        .Some(a) => a
+        .None => {
+            let msg = if has_other {
+                "No readable EPUB asset for \"${title}\". A PDF/other asset exists, but PDF reading is not implemented yet.".clone()
+            } else {
+                "No readable EPUB asset for \"${title}\". Import an EPUB to read it here.".clone()
+            }
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderFailed(move msg))
+            return
+        }
+    }
+    let asset_id = asset.id.clone()
+    let book_path = "${sanguine_android_core.BOOKS_DIR}/${asset_id}.epub"
+    let cached: Option<Vec<u8>> = try {
+        let b = std.sys.Fs.read(book_path.clone())?
+        if b.len() > 0u64 { Option.Some(b) } else { Option.None }
+    } catch { _ => Option.None }
+    let bytes: Vec<u8> = Vec.new<u8>()
+    let have_bytes = false
+    match cached {
+        .Some(b) => { bytes = b; have_bytes = true }
+        .None => {}
+    }
+    if !have_bytes {
+        let get_path = "/api/v1/assets/${asset_id}/file"
+        let dl = http_request("GET", s.server_url, get_path, s.token, "")
+        if !dl.connected {
+            let msg = "Download failed: ${dl.error}"
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderFailed(move msg))
+            return
+        }
+        if dl.status == 401u16 {
+            let msg = sanguine_android_core.auth_lost_message(dl.status, dl.body.view_of())
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.AuthLost(move msg))
+            return
+        }
+        if dl.status != 200u16 {
+            let msg = sanguine_android_core.http_error_message("Download", dl.status, dl.body.view_of())
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderFailed(move msg))
+            return
+        }
+        let body_copy = dl.body.clone()
+        let _saved: bool = try {
+            let _: bool = try { std.sys.Fs.make_dir_all(sanguine_android_core.BOOKS_DIR)?; true } catch { _ => false }
+            let _: bool = try { std.sys.Fs.create_dir(sanguine_android_core.BOOKS_DIR)?; true } catch { _ => false }
+            std.sys.Fs.write(book_path.clone(), body_copy)?
+            true
+        } catch { _ => false }
+        bytes = dl.body
+    }
+    let parsed: Option<spike_reader.epub.EpubBook> = try {
+        Option.Some(spike_reader.epub.open_epub(bytes.view_of())?)
+    } catch { _ => Option.None }
+    let mut_epub = match parsed {
+        .Some(e) => e
+        .None => {
+            let msg = "EPUB parse failed for \"${title}\": not a supported reflowable EPUB".clone()
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderFailed(move msg))
+            return
+        }
+    }
+    let reader_book = sanguine_android_core.reader.build_reader_book(work_id.clone(), asset_id.clone(), title.clone(), authors_join.clone(), mut_epub)
+    if reader_book.pages.len() == 0u64 {
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderFailed("EPUB pagination produced no pages".clone()))
+        return
+    }
+    // Resume from GET /works/{id}/reading (highest seq for this asset). Non-fatal if unavailable.
+    let resume = sanguine_android_core.ResumeInfo {}
+    let reading_path = "/api/v1/works/${work_id}/reading"
+    let rd = http_request("GET", s.server_url, reading_path, s.token, "")
+    if rd.connected && rd.status == 200u16 {
+        match sanguine_android_core.parse_reading(rd.body.view_of()) {
+            .Some(view) => { resume = sanguine_android_core.resolve_resume(reader_book.clone(), view) }
+            .None => {}
+        }
+    } else if rd.connected && rd.status == 401u16 {
+        let msg = sanguine_android_core.auth_lost_message(rd.status, rd.body.view_of())
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.AuthLost(move msg))
+        return
+    }
+    let page = resume.page
+    let resumed = resume.resumed
+    let covered = resume.covered_units
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderLoaded(reader_book, page, resumed, covered))
+}
+
 priv fn process_pending(mut s: sanguine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
     let guard: u64 = 0u64
-    while (s.want_pair || s.want_refresh || s.want_status || s.want_forget) && guard < 8u64 {
+    while (s.want_pair || s.want_refresh || s.want_status || s.want_forget || s.want_open_book || s.want_sync) && guard < 16u64 {
         guard += 1u64
         if s.want_forget {
             s.want_forget = false
             remove_config()
+            remove_outbox_file()
             sanguine_android_core.update(mut s, sanguine_android_core.Msg.Idle)
             continue
         }
@@ -293,6 +547,15 @@ priv fn process_pending(mut s: sanguine_android_core.AppState) needs { std.sys.N
             s.want_status = false
             do_fetch_status(mut s)
         }
+        if s.want_open_book {
+            s.want_open_book = false
+            do_open_book(mut s)
+            if s.outbox.len() > 0u64 { s.want_sync = true }
+        }
+        if s.want_sync {
+            s.want_sync = false
+            do_sync_ops(mut s)
+        }
         if had_token_before && (s.token.len == 0u64 || !s.paired) {
             // 401/auth loss: persist the cleared token/code so relaunch does not retry it.
             save_config(s)
@@ -300,6 +563,7 @@ priv fn process_pending(mut s: sanguine_android_core.AppState) needs { std.sys.N
         sanguine_android_core.update(mut s, sanguine_android_core.Msg.Idle)
     }
     sanguine_android_core.update(mut s, sanguine_android_core.Msg.Idle)
+    save_outbox(mut s)
     write_status(s)
 }
 
@@ -351,10 +615,12 @@ pub fn android_event(
             handle,
             |mut h: AppHost| -> u32 {
                 if reduce_motion { h.surface.inner.window.prefer(.Reduced) }
+                h.state.now_ns = now_ns
                 ui.android.route(mut h.surface.inner.window, mut h.state, ev)
+                h.state.now_ns = now_ns
                 bootstrap(mut h.state)
                 h.surface.inner.window.invalidate()
-                let pending = h.state.want_pair || h.state.want_refresh || h.state.want_status || h.state.want_forget
+                let pending = h.state.want_pair || h.state.want_refresh || h.state.want_status || h.state.want_forget || h.state.want_open_book || h.state.want_sync
                 if pending {
                     h.surface.frame(h.state, handle)
                     process_pending(mut h.state)
@@ -362,6 +628,7 @@ pub fn android_event(
                     // and rebuild so the post-request screen is actually presented.
                     h.surface.inner.window.invalidate()
                 } else {
+                    save_outbox(mut h.state)
                     write_status(h.state)
                 }
                 h.surface.frame(h.state, handle)

@@ -1,4 +1,5 @@
-/// Sanguine M2 Blood Web admin: setup, login, catalog search and add-book UI,
+/// Sanguine M2 Blood Web admin: setup, login, catalog search/add, library uploads,
+/// staged import review/approval/rejection, metadata lookup and work detail UI,
 /// backed by the same-origin HTTP API through a small host bridge.
 namespace sanguine_web.web
 
@@ -19,6 +20,24 @@ enum Msg {
     AddSubtitle(str)
     SubmitAdd
     SignOut
+    GotoCatalog
+    GotoImports
+    Upload
+    SelectImport(str)
+    EditTitle(str)
+    EditAuthors(str)
+    EditLanguage(str)
+    EditPublisher(str)
+    SaveImport
+    ApproveNew
+    ApproveExisting(str)
+    RejectImport
+    LookupTitle(str)
+    LookupAuthor(str)
+    SubmitLookup
+    UseCandidate(u64)
+    OpenWork(str)
+    BackToCatalog
 }
 
 priv fn on_setup_user(move value: str) -> Msg { Msg.SetupUser(move value) }
@@ -30,6 +49,12 @@ priv fn on_search(move value: str) -> Msg { Msg.SearchChanged(move value) }
 priv fn on_add_title(move value: str) -> Msg { Msg.AddTitle(move value) }
 priv fn on_add_authors(move value: str) -> Msg { Msg.AddAuthors(move value) }
 priv fn on_add_subtitle(move value: str) -> Msg { Msg.AddSubtitle(move value) }
+priv fn on_edit_title(move value: str) -> Msg { Msg.EditTitle(move value) }
+priv fn on_edit_authors(move value: str) -> Msg { Msg.EditAuthors(move value) }
+priv fn on_edit_language(move value: str) -> Msg { Msg.EditLanguage(move value) }
+priv fn on_edit_publisher(move value: str) -> Msg { Msg.EditPublisher(move value) }
+priv fn on_lookup_title(move value: str) -> Msg { Msg.LookupTitle(move value) }
+priv fn on_lookup_author(move value: str) -> Msg { Msg.LookupAuthor(move value) }
 
 priv fn authors_text(w: sanguine_web.model.Work) -> str {
     let out = ""
@@ -42,6 +67,37 @@ priv fn authors_text(w: sanguine_web.model.Work) -> str {
     out
 }
 
+priv fn authors_or_unknown(authors: Vec<str>) -> str {
+    if authors.len() == 0u64 { return "Unknown author" }
+    sanguine_web.model.join_authors(authors)
+}
+
+priv fn import_title_line(it: sanguine_web.model.ImportDetail) -> str {
+    let t = ""
+    if it.title.len() > 0u64 { t.push(it.title.clone()) } else { t.push("(untitled)") }
+    t.push(" · ")
+    let a = authors_or_unknown(it.authors.clone())
+    t.push(a)
+    t
+}
+
+priv fn import_list_line(it: sanguine_web.model.ImportDetail) -> str {
+    let s = it.filename.clone()
+    s.push(" · ")
+    s.push(it.state.clone())
+    s.push(" · ")
+    s.push(it.format.clone())
+    s.push(" · ")
+    s.push_u64(it.byte_size)
+    s.push(" bytes · coord_total ")
+    s.push_u64(it.coord_total)
+    s.push(" · spine ")
+    s.push_u64(it.spine_count)
+    s.push(" · pages ")
+    if it.page_count > 0u64 { s.push_u64(it.page_count) } else { s.push("—") }
+    s
+}
+
 pub fn draw(s: sanguine_web.model.Model, mut v: ui.View<Msg>) {
     let root_st = v.style(ui.Style { pad: ui.Insets.all(20.0), bg: .Some(ui.Color.srgb(24u8, 26u8, 32u8, 1.0)) })
     let title_st = v.style(ui.Style { font: ui.Font { scale: 1.5 }, color: .Some(ui.Color.srgb(245u8, 238u8, 232u8, 1.0)) })
@@ -49,6 +105,8 @@ pub fn draw(s: sanguine_web.model.Model, mut v: ui.View<Msg>) {
     let strong_st = v.style(ui.Style { font: ui.Font { scale: 1.0, face: 2u8 } })
     let muted_st = v.style(ui.Style { color: .Some(ui.Color.srgb(150u8, 156u8, 170u8, 1.0)) })
     let error_st = v.style(ui.Style { color: .Some(ui.Color.srgb(255u8, 130u8, 130u8, 1.0)) })
+    let success_st = v.style(ui.Style { color: .Some(ui.Color.srgb(150u8, 230u8, 175u8, 1.0)) })
+    let info_st = v.style(ui.Style { color: .Some(ui.Color.srgb(170u8, 197u8, 240u8, 1.0)) })
     let card_st = v.style(ui.Style { pad: ui.Insets.all(12.0), bg: .Some(ui.Color.srgb(32u8, 35u8, 43u8, 1.0)), radius: 10.0 })
     let panel_st = v.style(ui.Style { pad: ui.Insets.all(12.0), bg: .Some(ui.Color.srgb(29u8, 32u8, 39u8, 1.0)), radius: 10.0 })
     let accent_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(120u8, 36u8, 48u8, 1.0)), color: .Some(ui.Color.srgb(255u8, 240u8, 235u8, 1.0)), radius: 8.0, pad: ui.Insets.xy(14.0, 8.0) })
@@ -101,7 +159,7 @@ pub fn draw(s: sanguine_web.model.Model, mut v: ui.View<Msg>) {
                 v.button_styled("login-submit", "Sign in", accent_st, Msg.SubmitLogin)
                 v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.SubmitLogin)
             }
-            .Catalog => {
+            .Catalog | .Imports | .WorkDetail => {
                 let lib_line = ""
                 lib_line.push(s.library_name)
                 lib_line.push(" · ")
@@ -119,60 +177,437 @@ pub fn draw(s: sanguine_web.model.Model, mut v: ui.View<Msg>) {
                     v.button("refresh", "Refresh", Msg.Refresh)
                     v.button("signout", "Sign out", Msg.SignOut)
                 })
-                v.row("search-row", ui.Box { gap: 8.0, align: .Center }, |mut v| {
-                    v.text("search-label", "Search catalog", muted_st)
-                    v.field("search", "Search catalog", s.search_query, ui.FieldSpec {}, on_search)
-                    v.button("search-submit", "Search", Msg.SearchSubmit)
+                v.row("nav-row", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+                    v.button("nav-catalog", "Catalog", Msg.GotoCatalog)
+                    v.button("nav-imports", "Imports", Msg.GotoImports)
+                    let here = "Viewing: "
+                    if s.screen == .Catalog { here.push("Catalog") }
+                    else if s.screen == .Imports { here.push("Imports") }
+                    else { here.push("Work details") }
+                    v.text("screen-label", here, muted_st)
                 })
                 if s.logout_busy {
                     v.text("logout-busy", "Signing out…", muted_st)
                 }
-                v.scroll("catalog-scroll", ui.Box { h: .Fill, gap: 10.0 }, |mut v| {
-                    if s.works_loading {
-                        v.text("works-loading", "Loading catalog…", muted_st)
-                    }
-                    if s.works_error.len() > 0 {
-                        v.text("works-error", s.works_error, error_st)
-                    }
-                    if s.works_loaded && !s.works_loading && s.works_error.len() == 0 && s.works.len() == 0 {
-                        v.text("works-empty", "No books in the catalog yet.", muted_st)
-                    }
-                    if s.works.len() > 0 {
-                        v.col("book-list", ui.Box { gap: 8.0 }, |mut v| {
-                            let count = s.works.len()
-                            for i in 0..count {
-                                let w = s.works[i]
-                                v.col("book-${i}", ui.Box { style: card_st, gap: 3.0 }, |mut v| {
-                                    v.text("book-title-${i}", w.title, strong_st)
-                                    if w.subtitle.len() > 0 {
-                                        v.text("book-subtitle-${i}", w.subtitle, muted_st)
+
+                if s.screen == .Catalog {
+                    v.row("search-row", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+                        v.text("search-label", "Search catalog", muted_st)
+                        v.field("search", "Search catalog", s.search_query, ui.FieldSpec {}, on_search)
+                        v.button("search-submit", "Search", Msg.SearchSubmit)
+                    })
+                    v.scroll("catalog-scroll-${s.view_rev}", ui.Box { h: .Fill, gap: 10.0 }, |mut v| {
+                        if s.works_loading {
+                            v.text("works-loading", "Loading catalog…", muted_st)
+                        }
+                        if s.works_error.len() > 0 {
+                            v.text("works-error", s.works_error, error_st)
+                        }
+                        if s.works_loaded && !s.works_loading && s.works_error.len() == 0 && s.works.len() == 0 {
+                            v.text("works-empty", "No books in the catalog yet.", muted_st)
+                        }
+                        if s.works.len() > 0 {
+                            v.col("book-list", ui.Box { gap: 8.0 }, |mut v| {
+                                let count = s.works.len()
+                                for i in 0..count {
+                                    let w = s.works[i].clone()
+                                    v.col("book-${i}", ui.Box { style: card_st, gap: 3.0 }, |mut v| {
+                                        v.text("book-title-${i}", w.title.clone(), strong_st)
+                                        if w.subtitle.len() > 0 {
+                                            v.text("book-subtitle-${i}", w.subtitle.clone(), muted_st)
+                                        }
+                                        v.text("book-authors-${i}", authors_text(w.clone()), muted_st)
+                                        let meta = "revision "
+                                        meta.push_u64(w.revision)
+                                        v.text("book-meta-${i}", meta, muted_st)
+                                        let dl = "Details: "
+                                        dl.push(w.title.clone())
+                                        v.button("book-details-${i}", dl, Msg.OpenWork(w.id.clone()))
+                                    })
+                                }
+                            })
+                        }
+                        v.col("add-panel", ui.Box { style: panel_st, gap: 6.0 }, |mut v| {
+                            v.text("add-heading", "Add book", heading_st)
+                            v.text("add-help", "Authors are comma-separated; subtitle is optional.", muted_st)
+                            v.text("lookup-heading", "Metadata lookup", strong_st)
+                            v.row("lookup-row", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+                                v.field("lookup-title", "Lookup title", s.lookup_title, ui.FieldSpec {}, on_lookup_title)
+                                v.field("lookup-author", "Lookup author", s.lookup_author, ui.FieldSpec {}, on_lookup_author)
+                                v.button("lookup-submit", "Lookup metadata", Msg.SubmitLookup)
+                            })
+                            if s.lookup_loading {
+                                v.text("lookup-busy", "Looking up metadata…", muted_st)
+                            }
+                            if s.lookup_error.len() > 0 {
+                                v.text("lookup-error", s.lookup_error, error_st)
+                            }
+                            if s.lookup_notice.len() > 0 {
+                                v.text("lookup-notice", s.lookup_notice, success_st)
+                            }
+                            v.text("add-title-label", "Title", muted_st)
+                            v.field("add-title", "Title", s.new_title, ui.FieldSpec {}, on_add_title)
+                            v.text("add-authors-label", "Authors", muted_st)
+                            v.field("add-authors", "Authors", s.new_authors, ui.FieldSpec {}, on_add_authors)
+                            v.text("add-subtitle-label", "Subtitle (optional)", muted_st)
+                            v.field("add-subtitle", "Subtitle", s.new_subtitle, ui.FieldSpec {}, on_add_subtitle)
+                            if s.add_error.len() > 0 {
+                                v.text("add-error", s.add_error, error_st)
+                            }
+                            if s.add_busy {
+                                v.text("add-busy", "Adding book…", muted_st)
+                            }
+                            v.button_styled("add-submit", "Add book", accent_st, Msg.SubmitAdd)
+                            if s.lookup_done && !s.lookup_loading && s.lookup_error.len() == 0 && s.lookup_candidates.len() == 0 {
+                                v.text("lookup-empty", "No metadata matches found.", muted_st)
+                            }
+                            if s.lookup_candidates.len() > 0 {
+                                v.col("lookup-results", ui.Box { gap: 6.0 }, |mut v| {
+                                    let cn = s.lookup_candidates.len()
+                                    for ci in 0..cn {
+                                        let c = s.lookup_candidates[ci].clone()
+                                        v.col("candidate-${ci}", ui.Box { style: card_st, gap: 2.0 }, |mut v| {
+                                            v.text("candidate-title-${ci}", c.title.clone(), strong_st)
+                                            let ca = authors_or_unknown(c.authors.clone())
+                                            v.text("candidate-authors-${ci}", ca, muted_st)
+                                            let cm = ""
+                                            if c.publish_year > 0u64 {
+                                                cm.push("Year ")
+                                                cm.push_u64(c.publish_year)
+                                            } else {
+                                                cm.push("Year unknown")
+                                            }
+                                            if c.publishers.len() > 0 {
+                                                cm.push(" · ")
+                                                cm.push(sanguine_web.model.join_authors(c.publishers.clone()))
+                                            }
+                                            if c.isbn13.len() > 0 {
+                                                cm.push(" · ISBN ")
+                                                cm.push(c.isbn13.clone())
+                                            }
+                                            cm.push(" · ")
+                                            cm.push(c.source.clone())
+                                            v.text("candidate-meta-${ci}", cm, muted_st)
+                                            if c.cover_url.len() > 0 {
+                                                let cov = "Cover URL: "
+                                                cov.push(c.cover_url.clone())
+                                                v.text("candidate-cover-${ci}", cov, muted_st)
+                                            }
+                                            let ul = "Use result "
+                                            ul.push_u64(ci + 1u64)
+                                            v.button("candidate-use-${ci}", ul, Msg.UseCandidate(ci))
+                                        })
                                     }
-                                    v.text("book-authors-${i}", authors_text(w), muted_st)
-                                    let meta = "revision "
-                                    meta.push_u64(w.revision)
-                                    v.text("book-meta-${i}", meta, muted_st)
                                 })
                             }
                         })
-                    }
-                    v.col("add-panel", ui.Box { style: panel_st, gap: 6.0 }, |mut v| {
-                        v.text("add-heading", "Add book", heading_st)
-                        v.text("add-help", "Authors are comma-separated; subtitle is optional.", muted_st)
-                        v.text("add-title-label", "Title", muted_st)
-                        v.field("add-title", "Title", s.new_title, ui.FieldSpec {}, on_add_title)
-                        v.text("add-authors-label", "Authors", muted_st)
-                        v.field("add-authors", "Authors", s.new_authors, ui.FieldSpec {}, on_add_authors)
-                        v.text("add-subtitle-label", "Subtitle (optional)", muted_st)
-                        v.field("add-subtitle", "Subtitle", s.new_subtitle, ui.FieldSpec {}, on_add_subtitle)
-                        if s.add_error.len() > 0 {
-                            v.text("add-error", s.add_error, error_st)
-                        }
-                        if s.add_busy {
-                            v.text("add-busy", "Adding book…", muted_st)
-                        }
-                        v.button_styled("add-submit", "Add book", accent_st, Msg.SubmitAdd)
                     })
-                })
+                } else if s.screen == .Imports {
+                    v.scroll("imports-scroll-${s.view_rev}", ui.Box { h: .Fill, gap: 10.0 }, |mut v| {
+                        v.col("upload-panel", ui.Box { style: panel_st, gap: 6.0 }, |mut v| {
+                            v.text("upload-heading", "Upload a book file", heading_st)
+                            v.text("upload-help", "Choose an EPUB or PDF in the file bar above, then upload it for staged review.", muted_st)
+                            if s.upload_busy {
+                                v.text("upload-busy", "Uploading…", muted_st)
+                            }
+                            v.button_styled("upload-submit", "Upload file", accent_st, Msg.Upload)
+                            if s.upload_error.len() > 0 {
+                                v.text("upload-error", s.upload_error, error_st)
+                            }
+                            if s.upload_notice.len() > 0 {
+                                v.text("upload-notice", s.upload_notice, success_st)
+                            }
+                        })
+                        v.col("imports-list", ui.Box { style: panel_st, gap: 8.0 }, |mut v| {
+                            v.text("imports-heading", "Staged imports", heading_st)
+                            if s.imports_loading {
+                                v.text("imports-loading", "Loading imports…", muted_st)
+                            }
+                            if s.imports_error.len() > 0 {
+                                v.text("imports-error", s.imports_error, error_st)
+                            }
+                            if s.imports_loaded && !s.imports_loading && s.imports_error.len() == 0 && s.imports.len() == 0 {
+                                v.text("imports-empty", "No staged imports yet.", muted_st)
+                            }
+                            if s.imports.len() > 0 {
+                                let count = s.imports.len()
+                                for i in 0..count {
+                                    let it = s.imports[i].clone()
+                                    v.col("import-${i}", ui.Box { style: card_st, gap: 3.0 }, |mut v| {
+                                        v.text("import-title-${i}", import_title_line(it.clone()), strong_st)
+                                        v.text("import-summary-${i}", import_list_line(it.clone()), muted_st)
+                                        let sl = "State: "
+                                        sl.push(it.state.clone())
+                                        if it.error_code.len() > 0 {
+                                            sl.push(" · error ")
+                                            sl.push(it.error_code.clone())
+                                        }
+                                        if it.work_id.len() > 0 {
+                                            sl.push(" · work ")
+                                            sl.push(it.work_id.clone())
+                                        }
+                                        v.text("import-state-${i}", sl, muted_st)
+                                        let blabel = ""
+                                        if it.state == "needs_review" { blabel = "Review import " } else { blabel = "View import " }
+                                        blabel.push_u64(i + 1u64)
+                                        v.button("import-select-${i}", blabel, Msg.SelectImport(it.id.clone()))
+                                    })
+                                }
+                            }
+                        })
+                        v.col("import-detail", ui.Box { style: panel_st, gap: 6.0 }, |mut v| {
+                            v.text("import-detail-heading", "Import review", heading_st)
+                            if s.import_notice.len() > 0 {
+                                v.text("import-notice", s.import_notice, success_st)
+                            }
+                            if s.selected_import_id.len() == 0 {
+                                v.text("import-detail-empty", "Select an import above to review it.", muted_st)
+                            } else if s.import_detail_loading && s.selected_import.is_none() {
+                                v.text("import-detail-loading", "Loading import…", muted_st)
+                            } else if s.import_detail_error.len() > 0 {
+                                v.text("import-detail-error", s.import_detail_error, error_st)
+                            }
+                            let sel = s.selected_import.clone()
+                            if sel is .Some(it) {
+                                let tl = "Title: "
+                                if it.title.len() > 0 { tl.push(it.title.clone()) } else { tl.push("(untitled)") }
+                                v.text("import-detail-title", tl, strong_st)
+                                let auth = "Authors: "
+                                auth.push(authors_or_unknown(it.authors.clone()))
+                                v.text("import-detail-authors", auth, muted_st)
+                                let fl = "File: "
+                                fl.push(it.filename.clone())
+                                fl.push(" · ")
+                                fl.push(it.media_type.clone())
+                                fl.push(" · ")
+                                fl.push_u64(it.byte_size)
+                                fl.push(" bytes")
+                                v.text("import-detail-file", fl, muted_st)
+                                let fmt = "Format: "
+                                fmt.push(it.format.clone())
+                                if it.sniffed_format.len() > 0 && it.sniffed_format != it.format {
+                                    fmt.push(" (sniffed ")
+                                    fmt.push(it.sniffed_format.clone())
+                                    fmt.push(")")
+                                }
+                                v.text("import-detail-format", fmt, muted_st)
+                                let lp = "Language: "
+                                if it.language.len() > 0 { lp.push(it.language.clone()) } else { lp.push("—") }
+                                lp.push(" · Publisher: ")
+                                if it.publisher.len() > 0 { lp.push(it.publisher.clone()) } else { lp.push("—") }
+                                v.text("import-detail-pub", lp, muted_st)
+                                let co = "Coordinates: "
+                                co.push(it.coord_space.clone())
+                                co.push(" · total ")
+                                co.push_u64(it.coord_total)
+                                co.push(" units · ")
+                                co.push(it.coord_version.clone())
+                                v.text("import-detail-coords", co, muted_st)
+                                let ct = "Spine: "
+                                ct.push_u64(it.spine_count)
+                                ct.push(" · Pages: ")
+                                if it.page_count > 0u64 { ct.push_u64(it.page_count) } else { ct.push("—") }
+                                ct.push(" · Error: ")
+                                if it.error_code.len() > 0 { ct.push(it.error_code.clone()) } else { ct.push("—") }
+                                v.text("import-detail-counts", ct, muted_st)
+                                if it.identifiers.len() > 0 {
+                                    let idl = "Identifiers: "
+                                    idl.push(sanguine_web.model.join_authors(it.identifiers.clone()))
+                                    v.text("import-detail-identifiers", idl, muted_st)
+                                }
+                                let sh = "SHA-256: "
+                                sh.push(it.sha256.clone())
+                                v.text("import-detail-sha", sh, muted_st)
+                                if it.duplicate_asset_id.len() > 0 {
+                                    let dl = "Duplicate asset: "
+                                    dl.push(it.duplicate_asset_id.clone())
+                                    v.text("import-detail-duplicate", dl, muted_st)
+                                }
+                                if it.work_id.len() > 0 {
+                                    let wl = "Work: "
+                                    wl.push(it.work_id.clone())
+                                    if it.edition_id.len() > 0 {
+                                        wl.push(" · Edition: ")
+                                        wl.push(it.edition_id.clone())
+                                    }
+                                    if it.asset_id.len() > 0 {
+                                        wl.push(" · Asset: ")
+                                        wl.push(it.asset_id.clone())
+                                    }
+                                    v.text("import-detail-work", wl, muted_st)
+                                }
+                                let st = it.state.clone()
+                                if st == "needs_review" {
+                                    v.text("edit-heading", "Edit metadata", strong_st)
+                                    v.text("edit-help", "Authors are comma-separated.", muted_st)
+                                    v.text("edit-title-label", "Title", muted_st)
+                                    v.field("edit-title", "Title", s.edit_title, ui.FieldSpec {}, on_edit_title)
+                                    v.text("edit-authors-label", "Authors", muted_st)
+                                    v.field("edit-authors", "Authors", s.edit_authors, ui.FieldSpec {}, on_edit_authors)
+                                    v.text("edit-lang-label", "Language (optional)", muted_st)
+                                    v.field("edit-lang", "Language", s.edit_language, ui.FieldSpec {}, on_edit_language)
+                                    v.text("edit-pub-label", "Publisher (optional)", muted_st)
+                                    v.field("edit-pub", "Publisher", s.edit_publisher, ui.FieldSpec {}, on_edit_publisher)
+                                    if s.import_save_error.len() > 0 {
+                                        v.text("import-save-error", s.import_save_error, error_st)
+                                    }
+                                    if s.import_save_busy {
+                                        v.text("import-save-busy", "Saving changes…", muted_st)
+                                    }
+                                    v.button("import-save", "Save import", Msg.SaveImport)
+                                    if s.import_approve_error.len() > 0 {
+                                        v.text("import-approve-error", s.import_approve_error, error_st)
+                                    }
+                                    if s.import_approve_busy {
+                                        v.text("import-approve-busy", "Approving…", muted_st)
+                                    }
+                                    v.button_styled("import-approve-new", "Approve as new work", accent_st, Msg.ApproveNew)
+                                    v.text("approve-existing-help", "Approve into an existing catalog work:", muted_st)
+                                    if s.all_works_loading {
+                                        v.text("all-works-loading", "Loading catalog works…", muted_st)
+                                    }
+                                    if s.all_works_error.len() > 0 {
+                                        v.text("all-works-error", s.all_works_error, error_st)
+                                    }
+                                    if s.all_works_loaded && !s.all_works_loading && s.all_works_error.len() == 0 && s.all_works.len() == 0 {
+                                        v.text("all-works-empty", "No catalog works to attach to yet.", muted_st)
+                                    }
+                                    if s.all_works.len() > 0 {
+                                        v.col("existing-works", ui.Box { gap: 4.0 }, |mut v| {
+                                            let wn = s.all_works.len()
+                                            for wi in 0..wn {
+                                                let ww = s.all_works[wi].clone()
+                                                let al = "Approve into "
+                                                al.push(ww.title.clone())
+                                                v.button("approve-existing-${wi}", al, Msg.ApproveExisting(ww.id.clone()))
+                                            }
+                                        })
+                                    }
+                                    if s.import_reject_error.len() > 0 {
+                                        v.text("import-reject-error", s.import_reject_error, error_st)
+                                    }
+                                    if s.import_reject_busy {
+                                        v.text("import-reject-busy", "Rejecting…", muted_st)
+                                    }
+                                    v.button("import-reject", "Reject import", Msg.RejectImport)
+                                } else {
+                                    let note = ""
+                                    if st == "duplicate" {
+                                        note = "Already in library — this file matches an existing asset."
+                                    } else if st == "failed" {
+                                        note = "Import failed — fix the file and upload again."
+                                    } else if st == "rejected" {
+                                        note = "Rejected — no work was created."
+                                    } else if st == "approved" {
+                                        note = "Approved — the work and asset are in the catalog."
+                                    } else {
+                                        note = "Read-only import state."
+                                    }
+                                    v.text("import-readonly-note", note, info_st)
+                                }
+                            }
+                        })
+                    })
+                } else {
+                    v.scroll("work-detail-scroll-${s.view_rev}", ui.Box { h: .Fill, gap: 10.0 }, |mut v| {
+                        v.col("work-detail-panel", ui.Box { style: panel_st, gap: 6.0 }, |mut v| {
+                            v.text("work-detail-heading", "Work details", heading_st)
+                            if s.work_detail_loading {
+                                v.text("work-detail-loading", "Loading work details…", muted_st)
+                            }
+                            if s.work_detail_error.len() > 0 {
+                                v.text("work-detail-error", s.work_detail_error, error_st)
+                            }
+                            let wd = s.work_detail.clone()
+                            if wd is .Some(w) {
+                                v.text("work-detail-title", w.title.clone(), strong_st)
+                                let al = "Authors: "
+                                al.push(authors_or_unknown(w.authors.clone()))
+                                v.text("work-detail-authors", al, muted_st)
+                                if w.subtitle.len() > 0 {
+                                    v.text("work-detail-subtitle", w.subtitle.clone(), muted_st)
+                                }
+                                if w.description.len() > 0 {
+                                    v.text("work-detail-description", w.description.clone(), muted_st)
+                                }
+                                let meta = "Work id: "
+                                meta.push(w.id.clone())
+                                meta.push(" · revision ")
+                                meta.push_u64(w.revision)
+                                v.text("work-detail-meta", meta, muted_st)
+                                if w.editions.len() == 0u64 {
+                                    v.text("work-detail-empty", "No editions or assets recorded.", muted_st)
+                                }
+                                let en = w.editions.len()
+                                for ei in 0..en {
+                                    let e = w.editions[ei].clone()
+                                    v.col("work-edition-${ei}", ui.Box { style: card_st, gap: 3.0 }, |mut v| {
+                                        let et = "Edition: "
+                                        et.push(e.title.clone())
+                                        et.push(" · ")
+                                        et.push(e.binding.clone())
+                                        if e.page_count > 0u64 {
+                                            et.push(" · pages ")
+                                            et.push_u64(e.page_count)
+                                        }
+                                        v.text("edition-title-${ei}", et, strong_st)
+                                        let cn = e.copies.len()
+                                        if cn == 0u64 {
+                                            v.text("edition-empty-${ei}", "No copies.", muted_st)
+                                        }
+                                        for ci in 0..cn {
+                                            let c = e.copies[ci].clone()
+                                            let cl = "Copy: "
+                                            cl.push(c.kind.clone())
+                                            cl.push(" · ")
+                                            cl.push(c.ownership_status.clone())
+                                            cl.push(" · condition ")
+                                            cl.push(c.condition.clone())
+                                            if c.location.len() > 0 {
+                                                cl.push(" · ")
+                                                cl.push(c.location.clone())
+                                            }
+                                            v.text("copy-line-${ei}-${ci}", cl, muted_st)
+                                            let an = c.assets.len()
+                                            if an == 0u64 {
+                                                v.text("copy-assets-empty-${ei}-${ci}", "No assets on this copy.", muted_st)
+                                            }
+                                            for ai in 0..an {
+                                                let a = c.assets[ai].clone()
+                                                v.col("asset-${ei}-${ci}-${ai}", ui.Box { style: panel_st, gap: 2.0 }, |mut v| {
+                                                    let l1 = "Asset "
+                                                    l1.push(a.id.clone())
+                                                    l1.push(" · ")
+                                                    l1.push(a.format.clone())
+                                                    l1.push(" · ")
+                                                    l1.push(a.media_type.clone())
+                                                    l1.push(" · ")
+                                                    l1.push_u64(a.byte_size)
+                                                    l1.push(" bytes · state ")
+                                                    l1.push(a.state.clone())
+                                                    v.text("asset-line-${ei}-${ci}-${ai}", l1, strong_st)
+                                                    let l2 = "File: "
+                                                    l2.push(a.original_filename.clone())
+                                                    l2.push(" · SHA-256: ")
+                                                    l2.push(a.sha256.clone())
+                                                    v.text("asset-file-${ei}-${ci}-${ai}", l2, muted_st)
+                                                    let l3 = "Coordinates: "
+                                                    l3.push(a.coord_space.clone())
+                                                    l3.push(" · total ")
+                                                    l3.push_u64(a.coord_total)
+                                                    l3.push(" units · ")
+                                                    l3.push(a.coord_version.clone())
+                                                    v.text("asset-coords-${ei}-${ci}-${ai}", l3, muted_st)
+                                                })
+                                            }
+                                        }
+                                    })
+                                }
+                            }
+                            v.button("work-detail-back", "Back to catalog", Msg.BackToCatalog)
+                        })
+                    })
+                }
             }
         }
     })
@@ -207,7 +642,7 @@ pub fn on(mut s: sanguine_web.model.Model, move msg: Msg, move cmds: ui.Cmds<Msg
             s.search_query = move value
         }
         Msg.SearchSubmit => s.search()
-        Msg.Refresh => s.refresh_works()
+        Msg.Refresh => s.refresh()
         Msg.AddTitle(value) => {
             s.new_title = move value
             s.add_error = ""
@@ -222,11 +657,49 @@ pub fn on(mut s: sanguine_web.model.Model, move msg: Msg, move cmds: ui.Cmds<Msg
         }
         Msg.SubmitAdd => s.submit_add()
         Msg.SignOut => s.sign_out()
+        Msg.GotoCatalog => s.enter_catalog()
+        Msg.GotoImports => s.enter_imports()
+        Msg.Upload => s.submit_upload()
+        Msg.SelectImport(id) => s.select_import(id)
+        Msg.EditTitle(value) => {
+            s.edit_title = move value
+            s.import_save_error = ""
+        }
+        Msg.EditAuthors(value) => {
+            s.edit_authors = move value
+            s.import_save_error = ""
+        }
+        Msg.EditLanguage(value) => {
+            s.edit_language = move value
+            s.import_save_error = ""
+        }
+        Msg.EditPublisher(value) => {
+            s.edit_publisher = move value
+            s.import_save_error = ""
+        }
+        Msg.SaveImport => s.save_import()
+        Msg.ApproveNew => s.approve_import("new", "")
+        Msg.ApproveExisting(id) => s.approve_import("existing", id)
+        Msg.RejectImport => s.reject_import()
+        Msg.LookupTitle(value) => {
+            s.lookup_title = move value
+            s.lookup_error = ""
+            s.lookup_notice = ""
+        }
+        Msg.LookupAuthor(value) => {
+            s.lookup_author = move value
+            s.lookup_error = ""
+            s.lookup_notice = ""
+        }
+        Msg.SubmitLookup => s.lookup_metadata()
+        Msg.UseCandidate(ix) => s.use_candidate(ix)
+        Msg.OpenWork(id) => s.open_work(id)
+        Msg.BackToCatalog => s.enter_catalog()
     }
     cmds
 }
 
-// ---- Wasm exports consumed by pkg/ui/web JS (window.js / host.js) ----
+// ---- Wasm exports consumed by pkg/ui/web (window.js / host.js) ----
 
 struct State {
     model: sanguine_web.model.Model
@@ -269,7 +742,7 @@ pub fn edit_surface(
 }
 
 /// Returns the next queued API request as JSON bytes, or 0 when none is pending.
-/// If `out` is too small, returns the needed byte length without consuming the request.
+/// If out is too small, returns the needed byte length without consuming the request.
 @export("api_poll")
 pub fn api_poll(handle: u64, mut out: [u8]) -> u32 {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }

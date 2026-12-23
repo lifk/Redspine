@@ -273,3 +273,12 @@ python3 packages/server/live_sync_test.py --binary /tmp/opencode/sanguine-server
 ```
 
 `live_ingest_test.py` covers chunked upload (3 chunks), wrong-offset conflict with `next_offset`, EPUB analysis (704 code points, 4 spine items, `epub_text_v1`, text-model hash, OPF title/language/identifier), author PATCH, approve new, catalog visibility, byte-exact asset download via cookie and Bearer with ETag, catalog sync, duplicate upload, second EPUB approved into an existing work (revision 2), PDF 1-page/2-page analysis with fixed_pages, reject/cancel flows, encrypted/corrupt/unsupported failure states, checksum mismatch, restart persistence, blob/temp-file checks and secret-free log. Details and limits: `docs/measurements/M3-ingest.md`.
+
+---
+
+## Reading APIs, work detail/delete, asset ranges (2026-12-23)
+
+- `GET /api/v1/works/{id}` returns `WorkDetail` (work + editions/copies/assets metadata) via `src/detail.blood`; `DELETE /api/v1/works/{id}` soft-deletes work/editions/copies/assets and appends a catalog delete event.
+- `GET /api/v1/works/{id}/reading`, `GET /api/v1/annotations`, `GET /api/v1/reading/overview` in `src/reading_api.blood` derive per-user progress/positions/annotations/overview from the replayed sync `Server` state (read-only).
+- `GET/HEAD /api/v1/assets/{id}/file` now supports ETag/If-None-Match→304, If-Range, single Range (start-end/start-/suffix) → 206 Content-Range, invalid → 416, HEAD Content-Length with empty body.
+- Verification: `live_ingest_test.py` **57/57**, `live_sync_test.py` **63/63** (including Range/HEAD/304, work detail, work reading view, annotations filters, reading overview, delete + catalog delete event). Details: `docs/measurements/M4-reader.md`.

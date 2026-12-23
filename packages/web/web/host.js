@@ -976,8 +976,97 @@ export async function start(opts = {}) {
 
   let apiInFlight = false
 
+  // Finishes one bridge request: unlocks the bridge, hands the response to Blood and
+  // triggers a step so any follow-up queued request is polled immediately.
+  function deliverApi(id, status, text) {
+    apiInFlight = false
+    if (tornDown || ui.dead) return
+    try { ui.apiDeliver(id, status, text) } catch (err) { failRuntime(err, serial === 0); return }
+    if (!tornDown && !ui.dead) send()
+  }
+
+  function uploadProblem(code, detail) {
+    return JSON.stringify({ code, detail })
+  }
+
+  // Upload bridge: Blood queues a request with method UPLOAD and its CSRF envelope; the host
+  // reads the browser File from #upload-file and runs the real create -> chunked PUTs ->
+  // complete sequence same-origin, then delivers the complete response back into wasm.
+  async function runUpload(id, req) {
+    const input = el('upload-file')
+    const file = input?.files?.[0] ?? null
+    if (!file) { deliverApi(id, 0, uploadProblem('no_file', 'Choose a book file first')); return }
+    if (!file.size) { deliverApi(id, 0, uploadProblem('empty_file', 'The selected file is empty')); return }
+    if (file.size > 33554432) { deliverApi(id, 0, uploadProblem('too_large', 'File is larger than 32 MiB')); return }
+    const csrfHeaders = {}
+    if (typeof req?.csrf === 'string' && req.csrf) csrfHeaders['X-CSRF-Token'] = req.csrf
+    try {
+      let res = await fetch('/api/v1/uploads', {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: { ...csrfHeaders, Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: file.name, byte_size: file.size }),
+      })
+      let text = await res.text()
+      if (res.status !== 201) { deliverApi(id, res.status, text); return }
+      let created = null
+      try { created = JSON.parse(text) } catch {}
+      const uploadId = created && typeof created.upload_id === 'string' ? created.upload_id : ''
+      if (!uploadId) { deliverApi(id, 201, uploadProblem('bad_response', 'Upload create response had no upload_id')); return }
+      let chunkSize = Number(created?.chunk_size) || 524288
+      if (!Number.isFinite(chunkSize) || chunkSize <= 0) chunkSize = 524288
+      if (chunkSize > 524288) chunkSize = 524288
+      const uploadPath = '/api/v1/uploads/' + encodeURIComponent(uploadId)
+      let offset = 0
+      while (offset < file.size) {
+        const end = Math.min(offset + chunkSize, file.size)
+        res = await fetch(uploadPath, {
+          method: 'PUT',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { ...csrfHeaders, Accept: 'application/json', 'Content-Range': `bytes ${offset}-${end - 1}/${file.size}` },
+          body: file.slice(offset, end),
+        })
+        text = await res.text()
+        if (res.status !== 200) {
+          try {
+            await fetch(uploadPath, {
+              method: 'DELETE',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              headers: { ...csrfHeaders, Accept: 'application/json' },
+            })
+          } catch {}
+          deliverApi(id, res.status, text)
+          return
+        }
+        let chunk = null
+        try { chunk = JSON.parse(text) } catch {}
+        const next = chunk && typeof chunk.next_offset === 'number' && Number.isFinite(chunk.next_offset)
+          ? chunk.next_offset : end
+        if (!(next > offset) || next > file.size) {
+          deliverApi(id, 0, uploadProblem('upload_stalled', 'Upload did not advance past offset ' + offset))
+          return
+        }
+        offset = next
+      }
+      res = await fetch(uploadPath + '/complete', {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: { ...csrfHeaders, Accept: 'application/json' },
+      })
+      text = await res.text()
+      deliverApi(id, res.status, text)
+    } catch (err) {
+      deliverApi(id, 0, uploadProblem('network_error', 'Upload failed: ' + (err?.message || String(err))))
+    }
+  }
+
   // Same-origin API bridge: poll a queued request from Blood, run fetch with the HttpOnly
-  // session cookie, then deliver the response body back to Blood and redraw.
+  // session cookie, then deliver the response body back to Blood and redraw. Requests with
+  // method UPLOAD are handled by the chunked upload bridge above.
   function pumpApi() {
     if (tornDown || ui.dead || apiInFlight) return
     let raw
@@ -996,6 +1085,7 @@ export async function start(opts = {}) {
       return
     }
     apiInFlight = true
+    if (method === 'UPLOAD') { runUpload(id, req); return }
     const headers = { Accept: 'application/json' }
     const csrf = typeof req?.csrf === 'string' ? req.csrf : ''
     if (csrf) headers['X-CSRF-Token'] = csrf
@@ -1011,12 +1101,7 @@ export async function start(opts = {}) {
     }).catch(err => ({
       status: 0,
       text: JSON.stringify({ code: 'network_error', detail: 'Network request failed: ' + (err?.message || String(err)) }),
-    })).then(({ status, text }) => {
-      apiInFlight = false
-      if (tornDown || ui.dead) return
-      try { ui.apiDeliver(id, status, text) } catch (err) { failRuntime(err, serial === 0); return }
-      if (!tornDown && !ui.dead) send()
-    })
+    })).then(({ status, text }) => deliverApi(id, status, text))
   }
 
   function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now()) {
@@ -1151,6 +1236,17 @@ export async function start(opts = {}) {
         return false
       }
     }, () => lastInputWasPointer)
+    const uploadFileInput = el('upload-file')
+    if (uploadFileInput) {
+      const syncUploadFileLabel = () => {
+        const node = el('upload-file-name')
+        if (!node) return
+        const selected = uploadFileInput.files && uploadFileInput.files[0]
+        node.textContent = selected ? `${selected.name} (${selected.size} bytes)` : 'No file selected'
+      }
+      listen(uploadFileInput, 'change', syncUploadFileLabel)
+      syncUploadFileLabel()
+    }
     setText('status', `Blood / Wasm / ${kind}`)
     setText('renderer', kind === 'WebGPU' ? 'WebGPU uses the shared WGSL shader' : 'Canvas 2D draws the shapes here')
     const onPointerUp = e => {

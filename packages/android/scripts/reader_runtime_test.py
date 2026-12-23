@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""End-to-end runtime verification for Sanguine Reader Android EPUB reader + progress sync.
+
+Starts the real Blood server on a temp SQLite DB, uploads fixtures/mini.epub through the real
+upload/import/approve pipeline, sets authors via PATCH, pairs the Android app, opens the book,
+reads/turns pages with controlled dwell, verifies server reading state and evidence, checks
+resume after relaunch, and exercises outbox persistence + retry after a temporary offline period.
+Evidence lands in packages/android/evidence/reader/ and screenshots in evidence/reader/shots/.
+"""
+import hashlib
+import http.cookies
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SDK = Path(os.environ.get("ANDROID_HOME", os.environ.get("ANDROID_SDK_ROOT", "/tmp/opencode/android-sdk")))
+ADB = Path(os.environ.get("ADB", str(SDK / "platform-tools" / "adb")))
+EMULATOR = SDK / "emulator" / "emulator"
+JAVA_HOME = SDK / "jdk" / "21"
+AVD = os.environ.get("AVD", "sanguine35x")
+SERVER_BIN = Path(os.environ.get("SANGUINE_SERVER", "/tmp/opencode/sanguine-server"))
+APK = ROOT / "artifacts" / "sanguine-android-debug.apk"
+MINI_EPUB = ROOT.parent.parent / "spikes" / "s1-s2-reader" / "fixtures" / "mini.epub"
+PKG = "dev.luis.sanguine.app"
+ACT = PKG + "/android.app.NativeActivity"
+FILES = "/data/user/0/dev.luis.sanguine.app/files"
+CONF = FILES + "/sanguine.conf"
+STATUS = FILES + "/status.txt"
+OUTBOX = FILES + "/outbox.txt"
+PORT = int(os.environ.get("READER_RUNTIME_PORT", "18091"))
+RUN_DIR = Path(os.environ.get("READER_RUNTIME_DIR", "/tmp/opencode/sanguine-android-reader-rt"))
+EVIDENCE = ROOT / "evidence" / "reader"
+SHOTS = EVIDENCE / "shots"
+
+# Tap coordinates for 1080x2400 @ 420dpi portrait.
+TAP_READ_FIRST = (540, 820)
+TAP_REFRESH = (284, 498)
+TAP_PREV = (284, 2305)
+TAP_NEXT = (794, 2305)
+TAP_LIBRARY = (124, 290)
+
+log_lines = []
+checks = []
+
+
+def log(msg=""):
+    print(msg, flush=True)
+    log_lines.append(msg)
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    (EVIDENCE / "reader-runtime-test.txt").write_text("\n".join(log_lines) + "\n")
+
+
+def check(name, cond, detail=""):
+    checks.append((name, bool(cond), detail))
+    mark = "PASS" if cond else "FAIL"
+    log(f"[{mark}] {name}" + (f" — {detail}" if detail else ""))
+    if not cond:
+        raise AssertionError(f"{name}: {detail}")
+
+
+def run(cmd, check_rc=True, input_bytes=None, timeout=120):
+    p = subprocess.run(cmd, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    out = p.stdout.decode("utf-8", "replace")
+    if check_rc and p.returncode != 0:
+        raise RuntimeError(f"command failed ({p.returncode}): {' '.join(map(str, cmd))}\n{out}")
+    return out
+
+
+def adb(*args, check_rc=True, input_bytes=None, timeout=120):
+    return run([str(ADB), *map(str, args)], check_rc=check_rc, input_bytes=input_bytes, timeout=timeout)
+
+
+def adb_shell(*args, check_rc=True, input_bytes=None, timeout=120):
+    return adb("shell", *args, check_rc=check_rc, input_bytes=input_bytes, timeout=timeout)
+
+
+def screenshot(name):
+    time.sleep(0.8)
+    data = subprocess.run([str(ADB), "exec-out", "screencap", "-p"], stdout=subprocess.PIPE, check=True).stdout
+    path = SHOTS / name
+    path.write_bytes(data)
+    w = int.from_bytes(data[16:20], "big")
+    h = int.from_bytes(data[20:24], "big")
+    log(f"screenshot {path.relative_to(ROOT)} ({w}x{h}, {len(data)} bytes)")
+    return w, h
+
+
+def parse_kv(text):
+    out = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.rstrip("\r")
+    return out
+
+
+def get_status():
+    txt = adb_shell("run-as", PKG, "cat", STATUS, check_rc=False)
+    if "state=" not in txt:
+        return None, txt
+    return parse_kv(txt), txt
+
+
+def wait_status(pred, desc, timeout=25.0):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        st, txt = get_status()
+        last = txt
+        if st is not None and pred(st):
+            return st, txt
+        time.sleep(0.25)
+    raise AssertionError(f"timed out waiting for {desc}; last status:\n{last}")
+
+
+def launch_app():
+    adb("logcat", "-c", check_rc=False)
+    out = adb_shell("am", "start", "-W", "-n", ACT, timeout=60)
+    m = re.search(r"TotalTime:\s*(\d+)", out)
+    time.sleep(1.0)
+    return int(m.group(1)) if m else -1, out
+
+
+def stop_app():
+    adb_shell("am", "force-stop", PKG, check_rc=False)
+    time.sleep(0.3)
+
+
+def pid_of():
+    out = adb_shell("pidof", PKG, check_rc=False).strip()
+    return out.split()[0] if out else ""
+
+
+def crash_log():
+    return adb("logcat", "-d", "-b", "crash", check_rc=False)
+
+
+def ensure_emulator():
+    serials = []
+    try:
+        out = adb("devices")
+        serials = [line.split("\t")[0] for line in out.splitlines()[1:] if "\tdevice" in line]
+    except Exception:
+        pass
+    if not serials:
+        log(f"starting headless emulator {AVD}…")
+        env = os.environ.copy()
+        env["ANDROID_HOME"] = str(SDK)
+        env["ANDROID_SDK_ROOT"] = str(SDK)
+        env["JAVA_HOME"] = str(JAVA_HOME)
+        env["PATH"] = f"{JAVA_HOME}/bin:{SDK}/cmdline-tools/latest/bin:{SDK}/emulator:{SDK}/platform-tools:{env.get('PATH','')}"
+        emu_log = open("/tmp/opencode/emulator-reader.log", "wb")
+        subprocess.Popen(
+            [str(EMULATOR), "-avd", AVD, "-no-window", "-no-audio", "-no-boot-anim",
+             "-no-snapshot", "-gpu", "swiftshader_indirect", "-memory", "3072", "-cores", "4"],
+            stdout=emu_log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+        adb("wait-for-device", timeout=180)
+    deadline = time.time() + 180
+    while time.time() < deadline:
+        if adb_shell("getprop", "sys.boot_completed", check_rc=False).strip() == "1":
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError("emulator did not finish booting")
+    abi = adb_shell("getprop", "ro.product.cpu.abilist").strip()
+    rel = adb_shell("getprop", "ro.build.version.release").strip()
+    size = adb_shell("wm", "size").strip()
+    log(f"emulator ready: Android {rel}; abilist={abi}; {size}")
+    check("emulator can run arm64-v8a", "arm64-v8a" in abi, abi)
+    check("emulator screen is 1080x2400", "1080x2400" in size, size)
+    adb_shell("settings", "put", "system", "accelerometer_rotation", "0", check_rc=False)
+    adb_shell("settings", "put", "system", "user_rotation", "0", check_rc=False)
+    time.sleep(1.5)
+
+
+def stop_emulator():
+    try:
+        out = adb("devices")
+        for line in out.splitlines()[1:]:
+            if "\tdevice" in line:
+                serial = line.split("\t")[0]
+                if serial.startswith("emulator-"):
+                    log(f"stopping emulator {serial}…")
+                    adb("-s", serial, "emu", "kill", check_rc=False, timeout=30)
+    except Exception as e:
+        log(f"emulator stop note: {e}")
+
+
+def start_server():
+    if RUN_DIR.exists():
+        shutil.rmtree(RUN_DIR)
+    RUN_DIR.mkdir(parents=True)
+    env = os.environ.copy()
+    env["SANGUINE_DB"] = str(RUN_DIR / "sanguine.db")
+    env["SANGUINE_WEB_DIR"] = str(RUN_DIR / "no-web-assets")
+    logf = open(RUN_DIR / "server.log", "wb")
+    proc = subprocess.Popen([str(SERVER_BIN), "--port", str(PORT)], stdout=logf, stderr=subprocess.STDOUT,
+                            env=env, start_new_session=True)
+    for _ in range(100):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/healthz", timeout=1) as r:
+                if r.status == 200:
+                    log(f"server ready on 127.0.0.1:{PORT} (pid {proc.pid}, db {RUN_DIR / 'sanguine.db'})")
+                    return proc
+        except Exception:
+            time.sleep(0.1)
+    raise RuntimeError("server did not become healthy")
+
+
+class Api:
+    def __init__(self, port):
+        self.base = f"http://127.0.0.1:{port}"
+        self.cookie = ""
+        self.csrf = ""
+
+    def req(self, method, path, body=None, bearer=None, raw=None, extra_headers=None):
+        data = raw if raw is not None else (None if body is None else json.dumps(body).encode())
+        h = {"Accept": "application/json"}
+        if raw is not None:
+            h["Content-Type"] = "application/octet-stream"
+        elif body is not None:
+            h["Content-Type"] = "application/json"
+        if extra_headers:
+            h.update(extra_headers)
+        if self.cookie:
+            h["Cookie"] = self.cookie
+        if self.csrf:
+            h["X-CSRF-Token"] = self.csrf
+        if bearer:
+            h["Authorization"] = "Bearer " + bearer
+        r = urllib.request.Request(self.base + path, data=data, headers=h, method=method)
+        try:
+            with urllib.request.urlopen(r, timeout=20) as resp:
+                return resp.status, resp.headers, resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read()
+
+    def login(self, username, password):
+        s, h, b = self.req("POST", "/api/v1/auth/web-login", {"username": username, "password": password})
+        if s != 200:
+            raise RuntimeError(f"login failed {s}: {b!r}")
+        c = http.cookies.SimpleCookie()
+        c.load(h.get("Set-Cookie"))
+        self.cookie = "sanguine_admin=" + c["sanguine_admin"].value
+        self.csrf = json.loads(b)["csrf_token"]
+
+    def pairing_code(self):
+        s, _, b = self.req("POST", "/api/v1/devices/pairing-codes", {})
+        if s != 200:
+            raise RuntimeError(f"pairing code failed {s}: {b!r}")
+        return json.loads(b)["code"]
+
+    def sync_status(self, token):
+        s, _, b = self.req("GET", "/api/v1/sync/status", bearer=token)
+        if s != 200:
+            raise RuntimeError(f"sync status failed {s}: {b!r}")
+        return json.loads(b)
+
+    def work_reading(self, token, work_id):
+        s, _, b = self.req("GET", f"/api/v1/works/{work_id}/reading", bearer=token)
+        if s != 200:
+            raise RuntimeError(f"reading failed {s}: {b!r}")
+        return json.loads(b)
+
+    def upload_epub(self, path):
+        data = Path(path).read_bytes()
+        sha = hashlib.sha256(data).hexdigest()
+        size = len(data)
+        s, _, b = self.req("POST", "/api/v1/uploads", {"filename": Path(path).name, "byte_size": size, "sha256": sha})
+        if s != 201:
+            raise RuntimeError(f"upload create failed {s}: {b!r}")
+        up = json.loads(b)
+        uid = up["upload_id"]
+        s, _, b = self.req("PUT", f"/api/v1/uploads/{uid}", raw=data,
+                           extra_headers={"Content-Range": f"bytes 0-{size - 1}/{size}"})
+        if s != 200:
+            raise RuntimeError(f"upload chunk failed {s}: {b!r}")
+        s, _, b = self.req("POST", f"/api/v1/uploads/{uid}/complete", None)
+        if s != 201:
+            raise RuntimeError(f"upload complete failed {s}: {b!r}")
+        comp = json.loads(b)
+        sid = comp["staged_import_id"]
+        log(f"uploaded mini.epub ({size} bytes sha256 {sha[:12]}…) -> import {sid} state={comp.get('state')}")
+        s, _, b = self.req("PATCH", f"/api/v1/imports/{sid}", {"authors": ["Ursula K. Le Guin"]})
+        if s != 200:
+            raise RuntimeError(f"import patch failed {s}: {b!r}")
+        s, _, b = self.req("POST", f"/api/v1/imports/{sid}/approve", {"mode": "new"})
+        if s != 200:
+            raise RuntimeError(f"import approve failed {s}: {b!r}")
+        appr = json.loads(b)
+        log(f"approved import -> work {appr['work_id']} asset {appr['asset_id']}")
+        return appr, sha
+
+
+def wait_server(pred, desc, timeout=15.0):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            last = pred()
+            if last is not None:
+                return last
+        except Exception as e:
+            last = str(e)
+        time.sleep(0.25)
+    raise AssertionError(f"timed out waiting for server {desc}; last={last}")
+
+
+def main():
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    if SHOTS.exists():
+        shutil.rmtree(SHOTS)
+    SHOTS.mkdir(parents=True)
+    (EVIDENCE / "reader-runtime-test.txt").write_text("")
+    log(f"Sanguine Reader Android READING runtime test — {time.strftime('%Y-%m-%d %H:%M:%S %z')}")
+    log(f"APK: {APK} ({APK.stat().st_size} bytes, sha256 {hashlib.sha256(APK.read_bytes()).hexdigest()})")
+    check("APK exists", APK.exists(), str(APK))
+    check("server binary exists", SERVER_BIN.exists(), str(SERVER_BIN))
+    check("mini.epub fixture exists", MINI_EPUB.exists(), str(MINI_EPUB))
+
+    server = None
+    try:
+        ensure_emulator()
+        server = start_server()
+        db_path = RUN_DIR / "sanguine.db"
+        api = Api(PORT)
+
+        s, _, b = api.req("POST", "/api/v1/setup", {"username": "owner", "password": "correct-horse-battery",
+                                                     "server_name": "Android Reader Test Library", "library_name": "Reader Test"})
+        check("server setup creates owner (201)", s == 201, f"status={s}")
+        api.login("owner", "correct-horse-battery")
+        appr, epub_sha = api.upload_epub(MINI_EPUB)
+        work_id = appr["work_id"]
+        asset_id = appr["asset_id"]
+
+        # Pairing code for the app.
+        code = api.pairing_code()
+        log(f"pairing code created: {code}")
+
+        out = adb("install", "-r", str(APK), timeout=120)
+        check("adb install succeeds", "Success" in out, out.strip().splitlines()[-1])
+        adb_shell("pm", "clear", PKG, check_rc=False)
+        adb_shell("run-as", PKG, "mkdir", "-p", FILES)
+        adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}")
+        conf_text = f"server_url=http://127.0.0.1:{PORT}\npair_code={code}\ndevice_name=Android Reader\ntoken=\ndevice_id=\n"
+        adb_shell(f"run-as {PKG} sh -c 'cat > {CONF}'", input_bytes=conf_text.encode())
+        log("wrote files/sanguine.conf with server_url + pair_code (no token); adb reverse active")
+        stop_app()
+        launch_app()
+        st, status_txt = wait_status(
+            lambda x: x.get("state") == "paired" and x.get("screen") == "catalog" and x.get("books") == "1"
+            and x.get("sync_valid") == "1" and x.get("loading") == "0" and "The Quiet River" in x.get("titles", ""),
+            "paired catalog with The Quiet River")
+        (EVIDENCE / "status-after-pair.txt").write_text(status_txt)
+        cfg_txt = adb_shell("run-as", PKG, "cat", CONF)
+        cfg = parse_kv(cfg_txt)
+        token = cfg.get("token", "")
+        device_id = cfg.get("device_id", "")
+        check("app paired and saved token/device_id", token.startswith("sng_") and len(token) == 68 and len(device_id) > 0,
+              f"token_len={len(token)} device={device_id[:13]}…")
+        check("catalog shows uploaded work The Quiet River", "The Quiet River" in st["titles"], st["titles"])
+        check("status.txt never contains token", token not in status_txt)
+        screenshot("01-catalog-quiet-river.png")
+
+        # --- Open book -> download/paginate -> reader screen -------------------
+        # The only book card is first; its Read button center from the rendered catalog layout.
+        tap_until_done = False
+        for _ in range(4):
+            adb_shell("input", "tap", *TAP_READ_FIRST)
+            try:
+                st, status_txt = wait_status(
+                    lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
+                    and x.get("reader_page_count", "0") != "0" and x.get("loading") == "0",
+                    "reader screen with pages", timeout=8.0)
+                tap_until_done = True
+                break
+            except AssertionError:
+                pass
+        check("tapping Read opens the EPUB reader", tap_until_done)
+        (EVIDENCE / "status-reader-open.txt").write_text(status_txt)
+        log("--- files/status.txt on reader open ---\n" + status_txt.strip())
+        check("reader loaded correct work/asset", st["reader_work_id"] == work_id and st["reader_asset_id"] == asset_id)
+        check("reader paginated mini.epub into 4 pages", st["reader_page_count"] == "4", st["reader_page_count"])
+        check("reader starts on page 1 of 4", st["reader_page"] == "1" and st["reader_range_start"] == "0" and st["reader_range_end"] == "302",
+              f"page={st['reader_page']} range={st['reader_range_start']}..{st['reader_range_end']}")
+        check("reader status exposes excerpt and progress", len(st["reader_excerpt"]) > 0 and st["reader_progression"] == "0",
+              f"excerpt={st['reader_excerpt']!r}")
+        check("status still never contains token", token not in status_txt)
+        cached = adb_shell("run-as", PKG, "ls", "-l", FILES + "/books", check_rc=False)
+        check("EPUB cached app-privately under files/books/<asset>.epub", f"{asset_id}.epub" in cached, cached.strip())
+        w, h = screenshot("02-reader-page1.png")
+        check("reader screenshot portrait 1080x2400", (w, h) == (1080, 2400), f"{w}x{h}")
+
+        # Initial open sync: position page 1 offset 0.
+        def initial_pos():
+            rd = api.work_reading(token, work_id)
+            a = [x for x in rd["assets"] if x["asset_id"] == asset_id][0]
+            if len(a["positions"]) >= 1 and a["contiguous_frontier_end"] == 0:
+                return rd
+            return None
+        rd0 = wait_server(initial_pos, "initial position.open sync")
+        (EVIDENCE / "reading-after-open.json").write_text(json.dumps(rd0, indent=2))
+        a0 = [x for x in rd0["assets"] if x["asset_id"] == asset_id][0]
+        p0 = sorted(a0["positions"], key=lambda p: p["seq"])[-1]
+        check("initial position synced as page 1 global_offset 0 (open/jump)",
+              p0["page"] == 1 and p0["global_offset"] == 0 and p0["kind"] == "epub_flow" and p0["reason"] in ("open", "jump"),
+              f"reason={p0['reason']} seq={p0['seq']}")
+        check("no evidence claimed before any dwell", a0["covered_units"] == 0 and len(a0["ranges"]) == 0,
+              f"covered={a0['covered_units']}")
+        page1_range = {"start": int(st["reader_range_start"]), "end": int(st["reader_range_end"])}
+        sync_before = api.sync_status(token)["personal_seq"]
+
+        # --- Dwell >= 2s, tap Next -> evidence for page 1 + position page 2 ---
+        time.sleep(2.5)
+        t_next_tap = time.time()
+        adb_shell("input", "tap", *TAP_NEXT)
+        st, status_txt = wait_status(
+            lambda x: x.get("reader_page") == "2" and x.get("loading") == "0" and x.get("reader_page_count") == "4",
+            "reader next page")
+        (EVIDENCE / "status-reader-page2.txt").write_text(status_txt)
+        log("--- files/status.txt after Next (dwell >=2s) ---\n" + status_txt.strip())
+        check("Next advances to page 2 range 302..537",
+              st["reader_page"] == "2" and st["reader_range_start"] == "302" and st["reader_range_end"] == "537" and st["reader_resumed"] == "0",
+              f"page={st['reader_page']} range={st['reader_range_start']}..{st['reader_range_end']}")
+        screenshot("03-reader-page2.png")
+
+        def after_next():
+            rd = api.work_reading(token, work_id)
+            a = [x for x in rd["assets"] if x["asset_id"] == asset_id][0]
+            if a["covered_units"] == 302 and a["ranges"] == [page1_range]:
+                return rd
+            return None
+        rd1 = wait_server(after_next, "evidence for page 1 and position page 2")
+        (EVIDENCE / "reading-after-next.json").write_text(json.dumps(rd1, indent=2))
+        a1 = [x for x in rd1["assets"] if x["asset_id"] == asset_id][0]
+        check("server evidence ranges match page 1 canonical range", a1["ranges"] == [page1_range],
+              f"ranges={a1['ranges']} expected=[{page1_range}]")
+        check("server covered_units == 302 after 2s dwell on page 1", a1["covered_units"] == 302,
+              f"covered={a1['covered_units']}")
+        check("server contiguous frontier == 302", a1["contiguous_frontier_end"] == 302)
+        p1 = sorted(a1["positions"], key=lambda p: p["seq"])[-1]
+        check("server position advanced to page 2 with locator global_offset/progression",
+              p1["page"] == 2 and p1["global_offset"] == 302 and p1["kind"] == "epub_flow"
+              and p1["progression_milli"] == 302 * 1000 // 704 and p1["reason"] == "page_turn",
+              f"page={p1['page']} offset={p1['global_offset']} prog={p1['progression_milli']} reason={p1['reason']}")
+        sync_after_next = api.sync_status(token)
+        (EVIDENCE / "sync-status-after-next.json").write_text(json.dumps(sync_after_next, indent=2))
+        check("server personal_seq increased after page turn sync", sync_after_next["personal_seq"] > sync_before,
+              f"{sync_before} -> {sync_after_next['personal_seq']}")
+        log(f"server reading after Next: covered={a1['covered_units']} ranges={a1['ranges']} positions={[(p['page'], p['global_offset'], p['seq']) for p in sorted(a1['positions'], key=lambda p: p['seq'])]}")
+
+        # --- Prev after a short dwell (<2s): position only, no extra evidence ---
+        dwell_since_page2 = time.time() - t_next_tap
+        log(f"elapsed since Next tap before Prev: {dwell_since_page2:.2f}s")
+        seq_before_prev = sync_after_next["personal_seq"]
+        adb_shell("input", "tap", *TAP_PREV)
+        st, status_txt = wait_status(
+            lambda x: x.get("reader_page") == "1" and x.get("loading") == "0",
+            "reader back to page 1")
+        screenshot("04-reader-page1-after-prev.png")
+
+        def after_prev():
+            rd = api.work_reading(token, work_id)
+            a = [x for x in rd["assets"] if x["asset_id"] == asset_id][0]
+            latest = sorted(a["positions"], key=lambda p: p["seq"])[-1]
+            if latest["page"] == 1 and api.sync_status(token)["personal_seq"] > seq_before_prev:
+                return rd
+            return None
+        rd2 = wait_server(after_prev, "position sync after Prev")
+        (EVIDENCE / "reading-after-prev.json").write_text(json.dumps(rd2, indent=2))
+        a2 = [x for x in rd2["assets"] if x["asset_id"] == asset_id][0]
+        p2 = sorted(a2["positions"], key=lambda p: p["seq"])[-1]
+        check("Prev syncs new position page 1 (short dwell)", p2["page"] == 1 and p2["global_offset"] == 0 and p2["reason"] == "page_turn",
+              f"page={p2['page']} offset={p2['global_offset']} reason={p2['reason']} seq={p2['seq']}")
+        check("short dwell adds NO evidence range/covered units",
+              a2["covered_units"] == a1["covered_units"] and a2["ranges"] == a1["ranges"]
+              and not any(r["start"] == 302 for r in a2["ranges"]),
+              f"covered={a2['covered_units']} ranges={a2['ranges']}")
+        check("Prev position increased position seq / personal_seq", p2["seq"] > p1["seq"]
+              and api.sync_status(token)["personal_seq"] > seq_before_prev,
+              f"pos_seq={p1['seq']}->{p2['seq']} personal={seq_before_prev}->{api.sync_status(token)['personal_seq']}")
+
+        # --- Jump back to page 2 without 2s dwell, Back, relaunch and resume page 2 ---
+        adb_shell("input", "tap", *TAP_NEXT)
+        st, status_txt = wait_status(lambda x: x.get("reader_page") == "2" and x.get("loading") == "0",
+                                     "page 2 again before Back")
+        # Wait for position page 2 sync, but return must happen before 2s dwell on page 2.
+        def pos_page2_again():
+            rd = api.work_reading(token, work_id)
+            a = [x for x in rd["assets"] if x["asset_id"] == asset_id][0]
+            latest = sorted(a["positions"], key=lambda p: p["seq"])[-1]
+            if latest["page"] == 2 and latest["global_offset"] == 302 and latest["seq"] > p2["seq"]:
+                return rd
+            return None
+        wait_server(pos_page2_again, "position page 2 before leaving reader", timeout=5.0)
+        adb_shell("input", "tap", *TAP_LIBRARY)
+        st, status_txt = wait_status(lambda x: x.get("screen") == "catalog" and x.get("loading") == "0",
+                                     "Back to library")
+        (EVIDENCE / "status-back-library.txt").write_text(status_txt)
+        check("Library button returns to catalog", st["screen"] == "catalog" and st["books"] == "1")
+        screenshot("05-catalog-after-back.png")
+
+        stop_app()
+        ms, _ = launch_app()
+        st, status_txt = wait_status(
+            lambda x: x.get("state") == "paired" and x.get("screen") == "catalog" and x.get("books") == "1"
+            and x.get("loading") == "0" and x.get("sync_valid") == "1",
+            "relaunch catalog")
+        log(f"relaunch catalog loaded in {ms} ms")
+        for _ in range(4):
+            adb_shell("input", "tap", *TAP_READ_FIRST)
+            try:
+                st, status_txt = wait_status(
+                    lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
+                    and x.get("loading") == "0" and x.get("reader_page") == "2",
+                    "resumed reader page 2", timeout=8.0)
+                break
+            except AssertionError:
+                pass
+        check("reopen resumes at server-saved page 2 offset 302",
+              st["screen"] == "reader" and st["reader_page"] == "2" and st["reader_resumed"] == "1"
+              and st["reader_range_start"] == "302" and st["reader_range_end"] == "537",
+              f"page={st.get('reader_page')} resumed={st.get('reader_resumed')} range={st.get('reader_range_start')}..{st.get('reader_range_end')}")
+        (EVIDENCE / "status-reader-resumed.txt").write_text(status_txt)
+        log("--- files/status.txt after relaunch + reopen (resume) ---\n" + status_txt.strip())
+        screenshot("06-reader-resumed-page2.png")
+        # Wait for the resume jump position to sync.
+        def resumed_pos():
+            rd = api.work_reading(token, work_id)
+            a = [x for x in rd["assets"] if x["asset_id"] == asset_id][0]
+            latest = sorted(a["positions"], key=lambda p: p["seq"])[-1]
+            if latest["page"] == 2 and latest["reason"] == "jump":
+                return rd
+            return None
+        rd3 = wait_server(resumed_pos, "resume jump position")
+        (EVIDENCE / "reading-after-resume.json").write_text(json.dumps(rd3, indent=2))
+        a3 = [x for x in rd3["assets"] if x["asset_id"] == asset_id][0]
+        p3 = sorted(a3["positions"], key=lambda p: p["seq"])[-1]
+        check("resume emits position.update reason jump at saved page 2",
+              p3["page"] == 2 and p3["global_offset"] == 302 and p3["reason"] == "jump",
+              f"page={p3['page']} offset={p3['global_offset']} reason={p3['reason']}")
+
+        # --- Offline outbox persistence and retry on Refresh -------------------
+        time.sleep(2.4)  # dwell >=2s on resumed page 2
+        adb("reverse", "--remove", f"tcp:{PORT}", check_rc=False)
+        log("removed adb reverse to simulate offline reader")
+        adb_shell("input", "tap", *TAP_NEXT)
+        st, status_txt = wait_status(
+            lambda x: x.get("reader_page") == "3" and x.get("outbox", "0") != "0" and x.get("sync_offline") == "1",
+            "offline page turn queues outbox", timeout=15.0)
+        (EVIDENCE / "status-offline-outbox.txt").write_text(status_txt)
+        log("--- files/status.txt while offline after Next ---\n" + status_txt.strip())
+        check("offline page turn keeps reader responsive and queues ops",
+              st["screen"] == "reader" and st["reader_page"] == "3" and int(st["outbox"]) >= 2
+              and st["sync_offline"] == "1" and len(st["sync_error"]) > 0,
+              f"outbox={st['outbox']} sync_error={st['sync_error']}")
+        outbox_disk = adb_shell("run-as", PKG, "cat", OUTBOX, check_rc=False)
+        check("outbox persisted to app-private files/outbox.txt",
+              len(outbox_disk.strip().splitlines()) == int(st["outbox"]) and "read.evidence" in outbox_disk,
+              f"lines={len(outbox_disk.strip().splitlines())}")
+        screenshot("07-reader-offline-page3.png")
+        # Back to library (short dwell), restore network, Refresh retries outbox.
+        adb_shell("input", "tap", *TAP_LIBRARY)
+        st, status_txt = wait_status(lambda x: x.get("screen") == "catalog" and x.get("loading") == "0",
+                                     "catalog while still offline")
+        check("offline outbox survives leaving reader", int(st["outbox"]) >= 2 and st["sync_offline"] == "1")
+        adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}")
+        log("restored adb reverse; tapping Refresh to retry outbox + catalog")
+        for _ in range(4):
+            adb_shell("input", "tap", *TAP_REFRESH)
+            try:
+                st, status_txt = wait_status(
+                    lambda x: x.get("screen") == "catalog" and x.get("outbox") == "0"
+                    and x.get("loading") == "0" and x.get("sync_valid") == "1" and x.get("sync_offline") == "0",
+                    "Refresh flushes outbox", timeout=10.0)
+                break
+            except AssertionError:
+                pass
+        (EVIDENCE / "status-after-offline-retry.txt").write_text(status_txt)
+        log("--- files/status.txt after reconnect + Refresh ---\n" + status_txt.strip())
+        check("Refresh retries and clears pending outbox", st["outbox"] == "0" and st["sync_offline"] == "0",
+              f"outbox={st['outbox']} sync_error={st['sync_error']}")
+        retry_status = api.sync_status(token)
+        (EVIDENCE / "sync-status-final.json").write_text(json.dumps(retry_status, indent=2))
+
+        def final_reading():
+            rd = api.work_reading(token, work_id)
+            a = [x for x in rd["assets"] if x["asset_id"] == asset_id][0]
+            if a["covered_units"] == 537 and a["ranges"] == [{"start": 0, "end": 537}]:
+                return rd
+            return None
+        rd4 = wait_server(final_reading, "offline evidence flushed after retry")
+        (EVIDENCE / "reading-final.json").write_text(json.dumps(rd4, indent=2))
+        a4 = [x for x in rd4["assets"] if x["asset_id"] == asset_id][0]
+        check("retried evidence covers page 1+2 [0,537) with 537 units", a4["covered_units"] == 537 and a4["ranges"] == [{"start": 0, "end": 537}],
+              f"covered={a4['covered_units']} ranges={a4['ranges']}")
+        latest4 = sorted(a4["positions"], key=lambda p: p["seq"])[-1]
+        check("offline page 3 position flushed after retry", latest4["page"] == 3 and latest4["global_offset"] == 537,
+              f"latest page={latest4['page']} offset={latest4['global_offset']} seq={latest4['seq']}")
+        log(f"final server reading: covered={a4['covered_units']} ranges={a4['ranges']} frontier={a4['contiguous_frontier_end']} positions={[(p['page'], p['global_offset'], p['reason'], p['seq']) for p in sorted(a4['positions'], key=lambda p: p['seq'])]}")
+
+        # --- Crash / log / token / DB checks ----------------------------------
+        crash = crash_log()
+        (EVIDENCE / "crash.log").write_text(crash)
+        check("logcat crash buffer empty", crash.strip() == "", crash.strip()[:200])
+        pid = pid_of()
+        check("app process alive at end", pid != "")
+        adb_out = adb("logcat", "-d", "--pid=" + pid, check_rc=False) if pid else ""
+        filtered = "\n".join(line for line in adb_out.splitlines() if "MESA" not in line)
+        (EVIDENCE / "app-logcat.txt").write_text(filtered)
+        check("app logcat has no FATAL/AndroidRuntime crash",
+              "FATAL EXCEPTION" not in adb_out and "AndroidRuntime" not in adb_out)
+        check("no token in app logcat", token not in adb_out)
+        check("no token in status.txt at end", token not in status_txt)
+        all_reading_txt = "".join(p.read_text() for p in EVIDENCE.glob("*.txt"))
+        check("no token in any evidence text file", token not in all_reading_txt)
+        # DB: two devices (one from auto-pair; relaunch reused token), only token hash stored.
+        import sqlite3
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        rows = con.execute("select id, token_hash from devices").fetchall()
+        con.close()
+        check("relaunch reused device token (no duplicate device row)", len(rows) == 1 and rows[0][0] == device_id,
+              f"rows={len(rows)}")
+        check("server stores token hash only", rows and rows[0][1] == hashlib.sha256(token.encode()).hexdigest() and rows[0][1] != token)
+        server_log = (RUN_DIR / "server.log").read_text(errors="replace")
+        (EVIDENCE / "server.log").write_text(server_log)
+        check("server log contains no bearer token", token not in server_log)
+
+        passed = sum(1 for _, ok, _ in checks if ok)
+        log("")
+        log(f"SUMMARY: {passed}/{len(checks)} checks passed, {len(checks) - passed} failed")
+        log("Evidence: evidence/reader/reader-runtime-test.txt, evidence/reader/shots/*.png, evidence/reader/*.txt/json")
+        return 0
+    except Exception as e:
+        log(f"ERROR: {e}")
+        try:
+            crash = crash_log()
+            (EVIDENCE / "crash.log").write_text(crash)
+            pid = pid_of()
+            if pid:
+                (EVIDENCE / "app-logcat.txt").write_text(adb("logcat", "-d", "--pid=" + pid, check_rc=False))
+        except Exception:
+            pass
+        log(f"SUMMARY: FAILED ({len(checks)} checks attempted)")
+        return 1
+    finally:
+        if server is not None:
+            try:
+                server.terminate()
+                server.wait(timeout=5)
+            except Exception:
+                try:
+                    server.kill()
+                except Exception:
+                    pass
+        stop_emulator()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

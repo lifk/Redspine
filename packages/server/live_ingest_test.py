@@ -123,6 +123,23 @@ def main():
         check("asset file download matches uploaded bytes", st == 200 and raw == epub and "epub+zip" in hd.get("content-type", "") and hd.get("etag") == f'"{sha_epub}"', f"status={st} len={len(raw)}")
         st, _, raw2, _, _ = req(p, "GET", f"/api/v1/assets/{asset_id}/file", headers=bearer)
         check("asset file download via bearer", st == 200 and raw2 == epub, f"status={st}")
+        st, hdh, rawh, _, _ = req(p, "HEAD", f"/api/v1/assets/{asset_id}/file", headers=cookie_h)
+        check("asset HEAD has length/etag/accept-ranges, no body", st == 200 and rawh == b"" and hdh.get("content-length") == str(len(epub)) and hdh.get("accept-ranges") == "bytes" and hdh.get("etag") == f'"{sha_epub}"', f"status={st} hd={hdh}")
+        h = dict(cookie_h); h["Range"] = "bytes=0-99"
+        st, hdr, rawr, _, _ = req(p, "GET", f"/api/v1/assets/{asset_id}/file", headers=h)
+        check("asset Range 0-99 -> 206 partial", st == 206 and rawr == epub[:100] and hdr.get("content-range") == f"bytes 0-99/{len(epub)}" and hdr.get("content-length") == "100", f"status={st} hd={hdr}")
+        h = dict(cookie_h); h["Range"] = "bytes=-10"
+        st, hdr, rawr, _, _ = req(p, "GET", f"/api/v1/assets/{asset_id}/file", headers=h)
+        check("asset suffix Range -10 -> 206", st == 206 and rawr == epub[-10:] and hdr.get("content-range", "").endswith(f"-{len(epub)-1}/{len(epub)}"), f"status={st}")
+        h = dict(cookie_h); h["Range"] = "bytes=99999-"
+        st, hdr, _, _, _ = req(p, "GET", f"/api/v1/assets/{asset_id}/file", headers=h)
+        check("asset out-of-range -> 416", st == 416 and hdr.get("content-range") == f"bytes */{len(epub)}", f"status={st} hdr={hdr}")
+        h = dict(cookie_h); h["If-None-Match"] = f'"{sha_epub}"'
+        st, _, raw304, _, _ = req(p, "GET", f"/api/v1/assets/{asset_id}/file", headers=h)
+        check("asset If-None-Match -> 304", st == 304 and raw304 == b"", f"status={st}")
+        st, _, _, text, wd = req(p, "GET", f"/api/v1/works/{work_id}", headers=cookie_h)
+        a0 = wd.get("editions", [{}])[0].get("copies", [{}])[0].get("assets", [{}])[0] if isinstance(wd, dict) else {}
+        check("work detail includes edition/copy/asset metadata", st == 200 and wd.get("title") == "The Quiet River" and wd.get("authors") == ["Ursula K. Le Guin"] and a0.get("id") == asset_id and a0.get("coord_total") == 704 and a0.get("coord_version") == "epub_text_v1", f"status={st} {text[:200]}")
         st, _, _, _, cat = req(p, "GET", "/api/v1/sync/catalog?after=0", headers=bearer)
         check("catalog sync has approved work", st == 200 and any(c["id"] == work_id and c["data"]["title"] == "The Quiet River" for c in cat.get("changes", [])), str(cat)[:240])
         # duplicate upload via expected sha (existing_asset) then complete duplicate
@@ -211,6 +228,15 @@ def main():
         blob_file = os.path.join(blobdir, "sha256", sha_epub[:2], sha_epub[2:4], sha_epub)
         uploads_left = os.listdir(os.path.join(blobdir, "uploads")) if os.path.isdir(os.path.join(blobdir, "uploads")) else []
         check("content-addressed blob exists; upload temp files cleaned", os.path.isfile(blob_file) and len(uploads_left) == 0, f"blob={os.path.isfile(blob_file)} uploads_left={uploads_left}")
+        # soft delete work -> hidden, asset 404, catalog delete event
+        st, _, _, _, _ = req(p, "DELETE", f"/api/v1/works/{work_id}", headers=web)
+        check("delete work -> 204", st == 204, f"status={st}")
+        st, _, _, _, _ = req(p, "GET", f"/api/v1/works/{work_id}", headers=cookie_h)
+        check("deleted work detail -> 404", st == 404, f"status={st}")
+        st, _, _, _, _ = req(p, "GET", f"/api/v1/assets/{asset_id}/file", headers=bearer)
+        check("deleted work asset file -> 404", st == 404, f"status={st}")
+        st, _, _, _, catd = req(p, "GET", "/api/v1/sync/catalog?after=0&limit=500", headers=bearer)
+        check("catalog sync emits delete for deleted work", st == 200 and any(c["id"] == work_id and c["op"] == "delete" and c["data"] is None for c in catd.get("changes", [])), str(catd)[:200])
         log = open(db + ".log", "rb").read().decode("utf-8", "replace")
         check("server log has no secrets", "sanguine-pass-123" not in log and tok not in log)
     finally:

@@ -10,12 +10,15 @@ pub const DEFAULT_DEVICE_NAME: str = "Android Reader"
 pub const FILES_DIR: str = "/data/user/0/dev.luis.sanguine.app/files"
 pub const CONFIG_PATH: str = "/data/user/0/dev.luis.sanguine.app/files/sanguine.conf"
 pub const STATUS_PATH: str = "/data/user/0/dev.luis.sanguine.app/files/status.txt"
+pub const OUTBOX_PATH: str = "/data/user/0/dev.luis.sanguine.app/files/outbox.txt"
+pub const BOOKS_DIR: str = "/data/user/0/dev.luis.sanguine.app/files/books"
 pub const TAGLINE: str = "Blood Android · paired library"
 
 @derive(std.Eq, Copy)
 pub enum Screen {
     Pairing
     Catalog
+    Reader
 }
 
 /// Messages raised by the view plus network results applied by the ABI layer.
@@ -34,6 +37,14 @@ pub enum Msg {
     AuthLost(str)
     StatusLoaded(SyncStatus)
     StatusFailed(str)
+    OpenBook(str)
+    BackToCatalog
+    NextPage
+    PrevPage
+    ReaderLoaded(sanguine_android_core.reader.ReaderBook, u64, bool, u64)
+    ReaderFailed(str)
+    SyncPushed(PushResponse)
+    SyncFailed(str)
     Idle
 }
 
@@ -96,6 +107,120 @@ pub struct ProblemDetail {
     pub detail: str
 }
 
+// --- Work detail / reading / sync push response DTOs -----------------------
+
+@derive(std.Json)
+pub struct AssetDetail {
+    pub id: str
+    pub sha256: str
+    pub byte_size: u64
+    pub format: str
+    pub media_type: str
+    pub original_filename: str
+    pub state: str
+    pub coord_space: Option<str>
+    pub coord_total: Option<u64>
+    pub coord_version: Option<str>
+}
+
+@derive(std.Json)
+pub struct CopyDetail {
+    pub id: str
+    pub kind: str
+    pub ownership_status: str
+    pub condition: str
+    pub location: Option<str>
+    pub assets: Vec<AssetDetail>
+}
+
+@derive(std.Json)
+pub struct EditionDetail {
+    pub id: str
+    pub title: str
+    pub binding: str
+    pub page_count: Option<u64>
+    pub copies: Vec<CopyDetail>
+}
+
+@derive(std.Json)
+pub struct WorkDetail {
+    pub id: str
+    pub title: str
+    pub authors: Vec<str>
+    pub subtitle: Option<str>
+    pub description: Option<str>
+    pub revision: u64
+    pub editions: Vec<EditionDetail>
+}
+
+@derive(std.Json)
+pub struct ReadingRange {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(std.Json)
+pub struct ReadingPositionView {
+    pub device_id: str
+    pub kind: str
+    pub page: u64
+    pub global_offset: u64
+    pub progression_milli: u64
+    pub reason: str
+    pub seq: u64
+}
+
+@derive(std.Json)
+pub struct ReadingAssetView {
+    pub asset_id: str
+    pub coord_total: u64
+    pub coord_version: str
+    pub covered_units: u64
+    pub ranges: Vec<ReadingRange>
+    pub contiguous_frontier_end: u64
+    pub furthest_read_end: u64
+    pub max_visited_end: u64
+    pub suggested_finish: bool
+    pub positions: Vec<ReadingPositionView>
+}
+
+@derive(std.Json)
+pub struct ReadingView {
+    pub work_id: str
+    pub assets: Vec<ReadingAssetView>
+}
+
+@derive(std.Json)
+pub struct PushAccepted {
+    pub op_id: str
+}
+
+@derive(std.Json)
+pub struct PushRejected {
+    pub op_id: str
+    pub code: str
+    pub retryable: bool
+}
+
+@derive(std.Json)
+pub struct PushConflict {
+    pub op_id: str
+    pub annotation_id: str
+    pub conflict_of: str
+}
+
+@derive(std.Json)
+pub struct PushResponse {
+    pub accepted: Vec<PushAccepted>
+    pub duplicates: Vec<PushAccepted>
+    pub rejected: Vec<PushRejected>
+    pub conflict_copies: Vec<PushConflict>
+    pub server_seq: u64
+    pub server_hlc: str
+    pub server_time: str
+    pub log_epoch: str
+}
+
 /// App model. Everything is owned (str/Vec/scalars), so it fits std.Storable and the
 /// host instance-state snapshot (which deliberately excludes the bearer token).
 pub struct AppState {
@@ -121,6 +246,41 @@ pub struct AppState {
     pub want_status: bool = false
     pub want_forget: bool = false
     pub bootstrapped: bool = false
+    // --- Reader state -------------------------------------------------------
+    pub reader_loading: bool = false
+    pub reader_loaded: bool = false
+    pub reader_error: str = ""
+    pub reader_work_id: str = ""
+    pub reader_asset_id: str = ""
+    pub reader_title: str = ""
+    pub reader_authors: str = ""
+    pub reader_total: u64 = 0u64
+    pub reader_page: u64 = 0u64
+    pub reader_pages: Vec<sanguine_android_core.reader.ReaderPage> = []
+    pub reader_covered_units: u64 = 0u64
+    pub reader_resumed: bool = false
+    pub page_shown_ns: u64 = 0u64
+    pub now_ns: u64 = 0u64
+    pub want_open_book: bool = false
+    pub open_work_id: str = ""
+    // --- Outbox / sync state ------------------------------------------------
+    pub outbox: Vec<sanguine_android_core.reader.OutboxOp> = []
+    pub outbox_dirty: bool = false
+    pub want_sync: bool = false
+    pub sync_error: str = ""
+    pub sync_offline: bool = false
+    pub last_sync_result: str = ""
+    pub op_seq: u64 = 0u64
+    pub hlc_last_ms: u64 = 0u64
+    pub hlc_counter: u64 = 0u64
+}
+
+pub struct ResumeInfo {
+    pub resumed: bool = false
+    pub page: u64 = 0u64
+    pub covered_units: u64 = 0u64
+    pub global_offset: u64 = 0u64
+    pub seq: u64 = 0u64
 }
 
 // ---------------------------------------------------------------------------
@@ -297,6 +457,100 @@ pub fn parse_sync_status(body: [u8]) -> Option<SyncStatus> {
     let status: SyncStatus = try { std.json.decode<SyncStatus>(text)? } catch { _ => return .None }
     if status.log_epoch.len == 0u64 { return .None }
     .Some { value: status }
+}
+
+pub fn parse_work_detail(body: [u8]) -> Option<WorkDetail> {
+    let text = try { std.bytes.to_str(body)? } catch { _ => return .None }
+    let detail: WorkDetail = try { std.json.decode<WorkDetail>(text)? } catch { _ => return .None }
+    if detail.id.len == 0u64 { return .None }
+    .Some { value: detail }
+}
+
+pub fn parse_reading(body: [u8]) -> Option<ReadingView> {
+    let text = try { std.bytes.to_str(body)? } catch { _ => return .None }
+    let view: ReadingView = try { std.json.decode<ReadingView>(text)? } catch { _ => return .None }
+    .Some { value: view }
+}
+
+pub fn parse_push_response(body: [u8]) -> Option<PushResponse> {
+    let text = try { std.bytes.to_str(body)? } catch { _ => return .None }
+    let resp: PushResponse = try { std.json.decode<PushResponse>(text)? } catch { _ => return .None }
+    .Some { value: resp }
+}
+
+/// First ready EPUB asset in the work detail (PDF-only / no asset -> None).
+pub fn find_ready_epub(detail: WorkDetail) -> Option<AssetDetail> {
+    for ei in 0..detail.editions.len() {
+        let ed = detail.editions[ei]
+        for ci in 0..ed.copies.len() {
+            let copy = ed.copies[ci]
+            for ai in 0..copy.assets.len() {
+                let a = copy.assets[ai]
+                if a.state == "ready" && (a.format == "epub" || a.media_type == "application/epub+zip") {
+                    return .Some(AssetDetail {
+                        id: a.id.clone()
+                        sha256: a.sha256.clone()
+                        byte_size: a.byte_size
+                        format: a.format.clone()
+                        media_type: a.media_type.clone()
+                        original_filename: a.original_filename.clone()
+                        state: a.state.clone()
+                        coord_space: a.coord_space.clone()
+                        coord_total: a.coord_total
+                        coord_version: a.coord_version.clone()
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Whether the work has any ready non-EPUB asset (e.g. PDF) so the error can explain it.
+pub fn has_ready_non_epub(detail: WorkDetail) -> bool {
+    for ei in 0..detail.editions.len() {
+        let ed = detail.editions[ei]
+        for ci in 0..ed.copies.len() {
+            let copy = ed.copies[ci]
+            for ai in 0..copy.assets.len() {
+                let a = copy.assets[ai]
+                if a.state == "ready" && a.format != "epub" && a.media_type != "application/epub+zip" { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Pick the highest-seq server position for the reader asset and map it to a page.
+pub fn resolve_resume(book: sanguine_android_core.reader.ReaderBook, view: ReadingView) -> ResumeInfo {
+    let info = ResumeInfo {}
+    for i in 0..view.assets.len() {
+        let asset = view.assets[i]
+        if asset.asset_id != book.asset_id { continue }
+        info.covered_units = asset.covered_units
+        let positions: Vec<sanguine_android_core.reader.ReadingPosition> = []
+        for j in 0..asset.positions.len() {
+            let p = asset.positions[j]
+            positions.push(sanguine_android_core.reader.ReadingPosition {
+                seq: p.seq
+                global_offset: p.global_offset
+                progression_milli: p.progression_milli
+                device_id: p.device_id.clone()
+                reason: p.reason.clone()
+            })
+        }
+        match sanguine_android_core.reader.best_position(positions.view_of()) {
+            .Some(best) => {
+                info.resumed = true
+                info.global_offset = best.global_offset
+                info.seq = best.seq
+                info.page = sanguine_android_core.reader.page_for_offset(book, best.global_offset)
+            }
+            .None => {}
+        }
+        return info
+    }
+    info
 }
 
 pub fn parse_problem_detail(body: [u8]) -> str {
@@ -497,6 +751,95 @@ pub fn clear_books(mut s: AppState) {
     s.server_hlc = ""
 }
 
+pub fn dwell_ns(s: AppState) -> u64 {
+    if s.now_ns > s.page_shown_ns { s.now_ns - s.page_shown_ns } else { 0u64 }
+}
+
+fn next_hlc(mut s: AppState) -> str {
+    let ms = s.now_ns / 1_000_000u64
+    if ms > s.hlc_last_ms {
+        s.hlc_last_ms = ms
+        s.hlc_counter = 0u64
+    } else {
+        if s.hlc_last_ms == 0u64 { s.hlc_last_ms = ms }
+        s.hlc_counter += 1u64
+        if s.hlc_counter > 0xFFFFu64 {
+            s.hlc_counter = 0u64
+            s.hlc_last_ms += 1u64
+        }
+    }
+    sanguine_android_core.reader.format_hlc(s.hlc_last_ms, s.hlc_counter, s.device_id.clone())
+}
+
+fn enqueue_evidence(mut s: AppState, page_idx: u64) {
+    if page_idx >= s.reader_pages.len() { return }
+    let ranges = s.reader_pages[page_idx].ranges.clone()
+    if ranges.len() == 0u64 { return }
+    s.op_seq += 1u64
+    let ms = s.now_ns / 1_000_000u64
+    let op_id = sanguine_android_core.reader.make_op_id(ms, s.op_seq, s.device_id.clone())
+    let hlc = next_hlc(mut s)
+    let session = "android-${s.device_id}-${s.op_seq}"
+    let json = sanguine_android_core.reader.build_evidence_op(
+        op_id.clone(), hlc, s.reader_asset_id.clone(), ranges.view_of(), session,
+        sanguine_android_core.reader.LAYOUT_FINGERPRINT.clone())
+    s.outbox.push(sanguine_android_core.reader.OutboxOp { op_id: op_id, json: json })
+    s.outbox_dirty = true
+}
+
+fn enqueue_position(mut s: AppState, page_idx: u64, reason: str) {
+    if page_idx >= s.reader_pages.len() { return }
+    let asset = s.reader_asset_id.clone()
+    let page_one: u64 = page_idx + 1u64
+    let global_offset: u64 = s.reader_pages[page_idx].global_start
+    let progression: u64 = s.reader_pages[page_idx].progression_milli
+    s.op_seq += 1u64
+    let ms = s.now_ns / 1_000_000u64
+    let op_id = sanguine_android_core.reader.make_op_id(ms, s.op_seq, s.device_id.clone())
+    let hlc = next_hlc(mut s)
+    let json = sanguine_android_core.reader.build_position_op(op_id.clone(), hlc, asset, page_one, global_offset, progression, reason)
+    s.outbox.push(sanguine_android_core.reader.OutboxOp { op_id: op_id, json: json })
+    s.outbox_dirty = true
+}
+
+fn step_reader_page(mut s: AppState, dir: i64) {
+    if !s.reader_loaded || s.reader_pages.len() == 0u64 { return }
+    let cur = s.reader_page
+    let next: u64 = 0u64
+    if dir > 0i64 {
+        if cur + 1u64 >= s.reader_pages.len() { return }
+        next = cur + 1u64
+    } else {
+        if cur == 0u64 { return }
+        next = cur - 1u64
+    }
+    if dwell_ns(s) >= sanguine_android_core.reader.PAGE_DWELL_NS {
+        enqueue_evidence(mut s, cur)
+    }
+    s.reader_page = next
+    s.page_shown_ns = s.now_ns
+    enqueue_position(mut s, next, "page_turn".clone())
+    if s.outbox.len() > 0u64 { s.want_sync = true }
+}
+
+pub fn clear_reader(mut s: AppState) {
+    s.reader_loading = false
+    s.reader_loaded = false
+    s.reader_error = ""
+    s.reader_work_id = ""
+    s.reader_asset_id = ""
+    s.reader_title = ""
+    s.reader_authors = ""
+    s.reader_total = 0u64
+    s.reader_page = 0u64
+    s.reader_pages = []
+    s.reader_covered_units = 0u64
+    s.reader_resumed = false
+    s.page_shown_ns = 0u64
+    s.want_open_book = false
+    s.open_work_id = ""
+}
+
 pub fn update(mut s: AppState, move msg: Msg) {
     match move msg {
         Msg.Pair => {
@@ -533,6 +876,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.error = ""
             s.want_refresh = true
             s.want_status = true
+            if s.outbox.len() > 0u64 { s.want_sync = true }
             s.loading = true
         }
         Msg.Forget => {
@@ -546,6 +890,13 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.loading = false
             s.error = ""
             clear_books(mut s)
+            clear_reader(mut s)
+            s.outbox = []
+            s.outbox_dirty = true
+            s.want_sync = false
+            s.sync_error = ""
+            s.sync_offline = false
+            s.last_sync_result = ""
             s.want_pair = false
             s.want_refresh = false
             s.want_status = false
@@ -594,6 +945,10 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.want_pair = false
             s.want_refresh = false
             s.want_status = false
+            s.want_open_book = false
+            s.want_sync = false
+            s.sync_error = ""
+            s.sync_offline = false
         }
         Msg.StatusLoaded(status) => {
             s.sync_valid = true
@@ -607,8 +962,126 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.sync_valid = false
             s.error = move message
         }
+        Msg.OpenBook(work_id) => {
+            if s.token.len == 0u64 || !s.paired {
+                s.error = "Not paired: pair this device before opening a book".clone()
+                s.screen = Screen.Pairing
+                return
+            }
+            s.screen = Screen.Reader
+            s.reader_loading = true
+            s.reader_loaded = false
+            s.reader_error = ""
+            s.reader_work_id = work_id.clone()
+            s.open_work_id = work_id.clone()
+            s.reader_asset_id = ""
+            s.reader_pages = []
+            s.reader_page = 0u64
+            s.reader_total = 0u64
+            s.reader_covered_units = 0u64
+            s.reader_resumed = false
+            s.page_shown_ns = 0u64
+            s.error = ""
+            s.loading = true
+            // Show the catalog title while loading; ABI replaces it from work detail.
+            s.reader_title = work_id.clone()
+            s.reader_authors = ""
+            for i in 0..s.books.len() {
+                if s.books[i].id == work_id {
+                    s.reader_title = s.books[i].title.clone()
+                    s.reader_authors = authors_text(s.books[i])
+                    break
+                }
+            }
+            s.want_open_book = true
+            if s.outbox.len() > 0u64 { s.want_sync = true }
+        }
+        Msg.BackToCatalog => {
+            if s.reader_loaded && s.reader_pages.len() > 0u64 && s.reader_page < s.reader_pages.len() {
+                if dwell_ns(s) >= sanguine_android_core.reader.PAGE_DWELL_NS {
+                    enqueue_evidence(mut s, s.reader_page)
+                }
+            }
+            s.screen = Screen.Catalog
+            s.reader_loading = false
+            s.reader_loaded = false
+            s.want_open_book = false
+            s.reader_pages = []
+            s.reader_page = 0u64
+            s.reader_asset_id = ""
+            s.reader_work_id = ""
+            s.open_work_id = ""
+            s.page_shown_ns = 0u64
+            s.loading = false
+            if s.outbox.len() > 0u64 { s.want_sync = true }
+        }
+        Msg.NextPage => { step_reader_page(mut s, 1i64) }
+        Msg.PrevPage => { step_reader_page(mut s, -1i64) }
+        Msg.ReaderLoaded(book, start_page, resumed, covered_units) => {
+            s.reader_loading = false
+            s.loading = false
+            s.reader_loaded = true
+            s.reader_error = ""
+            s.error = ""
+            s.want_open_book = false
+            s.reader_work_id = book.work_id.clone()
+            s.reader_asset_id = book.asset_id.clone()
+            s.reader_title = book.title.clone()
+            s.reader_authors = book.authors.clone()
+            s.reader_total = book.coord_total
+            s.reader_pages = book.pages.clone()
+            s.reader_covered_units = covered_units
+            s.reader_resumed = resumed
+            let page: u64 = if s.reader_pages.len() == 0u64 || start_page >= s.reader_pages.len() { 0u64 } else { start_page }
+            s.reader_page = page
+            s.page_shown_ns = s.now_ns
+            enqueue_position(mut s, page, if resumed { "jump".clone() } else { "open".clone() })
+            if s.outbox.len() > 0u64 { s.want_sync = true }
+        }
+        Msg.ReaderFailed(message) => {
+            s.reader_loading = false
+            s.loading = false
+            s.reader_loaded = false
+            s.reader_error = message.clone()
+            s.error = move message
+            s.want_open_book = false
+        }
+        Msg.SyncPushed(resp) => {
+            let removed_ids: Vec<str> = []
+            for a in resp.accepted { removed_ids.push(a.op_id.clone()) }
+            for a in resp.duplicates { removed_ids.push(a.op_id.clone()) }
+            for r in resp.rejected { removed_ids.push(r.op_id.clone()) }
+            let kept: Vec<sanguine_android_core.reader.OutboxOp> = []
+            let old_len = s.outbox.len()
+            for i in 0..old_len {
+                let op = s.outbox[i]
+                if !sanguine_android_core.reader.op_ids_contains(removed_ids.view_of(), op.op_id.clone()) {
+                    kept.push(sanguine_android_core.reader.OutboxOp { op_id: op.op_id.clone(), json: op.json.clone() })
+                }
+            }
+            let removed: u64 = s.outbox.len() - kept.len()
+            s.outbox = kept
+            if removed > 0u64 { s.outbox_dirty = true }
+            s.sync_valid = true
+            s.sync_offline = false
+            s.sync_error = ""
+            s.sync_seq = resp.server_seq
+            if resp.log_epoch.len > 0u64 { s.log_epoch = resp.log_epoch.clone() }
+            s.last_sync_result = "accepted ${resp.accepted.len()} dup ${resp.duplicates.len()} rejected ${resp.rejected.len()}"
+            if resp.rejected.len() > 0u64 {
+                s.last_sync_result.push(" (")
+                s.last_sync_result.push(resp.rejected[0].code.clone())
+                s.last_sync_result.push(")")
+            }
+            s.want_sync = s.outbox.len() > 0u64 && removed > 0u64
+        }
+        Msg.SyncFailed(message) => {
+            s.sync_error = move message
+            s.sync_offline = true
+            s.want_sync = false
+        }
         Msg.Idle => {
-            if !s.want_pair && !s.want_refresh && !s.want_status {
+            if !s.want_pair && !s.want_refresh && !s.want_status && !s.want_open_book && !s.want_sync {
                 s.loading = false
             }
         }
@@ -631,8 +1104,17 @@ pub fn one_line(text: str) -> str {
 
 pub fn sync_line(s: AppState) -> str {
     if s.sync_valid {
-        return "Sync seq ${s.sync_seq} · catalog ${s.catalog_seq} · epoch ${short_epoch(s.log_epoch)}"
+        let base = "Sync seq ${s.sync_seq} · catalog ${s.catalog_seq} · epoch ${short_epoch(s.log_epoch)}"
+        if s.outbox.len() > 0u64 {
+            if s.sync_error.len > 0u64 {
+                return "${base} · offline · ${s.outbox.len()} pending"
+            }
+            return "${base} · ${s.outbox.len()} pending"
+        }
+        if s.sync_error.len > 0u64 { return "${base} · offline" }
+        return base
     }
+    if s.sync_error.len > 0u64 { return "Sync offline · ${one_line(s.sync_error)}" }
     if s.error.len > 0u64 { return "Sync offline · see error above" }
     "Sync pending…"
 }
@@ -642,6 +1124,11 @@ pub fn status_badge(s: AppState) -> str {
         if s.loading { return "Syncing" }
         if s.error.len > 0u64 { return "Offline" }
         if s.paired { return "Paired" }
+    }
+    if s.screen is Screen.Reader {
+        if s.reader_loading { return "Opening" }
+        if s.reader_loaded { return "Reading" }
+        if s.reader_error.len > 0u64 { return "Error" }
     }
     if s.loading { return "Pairing" }
     "Not paired"
@@ -682,7 +1169,35 @@ pub fn status_state_label(s: AppState) -> str {
 }
 
 pub fn status_screen_label(s: AppState) -> str {
-    if s.screen is Screen.Catalog { "catalog" } else { "pairing" }
+    if s.screen is Screen.Catalog { "catalog" }
+    else if s.screen is Screen.Reader { "reader" }
+    else { "pairing" }
+}
+
+pub fn reader_progression_milli(s: AppState) -> u64 {
+    if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return 0u64 }
+    s.reader_pages[s.reader_page].progression_milli
+}
+
+pub fn reader_page_start(s: AppState) -> u64 {
+    if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return 0u64 }
+    s.reader_pages[s.reader_page].global_start
+}
+
+pub fn reader_page_end(s: AppState) -> u64 {
+    if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return 0u64 }
+    s.reader_pages[s.reader_page].global_end
+}
+
+pub fn reader_page_progress_text(s: AppState) -> str {
+    let total = s.reader_pages.len()
+    if total == 0u64 { return "No pages".clone() }
+    let cur: u64 = if s.reader_page < total { s.reader_page + 1u64 } else { total }
+    let pct = reader_progression_milli(s) / 10u64
+    if s.reader_covered_units > 0u64 {
+        return "Page ${cur} of ${total} · ${pct}% · covered ${s.reader_covered_units}/${s.reader_total}"
+    }
+    "Page ${cur} of ${total} · ${pct}%"
 }
 
 /// Runtime assertion summary written to files/status.txt. Never contains the token.
@@ -709,6 +1224,36 @@ pub fn status_summary(s: AppState) -> str {
     out.push("query=${one_line(s.query)}\n")
     out.push("error=${one_line(s.error)}\n")
     out.push("titles=${one_line(titles)}\n")
+    out.push("reader_loading=${if s.reader_loading { "1" } else { "0" }}\n")
+    out.push("reader_loaded=${if s.reader_loaded { "1" } else { "0" }}\n")
+    out.push("reader_work_id=${s.reader_work_id}\n")
+    out.push("reader_asset_id=${s.reader_asset_id}\n")
+    out.push("reader_title=${one_line(s.reader_title)}\n")
+    out.push("reader_authors=${one_line(s.reader_authors)}\n")
+    out.push("reader_page=${if s.reader_pages.len() > 0u64 { s.reader_page + 1u64 } else { 0u64 }}\n")
+    out.push("reader_page_count=${s.reader_pages.len()}\n")
+    out.push("reader_range_start=${reader_page_start(s)}\n")
+    out.push("reader_range_end=${reader_page_end(s)}\n")
+    out.push("reader_progression=${reader_progression_milli(s)}\n")
+    out.push("reader_covered=${s.reader_covered_units}\n")
+    out.push("reader_resumed=${if s.reader_resumed { "1" } else { "0" }}\n")
+    let excerpt = ""
+    if s.reader_loaded && s.reader_pages.len() > 0u64 && s.reader_page < s.reader_pages.len() {
+        let lines = s.reader_pages[s.reader_page].lines
+        for li in 0..lines.len() {
+            let t = std.text.trim(lines[li].clone())
+            if t.len() > 0u64 {
+                excerpt = one_line(t)
+                break
+            }
+        }
+    }
+    out.push("reader_excerpt=${excerpt}\n")
+    out.push("reader_error=${one_line(s.reader_error)}\n")
+    out.push("outbox=${s.outbox.len()}\n")
+    out.push("sync_error=${one_line(s.sync_error)}\n")
+    out.push("sync_offline=${if s.sync_offline { "1" } else { "0" }}\n")
+    out.push("last_sync_result=${one_line(s.last_sync_result)}\n")
     out
 }
 
@@ -860,6 +1405,8 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
     })
     let err_txt_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(t.text) })
     let note_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let reader_line_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(t.text) })
+    let reader_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(t.muted) })
 
     v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root_st }) { mut v =>
         v.row("header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
@@ -899,7 +1446,7 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
             })
-        } else {
+        } else if s.screen is Screen.Catalog {
             v.field("search", "Search title or author", s.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st }, |move q| Msg.QueryChanged(move q))
             v.row("sync_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.col("sync_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
@@ -928,13 +1475,51 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                     let b = s.books[i]
                     if book_matches(b, s.query) {
                         let row_st = card_style(mut v, card, edge)
-                        v.col_at("book", i, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: row_st, pad: ui.Insets.all(10.0) }) { mut v =>
+                        v.col_at("book", i, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: row_st, pad: ui.Insets.all(10.0) }) { mut v =>
                             v.text_box("title", b.title, .Fill, .Fixed { pt: 21.0 }, row_title_st)
                             v.text_box("sub", authors_text(b), .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                            ui.kit.button(mut v, "read", "Read", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.OpenBook(b.id.clone()))
                         }
                     }
                 }
             })
+        } else {
+            // --- Reader screen -------------------------------------------------
+            let back_style = ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: false }
+            v.row("reader_header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.button(mut v, "back", "Library", back_style, .Dark, Msg.BackToCatalog)
+                v.col("reader_titles", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                    let heading = if s.reader_title.len > 0u64 { s.reader_title } else { APP_NAME.clone() }
+                    v.text_box("reader_title", heading, .Fill, .Fixed { pt: 21.0 }, row_title_st)
+                    if s.reader_authors.len > 0u64 {
+                        v.text_box("reader_authors", s.reader_authors, .Fill, .Fixed { pt: 16.0 }, row_meta_st)
+                    }
+                }
+            }
+            v.text_box("reader_sync", sync_line(s), .Fill, .Fixed { pt: 18.0 }, subtitle_st)
+            if s.reader_loading {
+                v.text("reader_opening", "Opening book… downloading and paginating EPUB", subtitle_st)
+            } else if s.reader_loaded && s.reader_pages.len() > 0u64 {
+                v.text_box("reader_progress", reader_page_progress_text(s), .Fill, .Fixed { pt: 20.0 }, reader_meta_st)
+                let page_index = if s.reader_page < s.reader_pages.len() { s.reader_page } else { 0u64 }
+                let lines = s.reader_pages[page_index].lines
+                v.scroll("reader_scroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }, |mut v| {
+                    if lines.len() == 0u64 {
+                        v.text("no_lines", "(blank page)", subtitle_st)
+                    }
+                    for li in 0..lines.len() {
+                        v.text_box("line", lines[li], .Fill, .Fixed { pt: 23.0 }, reader_line_st)
+                    }
+                })
+                v.row("reader_nav", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                    ui.kit.button(mut v, "prev", "Prev", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true, disabled: s.reader_page == 0u64 }, .Dark, Msg.PrevPage)
+                    ui.kit.button(mut v, "next", "Next", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true, disabled: s.reader_page + 1u64 >= s.reader_pages.len() }, .Dark, Msg.NextPage)
+                }
+            } else if s.reader_error.len > 0u64 {
+                v.text("reader_error_hint", "Could not open this book. Tap Library to return to the catalog.", subtitle_st)
+            } else {
+                v.text("reader_wait", "No book is open. Tap Library to return to the catalog.", subtitle_st)
+            }
         }
     }
 }

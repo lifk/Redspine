@@ -1,0 +1,51 @@
+# M4 — Reading views, book detail and Android EPUB reader (Blood v0.0.19)
+
+**Date:** 2026-12-23 · **Android package:** `packages/android` (`sanguine_android_core` + `sanguine_android`) · **Server:** `packages/server`.
+
+## Server additions
+
+- `GET /api/v1/works/{id}` now returns the full aggregate (`WorkDetail`): work fields + `editions` → `copies` → `assets` metadata (`id, sha256, byte_size, format, media_type, original_filename, state, coord_space, coord_total, coord_version`). `POST /api/v1/works` still returns `WorkView`; list/search unchanged.
+- `GET /api/v1/works/{id}/reading`: derived per-user view from the durable sync log — per ready asset `coord_total/version`, `covered_units`, canonical `ranges`, frontier/furthest/max-visited, `suggested_finish`, per-device `positions` (`kind,page,global_offset,progression_milli,reason,seq`); `reading_states`; current `annotations` (including conflict copies). Never accepts writes.
+- `GET /api/v1/annotations?work_id=&asset_id=&kind=`: caller's current (non-deleted) annotations and conflict copies, filterable.
+- `GET /api/v1/reading/overview`: derived dashboard — counts (`unread`, `reading`, `finished`, `with_progress`) and one entry per work (latest ready asset) with title/authors, status/rating, covered units, annotation count, and resume position (latest `seq`).
+- `GET/HEAD /api/v1/assets/{id}/file`: original bytes with `ETag` + `If-None-Match` → 304, `Accept-Ranges: bytes`, single `Range` (`bytes=a-b`, `bytes=a-`, `bytes=-n`) → 206 `Content-Range`, invalid → 416, `If-Range` honored; HEAD returns headers/Content-Length with no body.
+- `DELETE /api/v1/works/{id}`: cookie+CSRF or Bearer; soft-deletes work/editions/copies/assets in one transaction and appends a catalog `delete` event so `/sync/catalog` reports `data:null`; asset download then 404.
+
+## Android reader + progress sync
+
+Implemented in `packages/android` (existing pairing/catalog/status flows retained):
+
+- Copied the pure Blood reader library into `core/` (`epub.blood`, `dom.blood`, `text.blood`, `flow.blood`, `layout.blood`, `ranges.blood`; `xml`/`zip` deps); added `core/reader.blood` with flat page list (flow/page index, canonical global ranges via `page_ranges_global`, progression, line text), resume-page lookup, UUIDv7/HLC and `position.update` / `read.evidence` op builders + outbox codec.
+- Catalog books now have a **Read** action: fetch work detail → pick first ready EPUB asset → download `/assets/{id}/file` into app-private cache `files/books/<asset>.epub` → parse/layout with the Blood reader → Reader screen (title, `Page N of M`, `% read`, covered units, page lines as text boxes, Prev/Next, Back).
+- Resume: fetches `/works/{id}/reading`, picks the asset's position with highest `seq`, opens the page containing/serving that `global_offset`.
+- **Dwell-gated sync:** records page visibility time from host events; on Prev/Next/leave, if dwell ≥ 2 s enqueues `read.evidence` for the previous page's canonical ranges, always enqueues `position.update` for the new page (`page_turn`/`jump`); pushes to `POST /api/v1/sync/ops` with Bearer, device_id, log_epoch from `/sync/status`, retrying once on 409. Pending ops persist in `files/outbox.txt` and retry on next startup/refresh/open; accepted/duplicates clear the outbox, rejected are logged/dropped; status line shows `Sync seq N`/offline pending count. No token in logs/status/evidence.
+- `files/status.txt` extended with reader/book fields for runtime assertions.
+
+## Verification
+
+```text
+packages/android/run-tests.sh:
+  ok: check
+  ok listed=0 picked=20 executed=8 passed=20 failed=0 skipped=0 refused=0 cached=12
+  ok: check
+packages/android/build-apk.sh:
+  artifacts/sanguine-android-debug.apk = 1,864,108 bytes
+  SHA-256 1e17a8d6421a7405b82c9bca7b7fe2806586b5bde9e7df7572a59e0861ab34e8
+  v3 signed, 16 KiB aligned, arm64-v8a, no classes.dex
+python3 packages/android/scripts/reader_runtime_test.py   (independently re-run by parent)
+  SUMMARY: 47/47 checks passed, 0 failed
+python3 packages/android/scripts/runtime_test.py
+  SUMMARY: 56/56 checks passed, 0 failed
+```
+
+Reader runtime evidence (`packages/android/evidence/reader/`): real server upload/approve of `mini.epub`; catalog shows "The Quiet River"; 4-page pagination; `screen=reader`; page 1 read after ≥2 s dwell + Next records evidence `[0,302)` and position `page=2 global_offset=302 progression=428`; short-dwell Prev (<2 s) adds only a position; relaunch resumes page 2 (`reason=jump`, `covered 302/704`); offline outbox survives and retries to `covered=537 ranges=[0,537)` at page 3; no crashes, no token in logs/status/evidence/server log. Screenshots: `evidence/reader/shots/01..07*.png` (catalog, reader pages 1/2, prev, catalog back, resumed page 2, offline page 3).
+
+Server live checks after additions: `live_ingest_test.py` **57/57**, `live_sync_test.py` **63/63** (includes work detail, Range/HEAD/304, work reading view, annotations, overview, delete + catalog delete event).
+
+## Limitations / next
+
+- **EPUB reader only.** Android PDF assets show an unsupported message; PDF page rendering on Android (PDFium ABI or platform bridge + bitmap display) still to do.
+- Reader paginates with the pure layout engine's abstract pixel units and renders lines as text boxes (no real Vulkan glyph shaping/metrics, images, CSS layout, RTL, tables); selection/highlight UI and annotation sync not implemented yet.
+- Dwell is evaluated on navigation/leave events (no timer-only flush/background accounting); outbox/conflict handling is basic (no full pull-based annotation merging).
+- Android still has no TLS, Keystore-encrypted token storage, soft-keyboard IME, or physical-device validation (emulator ARM64 translation).
+- Server reading overview picks the latest ready asset per work; annotation list ignores pagination cursor; Range is single-range only; no `If-Range` date/ETag weak forms.

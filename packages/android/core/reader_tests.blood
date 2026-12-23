@@ -1,0 +1,294 @@
+/// Tests for the EPUB reader page list, resume lookup, dwell/evidence rule, outbox codec
+/// and sync response handling (run natively with fixtures/mini.epub).
+namespace sanguine_android_core_reader_tests
+
+priv fn load_reader_book() -> sanguine_android_core.reader.ReaderBook needs { std.sys.Fs } fails { std.sys.IoError, spike_reader.epub.EpubError } {
+    let raw = std.sys.Fs.read("fixtures/mini.epub")?
+    let epub = spike_reader.epub.open_epub(raw.view_of())?
+    sanguine_android_core.reader.build_reader_book("w1".clone(), "a1".clone(), "The Quiet River".clone(), "Ursula K. Le Guin".clone(), epub)
+}
+
+test "mini.epub paginates into pages with canonical ranges, lines and progress" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load_reader_book()?
+        assert book.title == "The Quiet River"
+        assert book.coord_total == 704u64
+        assert book.pages.len() == 4u64
+        // Each mini spine item is one page in the 360x520 layout.
+        assert book.pages[0].flow_index == 0u64 && book.pages[0].page_index == 0u64
+        assert book.pages[0].global_start == 0u64 && book.pages[0].global_end == 302u64
+        assert book.pages[0].ranges.len() == 1u64 && book.pages[0].ranges[0].start == 0u64 && book.pages[0].ranges[0].end == 302u64
+        assert book.pages[0].progression_milli == 0u64
+        assert book.pages[0].lines.len() > 0u64
+        let joined = ""
+        for line in book.pages[0].lines { std.text.push(mut joined, line) }
+        assert std.text.contains(joined, "The Quiet River")
+        assert std.text.contains(joined, "othing here is hurried")
+        assert book.pages[1].global_start == 302u64 && book.pages[1].global_end == 537u64
+        assert book.pages[1].progression_milli == 302u64 * 1000u64 / 704u64
+        assert book.pages[2].ranges.len() == 1u64 && book.pages[2].ranges[0].start == 537u64 && book.pages[2].ranges[0].end == 538u64
+        assert book.pages[3].global_start == 538u64 && book.pages[3].global_end == 704u64
+        // Page 3 lines include the image placeholder for the plate.
+        let plate = ""
+        for line in book.pages[2].lines { std.text.push(mut plate, line) }
+        assert std.text.contains(plate, "[image:")
+    }
+}
+
+test "resume selects page containing highest-seq position global offset" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load_reader_book()?
+        assert sanguine_android_core.reader.page_for_offset(book, 0u64) == 0u64
+        assert sanguine_android_core.reader.page_for_offset(book, 100u64) == 0u64
+        assert sanguine_android_core.reader.page_for_offset(book, 302u64) == 1u64
+        assert sanguine_android_core.reader.page_for_offset(book, 536u64) == 1u64
+        assert sanguine_android_core.reader.page_for_offset(book, 537u64) == 2u64
+        assert sanguine_android_core.reader.page_for_offset(book, 600u64) == 3u64
+        assert sanguine_android_core.reader.page_for_offset(book, 9999u64) == 3u64
+
+        let view = sanguine_android_core.ReadingView {
+            work_id: "w1".clone()
+            assets: [
+                sanguine_android_core.ReadingAssetView {
+                    asset_id: "a1".clone()
+                    coord_total: 704u64
+                    coord_version: "epub_text_v1".clone()
+                    covered_units: 302u64
+                    ranges: [sanguine_android_core.ReadingRange { start: 0u64, end: 302u64 }]
+                    contiguous_frontier_end: 302u64
+                    furthest_read_end: 302u64
+                    max_visited_end: 302u64
+                    suggested_finish: false
+                    positions: [
+                        sanguine_android_core.ReadingPositionView { device_id: "dev-old".clone(), kind: "epub_flow".clone(), page: 1u64, global_offset: 0u64, progression_milli: 0u64, reason: "open".clone(), seq: 2u64 },
+                        sanguine_android_core.ReadingPositionView { device_id: "dev-new".clone(), kind: "epub_flow".clone(), page: 2u64, global_offset: 302u64, progression_milli: 429u64, reason: "page_turn".clone(), seq: 5u64 },
+                        sanguine_android_core.ReadingPositionView { device_id: "dev-other".clone(), kind: "epub_flow".clone(), page: 1u64, global_offset: 10u64, progression_milli: 14u64, reason: "jump".clone(), seq: 4u64 },
+                    ]
+                }
+            ]
+        }
+        let info = sanguine_android_core.resolve_resume(book.clone(), view)
+        assert info.resumed
+        assert info.page == 1u64 && info.global_offset == 302u64 && info.seq == 5u64
+        assert info.covered_units == 302u64
+        // No positions -> stay on page 0, not resumed.
+        let empty = sanguine_android_core.ReadingView {
+            work_id: "w1".clone()
+            assets: [sanguine_android_core.ReadingAssetView {
+                asset_id: "a1".clone(), coord_total: 704u64, coord_version: "epub_text_v1".clone(),
+                covered_units: 0u64, ranges: [], contiguous_frontier_end: 0u64, furthest_read_end: 0u64,
+                max_visited_end: 0u64, suggested_finish: false, positions: []
+            }]
+        }
+        let none = sanguine_android_core.resolve_resume(book, empty)
+        assert !none.resumed && none.page == 0u64
+    }
+}
+
+test "dwell rule emits evidence only after 2 s and always emits position on page turn" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load_reader_book()?
+        let s = sanguine_android_core.AppState {}
+        s.paired = true
+        s.token = "sng_test".clone()
+        s.device_id = "019b0000-1111-7000-8000-000000000001".clone()
+        s.server_url = "http://127.0.0.1:18090".clone()
+        let t0: u64 = 1_700_000_000_000_000_000u64
+        s.now_ns = t0
+        s.page_shown_ns = t0
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderLoaded(book, 0u64, false, 0u64))
+        assert s.outbox.len() == 1u64
+        assert std.text.contains(s.outbox[0].json, "\"type\":\"position.update\"")
+        assert std.text.contains(s.outbox[0].json, "\"reason\":\"open\"")
+        assert std.text.contains(s.outbox[0].json, "\"page\":1")
+        assert s.page_shown_ns == t0
+        // HLC format <ms>-<4hex>-<first 8 of device id> and UUIDv7 op_id.
+        assert std.text.contains(s.outbox[0].json, "\"hlc\":\"1700000000000-0000-019b0000\"")
+        let op_id = s.outbox[0].op_id
+        assert op_id.len() == 36u64 && op_id[14..15] == "7"
+        assert std.text.contains(s.outbox[0].json, "\"kind\":\"epub_flow\"")
+        assert std.text.contains(s.outbox[0].json, "\"total_progression\":1000")
+
+        // Short dwell (1 s): Next queues only the new position, no evidence.
+        s.now_ns = t0 + 1_000_000_000u64
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.NextPage)
+        assert s.reader_page == 1u64
+        assert s.outbox.len() == 2u64
+        assert std.text.contains(s.outbox[1].json, "\"type\":\"position.update\"")
+        assert std.text.contains(s.outbox[1].json, "\"reason\":\"page_turn\"")
+        assert std.text.contains(s.outbox[1].json, "\"page\":2")
+        assert std.text.contains(s.outbox[1].json, "\"global_offset\":302")
+
+        // Dwell 2.5 s on page 2, then Next: evidence for page 2 [302,537) + new position page 3.
+        s.now_ns = t0 + 3_500_000_000u64
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.NextPage)
+        assert s.reader_page == 2u64
+        assert s.outbox.len() == 4u64
+        assert std.text.contains(s.outbox[2].json, "\"type\":\"read.evidence\"")
+        assert std.text.contains(s.outbox[2].json, "\"ranges\":[[302,537]]")
+        assert std.text.contains(s.outbox[2].json, "\"source\":\"page_view\"")
+        assert std.text.contains(s.outbox[3].json, "\"type\":\"position.update\"")
+        assert std.text.contains(s.outbox[3].json, "\"page\":3")
+
+        // Prev after a short 0.4 s dwell: position for page 2 only, no new evidence.
+        s.now_ns = t0 + 3_900_000_000u64
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.PrevPage)
+        assert s.reader_page == 1u64
+        assert s.outbox.len() == 5u64
+        assert std.text.contains(s.outbox[4].json, "\"type\":\"position.update\"")
+        assert !std.text.contains(s.outbox[4].json, "read.evidence")
+
+        // Leaving the reader with a short dwell adds nothing; with >= 2 s adds evidence.
+        s.now_ns = t0 + 4_100_000_000u64
+        let before = s.outbox.len()
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.BackToCatalog)
+        assert s.screen is sanguine_android_core.Screen.Catalog
+        assert !s.reader_loaded
+        assert s.outbox.len() == before
+    }
+}
+
+test "leaving reader after 2 s dwell emits evidence for the visible page" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load_reader_book()?
+        let s = sanguine_android_core.AppState {}
+        s.paired = true
+        s.token = "sng_test".clone()
+        s.device_id = "019b0000-1111-7000-8000-000000000001".clone()
+        let t0: u64 = 1_700_000_000_000_000_000u64
+        s.now_ns = t0
+        s.page_shown_ns = t0
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderLoaded(book, 1u64, true, 302u64))
+        assert s.outbox.len() == 1u64
+        assert std.text.contains(s.outbox[0].json, "\"reason\":\"jump\"")
+        assert std.text.contains(s.outbox[0].json, "\"global_offset\":302")
+        s.now_ns = t0 + 2_000_000_000u64
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.BackToCatalog)
+        assert s.outbox.len() == 2u64
+        assert std.text.contains(s.outbox[1].json, "\"type\":\"read.evidence\"")
+        assert std.text.contains(s.outbox[1].json, "\"ranges\":[[302,537]]")
+        assert s.want_sync
+    }
+}
+
+test "outbox codec, push body and push response clearing/dropping" {
+    let ops: Vec<sanguine_android_core.reader.OutboxOp> = [
+        sanguine_android_core.reader.OutboxOp { op_id: "id-1".clone(), json: "{\"op_id\":\"id-1\"}" },
+        sanguine_android_core.reader.OutboxOp { op_id: "id-2".clone(), json: "{\"op_id\":\"id-2\"}" },
+        sanguine_android_core.reader.OutboxOp { op_id: "id-3".clone(), json: "{\"op_id\":\"id-3\"}" },
+    ]
+    let enc = sanguine_android_core.reader.encode_outbox(ops.view_of())
+    assert std.text.contains(enc, "id-1\t{\"op_id\":\"id-1\"}\n")
+    let dec = sanguine_android_core.reader.decode_outbox(enc)
+    assert dec.len() == 3u64 && dec[1].op_id == "id-2" && dec[2].json == "{\"op_id\":\"id-3\"}"
+    let junk = sanguine_android_core.reader.decode_outbox("not-a-line\nno-tab\n")
+    assert junk.len() == 0u64
+    let body = sanguine_android_core.reader.push_body("dev-1", "0192-epoch", dec.view_of())
+    assert std.text.contains(body, "\"device_id\":\"dev-1\"")
+    assert std.text.contains(body, "\"log_epoch\":\"0192-epoch\"")
+    assert std.text.contains(body, "\"ops\":[{\"op_id\":\"id-1\"},{\"op_id\":\"id-2\"},{\"op_id\":\"id-3\"}]")
+
+    let s = sanguine_android_core.AppState {}
+    s.outbox = dec
+    let resp = sanguine_android_core.PushResponse {
+        accepted: [sanguine_android_core.PushAccepted { op_id: "id-1".clone() }]
+        duplicates: [sanguine_android_core.PushAccepted { op_id: "id-2".clone() }]
+        rejected: [sanguine_android_core.PushRejected { op_id: "id-3".clone(), code: "range_out_of_bounds".clone(), retryable: false }]
+        conflict_copies: []
+        server_seq: 9u64
+        server_hlc: "1700000000000-0000-owner".clone()
+        server_time: "2026-12-23T00:00:00Z".clone()
+        log_epoch: "0192f0aa-bbcc-7dde-8000-112233445566".clone()
+    }
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.SyncPushed(resp))
+    assert s.outbox.len() == 0u64
+    assert s.outbox_dirty
+    assert s.sync_seq == 9u64 && s.sync_valid
+    assert std.text.contains(s.last_sync_result, "accepted 1")
+    assert std.text.contains(s.last_sync_result, "dup 1")
+    assert std.text.contains(s.last_sync_result, "rejected 1")
+    assert std.text.contains(s.last_sync_result, "range_out_of_bounds")
+    assert !s.want_sync
+}
+
+test "generated medium EPUB flattens multi-page flows with complete canonical coverage" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let raw = std.sys.Fs.read("fixtures/medium.epub")?
+        let epub = spike_reader.epub.open_epub(raw.view_of())?
+        let book = sanguine_android_core.reader.build_reader_book("w-med".clone(), "a-med".clone(), "Generated River".clone(), "Generated Author".clone(), epub)
+        assert book.coord_total > 4000u64
+        // One long generated chapter must split into multiple pages, then a second flow ends the book.
+        assert book.pages.len() >= 5u64
+        assert book.pages[0].flow_index == 0u64 && book.pages[0].page_index == 0u64
+        assert book.pages[1].flow_index == 0u64 && book.pages[1].page_index == 1u64
+        let last = book.pages[book.pages.len() - 1u64]
+        assert last.flow_index == 1u64 && last.page_index == 0u64
+        // Pages partition the canonical coordinate space exactly once, in order.
+        let cursor: u64 = 0u64
+        let total_lines: u64 = 0u64
+        for i in 0..book.pages.len() {
+            let p = book.pages[i]
+            assert p.ranges.len() >= 1u64
+            assert p.ranges[0].start == cursor
+            assert p.global_start == p.ranges[0].start
+            assert p.global_end == p.ranges[p.ranges.len() - 1u64].end
+            assert p.global_start >= cursor
+            assert p.progression_milli <= 1000u64
+            for line in p.lines { total_lines += 1u64 }
+            cursor = p.global_end
+        }
+        assert cursor == book.coord_total
+        assert total_lines > 30u64
+        assert sanguine_android_core.reader.page_for_offset(book, book.pages[2].global_start) == 2u64
+        assert sanguine_android_core.reader.page_for_offset(book, book.coord_total - 1u64) == book.pages.len() - 1u64
+    }
+}
+
+test "reading JSON parsing, work detail EPUB selection and reader draw" {
+    let reading = "{\"work_id\":\"w1\",\"assets\":[{\"asset_id\":\"a1\",\"coord_total\":704,\"coord_version\":\"epub_text_v1\",\"covered_units\":302,\"ranges\":[{\"start\":0,\"end\":302}],\"contiguous_frontier_end\":302,\"furthest_read_end\":302,\"max_visited_end\":302,\"suggested_finish\":false,\"positions\":[{\"device_id\":\"d1\",\"kind\":\"epub_flow\",\"page\":2,\"global_offset\":302,\"progression_milli\":429,\"reason\":\"page_turn\",\"seq\":4}]}],\"reading_states\":[],\"annotations\":[]}"
+    let rb = std.bytes.of_str(reading)
+    let view = match sanguine_android_core.parse_reading(rb.view_of()) { .Some(v) => v, .None => { assert false; sanguine_android_core.ReadingView { work_id: "".clone(), assets: [] } } }
+    assert view.assets.len() == 1u64 && view.assets[0].covered_units == 302u64
+    assert view.assets[0].positions.len() == 1u64 && view.assets[0].positions[0].global_offset == 302u64
+    assert view.assets[0].positions[0].seq == 4u64
+
+    let epub_detail = "{\"id\":\"w1\",\"title\":\"The Quiet River\",\"authors\":[\"Ursula K. Le Guin\"],\"subtitle\":null,\"description\":null,\"revision\":1,\"editions\":[{\"id\":\"e1\",\"title\":\"The Quiet River\",\"binding\":\"ebook\",\"page_count\":null,\"copies\":[{\"id\":\"c1\",\"kind\":\"digital\",\"ownership_status\":\"owned\",\"condition\":\"unknown\",\"location\":null,\"assets\":[{\"id\":\"pdf1\",\"sha256\":\"aa\",\"byte_size\":10,\"format\":\"pdf\",\"media_type\":\"application/pdf\",\"original_filename\":\"x.pdf\",\"state\":\"ready\",\"coord_space\":\"fixed_pages\",\"coord_total\":5,\"coord_version\":\"fixed_pages\"},{\"id\":\"ep1\",\"sha256\":\"bb\",\"byte_size\":3076,\"format\":\"epub\",\"media_type\":\"application/epub+zip\",\"original_filename\":\"mini.epub\",\"state\":\"ready\",\"coord_space\":\"epub_text\",\"coord_total\":704,\"coord_version\":\"epub_text_v1\"}]}]}]}"
+    let db = std.bytes.of_str(epub_detail)
+    let detail = match sanguine_android_core.parse_work_detail(db.view_of()) { .Some(v) => v, .None => { assert false; sanguine_android_core.WorkDetail { id: "".clone(), title: "".clone(), authors: [], subtitle: .None, description: .None, revision: 0u64, editions: [] } } }
+    let picked = match sanguine_android_core.find_ready_epub(detail) { .Some(a) => a, .None => { assert false; sanguine_android_core.AssetDetail { id: "".clone(), sha256: "".clone(), byte_size: 0u64, format: "".clone(), media_type: "".clone(), original_filename: "".clone(), state: "".clone(), coord_space: .None, coord_total: .None, coord_version: .None } } }
+    assert picked.id == "ep1"
+    assert picked.coord_total is .Some(704u64)
+
+    let pdf_only = "{\"id\":\"w2\",\"title\":\"Only PDF\",\"authors\":[\"A\"],\"subtitle\":null,\"description\":null,\"revision\":1,\"editions\":[{\"id\":\"e1\",\"title\":\"Only PDF\",\"binding\":\"ebook\",\"page_count\":5,\"copies\":[{\"id\":\"c1\",\"kind\":\"digital\",\"ownership_status\":\"owned\",\"condition\":\"unknown\",\"location\":null,\"assets\":[{\"id\":\"pdf1\",\"sha256\":\"aa\",\"byte_size\":10,\"format\":\"pdf\",\"media_type\":\"application/pdf\",\"original_filename\":\"x.pdf\",\"state\":\"ready\",\"coord_space\":\"fixed_pages\",\"coord_total\":5,\"coord_version\":\"fixed_pages\"}]}]}]}"
+    let pb = std.bytes.of_str(pdf_only)
+    let pdetail = match sanguine_android_core.parse_work_detail(pb.view_of()) { .Some(v) => v, .None => { assert false; sanguine_android_core.WorkDetail { id: "".clone(), title: "".clone(), authors: [], subtitle: .None, description: .None, revision: 0u64, editions: [] } } }
+    assert sanguine_android_core.has_ready_non_epub(pdetail.clone())
+    assert sanguine_android_core.find_ready_epub(pdetail) is .None
+
+    // Host-free draw of the reader screen with real pages.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load_reader_book()?
+        let s = sanguine_android_core.AppState {}
+        s.paired = true
+        s.token = "sng_test".clone()
+        s.screen = sanguine_android_core.Screen.Reader
+        s.reader_loaded = true
+        s.reader_asset_id = "a1".clone()
+        s.reader_title = "The Quiet River".clone()
+        s.reader_authors = "Ursula K. Le Guin".clone()
+        s.reader_total = 704u64
+        s.reader_pages = book.pages.clone()
+        let v: ui.View<sanguine_android_core.Msg> = ui.View.new<sanguine_android_core.Msg>(1024u64, 360.0, 720.0)
+        v.begin()
+        sanguine_android_core.app_draw(s, mut v)
+        v.finish_build()
+        assert v.node_count() > 25u64
+        let summary = sanguine_android_core.status_summary(s)
+        assert std.text.contains(summary, "reader_loaded=1\n")
+        assert std.text.contains(summary, "reader_page=1\n")
+        assert std.text.contains(summary, "reader_page_count=4\n")
+        assert std.text.contains(summary, "reader_range_start=0\n")
+        assert std.text.contains(summary, "reader_range_end=302\n")
+        assert !std.text.contains(summary, "sng_test")
+    }
+}

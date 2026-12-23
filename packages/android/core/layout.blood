@@ -1,0 +1,463 @@
+/// Pure-Blood flow layout and pagination over abstract (pixel-like) units.
+/// No GUI, font files or shaping library is used: grapheme clusters come from std.text's
+/// UAX #29 tables and glyph advances are deterministic half-em metrics per terminal cell.
+namespace spike_reader.layout
+
+@derive(Copy, Eq, Show)
+pub struct LayoutConfig {
+    pub viewport_width: u64 = 360
+    pub viewport_height: u64 = 520
+    pub margin: u64 = 16
+    pub font_size: u64 = 16
+    pub line_height_milli: u64 = 1400
+    pub paragraph_gap_milli: u64 = 500
+    pub list_indent: u64 = 24
+}
+
+pub fn LayoutConfig.default() -> LayoutConfig { LayoutConfig {} }
+
+@derive(Copy, Eq, Show)
+pub struct GlyphBox {
+    pub cp_start: u64
+    pub cp_end: u64
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+    pub page: u64
+    pub run_index: u64
+    pub style: spike_reader.flow.InlineStyle
+}
+
+pub struct Glyph {
+    pub cp_start: u64
+    pub cp_end: u64
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+    pub page: u64
+    pub run_index: u64
+    pub style: spike_reader.flow.InlineStyle
+    pub text: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct Line {
+    pub page: u64
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+    pub glyph_start: u64
+    pub glyph_end: u64
+    pub cp_start: u64
+    pub cp_end: u64
+}
+
+pub struct LayoutImage {
+    pub page: u64
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+    pub src: str
+    pub alt: str
+}
+
+pub struct Layout {
+    pub config: LayoutConfig
+    pub href: str
+    pub page_count: u64
+    pub page_width: u64
+    pub page_height: u64
+    pub glyphs: Vec<Glyph>
+    pub lines: Vec<Line>
+    pub images: Vec<LayoutImage>
+    pub synthetic: bool
+    pub weight: u64
+}
+
+struct Cursor {
+    cfg: LayoutConfig
+    content_w: u64
+    content_h: u64
+    margin: u64
+    glyphs: Vec<Glyph>
+    lines: Vec<Line>
+    images: Vec<LayoutImage>
+    page: u64
+    y: u64
+    page_used: bool
+    line_start: u64
+    line_y: u64
+    line_h: u64
+    x: u64
+    run_index: u64
+    any_content: bool
+}
+
+priv fn has_line(c: Cursor) -> bool {
+    c.glyphs.len() > c.line_start
+}
+
+priv fn finish_line(mut c: Cursor) {
+    if !has_line(c) { return }
+    let gs: u64 = c.line_start
+    let ge: u64 = c.glyphs.len()
+    let first_x: u64 = c.glyphs[gs].x
+    let last_x: u64 = c.glyphs[ge - 1u64].x
+    let last_w: u64 = c.glyphs[ge - 1u64].w
+    let cp_s: u64 = c.glyphs[gs].cp_start
+    let cp_e: u64 = c.glyphs[ge - 1u64].cp_end
+    let line_w: u64 = if last_x + last_w >= first_x { last_x + last_w - first_x } else { 0u64 }
+    c.lines.push(Line {
+        page: c.page,
+        x: first_x,
+        y: c.margin + c.line_y,
+        w: line_w,
+        h: c.line_h,
+        glyph_start: gs,
+        glyph_end: ge,
+        cp_start: cp_s,
+        cp_end: cp_e,
+    })
+    c.y += c.line_h
+    c.line_start = ge
+    c.line_y = c.y
+}
+
+priv fn ensure_page(mut c: Cursor, need_h: u64) {
+    if !c.page_used { return }
+    if c.y + need_h > c.content_h {
+        c.page += 1u64
+        c.y = 0u64
+        c.page_used = false
+    }
+}
+
+priv fn advance(fs: u64, cells: u64) -> u64 {
+    if cells == 0u64 { return 0u64 }
+    let a: u64 = fs * cells / 2u64
+    if a < 1u64 { 1u64 } else { a }
+}
+
+pub fn block_font_size(kind: spike_reader.flow.BlockKind, base: u64) -> u64 {
+    let pct: u64 = match kind {
+        .Heading1 => 160u64,
+        .Heading2 => 140u64,
+        .Heading3 => 125u64,
+        _ => 100u64,
+    }
+    let v: u64 = base * pct / 100u64
+    if v < 1u64 { 1u64 } else { v }
+}
+
+pub fn block_indent(kind: spike_reader.flow.BlockKind, cfg: LayoutConfig) -> u64 {
+    match kind {
+        .ListItem => cfg.list_indent,
+        .Blockquote => cfg.list_indent,
+        .TableCell => cfg.list_indent / 2u64,
+        _ => 0u64,
+    }
+}
+
+fn block_line_height(fs: u64, cfg: LayoutConfig) -> u64 {
+    let v: u64 = fs * cfg.line_height_milli / 1000u64
+    if v < 1u64 { 1u64 } else { v }
+}
+
+priv fn place_text_run(
+    mut c: Cursor,
+    run: spike_reader.flow.Run,
+    fs: u64,
+    lh: u64,
+    left: u64,
+    right: u64,
+    run_index: u64,
+) {
+    let at: u64 = 0u64
+    let cps: u64 = 0u64
+    let n: u64 = run.text.len
+    while at < n {
+        let nb: u64 = std.text.next_grapheme(run.text, at)
+        let cluster: str = run.text[at..nb].clone()
+        let cells: u64 = std.text.grapheme_width(cluster)
+        let cpc: u64 = spike_reader.text.cp_count(cluster)
+        let cp_s: u64 = run.start + cps
+        let cp_e: u64 = cp_s + cpc
+        cps += cpc
+        let adv: u64 = advance(fs, cells)
+        if has_line(c) && adv > 0u64 && c.x + adv > right && c.x > left {
+            finish_line(mut c)
+        }
+        if !has_line(c) {
+            ensure_page(mut c, lh)
+            c.line_y = c.y
+            c.line_h = lh
+            c.x = left
+        }
+        let gx: u64 = c.x
+        let gy: u64 = c.margin + c.line_y
+        let glyph = Glyph {
+            cp_start: cp_s,
+            cp_end: cp_e,
+            x: gx,
+            y: gy,
+            w: adv,
+            h: lh,
+            page: c.page,
+            run_index,
+            style: run.style,
+            text: cluster,
+        }
+        c.glyphs.push(glyph)
+        c.x = gx + adv
+        c.page_used = true
+        c.any_content = true
+        at = nb
+    }
+}
+
+priv fn place_image(mut c: Cursor, run: spike_reader.flow.Run, fs: u64) {
+    if has_line(c) { finish_line(mut c) }
+    let iw: u64 = fs * 8u64
+    if iw > c.content_w { iw = c.content_w }
+    if iw < 1u64 { iw = 1u64 }
+    let ih: u64 = fs * 4u64
+    if ih > c.content_h { ih = c.content_h }
+    if ih < 1u64 { ih = 1u64 }
+    ensure_page(mut c, ih)
+    let ix: u64 = c.margin + (c.content_w - iw) / 2u64
+    let iy: u64 = c.margin + c.y
+    c.images.push(LayoutImage { page: c.page, x: ix, y: iy, w: iw, h: ih, src: run.src.clone(), alt: run.alt.clone() })
+    c.y += ih
+    c.page_used = true
+    c.any_content = true
+}
+
+priv fn block_has_content(block: spike_reader.flow.Block) -> bool {
+    for run in block.runs {
+        if run.kind is .Text && !run.text.is_empty() { return true }
+        if run.kind is .Image { return true }
+        if run.kind is .Break { return true }
+    }
+    false
+}
+
+/// Lay out one chapter flow into pages. Every glyph carries its exact local canonical range.
+pub fn lay_out(flow: spike_reader.flow.ChapterFlow, cfg: LayoutConfig) -> Layout {
+    let twice: u64 = cfg.margin * 2u64
+    let content_w: u64 = if cfg.viewport_width > twice { cfg.viewport_width - twice } else { 1u64 }
+    let content_h: u64 = if cfg.viewport_height > twice { cfg.viewport_height - twice } else { 1u64 }
+    let c = Cursor {
+        cfg,
+        content_w,
+        content_h,
+        margin: cfg.margin,
+        glyphs: Vec.new<Glyph>(),
+        lines: Vec.new<Line>(),
+        images: Vec.new<LayoutImage>(),
+        page: 0u64,
+        y: 0u64,
+        page_used: false,
+        line_start: 0u64,
+        line_y: 0u64,
+        line_h: 1u64,
+        x: cfg.margin,
+        run_index: 0u64,
+        any_content: false,
+    }
+    let first_block: bool = true
+    let gap: u64 = cfg.font_size * cfg.paragraph_gap_milli / 1000u64
+    let right: u64 = cfg.margin + content_w
+    for bi in 0..flow.blocks.len() {
+        let block = flow.blocks[bi]
+        if !block_has_content(block) { continue }
+        if !first_block {
+            c.y += gap
+        }
+        let fs: u64 = block_font_size(block.kind, cfg.font_size)
+        let lh: u64 = block_line_height(fs, cfg)
+        let left: u64 = cfg.margin + block_indent(block.kind, cfg)
+        for ri in 0..block.runs.len() {
+            let run = block.runs[ri]
+            if run.kind is .Text {
+                if run.text.is_empty() { continue }
+                let ridx: u64 = c.run_index
+                c.run_index += 1u64
+                place_text_run(mut c, run, fs, lh, left, right, ridx)
+            } else if run.kind is .Break {
+                if has_line(c) {
+                    finish_line(mut c)
+                } else {
+                    ensure_page(mut c, lh)
+                    c.y += lh
+                    c.page_used = true
+                }
+                c.x = left
+            } else if run.kind is .Image {
+                place_image(mut c, run, fs)
+                c.x = left
+            }
+        }
+        // Close the block's last line even when the next block is empty.
+        if has_line(c) {
+            finish_line(mut c)
+            c.x = left
+        }
+        first_block = false
+    }
+    let page_count: u64 = if c.any_content || flow.synthetic {
+        c.page + 1u64
+    } else if c.lines.len() > 0u64 || c.images.len() > 0u64 {
+        c.page + 1u64
+    } else {
+        0u64
+    }
+    Layout {
+        config: cfg,
+        href: flow.href.clone(),
+        page_count,
+        page_width: cfg.viewport_width,
+        page_height: cfg.viewport_height,
+        glyphs: c.glyphs,
+        lines: c.lines,
+        images: c.images,
+        synthetic: flow.synthetic,
+        weight: flow.weight,
+    }
+}
+
+/// Canonical ranges visible on a page (union of laid-out glyph ranges; synthetic unit for
+/// image-only spine items). Never includes hidden text that was not laid out.
+pub fn page_ranges(l: Layout, page: u64) -> Vec<spike_reader.ranges.Range> {
+    let rs: Vec<spike_reader.ranges.Range> = []
+    for g in l.glyphs {
+        if g.page == page && g.cp_end > g.cp_start {
+            rs.push(spike_reader.ranges.Range { start: g.cp_start, end: g.cp_end })
+        }
+    }
+    if l.synthetic && page < l.page_count {
+        rs.push(spike_reader.ranges.Range { start: 0u64, end: 1u64 })
+    }
+    spike_reader.ranges.normalize(mut rs)
+}
+
+pub fn page_ranges_global(l: Layout, page: u64, base: u64) -> Vec<spike_reader.ranges.Range> {
+    let rs: Vec<spike_reader.ranges.Range> = []
+    for r in page_ranges(l, page) {
+        rs.push(spike_reader.ranges.Range { start: base + r.start, end: base + r.end })
+    }
+    spike_reader.ranges.normalize(mut rs)
+}
+
+/// Headless page text dump: glyph text preserves canonical text (hidden text excluded, line
+/// breaks inserted by layout), plus [image: alt] placeholders.
+pub fn page_dump(l: Layout, page: u64) -> str {
+    let out: str = ""
+    let first_line: bool = true
+    for li in 0..l.lines.len() {
+        let line = l.lines[li]
+        if line.page != page { continue }
+        if !first_line { std.text.push(mut out, "\n") }
+        first_line = false
+        for gi in line.glyph_start..line.glyph_end {
+            std.text.push(mut out, l.glyphs[gi].text)
+        }
+    }
+    for img in l.images {
+        if img.page == page {
+            if !first_line { std.text.push(mut out, "\n") }
+            first_line = false
+            std.text.push(mut out, "[image: ")
+            std.text.push(mut out, img.alt)
+            std.text.push(mut out, " (")
+            std.text.push(mut out, img.src)
+            std.text.push(mut out, ")]")
+        }
+    }
+    out
+}
+
+pub fn all_pages_dump(l: Layout) -> str {
+    let out: str = ""
+    for p in 0..l.page_count {
+        std.text.push(mut out, "--- page ")
+        std.text.push_u64(mut out, p + 1u64)
+        std.text.push(mut out, " ---\n")
+        std.text.push(mut out, page_dump(l, p))
+        std.text.push(mut out, "\n")
+    }
+    out
+}
+
+/// Pages whose visible canonical ranges overlap [start, end) (or the synthetic page).
+pub fn pages_for_range(l: Layout, start: u64, end: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in 0..l.page_count {
+        let rs = page_ranges(l, p)
+        let hit: bool = false
+        for r in rs {
+            if r.start < end && r.end > start {
+                hit = true
+                break
+            }
+        }
+        if hit { out.push(p) }
+    }
+    out
+}
+
+/// Text reconstructed from laid-out glyphs whose canonical range lies inside [start, end),
+/// in layout reading order. Returns "" if a glyph straddles a range boundary (not cluster aligned).
+pub fn laid_out_text_in_range(l: Layout, start: u64, end: u64) -> str {
+    let out: str = ""
+    for g in l.glyphs {
+        if g.cp_end <= start || g.cp_start >= end { continue }
+        if g.cp_start < start || g.cp_end > end { return "" }
+        std.text.push(mut out, g.text)
+    }
+    out
+}
+
+/// Glyphs intersecting [start, end) with their page and style; in layout order.
+pub fn glyphs_in_range(l: Layout, start: u64, end: u64) -> Vec<GlyphBox> {
+    let out: Vec<GlyphBox> = []
+    for g in l.glyphs {
+        if g.cp_end > start && g.cp_start < end {
+            out.push(GlyphBox {
+                cp_start: g.cp_start,
+                cp_end: g.cp_end,
+                x: g.x,
+                y: g.y,
+                w: g.w,
+                h: g.h,
+                page: g.page,
+                run_index: g.run_index,
+                style: g.style,
+            })
+        }
+    }
+    out
+}
+
+/// Position (page, x, y) of the left edge / vertical middle of the glyph starting at cp.
+pub fn glyph_start_pos(l: Layout, cp: u64) -> Option<(u64, u64, u64)> {
+    for g in l.glyphs {
+        if g.cp_start == cp {
+            return .Some((g.page, g.x, g.y + g.h / 2u64))
+        }
+    }
+    .None
+}
+
+/// Position (page, x, y) just after the glyph ending at cp.
+pub fn glyph_end_pos(l: Layout, cp: u64) -> Option<(u64, u64, u64)> {
+    for g in l.glyphs {
+        if g.cp_end == cp {
+            return .Some((g.page, g.x + g.w, g.y + g.h / 2u64))
+        }
+    }
+    .None
+}

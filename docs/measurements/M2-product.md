@@ -8,9 +8,9 @@ M2 wired the M1 spikes into product packages in the root Blood workspace: a file
 
 | Package | Role | Record | Verified result |
 |---|---|---|---|
-| `packages/server` (`sanguine_server`) | `pkg/http` server: setup/login/sessions/CSRF, Argon2id via libsodium FFI, persistent catalog+FTS5, pairing/Bearer devices, `/admin` static hosting, sync routes | [RESULTS.md](../../packages/server/RESULTS.md) | 14/14 Blood tests; 78/78 live contract checks; **47/47 ingest checks**; **59/59 live sync checks** on a real uploaded EPUB including conflict copy + restart |
+| `packages/server` (`sanguine_server`) | `pkg/http` server: setup/login/sessions/CSRF, Argon2id via libsodium FFI, persistent catalog+FTS5, pairing/Bearer devices, `/admin` static hosting, sync routes | [RESULTS.md](../../packages/server/RESULTS.md) | 14/14 Blood tests; 78/78 live contract checks; **57/57 ingest checks**; **63/63 live sync checks** on a real uploaded EPUB including conflict copy + restart |
 | `packages/sync-store` (`sanguine_sync_store`) | Strict JSON codec for all 11 ops, transactional bsqlite persistence, replay loader, pull pages, personal snapshot JSON | [RESULTS.md](../../packages/sync-store/RESULTS.md) | 10/10 Blood tests (all op roundtrips, conflict copies, 410/epoch, file-backed reopen, snapshot JSON); lint 0 findings |
-| `packages/web` (`sanguine_web`) | Blood `pkg/ui`+`ui.web` wasm admin wired to `/api/v1` via export-driven JS bridge; strict CSP bundle served at `/admin` | [RESULTS.md](../../packages/web/RESULTS.md) | wasm **887,632 B**, zero imports; 12/12 VM model tests; stub browser smoke; **real-server browser smoke OK** + persisted SQLite state |
+| `packages/web` (`sanguine_web`) | Blood `pkg/ui`+`ui.web` wasm admin wired to `/api/v1` via export-driven JS bridge; strict CSP bundle served at `/admin` | [RESULTS.md](../../packages/web/RESULTS.md) | wasm **1,044,006 B**, zero imports; 21/21 VM model tests; real-server browser smoke OK (upload/import review/approve/reject/work detail/metadata/duplicate) + persisted SQLite state |
 | `packages/egress` (`sanguine_egress`) | OpenSSL FFI HTTPS client + raw TLS stream, no skip-verify/plaintext fallback | [RESULTS.md](../../packages/egress/RESULTS.md) | 3/3 Blood tests; 26/26 live TLS checks (local mock + public endpoints) |
 | `packages/metadata` (`sanguine_metadata`) | OpenLibrary adapter over TLS egress: ISBN validation, search/parse, covers; server `GET /api/v1/metadata/lookup` | [RESULTS.md](../../packages/metadata/RESULTS.md) | 3/3 Blood tests; 11/11 live server+OpenLibrary checks (cookie + Bearer, invalid ISBN 422, no catalog writes) |
 | `packages/android` (`sanguine_android`, `sanguine_android_core`) | Product Android app (Blood UI + stock C23/Vulkan host): pairing code → saved Bearer token → real catalog + sync status; refresh/forget/search/401/rotation | [RESULTS.md](../../packages/android/RESULTS.md) | 13/13 core tests; APK **1,397,164 B** (arm64-v8a, v3 signed, no DEX); **56/56 runtime checks** on Android 15 API 35 emulator against real server |
@@ -44,8 +44,8 @@ PASS metadata_tests                   ok listed=0 picked=3 executed=3 passed=3 f
 PASS build_metadata_cli               ok: built sanguine_metadata.main -> /tmp/opencode/sanguine-metadata
 PASS egress_live_tls                  TLS_LIVE_TESTS passed=26 failed=0 skipped=0
 PASS server_live_contract             SUMMARY: 78 passed, 0 failed
-PASS server_live_sync                 SUMMARY: 59 passed, 0 failed
-PASS server_live_ingest               INGEST_LIVE_TESTS passed=47 failed=0
+PASS server_live_sync                 SUMMARY: 63 passed, 0 failed
+PASS server_live_ingest               INGEST_LIVE_TESTS passed=57 failed=0
 PASS server_live_metadata             METADATA_LIVE_TESTS passed=11 failed=0
 PASS web_real_smoke                   WEB REAL SMOKE OK
 PASS android_tests                    ok listed=0 picked=13 executed=2 passed=13 failed=0 skipped=0 refused=0

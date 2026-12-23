@@ -1,0 +1,418 @@
+/// Derived per-work reading view for GET /api/v1/works/{id}/reading (never accepts writes).
+namespace sanguine_server
+
+@derive(std.Json)
+struct RangeView {
+    start: u64,
+    end: u64,
+}
+
+@derive(std.Json)
+struct PositionView {
+    device_id: str,
+    kind: str,
+    page: u64,
+    global_offset: u64,
+    progression_milli: u64,
+    reason: str,
+    seq: u64,
+}
+
+@derive(std.Json)
+struct ReadingStateView {
+    asset_id: str,
+    status: str,
+    rating: u64,
+    notes: str,
+    started_at: u64,
+    finished_at: Option<u64>,
+    physical_page: u64,
+}
+
+@derive(std.Json)
+struct ReadingAssetView {
+    asset_id: str,
+    coord_total: u64,
+    coord_version: str,
+    covered_units: u64,
+    ranges: Vec<RangeView>,
+    contiguous_frontier_end: u64,
+    furthest_read_end: u64,
+    max_visited_end: u64,
+    suggested_finish: bool,
+    positions: Vec<PositionView>,
+}
+
+@derive(std.Json)
+struct AnnotationView {
+    annotation_id: str,
+    asset_id: str,
+    kind: str,
+    anchor: str,
+    quote: str,
+    note: str,
+    style: str,
+    chapter_title: str,
+    range: Option<RangeView>,
+    deleted: bool,
+    conflict_of: str,
+}
+
+@derive(std.Json)
+struct WorkReadingView {
+    work_id: str,
+    assets: Vec<ReadingAssetView>,
+    reading_states: Vec<ReadingStateView>,
+    annotations: Vec<AnnotationView>,
+}
+
+@derive(sql.Row)
+struct WorkAssetRow {
+    id: str,
+    coord_total: i64,
+    coord_version: str,
+}
+
+fn range_views(rs: Vec<spike_sync.Range>) -> Vec<RangeView> {
+    let out: Vec<RangeView> = Vec.with_capacity<RangeView>(rs.len())
+    for i in 0..rs.len() {
+        let r = rs[i]
+        out.push(RangeView { start: r.start, end: r.end })
+    }
+    out
+}
+
+fn map_has_key(m: Map<str, bool>, k: str) -> bool {
+    m.get_view(k) is .Some(_)
+}
+
+pub fn handle_work_reading(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let exists: Option<WorkView> = try { get_work(work_id.clone())? } catch { _ => return error_500() }
+    match exists { .Some(_) => (), .None => return error_404_detail("work not found") }
+    let epoch: str = match ensure_log_epoch() { .Some(e) => e, .None => return error_500() }
+    let srv: spike_sync.Server = match load_sync_server(user.id.clone(), epoch) { .Some(s) => s, .None => return error_500() }
+    let asset_rows: Vec<WorkAssetRow> = try {
+        sql.query_as<WorkAssetRow>(
+            "SELECT a.id AS id, COALESCE(a.coord_total, 0) AS coord_total, COALESCE(a.coord_version, 'fixed_pages') AS coord_version FROM assets a JOIN copies c ON c.id = a.copy_id JOIN editions e ON e.id = c.edition_id WHERE e.work_id = ? AND e.deleted_at IS NULL AND c.deleted_at IS NULL AND a.deleted_at IS NULL AND a.state = 'ready' ORDER BY a.created_at ASC, a.id ASC",
+            [sql.text(work_id.clone())],
+        )?
+    } catch {
+        _ => return error_500(),
+    }
+    let asset_ids: Map<str, bool> = Map.new<str, bool>()
+    for i in 0..asset_rows.len() { asset_ids.insert(asset_rows[i].id.clone(), true) }
+    let assets: Vec<ReadingAssetView> = Vec.with_capacity<ReadingAssetView>(asset_rows.len())
+    let reading_states: Vec<ReadingStateView> = Vec.with_capacity<ReadingStateView>(asset_rows.len())
+    for i in 0..asset_rows.len() {
+        let ar = asset_rows[i].clone()
+        let mut_rs: spike_sync.ReadAssetState = spike_sync.ReadAssetState {}
+        let has_rs: bool = srv.state.read_states.get_view(ar.id.clone()) is .Some(_)
+        if has_rs {
+            mut_rs = match srv.state.read_states.get_view(ar.id.clone()) {
+                .Some(v) => v.to_owned(),
+                .None => spike_sync.ReadAssetState {},
+            }
+        }
+        let positions: Vec<PositionView> = Vec.with_capacity<PositionView>(2u64)
+        for dk in srv.state.positions.keys_view() {
+            match srv.state.positions.get_view(dk.clone()) {
+                .Some(pv) => {
+                    let p = pv.to_owned()
+                    if p.asset_id == ar.id {
+                        positions.push(PositionView {
+                            device_id: p.device_id,
+                            kind: p.locator.kind,
+                            page: p.locator.page,
+                            global_offset: p.locator.global_offset,
+                            progression_milli: p.locator.progression_milli,
+                            reason: p.reason,
+                            seq: p.seq,
+                        })
+                    }
+                },
+                .None => (),
+            }
+        }
+        positions.sort_by { a, b => a.seq.cmp(b.seq) }
+        assets.push(ReadingAssetView {
+            asset_id: ar.id.clone(),
+            coord_total: if ar.coord_total > 0i64 { ar.coord_total.to_u64() } else if has_rs { mut_rs.coord_total } else { 0u64 },
+            coord_version: if ar.coord_version.len > 0u64 { ar.coord_version.clone() } else { mut_rs.coord_version.clone() },
+            covered_units: if has_rs { mut_rs.covered_units } else { 0u64 },
+            ranges: if has_rs { range_views(mut_rs.ranges.clone()) } else { Vec.new<RangeView>() },
+            contiguous_frontier_end: if has_rs { mut_rs.contiguous_frontier_end } else { 0u64 },
+            furthest_read_end: if has_rs { mut_rs.furthest_read_end } else { 0u64 },
+            max_visited_end: if has_rs { mut_rs.max_visited_end } else { 0u64 },
+            suggested_finish: if has_rs { mut_rs.suggested_finish } else { false },
+            positions: positions,
+        })
+        if srv.state.reading_states.get_view(ar.id.clone()) is .Some(rv) {
+            let r = rv.to_owned()
+            reading_states.push(ReadingStateView {
+                asset_id: ar.id.clone(),
+                status: r.status.value,
+                rating: r.rating.value,
+                notes: r.notes.value,
+                started_at: r.started_at.value,
+                finished_at: if r.finished_at.set && r.finished_at.present { Option.Some(r.finished_at.value) } else { Option.None },
+                physical_page: r.physical_page.value,
+            })
+        }
+    }
+    let annotations: Vec<AnnotationView> = Vec.with_capacity<AnnotationView>(4u64)
+    for ak in srv.state.annotations.keys_view() {
+        match srv.state.annotations.get_view(ak.clone()) {
+            .Some(av) => {
+                let a = av.to_owned()
+                if map_has_key(asset_ids, a.asset_id.clone()) {
+                    annotations.push(AnnotationView {
+                        annotation_id: a.annotation_id,
+                        asset_id: a.asset_id,
+                        kind: a.kind,
+                        anchor: a.anchor.value,
+                        quote: a.quote.value,
+                        note: a.note.value,
+                        style: a.style.value,
+                        chapter_title: a.chapter_title.value,
+                        range: if a.range.set && a.range.has_range { Option.Some(RangeView { start: a.range.value.start, end: a.range.value.end }) } else { Option.None },
+                        deleted: a.deleted.set && a.deleted.value,
+                        conflict_of: a.conflict_of,
+                    })
+                }
+            },
+            .None => (),
+        }
+    }
+    annotations.sort_by { a, b => a.annotation_id.cmp(b.annotation_id) }
+    let body: WorkReadingView = WorkReadingView { work_id: work_id, assets: assets, reading_states: reading_states, annotations: annotations }
+    http.Response.json(200u16, body)
+}
+@derive(std.Json)
+struct AnnotationListResponse {
+    items: Vec<AnnotationView>,
+    next_cursor: Option<str>,
+}
+
+@derive(std.Json)
+struct OverviewCounts {
+    unread: u64,
+    reading: u64,
+    finished: u64,
+    with_progress: u64,
+}
+
+@derive(std.Json)
+struct OverviewEntry {
+    work_id: str,
+    title: str,
+    authors: Vec<str>,
+    asset_id: str,
+    format: str,
+    coord_total: u64,
+    coord_version: str,
+    status: str,
+    rating: u64,
+    covered_units: u64,
+    annotation_count: u64,
+    resume_device_id: Option<str>,
+    resume_page: Option<u64>,
+    resume_global_offset: Option<u64>,
+    resume_progression_milli: Option<u64>,
+    resume_seq: u64,
+}
+
+@derive(std.Json)
+struct ReadingOverviewResponse {
+    counts: OverviewCounts,
+    entries: Vec<OverviewEntry>,
+}
+
+@derive(sql.Row)
+struct OverviewAssetRow {
+    asset_id: str,
+    work_id: str,
+    format: str,
+    coord_total: i64,
+    coord_version: str,
+}
+
+/// GET /api/v1/annotations?work_id=&asset_id=&kind= — current annotations + conflict copies.
+pub fn handle_annotations(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let pairs: Vec<(str, str)> = match sync_query_pairs(req) {
+        .Some(p) => p,
+        .None => return error_400("malformed_request", "malformed query string"),
+    }
+    let work_filter: str = "".clone()
+    let asset_filter: str = "".clone()
+    let kind_filter: str = "".clone()
+    for i in 0..pairs.len() {
+        let k = pairs[i].0.clone()
+        let v = pairs[i].1.trim().clone()
+        if k == "work_id" { work_filter = v }
+        else if k == "asset_id" { asset_filter = v }
+        else if k == "kind" { kind_filter = v }
+    }
+    let epoch: str = match ensure_log_epoch() { .Some(e) => e, .None => return error_500() }
+    let srv: spike_sync.Server = match load_sync_server(user.id.clone(), epoch) { .Some(s) => s, .None => return error_500() }
+    let allowed: Map<str, bool> = Map.new<str, bool>()
+    if work_filter.len > 0u64 {
+        let rows: Vec<WorkAssetRow> = try {
+            sql.query_as<WorkAssetRow>(
+                "SELECT a.id AS id, COALESCE(a.coord_total, 0) AS coord_total, COALESCE(a.coord_version, 'fixed_pages') AS coord_version FROM assets a JOIN copies c ON c.id = a.copy_id JOIN editions e ON e.id = c.edition_id WHERE e.work_id = ? AND e.deleted_at IS NULL AND c.deleted_at IS NULL AND a.deleted_at IS NULL AND a.state = 'ready'",
+                [sql.text(work_filter.clone())],
+            )?
+        } catch {
+            _ => return error_500(),
+        }
+        for i in 0..rows.len() { allowed.insert(rows[i].id.clone(), true) }
+    }
+    let items: Vec<AnnotationView> = Vec.with_capacity<AnnotationView>(8u64)
+    for ak in srv.state.annotations.keys_view() {
+        match srv.state.annotations.get_view(ak.clone()) {
+            .Some(av) => {
+                let a = av.to_owned()
+                let deleted: bool = a.deleted.set && a.deleted.value
+                if deleted { continue }
+                if asset_filter.len > 0u64 && a.asset_id != asset_filter { continue }
+                if work_filter.len > 0u64 && !map_has_key(allowed, a.asset_id.clone()) { continue }
+                if kind_filter.len > 0u64 && a.kind != kind_filter { continue }
+                items.push(AnnotationView {
+                    annotation_id: a.annotation_id,
+                    asset_id: a.asset_id,
+                    kind: a.kind,
+                    anchor: a.anchor.value,
+                    quote: a.quote.value,
+                    note: a.note.value,
+                    style: a.style.value,
+                    chapter_title: a.chapter_title.value,
+                    range: if a.range.set && a.range.has_range { Option.Some(RangeView { start: a.range.value.start, end: a.range.value.end }) } else { Option.None },
+                    deleted: false,
+                    conflict_of: a.conflict_of,
+                })
+            },
+            .None => (),
+        }
+    }
+    items.sort_by { a, b => a.annotation_id.cmp(b.annotation_id) }
+    let body: AnnotationListResponse = AnnotationListResponse { items: items, next_cursor: Option.None }
+    http.Response.json(200u16, body)
+}
+
+/// GET /api/v1/reading/overview — derived library reading dashboard (one entry per work, latest ready asset).
+pub fn handle_reading_overview(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let epoch: str = match ensure_log_epoch() { .Some(e) => e, .None => return error_500() }
+    let srv: spike_sync.Server = match load_sync_server(user.id.clone(), epoch) { .Some(s) => s, .None => return error_500() }
+    let rows: Vec<OverviewAssetRow> = try {
+        sql.query_as<OverviewAssetRow>(
+            "SELECT a.id AS asset_id, e.work_id AS work_id, a.format AS format, COALESCE(a.coord_total, 0) AS coord_total, COALESCE(a.coord_version, 'fixed_pages') AS coord_version FROM assets a JOIN copies c ON c.id = a.copy_id JOIN editions e ON e.id = c.edition_id WHERE a.state = 'ready' AND a.deleted_at IS NULL AND c.deleted_at IS NULL AND e.deleted_at IS NULL ORDER BY a.created_at DESC, a.id DESC",
+            [],
+        )?
+    } catch {
+        _ => return error_500(),
+    }
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let entries: Vec<OverviewEntry> = Vec.with_capacity<OverviewEntry>(rows.len())
+    let unread: u64 = 0u64
+    let reading: u64 = 0u64
+    let finished: u64 = 0u64
+    let with_progress: u64 = 0u64
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        if map_has_key(seen, r.work_id.clone()) { continue }
+        seen.insert(r.work_id.clone(), true)
+        let work: Option<WorkView> = try { get_work(r.work_id.clone())? } catch { _ => Option.None }
+        let w: WorkView = match work { .Some(v) => v, .None => continue }
+        let coord_total: u64 = if r.coord_total > 0i64 { r.coord_total.to_u64() } else { 0u64 }
+        let mut_rs: spike_sync.ReadAssetState = spike_sync.ReadAssetState {}
+        let has_rs: bool = srv.state.read_states.get_view(r.asset_id.clone()) is .Some(_)
+        if has_rs {
+            mut_rs = match srv.state.read_states.get_view(r.asset_id.clone()) {
+                .Some(v) => v.to_owned(),
+                .None => spike_sync.ReadAssetState {},
+            }
+        }
+        let status: str = "unread".clone()
+        let rating: u64 = 0u64
+        if srv.state.reading_states.get_view(r.asset_id.clone()) is .Some(rv) {
+            let rs = rv.to_owned()
+            if rs.status.set && rs.status.value.len > 0u64 { status = rs.status.value.clone() }
+            rating = rs.rating.value
+        }
+        let covered: u64 = if has_rs { mut_rs.covered_units } else { 0u64 }
+        let r_dev: Option<str> = Option.None
+        let r_page: Option<u64> = Option.None
+        let r_off: Option<u64> = Option.None
+        let r_prog: Option<u64> = Option.None
+        let r_seq: u64 = 0u64
+        for dk in srv.state.positions.keys_view() {
+            match srv.state.positions.get_view(dk.clone()) {
+                .Some(pv) => {
+                    let p = pv.to_owned()
+                    if p.asset_id == r.asset_id && p.seq >= r_seq {
+                        r_dev = Option.Some(p.device_id.clone())
+                        r_page = Option.Some(p.locator.page)
+                        r_off = Option.Some(p.locator.global_offset)
+                        r_prog = Option.Some(p.locator.progression_milli)
+                        r_seq = p.seq
+                    }
+                },
+                .None => (),
+            }
+        }
+        let ann_count: u64 = 0u64
+        for ak in srv.state.annotations.keys_view() {
+            match srv.state.annotations.get_view(ak.clone()) {
+                .Some(av) => {
+                    let a = av.to_owned()
+                    if a.asset_id == r.asset_id && !(a.deleted.set && a.deleted.value) { ann_count += 1u64 }
+                },
+                .None => (),
+            }
+        }
+        let effective_status: str = if status == "unread" && covered > 0u64 { "reading".clone() } else { status.clone() }
+        if effective_status == "finished" { finished += 1u64 }
+        else if effective_status == "reading" || covered > 0u64 || r_seq > 0u64 { reading += 1u64 }
+        else { unread += 1u64 }
+        if covered > 0u64 || r_seq > 0u64 || ann_count > 0u64 { with_progress += 1u64 }
+        entries.push(OverviewEntry {
+            work_id: w.id.clone(),
+            title: w.title.clone(),
+            authors: w.authors.clone(),
+            asset_id: r.asset_id.clone(),
+            format: r.format.clone(),
+            coord_total: if coord_total > 0u64 { coord_total } else if has_rs { mut_rs.coord_total } else { 0u64 },
+            coord_version: r.coord_version.clone(),
+            status: effective_status,
+            rating: rating,
+            covered_units: covered,
+            annotation_count: ann_count,
+            resume_device_id: r_dev,
+            resume_page: r_page,
+            resume_global_offset: r_off,
+            resume_progression_milli: r_prog,
+            resume_seq: r_seq,
+        })
+    }
+    entries.sort_by { a, b => b.resume_seq.cmp(a.resume_seq) }
+    let body: ReadingOverviewResponse = ReadingOverviewResponse {
+        counts: OverviewCounts { unread: unread, reading: reading, finished: finished, with_progress: with_progress },
+        entries: entries,
+    }
+    http.Response.json(200u16, body)
+}

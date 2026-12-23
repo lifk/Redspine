@@ -1,0 +1,206 @@
+/// Full work aggregate for GET /api/v1/works/{id}: work fields + editions/copies/assets metadata.
+namespace sanguine_server
+
+@derive(std.Json)
+struct AssetDetail {
+    id: str,
+    sha256: str,
+    byte_size: u64,
+    format: str,
+    media_type: str,
+    original_filename: str,
+    state: str,
+    coord_space: Option<str>,
+    coord_total: Option<u64>,
+    coord_version: Option<str>,
+}
+
+@derive(std.Json)
+struct CopyDetail {
+    id: str,
+    kind: str,
+    ownership_status: str,
+    condition: str,
+    location: Option<str>,
+    assets: Vec<AssetDetail>,
+}
+
+@derive(std.Json)
+struct EditionDetail {
+    id: str,
+    title: str,
+    binding: str,
+    page_count: Option<u64>,
+    copies: Vec<CopyDetail>,
+}
+
+@derive(std.Json)
+struct WorkDetail {
+    id: str,
+    title: str,
+    authors: Vec<str>,
+    subtitle: Option<str>,
+    description: Option<str>,
+    revision: u64,
+    editions: Vec<EditionDetail>,
+}
+
+@derive(sql.Row)
+struct DetailWorkRow {
+    id: str,
+    title: str,
+    subtitle: str,
+    description: str,
+    revision: i64,
+    authors: str,
+}
+
+@derive(sql.Row)
+struct DetailEditionRow {
+    id: str,
+    title: str,
+    binding: str,
+    page_count: i64,
+}
+
+@derive(sql.Row)
+struct DetailCopyRow {
+    id: str,
+    kind: str,
+    ownership_status: str,
+    condition: str,
+    location: str,
+}
+
+@derive(sql.Row)
+struct DetailAssetRow {
+    id: str,
+    sha256: str,
+    byte_size: i64,
+    format: str,
+    media_type: str,
+    original_filename: str,
+    state: str,
+    coord_space: str,
+    coord_total: i64,
+    coord_version: str,
+}
+
+pub fn get_work_detail(work_id: str) -> Option<WorkDetail> needs { sql.Db } fails { sql.Error } {
+    let row: Option<DetailWorkRow> = sql.query_opt<DetailWorkRow>(
+        "SELECT w.id AS id, w.title AS title, COALESCE(w.subtitle, '') AS subtitle, COALESCE(w.description, '') AS description, w.revision AS revision, COALESCE(s.authors, '') AS authors FROM works w LEFT JOIN work_search s ON s.work_id = w.id WHERE w.id = ? AND w.deleted_at IS NULL LIMIT 1",
+        [sql.text(work_id)],
+    )?
+    let w: DetailWorkRow = match row { .Some(v) => v, .None => return Option.None }
+    let authors: Vec<str> = authors_for_work(w.id.clone(), w.authors.clone())?
+    let editions_rows: Vec<DetailEditionRow> = sql.query_as<DetailEditionRow>(
+        "SELECT id AS id, COALESCE(title, '') AS title, binding AS binding, COALESCE(page_count, 0) AS page_count FROM editions WHERE work_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
+        [sql.text(work_id.clone())],
+    )?
+    let editions: Vec<EditionDetail> = Vec.with_capacity<EditionDetail>(editions_rows.len())
+    for i in 0..editions_rows.len() {
+        let e = editions_rows[i].clone()
+        let copies_rows: Vec<DetailCopyRow> = sql.query_as<DetailCopyRow>(
+            "SELECT id AS id, kind AS kind, ownership_status AS ownership_status, condition AS condition, COALESCE(location, '') AS location FROM copies WHERE edition_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
+            [sql.text(e.id.clone())],
+        )?
+        let copies: Vec<CopyDetail> = Vec.with_capacity<CopyDetail>(copies_rows.len())
+        for j in 0..copies_rows.len() {
+            let c = copies_rows[j].clone()
+            let assets_rows: Vec<DetailAssetRow> = sql.query_as<DetailAssetRow>(
+                "SELECT id AS id, sha256 AS sha256, byte_size AS byte_size, format AS format, media_type AS media_type, original_filename AS original_filename, state AS state, COALESCE(coord_space, '') AS coord_space, COALESCE(coord_total, 0) AS coord_total, COALESCE(coord_version, '') AS coord_version FROM assets WHERE copy_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
+                [sql.text(c.id.clone())],
+            )?
+            let assets: Vec<AssetDetail> = Vec.with_capacity<AssetDetail>(assets_rows.len())
+            for k in 0..assets_rows.len() {
+                let a = assets_rows[k].clone()
+                assets.push(AssetDetail {
+                    id: a.id,
+                    sha256: a.sha256,
+                    byte_size: if a.byte_size > 0i64 { a.byte_size.to_u64() } else { 0u64 },
+                    format: a.format,
+                    media_type: a.media_type,
+                    original_filename: a.original_filename,
+                    state: a.state,
+                    coord_space: if a.coord_space.len > 0u64 { Option.Some(a.coord_space) } else { Option.None },
+                    coord_total: if a.coord_total > 0i64 { Option.Some(a.coord_total.to_u64()) } else { Option.None },
+                    coord_version: if a.coord_version.len > 0u64 { Option.Some(a.coord_version) } else { Option.None },
+                })
+            }
+            copies.push(CopyDetail {
+                id: c.id,
+                kind: c.kind,
+                ownership_status: c.ownership_status,
+                condition: c.condition,
+                location: if c.location.len > 0u64 { Option.Some(c.location) } else { Option.None },
+                assets: assets,
+            })
+        }
+        editions.push(EditionDetail {
+            id: e.id,
+            title: e.title,
+            binding: e.binding,
+            page_count: if e.page_count > 0i64 { Option.Some(e.page_count.to_u64()) } else { Option.None },
+            copies: copies,
+        })
+    }
+    Option.Some(WorkDetail {
+        id: w.id,
+        title: w.title,
+        authors: authors,
+        subtitle: if w.subtitle.len > 0u64 { Option.Some(w.subtitle) } else { Option.None },
+        description: if w.description.len > 0u64 { Option.Some(w.description) } else { Option.None },
+        revision: if w.revision > 0i64 { w.revision.to_u64() } else { 1u64 },
+        editions: editions,
+    })
+}
+@derive(sql.Row)
+struct IdRow {
+    id: str,
+}
+
+/// DELETE /api/v1/works/{id} — soft-delete work, editions, copies and assets; append catalog delete event.
+pub fn handle_work_delete(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let _ = user
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let work_opt: Option<WorkView> = try { get_work(work_id.clone())? } catch { _ => return error_500() }
+    let work: WorkView = match work_opt { .Some(w) => w, .None => return error_404_detail("work not found") }
+    let edition_ids: Vec<IdRow> = try {
+        sql.query_as<IdRow>("SELECT id AS id FROM editions WHERE work_id = ? AND deleted_at IS NULL", [sql.text(work_id.clone())])?
+    } catch {
+        _ => return error_500(),
+    }
+    let copy_ids: Vec<str> = Vec.new<str>()
+    for i in 0..edition_ids.len() {
+        let rows: Vec<IdRow> = try {
+            sql.query_as<IdRow>("SELECT id AS id FROM copies WHERE edition_id = ? AND deleted_at IS NULL", [sql.text(edition_ids[i].id.clone())])?
+        } catch {
+            _ => return error_500(),
+        }
+        for j in 0..rows.len() { copy_ids.push(rows[j].id.clone()) }
+    }
+    let now: i64 = now_ms()
+    let rev: u64 = work.revision + 1u64
+    let ok: bool = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            for i in 0..edition_ids.len() {
+                let _ = tx.exec(spike_store.q("UPDATE editions SET deleted_at = ?, updated_at = ? WHERE id = ?", [sql.int(now), sql.int(now), sql.text(edition_ids[i].id.clone())]))?
+            }
+            for j in 0..copy_ids.len() {
+                let _ = tx.exec(spike_store.q("UPDATE copies SET deleted_at = ?, updated_at = ? WHERE id = ?", [sql.int(now), sql.int(now), sql.text(copy_ids[j].clone())]))?
+                let _ = tx.exec(spike_store.q("UPDATE assets SET deleted_at = ?, updated_at = ? WHERE copy_id = ? AND deleted_at IS NULL", [sql.int(now), sql.int(now), sql.text(copy_ids[j].clone())]))?
+            }
+            let _ = tx.exec(spike_store.q("UPDATE works SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ?", [sql.int(now), sql.int(rev.to_i64()), sql.int(now), sql.text(work_id.clone())]))?
+            let _ = tx.exec(spike_store.q("INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'delete', ?, ?)", [sql.text(work_id.clone()), sql.int(rev.to_i64()), sql.int(now)]))?
+            true
+        })?
+    } catch {
+        _ => false,
+    }
+    if !ok { return error_500() }
+    http.Response.no_content()
+}
