@@ -350,6 +350,60 @@ def main():
         st, _, _, _, _ = push(tok2, dev2, epoch, [])
         check("revoked device push -> 401", st == 401, f"status={st}")
 
+        # ---- Sync compaction / archive ----
+        seq_pre_compact = status_seq(port, tok1)
+        st, _, _, text, ar0 = req(port, "GET", "/api/v1/sync/archive", headers=bearer(tok1))
+        check("archive stats before compaction", st == 200 and ar0["personal_seq"] == seq_pre_compact and ar0["snapshot_seq"] == 0 and ar0["min_retained_seq"] == 1 and ar0["active_ops"] == seq_pre_compact and ar0["archived_ops"] == 0 and ar0["archived_min_seq"] == 0 and ar0["items"] == [] and ar0["log_epoch"] == epoch, f"status={st} {text[:300]}")
+        st_bc, hdrs_bc, _, _, snap_before_compact = req(port, "GET", "/api/v1/sync/snapshot", headers=bearer(tok1))
+        etag_before_compact = hdrs_bc.get("etag")
+        st, _, _, _, _ = req(port, "POST", "/api/v1/sync/compact", {})
+        check("compact without auth -> 401", st == 401, f"status={st}")
+        st, _, _, _, _ = req(port, "POST", "/api/v1/sync/compact", {}, headers={"Cookie": cookie, "Content-Type": "application/json"})
+        check("compact web without CSRF -> 403", st == 403, f"status={st}")
+        st, _, _, text, comp = req(port, "POST", "/api/v1/sync/compact", {}, headers=web)
+        ok = (st == 200 and comp.get("status") == "ok" and comp.get("snapshot_seq") == seq_pre_compact
+              and comp.get("min_retained_seq") == seq_pre_compact + 1 and comp.get("personal_seq") == seq_pre_compact
+              and comp.get("catalog_seq", 0) >= 1 and comp.get("archived_this_run") == seq_pre_compact
+              and comp.get("active_ops") == 0 and comp.get("archived_ops") == seq_pre_compact
+              and comp.get("archived_bytes", 0) > 0 and comp.get("state_json_bytes", 0) > 2 and comp.get("log_epoch") == epoch)
+        check("web compact archives active ops into snapshot baseline", ok, f"status={st} {text[:400]}")
+        st, _, _, _, status_c = req(port, "GET", "/api/v1/sync/status", headers=bearer(tok1))
+        check("status reports compacted archive metadata", st == 200 and status_c["personal_seq"] == seq_pre_compact and status_c["snapshot_seq"] == seq_pre_compact and status_c["min_retained_seq"] == seq_pre_compact + 1 and status_c["active_ops"] == 0 and status_c["archived_ops"] == seq_pre_compact and status_c["log_epoch"] == epoch, str(status_c)[:300])
+        st, _, _, text, p410 = req(port, "GET", "/api/v1/sync/ops?after=0", headers=bearer(tok1))
+        check("old cursor after compaction -> 410 cursor_expired", st == 410 and p410.get("code") == "cursor_expired" and p410.get("snapshot_seq") == seq_pre_compact and p410.get("min_retained_seq") == seq_pre_compact + 1 and p410.get("log_epoch") == epoch, f"status={st} {text[:300]}")
+        st, _, _, _, p_at = req(port, "GET", f"/api/v1/sync/ops?after={seq_pre_compact}", headers=bearer(tok1))
+        check("pull at compacted cursor succeeds empty", st == 200 and p_at["ops"] == [] and p_at["next_cursor"] == seq_pre_compact and p_at["min_retained_seq"] == seq_pre_compact + 1, str(p_at)[:200])
+        st, _, _, text, ar1 = req(port, "GET", "/api/v1/sync/archive?after=0&limit=5", headers=bearer(tok1))
+        aitems = ar1.get("items", []) if isinstance(ar1, dict) else []
+        check("archive list pages archived ops", st == 200 and len(aitems) == 5 and [x["seq"] for x in aitems] == [1, 2, 3, 4, 5] and aitems[0]["op_id"] == "op-pos-1" and aitems[0]["type"] == "position.update" and "op-pos-1" in aitems[0]["payload_json"] and aitems[0]["archived_at"] and ar1["has_more"] is True and ar1["next_cursor"] == 5 and ar1["archived_ops"] == seq_pre_compact and ar1["archived_min_seq"] == 1 and ar1["archived_max_seq"] == seq_pre_compact, f"status={st} {text[:400]}")
+        st, _, _, text, ar2 = req(port, "GET", f"/api/v1/sync/archive?after={ar1['next_cursor']}&limit=200", headers=bearer(tok1))
+        check("archive list remainder has all ops", st == 200 and ar2["has_more"] is False and len(ar2["items"]) == seq_pre_compact - 5 and ar2["items"][-1]["seq"] == seq_pre_compact and ar2["next_cursor"] == seq_pre_compact, f"status={st} {text[:200]}")
+        st, hdrs, _, _, snap_after_compact = req(port, "GET", "/api/v1/sync/snapshot", headers=bearer(tok1))
+        check("snapshot state unchanged after compaction", st == 200 and snap_after_compact["personal"] == snap_before_compact["personal"] and snap_after_compact["snapshot_seq"] == seq_pre_compact and snap_after_compact["min_retained_seq"] == seq_pre_compact + 1 and hdrs.get("etag") == etag_before_compact, f"etag {etag_before_compact} -> {hdrs.get('etag')}")
+        st, _, _, text, js = push(tok1, dev1, epoch, ops1)
+        check("dedupe of archived ops survives compaction", st == 200 and len(js.get("duplicates", [])) == len(ops1) and not js.get("accepted") and js["server_seq"] == seq_pre_compact, text[:300])
+        st, _, _, text, js = req(port, "POST", "/api/v1/sync/compact", {"through_seq": seq_pre_compact + 50}, headers=web)
+        check("compact beyond personal_seq -> 422", st == 422 and (js or {}).get("code") == "validation_failed", f"status={st} {text[:200]}")
+        st, _, _, text, js = req(port, "POST", "/api/v1/sync/compact", "{bad", headers={**web, "Content-Type": "application/json"})
+        check("compact malformed JSON -> 400", st == 400 and (js or {}).get("code") == "malformed_json", f"status={st} {text[:200]}")
+        # Post-compaction pushes: new active ops at seq+1/seq+2, then partial compaction by bearer.
+        post1 = [op("op-post-1", dev1, "position.update", {"asset_id": asset_id, "locator": {"kind": "epub_flow", "page": 2, "global_offset": 40, "progression_milli": 400}, "reason": "jump", "progression": 4, "total_progression": 10}, {"asset_id": asset_id}, 61)]
+        post2 = [op("op-post-2", dev1, "annotation.create", {"annotation_id": "ann-post", "asset_id": asset_id, "kind": "note", "anchor": "a-post", "range": [30, 40], "quote": "post", "note": "after compact", "style": "green", "chapter_title": "1", "conflict_of": ""}, {"asset_id": asset_id, "annotation_id": "ann-post"}, 62)]
+        st, _, _, text, js = push(tok1, dev1, epoch, post1)
+        check("push after compaction accepted at seq+1", st == 200 and len(js.get("accepted", [])) == 1 and js["server_seq"] == seq_pre_compact + 1, text[:300])
+        st, _, _, text, js = push(tok1, dev1, epoch, post2)
+        check("second post-compaction push at seq+2", st == 200 and len(js.get("accepted", [])) == 1 and js["server_seq"] == seq_pre_compact + 2, text[:300])
+        st, _, _, text, comp2 = req(port, "POST", "/api/v1/sync/compact", {"through_seq": seq_pre_compact + 1}, headers=bearer(tok1))
+        check("partial compaction via device bearer", st == 200 and comp2["snapshot_seq"] == seq_pre_compact + 1 and comp2["min_retained_seq"] == seq_pre_compact + 2 and comp2["archived_this_run"] == 1 and comp2["active_ops"] == 1 and comp2["archived_ops"] == seq_pre_compact + 1, f"status={st} {text[:300]}")
+        st, _, _, _, p_partial_old = req(port, "GET", f"/api/v1/sync/ops?after={seq_pre_compact}", headers=bearer(tok1))
+        check("cursor before partial snapshot -> 410", st == 410 and p_partial_old.get("code") == "cursor_expired" and p_partial_old.get("snapshot_seq") == seq_pre_compact + 1 and p_partial_old.get("min_retained_seq") == seq_pre_compact + 2, str(p_partial_old)[:200])
+        st, _, _, text, p_partial_ok = req(port, "GET", f"/api/v1/sync/ops?after={seq_pre_compact + 1}", headers=bearer(tok1))
+        check("pull suffix after partial compaction", st == 200 and len(p_partial_ok["ops"]) == 1 and p_partial_ok["ops"][0]["seq"] == seq_pre_compact + 2 and p_partial_ok["ops"][0]["op_id"] == "op-post-2", f"status={st} {text[:200]}")
+        st, _, _, _, status_p = req(port, "GET", "/api/v1/sync/status", headers=bearer(tok1))
+        check("status after partial compaction", status_p["personal_seq"] == seq_pre_compact + 2 and status_p["snapshot_seq"] == seq_pre_compact + 1 and status_p["min_retained_seq"] == seq_pre_compact + 2 and status_p["active_ops"] == 1 and status_p["archived_ops"] == seq_pre_compact + 1 and status_p["log_epoch"] == epoch, str(status_p)[:300])
+        st, _, _, text, js = req(port, "POST", "/api/v1/sync/compact", {"through_seq": 1}, headers=web)
+        check("compact before snapshot_seq -> 422", st == 422 and (js or {}).get("code") == "validation_failed", f"status={st} {text[:200]}")
+
         # ---- Restart persistence ----
         seq_before_restart = status_seq(port, tok1)
         st, hdrs, _, _, snap_before = req(port, "GET", "/api/v1/sync/snapshot", headers=bearer(tok1))
@@ -358,6 +412,7 @@ def main():
         srv, logf = start_server(args.binary, port, db, web_dir)
         st, _, _, _, status_after = req(port, "GET", "/api/v1/sync/status", headers=bearer(tok1))
         check("token + seq survive restart", st == 200 and status_after["personal_seq"] == seq_before_restart and status_after["log_epoch"] == epoch, str(status_after))
+        check("compaction metadata survives restart", status_after.get("snapshot_seq") == seq_pre_compact + 1 and status_after.get("min_retained_seq") == seq_pre_compact + 2 and status_after.get("active_ops") == 1 and status_after.get("archived_ops") == seq_pre_compact + 1, str(status_after))
         st, hdrs, _, text, snap_after = req(port, "GET", "/api/v1/sync/snapshot", headers=bearer(tok1))
         check("snapshot ETag/state survive restart", st == 200 and hdrs.get("etag") == etag_before and snap_after["personal"] == snap_before["personal"], f"etag {etag_before} -> {hdrs.get('etag')}")
         # Push after restart -> next seq, persisted; snapshot sees it.

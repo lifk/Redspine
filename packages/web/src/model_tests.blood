@@ -971,6 +971,19 @@ test "devices screen lists devices, creates pairing code and revokes" {
     assert m.devices[0u64].last_seen_at == "2026-12-23T10:05:00.000Z" && m.devices[0u64].revoked_at == ""
     assert m.devices[1u64].platform == "" && m.devices[1u64].revoked_at == "2026-12-22T10:00:00.000Z"
 
+    let sreq = unwrap_req(move m.outbox.take())
+    assert sreq.method == "GET" && sreq.path == "/api/v1/sync/archive?after=0&limit=1" && sreq.kind == redspine_web.model.Await.SyncArchive
+    m.on_response(200u32, "{\"personal_seq\":15,\"snapshot_seq\":9,\"min_retained_seq\":10,\"catalog_seq\":3,\"log_epoch\":\"epoch-1\",\"active_ops\":6,\"archived_ops\":9,\"archived_bytes\":500,\"archived_min_seq\":1,\"archived_max_seq\":9,\"state_json_bytes\":300,\"items\":[],\"has_more\":false,\"next_cursor\":0}")
+    assert !m.sync_loading && m.sync_loaded && m.sync_error == ""
+    match m.sync_info {
+        .Some(si) => {
+            assert si.personal_seq == 15u64 && si.snapshot_seq == 9u64 && si.min_retained_seq == 10u64
+            assert si.active_ops == 6u64 && si.archived_ops == 9u64 && si.archived_min_seq == 1u64 && si.archived_max_seq == 9u64
+            assert si.archived_bytes == 500u64 && si.state_json_bytes == 300u64 && si.log_epoch == "epoch-1"
+        }
+        .None => assert false,
+    }
+
     m.create_pairing_code()
     assert m.pairing_busy
     let preq = unwrap_req(move m.outbox.take())
@@ -1009,6 +1022,57 @@ test "devices screen lists devices, creates pairing code and revokes" {
     let _ = unwrap_req(move exp.outbox.take())
     exp.on_response(401u32, "{\"code\":\"unauthenticated\"}")
     assert exp.screen == redspine_web.model.Screen.Login && exp.pairing_code == "" && exp.devices.len() == 0u64
+}
+
+test "devices sync panel loads archive stats and compacts sync log" {
+    let m = redspine_web.model.Model { screen: redspine_web.model.Screen.Devices, csrf: "csrf-sync" }
+    m.refresh_sync_archive()
+    assert m.sync_loading && m.screen == redspine_web.model.Screen.Devices
+    let req = unwrap_req(move m.outbox.take())
+    assert req.method == "GET" && req.path == "/api/v1/sync/archive?after=0&limit=1" && req.body == ""
+    assert req.csrf == "" && req.kind == redspine_web.model.Await.SyncArchive
+    m.on_response(200u32, "{\"personal_seq\":15,\"snapshot_seq\":0,\"min_retained_seq\":1,\"catalog_seq\":0,\"log_epoch\":\"epoch-1\",\"active_ops\":15,\"archived_ops\":0,\"archived_bytes\":0,\"archived_min_seq\":0,\"archived_max_seq\":0,\"state_json_bytes\":2,\"items\":[],\"has_more\":false,\"next_cursor\":0}")
+    assert !m.sync_loading && m.sync_loaded && m.sync_error == ""
+    match m.sync_info {
+        .Some(si) => assert si.personal_seq == 15u64 && si.snapshot_seq == 0u64 && si.min_retained_seq == 1u64 && si.active_ops == 15u64 && si.archived_ops == 0u64
+        .None => assert false,
+    }
+
+    m.compact_sync()
+    assert m.sync_compact_busy
+    let creq = unwrap_req(move m.outbox.take())
+    assert creq.method == "POST" && creq.path == "/api/v1/sync/compact" && creq.body == "{}"
+    assert creq.csrf == "csrf-sync" && creq.kind == redspine_web.model.Await.SyncCompact
+    m.on_response(200u32, "{\"status\":\"ok\",\"snapshot_seq\":15,\"min_retained_seq\":16,\"personal_seq\":15,\"catalog_seq\":1,\"archived_this_run\":15,\"active_ops\":0,\"archived_ops\":15,\"archived_bytes\":5381,\"state_json_bytes\":3319,\"log_epoch\":\"epoch-1\"}")
+    assert !m.sync_compact_busy && m.sync_error == ""
+    assert m.sync_notice.contains("compacted through seq 15") && m.sync_notice.contains("15 ops archived")
+    assert m.sync_loading
+    let rreq = unwrap_req(move m.outbox.take())
+    assert rreq.method == "GET" && rreq.path == "/api/v1/sync/archive?after=0&limit=1" && rreq.kind == redspine_web.model.Await.SyncArchive
+    m.on_response(200u32, "{\"personal_seq\":15,\"snapshot_seq\":15,\"min_retained_seq\":16,\"catalog_seq\":1,\"log_epoch\":\"epoch-1\",\"active_ops\":0,\"archived_ops\":15,\"archived_bytes\":5381,\"archived_min_seq\":1,\"archived_max_seq\":15,\"state_json_bytes\":3319,\"items\":[],\"has_more\":false,\"next_cursor\":0}")
+    assert !m.sync_loading && m.sync_error == ""
+    match m.sync_info {
+        .Some(si) => assert si.snapshot_seq == 15u64 && si.min_retained_seq == 16u64 && si.active_ops == 0u64 && si.archived_ops == 15u64 && si.archived_max_seq == 15u64
+        .None => assert false,
+    }
+
+    let err = redspine_web.model.Model { screen: redspine_web.model.Screen.Devices, csrf: "c" }
+    err.compact_sync()
+    let _ = unwrap_req(move err.outbox.take())
+    err.on_response(422u32, "{\"code\":\"validation_failed\",\"detail\":\"through_seq must not exceed personal_seq\"}")
+    assert !err.sync_compact_busy && err.sync_error == "through_seq must not exceed personal_seq" && err.sync_notice == ""
+
+    let bad = redspine_web.model.Model { screen: redspine_web.model.Screen.Devices, csrf: "c" }
+    bad.refresh_sync_archive()
+    let _ = unwrap_req(move bad.outbox.take())
+    bad.on_response(200u32, "not json")
+    assert bad.sync_loaded && bad.sync_error == "Unexpected response from server" && bad.sync_info is .None
+
+    let exp = redspine_web.model.Model { screen: redspine_web.model.Screen.Devices, csrf: "c" }
+    exp.refresh_sync_archive()
+    let _ = unwrap_req(move exp.outbox.take())
+    exp.on_response(401u32, "{\"code\":\"unauthenticated\"}")
+    assert exp.screen == redspine_web.model.Screen.Login && exp.sync_info is .None && !exp.sync_loaded && exp.sync_error == ""
 }
 
 test "metadata review, enrich and jobs JSON parse with decoded claim values" {

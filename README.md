@@ -91,7 +91,7 @@ Open <http://127.0.0.1:8080/admin/>. The first visit creates the owner account a
 - Physical copy tracking: add physical copies and edit ownership, condition, location, notes and borrower (`lent_to`), with automatic borrower clearing when returned.
 - Jobs screen for durable background jobs (metadata enrichment, cover fetch retries, ingest analysis, IRC acquisition) with run/cancel/retry controls.
 - IRC acquisition: request a book from the Imports screen; the background worker connects over verified TLS, runs the search, downloads the first allowed EPUB/PDF/CBZ result via DCC with sender/address/size policy, extracts it safely and stages it in Imports for review.
-- Devices screen to create pairing codes and revoke paired Android readers.
+- Devices screen to create pairing codes, revoke paired Android readers, and inspect/compact the reading sync log (archived ops + snapshot baseline; older cursors resync from a fresh snapshot).
 
 **Android reader**
 

@@ -742,3 +742,11 @@ sources and evidence changed.
 - **Tests:** VM test verifies variant URL parsing and legacy fallback (**37/37**). Real-browser smoke asserts work-detail preview uses `?variant=large` through provider fetch and local upload, Library and Dashboard cards load `?variant=thumb` images with non-zero natural dimensions, and refreshes the cover screenshots; `WEB REAL SMOKE OK`.
 - **Artifact:** `web/surface.wasm` **1,464,746 B**, SHA-256 `78ee663dacf336d38b4fb8855c044240146e1a9016a8536b35acd2f32d798a9e`.
 - **Limits:** no `srcset` negotiation and only thumb/large JPEG variants; browser still receives explicit variant URLs.
+
+## Extension — Devices sync log stats and compact action (2026-12-23)
+
+- **Model:** `SyncArchiveInfo`/`SyncCompactResult` + `parse_sync_archive`/`parse_sync_compact`; `Await.SyncArchive`/`SyncCompact`; `Model.refresh_sync_archive`/`compact_sync`; `enter_devices` resets and queues devices + archive; `on_sync_archive`/`on_sync_compact` handle 200 parsing, compaction notice + automatic archive refresh, 422 errors and 401 session reset; `clear_session` resets sync fields.
+- **UI:** Devices screen adds a **Reading sync log** panel showing personal/snapshot/retained sequence, active/archived op counts, archive/state byte sizes and archived range, plus **Compact sync log** with busy state and result notice.
+- **Tests:** VM tests **38/38** (existing devices test drains archive request; new test covers archive parsing/state, compact POST body/CSRF/kind, notice + refresh, 422 error, malformed response and 401 reset). Real-browser smoke compacts the seeded sync log from Devices, waits for `Sync log compacted through seq 4 — 4 ops archived` and `Active 0`, checks SQLite `sync_archive=4`, `sync_op=0`, `snapshot_seq=4`, `min_retained_seq=5`, saves `evidence/real-sync-compacted.png`; `WEB REAL SMOKE OK`.
+- **Artifact:** `web/surface.wasm` **1,481,224 B**, SHA-256 `e5a94fc0884b3c55578ae3a988b65f2b0f327ea0eaa17e074628afc57c4d265d`.
+- **Limits:** panel shows stats/compacts only (no archived-op row list, TTL/scheduling or archive pruning); refresh still requires Devices navigation/button.

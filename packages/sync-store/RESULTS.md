@@ -166,11 +166,12 @@ bringing the package to 10 passing tests.
   `prev_seq`) so synthetic conflict-copy ops keep exact op_id, HLC, body and seq;
   `persist_push(ops_sent, resp)` fails with `sql.Error.Usage` when `resp.conflict_copies`
   is non-empty.
-- **Compaction:** all accepted ops stay in `sync_op`; `sync_snapshot` stores metadata
-  (`snapshot_seq`, `min_retained_seq`, `log_epoch`) with placeholder `state_json='{}'`.
-  `load_server` honors metadata and replays `seq <= snapshot_seq` into `base_state`, so
-  post-compaction catalog metadata/pull 410 work while rows are retained. Deleting compacted
-  rows (true archive + materialized snapshot deserialization) is not implemented.
+- **Compaction (updated M19):** `compact_archive` moves active rows `seq <= through_seq`
+  into `sync_archive` and advances `sync_snapshot`; `replay_state_json_through` materializes
+  exact personal `state_json` for the baseline; `load_server_catalog` replays archived +
+  active rows (archived into `archive_ops`, active into `live_ops`) and honors
+  `snapshot_seq`/`min_retained_seq` for base state and 410 cursor expiry. Archived payloads
+  remain retained; replay still walks the archive instead of decoding `state_json`.
 - **Replay cost:** `load_server` is O(N) over all accepted ops (decode + apply); fine for M2
   but a long-lived server should cache the loaded `Server` per user or add snapshots.
 - **Clock on reload:** `load_server` sets `now_ms` to the max stored `server_received_at`;
@@ -187,3 +188,9 @@ bringing the package to 10 passing tests.
 - **Tests:** file-backed test uses `sql.sqlite.Open(path, .{})` with a test-local schema
   script mirroring `spike_store` migration 5's sync tables (plus `users`), avoiding a new
   package dependency; parent applies the real `spike_store` migrations.
+
+## M19 — Sync compaction/archive and cursor expiry (2026-12-23)
+
+- **Archive migration/schema:** `sync_archive` table (PK user_id, seq) with idx_sync_archive_user_seq; mirror added to the test-local schema.
+- **Persistence/API:** `ArchiveStats`, `CompactResult`, `ArchivedOp`, `compact_archive` (transactional copy+delete+snapshot upsert with bounds checks), `archive_stats`, `list_archived_ops`, `replay_state_json_through`, `current_seq` max over active/archive/counter, and archive replay split. `sync_snapshot` now carries real `catalog_seq`/materialized `state_json`/preserved `log_epoch`.
+- **Verification:** `BLOOD_NO_VERDICT_CACHE=1 blood test packages/sync-store` → **11/11** (new compaction test covers partial+full compaction, archive paging/stats/timestamps, state JSON, base/live split, 410 vs allowed suffix pull, dedupe after compaction, invalid bounds, conflict copy retention). Live server sync suite **84/84**; offline gate **19/19**.

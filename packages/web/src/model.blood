@@ -42,6 +42,8 @@ pub enum Await {
     Devices
     PairingCode
     RevokeDevice
+    SyncArchive
+    SyncCompact
     WorkMetadata
     MetadataEnrich
     MetadataAccept
@@ -346,6 +348,32 @@ pub struct PairingCodeInfo {
     pub qr_payload: str = ""
 }
 
+pub struct SyncArchiveInfo {
+    pub personal_seq: u64 = 0u64
+    pub snapshot_seq: u64 = 0u64
+    pub min_retained_seq: u64 = 1u64
+    pub catalog_seq: u64 = 0u64
+    pub log_epoch: str = ""
+    pub active_ops: u64 = 0u64
+    pub archived_ops: u64 = 0u64
+    pub archived_bytes: u64 = 0u64
+    pub archived_min_seq: u64 = 0u64
+    pub archived_max_seq: u64 = 0u64
+    pub state_json_bytes: u64 = 0u64
+}
+
+pub struct SyncCompactResult {
+    pub snapshot_seq: u64 = 0u64
+    pub min_retained_seq: u64 = 1u64
+    pub personal_seq: u64 = 0u64
+    pub archived_this_run: u64 = 0u64
+    pub active_ops: u64 = 0u64
+    pub archived_ops: u64 = 0u64
+    pub archived_bytes: u64 = 0u64
+    pub state_json_bytes: u64 = 0u64
+    pub log_epoch: str = ""
+}
+
 pub struct MetadataClaim {
     pub source_kind: str = ""
     pub source_name: str = ""
@@ -520,6 +548,12 @@ pub struct Model {
     pub pairing_error: str = ""
     pub pairing_notice: str = ""
     pub revoke_busy_id: str = ""
+    pub sync_info: Option<SyncArchiveInfo> = .None
+    pub sync_loading: bool = false
+    pub sync_loaded: bool = false
+    pub sync_error: str = ""
+    pub sync_notice: str = ""
+    pub sync_compact_busy: bool = false
     pub work_metadata: Option<MetadataReview> = .None
     pub work_metadata_loading: bool = false
     pub work_metadata_loaded: bool = false
@@ -1148,6 +1182,41 @@ pub fn parse_devices(body: str) -> Option<Vec<DeviceItem>> {
         })
     }
     .Some(out)
+}
+
+pub fn parse_sync_archive(body: str) -> Option<SyncArchiveInfo> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    if !(v is .Object) { return .None }
+    .Some(SyncArchiveInfo {
+        personal_seq: field_u64(v, "personal_seq"),
+        snapshot_seq: field_u64(v, "snapshot_seq"),
+        min_retained_seq: field_u64(v, "min_retained_seq"),
+        catalog_seq: field_u64(v, "catalog_seq"),
+        log_epoch: field_str(v, "log_epoch"),
+        active_ops: field_u64(v, "active_ops"),
+        archived_ops: field_u64(v, "archived_ops"),
+        archived_bytes: field_u64(v, "archived_bytes"),
+        archived_min_seq: field_u64(v, "archived_min_seq"),
+        archived_max_seq: field_u64(v, "archived_max_seq"),
+        state_json_bytes: field_u64(v, "state_json_bytes"),
+    })
+}
+
+pub fn parse_sync_compact(body: str) -> Option<SyncCompactResult> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    if !(v is .Object) { return .None }
+    if field_str(v, "status") != "ok" { return .None }
+    .Some(SyncCompactResult {
+        snapshot_seq: field_u64(v, "snapshot_seq"),
+        min_retained_seq: field_u64(v, "min_retained_seq"),
+        personal_seq: field_u64(v, "personal_seq"),
+        archived_this_run: field_u64(v, "archived_this_run"),
+        active_ops: field_u64(v, "active_ops"),
+        archived_ops: field_u64(v, "archived_ops"),
+        archived_bytes: field_u64(v, "archived_bytes"),
+        state_json_bytes: field_u64(v, "state_json_bytes"),
+        log_epoch: field_str(v, "log_epoch"),
+    })
 }
 
 pub fn parse_work(v: std.json.Value) -> Option<Work> {
@@ -2416,6 +2485,17 @@ pub fn Model.refresh_devices(mut m: Model) {
     }
 }
 
+pub fn Model.refresh_sync_archive(mut m: Model) {
+    if m.sync_loading { return }
+    m.sync_loading = true
+    m.sync_error = ""
+    let id = m.outbox.enqueue("GET", "/api/v1/sync/archive?after=0&limit=1", "", "", .SyncArchive)
+    if id == 0u64 {
+        m.sync_loading = false
+        m.sync_error = "A request is already in progress"
+    }
+}
+
 pub fn Model.enter_devices(mut m: Model) {
     m.screen = .Devices
     m.view_rev = m.view_rev + 1u64
@@ -2423,7 +2503,26 @@ pub fn Model.enter_devices(mut m: Model) {
     m.devices_error = ""
     m.pairing_error = ""
     m.pairing_notice = ""
+    m.sync_info = .None
+    m.sync_loading = false
+    m.sync_loaded = false
+    m.sync_error = ""
+    m.sync_notice = ""
+    m.sync_compact_busy = false
     m.refresh_devices()
+    m.refresh_sync_archive()
+}
+
+pub fn Model.compact_sync(mut m: Model) {
+    if m.sync_compact_busy { return }
+    m.sync_compact_busy = true
+    m.sync_error = ""
+    m.sync_notice = ""
+    let id = m.outbox.enqueue("POST", "/api/v1/sync/compact", "{}", m.csrf.clone(), .SyncCompact)
+    if id == 0u64 {
+        m.sync_compact_busy = false
+        m.sync_error = "A request is already in progress"
+    }
 }
 
 pub fn Model.create_pairing_code(mut m: Model) {
@@ -2466,7 +2565,10 @@ pub fn Model.refresh(mut m: Model) {
             m.refresh_all_works()
         }
         .WorkDetail => m.reload_work_detail()
-        .Devices => m.refresh_devices()
+        .Devices => {
+            m.refresh_devices()
+            m.refresh_sync_archive()
+        }
         .Jobs => m.refresh_jobs()
         _ => {}
     }
@@ -2928,6 +3030,12 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.pairing_error = ""
     m.pairing_notice = ""
     m.revoke_busy_id = ""
+    m.sync_info = .None
+    m.sync_loading = false
+    m.sync_loaded = false
+    m.sync_error = ""
+    m.sync_notice = ""
+    m.sync_compact_busy = false
     m.work_metadata = .None
     m.work_metadata_loading = false
     m.work_metadata_loaded = false
@@ -2986,6 +3094,8 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .Devices => m.on_devices(status, body)
         .PairingCode => m.on_pairing_code(status, body)
         .RevokeDevice => m.on_revoke_device(status, body)
+        .SyncArchive => m.on_sync_archive(status, body)
+        .SyncCompact => m.on_sync_compact(status, body)
         .WorkMetadata => m.on_work_metadata(status, body)
         .MetadataEnrich => m.on_metadata_enrich(status, body)
         .MetadataAccept => m.on_metadata_accept(status, body)
@@ -3615,6 +3725,55 @@ priv fn Model.on_revoke_device(mut m: Model, status: u32, body: str) {
     let msg = problem_message(status, body, "Could not revoke device")
     if status == 404u32 { m.refresh_devices() }
     m.devices_error = move msg
+}
+
+priv fn Model.on_sync_archive(mut m: Model, status: u32, body: str) {
+    m.sync_loading = false
+    m.sync_loaded = true
+    if status == 200u32 {
+        match parse_sync_archive(body) {
+            .Some(info) => {
+                m.sync_info = .Some(move info)
+                m.sync_error = ""
+            }
+            .None => {
+                m.sync_error = "Unexpected response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.sync_error = problem_message(status, body, "Could not load sync log status")
+}
+
+priv fn Model.on_sync_compact(mut m: Model, status: u32, body: str) {
+    m.sync_compact_busy = false
+    if status == 200u32 {
+        match parse_sync_compact(body) {
+            .Some(res) => {
+                let notice = "Sync log compacted through seq "
+                notice.push_u64(res.snapshot_seq)
+                notice.push(" — ")
+                notice.push_u64(res.archived_this_run)
+                notice.push(" ops archived")
+                m.sync_notice = move notice
+                m.sync_error = ""
+                m.refresh_sync_archive()
+            }
+            .None => {
+                m.sync_error = "Unexpected response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.sync_error = problem_message(status, body, "Could not compact sync log")
 }
 
 priv fn Model.on_work_metadata(mut m: Model, status: u32, body: str) {

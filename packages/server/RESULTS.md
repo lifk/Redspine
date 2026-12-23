@@ -379,3 +379,12 @@ python3 packages/server/live_sync_test.py --binary <tmp>/redspine-server --port 
 - **API:** `GET /api/v1/images/{id}/cover?variant=thumb|large` serves JPEG variants with `X-Redspine-Image-Variant`, actual `X-Redspine-Image-Size`, variant ETag (`sha256:<sha>-<variant>`), `If-None-Match` 304 and the same auth/cache headers; unknown variant 400 `validation_failed`; base cover response unchanged. `WorkView` and `WorkDetail` add `cover_thumb_url` and `cover_large_url` (empty when no cover).
 - **Verification:** `blood test packages/server` → **20/20** (new test stores an 800×1200 PNG, verifies URLs, thumb JPEG 180×270, large JPEG 720×1080, cache reuse, 304, unauth 401, unknown variant 400, original PNG byte preservation); offline gate **PASS=19 FAIL=0**.
 - **Limits:** two sizes only, JPEG output, lazy generation, no eviction/background pre-generation; alpha/animation flattened to white/first frame; variant cache lives under blobs and is backed up.
+
+---
+
+## M19 — Sync compaction/archive endpoints and cursor expiry (2026-12-23)
+
+- **Migration 13 (`sync_archive`)** and archive-aware persistence; migration-count assertions updated to 13.
+- **Routes:** `POST /api/v1/sync/compact` (write auth/CSRF; optional `through_seq`, default current seq; 422 bounds; returns compact stats) and `GET /api/v1/sync/archive?after=&limit=` (stats + paged archived ops); `GET /api/v1/sync/status` adds `snapshot_seq`, `active_ops`, `archived_ops`; pull returns 410 `cursor_expired` for cursors `< snapshot_seq`, while cursor `== snapshot_seq` returns the active suffix.
+- **Verification:** `blood test packages/server` → **20/20**; `live_sync_test.py` → **84/84** (21 new checks: archive stats, auth/CSRF, Web compaction, status, 410/allowed cursor, archive paging, unchanged snapshot state+ETag, archived-op dedupe, 422 bounds, malformed JSON, post-compaction pushes, partial compaction via device Bearer, suffix pull, restart persistence); offline gate **PASS=19 FAIL=0**; full gate **PASS=22 FAIL=0**.
+- **Limits:** archived payload retention only (no prune/TTL), replay still O(N) over archive+active, compaction manual, catalog log not archived.

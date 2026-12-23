@@ -34,6 +34,7 @@ priv fn result_json(accepted: bool, code: str, fingerprint: str) -> str {
 
 pub struct SnapshotMeta {
     pub snapshot_seq: u64 = 0
+    pub catalog_seq: u64 = 0
     pub min_retained_seq: u64 = 1
     pub log_epoch: str = ""
     pub created_at: u64 = 0
@@ -42,9 +43,47 @@ pub struct SnapshotMeta {
 @derive(sql.Row)
 priv struct SnapshotMetaRow {
     pub snapshot_seq: i64,
+    pub catalog_seq: i64,
     pub min_retained_seq: i64,
     pub log_epoch: str,
     pub created_at: i64,
+}
+
+/// Summary of the active sync log and archived (compacted) operations.
+pub struct ArchiveStats {
+    pub personal_seq: u64 = 0
+    pub snapshot_seq: u64 = 0
+    pub min_retained_seq: u64 = 1
+    pub catalog_seq: u64 = 0
+    pub log_epoch: str = ""
+    pub active_ops: u64 = 0
+    pub archived_ops: u64 = 0
+    pub archived_bytes: u64 = 0
+    pub archived_min_seq: u64 = 0
+    pub archived_max_seq: u64 = 0
+    pub state_json_bytes: u64 = 0
+}
+
+pub struct CompactResult {
+    pub snapshot_seq: u64 = 0
+    pub min_retained_seq: u64 = 1
+    pub catalog_seq: u64 = 0
+    pub archived_this_run: u64 = 0
+    pub archived_ops: u64 = 0
+    pub active_ops: u64 = 0
+    pub archived_bytes: u64 = 0
+}
+
+@derive(sql.Row)
+pub struct ArchivedOp {
+    pub seq: i64,
+    pub op_id: str,
+    @sql.Row(column: "type") pub op_type: str,
+    pub hlc: str,
+    pub base_seq: i64,
+    pub payload_json: str,
+    pub server_received_at: i64,
+    pub archived_at: i64,
 }
 
 @derive(sql.Row)
@@ -96,13 +135,14 @@ priv fn parse_processed_result(json: str) -> (bool, str, str) {
 
 pub fn latest_snapshot_meta(user_id: str) -> Option<SnapshotMeta> needs { sql.Db } fails { sql.Error } {
     let row = sql.query_opt<SnapshotMetaRow>(
-        "SELECT snapshot_seq, min_retained_seq, log_epoch, created_at FROM sync_snapshot WHERE user_id = ?",
+        "SELECT snapshot_seq, catalog_seq, min_retained_seq, log_epoch, created_at FROM sync_snapshot WHERE user_id = ?",
         [sql.text(user_id)],
     )?
     match row {
         .None => .None,
         .Some(r) => .Some(SnapshotMeta {
             snapshot_seq: r.snapshot_seq.to_u64(),
+            catalog_seq: r.catalog_seq.to_u64(),
             min_retained_seq: r.min_retained_seq.to_u64(),
             log_epoch: r.log_epoch.clone(),
             created_at: r.created_at.to_u64(),
@@ -116,12 +156,18 @@ pub fn current_seq(user_id: str) -> u64 needs { sql.Db } fails { sql.Error } {
         .Some(v) => if v > 1i64 { (v - 1i64).to_u64() } else { 0u64 },
         .None => 0u64,
     }
-    let max_row = sql.scalar_opt<i64>("SELECT MAX(seq) FROM sync_op WHERE user_id = ?", [sql.text(user_id)])?
+    let max_row = sql.scalar_opt<i64>("SELECT MAX(seq) FROM sync_op WHERE user_id = ?", [sql.text(user_id.clone())])?
     let from_log: u64 = match max_row {
         .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 },
         .None => 0u64,
     }
-    if from_counter > from_log { from_counter } else { from_log }
+    let max_arch = sql.scalar_opt<i64>("SELECT MAX(seq) FROM sync_archive WHERE user_id = ?", [sql.text(user_id)])?
+    let from_archive: u64 = match max_arch {
+        .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+    let from_rows: u64 = if from_log > from_archive { from_log } else { from_archive }
+    if from_counter > from_rows { from_counter } else { from_rows }
 }
 
 /// Persist a push that was executed on an in-memory S6 Server. New accepted ops and any
@@ -320,7 +366,7 @@ pub fn load_server_catalog(
         }
     }
     let snap = sql.query_opt<SnapshotMetaRow>(
-        "SELECT snapshot_seq, min_retained_seq, log_epoch, created_at FROM sync_snapshot WHERE user_id = ?",
+        "SELECT snapshot_seq, catalog_seq, min_retained_seq, log_epoch, created_at FROM sync_snapshot WHERE user_id = ?",
         [sql.text(user_id)],
     )?
     let mut_base_seq: u64 = 0
@@ -329,14 +375,21 @@ pub fn load_server_catalog(
         srv.base_seq = mut_base_seq
         srv.min_retained_seq = if sm.min_retained_seq > 0i64 { sm.min_retained_seq.to_u64() } else { 1u64 }
     }
-    let rows = sql.query_as<SyncOpDbRow>(
+    let archived_rows = sql.query_as<SyncOpDbRow>(
+        "SELECT seq, op_id, type, hlc, base_seq, payload_json, server_received_at FROM sync_archive WHERE user_id = ? ORDER BY seq ASC",
+        [sql.text(user_id.clone())],
+    )?
+    let active_rows = sql.query_as<SyncOpDbRow>(
         "SELECT seq, op_id, type, hlc, base_seq, payload_json, server_received_at FROM sync_op WHERE user_id = ? ORDER BY seq ASC",
         [sql.text(user_id)],
     )?
     let base_state = spike_sync.UserState.new()
     let max_recv: u64 = 0u64
-    for i in 0..rows.len() {
-        let row = rows[i]
+    let archived_n: u64 = archived_rows.len()
+    let active_n: u64 = active_rows.len()
+    let total_n: u64 = archived_n + active_n
+    for i in 0..total_n {
+        let row: SyncOpDbRow = if i < archived_n { archived_rows[i].clone() } else { active_rows[i - archived_n].clone() }
         let row_dto = SyncOpRow {
             seq: row.seq.to_u64(),
             op_id: row.op_id,
@@ -355,9 +408,13 @@ pub fn load_server_catalog(
         if srv.base_seq > 0u64 && stored.seq <= srv.base_seq {
             let _ = base_state.apply(stored.op, stored.seq, srv.catalog.clone())
         }
-        srv.seq = stored.seq
+        if stored.seq > srv.seq { srv.seq = stored.seq }
         if stored.server_received_at_ms > max_recv { max_recv = stored.server_received_at_ms }
-        srv.live_ops.push(stored.clone())
+        if i < archived_n {
+            srv.archive_ops.push(stored.clone())
+        } else {
+            srv.live_ops.push(stored.clone())
+        }
         srv.processed.insert(stored.op.op_id.clone(), spike_sync.ProcessedOp {
             op_id: stored.op.op_id.clone(),
             fingerprint: stored.fingerprint.clone(),
@@ -487,4 +544,151 @@ pub fn load_pull_page(
     resp.ops = out
     resp.next_cursor = cursor
     resp
+}
+
+/// Materialize the personal state JSON for ops with seq <= `through_seq` (archived + active).
+pub fn replay_state_json_through(
+    user_id: str,
+    through_seq: u64,
+    assets: [spike_sync.AssetInfo],
+) -> str needs { sql.Db } fails { sql.Error } {
+    let srv = spike_sync.Server.new(user_id, "")
+    for i in 0..assets.len() {
+        let a = assets[i]
+        srv.add_asset(a.asset_id, a.coord_total, a.coord_version)
+        if a.deleted { srv.delete_asset(a.asset_id) }
+    }
+    let archived_rows = sql.query_as<SyncOpDbRow>(
+        "SELECT seq, op_id, type, hlc, base_seq, payload_json, server_received_at FROM sync_archive WHERE user_id = ? AND seq <= ? ORDER BY seq ASC",
+        [sql.text(user_id.clone()), sql.int(through_seq.to_i64())],
+    )?
+    let active_rows = sql.query_as<SyncOpDbRow>(
+        "SELECT seq, op_id, type, hlc, base_seq, payload_json, server_received_at FROM sync_op WHERE user_id = ? AND seq <= ? ORDER BY seq ASC",
+        [sql.text(user_id), sql.int(through_seq.to_i64())],
+    )?
+    let archived_n: u64 = archived_rows.len()
+    let total_n: u64 = archived_n + active_rows.len()
+    for i in 0..total_n {
+        let row: SyncOpDbRow = if i < archived_n { archived_rows[i].clone() } else { active_rows[i - archived_n].clone() }
+        let row_dto = SyncOpRow {
+            seq: row.seq.to_u64(),
+            op_id: row.op_id,
+            op_type: row.op_type,
+            device_id: "",
+            hlc: row.hlc,
+            base_seq: row.base_seq.to_u64(),
+            payload_json: row.payload_json,
+            server_received_at_ms: row.server_received_at.to_u64(),
+        }
+        let stored = match decode_stored_row(row_dto) {
+            .Ok(s) => s,
+            .Err(_) => fail sql.Error.Decode,
+        }
+        let _ = srv.state.apply(stored.op, stored.seq, srv.catalog.clone())
+    }
+    encode_personal_state(srv.state)
+}
+
+/// Compact the active personal sync log through `through_seq`: copy rows to sync_archive,
+/// delete them from sync_op, and advance sync_snapshot (snapshot_seq/min_retained_seq/state).
+/// Replay still sees archived + active ops in seq order, so state stays exact; pulls before
+/// snapshot_seq+1 receive 410 cursor_expired and must fetch a snapshot.
+pub fn compact_archive(
+    user_id: str,
+    through_seq: u64,
+    state_json: str,
+    catalog_seq: u64,
+    epoch: str,
+    now_ms: u64,
+) -> CompactResult needs { sql.Db } fails { sql.Error } {
+    let seq_now = current_seq(user_id)?
+    if through_seq > seq_now { fail sql.Error.Usage }
+    match latest_snapshot_meta(user_id)? {
+        .Some(m) => if through_seq < m.snapshot_seq { fail sql.Error.Usage },
+        .None => (),
+    }
+    let active_through = match sql.scalar_opt<i64>("SELECT COUNT(*) FROM sync_op WHERE user_id = ? AND seq <= ?", [sql.text(user_id.clone()), sql.int(through_seq.to_i64())])? {
+        .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+    let ok: bool = sql.tx_write(|mut tx: sql.Tx| -> bool {
+        let _ = tx.exec(q(
+            "INSERT OR REPLACE INTO sync_archive (user_id, seq, op_id, type, asset_id, collection_id, annotation_id, session_id, hlc, base_seq, payload_json, server_received_at, archived_at) SELECT user_id, seq, op_id, type, asset_id, collection_id, annotation_id, session_id, hlc, base_seq, payload_json, server_received_at, ? FROM sync_op WHERE user_id = ? AND seq <= ?",
+            [sql.int(now_ms.to_i64()), sql.text(user_id.clone()), sql.int(through_seq.to_i64())],
+        ))?
+        let _ = tx.exec(q(
+            "DELETE FROM sync_op WHERE user_id = ? AND seq <= ?",
+            [sql.text(user_id.clone()), sql.int(through_seq.to_i64())],
+        ))?
+        let _ = tx.exec(q(
+            "INSERT OR REPLACE INTO sync_snapshot (user_id, snapshot_seq, catalog_seq, min_retained_seq, state_json, daily_stats_json, log_epoch, created_at) VALUES (?, ?, ?, ?, ?, '{}', ?, ?)",
+            [
+                sql.text(user_id.clone()), sql.int(through_seq.to_i64()), sql.int(catalog_seq.to_i64()),
+                sql.int((through_seq + 1u64).to_i64()), sql.text(state_json.clone()),
+                sql.text(epoch.clone()), sql.int(now_ms.to_i64()),
+            ],
+        ))?
+        true
+    })?
+    if !ok { fail sql.Error.Usage }
+    let stats = archive_stats(user_id.clone())?
+    CompactResult {
+        snapshot_seq: through_seq,
+        min_retained_seq: through_seq + 1u64,
+        catalog_seq: catalog_seq,
+        archived_this_run: active_through,
+        archived_ops: stats.archived_ops,
+        active_ops: stats.active_ops,
+        archived_bytes: stats.archived_bytes,
+    }
+}
+
+pub fn archive_stats(user_id: str) -> ArchiveStats needs { sql.Db } fails { sql.Error } {
+    let seq_now = current_seq(user_id.clone())?
+    let meta = latest_snapshot_meta(user_id.clone())?.unwrap_or(SnapshotMeta {})
+    let active = match sql.scalar_opt<i64>("SELECT COUNT(*) FROM sync_op WHERE user_id = ?", [sql.text(user_id.clone())])? {
+        .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+    let archived = match sql.scalar_opt<i64>("SELECT COUNT(*) FROM sync_archive WHERE user_id = ?", [sql.text(user_id.clone())])? {
+        .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+    let archived_bytes = match sql.scalar_opt<i64>("SELECT COALESCE(SUM(length(payload_json)), 0) FROM sync_archive WHERE user_id = ?", [sql.text(user_id.clone())])? {
+        .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+    let min_seq = match sql.scalar_opt<i64>("SELECT MIN(seq) FROM sync_archive WHERE user_id = ?", [sql.text(user_id.clone())])? {
+        .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+    let max_seq = match sql.scalar_opt<i64>("SELECT MAX(seq) FROM sync_archive WHERE user_id = ?", [sql.text(user_id.clone())])? {
+        .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+    let state_bytes = match sql.scalar_opt<i64>("SELECT COALESCE(length(state_json), 0) FROM sync_snapshot WHERE user_id = ?", [sql.text(user_id.clone())])? {
+        .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+    ArchiveStats {
+        personal_seq: seq_now,
+        snapshot_seq: meta.snapshot_seq,
+        min_retained_seq: meta.min_retained_seq,
+        catalog_seq: meta.catalog_seq,
+        log_epoch: meta.log_epoch,
+        active_ops: active,
+        archived_ops: archived,
+        archived_bytes: archived_bytes,
+        archived_min_seq: min_seq,
+        archived_max_seq: max_seq,
+        state_json_bytes: state_bytes,
+    }
+}
+
+pub fn list_archived_ops(user_id: str, after_seq: u64, limit: u64) -> Vec<ArchivedOp> needs { sql.Db } fails { sql.Error } {
+    let lim: i64 = if limit == 0u64 { 100i64 } else if limit > 500u64 { 500i64 } else { limit.to_i64() }
+    sql.query_as<ArchivedOp>(
+        "SELECT seq AS seq, op_id AS op_id, type AS type, hlc AS hlc, base_seq AS base_seq, payload_json AS payload_json, server_received_at AS server_received_at, archived_at AS archived_at FROM sync_archive WHERE user_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+        [sql.text(user_id), sql.int(after_seq.to_i64()), sql.int(lim)],
+    )?
 }

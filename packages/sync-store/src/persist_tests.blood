@@ -37,6 +37,23 @@ CREATE TABLE sync_op (
     UNIQUE(user_id, op_id)
 );
 CREATE INDEX idx_sync_op_type ON sync_op(user_id, type, seq);
+CREATE TABLE sync_archive (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    op_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    asset_id TEXT,
+    collection_id TEXT,
+    annotation_id TEXT,
+    session_id TEXT,
+    hlc TEXT NOT NULL,
+    base_seq INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+    server_received_at INTEGER NOT NULL,
+    archived_at INTEGER NOT NULL,
+    PRIMARY KEY(user_id, seq)
+);
+CREATE INDEX idx_sync_archive_user_seq ON sync_archive(user_id, seq);
 CREATE TABLE processed_op (
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     op_id TEXT NOT NULL,
@@ -541,5 +558,85 @@ test "file-backed bsqlite persistence survives reopen" {
         let dup = loaded.push(P_D1, P_EPOCH1, [op_at("f-ev-1", P_D1, P_T0 + 10u64, 0u64, ev_body(0u64, 15u64, "page_view"))])
         assert dup.duplicates.len() == 1u64 && dup.duplicates[0].seq == 1u64
     }
+    }
+}
+
+test "compaction archives active ops, preserves replay state and enforces cursor expiry" {
+    provide { sql.sqlite.Memory } {
+        setup_schema()?
+        let srv = mk_server("u1", P_EPOCH1)
+        let (live_srv, copy_id) = build_main_scenario(mut srv, "u1")?
+        let full_hash = spike_sync.state_hash(live_srv.state)
+        assert current_seq("u1")? == 16u64
+        // Compact first 10 ops only; active suffix 11..16 remains pullable.
+        let partial_state = replay_state_json_through("u1", 10u64, [spike_sync.AssetInfo { asset_id: "asset-a", coord_total: 100u64, coord_version: "fixed_pages", deleted: false }])?
+        let c1 = compact_archive("u1", 10u64, partial_state, 7u64, P_EPOCH1, P_T0 + 200u64)?
+        assert c1.snapshot_seq == 10u64 && c1.min_retained_seq == 11u64 && c1.catalog_seq == 7u64
+        assert c1.archived_this_run == 10u64 && c1.active_ops == 6u64 && c1.archived_ops == 10u64
+        assert sql.scalar<i64>("SELECT length(state_json) FROM sync_snapshot WHERE user_id = 'u1'", [])? > 2i64
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_op", [])? == 6i64
+        assert sql.scalar<i64>("SELECT count(*) FROM sync_archive", [])? == 10i64
+        assert sql.scalar<i64>("SELECT min(seq) FROM sync_archive", [])? == 1i64
+        assert sql.scalar<i64>("SELECT max(seq) FROM sync_archive", [])? == 10i64
+        let meta1 = latest_snapshot_meta("u1")?
+        match meta1 {
+            .Some(m) => {
+                assert m.snapshot_seq == 10u64 && m.min_retained_seq == 11u64 && m.catalog_seq == 7u64
+                assert m.log_epoch == P_EPOCH1 && m.created_at == P_T0 + 200u64
+            }
+            .None => assert false,
+        }
+        let loaded1 = load_server("u1", P_EPOCH1, [P_D1, P_D2], [("asset-a", 100u64, "fixed_pages")])?
+        assert loaded1.seq == 16u64 && loaded1.base_seq == 10u64 && loaded1.min_retained_seq == 11u64
+        assert loaded1.archive_ops.len() == 10u64 && loaded1.live_ops.len() == 6u64
+        assert spike_sync.state_hash(loaded1.state) == full_hash
+        let p_old = load_pull_page("u1", P_EPOCH1, 9u64, 100u64, [], P_T0 + 300u64)?
+        assert p_old.status == 410u64 && p_old.error_code == "cursor_expired"
+        assert p_old.snapshot_seq == 10u64 && p_old.min_retained_seq == 11u64
+        let p_ok = load_pull_page("u1", P_EPOCH1, 10u64, 100u64, [], P_T0 + 300u64)?
+        assert p_ok.status == 200u64 && p_ok.ops.len() == 6u64 && p_ok.ops[0].seq == 11u64
+        let s_old = loaded1.pull(9u64, 100u64, [])
+        assert s_old.status == 410u64 && s_old.snapshot_seq == 10u64
+        let s_ok = loaded1.pull(10u64, 100u64, [])
+        assert s_ok.status == 200u64 && s_ok.ops.len() == 6u64 && s_ok.ops[0].seq == 11u64
+        // Duplicate dedupe and conflict copies continue to work after compaction.
+        let dup = loaded1.push(P_D1, P_EPOCH1, [op_at("op-pos-1", P_D1, P_T0 + 10u64, 0u64, .PositionUpdate(spike_sync.PositionUpdate {
+            asset_id: "asset-a",
+            locator: spike_sync.Locator { kind: "fixed_pages", page: 5u64, global_offset: 4u64, progression_milli: 40u64 },
+            reason: "open", progression: 5u64, total_progression: 100u64,
+        }))])
+        assert dup.duplicates.len() == 1u64 && dup.duplicates[0].seq == 1u64 && dup.accepted.len() == 0u64
+        // Invalid compaction bounds.
+        let bad_hi: Result<u64, sql.Error> = try { compact_archive("u1", 99u64, "{}".clone(), 0u64, P_EPOCH1, P_T0)?; .Ok(1u64) } catch { e => .Err(e) }
+        assert bad_hi is .Err(sql.Error.Usage)
+        let bad_lo: Result<u64, sql.Error> = try { compact_archive("u1", 5u64, "{}".clone(), 0u64, P_EPOCH1, P_T0)?; .Ok(1u64) } catch { e => .Err(e) }
+        assert bad_lo is .Err(sql.Error.Usage)
+        // Compact remainder; replay still matches live state and full snapshot.
+        let full_state = replay_state_json_through("u1", 16u64, [spike_sync.AssetInfo { asset_id: "asset-a", coord_total: 100u64, coord_version: "fixed_pages", deleted: false }])?
+        let c2 = compact_archive("u1", 16u64, full_state, 9u64, P_EPOCH1, P_T0 + 201u64)?
+        assert c2.snapshot_seq == 16u64 && c2.min_retained_seq == 17u64
+        assert c2.archived_this_run == 6u64 && c2.active_ops == 0u64 && c2.archived_ops == 16u64
+        assert c2.archived_bytes > 0u64
+        let loaded2 = load_server("u1", P_EPOCH1, [P_D1, P_D2], [("asset-a", 100u64, "fixed_pages")])?
+        assert loaded2.seq == 16u64 && loaded2.live_ops.len() == 0u64 && loaded2.archive_ops.len() == 16u64
+        assert spike_sync.state_hash(loaded2.state) == full_hash
+        let p0 = load_pull_page("u1", P_EPOCH1, 0u64, 100u64, [], P_T0 + 300u64)?
+        assert p0.status == 410u64 && p0.snapshot_seq == 16u64 && p0.min_retained_seq == 17u64
+        let p16 = load_pull_page("u1", P_EPOCH1, 16u64, 100u64, [], P_T0 + 300u64)?
+        assert p16.status == 200u64 && p16.ops.len() == 0u64
+        // Stats and archived op listing.
+        let st = archive_stats("u1")?
+        assert st.personal_seq == 16u64 && st.snapshot_seq == 16u64 && st.min_retained_seq == 17u64
+        assert st.catalog_seq == 9u64 && st.log_epoch == P_EPOCH1
+        assert st.active_ops == 0u64 && st.archived_ops == 16u64 && st.archived_min_seq == 1u64 && st.archived_max_seq == 16u64
+        assert st.state_json_bytes > 0u64
+        let ops = list_archived_ops("u1", 0u64, 5u64)?
+        assert ops.len() == 5u64 && ops[0].seq == 1i64 && ops[4].seq == 5i64
+        assert ops[0].op_id == "op-pos-1" && ops[0].op_type == "position.update"
+        assert ops[0].payload_json.contains("op-pos-1") && ops[0].archived_at == (P_T0 + 200u64).to_i64()
+        match live_srv.state.annotations.get_view(copy_id) {
+            .Some(a) => assert a.conflict_of == "ann-1"
+            .None => assert false,
+        }
     }
 }

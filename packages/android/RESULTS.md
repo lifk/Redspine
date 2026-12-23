@@ -813,3 +813,16 @@ runtime in CI (preview bundle CI now added for server+web), physical-device test
   `21-epub-bookmarks-panel.png`, `22-epub-bookmark-deleted.png` and JSON/status files.
 - **Limits:** bookmarks are page-level (no custom label editing); page-turn selection is not
   cross-page; PDF TOC/zoom/search remain out of scope for the PDF MVP.
+
+# Extension — compacted sync retention indicator (2026-12-23)
+
+- **Core:** `AppState.min_retained_seq` captures `SyncStatus.min_retained_seq` (default 1,
+  reset on forget); `sync_line` appends `· log compacted through N` once retention advances;
+  `status_summary` emits `min_retained_seq=N`. Server `/sync/status` now includes extra
+  `snapshot_seq`/`active_ops`/`archived_ops` fields; Android's JSON decoder ignores them.
+- **Tests:** `packages/android/run-tests.sh` → **30/30** core tests (new compacted retention
+  status line/summary + clear-on-forget test). Base emulator runtime
+  (`scripts/runtime_test.py`) re-verified **57/57** on the M19 APK; outbox push path unchanged
+  (EPUB 82/82, PDF 37/37, TLS 41/41 previously verified).
+- **Artifact:** APK **5,595,636 bytes**, SHA-256
+  `2a12ae7518b0467b95406a20a9ed1b3f984b6592b0be21da6598142c37a4de1b`.

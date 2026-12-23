@@ -852,9 +852,25 @@ return 'installed';""")
         # 15. Devices & pairing screen: create a pairing code and revoke a device.
         m.click("button[aria-label='Devices']")
         st = ws.wait_for(m, lambda s: ws.control(s, "button:Create pairing code") and "Pair a reader" in s["screenText"]
-                         and "smoke-reader" in s["screenText"] and ws.control(s, "button:Revoke device"), "devices screen")
+                         and "Reading sync log" in s["screenText"] and ws.control(s, "button:Compact sync log")
+                         and "Personal seq" in s["screenText"] and "smoke-reader" in s["screenText"]
+                         and ws.control(s, "button:Revoke device"), "devices screen")
         assert "smoke-reader" in st["screenText"] and ws.control(st, "button:Revoke device"), st["screenText"]
+        assert "Archived range" in st["screenText"] and "Active " in st["screenText"], st["screenText"]
         m.shot(str(EVIDENCE / "real-devices.png"))
+        click_label(m, "Compact sync log", direction=1)
+        st = ws.wait_for(m, lambda s: "Sync log compacted through seq" in s["screenText"]
+                         and "Active 0" in s["screenText"] and "Archived range" in s["screenText"],
+                         "sync log compacted", timeout=25.0)
+        m.shot(str(EVIDENCE / "real-sync-compacted.png"))
+        con = sqlite3.connect(db)
+        archived_ops = con.execute("SELECT COUNT(*) FROM sync_archive").fetchone()[0]
+        active_ops = con.execute("SELECT COUNT(*) FROM sync_op").fetchone()[0]
+        snap_meta = con.execute("SELECT snapshot_seq, min_retained_seq, catalog_seq, length(state_json) FROM sync_snapshot LIMIT 1").fetchone()
+        con.close()
+        assert archived_ops > 0 and active_ops == 0, (archived_ops, active_ops)
+        assert snap_meta and snap_meta[0] > 0 and snap_meta[1] == snap_meta[0] + 1 and snap_meta[2] >= 1 and snap_meta[3] > 2, snap_meta
+        log.append(f"devices sync panel: compacted sync log (sync_archive={archived_ops}, sync_op={active_ops}, snapshot_seq={snap_meta[0]}, min_retained_seq={snap_meta[1]}, state_json_bytes={snap_meta[3]}); screen text={st['screenText']!r}")
         con = sqlite3.connect(db)
         codes_before = con.execute("SELECT COUNT(*) FROM pairing_code").fetchone()[0]
         con.close()

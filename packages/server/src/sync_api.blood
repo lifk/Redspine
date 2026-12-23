@@ -25,12 +25,60 @@ struct SyncAssetRow {
 @derive(std.Json)
 struct SyncStatusView {
     personal_seq: u64,
+    snapshot_seq: u64,
     catalog_seq: u64,
     min_retained_seq: u64,
     min_retained_catalog_seq: u64,
     log_epoch: str,
     server_time: str,
     server_hlc: str,
+    active_ops: u64,
+    archived_ops: u64,
+}
+
+@derive(std.Json)
+struct SyncCompactView {
+    status: str,
+    snapshot_seq: u64,
+    min_retained_seq: u64,
+    personal_seq: u64,
+    catalog_seq: u64,
+    archived_this_run: u64,
+    active_ops: u64,
+    archived_ops: u64,
+    archived_bytes: u64,
+    state_json_bytes: u64,
+    log_epoch: str,
+}
+
+@derive(std.Json)
+struct SyncArchivedOpView {
+    seq: u64,
+    op_id: str,
+    @std.Json(rename: "type") kind: str,
+    hlc: str,
+    base_seq: u64,
+    payload_json: str,
+    server_received_at: str,
+    archived_at: str,
+}
+
+@derive(std.Json)
+struct SyncArchiveView {
+    personal_seq: u64,
+    snapshot_seq: u64,
+    min_retained_seq: u64,
+    catalog_seq: u64,
+    log_epoch: str,
+    active_ops: u64,
+    archived_ops: u64,
+    archived_bytes: u64,
+    archived_min_seq: u64,
+    archived_max_seq: u64,
+    state_json_bytes: u64,
+    items: Vec<SyncArchivedOpView>,
+    has_more: bool,
+    next_cursor: u64,
 }
 
 @derive(std.Json)
@@ -130,9 +178,8 @@ fn load_sync_assets() -> Vec<SyncAsset> needs { sql.Db } fails { sql.Error } {
     out
 }
 
-fn load_sync_server(user_id: str, epoch: str) -> Option<spike_sync.Server> needs { sql.Db, std.sys.Clock } {
-    let devices: Vec<str> = try { load_user_devices(user_id)? } catch { _ => return Option.None }
-    let assets: Vec<SyncAsset> = try { load_sync_assets()? } catch { _ => return Option.None }
+fn load_sync_asset_infos() -> Vec<spike_sync.AssetInfo> needs { sql.Db } fails { sql.Error } {
+    let assets: Vec<SyncAsset> = load_sync_assets()?
     let infos: Vec<spike_sync.AssetInfo> = Vec.with_capacity<spike_sync.AssetInfo>(assets.len())
     for i in 0..assets.len() {
         let a = assets[i]
@@ -143,6 +190,12 @@ fn load_sync_server(user_id: str, epoch: str) -> Option<spike_sync.Server> needs
             deleted: a.deleted,
         })
     }
+    infos
+}
+
+fn load_sync_server(user_id: str, epoch: str) -> Option<spike_sync.Server> needs { sql.Db, std.sys.Clock } {
+    let devices: Vec<str> = try { load_user_devices(user_id)? } catch { _ => return Option.None }
+    let infos: Vec<spike_sync.AssetInfo> = try { load_sync_asset_infos()? } catch { _ => return Option.None }
     let srv: spike_sync.Server = try {
         redspine_sync_store.load_server_catalog(user_id, epoch, devices.view_of(), infos.view_of())?
     } catch {
@@ -321,17 +374,9 @@ pub fn handle_sync_status(req: http.Request) -> http.Response needs { sql.Db, st
         .Some(e) => e,
         .None => return error_500(),
     }
-    let seq: u64 = match (try redspine_sync_store.current_seq(user.id.clone())) {
+    let stats: redspine_sync_store.ArchiveStats = match (try redspine_sync_store.archive_stats(user.id.clone())) {
         .Ok(v) => v,
         .Err(_) => return error_500(),
-    }
-    let meta = match (try redspine_sync_store.latest_snapshot_meta(user.id.clone())) {
-        .Ok(m) => m,
-        .Err(_) => return error_500(),
-    }
-    let min_ret: u64 = match meta {
-        .Some(m) => m.min_retained_seq,
-        .None => 1u64,
     }
     let cat_seq: i64 = match (try catalog_max_seq()) {
         .Ok(v) => v,
@@ -339,13 +384,16 @@ pub fn handle_sync_status(req: http.Request) -> http.Response needs { sql.Db, st
     }
     let now_u: u64 = sync_now_u64()
     let body: SyncStatusView = SyncStatusView {
-        personal_seq: seq,
+        personal_seq: stats.personal_seq,
+        snapshot_seq: stats.snapshot_seq,
         catalog_seq: if cat_seq > 0i64 { cat_seq.to_u64() } else { 0u64 },
-        min_retained_seq: min_ret,
+        min_retained_seq: stats.min_retained_seq,
         min_retained_catalog_seq: 0u64,
         log_epoch: epoch,
         server_time: redspine_sync_store.iso_time_ms(now_u),
         server_hlc: sync_hlc_now(now_u),
+        active_ops: stats.active_ops,
+        archived_ops: stats.archived_ops,
     }
     http.Response.json(200u16, body)
 }
@@ -501,4 +549,178 @@ pub fn handle_sync_catalog(req: http.Request) -> http.Response needs { sql.Db, s
     b.push_str(std.json.encode(epoch.clone()))
     b.push_str("}")
     sync_json_ok(200u16, b.finish())
+}
+
+/// POST /api/v1/sync/compact — archive active personal ops into a snapshot baseline.
+pub fn handle_sync_compact(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let raw: [u8] = req.body_bytes()
+    let body: str = if raw.len == 0u64 {
+        "".clone()
+    } else {
+        match (try std.text.from_utf8_slice(raw)) {
+            .Ok(v) => v,
+            .Err(_) => return error_400("malformed_json", "request body must be valid UTF-8 JSON"),
+        }
+    }
+    let mut_through: Option<u64> = .None
+    if body.trim().len() > 0u64 {
+        let parsed: std.json.Value = try {
+            std.json.Value.parse(body.clone())?
+        } catch {
+            std.json.Bad { .. } => return error_400("malformed_json", "request body must be valid JSON"),
+        }
+        if !(parsed is .Object) {
+            return error_400("malformed_json", "request body must be a JSON object")
+        }
+        match parsed.get_view("through_seq") {
+            .None => (),
+            .Some(v) => {
+                if v.is_null() {
+                    mut_through = .None
+                } else {
+                    match v.as_u64() {
+                        .Some(n) => mut_through = .Some(n),
+                        .None => return error_422("through_seq must be a non-negative integer"),
+                    }
+                }
+            },
+        }
+    }
+    let epoch: str = match ensure_log_epoch() {
+        .Some(e) => e,
+        .None => return error_500(),
+    }
+    let stats0: redspine_sync_store.ArchiveStats = match (try redspine_sync_store.archive_stats(user.id.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let through: u64 = match mut_through {
+        .Some(n) => n,
+        .None => stats0.personal_seq,
+    }
+    if through > stats0.personal_seq {
+        return error_422("through_seq must not exceed personal_seq")
+    }
+    if through < stats0.snapshot_seq {
+        return error_422("through_seq must not precede snapshot_seq")
+    }
+    let infos: Vec<spike_sync.AssetInfo> = match (try load_sync_asset_infos()) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let state_json: str = match (try redspine_sync_store.replay_state_json_through(user.id.clone(), through, infos.view_of())) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let cat_seq_i: i64 = match (try catalog_max_seq()) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let cat_seq: u64 = if cat_seq_i > 0i64 { cat_seq_i.to_u64() } else { 0u64 }
+    let now_u: u64 = sync_now_u64()
+    let res: redspine_sync_store.CompactResult = match (try redspine_sync_store.compact_archive(user.id.clone(), through, state_json, cat_seq, epoch.clone(), now_u)) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let stats: redspine_sync_store.ArchiveStats = match (try redspine_sync_store.archive_stats(user.id.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let view: SyncCompactView = SyncCompactView {
+        status: "ok".clone(),
+        snapshot_seq: res.snapshot_seq,
+        min_retained_seq: res.min_retained_seq,
+        personal_seq: stats.personal_seq,
+        catalog_seq: res.catalog_seq,
+        archived_this_run: res.archived_this_run,
+        active_ops: res.active_ops,
+        archived_ops: res.archived_ops,
+        archived_bytes: res.archived_bytes,
+        state_json_bytes: stats.state_json_bytes,
+        log_epoch: epoch,
+    }
+    http.Response.json(200u16, view)
+}
+
+/// GET /api/v1/sync/archive?after=&limit= — archived op stats and pages.
+pub fn handle_sync_archive(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let pairs: Vec<(str, str)> = match sync_query_pairs(req) {
+        .Some(p) => p,
+        .None => return error_400("malformed_request", "malformed query string"),
+    }
+    let after: u64 = 0u64
+    let limit: u64 = 100u64
+    for i in 0..pairs.len() {
+        if pairs[i].0 == "after" {
+            match parse_u64_param(pairs[i].1.clone()) {
+                .Some(x) => after = x,
+                .None => return error_422("after must be a non-negative integer"),
+            }
+        } else if pairs[i].0 == "limit" {
+            match parse_u64_param(pairs[i].1.clone()) {
+                .Some(x) => if x > 0u64 { limit = if x > 200u64 { 200u64 } else { x } },
+                .None => return error_422("limit must be a positive integer"),
+            }
+        }
+    }
+    let epoch: str = match ensure_log_epoch() {
+        .Some(e) => e,
+        .None => return error_500(),
+    }
+    let stats: redspine_sync_store.ArchiveStats = match (try redspine_sync_store.archive_stats(user.id.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let rows: Vec<redspine_sync_store.ArchivedOp> = match (try redspine_sync_store.list_archived_ops(user.id.clone(), after, limit + 1u64)) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let has_more: bool = rows.len() > limit
+    let count: u64 = if has_more { limit } else { rows.len() }
+    let items: Vec<SyncArchivedOpView> = Vec.with_capacity<SyncArchivedOpView>(count)
+    let next_cursor: u64 = after
+    for i in 0..count {
+        let r = rows[i].clone()
+        let seq_u: u64 = if r.seq > 0i64 { r.seq.to_u64() } else { 0u64 }
+        let base_u: u64 = if r.base_seq > 0i64 { r.base_seq.to_u64() } else { 0u64 }
+        let recv_u: u64 = if r.server_received_at > 0i64 { r.server_received_at.to_u64() } else { 0u64 }
+        let arch_u: u64 = if r.archived_at > 0i64 { r.archived_at.to_u64() } else { 0u64 }
+        items.push(SyncArchivedOpView {
+            seq: seq_u,
+            op_id: r.op_id,
+            kind: r.op_type,
+            hlc: r.hlc,
+            base_seq: base_u,
+            payload_json: r.payload_json,
+            server_received_at: redspine_sync_store.iso_time_ms(recv_u),
+            archived_at: redspine_sync_store.iso_time_ms(arch_u),
+        })
+        next_cursor = seq_u
+    }
+    let view: SyncArchiveView = SyncArchiveView {
+        personal_seq: stats.personal_seq,
+        snapshot_seq: stats.snapshot_seq,
+        min_retained_seq: stats.min_retained_seq,
+        catalog_seq: stats.catalog_seq,
+        log_epoch: epoch,
+        active_ops: stats.active_ops,
+        archived_ops: stats.archived_ops,
+        archived_bytes: stats.archived_bytes,
+        archived_min_seq: stats.archived_min_seq,
+        archived_max_seq: stats.archived_max_seq,
+        state_json_bytes: stats.state_json_bytes,
+        items: items,
+        has_more: has_more,
+        next_cursor: next_cursor,
+    }
+    http.Response.json(200u16, view)
 }
