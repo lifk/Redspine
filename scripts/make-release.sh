@@ -40,6 +40,7 @@ PORT="${REDSPINE_PORT:-8080}"
 export REDSPINE_DB="${REDSPINE_DB:-$HERE/data/redspine.db}"
 export REDSPINE_BLOB_DIR="${REDSPINE_BLOB_DIR:-$HERE/data/blobs}"
 export REDSPINE_WEB_DIR="${REDSPINE_WEB_DIR:-$HERE/web}"
+export REDSPINE_BIND="${REDSPINE_BIND:-127.0.0.1}"
 if [ -d "$HERE/lib" ]; then
   export LD_LIBRARY_PATH="$HERE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
@@ -66,7 +67,8 @@ Then open http://127.0.0.1:8080/admin/ in a browser. The first visit asks you to
 the owner account and library name. Data is stored under ./data/ (redspine.db + blobs/).
 
 Environment variables:
-  REDSPINE_PORT=8080              port to listen on (bound to 127.0.0.1)
+  REDSPINE_PORT=8080              port to listen on
+  REDSPINE_BIND=127.0.0.1         bind address (use 0.0.0.0 only behind a firewall/reverse proxy)
   REDSPINE_DB=./data/redspine.db  SQLite database path
   REDSPINE_BLOB_DIR=./data/blobs  uploaded books and cover blobs
   REDSPINE_SECURE_COOKIE=1        set when served over HTTPS behind a reverse proxy

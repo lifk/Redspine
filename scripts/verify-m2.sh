@@ -52,7 +52,7 @@ run_step() {
   local out="$LOG_DIR/${name}.log"
   if "$@" > "$out" 2>&1; then
     PASS=$((PASS + 1))
-    printf 'PASS %-32s %s\n' "$name" "$(grep -E 'ok: check|ok listed=|SUMMARY:|METADATA_LIVE_TESTS|INGEST_LIVE_TESTS|BACKUP_TEST_OK|TLS_LIVE_TESTS|WEB REAL SMOKE OK|^ok: built' "$out" | tail -1)" | tee -a "$STEP_LOG"
+    printf 'PASS %-32s %s\n' "$name" "$(grep -E 'ok: check|ok listed=|SUMMARY:|METADATA_LIVE_TESTS|INGEST_LIVE_TESTS|ACQUIRE_LIVE_TESTS|BACKUP_TEST_OK|TLS_LIVE_TESTS|WEB REAL SMOKE OK|^ok: built' "$out" | tail -1)" | tee -a "$STEP_LOG"
   else
     FAIL=$((FAIL + 1))
     printf 'FAIL %-32s (see %s)\n' "$name" "$out" | tee -a "$STEP_LOG"
@@ -76,6 +76,7 @@ run_step egress_live_tls bash -c "cd packages/egress && python3 scripts/tls_live
 run_step server_live_contract python3 packages/server/live_test.py --binary "$SERVER_BIN" --port 18082
 run_step server_live_sync python3 packages/server/live_sync_test.py --binary "$SERVER_BIN" --port 18083
 run_step server_live_ingest python3 packages/server/live_ingest_test.py --binary "$SERVER_BIN" --port 18089
+run_step server_live_acquire python3 packages/server/live_acquire_test.py --binary "$SERVER_BIN" --port 18098
 run_step backup_restore python3 scripts/backup_test.py --binary "$SERVER_BIN" --port 18095
 if [ "${REDSPINE_SKIP_PUBLIC:-0}" != "1" ]; then
   run_step server_live_metadata python3 packages/server/live_metadata_test.py --binary "$SERVER_BIN" --port 18084

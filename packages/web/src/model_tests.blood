@@ -1381,3 +1381,79 @@ test "web copy editing adds a physical copy and patches copy metadata" {
     model.cancel_copy_edit()
     assert model.selected_copy_id == "" && model.copy_edit_ownership == "" && model.copy_edit_lent_to == "" && model.copy_error == ""
 }
+
+test "web acquisition requests queue, list, cancel and retry via Imports API" {
+    let model = redspine_web.model.Model { screen: redspine_web.model.Screen.Imports, user_name: "luis", csrf: "csrf-acq" }
+    assert redspine_web.model.acquisitions_path() == "/api/v1/acquisition/requests"
+    assert redspine_web.model.acquisition_request_path("a1") == "/api/v1/acquisition/requests/a1"
+    let b1 = redspine_web.model.acquisition_body("  dune  ", "")
+    assert redspine_web.model.field_str(parse_val(b1), "query") == "dune"
+    assert parse_val(b1).get_view("author") is .None
+    let b2 = redspine_web.model.acquisition_body("dune", "Frank Herbert")
+    assert redspine_web.model.field_str(parse_val(b2), "author") == "Frank Herbert"
+
+    model.refresh_acquisitions()
+    assert model.acq_list_loading
+    let lreq = unwrap_req(move model.outbox.take())
+    assert lreq.method == "GET" && lreq.path == "/api/v1/acquisition/requests" && lreq.kind == redspine_web.model.Await.AcqList
+    model.on_response(200u32, "{\"items\":[{\"id\":\"a1\",\"state\":\"queued\",\"query\":\"dune\",\"author\":\"Frank Herbert\",\"channel\":\"#ebooks\",\"server_host\":\"irc.example\",\"server_port\":6697,\"searchbot\":\"search\",\"selected_title\":\"\",\"selected_author\":\"\",\"selected_ext\":\"\",\"selected_size\":0,\"filename\":\"\",\"sha256\":\"\",\"byte_size\":0,\"staged_import_id\":\"\",\"job_id\":\"j1\",\"error\":\"\",\"created_at\":100,\"updated_at\":100}]}")
+    assert model.acq_list_loaded && !model.acq_list_loading && model.acq_list_error == ""
+    assert model.acq_requests.len() == 1u64 && model.acq_requests[0u64].id == "a1" && model.acq_requests[0u64].server_port == 6697u64
+
+    model.submit_acquisition()
+    assert model.acq_action_error == "Enter a search query"
+    assert model.outbox.first is .None
+    model.acq_query = "the quiet river"
+    model.acq_author = "Test Author"
+    model.submit_acquisition()
+    assert model.acq_action_busy
+    let creq = unwrap_req(move model.outbox.take())
+    assert creq.method == "POST" && creq.path == "/api/v1/acquisition/requests" && creq.csrf == "csrf-acq"
+    assert creq.kind == redspine_web.model.Await.AcqCreate
+    assert redspine_web.model.field_str(parse_val(creq.body), "query") == "the quiet river"
+    assert redspine_web.model.field_str(parse_val(creq.body), "author") == "Test Author"
+    model.on_response(201u32, "{\"id\":\"a2\",\"state\":\"queued\",\"query\":\"the quiet river\",\"author\":\"Test Author\",\"channel\":\"#ebooks\",\"server_host\":\"irc.example\",\"server_port\":6697,\"searchbot\":\"search\",\"selected_title\":\"\",\"selected_author\":\"\",\"selected_ext\":\"\",\"selected_size\":0,\"filename\":\"\",\"sha256\":\"\",\"byte_size\":0,\"staged_import_id\":\"\",\"job_id\":\"j2\",\"error\":\"\",\"created_at\":101,\"updated_at\":101}")
+    assert !model.acq_action_busy && model.acq_action_error == "" && model.acq_notice == "Acquisition queued"
+    assert model.acq_query == "" && model.acq_author == ""
+    assert model.acq_requests.len() == 1u64 && model.acq_requests[0u64].id == "a2"
+
+    model.cancel_acquisition("a2")
+    assert model.acq_busy_id == "a2"
+    let creq2 = unwrap_req(move model.outbox.take())
+    assert creq2.method == "POST" && creq2.path == "/api/v1/acquisition/requests/a2/cancel" && creq2.csrf == "csrf-acq"
+    assert creq2.kind == redspine_web.model.Await.AcqCancel
+    model.on_response(200u32, "{\"id\":\"a2\",\"state\":\"canceled\",\"query\":\"the quiet river\",\"job_id\":\"j2\",\"error\":\"canceled by user\"}")
+    assert model.acq_busy_id == "" && model.acq_notice == "Acquisition canceled"
+    let lreq2 = unwrap_req(move model.outbox.take())
+    assert lreq2.path == "/api/v1/acquisition/requests" && lreq2.kind == redspine_web.model.Await.AcqList
+    model.on_response(200u32, "{\"items\":[{\"id\":\"a2\",\"state\":\"canceled\",\"query\":\"the quiet river\",\"error\":\"canceled by user\"}]}")
+    assert model.acq_requests[0u64].state == "canceled"
+
+    model.retry_acquisition("a2")
+    let rreq = unwrap_req(move model.outbox.take())
+    assert rreq.method == "POST" && rreq.path == "/api/v1/acquisition/requests/a2/retry" && rreq.kind == redspine_web.model.Await.AcqRetry
+    model.on_response(200u32, "{\"id\":\"a2\",\"state\":\"queued\",\"query\":\"the quiet river\",\"job_id\":\"j3\"}")
+    assert model.acq_notice == "Acquisition queued for retry"
+    let lreq3 = unwrap_req(move model.outbox.take())
+    assert lreq3.path == "/api/v1/acquisition/requests"
+    model.on_response(200u32, "{\"items\":[{\"id\":\"a2\",\"state\":\"queued\",\"query\":\"the quiet river\",\"job_id\":\"j3\"}]}")
+    assert model.acq_requests[0u64].state == "queued"
+
+    model.acq_query = "dune"
+    model.submit_acquisition()
+    let creq3 = unwrap_req(move model.outbox.take())
+    model.on_response(503u32, "{\"code\":\"acquisition_not_configured\",\"detail\":\"acquisition not configured: REDSPINE_IRC_HOST is not set\"}")
+    assert !model.acq_action_busy && model.acq_action_error.contains("not configured")
+
+    let parsed = redspine_web.model.parse_single_acq("{\"id\":\"a3\",\"state\":\"import_queued\",\"query\":\"dune\",\"selected_title\":\"Dune\",\"selected_author\":\"Frank Herbert\",\"selected_ext\":\"epub\",\"selected_size\":1234,\"filename\":\"Dune.epub\",\"byte_size\":1234,\"staged_import_id\":\"imp-9\",\"job_id\":\"j9\"}")
+    assert parsed is .Some(_)
+    let acq = match parsed { .Some(v) => v, .None => { assert false; redspine_web.model.AcqRequest {} } }
+    assert acq.selected_title == "Dune" && acq.selected_author == "Frank Herbert" && acq.selected_ext == "epub" && acq.selected_size == 1234u64
+    assert acq.filename == "Dune.epub" && acq.staged_import_id == "imp-9" && acq.job_id == "j9"
+
+    model.refresh_acquisitions()
+    let lreq4 = unwrap_req(move model.outbox.take())
+    model.on_response(401u32, "{\"code\":\"unauthenticated\"}")
+    assert model.screen == redspine_web.model.Screen.Login
+    assert model.acq_requests.len() == 0u64 && model.acq_query == "" && !model.acq_list_loaded
+}

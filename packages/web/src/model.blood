@@ -53,6 +53,10 @@ pub enum Await {
     JobCancel
     JobRetry
     JobsRun
+    AcqList
+    AcqCreate
+    AcqCancel
+    AcqRetry
 }
 
 pub struct Work {
@@ -378,6 +382,29 @@ pub struct JobItem {
     pub finished_at: i64 = 0i64
 }
 
+pub struct AcqRequest {
+    pub id: str = ""
+    pub state: str = ""
+    pub query: str = ""
+    pub author: str = ""
+    pub channel: str = ""
+    pub server_host: str = ""
+    pub server_port: u64 = 0u64
+    pub searchbot: str = ""
+    pub selected_title: str = ""
+    pub selected_author: str = ""
+    pub selected_ext: str = ""
+    pub selected_size: u64 = 0u64
+    pub filename: str = ""
+    pub sha256: str = ""
+    pub byte_size: u64 = 0u64
+    pub staged_import_id: str = ""
+    pub job_id: str = ""
+    pub error: str = ""
+    pub created_at: i64 = 0i64
+    pub updated_at: i64 = 0i64
+}
+
 pub struct Model {
     pub screen: Screen = .Boot
     pub boot_error: str = ""
@@ -506,6 +533,16 @@ pub struct Model {
     pub jobs_error: str = ""
     pub jobs_notice: str = ""
     pub job_busy_id: str = ""
+    pub acq_requests: Vec<AcqRequest> = []
+    pub acq_query: str = ""
+    pub acq_author: str = ""
+    pub acq_list_loading: bool = false
+    pub acq_list_loaded: bool = false
+    pub acq_list_error: str = ""
+    pub acq_action_busy: bool = false
+    pub acq_action_error: str = ""
+    pub acq_notice: str = ""
+    pub acq_busy_id: str = ""
     /// Incremented on screen navigation / content-changing actions so scroll containers remount at top.
     pub view_rev: u64 = 0u64
 }
@@ -845,6 +882,25 @@ pub fn job_retry_path(id: str) -> str {
     s.push(encode_query(id))
     s.push("/retry")
     s
+}
+
+pub fn acquisitions_path() -> str {
+    "/api/v1/acquisition/requests"
+}
+
+pub fn acquisition_request_path(id: str) -> str {
+    let s = "/api/v1/acquisition/requests/"
+    s.push(encode_query(id))
+    s
+}
+
+pub fn acquisition_body(query: str, author: str) -> str {
+    let o = std.json.object()
+    o.push("query", json_str(query.trim()))
+    if author.trim().len() > 0 {
+        o.push("author", json_str(author.trim()))
+    }
+    o.finish().encode()
 }
 
 pub fn metadata_enrich_body(isbn: str) -> str {
@@ -1373,6 +1429,55 @@ pub fn parse_jobs(body: str) -> Option<Vec<JobItem>> {
     for i in 0..n {
         let raw = items.at(i) ?? std.json.Value.Null
         if parse_job_item(raw) is .Some(j) { out.push(j) }
+    }
+    .Some(out)
+}
+
+pub fn parse_acq_request(raw: std.json.Value) -> Option<AcqRequest> {
+    if !(raw is .Object) { return .None }
+    let id = field_str(raw, "id")
+    if id.len() == 0 { return .None }
+    .Some(AcqRequest {
+        id: id,
+        state: field_str(raw, "state"),
+        query: field_str(raw, "query"),
+        author: field_str(raw, "author"),
+        channel: field_str(raw, "channel"),
+        server_host: field_str(raw, "server_host"),
+        server_port: field_u64(raw, "server_port"),
+        searchbot: field_str(raw, "searchbot"),
+        selected_title: field_str(raw, "selected_title"),
+        selected_author: field_str(raw, "selected_author"),
+        selected_ext: field_str(raw, "selected_ext"),
+        selected_size: field_u64(raw, "selected_size"),
+        filename: field_str(raw, "filename"),
+        sha256: field_str(raw, "sha256"),
+        byte_size: field_u64(raw, "byte_size"),
+        staged_import_id: field_str(raw, "staged_import_id"),
+        job_id: field_str(raw, "job_id"),
+        error: field_str(raw, "error"),
+        created_at: field_u64(raw, "created_at").to_i64(),
+        updated_at: field_u64(raw, "updated_at").to_i64(),
+    })
+}
+
+pub fn parse_single_acq(body: str) -> Option<AcqRequest> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    parse_acq_request(v)
+}
+
+pub fn parse_acq_list(body: str) -> Option<Vec<AcqRequest>> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    let items = match v.get_view("items") {
+        .Some(x) => x.clone(),
+        .None => return .None,
+    }
+    if !(items is .List) { return .None }
+    let out: Vec<AcqRequest> = []
+    let n = items.len()
+    for i in 0..n {
+        let raw = items.at(i) ?? std.json.Value.Null
+        if parse_acq_request(raw) is .Some(r) { out.push(r) }
     }
     .Some(out)
 }
@@ -2002,6 +2107,66 @@ pub fn Model.remove_work_cover(mut m: Model) {
     if req_id == 0u64 {
         m.cover_action_busy = false
         m.cover_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_acquisitions(mut m: Model) {
+    if m.acq_list_loading { return }
+    m.acq_list_loading = true
+    m.acq_list_error = ""
+    let path = acquisitions_path()
+    let req_id = m.outbox.enqueue("GET", path, "", "", .AcqList)
+    if req_id == 0u64 {
+        m.acq_list_loading = false
+        m.acq_list_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.submit_acquisition(mut m: Model) {
+    if m.acq_action_busy { return }
+    let q = m.acq_query.trim().clone()
+    if q.len() == 0u64 {
+        m.acq_action_error = "Enter a search query".clone()
+        return
+    }
+    m.acq_action_busy = true
+    m.acq_action_error = ""
+    m.acq_notice = ""
+    let body = acquisition_body(q, m.acq_author.clone())
+    let req_id = m.outbox.enqueue("POST", acquisitions_path(), body, m.csrf, .AcqCreate)
+    if req_id == 0u64 {
+        m.acq_action_busy = false
+        m.acq_action_error = "A request is already in progress".clone()
+    }
+}
+
+pub fn Model.cancel_acquisition(mut m: Model, id: str) {
+    if id.len() == 0 || m.acq_busy_id.len() > 0 { return }
+    m.acq_busy_id = id.clone()
+    m.acq_action_error = ""
+    m.acq_notice = ""
+    let path = acquisition_request_path(id)
+    let s = path
+    s.push("/cancel")
+    let req_id = m.outbox.enqueue("POST", s, "", m.csrf, .AcqCancel)
+    if req_id == 0u64 {
+        m.acq_busy_id = ""
+        m.acq_action_error = "A request is already in progress".clone()
+    }
+}
+
+pub fn Model.retry_acquisition(mut m: Model, id: str) {
+    if id.len() == 0 || m.acq_busy_id.len() > 0 { return }
+    m.acq_busy_id = id.clone()
+    m.acq_action_error = ""
+    m.acq_notice = ""
+    let path = acquisition_request_path(id)
+    let s = path
+    s.push("/retry")
+    let req_id = m.outbox.enqueue("POST", s, "", m.csrf, .AcqRetry)
+    if req_id == 0u64 {
+        m.acq_busy_id = ""
+        m.acq_action_error = "A request is already in progress".clone()
     }
 }
 
@@ -2772,6 +2937,16 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.jobs_error = ""
     m.jobs_notice = ""
     m.job_busy_id = ""
+    m.acq_requests.clear()
+    m.acq_query = ""
+    m.acq_author = ""
+    m.acq_list_loading = false
+    m.acq_list_loaded = false
+    m.acq_list_error = ""
+    m.acq_action_busy = false
+    m.acq_action_error = ""
+    m.acq_notice = ""
+    m.acq_busy_id = ""
 }
 
 pub fn Model.on_response(mut m: Model, status: u32, body: str) {
@@ -2814,6 +2989,10 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .JobCancel => m.on_job_action(status, body, "Job canceled")
         .JobRetry => m.on_job_action(status, body, "Job queued for retry")
         .JobsRun => m.on_job_action(status, body, "Processed queued jobs")
+        .AcqList => m.on_acq_list(status, body)
+        .AcqCreate => m.on_acq_create(status, body)
+        .AcqCancel => m.on_acq_action(status, body, "Acquisition canceled")
+        .AcqRetry => m.on_acq_action(status, body, "Acquisition queued for retry")
         .None => {}
     }
 }
@@ -3551,6 +3730,69 @@ priv fn Model.on_work_cover(mut m: Model, status: u32, body: str, replaced: bool
         return
     }
     m.cover_error = problem_message(status, body, "Could not update cover")
+}
+
+priv fn Model.on_acq_list(mut m: Model, status: u32, body: str) {
+    m.acq_list_loading = false
+    m.acq_list_loaded = true
+    if status == 200u32 {
+        match parse_acq_list(body) {
+            .Some(items) => {
+                m.acq_requests = move items
+                m.acq_list_error = ""
+            }
+            .None => {
+                m.acq_list_error = "Unexpected acquisitions response from server".clone()
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.acq_list_error = problem_message(status, body, "Could not load acquisition requests")
+}
+
+priv fn Model.on_acq_create(mut m: Model, status: u32, body: str) {
+    m.acq_action_busy = false
+    if status == 201u32 {
+        match parse_single_acq(body) {
+            .Some(r) => {
+                m.acq_action_error = ""
+                m.acq_notice = "Acquisition queued".clone()
+                m.acq_query = ""
+                m.acq_author = ""
+                m.acq_requests = Vec.new<AcqRequest>()
+                m.acq_requests.push(r)
+                m.acq_list_loaded = true
+            }
+            .None => {
+                m.acq_action_error = "Unexpected acquisition response from server".clone()
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.acq_action_error = problem_message(status, body, "Could not queue acquisition")
+}
+
+priv fn Model.on_acq_action(mut m: Model, status: u32, body: str, ok_notice: str) {
+    m.acq_busy_id = ""
+    if status == 200u32 {
+        m.acq_action_error = ""
+        m.acq_notice = ok_notice.clone()
+        m.refresh_acquisitions()
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.acq_action_error = problem_message(status, body, "Acquisition action failed")
 }
 
 priv fn Model.on_jobs(mut m: Model, status: u32, body: str) {

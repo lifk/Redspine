@@ -1,0 +1,863 @@
+/// IRC acquisition worker: mock/real IRC-over-TLS search -> DCC download -> safe extraction ->
+/// background ingest stage (Imports inbox), with durable acquisition requests and job support.
+namespace redspine_server
+
+pub const JOB_KIND_ACQUIRE_IRC: str = "acquire.irc"
+pub const ACQ_IRC_VERSION: str = "0.19"
+
+@derive(std.Json)
+struct AcquireJobPayload {
+    request_id: str,
+}
+
+@derive(std.Json)
+pub struct AcquisitionOptions {
+    pub allow_loopback: bool,
+}
+
+@derive(std.Json)
+pub struct AcqSelectedView {
+    pub server: str,
+    pub author: str,
+    pub title: str,
+    pub ext: str,
+    pub size: u64,
+    pub raw: str,
+}
+
+@derive(std.Json)
+pub struct AcqResultView {
+    pub filename: str,
+    pub ext: str,
+    pub entry_name: str,
+    pub sha256: str,
+    pub byte_size: u64,
+    pub staged_import_id: str,
+    pub ingest_job_id: str,
+}
+
+@derive(std.Json)
+pub struct AcquisitionView {
+    pub id: str,
+    pub state: str,
+    pub query: str,
+    pub author: str,
+    pub channel: str,
+    pub server_host: str,
+    pub server_port: u64,
+    pub searchbot: str,
+    pub selected_title: str,
+    pub selected_author: str,
+    pub selected_ext: str,
+    pub selected_size: u64,
+    pub filename: str,
+    pub sha256: str,
+    pub byte_size: u64,
+    pub staged_import_id: str,
+    pub job_id: str,
+    pub error: str,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+@derive(std.Json)
+pub struct AcquisitionListResponse {
+    pub items: Vec<AcquisitionView>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct AcquisitionCreateRequest {
+    query: str,
+    author: Option<str>,
+}
+
+@derive(std.Json)
+pub struct AcquisitionJobResult {
+    pub state: str,
+    pub staged_import_id: str,
+    pub ingest_job_id: str,
+    pub filename: str,
+    pub ext: str,
+    pub title: str,
+    pub author: str,
+}
+
+@derive(sql.Row)
+struct AcquisitionRow {
+    id: str,
+    user_id: str,
+    state: str,
+    query: str,
+    author: str,
+    channel: str,
+    server_host: str,
+    server_port: i64,
+    searchbot: str,
+    selected_json: str,
+    result_json: str,
+    error: str,
+    job_id: str,
+    staged_import_id: str,
+    created_at: i64,
+    updated_at: i64,
+}
+
+@derive(sql.Row)
+struct AcqIdRow {
+    id: str,
+}
+
+const ACQ_SELECT: str = "SELECT id AS id, user_id AS user_id, state AS state, query AS query, COALESCE(author, '') AS author, channel AS channel, server_host AS server_host, server_port AS server_port, searchbot AS searchbot, COALESCE(selected_json, '{}') AS selected_json, COALESCE(result_json, '{}') AS result_json, COALESCE(error, '') AS error, COALESCE(job_id, '') AS job_id, COALESCE(staged_import_id, '') AS staged_import_id, created_at AS created_at, updated_at AS updated_at FROM acquisition_request"
+
+@derive(Eq, Show)
+pub enum AcqError {
+    Config { reason: str }
+    Timeout { phase: str }
+    Eof { phase: str }
+    Protocol { reason: str }
+    Policy { reason: str }
+    Tls { reason: str }
+    NoResults
+    Extract { reason: str }
+    Network { reason: str }
+    Storage { reason: str }
+}
+
+pub fn AcqError.message(e: view AcqError) -> str {
+    match e {
+        AcqError.Config { reason } => "acquisition not configured: ${reason}",
+        AcqError.Timeout { phase } => "timeout during ${phase}",
+        AcqError.Eof { phase } => "connection closed during ${phase}",
+        AcqError.Protocol { reason } => "protocol error: ${reason}",
+        AcqError.Policy { reason } => "DCC policy rejected offer: ${reason}",
+        AcqError.Tls { reason } => "TLS error: ${reason}",
+        AcqError.NoResults => "no allowed ebook result in results file",
+        AcqError.Extract { reason } => "extraction rejected download: ${reason}",
+        AcqError.Network { reason } => "network error: ${reason}",
+        AcqError.Storage { reason } => "storage error: ${reason}",
+    }
+}
+
+pub fn AcqError.retryable(e: view AcqError) -> bool {
+    match e {
+        AcqError.Timeout { .. } => true,
+        AcqError.Eof { .. } => true,
+        AcqError.Network { .. } => true,
+        _ => false,
+    }
+}
+
+fn acq_env_opt(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() > 0u64 { Option.Some(t) } else { Option.None }
+        }
+        .None => Option.None,
+    }
+}
+
+fn acq_env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match acq_env_opt(name.clone()) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+fn acq_env_flag(name: str) -> bool needs { std.sys.Env } {
+    match acq_env_opt(name) {
+        .Some(v) => v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"),
+        .None => false,
+    }
+}
+
+fn acq_text_ok(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 13u8 || b == 10u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub struct AcqConfig {
+    pub host: str,
+    pub port: u16,
+    pub channel: str,
+    pub searchbot: str,
+    pub nick: str,
+    pub ca_file: str,
+    pub allow_loopback: bool,
+    pub timeout_ms: u32,
+}
+
+fn acq_config() -> AcqConfig needs { std.sys.Env } fails { AcqError } {
+    let host = match acq_env_opt("REDSPINE_IRC_HOST") { .Some(v) => v, .None => fail AcqError.Config { reason: "REDSPINE_IRC_HOST is not set" } }
+    if host.len() > 253u64 || !acq_text_ok(host.clone()) || host.contains(" ") {
+        fail AcqError.Config { reason: "invalid REDSPINE_IRC_HOST" }
+    }
+    let port_s = acq_env_or("REDSPINE_IRC_PORT", "6697")
+    let port_v = std.num.parse_u64(port_s) catch { _ => fail AcqError.Config { reason: "invalid REDSPINE_IRC_PORT" } }
+    if port_v == 0u64 || port_v > 65_535u64 { fail AcqError.Config { reason: "REDSPINE_IRC_PORT out of range" } }
+    let channel = acq_env_or("REDSPINE_IRC_CHANNEL", "#ebooks")
+    if !channel.starts_with("#") || !acq_text_ok(channel.clone()) || channel.len() > 100u64 {
+        fail AcqError.Config { reason: "REDSPINE_IRC_CHANNEL must start with #" }
+    }
+    let searchbot = std.text.ascii_lower_str(acq_env_or("REDSPINE_IRC_BOT", "search"))
+    if searchbot.len() == 0u64 || !acq_text_ok(searchbot.clone()) || searchbot.contains(" ") {
+        fail AcqError.Config { reason: "invalid REDSPINE_IRC_BOT" }
+    }
+    let nick = acq_env_or("REDSPINE_IRC_NICK", "Redspine")
+    if nick.len() > 32u64 || !acq_text_ok(nick.clone()) || nick.contains(" ") {
+        fail AcqError.Config { reason: "invalid REDSPINE_IRC_NICK" }
+    }
+    let ca_file = acq_env_or("REDSPINE_IRC_CA_FILE", "")
+    let timeout_s = acq_env_or("REDSPINE_IRC_TIMEOUT_MS", "15000")
+    let timeout_v = std.num.parse_u64(timeout_s) catch { _ => 15000u64 }
+    let timeout_ms: u32 = if timeout_v < 1000u64 { 1000u32 } else if timeout_v > 120_000u64 { 120_000u32 } else { timeout_v.to_u32() }
+    AcqConfig {
+        host: host,
+        port: port_v.to_u16(),
+        channel: channel,
+        searchbot: searchbot,
+        nick: nick,
+        ca_file: ca_file,
+        allow_loopback: acq_env_flag("REDSPINE_IRC_ALLOW_LOOPBACK"),
+        timeout_ms: timeout_ms,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TLS line I/O for the IRC session
+// ---------------------------------------------------------------------------
+
+struct AcqTlsBuf {
+    buf: std.bytes.Bytes,
+}
+
+fn acq_tls_buf_new() -> AcqTlsBuf {
+    AcqTlsBuf { buf: std.bytes.Bytes.new() }
+}
+
+fn acq_tls_pop_line(mut lb: AcqTlsBuf) -> Option<str> {
+    let data = lb.buf.view_of()
+    let i: u64 = 0u64
+    while i < data.len() && data[i] != 10u8 {
+        i += 1u64
+    }
+    if i >= data.len() {
+        return .None
+    }
+    let line = try {
+        std.bytes.Bytes.to_str_range(lb.buf, 0u64, i)?
+    } catch {
+        _ => "".clone(),
+    }
+    let consumed = i + 1u64
+    let rem = lb.buf.len() - consumed
+    if rem > 0u64 {
+        lb.buf.copy_within(0u64, consumed, rem)
+    }
+    lb.buf.truncate(rem)
+    .Some(strip_line_ending(line))
+}
+
+fn acq_tls_connect(cfg: AcqConfig) -> redspine_egress.TlsStream needs { redspine_egress.TlsNative, std.mem.Arena } fails { AcqError } {
+    let stream = redspine_egress.connect(cfg.host.clone(), cfg.port.to_u32(), cfg.timeout_ms, cfg.ca_file.clone()) catch {
+        e => match e {
+            redspine_egress.EgressError.InvalidRequest { detail } => fail AcqError.Tls { reason: detail },
+            redspine_egress.EgressError.Certificate { detail } => fail AcqError.Tls { reason: "certificate rejected: ${detail}" },
+            redspine_egress.EgressError.Hostname { detail } => fail AcqError.Tls { reason: "hostname mismatch: ${detail}" },
+            redspine_egress.EgressError.TlsInit { detail } => fail AcqError.Tls { reason: "init failed: ${detail}" },
+            redspine_egress.EgressError.Timeout { detail } => fail AcqError.Timeout { phase: "tls_connect" },
+            redspine_egress.EgressError.Resolve { detail } => fail AcqError.Network { reason: "DNS resolve failed: ${detail}" },
+            redspine_egress.EgressError.Connect { detail } => fail AcqError.Network { reason: "connect failed: ${detail}" },
+            redspine_egress.EgressError.Handshake { detail } => fail AcqError.Network { reason: "TLS handshake failed: ${detail}" },
+            _ => fail AcqError.Network { reason: "TLS connect failed" },
+        }
+    }
+    stream
+}
+
+fn acq_tls_send(stream: redspine_egress.TlsStream, text: str) needs { redspine_egress.TlsNative } fails { AcqError } {
+    let bytes = std.bytes.of_str(text)
+    redspine_egress.write_all(stream, bytes.view_of()) catch {
+        e => match e {
+            redspine_egress.EgressError.Timeout { .. } => fail AcqError.Timeout { phase: "irc_write" },
+            _ => fail AcqError.Network { reason: "TLS write failed" },
+        }
+    }
+}
+
+fn acq_tls_read_line(
+    stream: redspine_egress.TlsStream,
+    mut lb: AcqTlsBuf,
+    timeout_ms: u64,
+    phase: str,
+) -> str needs { redspine_egress.TlsNative, std.sys.Clock } fails { AcqError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        if acq_tls_pop_line(mut lb) is .Some(line) {
+            return line
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail AcqError.Timeout { phase: phase.clone() }
+        }
+        let rbuf: Vec<u8> = Vec.filled(8192u64, 0u8)
+        let n = redspine_egress.read_some(stream, mut rbuf.slice_mut(0u64, 8192u64)) catch {
+            e => match e {
+                redspine_egress.EgressError.Timeout { .. } => fail AcqError.Timeout { phase: phase.clone() },
+                _ => fail AcqError.Network { reason: "TLS read failed" },
+            }
+        }
+        if n == 0i64 {
+            fail AcqError.Eof { phase: phase.clone() }
+        }
+        lb.buf.push_bytes(rbuf.view_of()[0..n.to_u64()])
+    }
+    ""
+}
+
+fn acq_handle_control_lines(stream: redspine_egress.TlsStream, line: IrccLine) -> bool needs { redspine_egress.TlsNative } fails { AcqError } {
+    if line.command == "PING" {
+        if line_argument(line) is .Some(token) {
+            acq_tls_send(stream, format_pong(token))?
+            return true
+        }
+    }
+    if ctcp_version_requester(line) is .Some(who) {
+        acq_tls_send(stream, format_ctcp_version_reply(who, ACQ_IRC_VERSION))?
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// DCC receive over plain TCP with policy checks and bounded deadlines
+// ---------------------------------------------------------------------------
+
+fn acq_ceil_div(a: u64, b: u64) -> u64 {
+    if a == 0u64 { 1u64 } else { (a + b - 1u64) / b }
+}
+
+fn acq_wait_readable(fd: std.os.Fd, timeout_ms: u64) -> bool needs { std.sys.Poll } fails { AcqError } {
+    let poller = std.sys.Poll.open() catch { _ => fail AcqError.Storage { reason: "poll open failed" } }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { _ => fail AcqError.Storage { reason: "poll register failed" } }
+    let events = Vec.new<std.sys.PollEvent>()
+    let n = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms * 1_000_000u64)) catch { _ => fail AcqError.Storage { reason: "poll wait failed" } }
+    n > 0u64
+}
+
+@derive(Eq, Show)
+pub struct AcqDownload {
+    pub data: Vec<u8>,
+    pub sha256: str,
+    pub size: u64,
+}
+
+fn acq_recv_exact(
+    fd: std.os.Fd,
+    size: u64,
+    policy: DccPolicy,
+    start_ns: u64,
+    phase: str,
+) -> AcqDownload needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AcqError } {
+    let buf = std.bytes.Bytes.new()
+    let hasher = std.crypto.Sha256.new()
+    let total_deadline = start_ns + DccPolicy.total_timeout_for(policy, size) * 1_000_000u64
+    let idle_deadline = std.sys.Clock.now() + policy.read_timeout_ms * 1_000_000u64
+    while buf.len() < size {
+        let now = std.sys.Clock.now()
+        if now >= total_deadline { fail AcqError.Timeout { phase: "${phase}.total".clone() } }
+        if now >= idle_deadline { fail AcqError.Timeout { phase: "${phase}.idle".clone() } }
+        let wait_ns = std.num.min(total_deadline - now, idle_deadline - now)
+        let wait_ms = acq_ceil_div(wait_ns, 1_000_000u64)
+        if !acq_wait_readable(fd, wait_ms)? {
+            continue
+        }
+        let before = buf.len()
+        let remaining = size - before
+        let got = std.sys.Net.recv_upto(fd, mut buf, remaining) catch { _ => fail AcqError.Network { reason: "DCC recv failed" } }
+        if got == 0u64 { fail AcqError.Eof { phase: phase.clone() } }
+        hasher.update(buf.view_range(before, buf.len()))
+        idle_deadline = std.sys.Clock.now() + policy.read_timeout_ms * 1_000_000u64
+    }
+    let digest: [u8; 32] = hasher.finish()
+    let sha = std.enc.hex_str(digest)
+    let data = std.bytes.Bytes.into_vec(move buf)
+    AcqDownload { data, sha256: sha, size }
+}
+
+fn acq_dcc_receive(offer: DccOffer, policy: DccPolicy, phase: str) -> AcqDownload needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { AcqError } {
+    let ip = std.sys.Ipv4Addr.from_bits(offer.ip)
+    let addr = std.sys.SocketAddr.v4(ip, offer.port)
+    let sec = (policy.connect_timeout_ms / 1_000u64).to_i64()
+    let nsec = ((policy.connect_timeout_ms % 1_000u64) * 1_000_000u64).to_i64()
+    let timeout = std.os.Timespec { sec, nsec }
+    let start = std.sys.Clock.now()
+    let fd = std.sys.Net.connect(addr, .Some(timeout)) catch { _ => fail AcqError.Network { reason: "DCC connect failed" } }
+    defer std.sys.Net.close_quiet(move fd)
+    acq_recv_exact(fd, offer.size, policy, start, phase)?
+}
+
+fn acq_wait_offer(
+    stream: redspine_egress.TlsStream,
+    mut lb: AcqTlsBuf,
+    mut tracker: NamesTracker,
+    timeout_ms: u64,
+    want_results: bool,
+) -> DccOffer needs { redspine_egress.TlsNative, std.sys.Clock } fails { AcqError } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail AcqError.Timeout { phase: if want_results { "results_offer".clone() } else { "book_offer".clone() } }
+        }
+        let rem_ms = acq_ceil_div(deadline - now, 1_000_000u64)
+        let raw = acq_tls_read_line(stream, mut lb, rem_ms, "wait_offer")?
+        let line = parse_line(raw) catch { e => fail AcqError.Protocol { reason: std.text.show(e) } }
+        if acq_handle_control_lines(stream, line)? {
+            continue
+        }
+        let parsed_offer: Option<DccOffer> = try {
+            Option.Some(parse_dcc_send_line(line)?)
+        } catch {
+            _ => Option.None,
+        }
+        let _ = tracker.feed(line)
+        if parsed_offer is .Some(offer) {
+            let is_results = offer.offered_name.contains("_results_for")
+            if is_results == want_results {
+                return offer
+            }
+        }
+    }
+    fail AcqError.Timeout { phase: "offer".clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Durable acquisition requests and job execution
+// ---------------------------------------------------------------------------
+
+fn acq_decode_selected(raw: str) -> AcqSelectedView {
+    let v: AcqSelectedView = try {
+        std.json.decode<AcqSelectedView>(raw)?
+    } catch {
+        _ => AcqSelectedView { server: "", author: "", title: "", ext: "", size: 0u64, raw: "" }
+    }
+    v
+}
+
+fn acq_decode_result(raw: str) -> AcqResultView {
+    let v: AcqResultView = try {
+        std.json.decode<AcqResultView>(raw)?
+    } catch {
+        _ => AcqResultView { filename: "", ext: "", entry_name: "", sha256: "", byte_size: 0u64, staged_import_id: "", ingest_job_id: "" }
+    }
+    v
+}
+
+fn acq_view(move row: AcquisitionRow) -> AcquisitionView {
+    let sel = acq_decode_selected(row.selected_json.clone())
+    let res = acq_decode_result(row.result_json.clone())
+    AcquisitionView {
+        id: row.id,
+        state: row.state,
+        query: row.query,
+        author: row.author,
+        channel: row.channel,
+        server_host: row.server_host,
+        server_port: if row.server_port > 0i64 { row.server_port.to_u64() } else { 0u64 },
+        searchbot: row.searchbot,
+        selected_title: sel.title,
+        selected_author: sel.author,
+        selected_ext: sel.ext,
+        selected_size: sel.size,
+        filename: res.filename,
+        sha256: res.sha256,
+        byte_size: res.byte_size,
+        staged_import_id: if row.staged_import_id.len() > 0u64 { row.staged_import_id } else { res.staged_import_id },
+        job_id: row.job_id,
+        error: row.error,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn acq_load(id: str) -> Option<AcquisitionRow> needs { sql.Db } {
+    let q: str = "${ACQ_SELECT} WHERE id = ? LIMIT 1"
+    try { sql.query_opt<AcquisitionRow>(q, [sql.text(id)])? } catch { _ => Option.None }
+}
+
+fn acq_load_for_user(id: str, user_id: str) -> Option<AcquisitionRow> needs { sql.Db } {
+    let q: str = "${ACQ_SELECT} WHERE id = ? AND user_id = ? LIMIT 1"
+    try { sql.query_opt<AcquisitionRow>(q, [sql.text(id), sql.text(user_id)])? } catch { _ => Option.None }
+}
+
+fn acq_update_state(request_id: str, state: str, error: str, now_ms: i64) needs { sql.Db } {
+    let err_val: sql.Val = if error.len() > 0u64 { sql.text(error) } else { sql.null() }
+    let _ = try {
+        let _ = sql.exec(
+            "UPDATE acquisition_request SET state = ?, error = ?, updated_at = ? WHERE id = ?",
+            [sql.text(state), err_val, sql.int(now_ms), sql.text(request_id)],
+        )?
+        true
+    } catch { _ => false }
+}
+
+fn acq_update_progress(request_id: str, state: str, selected_json: str, now_ms: i64) needs { sql.Db } {
+    let _ = try {
+        let _ = sql.exec(
+            "UPDATE acquisition_request SET state = ?, selected_json = ?, error = NULL, updated_at = ? WHERE id = ?",
+            [sql.text(state), sql.text(selected_json), sql.int(now_ms), sql.text(request_id)],
+        )?
+        true
+    } catch { _ => false }
+}
+
+fn acq_update_done(request_id: str, state: str, result_json: str, staged_import_id: str, now_ms: i64) needs { sql.Db } {
+    let _ = try {
+        let _ = sql.exec(
+            "UPDATE acquisition_request SET state = ?, result_json = ?, staged_import_id = ?, error = NULL, updated_at = ? WHERE id = ?",
+            [sql.text(state), sql.text(result_json), sql.text(staged_import_id), sql.int(now_ms), sql.text(request_id)],
+        )?
+        true
+    } catch { _ => false }
+}
+
+pub fn acquire_mark_retry(request_id: str, error: str, now_ms: i64) needs { sql.Db } {
+    acq_update_state(request_id, "queued".clone(), error, now_ms)
+}
+
+pub fn acquire_mark_failed(request_id: str, error: str, now_ms: i64) needs { sql.Db } {
+    acq_update_state(request_id, "failed".clone(), error, now_ms)
+}
+
+fn acq_media_type(ext: str) -> str {
+    if ext == "epub" { "application/epub+zip".clone() }
+    else if ext == "pdf" { "application/pdf".clone() }
+    else if ext == "cbz" { "application/vnd.comicbook+zip".clone() }
+    else { "application/octet-stream".clone() }
+}
+
+fn acq_stage_import(user_id: str, data: Vec<u8>, filename: str, ext: str, now_ms: i64) -> Result<(str, str), str>
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    let sha: str = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+    if !write_blob(sha.clone(), data.view_of()) { return Result.Err("could not store acquired blob") }
+    let staged_id: str = match new_uuid() { .Some(v) => v, .None => return Result.Err("could not allocate staged import id") }
+    let media_type: str = acq_media_type(ext.clone())
+    let inserted: bool = try {
+        let _ = sql.exec(
+            "INSERT INTO ingest_stage (id, user_id, upload_id, blob_sha256, byte_size, filename, media_type, sniffed_format, state, error_code, title, authors_json, proposed_json, analysis_json, duplicate_asset_id, auto_approve, created_at, updated_at) VALUES (?, ?, NULL, ?, ?, ?, ?, '', 'awaiting_analysis', NULL, '', '[]', '{}', '{}', NULL, 0, ?, ?)",
+            [sql.text(staged_id.clone()), sql.text(user_id.clone()), sql.text(sha.clone()), sql.int(data.len().to_i64()), sql.text(filename.clone()), sql.text(media_type.clone()), sql.int(now_ms), sql.int(now_ms)],
+        )?
+        true
+    } catch { _ => false }
+    if !inserted { return Result.Err("could not insert ingest stage") }
+    let payload: str = std.json.encode(IngestAnalyzePayload { staged_import_id: staged_id.clone() })
+    let dedupe: str = "ingest.analyze:${staged_id}"
+    let job_id: str = match job_enqueue(JOB_KIND_INGEST_ANALYZE.clone(), payload, dedupe, 3u64, now_ms) {
+        .Some(j) => j.id,
+        .None => "".clone(),
+    }
+    Result.Ok((staged_id, job_id))
+}
+
+fn acq_policy_for(cfg: AcqConfig) -> DccPolicy {
+    if cfg.allow_loopback { DccPolicy.loopback_test() } else { DccPolicy.default() }
+}
+
+fn acq_allowed_formats() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("epub".clone())
+    v.push("pdf".clone())
+    v.push("cbz".clone())
+    v
+}
+
+fn acq_session(run: AcquisitionRow, cfg: AcqConfig, policy: DccPolicy, stream: redspine_egress.TlsStream, now_ms: i64) -> AcqRunData needs { redspine_egress.TlsNative, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, sql.Db, ServerEnv } fails { AcqError } {
+    let lb = acq_tls_buf_new()
+    let tracker = NamesTracker.new()
+    acq_tls_send(stream, "NICK ${cfg.nick}\r\nUSER ${cfg.nick} 0 * :Redspine ${ACQ_IRC_VERSION}\r\n")?
+    let registered = false
+    while !registered {
+        let raw = acq_tls_read_line(stream, mut lb, 5_000u64, "register")?
+        let line = parse_line(raw) catch { e => fail AcqError.Protocol { reason: std.text.show(e) } }
+        if acq_handle_control_lines(stream, line)? { continue }
+        if line.command == "001" { registered = true }
+        else if line.command == "433" || line.command == "464" || line.command == "465" {
+            fail AcqError.Protocol { reason: "IRC registration rejected (${line.command})" }
+        }
+    }
+    acq_tls_send(stream, "JOIN ${cfg.channel}\r\n")?
+    while !tracker.complete {
+        let raw = acq_tls_read_line(stream, mut lb, 5_000u64, "names")?
+        let line = parse_line(raw) catch { e => fail AcqError.Protocol { reason: std.text.show(e) } }
+        if acq_handle_control_lines(stream, line)? { continue }
+        let _ = tracker.feed(line)
+    }
+    let search_cmd_opt = format_search_command(cfg.channel.clone(), cfg.searchbot.clone(), run.query.clone())
+    let search_cmd: str = match search_cmd_opt { .Some(v) => v, .None => return fail AcqError.Config { reason: "invalid search query" } }
+    acq_tls_send(stream, search_cmd)?
+
+    let offer_wait = (cfg.timeout_ms.to_u64() + 4_000u64) * 1_000_000u64
+    let results_offer = acq_wait_offer(stream, mut lb, mut tracker, offer_wait / 1_000_000u64, true)?
+    let results_sender = results_offer.sender ?? ""
+    DccPolicy.check(policy, results_offer, results_sender.clone(), tracker.clone(), Vec.new<str>()) catch { e => fail AcqError.Policy { reason: std.text.show(e) } }
+    let results_dl = acq_dcc_receive(results_offer, policy, "results")?
+    let results_text = std.text.from_utf8(results_dl.data.clone()) catch { _ => fail AcqError.Protocol { reason: "results file is not UTF-8 text" } }
+    let allowed = acq_allowed_formats()
+    let selected_opt: Option<SearchResult> = .None
+    for raw_line in results_text.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed.len() == 0u64 || !trimmed.starts_with("!") { continue }
+        let maybe: Option<SearchResult> = try { Option.Some(parse_search_result(trimmed)?) } catch { _ => Option.None }
+        if maybe is .Some(r) {
+            if selected_opt is .None && result_is_allowed_format(r.clone(), allowed.clone()) {
+                selected_opt = .Some(r)
+            }
+        }
+    }
+    let chosen: SearchResult = match selected_opt { .Some(v) => v, .None => fail AcqError.NoResults }
+    let echo_opt = format_result_echo(cfg.channel.clone(), chosen.clone())
+    let echo: str = match echo_opt { .Some(v) => v, .None => fail AcqError.Protocol { reason: "could not format result echo" } }
+    let selected_json: str = std.json.encode(AcqSelectedView {
+        server: chosen.server.clone(), author: chosen.author.clone(), title: chosen.title.clone(),
+        ext: chosen.ext.clone(), size: chosen.size, raw: chosen.raw.clone(),
+    })
+    acq_update_progress(run.id.clone(), "downloading".clone(), selected_json, now_ms)
+    acq_tls_send(stream, echo)?
+
+    let book_offer = acq_wait_offer(stream, mut lb, mut tracker, offer_wait / 1_000_000u64, false)?
+    let book_sender = book_offer.sender ?? ""
+    DccPolicy.check(policy, book_offer, book_sender.clone(), tracker.clone(), Vec.new<str>()) catch { e => fail AcqError.Policy { reason: std.text.show(e) } }
+    let book_dl = acq_dcc_receive(book_offer, policy, "book")?
+    let limits = ExtractLimits.default()
+    let out_dir = "${ServerEnv.blob_dir()}/acquire-tmp/${run.id}"
+    let outcome = process_download(book_offer.offered_name.clone(), book_dl.data.clone(), out_dir, limits, allowed.clone()) catch { _ => fail AcqError.Extract { reason: "download rejected by archive safety or extraction policy" } }
+    match outcome {
+        ExtractOutcome.Extracted { path, entry_name, ext, size, sha256 } => {
+            let data: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { _ => fail AcqError.Storage { reason: "could not read extracted book" } }
+            remove_file_quiet(path.clone())
+            let clean = sanitize_offered_name(entry_name.clone())
+            let filename: str = if clean.len() > 0u64 && clean != "download" { clean } else { "acquired.${ext}" }
+            AcqRunData {
+                selected: chosen,
+                data: data,
+                filename: filename,
+                entry_name: entry_name,
+                ext: ext,
+                size: size,
+                sha256: sha256,
+            }
+        }
+        ExtractOutcome.KeptArchive { .. } => fail AcqError.Extract { reason: "archive contains multiple files and is not an importable ebook" },
+    }
+}
+
+struct AcqRunData {
+    selected: SearchResult,
+    data: Vec<u8>,
+    filename: str,
+    entry_name: str,
+    ext: str,
+    size: u64,
+    sha256: str,
+}
+
+pub fn acquire_run_request(request_id: str, now_ms: i64) -> Result<AcquisitionJobResult, AcqError>
+    needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, sql.Db, ServerEnv } {
+    let run: AcquisitionRow = match acq_load(request_id.clone()) {
+        .Some(r) => r,
+        .None => return Result.Err(AcqError.Protocol { reason: "acquisition request not found" }),
+    }
+    if run.state == "canceled" {
+        return Result.Err(AcqError.Protocol { reason: "acquisition request canceled" })
+    }
+    let cfg: AcqConfig = try { acq_config()? } catch { e => return Result.Err(e) }
+    acq_update_state(run.id.clone(), "searching".clone(), "".clone(), now_ms)
+    let stream = try { acq_tls_connect(cfg.clone())? } catch { e => return Result.Err(e) }
+    let policy: DccPolicy = acq_policy_for(cfg.clone())
+    let session_result: Result<AcqRunData, AcqError> = try { Result.Ok(acq_session(run.clone(), cfg.clone(), policy, stream, now_ms)?) } catch { e => Result.Err(e) }
+    redspine_egress.close(mut stream)
+    let rd: AcqRunData = match session_result {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let staged_opt = acq_stage_import(run.user_id.clone(), rd.data.clone(), rd.filename.clone(), rd.ext.clone(), now_ms)
+    match staged_opt {
+        .Err(msg) => Result.Err(AcqError.Storage { reason: msg }),
+        .Ok(pair) => {
+            let staged_id = pair.0
+            let ingest_job_id = pair.1
+            let result_view: AcqResultView = AcqResultView {
+                filename: rd.filename.clone(),
+                ext: rd.ext.clone(),
+                entry_name: rd.entry_name.clone(),
+                sha256: rd.sha256.clone(),
+                byte_size: rd.size,
+                staged_import_id: staged_id.clone(),
+                ingest_job_id: ingest_job_id.clone(),
+            }
+            let result_json: str = std.json.encode(result_view)
+            acq_update_done(run.id.clone(), "import_queued".clone(), result_json, staged_id.clone(), now_ms)
+            Result.Ok(AcquisitionJobResult {
+                state: "import_queued".clone(),
+                staged_import_id: staged_id,
+                ingest_job_id: ingest_job_id,
+                filename: rd.filename.clone(),
+                ext: rd.ext.clone(),
+                title: rd.selected.title.clone(),
+                author: rd.selected.author.clone(),
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP API handlers
+// ---------------------------------------------------------------------------
+
+/// POST /api/v1/acquisition/requests — queue an IRC book search/acquisition.
+pub fn handle_acquisition_create(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let cfg: AcqConfig = try { acq_config()? } catch { e => return problem_response(503u16, "Service Unavailable", "acquisition_not_configured", e.message()) }
+    let text: str = match read_json_limited(req, 8_192u64) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 8 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: AcquisitionCreateRequest = try {
+        std.json.decode<AcquisitionCreateRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown acquisition field"),
+    }
+    let query: str = input.query.trim().clone()
+    if query.len() == 0u64 || query.len() > 512u64 || !acq_text_ok(query.clone()) {
+        return error_422("query must be 1..512 single-line characters")
+    }
+    let mut_author: str = match input.author { .Some(v) => v.trim().clone(), .None => "".clone() }
+    if mut_author.len() > 100u64 || !acq_text_ok(mut_author.clone()) {
+        return error_422("author must be at most 100 single-line characters")
+    }
+    let now: i64 = now_ms()
+    let id: str = match new_uuid() { .Some(v) => v, .None => return error_500() }
+    let inserted: bool = try {
+        let _ = sql.exec(
+            "INSERT INTO acquisition_request (id, user_id, state, query, author, channel, server_host, server_port, searchbot, selected_json, result_json, error, job_id, staged_import_id, created_at, updated_at) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, '{}', '{}', NULL, '', NULL, ?, ?)",
+            [sql.text(id.clone()), sql.text(user.id.clone()), sql.text(query.clone()), sql.text(mut_author.clone()), sql.text(cfg.channel.clone()), sql.text(cfg.host.clone()), sql.int(cfg.port.to_i64()), sql.text(cfg.searchbot.clone()), sql.int(now), sql.int(now)],
+        )?
+        true
+    } catch { _ => false }
+    if !inserted { return error_500() }
+    let payload: str = std.json.encode(AcquireJobPayload { request_id: id.clone() })
+    let dedupe: str = "acquire.irc:${id}"
+    let job_id: str = match job_enqueue(JOB_KIND_ACQUIRE_IRC.clone(), payload, dedupe, 3u64, now) {
+        .Some(j) => j.id,
+        .None => return error_500(),
+    }
+    let _ = try {
+        let _ = sql.exec("UPDATE acquisition_request SET job_id = ?, updated_at = ? WHERE id = ?", [sql.text(job_id.clone()), sql.int(now), sql.text(id.clone())])?
+        true
+    } catch { _ => false }
+    let row: AcquisitionRow = match acq_load(id) { .Some(v) => v, .None => return error_500() }
+    http.Response.json(201u16, acq_view(row))
+}
+
+/// GET /api/v1/acquisition/requests — list recent acquisition requests for the caller.
+pub fn handle_acquisition_list(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let rows: Vec<AcquisitionRow> = try {
+        let q: str = "${ACQ_SELECT} WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 50"
+        sql.query_as<AcquisitionRow>(q, [sql.text(user.id.clone())])?
+    } catch { _ => return error_500() }
+    let items: Vec<AcquisitionView> = Vec.with_capacity<AcquisitionView>(rows.len())
+    for i in 0..rows.len() { items.push(acq_view(rows[i].clone())) }
+    http.Response.json(200u16, AcquisitionListResponse { items: items })
+}
+
+/// GET /api/v1/acquisition/requests/{id}
+pub fn handle_acquisition_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("acquisition request not found") }
+    match acq_load_for_user(id, user.id) {
+        .Some(row) => http.Response.json(200u16, acq_view(row)),
+        .None => error_404_detail("acquisition request not found"),
+    }
+}
+
+/// POST /api/v1/acquisition/requests/{id}/cancel
+pub fn handle_acquisition_cancel(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("acquisition request not found") }
+    let row: AcquisitionRow = match acq_load_for_user(id.clone(), user.id) {
+        .Some(r) => r,
+        .None => return error_404_detail("acquisition request not found"),
+    }
+    if !(row.state == "queued" || row.state == "searching" || row.state == "downloading") {
+        return problem_response(409u16, "Conflict", "acquisition_not_cancelable", "only queued or active acquisition requests can be canceled")
+    }
+    let now: i64 = now_ms()
+    if row.job_id.len() > 0u64 {
+        let _ = job_cancel(row.job_id.clone(), now)
+    }
+    acq_update_state(id.clone(), "canceled".clone(), "canceled by user".clone(), now)
+    match acq_load(id) {
+        .Some(r) => http.Response.json(200u16, acq_view(r)),
+        .None => error_500(),
+    }
+}
+
+/// POST /api/v1/acquisition/requests/{id}/retry
+pub fn handle_acquisition_retry(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("acquisition request not found") }
+    let row: AcquisitionRow = match acq_load_for_user(id.clone(), user.id) {
+        .Some(r) => r,
+        .None => return error_404_detail("acquisition request not found"),
+    }
+    if row.state != "failed" && row.state != "canceled" {
+        return problem_response(409u16, "Conflict", "acquisition_not_retryable", "only failed or canceled acquisition requests can be retried")
+    }
+    let now: i64 = now_ms()
+    let payload: str = std.json.encode(AcquireJobPayload { request_id: id.clone() })
+    let dedupe: str = "acquire.irc:${id}:${now}"
+    let job_id: str = match job_enqueue(JOB_KIND_ACQUIRE_IRC.clone(), payload, dedupe, 3u64, now) {
+        .Some(j) => j.id,
+        .None => return error_500(),
+    }
+    let _ = try {
+        let _ = sql.exec(
+            "UPDATE acquisition_request SET state = 'queued', job_id = ?, error = NULL, selected_json = '{}', result_json = '{}', staged_import_id = NULL, updated_at = ? WHERE id = ?",
+            [sql.text(job_id.clone()), sql.int(now), sql.text(id.clone())],
+        )?
+        true
+    } catch { _ => false }
+    match acq_load(id) {
+        .Some(r) => http.Response.json(200u16, acq_view(r)),
+        .None => error_500(),
+    }
+}

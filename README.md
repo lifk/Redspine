@@ -38,6 +38,34 @@ cd redspine-preview
 
 Open <http://127.0.0.1:8090/admin/> and sign in with **demo / redspine-demo**. The launcher seeds an EPUB, a PDF and a catalog-only work, and prints a single-use Android pairing code. The demo library is stored in `./.preview`; pass `--reset` for a fresh seed or `--smoke` for a quick health check.
 
+### Run with Docker Compose (server + Web admin)
+
+From the repository root, with Docker installed:
+
+```bash
+cp .env.example .env        # optional: edit port/IRC settings
+docker compose up --build -d
+```
+
+Open <http://127.0.0.1:8080/admin/> and create the owner account on the first visit. Everything is in one container: the Blood server, the JSON API and the embedded Web admin. Data persists in the `redspine-data` named volume (`/data`); the image builds the server with the pinned Blood toolchain, so Docker is the only host requirement.
+
+```bash
+docker compose logs -f redspine   # follow logs
+docker compose down               # stop (data volume is kept)
+docker compose down -v            # stop and delete data/backups volumes
+```
+
+Useful container commands:
+
+```bash
+# Back up the library while the container is running (read-only snapshot under /backups)
+docker compose exec redspine python3 /app/scripts/backup.py backup --data-dir /data --out /backups/latest
+docker compose exec redspine python3 /app/scripts/backup.py verify --backup /backups/latest
+docker compose cp redspine:/backups/latest ./redspine-backup-latest
+```
+
+IRC acquisition is disabled by default; set `REDSPINE_IRC_HOST` (and optional port/channel/CA file) in `.env` and run `docker compose up -d` again to enable it. The server listens on `0.0.0.0` only inside the container network; publish it on a LAN address only behind your own firewall/reverse proxy.
+
 ### Run your own library with the server bundle
 
 ```bash
@@ -61,7 +89,8 @@ Open <http://127.0.0.1:8080/admin/>. The first visit creates the owner account a
 - Rich work detail: editions, copies, assets, synced reading progress and annotations, metadata provenance claims with locks/accept/re-enrich, and interactive cover management.
 - Cover pipeline: provider fetch, embedded EPUB/PDF covers, allowlisted URL replace, local PNG/JPEG/WebP upload, authenticated content-addressed serving with ETag/304.
 - Physical copy tracking: add physical copies and edit ownership, condition, location, notes and borrower (`lent_to`), with automatic borrower clearing when returned.
-- Jobs screen for durable background jobs (metadata enrichment, cover fetch retries, ingest analysis) with run/cancel/retry controls.
+- Jobs screen for durable background jobs (metadata enrichment, cover fetch retries, ingest analysis, IRC acquisition) with run/cancel/retry controls.
+- IRC acquisition: request a book from the Imports screen; the background worker connects over verified TLS, runs the search, downloads the first allowed EPUB/PDF/CBZ result via DCC with sender/address/size policy, extracts it safely and stages it in Imports for review.
 - Devices screen to create pairing codes and revoke paired Android readers.
 
 **Android reader**
@@ -93,13 +122,22 @@ For HTTPS, use a certificate trusted by Android or supply a CA file in the app. 
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `REDSPINE_PORT` | `8080` | Listen port (set by `--port`; the server binds `127.0.0.1`) |
+| `REDSPINE_PORT` | `8080` | Listen port (set by `--port`) |
+| `REDSPINE_BIND` | `127.0.0.1` | Listen address (`127.0.0.1` default; `0.0.0.0` for Docker/LAN behind a firewall) |
 | `REDSPINE_DB` | `./data/redspine.db` | SQLite database path |
 | `REDSPINE_BLOB_DIR` | sibling `blobs/` of the DB | Uploaded book and cover blobs |
 | `REDSPINE_WEB_DIR` | packaged `web/` | Web admin static bundle |
 | `REDSPINE_SECURE_COOKIE=1` | off | Mark session cookies Secure when behind HTTPS |
 | `REDSPINE_INGEST_AUTO_APPROVE=1` | off | Default auto-approve for complete EPUB uploads |
 | `REDSPINE_METADATA_FIXTURE=1` | off | Offline deterministic metadata/cover fixture (testing only) |
+| `REDSPINE_IRC_HOST` | unset | IRC server hostname; acquisition is disabled until set |
+| `REDSPINE_IRC_PORT` | `6697` | IRC-over-TLS port |
+| `REDSPINE_IRC_CHANNEL` | `#ebooks` | Search channel (must start with `#`) |
+| `REDSPINE_IRC_BOT` | `search` | Search bot nick |
+| `REDSPINE_IRC_NICK` | `Redspine` | Client nick |
+| `REDSPINE_IRC_CA_FILE` | system trust | Optional explicit CA bundle for private/test CAs |
+| `REDSPINE_IRC_TIMEOUT_MS` | `15000` | Connect/offer timeout in milliseconds |
+| `REDSPINE_IRC_ALLOW_LOOPBACK=1` | off | Allow loopback DCC peers for local mock testing only |
 
 Data layout: one SQLite database (`redspine.db`) plus content-addressed blobs for uploads and covers. Keep both together when backing up or moving the library. The server binds loopback only; terminate TLS with a reverse proxy for remote access.
 
@@ -128,7 +166,7 @@ A backup contains `redspine.db`, `blobs/`, and a `manifest.json` with SHA-256 ch
 - **PDF reader is MVP:** fixed-page reading is implemented; zoom/pan, PDF TOC and PDF text search are not.
 - **EPUB reader:** reflowable works; fixed-layout EPUB and comic archives (CBZ/CBR) are not supported.
 - **Metadata providers:** Open Library only (plus an offline test fixture); Google Books/Hardcover adapters are not built yet.
-- **Acquisition:** the OpenBooks-style IRC/DCC acquisition worker is still in progress; imports currently come from browser uploads.
+- **Acquisition:** IRC search/DCC acquisition is implemented and stages results in Imports for manual review; it selects the first allowed result (no result picker yet), has no IRC SASL/auth options, and is tested against a local mock TLS server rather than public IRC networks.
 - **Covers:** no resized variants or client-side crop/resize yet.
 - **Android:** emulator-verified; no physical-device test suite yet, and soft-keyboard/IME polish is open.
 

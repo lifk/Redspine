@@ -175,7 +175,7 @@ def control_rect(m, label):
 if (!el) return null;
 const r = el.getBoundingClientRect();
 const s = document.getElementById('surface').getBoundingClientRect();
-return JSON.stringify({x: r.x + r.width / 2, y: r.y + r.height / 2, top: r.top, bottom: r.bottom, sTop: s.top, sBottom: s.bottom, sLeft: s.left, sRight: s.right});"""
+return JSON.stringify({x: r.x + r.width / 2, y: r.y + r.height / 2, top: r.top, bottom: r.bottom, h: r.height, sTop: s.top, sBottom: s.bottom, sLeft: s.left, sRight: s.right});"""
     raw = exec_js(m, js, [label])
     return json.loads(raw) if raw else None
 
@@ -192,7 +192,7 @@ return e.defaultPrevented;"""
 def bring_control(m, label, direction=1, max_steps=24):
     for _ in range(max_steps):
         r = control_rect(m, label)
-        if r and r["y"] > r["sTop"] + 8 and r["y"] < r["sBottom"] - 8:
+        if r and r["y"] > r["sTop"] + 8 and r["y"] < r["sBottom"] - 8 and r.get("h", 0) >= 8:
             return r
         if r:
             wheel_delta(m, -180 if r["y"] <= r["sTop"] + 8 else 180)
@@ -329,6 +329,36 @@ def main():
     env["REDSPINE_WEB_DIR"] = str(ROOT / "web")
     if os.environ.get("REDSPINE_SKIP_PUBLIC"):
         env["REDSPINE_METADATA_FIXTURE"] = "1"
+    # Loopback mock IRC-over-TLS server for the acquisition UI flow.
+    certs = REPO / "packages" / "egress" / "fixtures" / "tls"
+    if not (certs / "server.crt").exists() or not (certs / "server.key").exists() or not (certs / "ca.crt").exists():
+        subprocess.run(["bash", str(REPO / "packages" / "egress" / "scripts" / "gen_fixtures.sh")], check=True, stdout=subprocess.DEVNULL)
+    acq_book = (REPO / "spikes" / "s1-s2-reader" / "fixtures" / "mini.epub").read_bytes()
+    acq_results = Path(tmp) / "acq-results.txt"
+    acq_book_path = Path(tmp) / "acq-book.epub"
+    acq_book_path.write_bytes(acq_book)
+    acq_echo = f"!bookserver %hash42% Test Author - The Quiet River.epub ::INFO:: {len(acq_book)}"
+    acq_results.write_text("!helper Someone - Skip.exe ::INFO:: 1\n" + acq_echo + "\n")
+    acq_port_file = Path(tmp) / "acq.port"
+    acq_log_path = Path(tmp) / "acq-mock.log"
+    acq_log = open(acq_log_path, "wb")
+    acq_mock = subprocess.Popen([
+        sys.executable, str(REPO / "packages" / "server" / "mock_irc_tls.py"),
+        "--port-file", str(acq_port_file), "--results", str(acq_results), "--book", str(acq_book_path),
+        "--cert", str(certs / "server.crt"), "--key", str(certs / "server.key"),
+        "--query", "the quiet river", "--expected-echo", acq_echo,
+    ], stdout=acq_log, stderr=subprocess.STDOUT)
+    acq_deadline = time.time() + 10
+    while not acq_port_file.exists() and time.time() < acq_deadline:
+        time.sleep(0.05)
+    assert acq_port_file.exists(), "mock IRC TLS server did not start"
+    acq_port = int(acq_port_file.read_text().strip())
+    env.update({
+        "REDSPINE_IRC_HOST": "127.0.0.1", "REDSPINE_IRC_PORT": str(acq_port),
+        "REDSPINE_IRC_CHANNEL": "#ebooks", "REDSPINE_IRC_BOT": "search", "REDSPINE_IRC_NICK": "Redspine",
+        "REDSPINE_IRC_CA_FILE": str(certs / "ca.crt"), "REDSPINE_IRC_ALLOW_LOOPBACK": "1",
+        "REDSPINE_IRC_TIMEOUT_MS": "5000",
+    })
     srv_log = open(os.path.join(tmp, "server.log"), "wb")
     srv = subprocess.Popen([SERVER, "--port", str(port)], env=env, stdout=srv_log, stderr=subprocess.STDOUT)
     log = []
@@ -481,6 +511,7 @@ def main():
         st = wait_text(m, "Analysis job: succeeded", direction=1, timeout=15.0)
         log.append("import detail shows background ingest job state: succeeded")
         wait_control(m, "Title", direction=1)
+        wait_control(m, "Authors", direction=1)
         st = m.state()
         assert any(c == "input:Title=The Quiet River" for c in st["controls"]), (st["controls"], st["screenText"])
         assert any(c == "input:Authors=" for c in st["controls"]), st["controls"]
@@ -865,6 +896,40 @@ return 'installed';""")
         assert quiet_import_work and quiet_import_work[0] == approved_work_id, quiet_import_work
         assert rejected_import == (None, None), rejected_import
         log.append(f"sqlite active works={titles}; all works={all_works}; deleted Piranesi row deleted_at set revision={deleted_work[1]}; catalog_log delete={catalog_deletes}; web_session rows={logins}; quiet authors={quiet_authors}; assets={assets}; import states={import_states}")
+
+        # 17. IRC acquisition UI: queue a request, refresh to import_queued, open the staged import, check Jobs.
+        m.click("button[aria-label='Imports']")
+        st = ws.wait_for(m, lambda s: "Request a book via IRC" in s["screenText"] and ws.control(s, "button:Request acquisition") is not None, "acquisition panel on Imports", timeout=20.0)
+        type_label(m, "Search query", "the quiet river", direction=1)
+        type_label(m, "Author (optional)", "Test Author", direction=1)
+        ws.wait_for(m, lambda s: any(c == "input:Search query=the quiet river" for c in s["controls"]), "acquisition query typed")
+        click_label(m, "Request acquisition", direction=1)
+        st = wait_text(m, "Acquisition queued", direction=1, timeout=20.0)
+        acq_ready = False
+        for _ in range(40):
+            click_label(m, "Refresh acquisition requests", direction=1)
+            time.sleep(0.25)
+            st = m.state()
+            if "State: import_queued" in st["screenText"] and "Selected: The Quiet River — Test Author · epub" in st["screenText"]:
+                acq_ready = True
+                break
+        assert acq_ready, st["screenText"]
+        assert "Import: " in st["screenText"], st["screenText"]
+        m.shot(str(EVIDENCE / "real-acquisition.png"))
+        click_label(m, "View import", direction=1)
+        st = wait_text(m, "Import review", direction=1, timeout=20.0)
+        st = wait_text(m, "The Quiet River.epub", direction=1, timeout=20.0)
+        st = wait_text(m, "Approve as new work", direction=1, timeout=20.0)
+        log.append("IRC acquisition UI: queued request, refreshed to import_queued with selected result, opened staged import The Quiet River.epub (needs_review)")
+        m.click("button[aria-label='Jobs']")
+        st = ws.wait_for(m, lambda s: "Background jobs" in s["screenText"] and "acquire.irc" in s["screenText"] and "succeeded" in s["screenText"] and "Loading jobs" not in s["screenText"], "jobs screen with acquire.irc", timeout=25.0)
+        m.shot(str(EVIDENCE / "real-jobs-acquire.png"))
+        log.append("Jobs screen shows succeeded acquire.irc job")
+        acq_mock.wait(timeout=10)
+        acq_log.close()
+        acq_out = acq_log_path.read_text(errors="replace")
+        assert acq_mock.returncode == 0 and "MOCK_OK" in acq_out, acq_out[-500:]
+        log.append("mock TLS IRC/DCC server verified PING/VERSION/search/echo/DCC transfer (MOCK_OK)")
         log.append("WEB REAL SMOKE OK")
         report = "\n".join(log) + "\n"
         print(report)
@@ -882,6 +947,12 @@ return 'installed';""")
         except Exception:
             srv.kill()
         srv_log.close()
+        if 'acq_mock' in locals() and acq_mock.poll() is None:
+            acq_mock.terminate()
+            try: acq_mock.wait(timeout=5)
+            except Exception: acq_mock.kill()
+        if 'acq_log' in locals() and not acq_log.closed:
+            acq_log.close()
         shutil.rmtree(tmp, ignore_errors=True)
 
 

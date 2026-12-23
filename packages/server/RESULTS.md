@@ -349,3 +349,14 @@ python3 packages/server/live_sync_test.py --binary <tmp>/redspine-server --port 
 - **API:** `CopyDetail` adds `lent_to`; `POST /api/v1/works/{id}/copies` and `PATCH /api/v1/copies/{id}` accept optional trimmed `lent_to` (≤100 chars, empty clears); PATCH clears `lent_to` automatically when `ownership_status` changes away from `lent` without an explicit `lent_to`. Empty patch includes `lent_to` in the required-one-of check.
 - **Verification:** `blood test packages/server` → **17/17**; `live_ingest_test.py` → **90/90** (lent_to set with lending patch, then cleared when ownership returns to owned + Desk location); offline gate **PASS=18 FAIL=0**.
 - **Limits:** no due dates/lending history/borrower contacts; `lent_at` remains unused.
+
+---
+
+## IRC acquisition worker, inbox-to-import and mock TLS tests (2026-12-23)
+
+- **Migration 12 (`acquisition_request`)** with durable states (`queued/searching/downloading/import_queued/failed/canceled`), query/author, configured server/channel/bot snapshot, selected/result JSON, error, job id and staged import id.
+- **API:** `POST/GET /api/v1/acquisition/requests`, `GET /api/v1/acquisition/requests/{id}`, `POST .../{id}/cancel` and `POST .../{id}/retry` (write auth + CSRF for mutations; 503 `acquisition_not_configured` when `REDSPINE_IRC_HOST` is unset; 409 for invalid cancel/retry states).
+- **Worker (`acquire.irc`):** new `acquire.blood`, `acquire_protocol.blood`, `acquire_extract.blood` implement IRC line/NAMES/search-result/DCC parsing, DccPolicy (sender in channel+elevated, port ≥1024, size cap, public IP or explicit loopback test flag), TLS IRC session via `redspine_egress` raw stream, DCC TCP receive with bounded deadlines, direct ebook or safe single-entry ZIP extraction, content-addressed blob storage and `ingest_stage` (`awaiting_analysis`) + `ingest.analyze` enqueue. Job branch retries retryable failures with backoff and marks fatal failures immediately.
+- **Config:** `REDSPINE_IRC_HOST`, `PORT`, `CHANNEL`, `BOT`, `NICK`, `CA_FILE`, `TIMEOUT_MS`, `ALLOW_LOOPBACK` (test only).
+- **Verification:** `blood test packages/server` → **18/18** (new protocol/policy test + API config/auth checks); `live_acquire_test.py` → **22/22** with `mock_irc_tls.py` TLS IRC + DCC loopback server (MOCK_OK, search/echo/DCC, import needs_review with 704 units, approved asset byte-exact, jobs listed); offline gate includes `server_live_acquire` → **PASS=19 FAIL=0**.
+- **Limits:** first allowed result only; no IRC auth/SASL/IPv6/proxy; single ticker worker; no result picker or auto-approve; tested against mock TLS local server only.

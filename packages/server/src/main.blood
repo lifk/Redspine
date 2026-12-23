@@ -43,6 +43,26 @@ priv fn parse_port(args: Vec<str>) -> u16 needs { std.sys.Env } {
     fallback
 }
 
+priv fn parse_bind(args: Vec<str>) -> Option<u32> needs { std.sys.Env } {
+    let raw_text: str = env_or("REDSPINE_BIND", "127.0.0.1")
+    for i in 0..args.len() {
+        if args[i] == "--bind" && i + 1u64 < args.len() {
+            raw_text = args[i + 1u64].clone()
+        }
+        if args[i].starts_with("--bind=") {
+            raw_text = args[i][7u64..args[i].len()].clone()
+        }
+    }
+    let raw: str = raw_text.trim().clone()
+    if raw == "127.0.0.1" || raw == "localhost" {
+        Option.Some(http.LOOPBACK)
+    } else if raw == "0.0.0.0" {
+        Option.Some(0u32)
+    } else {
+        Option.None
+    }
+}
+
 priv fn bind_server(move config: http.ServerConfig) -> (http.BoundServer, http.ServerHandle)
     needs { std.sys.Net } fails { RunError } {
     http.BoundServer.bind(config) catch {
@@ -50,7 +70,7 @@ priv fn bind_server(move config: http.ServerConfig) -> (http.BoundServer, http.S
     }
 }
 
-priv layer BackgroundJobsTicker(): http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
+priv layer BackgroundJobsTicker(): http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
         let done: Vec<JobView> = job_run_all(4u64, now_ms())
         let _ = done
@@ -58,14 +78,14 @@ priv layer BackgroundJobsTicker(): http.Ticker needs { sql.Db, std.sys.Clock, st
     }
 }
 
-priv fn run_server(port: u16) -> u8
+priv fn run_server(port: u16, bind_addr: u32) -> u8
     needs { sql.Db, sql.sqlite.Sqlite, http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Env }
     fails { RunError } {
     let applied: u64 = prepare_database() catch {
         e => fail RunError { message: "database startup failed: ${e}" },
     }
     let config: http.ServerConfig = http.ServerConfig {
-        addr: http.LOOPBACK,
+        addr: bind_addr,
         port,
         tick_ms: Option.Some(500u64),
         max_conns: 256u64,
@@ -80,7 +100,7 @@ priv fn run_server(port: u16) -> u8
     }
     let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(move config)?
     defer handle.release()
-    std.sys.Stdio.eprintln("redspine_server: listening on http://127.0.0.1:${port} (migrations applied=${applied})")
+    std.sys.Stdio.eprintln("redspine_server: listening on port ${port} (migrations applied=${applied})")
     try {
         srv.run()?
         0u8
@@ -95,13 +115,20 @@ priv fn run_server(port: u16) -> u8
 pub fn main() -> u8 needs { std.sys.Host } {
     let args: Vec<str> = std.os.args()
     let port: u16 = parse_port(args)
+    let bind_addr: u32 = match parse_bind(args) {
+        .Some(v) => v,
+        .None => {
+            std.sys.Stdio.eprintln("redspine_server: REDSPINE_BIND/--bind must be 127.0.0.1 or 0.0.0.0")
+            return 2u8
+        }
+    }
     let db_path: str = env_or("REDSPINE_DB", "./data/redspine.db")
     let web_dir: str = env_or("REDSPINE_WEB_DIR", "packages/web/web")
     let blob_dir: str = env_or("REDSPINE_BLOB_DIR", default_blob_dir(db_path.clone()))
     let secure_cookie: bool = env_flag("REDSPINE_SECURE_COOKIE")
     ensure_parent_dir(db_path)
     try {
-        provide { SodiumSys, redspine_egress.TlsNative, std.mem.Arena } {
+        provide { SodiumSys, redspine_egress.TlsNative, std.mem.Arena, std.sys.Net.Live, std.sys.Poll.Live } {
             provide { sql.sqlite.Open(db_path, readers: 4u64, busy_ms: 5000u64) } {
                 provide { ServerEnvLive(port, secure_cookie, web_dir, blob_dir) } {
                     provide {
@@ -111,7 +138,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         http.WorkerLane.None,
                         http.PipeLane.None,
                     } {
-                        run_server(port) catch {
+                        run_server(port, bind_addr) catch {
                             e => {
                                 std.sys.Stdio.eprintln("redspine_server: ${e.message}")
                                 2u8

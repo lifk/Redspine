@@ -719,3 +719,11 @@ sources and evidence changed.
 - **Real browser smoke:** fills `Copy lent to` = `Sam` alongside location/ownership/condition/notes, saves, and asserts the copy line contains `lent to Sam` plus `Copy notes: Borrowed by Sam`; `WEB REAL SMOKE OK`.
 - **Artifact:** `web/surface.wasm` **1,437,812 B**, SHA-256 `1c8a10f08ea4365fafa5e2575d1c405a27384beaf08f946e89bed9f15ef77547`.
 - **Limits:** free-text borrower only; no due date/history/contacts; Web-only editing.
+
+## Extension — IRC acquisition UI in Imports and Jobs (2026-12-23)
+
+- **Model:** `AcqRequest` + parsers (`parse_acq_request`, `parse_single_acq`, `parse_acq_list`), paths/body builders (`acquisitions_path`, `acquisition_request_path`, `acquisition_body`), `Await.AcqList/AcqCreate/AcqCancel/AcqRetry`, `Msg.AcqQueryChanged/AcqAuthorChanged/SubmitAcq/RefreshAcquisitions/CancelAcquisition/RetryAcquisition`, model fields and `refresh_acquisitions`, `submit_acquisition`, `cancel_acquisition`, `retry_acquisition`; handlers cover 201 queue notice/list replacement, cancel/retry notices with refresh, 503 config errors and 401 session reset.
+- **UI:** Imports screen adds a "Request a book via IRC" panel with Search query, Author (optional), Request acquisition, Refresh acquisition requests, action/list errors and notices, and a request list showing state, host/channel, selected result metadata, filename/size, import id, **View import**, **Cancel request** and **Retry request**. Jobs screen already renders `acquire.irc` jobs.
+- **Tests:** VM test covers paths/body, list/parse, validation, POST/CSRF/kind, 201 notice, cancel/retry POSTs and refresh requests, 503 error and 401 reset (**35/35**). Real-browser smoke starts `mock_irc_tls.py`, sets the server IRC env, queues a request from the Imports UI, refreshes to `import_queued`, verifies `Selected: The Quiet River — Test Author · epub`, opens the staged import (`The Quiet River.epub`) and checks Jobs shows succeeded `acquire.irc`; mock ends `MOCK_OK`; `WEB REAL SMOKE OK`.
+- **Artifact:** `web/surface.wasm` **1,463,274 B**, SHA-256 `33928ab58e860ebfea6c4f477e53fd2ed0211bbf18c2eb50c66a4061dc7eb999`.
+- **Limits:** UI list has no pagination/result picker; acquisition panel is separate from Jobs; no auto-refresh polling (Refresh acquisition requests button); no IRC credential configuration UI (env-only).
