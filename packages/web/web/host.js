@@ -252,12 +252,17 @@ export function deriveShellState(frame) {
     else if (key === 'jobs') screen = 'jobs'
     else if (key === 'devices') screen = 'devices'
     else screen = 'shell'
-  } else if (names.has('Create library')) {
-    screen = 'setup'
-  } else if (names.has('Sign in')) {
-    screen = 'login'
-  } else if (controls.length > 0 || runs.some(r => typeof r?.text === 'string' && r.text.includes('Connecting to the Redspine server'))) {
-    screen = 'boot'
+  } else {
+    const allText = runs.map(r => (typeof r?.text === 'string' ? r.text : '')).join(' | ')
+    if (allText.includes('Upload, request and review incoming books')) screen = 'imports'
+    else if (allText.includes('Reader pairing and sync health')) screen = 'devices'
+    else if (allText.includes('Background processing queue')) screen = 'jobs'
+    else if (allText.includes('Editions, copies, reading progress and metadata')) screen = 'work'
+    else if (allText.includes('Browse and manage your collection')) screen = 'catalog'
+    else if (allText.includes('Your library at a glance')) screen = 'home'
+    else if (names.has('Create library')) screen = 'setup'
+    else if (names.has('Sign in')) screen = 'login'
+    else if (controls.length > 0 || allText.includes('Connecting to the Redspine server')) screen = 'boot'
   }
   const meta = SHELL_SCREEN_META[screen] || SHELL_SCREEN_META.unknown
   const label = meta.label || viewing
@@ -1609,6 +1614,12 @@ export async function start(opts = {}) {
   // Upload bridge: Blood queues a request with method UPLOAD and its CSRF envelope; the host
   // reads the browser File from #upload-file and runs the real create -> chunked PUTs ->
   // complete sequence same-origin, then delivers the complete response back into wasm.
+  function resetFileInput(input, labelId) {
+    try { if (input) input.value = '' } catch {}
+    const label = el(labelId)
+    if (label) label.textContent = labelId === 'cover-file-name' ? 'No image chosen' : 'No file chosen'
+  }
+
   async function runUpload(id, req) {
     const input = el('upload-file')
     const file = input?.files?.[0] ?? null
@@ -1707,6 +1718,7 @@ export async function start(opts = {}) {
           }
         }
       }
+      if (res.ok) resetFileInput(input, 'upload-file-name')
       deliverApi(id, res.status, text)
     } catch (err) {
       deliverApi(id, 0, uploadProblem('network_error', 'Upload failed: ' + (err?.message || String(err))))
@@ -1731,7 +1743,9 @@ export async function start(opts = {}) {
         headers,
         body: file,
       })
-      deliverApi(id, res.status, await res.text())
+      const bodyText = await res.text()
+      if (res.ok) resetFileInput(input, 'cover-file-name')
+      deliverApi(id, res.status, bodyText)
     } catch (err) {
       deliverApi(id, 0, uploadProblem('network_error', 'Cover upload failed: ' + (err?.message || String(err))))
     }
@@ -1790,6 +1804,8 @@ export async function start(opts = {}) {
       frame = ui.step(now, type, mods, a, b)
       if (frame.quit) {
         setText('status', 'Closed')
+        const closedStatus = el('status')
+        if (closedStatus && closedStatus.dataset) closedStatus.dataset.state = 'error'
         setText('counter', `${++serial} · closed`)
         teardown()
         return null
@@ -1917,7 +1933,7 @@ export async function start(opts = {}) {
         const node = el('upload-file-name')
         if (!node) return
         const selected = uploadFileInput.files && uploadFileInput.files[0]
-        node.textContent = selected ? `${selected.name} (${selected.size} bytes)` : 'No file selected'
+        node.textContent = selected ? `${selected.name} (${selected.size} bytes)` : 'No file chosen'
       }
       listen(uploadFileInput, 'change', syncUploadFileLabel)
       syncUploadFileLabel()
@@ -1928,12 +1944,14 @@ export async function start(opts = {}) {
         const node = el('cover-file-name')
         if (!node) return
         const selected = coverFileInput.files && coverFileInput.files[0]
-        node.textContent = selected ? `${selected.name} (${selected.size} bytes)` : 'No cover selected'
+        node.textContent = selected ? `${selected.name} (${selected.size} bytes)` : 'No image chosen'
       }
       listen(coverFileInput, 'change', syncCoverFileLabel)
       syncCoverFileLabel()
     }
-    setText('status', `Blood / Wasm / ${kind}`)
+    setText('status', 'Connected')
+    const statusEl = el('status')
+    if (statusEl && statusEl.dataset) statusEl.dataset.state = 'connected'
     setText('renderer', kind === 'WebGPU' ? 'WebGPU uses the shared WGSL shader' : 'Canvas 2D draws the shapes here')
     const onPointerUp = e => {
       if (pointer === null || pointer !== e.pointerId) return
@@ -2129,6 +2147,8 @@ export async function start(opts = {}) {
 
 function fail(err) {
   setText('status', 'Preview unavailable')
+  const statusEl = el('status')
+  if (statusEl && statusEl.dataset) statusEl.dataset.state = 'error'
   const errEl = el('error')
   if (errEl) {
     errEl.hidden = false

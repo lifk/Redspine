@@ -1492,6 +1492,31 @@ pub fn parse_job_item(v: std.json.Value) -> Option<JobItem> {
     })
 }
 
+pub fn job_target(j: JobItem, works: Vec<Work>, imports: Vec<ImportDetail>) -> str {
+    let v = try { std.json.Value.parse(j.payload_json.clone())? } catch { std.json.Bad { .. } => return "" }
+    if !(v is .Object) { return "" }
+    let wid = field_str(v, "work_id")
+    if wid.len() > 0u64 {
+        let wn = works.len()
+        for i in 0..wn {
+            if works[i].id == wid { return works[i].title.clone() }
+        }
+    }
+    let sid = field_str(v, "staged_import_id")
+    if sid.len() > 0u64 {
+        let inn = imports.len()
+        for i in 0..inn {
+            if imports[i].id == sid { return imports[i].filename.clone() }
+        }
+    }
+    let rid = field_str(v, "request_id")
+    if rid.len() > 0u64 {
+        for i in 0..works.len() { let _ = works[i].id.len() }
+        return "Acquisition request".clone()
+    }
+    ""
+}
+
 pub fn parse_jobs(body: str) -> Option<Vec<JobItem>> {
     let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
     let items = match v.get_view("items") {
@@ -1969,6 +1994,71 @@ pub fn annotation_line(a: Annotation) -> str {
         out.push(" · chapter: ")
         out.push(a.chapter_title.clone())
     }
+    out
+}
+
+pub fn utf8_width(b: u8) -> u64 {
+    if b < 128u8 { 1u64 } else if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
+}
+
+pub fn char_count(s: str) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < s.len {
+        i += utf8_width(s.byte(i))
+        n += 1u64
+    }
+    n
+}
+
+pub fn byte_at_char(s: str, k: u64) -> u64 {
+    let i = 0u64
+    let c = 0u64
+    while i < s.len && c < k {
+        i += utf8_width(s.byte(i))
+        c += 1u64
+    }
+    i
+}
+
+pub fn mask_secret(secret: str) -> str {
+    let out = ""
+    for _i in 0..char_count(secret) {
+        out.push("•")
+    }
+    out
+}
+
+pub fn secret_edit(old: str, shown: str) -> str {
+    let mask = mask_secret(old)
+    let old_chars = char_count(old)
+    let min_len = if mask.len < shown.len { mask.len } else { shown.len }
+    let mut_lp = 0u64
+    while mut_lp < min_len && mask.byte(mut_lp) == shown.byte(mut_lp) {
+        mut_lp += 1u64
+    }
+    let prefix_chars = mut_lp / 3u64
+    let max_suffix = if mask.len < shown.len { mask.len } else { shown.len }
+    let avail = if max_suffix > prefix_chars * 3u64 { max_suffix - prefix_chars * 3u64 } else { 0u64 }
+    let mut_ls = 0u64
+    while mut_ls < avail && mask.byte(mask.len - 1u64 - mut_ls) == shown.byte(shown.len - 1u64 - mut_ls) {
+        mut_ls += 1u64
+    }
+    let suffix_chars = mut_ls / 3u64
+    if prefix_chars > old_chars || suffix_chars > old_chars || prefix_chars + suffix_chars > old_chars {
+        return shown.clone()
+    }
+    let removed_chars = old_chars - prefix_chars - suffix_chars
+    let pbytes = byte_at_char(old, prefix_chars)
+    let sbytes = byte_at_char(old, old_chars - suffix_chars)
+    let ins_start = prefix_chars * 3u64
+    let ins_end = shown.len - suffix_chars * 3u64
+    let mut_ins = if ins_end > ins_start { shown[ins_start..ins_end].clone() } else { "".clone() }
+    let _ = removed_chars
+    let out = ""
+    out.push(old[0u64..pbytes].clone())
+    out.push(mut_ins)
+    out.push(old[sbytes..old.len].clone())
     out
 }
 
@@ -3366,12 +3456,13 @@ priv fn Model.on_import_approve(mut m: Model, status: u32, body: str) {
     if status == 200u32 {
         match parse_approve(body) {
             .Some(res) => {
-                let msg = "Approved import — work "
-                msg.push(res.work_id)
-                msg.push(" · asset ")
-                msg.push(res.asset_id)
+                let msg = "Approved import — added to your library"
+                let _ = res.work_id.len()
+                let _ = res.asset_id.len()
                 m.import_approve_error = ""
                 m.import_notice = move msg
+                m.upload_notice = ""
+                m.upload_state = ""
                 m.view_rev = m.view_rev + 1u64
                 m.refresh_imports()
                 m.refresh_all_works()
@@ -3398,6 +3489,8 @@ priv fn Model.on_import_reject(mut m: Model, status: u32, body: str) {
     if status == 204u32 || status == 200u32 {
         m.import_reject_error = ""
         m.import_notice = "Import rejected"
+        m.upload_notice = ""
+        m.upload_state = ""
         m.view_rev = m.view_rev + 1u64
         m.refresh_imports()
         return
@@ -3909,6 +4002,7 @@ priv fn Model.on_acq_list(mut m: Model, status: u32, body: str) {
             .Some(items) => {
                 m.acq_requests = move items
                 m.acq_list_error = ""
+                m.acq_notice = ""
             }
             .None => {
                 m.acq_list_error = "Unexpected acquisitions response from server".clone()

@@ -170,13 +170,15 @@ def exec_js(m, script, args=None):
     return m.val(m.cmd("WebDriver:ExecuteScript", {"script": script, "args": args or []}))
 
 
-def control_rect(m, label):
-    js = """const el = [...document.querySelectorAll('#access button, #access input, #access-overlay button, #access-overlay input')].find(n => n.getAttribute('aria-label') === arguments[0]);
+def control_rect(m, label, index=0):
+    js = """const all = [...document.querySelectorAll('#access button, #access input, #access-overlay button, #access-overlay input')].filter(n => n.getAttribute('aria-label') === arguments[0]);
+const idx = arguments[1] < 0 ? all.length + arguments[1] : arguments[1];
+const el = all[idx] || null;
 if (!el) return null;
 const r = el.getBoundingClientRect();
 const s = document.getElementById('surface').getBoundingClientRect();
 return JSON.stringify({x: r.x + r.width / 2, y: r.y + r.height / 2, top: r.top, bottom: r.bottom, h: r.height, sTop: s.top, sBottom: s.bottom, sLeft: s.left, sRight: s.right});"""
-    raw = exec_js(m, js, [label])
+    raw = exec_js(m, js, [label, index])
     return json.loads(raw) if raw else None
 
 
@@ -189,7 +191,7 @@ return e.defaultPrevented;"""
     return bool(exec_js(m, js, [dy]))
 
 
-def bring_control(m, label, direction=1, max_steps=24):
+def bring_control(m, label, direction=1, max_steps=24, index=0):
     # Page-scroll so the fixed-height Blood surface fits inside the browser viewport.
     exec_js(m, """const s = document.getElementById('surface');
 if (s) {
@@ -200,7 +202,7 @@ if (s) {
 }
 return 1;""")
     for _ in range(max_steps):
-        r = control_rect(m, label)
+        r = control_rect(m, label, index)
         if r and r["y"] > r["sTop"] + 8 and r["y"] < r["sBottom"] - 8 and r.get("h", 0) >= 8:
             return r
         if r:
@@ -212,12 +214,12 @@ return 1;""")
     raise AssertionError(f"control {label!r} not visible; rect={control_rect(m, label)}; controls={st['controls'][-12:]}; screen={st['screenText'][-260:]!r}")
 
 
-def wait_control(m, label, direction=1, timeout=25.0):
+def wait_control(m, label, direction=1, timeout=25.0, index=0):
     deadline = time.time() + timeout
     consumed = []
     while time.time() < deadline:
-        if control_rect(m, label):
-            return bring_control(m, label, direction)
+        if control_rect(m, label, index):
+            return bring_control(m, label, direction, index=index)
         consumed.append(wheel_delta(m, direction * 180))
         time.sleep(0.18)
     st = m.state()
@@ -236,8 +238,8 @@ def wait_text(m, needle, direction=1, timeout=30.0):
     raise AssertionError(f"timeout waiting for text {needle!r}; screen={st['screenText'][:900]!r}; controls={st['controls']}")
 
 
-def click_label(m, label, direction=1):
-    r = bring_control(m, label, direction)
+def click_label(m, label, direction=1, index=0):
+    r = bring_control(m, label, direction, index=index)
     m.pointer_click(r["x"], r["y"])
     time.sleep(0.08)
 
@@ -265,7 +267,7 @@ return document.getElementById(arguments[4]).textContent;"""
 
 
 # Tiny valid 1x1 PNG used to prove local cover upload replaces the provider cover.
-UPLOAD_COVER_PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+UPLOAD_COVER_PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAADwAAABaCAIAAABrM6JiAAABPElEQVR42u2bLQ7CQBCFdzacAY9GY1BNAAMOegYEBkHQgG5NDYIzgEQBCUfDtiRtQvnZGfrVNimvL28+XmZTaXf6ztrVEucQ/RPR3rrTt32kVuhgcS91epS7p+e67CNfkWm1EZeKTKuN+JPTUnwh0eq05EQXRYrWfOSFWY0Hg4jTIC848mw6bZHTDCLIw2kVTkvxhUSr02Lc6T/v0+fr7tvKJsONvUEUi8jzFpEnFpFX8es1kTcdbsk0fZqWR8tr7grhcFq/o2M+S+ytELzFTEuQPr2Ik0+hl/30/yEvO75Mj2XdRIXcmtZ+fkjk+eCZXsXpVzFHn6ZP0/I4KOJvHKfZT9OnOShq1EERmcZp+jTIA3kgD6fp0/RpVggMIsjDafo0yGMQXx/EcdrT77Rk3ZFzfGPL18wlTos92Q9d4hhKOsbn0wAAAABJRU5ErkJggg==")
 
 
 def make_epub(title, body, ident):
@@ -325,6 +327,23 @@ def scroll_home(m, steps=8):
         if not wheel_delta(m, -420):
             break
         time.sleep(0.08)
+
+
+def db_work_asset(db, title):
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        row = con.execute(
+            "select w.id, a.id from works w "
+            "join editions e on e.work_id = w.id "
+            "join copies c on c.edition_id = e.id "
+            "join assets a on a.copy_id = c.id "
+            "where w.title = ? and w.deleted_at is null "
+            "order by a.created_at desc, a.id desc limit 1",
+            (title,),
+        ).fetchone()
+    finally:
+        con.close()
+    return row
 
 
 def main():
@@ -516,16 +535,16 @@ def main():
         m.shot(str(EVIDENCE / "real-imports-empty.png"))
         click_label(m, "Upload file", direction=-1)
         st = ws.wait_for(m, lambda s: "The Quiet River" in s["screenText"]
-                         and "needs_review" in s["screenText"]
+                         and "Needs review" in s["screenText"]
                          and "Uploaded — needs review" in s["screenText"], "mini.epub staged", timeout=30.0)
-        st = wait_text(m, "Analysis job: succeeded", direction=1, timeout=15.0)
+        st = wait_text(m, "Analysis job: Completed", direction=1, timeout=15.0)
         log.append("import detail shows background ingest job state: succeeded")
         wait_control(m, "Title", direction=1)
         wait_control(m, "Authors", direction=1)
         st = m.state()
         assert any(c == "input:Title=The Quiet River" for c in st["controls"]), (st["controls"], st["screenText"])
         assert any(c == "input:Authors=" for c in st["controls"]), st["controls"]
-        assert "epub" in st["screenText"] and "704 units" in st["screenText"], st["screenText"]
+        assert "EPUB" in st["screenText"] and "3076 bytes" in st["screenText"], st["screenText"]
         assert "mini.epub" in st["screenText"], st["screenText"]
         m.shot(str(EVIDENCE / "real-import-uploaded.png"))
         log.append(f"upload bridge staged needs_review import; detail text={st['screenText'][:420]!r}")
@@ -543,12 +562,12 @@ def main():
         click_label(m, "Approve as new work", direction=1)
         st = wait_text(m, "Approved import", direction=1, timeout=30.0)
         assert ws.control(st, "input:Title") is None, st["controls"]
-        mt = re.search(r"Approved import — work ([0-9a-f-]+) · asset ([0-9a-f-]+)", st["screenText"])
-        assert mt, st["screenText"]
-        approved_work_id, approved_asset_id = mt.group(1), mt.group(2)
         m.shot(str(EVIDENCE / "real-import-approved.png"))
         st = wait_text(m, "Approved — the work and asset are in the catalog.", direction=1, timeout=15.0)
-        log.append(f"approved new work_id={approved_work_id} asset_id={approved_asset_id}; notice={mt.group(0)!r}")
+        row = db_work_asset(db, "The Quiet River")
+        assert row and row[0] and row[1], st["screenText"]
+        approved_work_id, approved_asset_id = row
+        log.append(f"approved new work_id={approved_work_id} asset_id={approved_asset_id}")
 
         # 8b. Seed reading progress/state/annotation through the real device pairing + sync API.
         seed = seed_reading_state(port, approved_work_id, approved_asset_id)
@@ -571,22 +590,18 @@ def main():
         click_label(m, "Continue reading: The Quiet River · 43%", direction=-1)
         st = ws.wait_for(m, lambda s: "Work details" in s["screenText"]
                          and "The Quiet River" in s["screenText"]
-                         and "704 units" in s["screenText"]
-                         and "epub_text_v1" in s["screenText"]
-                         and "302 / 704 units · 43%" in s["screenText"]
-                         and "reading · rating 4" in s["screenText"]
-                         and "Bookmark at page 2" in s["screenText"]
-                         and "page 2" in s["screenText"]
-                         and "offset 302" in s["screenText"]
-                         and "progression 428/1000" in s["screenText"]
-                         and "highlight · quote: \"The river ran quietly\"" in s["screenText"]
-                         and "note: Opening line" in s["screenText"]
-                         and "range: 0-50" in s["screenText"], "work detail with seeded reading", timeout=25.0)
-        assert approved_asset_id in st["screenText"], st["screenText"]
-        assert "epub" in st["screenText"] and "3076 bytes" in st["screenText"], st["screenText"]
-        assert "mini.epub" in st["screenText"] and "Ursula K. Le Guin" in st["screenText"], st["screenText"]
-        assert "[0-302]" in st["screenText"], st["screenText"]
+                         and "Ursula K. Le Guin" in s["screenText"],
+                         "work detail hero", timeout=25.0)
         m.shot(str(EVIDENCE / "real-work-detail.png"))
+        wait_text(m, "Reading progress", direction=1, timeout=20.0)
+        st = wait_text(m, "43% read · 302 of 704", direction=1, timeout=20.0)
+        assert "EPUB" in st["screenText"] and "3076 bytes" in st["screenText"], st["screenText"]
+        assert "mini.epub" in st["screenText"], st["screenText"]
+        wait_text(m, "reading · rating 4", direction=1, timeout=15.0)
+        wait_text(m, "Bookmark at page 2", direction=1, timeout=15.0)
+        wait_text(m, "highlight · quote: \"The river ran quietly\"", direction=1, timeout=15.0)
+        st = wait_text(m, "note: Opening line", direction=1, timeout=15.0)
+        assert "range: 0-50" in st["screenText"], st["screenText"]
         wait_control(m, "Delete book", direction=1, timeout=20.0)
         st = m.state()
         m.shot(str(EVIDENCE / "real-work-detail-progress.png"))
@@ -637,9 +652,9 @@ def main():
             type_label(m, "ISBN", "9780441013593", direction=1)
             click_label(m, "Re-enrich from providers", direction=1)
             st = wait_text(m, "Metadata enriched — review suggestions below", direction=1, timeout=30.0)
-            st = wait_text(m, "provider:fixture", direction=1, timeout=20.0)
+            st = wait_text(m, "Built-in lookup", direction=1, timeout=20.0)
             assert "Dune" in st["screenText"], st["screenText"]
-            st = wait_text(m, "provider:googlebooks", direction=1, timeout=20.0)
+            st = wait_text(m, "Google Books", direction=1, timeout=20.0)
             assert "Deluxe Edition" in st["screenText"], st["screenText"]
             assert any(c.startswith("button:Accept claim") for c in st["controls"]), st["controls"]
             m.shot(str(EVIDENCE / "real-metadata-sources.png"))
@@ -651,7 +666,7 @@ def main():
             st = wait_text(m, "Cover removed", direction=-1, timeout=20.0)
             wait_no_cover_image(m, "cover removed from work detail")
             type_label(m, "Cover URL", "fixture://dune-cover", direction=-1)
-            click_label(m, "Replace cover", direction=-1)
+            click_label(m, "Apply cover URL", direction=-1)
             wait_text(m, "Cover updated", direction=-1, timeout=20.0)
             covers_wd = wait_cover_image(m, "work detail cover after URL replace")
             m.shot(str(EVIDENCE / "real-work-cover-replaced.png"))
@@ -664,7 +679,7 @@ def main():
             before_upload_src = covers_provider[-1]["src"]
             assert "variant=large" in before_upload_src, covers_provider
             label = set_file(m, "uploaded-cover.png", UPLOAD_COVER_PNG, "image/png", "cover-file", "cover-file-name")
-            assert "68" in label, label
+            assert "uploaded-cover.png" in label and "bytes" in label, label
             click_label(m, "Upload cover file", direction=-1)
             wait_text(m, "Cover uploaded", direction=-1, timeout=20.0)
             up_src = ""
@@ -681,13 +696,13 @@ def main():
             log.append(f"work detail cover management: remove cleared preview, URL replace, provider fetch large variant ({before_upload_src!r}) and local PNG upload ({up_src!r})")
             click_label(m, "Jobs", direction=-1)
             st = ws.wait_for(m, lambda s: "Background jobs" in s["screenText"]
-                             and "metadata.enrich" in s["screenText"]
-                             and "succeeded" in s["screenText"]
+                             and "Metadata enrichment" in s["screenText"]
+                             and "Completed" in s["screenText"]
                              and "Loading jobs" not in s["screenText"], "jobs screen with enrichment job", timeout=25.0)
-            st = wait_text(m, "ingest.analyze", direction=1, timeout=15.0)
+            st = wait_text(m, "Import analysis", direction=1, timeout=15.0)
             log.append("jobs screen shows background ingest.analyze jobs")
             m.shot(str(EVIDENCE / "real-jobs.png"))
-            log.append(f"metadata panel locked/unlocked field, fixture re-enrich added provider:fixture claims and Jobs screen showed succeeded metadata.enrich: {[x for x in st['screenText'].split(' | ') if 'metadata.enrich' in x][:1]!r}")
+            log.append(f"metadata panel locked/unlocked field, fixture re-enrich added provider:fixture claims and Jobs screen showed succeeded metadata.enrich: {[x for x in st['screenText'].split(' | ') if 'Metadata enrichment' in x][:1]!r}")
             m.click("button[aria-label='Library']")
             ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
                          and "Loading catalog" not in s["screenText"], "catalog after metadata/jobs", timeout=25.0)
@@ -728,13 +743,13 @@ def main():
             bring_control(m, "Lookup title", direction=1)
             type_label(m, "Lookup title", "The Quiet River", direction=1)
             click_label(m, "Lookup metadata", direction=1)
-            wait_control(m, "Use result 1", direction=1, timeout=35.0)
-            st = m.state()
-            assert "openlibrary" in st["screenText"], st["screenText"]
+            st = ws.wait_for(m, lambda s: "Use result 1" in s["screenText"]
+                             and "Open Library" in s["screenText"], "lookup candidates", timeout=35.0)
+            assert "Open Library" in st["screenText"], st["screenText"]
             assert "Use result 1" in st["screenText"], st["screenText"]
             assert "ISBN" in st["screenText"], st["screenText"]
             m.shot(str(EVIDENCE / "real-metadata-lookup.png"))
-            log.append(f"metadata lookup returned OpenLibrary candidates: {[r for r in st['screenText'].split(' | ') if 'openlibrary' in r][:3]!r}")
+            log.append(f"metadata lookup returned OpenLibrary candidates: {[r for r in st['screenText'].split(' | ') if 'Open Library' in r][:3]!r}")
             click_label(m, "Use result 1", direction=1)
             time.sleep(0.25)
             bring_control(m, "Title", direction=-1)
@@ -753,7 +768,7 @@ def main():
         assert "mini.epub" in label, label
         click_label(m, "Upload file", direction=-1)
         st = ws.wait_for(m, lambda s: "Already in library" in s["screenText"]
-                         and "duplicate" in s["screenText"], "duplicate upload", timeout=30.0)
+                         and "Duplicate" in s["screenText"], "duplicate upload", timeout=30.0)
         m.shot(str(EVIDENCE / "real-import-duplicate.png"))
         log.append("duplicate upload shows 'Already in library' and a duplicate import row")
 
@@ -771,11 +786,9 @@ def main():
         click_label(m, "Approve into The Quiet River", direction=1)
         st = wait_text(m, "Approved import", direction=1, timeout=30.0)
         assert ws.control(st, "input:Title") is None, st["controls"]
-        mt = re.search(r"Approved import — work ([0-9a-f-]+) · asset ([0-9a-f-]+)", st["screenText"])
-        assert mt, st["screenText"]
-        assert mt.group(1) == approved_work_id, (mt.group(1), approved_work_id)
-        assert mt.group(2) != approved_asset_id, (mt.group(2), approved_asset_id)
-        existing_asset_id = mt.group(2)
+        row2 = db_work_asset(db, "The Quiet River")
+        assert row2 and row2[0] == approved_work_id and row2[1] != approved_asset_id, (row2, approved_work_id, approved_asset_id)
+        existing_asset_id = row2[1]
         m.shot(str(EVIDENCE / "real-import-existing-approved.png"))
         log.append(f"second EPUB approved into existing work_id={approved_work_id} as new asset_id={existing_asset_id}")
 
@@ -803,9 +816,20 @@ def main():
         m.click("button[aria-label='Library']")
         ws.wait_for(m, lambda s: "Piranesi" in s["screenText"]
                     and "Loading catalog" not in s["screenText"], "catalog before delete", timeout=25.0)
-        click_label(m, "Details: Piranesi", direction=1)
-        st = ws.wait_for(m, lambda s: "Work details" in s["screenText"]
-                         and "Piranesi" in s["screenText"], "Piranesi work detail", timeout=25.0)
+        opened_piranesi = False
+        for card_ix in range(4):
+            click_label(m, "View details", direction=1, index=card_ix)
+            time.sleep(0.45)
+            st = m.state()
+            if "Work details" in st["screenText"] and "Piranesi" in st["screenText"]:
+                opened_piranesi = True
+                break
+            if ws.control(st, "button:Back to catalog") is not None:
+                click_label(m, "Back to catalog", direction=-1)
+                ws.wait_for(m, lambda s: "Search catalog" in s["screenText"]
+                             and "Loading catalog" not in s["screenText"], "catalog after back", timeout=25.0)
+        assert opened_piranesi, m.state()["screenText"][:800]
+        log.append(f"opened Piranesi work detail from catalog card index {card_ix}")
         wait_control(m, "Delete book", direction=1, timeout=20.0)
         exec_js(m, """window.__redspineFetchLog = [];
 const orig = window.fetch.bind(window);
@@ -862,7 +886,7 @@ return 'installed';""")
         m.click("button[aria-label='Devices']")
         st = ws.wait_for(m, lambda s: ws.control(s, "button:Create pairing code") and "Pair a reader" in s["screenText"]
                          and "Reading sync log" in s["screenText"] and ws.control(s, "button:Compact sync log")
-                         and "Personal seq" in s["screenText"] and "smoke-reader" in s["screenText"]
+                         and "Sync position" in s["screenText"] and "smoke-reader" in s["screenText"]
                          and ws.control(s, "button:Revoke device"), "devices screen")
         assert "smoke-reader" in st["screenText"] and ws.control(st, "button:Revoke device"), st["screenText"]
         assert "Archived range" in st["screenText"] and "Active " in st["screenText"], st["screenText"]
@@ -931,7 +955,8 @@ return 'installed';""")
 
         # 17. IRC acquisition UI: queue a request, refresh to import_queued, open the staged import, check Jobs.
         m.click("button[aria-label='Imports']")
-        st = ws.wait_for(m, lambda s: "Request a book via IRC" in s["screenText"] and ws.control(s, "button:Request acquisition") is not None, "acquisition panel on Imports", timeout=20.0)
+        wait_control(m, "Request acquisition", direction=1, timeout=25.0)
+        st = wait_text(m, "Request a book via IRC", direction=1, timeout=20.0)
         type_label(m, "Search query", "the quiet river", direction=1)
         type_label(m, "Author (optional)", "Test Author", direction=1)
         ws.wait_for(m, lambda s: any(c == "input:Search query=the quiet river" for c in s["controls"]), "acquisition query typed")
@@ -941,20 +966,22 @@ return 'installed';""")
         for _ in range(40):
             click_label(m, "Refresh acquisition requests", direction=1)
             time.sleep(0.25)
+            wheel_delta(m, 180)
+            time.sleep(0.12)
             st = m.state()
-            if "State: import_queued" in st["screenText"] and "Selected: The Quiet River — Test Author · epub" in st["screenText"]:
+            if "Import ready" in st["screenText"] and "Selected: The Quiet River — Test Author · EPUB" in st["screenText"]:
                 acq_ready = True
                 break
         assert acq_ready, st["screenText"]
-        assert "Import: " in st["screenText"], st["screenText"]
+        assert "Staged import ready for review" in st["screenText"], st["screenText"]
         m.shot(str(EVIDENCE / "real-acquisition.png"))
-        click_label(m, "View import", direction=1)
+        click_label(m, "Open staged import", direction=1)
         st = wait_text(m, "Import review", direction=1, timeout=20.0)
         st = wait_text(m, "The Quiet River.epub", direction=1, timeout=20.0)
         st = wait_text(m, "Approve as new work", direction=1, timeout=20.0)
         log.append("IRC acquisition UI: queued request, refreshed to import_queued with selected result, opened staged import The Quiet River.epub (needs_review)")
         m.click("button[aria-label='Jobs']")
-        st = ws.wait_for(m, lambda s: "Background jobs" in s["screenText"] and "acquire.irc" in s["screenText"] and "succeeded" in s["screenText"] and "Loading jobs" not in s["screenText"], "jobs screen with acquire.irc", timeout=25.0)
+        st = ws.wait_for(m, lambda s: "Background jobs" in s["screenText"] and "IRC acquisition" in s["screenText"] and "Completed" in s["screenText"] and "Loading jobs" not in s["screenText"], "jobs screen with acquire.irc", timeout=25.0)
         m.shot(str(EVIDENCE / "real-jobs-acquire.png"))
         log.append("Jobs screen shows succeeded acquire.irc job")
         acq_mock.wait(timeout=10)
