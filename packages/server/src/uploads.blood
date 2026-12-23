@@ -56,6 +56,13 @@ struct CompleteResponse {
     state: str,
     duplicate_asset: Option<AssetRefView>,
     error_code: Option<str>,
+    job_id: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct CompleteRequest {
+    auto_approve: Option<bool>,
 }
 
 @derive(std.Json)
@@ -125,6 +132,10 @@ struct ImportDetail {
     edition_id: Option<str>,
     copy_id: Option<str>,
     asset_id: Option<str>,
+    job_id: str,
+    job_state: str,
+    job_error: str,
+    job_progress: u64,
     created_at: str,
     updated_at: str,
 }
@@ -183,6 +194,7 @@ struct StagedRow {
     asset_id: str,
     cover_sha256: str,
     cover_media_type: str,
+    auto_approve: i64,
     created_at: i64,
     updated_at: i64,
 }
@@ -211,6 +223,28 @@ struct AssetFileRow {
 struct CoverAnalysis {
     cover_sha256: str,
     cover_media_type: str,
+    embedded_complete: bool,
+}
+
+@derive(std.Json)
+pub struct IngestAnalyzePayload {
+    pub staged_import_id: str,
+}
+
+@derive(std.Json)
+pub struct IngestJobResult {
+    pub staged_import_id: str,
+    pub state: str,
+    pub work_id: str,
+    pub error_code: str,
+}
+
+@derive(sql.Row)
+struct IngestJobRow {
+    id: str,
+    state: str,
+    error: str,
+    progress: i64,
 }
 
 struct AnalyzeOutcome {
@@ -219,6 +253,7 @@ struct AnalyzeOutcome {
     detail: str,
     proposal: ImportProposal,
     cover: Option<ExtractedCover>,
+    embedded_complete: bool,
 }
 
 enum WriteAuthOutcome {
@@ -379,7 +414,7 @@ fn load_upload(id: str, user_id: str) -> Option<UploadRow> needs { sql.Db } {
 fn load_staged(id: str, user_id: str) -> Option<StagedRow> needs { sql.Db } {
     try {
         sql.query_opt<StagedRow>(
-            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, COALESCE(json_extract(analysis_json, '$.cover_sha256'), '') AS cover_sha256, COALESCE(json_extract(analysis_json, '$.cover_media_type'), '') AS cover_media_type, created_at AS created_at, updated_at AS updated_at FROM staged_import WHERE id = ? AND user_id = ? LIMIT 1",
+            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, COALESCE(json_extract(analysis_json, '$.cover_sha256'), '') AS cover_sha256, COALESCE(json_extract(analysis_json, '$.cover_media_type'), '') AS cover_media_type, auto_approve AS auto_approve, created_at AS created_at, updated_at AS updated_at FROM ingest_stage WHERE id = ? AND user_id = ? LIMIT 1",
             [sql.text(id), sql.text(user_id)],
         )?
     } catch {
@@ -432,7 +467,7 @@ fn default_proposal() -> ImportProposal {
 }
 
 fn failed_analysis(code: str, detail: str) -> AnalyzeOutcome {
-    AnalyzeOutcome { ok: false, error_code: code.clone(), detail: detail.clone(), proposal: default_proposal(), cover: Option.None }
+    AnalyzeOutcome { ok: false, error_code: code.clone(), detail: detail.clone(), proposal: default_proposal(), cover: Option.None, embedded_complete: false }
 }
 
 fn starts_with_bytes(data: [u8], prefix: [u8]) -> bool {
@@ -538,11 +573,13 @@ fn analyze_epub(data: [u8], filename: str) -> AnalyzeOutcome {
     let (title, authors, language, publisher, identifiers) = meta
     let final_title: str = if title.trim().len() > 0u64 { title } else { stem }
     let embedded_cover: Option<ExtractedCover> = extract_embedded_cover(data, "epub".clone())
+    let embedded_complete: bool = title.trim().len() > 0u64 && authors.len() > 0u64
     AnalyzeOutcome {
         ok: true,
         error_code: "".clone(),
         detail: "".clone(),
         cover: embedded_cover,
+        embedded_complete: embedded_complete,
         proposal: ImportProposal {
             title: final_title,
             authors: authors,
@@ -601,6 +638,7 @@ fn analyze_pdf(data: [u8], filename: str) -> AnalyzeOutcome {
         error_code: "".clone(),
         detail: "".clone(),
         cover: embedded_cover,
+        embedded_complete: false,
         proposal: ImportProposal {
             title: stem,
             authors: Vec.new<str>(),
@@ -644,8 +682,18 @@ fn proposal_from_row(row: StagedRow) -> ImportProposal {
     p
 }
 
-fn detail_from_row(row: StagedRow) -> ImportDetail {
+fn detail_from_row(row: StagedRow) -> ImportDetail needs { sql.Db } {
     let p: ImportProposal = proposal_from_row(row.clone())
+    let job: Option<IngestJobRow> = try {
+        sql.query_opt<IngestJobRow>(
+            "SELECT id AS id, state AS state, COALESCE(error, '') AS error, progress AS progress FROM job WHERE dedupe_key = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+            [sql.text("ingest.analyze:${row.id}")],
+        )?
+    } catch { _ => Option.None }
+    let job_id: str = match job { .Some(j) => j.id, .None => "".clone() }
+    let job_state: str = match job { .Some(j) => j.state, .None => "".clone() }
+    let job_error: str = match job { .Some(j) => j.error, .None => "".clone() }
+    let job_progress: i64 = match job { .Some(j) => j.progress, .None => 0i64 }
     ImportDetail {
         id: row.id.clone(),
         state: row.state.clone(),
@@ -672,6 +720,10 @@ fn detail_from_row(row: StagedRow) -> ImportDetail {
         edition_id: opt_nonempty(row.edition_id.clone()),
         copy_id: opt_nonempty(row.copy_id.clone()),
         asset_id: opt_nonempty(row.asset_id.clone()),
+        job_id: job_id,
+        job_state: job_state,
+        job_error: job_error,
+        job_progress: if job_progress > 0i64 { job_progress.to_u64() } else { 0u64 },
         created_at: rfc3339_from_ms(row.created_at),
         updated_at: rfc3339_from_ms(row.updated_at),
     }
@@ -888,7 +940,182 @@ fn handle_upload_cancel(req: http.Request) -> http.Response needs { sql.Db, std.
 }
 
 /// POST /api/v1/uploads/{id}/complete — verifies hash, analyzes synchronously, writes blob + staged import.
-pub fn handle_upload_complete(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv } {
+fn ingest_auto_approve_default() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("REDSPINE_INGEST_AUTO_APPROVE") {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+        }
+        .None => false,
+    }
+}
+
+fn load_staged_by_id(id: str) -> Option<StagedRow> needs { sql.Db } {
+    try {
+        sql.query_opt<StagedRow>(
+            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, COALESCE(json_extract(analysis_json, '$.cover_sha256'), '') AS cover_sha256, COALESCE(json_extract(analysis_json, '$.cover_media_type'), '') AS cover_media_type, auto_approve AS auto_approve, created_at AS created_at, updated_at AS updated_at FROM ingest_stage WHERE id = ? LIMIT 1",
+            [sql.text(id)],
+        )?
+    } catch { _ => Option.None }
+}
+
+fn auto_approve_eligible(p: ImportProposal) -> bool needs { sql.Db } {
+    let title: str = p.title.trim().clone()
+    if title.len == 0u64 || p.authors.len() == 0u64 { return false }
+    if validate_proposal(title.clone(), p.authors.clone()) is .Some(_) { return false }
+    let first_author: str = std.text.lower(p.authors[0].trim().clone())
+    let title_l: str = std.text.lower(title)
+    let n: i64 = try {
+        sql.scalar<i64>(
+            "SELECT count(*) FROM works w LEFT JOIN work_search s ON s.work_id = w.id WHERE w.deleted_at IS NULL AND lower(trim(w.title)) = ? AND instr(lower(COALESCE(s.authors, '')), ?) > 0",
+            [sql.text(title_l), sql.text(first_author)],
+        )?
+    } catch { _ => return false }
+    n == 0i64
+}
+
+fn auto_approve_new_work(row: StagedRow, p: ImportProposal, now: i64) -> Result<ApproveResponse, str> needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    let new_title: str = p.title.trim().clone()
+    let new_authors: Vec<str> = Vec.with_capacity<str>(p.authors.len())
+    for i in 0..p.authors.len() { new_authors.push(p.authors[i].trim().clone()) }
+    if validate_proposal(new_title.clone(), new_authors.clone()) is .Some(_) { return Result.Err("invalid proposal") }
+    let work_id: str = match new_uuid() { .Some(v) => v, .None => return Result.Err("uuid failed") }
+    let edition_id: str = match new_uuid() { .Some(v) => v, .None => return Result.Err("uuid failed") }
+    let copy_id: str = match new_uuid() { .Some(v) => v, .None => return Result.Err("uuid failed") }
+    let asset_id: str = match new_uuid() { .Some(v) => v, .None => return Result.Err("uuid failed") }
+    let contributor_ids: Vec<str> = Vec.with_capacity<str>(new_authors.len())
+    let contribution_ids: Vec<str> = Vec.with_capacity<str>(new_authors.len())
+    for _ in 0..new_authors.len() {
+        match new_uuid() { .Some(v) => contributor_ids.push(v), .None => return Result.Err("uuid failed") }
+    }
+    for _ in 0..new_authors.len() {
+        match new_uuid() { .Some(v) => contribution_ids.push(v), .None => return Result.Err("uuid failed") }
+    }
+    let sort_title: str = std.text.lower(new_title.clone())
+    let authors_joined = ""
+    for i in 0..new_authors.len() {
+        if i > 0u64 { authors_joined.push(", ") }
+        authors_joined.push(new_authors[i].clone())
+    }
+    let work_title: str = new_title.clone()
+    let tx_ok: bool = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO works (id, title, sort_title, subtitle, description, extra, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '{}', 1, ?, ?)",
+                [sql.text(work_id.clone()), sql.text(new_title.clone()), sql.text(sort_title.clone()), sql.null(), sql.null(), sql.int(now), sql.int(now)],
+            ))?
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO work_search (work_id, title, subtitle, authors, contributors, series, genres, tags, description, updated_at) VALUES (?, ?, '', ?, '', '', '', '', '', ?)",
+                [sql.text(work_id.clone()), sql.text(new_title.clone()), sql.text(authors_joined.clone()), sql.int(now)],
+            ))?
+            for i in 0..new_authors.len() {
+                let name: str = new_authors[i].clone()
+                let sort_name: str = std.text.lower(name.clone())
+                let _ = tx.exec(spike_store.q(
+                    "INSERT INTO contributors (id, name, sort_name, kind, created_at, updated_at) VALUES (?, ?, ?, 'person', ?, ?)",
+                    [sql.text(contributor_ids[i].clone()), sql.text(name), sql.text(sort_name), sql.int(now), sql.int(now)],
+                ))?
+                let _ = tx.exec(spike_store.q(
+                    "INSERT INTO contributions (id, contributor_id, work_id, role, position, created_at) VALUES (?, ?, ?, 'author', ?, ?)",
+                    [sql.text(contribution_ids[i].clone()), sql.text(contributor_ids[i].clone()), sql.text(work_id.clone()), sql.int(i.to_i64()), sql.int(now)],
+                ))?
+            }
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'upsert', 1, ?)",
+                [sql.text(work_id.clone()), sql.int(now)],
+            ))?
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO editions (id, work_id, title, binding, created_at, updated_at) VALUES (?, ?, ?, 'ebook', ?, ?)",
+                [sql.text(edition_id.clone()), sql.text(work_id.clone()), sql.text(work_title.clone()), sql.int(now), sql.int(now)],
+            ))?
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO copies (id, edition_id, kind, acquisition_source, ownership_status, condition, created_at, updated_at) VALUES (?, ?, 'digital', 'upload', 'owned', 'unknown', ?, ?)",
+                [sql.text(copy_id.clone()), sql.text(edition_id.clone()), sql.int(now), sql.int(now)],
+            ))?
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO assets (id, copy_id, sha256, byte_size, format, media_type, original_filename, state, coord_space, coord_total, coord_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?)",
+                [sql.text(asset_id.clone()), sql.text(copy_id.clone()), sql.text(row.blob_sha256.clone()), sql.int(row.byte_size), sql.text(row.sniffed_format.clone()), sql.text(row.media_type.clone()), sql.text(row.filename.clone()), sql.text(p.coord_space.clone()), sql.int(p.coord_total.to_i64()), sql.text(p.coord_version.clone()), sql.int(now), sql.int(now)],
+            ))?
+            let _ = tx.exec(spike_store.q(
+                "UPDATE ingest_stage SET state = 'approved', work_id = ?, edition_id = ?, copy_id = ?, asset_id = ?, updated_at = ? WHERE id = ? AND state = 'needs_review'",
+                [sql.text(work_id.clone()), sql.text(edition_id.clone()), sql.text(copy_id.clone()), sql.text(asset_id.clone()), sql.int(now), sql.text(row.id.clone())],
+            ))?
+            true
+        })?
+    } catch { _ => false }
+    if !tx_ok { return Result.Err("auto-approve transaction failed") }
+    metadata_record_initial_claims(work_id.clone(), new_title.clone(), Option.None, Option.None, new_authors.clone(), "import".clone(), now)
+    if row.cover_sha256.len > 0u64 {
+        let _ = cover_store_from_blob(work_id.clone(), row.cover_sha256.clone(), "embedded".clone(), row.filename.clone(), now, false)
+    }
+    Result.Ok(ApproveResponse { work_id: work_id, edition_id: edition_id, copy_id: copy_id, asset_id: asset_id })
+}
+
+/// Background ingest job: analyze uploaded bytes, extract cover, set review state and optionally auto-approve.
+pub fn ingest_process_staged(staged_import_id: str, now_ms: i64) -> Result<IngestJobResult, str>
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    let row: StagedRow = match load_staged_by_id(staged_import_id.clone()) {
+        .Some(r) => r,
+        .None => return Result.Err("ingest staged import not found"),
+    }
+    if row.state != "awaiting_analysis" {
+        return Result.Ok(IngestJobResult { staged_import_id: staged_import_id.clone(), state: row.state, work_id: row.work_id, error_code: row.error_code })
+    }
+    let data: Vec<u8> = try { std.sys.Fs.read(blob_path(row.blob_sha256.clone()))? } catch { _ => {
+        return Result.Err("ingest blob missing")
+    } }
+    let outcome: AnalyzeOutcome = analyze_upload(data.view_of(), row.filename.clone())
+    if !outcome.ok {
+        let _ = try {
+            let _ = sql.exec(
+                "UPDATE ingest_stage SET state = 'failed', error_code = ?, updated_at = ? WHERE id = ? AND state = 'awaiting_analysis'",
+                [sql.text(outcome.error_code.clone()), sql.int(now_ms), sql.text(staged_import_id.clone())],
+            )?
+            true
+        } catch { _ => false }
+        return Result.Ok(IngestJobResult { staged_import_id: staged_import_id.clone(), state: "failed".clone(), work_id: "".clone(), error_code: outcome.error_code })
+    }
+    let p: ImportProposal = outcome.proposal
+    let cover_sha: str = "".clone()
+    let cover_media: str = "".clone()
+    let cover_opt: Option<ExtractedCover> = outcome.cover
+    if cover_opt is .Some(c) {
+        let mt: str = cover_magic_media_type(c.bytes.view_of())
+        if mt.len > 0u64 && c.bytes.len() > 0u64 && c.bytes.len() <= COVER_MAX_BYTES {
+            let csha: str = std.enc.hex_32(std.crypto.sha256(c.bytes.view_of()))
+            if cover_write_blob(csha.clone(), c.bytes.view_of()) {
+                cover_sha = csha
+                cover_media = mt
+            }
+        }
+    }
+    let authors_json: str = std.json.encode(p.authors.clone())
+    let proposed_json: str = std.json.encode(p.clone())
+    let analysis_json: str = std.json.encode(CoverAnalysis { cover_sha256: cover_sha.clone(), cover_media_type: cover_media.clone(), embedded_complete: outcome.embedded_complete })
+    let updated: bool = try {
+        let _ = sql.exec(
+            "UPDATE ingest_stage SET state = 'needs_review', error_code = NULL, title = ?, authors_json = ?, proposed_json = ?, analysis_json = ?, media_type = ?, sniffed_format = ?, updated_at = ? WHERE id = ? AND state = 'awaiting_analysis'",
+            [sql.text(p.title.clone()), sql.text(authors_json), sql.text(proposed_json), sql.text(analysis_json), sql.text(p.media_type.clone()), sql.text(p.format.clone()), sql.int(now_ms), sql.text(staged_import_id.clone())],
+        )?
+        true
+    } catch { _ => false }
+    if !updated { return Result.Err("could not update ingest stage") }
+    let row2: StagedRow = match load_staged_by_id(staged_import_id.clone()) {
+        .Some(r) => r,
+        .None => return Result.Err("staged import missing after analysis"),
+    }
+    if row.auto_approve != 0i64 && outcome.embedded_complete && auto_approve_eligible(p.clone()) {
+        match auto_approve_new_work(row2.clone(), p.clone(), now_ms) {
+            .Ok(resp) => {
+                return Result.Ok(IngestJobResult { staged_import_id: staged_import_id.clone(), state: "approved".clone(), work_id: resp.work_id, error_code: "".clone() })
+            }
+            .Err(_) => {}
+        }
+    }
+    Result.Ok(IngestJobResult { staged_import_id: staged_import_id.clone(), state: row2.state, work_id: row2.work_id, error_code: row2.error_code })
+}
+
+pub fn handle_upload_complete(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env, ServerEnv } {
     let user: UserView = match require_write_auth(req) {
         .Allowed(u) => u,
         .Denied(r) => return r,
@@ -911,6 +1138,23 @@ pub fn handle_upload_complete(req: http.Request) -> http.Response needs { sql.Db
     if declared == 0u64 || received != declared || next_off != declared {
         return problem_response(409u16, "Conflict", "upload_incomplete", "upload bytes are incomplete")
     }
+    let input: CompleteRequest = if req.body_bytes().len() == 0u64 {
+        CompleteRequest { auto_approve: Option.None }
+    } else {
+        let text: str = match read_json_limited(req, 1_024u64) {
+            .Ok(s) => s,
+            .Empty => "{}".clone(),
+            .TooLarge => return error_413("request body exceeds 1 KiB"),
+            .BadContentType => return error_415(),
+            .BadJson => return error_400("malformed_json", "invalid JSON"),
+        }
+        try {
+            std.json.decode<CompleteRequest>(text.clone())?
+        } catch {
+            _ => return decode_failure(text, "invalid or unknown complete field"),
+        }
+    }
+    let auto_approve: bool = match input.auto_approve { .Some(v) => v, .None => ingest_auto_approve_default() }
     let data: Vec<u8> = try {
         std.sys.Fs.read(up.temp_path.clone())?
     } catch {
@@ -925,66 +1169,49 @@ pub fn handle_upload_complete(req: http.Request) -> http.Response needs { sql.Db
     }
     let duplicate: Option<AssetRefView> = find_asset_by_sha(sha.clone())
     let staged_id: str = match new_uuid() { .Some(v) => v, .None => return error_500() }
-    let state: str = if duplicate is .Some(_) { "duplicate".clone() } else { "".clone() }
-    let error_code: Option<str> = Option.None
-    let proposal: ImportProposal = default_proposal()
-    let cover_sha: str = "".clone()
-    let cover_media_type: str = "".clone()
-    let analysis_json: str = "{}".clone()
-    if duplicate is .None {
-        let outcome: AnalyzeOutcome = analyze_upload(data.view_of(), up.filename.clone())
-        if outcome.ok {
-            if !write_blob(sha.clone(), data.view_of()) { return error_500() }
-            state = "needs_review".clone()
-            proposal = outcome.proposal
-            let cover_maybe: Option<ExtractedCover> = outcome.cover
-            if cover_maybe is .Some(c) {
-                let mt: str = cover_magic_media_type(c.bytes.view_of())
-                if mt.len > 0u64 && c.bytes.len() > 0u64 && c.bytes.len() <= COVER_MAX_BYTES {
-                    let csha: str = std.enc.hex_32(std.crypto.sha256(c.bytes.view_of()))
-                    if cover_write_blob(csha.clone(), c.bytes.view_of()) {
-                        cover_sha = csha
-                        cover_media_type = mt
-                        analysis_json = std.json.encode(CoverAnalysis { cover_sha256: cover_sha.clone(), cover_media_type: cover_media_type.clone() })
-                    }
-                }
-            }
-        } else {
-            state = "failed".clone()
-            error_code = Option.Some(outcome.error_code.clone())
-        }
+    if duplicate is .Some(_) {
+        let dup_val: sql.Val = match duplicate.clone() { .Some(a) => sql.text(a.id), .None => sql.null() }
+        let inserted: bool = try {
+            sql.tx_write(|mut tx: sql.Tx| -> bool {
+                let _ = tx.exec(spike_store.q(
+                    "INSERT INTO ingest_stage (id, user_id, upload_id, blob_sha256, byte_size, filename, media_type, sniffed_format, state, error_code, title, authors_json, proposed_json, analysis_json, duplicate_asset_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'duplicate', NULL, '', '[]', '{}', '{}', ?, ?, ?)",
+                    [sql.text(staged_id.clone()), sql.text(user.id.clone()), sql.text(upload_id.clone()), sql.text(sha.clone()), sql.int(data.len().to_i64()), sql.text(up.filename.clone()), sql.text("application/octet-stream".clone()), dup_val.clone(), sql.int(now), sql.int(now)],
+                ))?
+                let _ = tx.exec(spike_store.q("UPDATE upload_session SET completed_at = ? WHERE id = ? AND completed_at IS NULL", [sql.int(now), sql.text(upload_id.clone())]))?
+                true
+            })?
+        } catch { _ => false }
+        if !inserted { return error_500() }
+        remove_file_quiet(up.temp_path.clone())
+        let body: CompleteResponse = CompleteResponse { staged_import_id: staged_id, state: "duplicate".clone(), duplicate_asset: duplicate, error_code: Option.None, job_id: "".clone() }
+        return http.Response.json(201u16, body)
     }
-    let title: str = proposal.title.clone()
-    let authors_json: str = std.json.encode(proposal.authors.clone())
-    let proposed_json: str = if state == "needs_review" { std.json.encode(proposal.clone()) } else { "{}".clone() }
-    let dup_val: sql.Val = match duplicate.clone() { .Some(a) => sql.text(a.id), .None => sql.null() }
-    let err_val: sql.Val = match error_code.clone() { .Some(e) => sql.text(e), .None => sql.null() }
+    if !write_blob(sha.clone(), data.view_of()) { return error_500() }
+    let auto_val: i64 = if auto_approve { 1i64 } else { 0i64 }
     let inserted: bool = try {
         sql.tx_write(|mut tx: sql.Tx| -> bool {
             let _ = tx.exec(spike_store.q(
-                "INSERT INTO staged_import (id, user_id, upload_id, blob_sha256, byte_size, filename, media_type, sniffed_format, state, error_code, title, authors_json, proposed_json, analysis_json, duplicate_asset_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [
-                    sql.text(staged_id.clone()), sql.text(user.id.clone()), sql.text(upload_id.clone()), sql.text(sha.clone()),
-                    sql.int(data.len().to_i64()), sql.text(up.filename.clone()),
-                    sql.text(if proposal.media_type.len > 0u64 { proposal.media_type.clone() } else { "application/octet-stream".clone() }),
-                    sql.text(proposal.format.clone()), sql.text(state.clone()), err_val.clone(), sql.text(title.clone()),
-                    sql.text(authors_json.clone()), sql.text(proposed_json.clone()), sql.text(analysis_json.clone()), dup_val.clone(),
-                    sql.int(now), sql.int(now),
-                ],
+                "INSERT INTO ingest_stage (id, user_id, upload_id, blob_sha256, byte_size, filename, media_type, sniffed_format, state, error_code, title, authors_json, proposed_json, analysis_json, duplicate_asset_id, auto_approve, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'awaiting_analysis', NULL, '', '[]', '{}', '{}', NULL, ?, ?, ?)",
+                [sql.text(staged_id.clone()), sql.text(user.id.clone()), sql.text(upload_id.clone()), sql.text(sha.clone()), sql.int(data.len().to_i64()), sql.text(up.filename.clone()), sql.text("application/octet-stream".clone()), sql.int(auto_val), sql.int(now), sql.int(now)],
             ))?
             let _ = tx.exec(spike_store.q("UPDATE upload_session SET completed_at = ? WHERE id = ? AND completed_at IS NULL", [sql.int(now), sql.text(upload_id.clone())]))?
             true
         })?
-    } catch {
-        _ => false,
-    }
+    } catch { _ => false }
     if !inserted { return error_500() }
     remove_file_quiet(up.temp_path.clone())
+    let payload_json: str = std.json.encode(IngestAnalyzePayload { staged_import_id: staged_id.clone() })
+    let dedupe: str = "ingest.analyze:${staged_id}"
+    let job_id: str = match job_enqueue(JOB_KIND_INGEST_ANALYZE.clone(), payload_json, dedupe, 3u64, now) {
+        .Some(j) => j.id,
+        .None => "".clone(),
+    }
     let body: CompleteResponse = CompleteResponse {
         staged_import_id: staged_id,
-        state: state,
-        duplicate_asset: duplicate,
-        error_code: error_code,
+        state: "awaiting_analysis".clone(),
+        duplicate_asset: Option.None,
+        error_code: Option.None,
+        job_id: job_id,
     }
     http.Response.json(201u16, body)
 }
@@ -1017,7 +1244,7 @@ pub fn handle_imports_list(req: http.Request) -> http.Response needs { sql.Db, s
     }
     let rows: Vec<StagedRow> = if state.len > 0u64 {
         match (try sql.query_as<StagedRow>(
-            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, COALESCE(json_extract(analysis_json, '$.cover_sha256'), '') AS cover_sha256, COALESCE(json_extract(analysis_json, '$.cover_media_type'), '') AS cover_media_type, created_at AS created_at, updated_at AS updated_at FROM staged_import WHERE user_id = ? AND state = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, COALESCE(json_extract(analysis_json, '$.cover_sha256'), '') AS cover_sha256, COALESCE(json_extract(analysis_json, '$.cover_media_type'), '') AS cover_media_type, auto_approve AS auto_approve, created_at AS created_at, updated_at AS updated_at FROM ingest_stage WHERE user_id = ? AND state = ? ORDER BY created_at DESC, id DESC LIMIT ?",
             [sql.text(user.id.clone()), sql.text(state.clone()), sql.int(limit.to_i64())],
         )) {
             .Ok(v) => v,
@@ -1025,7 +1252,7 @@ pub fn handle_imports_list(req: http.Request) -> http.Response needs { sql.Db, s
         }
     } else {
         match (try sql.query_as<StagedRow>(
-            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, COALESCE(json_extract(analysis_json, '$.cover_sha256'), '') AS cover_sha256, COALESCE(json_extract(analysis_json, '$.cover_media_type'), '') AS cover_media_type, created_at AS created_at, updated_at AS updated_at FROM staged_import WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, COALESCE(json_extract(analysis_json, '$.cover_sha256'), '') AS cover_sha256, COALESCE(json_extract(analysis_json, '$.cover_media_type'), '') AS cover_media_type, auto_approve AS auto_approve, created_at AS created_at, updated_at AS updated_at FROM ingest_stage WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
             [sql.text(user.id.clone()), sql.int(limit.to_i64())],
         )) {
             .Ok(v) => v,
@@ -1112,7 +1339,7 @@ pub fn handle_import_patch(req: http.Request) -> http.Response needs { sql.Db, s
     let now: i64 = now_ms()
     let updated: bool = try {
         sql.exec(
-            "UPDATE staged_import SET title = ?, authors_json = ?, proposed_json = ?, updated_at = ? WHERE id = ? AND user_id = ? AND state = 'needs_review'",
+            "UPDATE ingest_stage SET title = ?, authors_json = ?, proposed_json = ?, updated_at = ? WHERE id = ? AND user_id = ? AND state = 'needs_review'",
             [sql.text(p.title.clone()), sql.text(authors_json), sql.text(proposed_json), sql.int(now), sql.text(id), sql.text(user.id)],
         )?
         true
@@ -1260,7 +1487,7 @@ pub fn handle_import_approve(req: http.Request) -> http.Response needs { sql.Db,
                 ],
             ))?
             let _ = tx.exec(spike_store.q(
-                "UPDATE staged_import SET state = 'approved', work_id = ?, edition_id = ?, copy_id = ?, asset_id = ?, updated_at = ? WHERE id = ? AND user_id = ? AND state = 'needs_review'",
+                "UPDATE ingest_stage SET state = 'approved', work_id = ?, edition_id = ?, copy_id = ?, asset_id = ?, updated_at = ? WHERE id = ? AND user_id = ? AND state = 'needs_review'",
                 [sql.text(work_id.clone()), sql.text(edition_id.clone()), sql.text(copy_id.clone()), sql.text(asset_id.clone()), sql.int(now), sql.text(id.clone()), sql.text(user.id.clone())],
             ))?
             true
@@ -1297,7 +1524,7 @@ pub fn handle_import_reject(req: http.Request) -> http.Response needs { sql.Db, 
     if row.state != "rejected" {
         let now: i64 = now_ms()
         let ok: bool = try {
-            sql.exec("UPDATE staged_import SET state = 'rejected', updated_at = ? WHERE id = ? AND user_id = ?", [sql.int(now), sql.text(id.clone()), sql.text(user.id.clone())])?
+            sql.exec("UPDATE ingest_stage SET state = 'rejected', updated_at = ? WHERE id = ? AND user_id = ?", [sql.int(now), sql.text(id.clone()), sql.text(user.id.clone())])?
             true
         } catch {
             _ => false,

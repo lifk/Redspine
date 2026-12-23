@@ -3,7 +3,7 @@
 import argparse, base64, hashlib, http.client, io, json, os, shutil, subprocess, sys, tempfile, time, zipfile
 import tempfile
 
-def req(port, method, path, body=None, headers=None, timeout=20):
+def req(port, method, path, body=None, headers=None, timeout=20, wait_async=True):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     h = dict(headers or {})
     data = None
@@ -19,6 +19,21 @@ def req(port, method, path, body=None, headers=None, timeout=20):
     text = raw.decode("utf-8", "replace")
     try: js = json.loads(text) if text else None
     except Exception: js = None
+    if wait_async and method == "POST" and path.endswith("/complete") and r.status == 201 and js and js.get("state") == "awaiting_analysis":
+        sid = js.get("staged_import_id", "")
+        deadline = time.time() + 12
+        while sid and time.time() < deadline:
+            st2, _, _, _, det = req(port, "GET", f"/api/v1/imports/{sid}", headers=headers, wait_async=False)
+            if st2 == 200 and det and det.get("state") and det.get("state") != "awaiting_analysis":
+                js["state"] = det["state"]
+                js["error_code"] = det.get("error_code")
+                js["work_id"] = det.get("work_id") or ""
+                if det.get("job_id"):
+                    js["job_id"] = det["job_id"]
+                text = json.dumps(js)
+                raw = text.encode()
+                break
+            time.sleep(0.12)
     return r.status, hd, raw, text, js
 
 def wait_health(port, timeout=15):
@@ -41,14 +56,14 @@ def build_epub(title="Second Book", author="Second Author"):
 COVER_PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAALQAAAEECAIAAAAOEomkAAADPUlEQVR42u3dMU7CcBjG4c+mB2DzDO4mHsWFgxAPYDwIi97ExBnO4OYRHEgaUypQUon0fZ5JTXFof/mA9l+42bwtC4a0VbVebe0IepYvd233k91BZzcv2t7v0E2KdvCvhM+MgTjMDzOj/4L08BYEzoxf4zA/zIxDcZgf4TPjSBzmR/LM2GnsHcSBOBAH4kAciANxUPNZ7HOij6/PwxvcL27tUJMDcSAOEAfiQByIA3EgDsSBOBAH4gBxIA7EgTgQB+JAHIgDcSAOEAfiQByIA3EgDsSBOBAH4kAcIA7EgTgQB+JAHIgDcSAOxAHiQByIA3EgDsSBOKiQ73ib1tP7q73/d54fHk0OPK0gDsSBOBAH4kAcIA7EgTgQB+JAHIiDsp6j/uWihPm52FIYkwNxIA7EgTgQB+JAHIgDcVBOn1fyeWJMDsSBOBAH4kAciANxIA7EAeJAHIgDcSAOynoOtzqaHIgDcSAOEAfiQByIA3EgDsSBOBAH4kAcIA7EgTgQB+JAHIiDcmvCdVu+3J2y2Xq1NTlAHIgDcSAOxIE4EAfiQByIA8SBOBAH4qjLXq8ftWVZz5GTRe8haQs7GmVc5rHimHMZgX00ytBHehy9I7pebU9/AbG/cUgfTWYZZ/yTwD4aZegjNI4JywjsI+gF6VRnKXLOdjTennjzUjlnSH87WmcfxaMP7DaY2VBx4Q1xIA7EgTgQB+JAHIgDcSAOEAeVfOGtu/p1dDHH2R81OfkyEZPjWhdwVOryDqvPywKO0DgmX9UX8oSSMjkm7COqjJSnlUn6SCsj6Ebq9Wr78+iO6mN/45A1xlafe3sijr+5b0Uc+gj94pXED2/ZHeNRLzsyv48n99rKqLvsy4U3EAfiQByIA3EgDsSBOBAH4gBxIA7EQVnPUe5HMjkQB+JAHIgDcSAOEAfiQByIA3EgDsSBOBAH4gBxUNe7TDDnI6TrH69ZNDkQB+JAHIgDceCtrHvRTA7EgTgQB4gDcSAOxIE4EAfiQByIA3FAnXHJ/n5xa3+ZHCAOxIE4EAfiQByIg5rXSbDAz0HgpDjcVkRrZjAiDjOD4TjMDIbjMDMYjsPMYDgOM4N9N5u3pb3AoG8dCbZNvACetgAAAABJRU5ErkJggg==")
 COVER_JPEG = base64.b64decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA4KCw0LCQ4NDA0QDw4RFiQXFhQUFiwgIRokNC43NjMuMjI6QVNGOj1OPjIySGJJTlZYXV5dOEVmbWVabFNbXVn/2wBDAQ8QEBYTFioXFypZOzI7WVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVn/wAARCABUADwDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDDoopa9I80SlopaChKWiikMKWiigY2ilopmQUUUtIoKKKWgYUUUtIYyloopmQUtFFIoKWiigYUUtFIY2iilpmQlLRS0FCUtFFIYUtFFBQ2ilooMQoopaCgopaKQwoopaChlLRRTMgooopDFooooKFooooGf//Z")
 
-def build_epub_with_cover(title="Cover Book", author="Cover Author", cover=None):
+def build_epub_with_cover(title="Cover Book", author="Cover Author", cover=None, body="A book with an embedded cover image."):
     cover = cover if cover is not None else COVER_PNG
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         zi = zipfile.ZipInfo("mimetype"); zi.compress_type = zipfile.ZIP_STORED; z.writestr(zi, "application/epub+zip")
         z.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
         z.writestr("OEBPS/content.opf", f'<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:uuid:33333333-3333-3333-3333-333333333333</dc:identifier><dc:title>{title}</dc:title><dc:creator>{author}</dc:creator><dc:language>en</dc:language></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="cov" href="cover.png" media-type="image/png" properties="cover-image"/></manifest><spine><itemref idref="ch1"/></spine></package>')
-        z.writestr("OEBPS/ch1.xhtml", f'<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>{title}</title></head><body><h1>{title}</h1><p>A book with an embedded cover image.</p></body></html>')
+        z.writestr("OEBPS/ch1.xhtml", f'<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>{title}</title></head><body><h1>{title}</h1><p>{body}</p></body></html>')
         z.writestr("OEBPS/cover.png", cover)
     return buf.getvalue()
 
@@ -74,7 +89,7 @@ def build_pdf_with_cover(jpeg=None):
     out.extend(f"trailer\n<< /Size {len(objs)+1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
     return bytes(out)
 
-def upload_complete(p, data, filename, bearer):
+def upload_complete(p, data, filename, bearer, complete_body=None, wait_async=True):
     sha = hashlib.sha256(data).hexdigest()
     st, _, _, text, up = req(p, "POST", "/api/v1/uploads", {"filename": filename, "byte_size": len(data), "sha256": sha}, headers=bearer)
     if st != 201 or up.get("existing_asset") is not None:
@@ -84,7 +99,8 @@ def upload_complete(p, data, filename, bearer):
     st, _, _, text, _ = req(p, "PUT", f"/api/v1/uploads/{uid}", data, headers=h)
     if st != 200:
         return st, {"error": "chunk failed", "text": text}
-    st, _, _, text, comp = req(p, "POST", f"/api/v1/uploads/{uid}/complete", b"", headers=bearer)
+    body = b"" if complete_body is None else complete_body
+    st, _, _, text, comp = req(p, "POST", f"/api/v1/uploads/{uid}/complete", body, headers=bearer, wait_async=wait_async)
     return st, comp
 
 def main():
@@ -325,6 +341,51 @@ def main():
         check("embedded PDF cover attached to approved work", st == 200 and cp_det.get("cover_image_id") and cp_det.get("cover_url") == f"/api/v1/images/{cp_det.get('cover_image_id')}/cover", str(cp_det)[:240])
         st, hd, raw, _, _ = req(p, "GET", cp_det.get("cover_url", "/missing"), headers=cookie_h)
         check("embedded PDF cover bytes served exactly", st == 200 and hd.get("content-type") == "image/jpeg" and raw == COVER_JPEG, f"status={st} type={hd.get('content-type')} len={len(raw)}")
+
+        # User cover upload replaces an existing cover with raw image bytes.
+        old_cover_id = ce_det.get("cover_image_id", "")
+        st, _, _, text, upl = req(p, "POST", f"/api/v1/works/{ce_work}/cover/upload", COVER_JPEG, headers={**web, "Content-Type": "image/jpeg"})
+        check("cover upload replaces cover with uploaded JPEG", st == 200 and (upl or {}).get("cover_image_id") and upl.get("cover_image_id") != old_cover_id and upl.get("cover_url") == f"/api/v1/images/{upl.get('cover_image_id')}/cover", f"status={st} {text[:200]}")
+        st, hd, raw, _, _ = req(p, "GET", upl.get("cover_url", "/missing"), headers=cookie_h)
+        check("uploaded cover bytes served exactly", st == 200 and hd.get("content-type") == "image/jpeg" and raw == COVER_JPEG, f"status={st} type={hd.get('content-type')} len={len(raw)}")
+        st, _, _, text, badu = req(p, "POST", f"/api/v1/works/{ce_work}/cover/upload", b"not an image", headers={**web, "Content-Type": "image/png"})
+        check("cover upload rejects non-image bytes 422", st == 422 and (badu or {}).get("code") == "cover_invalid_image", f"status={st} {text[:160]}")
+        no_csrf = {"Cookie": cookie}
+        st, _, _, _, _ = req(p, "POST", f"/api/v1/works/{ce_work}/cover/upload", COVER_PNG, headers={**no_csrf, "Content-Type": "image/png"})
+        check("cover upload without CSRF -> 403", st == 403, f"status={st}")
+        st, _, _, _, _ = req(p, "POST", "/api/v1/works/missing-cover-work/cover/upload", COVER_PNG, headers={**web, "Content-Type": "image/png"})
+        check("cover upload unknown work -> 404", st == 404, f"status={st}")
+
+        # Background ingest pipeline: async complete -> queued job -> auto-approve complete EPUB.
+        auto_epub = build_epub_with_cover("Auto Approved", "Auto Author", body="A complete EPUB eligible for auto-approve.")
+        st, comp = upload_complete(p, auto_epub, "auto_approved.epub", bearer, complete_body={"auto_approve": True}, wait_async=False)
+        auto_sid = (comp or {}).get("staged_import_id", "")
+        auto_job_id = (comp or {}).get("job_id", "")
+        check("complete returns awaiting_analysis with ingest job id", st == 201 and (comp or {}).get("state") == "awaiting_analysis" and (comp or {}).get("job_id") and auto_sid, str(comp)[:220])
+        st, _, _, _, adet = req(p, "GET", f"/api/v1/imports/{auto_sid}", headers=cookie_h)
+        check("import detail exposes analysis job state while awaiting", st == 200 and adet.get("state") in ("awaiting_analysis", "needs_review", "approved") and adet.get("job_id") == auto_job_id and adet.get("job_state") in ("queued", "running", "waiting_retry", "succeeded"), str(adet)[:260])
+        st, _, _, text, runres = req(p, "POST", "/api/v1/jobs/run", b"", headers=web)
+        check("jobs/run processes durable ingest queue (200)", st == 200 and isinstance(runres.get("processed"), int), f"status={st} {text[:160]}")
+        auto_final = None
+        for _ in range(80):
+            st, _, _, _, adet = req(p, "GET", f"/api/v1/imports/{auto_sid}", headers=cookie_h)
+            if adet.get("state") != "awaiting_analysis":
+                auto_final = adet; break
+            time.sleep(0.15)
+        check("background ingest auto-approves complete EPUB with embedded metadata", auto_final is not None and auto_final.get("state") == "approved" and auto_final.get("work_id") and auto_final.get("job_state") == "succeeded", str(auto_final)[:320])
+        auto_work = (auto_final or {}).get("work_id", "")
+        st, _, _, _, awd = req(p, "GET", f"/api/v1/works/{auto_work}", headers=cookie_h)
+        check("auto-approved work visible with title/author/embedded cover", st == 200 and awd.get("title") == "Auto Approved" and awd.get("authors") == ["Auto Author"] and awd.get("cover_url") and awd.get("cover_image_id"), str(awd)[:260])
+        st, hd, raw, _, _ = req(p, "GET", awd.get("cover_url", "/missing"), headers=cookie_h)
+        check("auto-approved embedded cover bytes served", st == 200 and hd.get("content-type") == "image/png" and raw == COVER_PNG, f"status={st} len={len(raw)}")
+        st, _, _, _, jobs_resp = req(p, "GET", "/api/v1/jobs?state=succeeded&limit=20", headers=cookie_h)
+        ingest_jobs = [j for j in (jobs_resp or {}).get("items", []) if j.get("kind") == "ingest.analyze"]
+        check("jobs API lists succeeded ingest.analyze job", st == 200 and any(j.get("id") == auto_job_id for j in ingest_jobs), str(jobs_resp)[:260])
+
+        # Same title+author with different bytes must not auto-approve again (conservative duplicate guard).
+        dup_epub = build_epub_with_cover("Auto Approved", "Auto Author", body="Same title and author but different file bytes.")
+        st, comp2 = upload_complete(p, dup_epub, "auto_duplicate_title.epub", bearer, complete_body={"auto_approve": True}, wait_async=True)
+        check("auto-approve skips duplicate title/author and lands in needs_review", st == 201 and (comp2 or {}).get("state") == "needs_review", str(comp2)[:220])
 
         check("server log has no secrets", "redspine-pass-123" not in log and tok not in log)
     finally:

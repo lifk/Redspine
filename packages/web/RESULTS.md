@@ -679,3 +679,20 @@ sources and evidence changed.
 - **Real browser smoke:** after fixture provider enrich the smoke removes the work cover (preview disappears), replaces it from `fixture://dune-cover` (preview returns, screenshot `evidence/real-work-cover-replaced.png`), removes again, fetches from providers, and verifies the cover returns before Library/Dashboard cover checks; `WEB REAL SMOKE OK`.
 - **Artifact:** `web/surface.wasm` **1,396,037 B**, SHA-256 `9c928ca854748011c6dd07dee691d512f64391283cf97a0b0b9de56e5af09ec6`.
 - **Limits:** cover URL must be allowlisted (or fixture mode); no local file picker binary upload, cropping/resize variants, or undo history; cover panel sits below reading progress on work detail so it is scrolled into view.
+
+## Extension — background ingest job state and auto-approve toggle (2026-12-23)
+
+- **Upload flow:** upload panel has **Auto-approve: off/on**; when on the upload request carries `{"auto_approve":true}` in the complete body. `host.js` sends the JSON body and, if completion returns `awaiting_analysis`, polls `GET /api/v1/imports/{id}` for up to ~20 s until the state leaves `awaiting_analysis`, then delivers the terminal result to wasm. Notices cover `Uploaded — analysis queued` and `Uploaded — auto-approved`.
+- **Import job display:** `ImportDetail` parses `job_id/job_state/job_error/job_progress`; import list rows and import detail show `Analysis job: <state> · <progress>%` (plus error/id where present), and `awaiting_analysis` gets a queued-analysis explanation instead of a generic read-only note.
+- **Model/tests:** `Model.auto_approve_uploads`, `Msg.ToggleAutoApprove`, `Model.toggle_auto_approve`, `CompleteResult.job_id`; VM test covers toggling and request body, awaiting_analysis response + follow-up detail/list requests, job field parsing and auto-approved notice (**32/32** VM tests).
+- **Real browser smoke:** toggles auto-approve off→on→off, uploads `mini.epub`, waits for `Analysis job: succeeded` on import detail, and verifies `ingest.analyze` appears on the Jobs screen; `WEB REAL SMOKE OK`.
+- **Artifact:** `web/surface.wasm` **1,405,464 B**, SHA-256 `1e9994fbb139fc71de5bdbcc59205e65463afbd3fda588844d1142919c1d2245`.
+- **Limits:** bounded polling (~20 s) then manual Refresh; no push progress stream; auto-approve toggle is per-upload (not persisted); no bulk import actions.
+
+## Extension — local cover image upload (2026-12-23)
+
+- **Top-bar cover picker:** `index.html` adds a **Cover image** file input (`#cover-file`, PNG/JPEG/WebP) with `#cover-file-name` label; `host.js` syncs the label and handles the new `COVER_UPLOAD` bridge method by POSTing the selected file bytes (max 2 MB) to the request path with CSRF header and file Content-Type, then delivering the response to wasm.
+- **Work detail Cover panel:** new **Upload cover file** button calling `Model.upload_work_cover_file` (`COVER_UPLOAD`, `Await.WorkCoverUpload`); success shows `Cover uploaded` and refreshes the preview from the returned `WorkDetail`; errors appear inline.
+- **Tests:** VM cover management test extended with upload request fields, success notice/detail refresh and invalid-image error (**32/32** total VM tests). Real-browser smoke picks a 1×1 PNG via `#cover-file`, uploads it, waits for `Cover uploaded`, verifies the preview image src changes to the new stored cover and saves `evidence/real-work-cover-uploaded.png`; `WEB REAL SMOKE OK`.
+- **Artifact:** `web/surface.wasm` **1,406,659 B**, SHA-256 `4163df92174e8186f074b3448b2331ca57fb13348cb8269cf7614905c52164ce`.
+- **Limits:** no client-side resize/crop or size variants; separate top-bar picker instead of a native picker from the panel button; old image rows/blobs remain after replacement.

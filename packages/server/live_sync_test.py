@@ -149,8 +149,13 @@ def main():
         check("upload EPUB bytes", st == 200, f"status={st}")
         st, _, _, _, comp = req(port, "POST", f"/api/v1/uploads/{uid}/complete", b"", headers=web)
         sid = comp.get("staged_import_id", "") if isinstance(comp, dict) else ""
-        st2, _, _, _, det = req(port, "GET", f"/api/v1/imports/{sid}", headers={"Cookie": cookie})
-        check("upload EPUB analyzed (needs_review, 704 units)", st == 201 and comp.get("state") == "needs_review" and st2 == 200 and det.get("title") == "The Quiet River" and det.get("coord_total") == 704, f"{comp} {det}")
+        det = None
+        for _ in range(80):
+            st2, _, _, _, det = req(port, "GET", f"/api/v1/imports/{sid}", headers={"Cookie": cookie})
+            if st2 == 200 and det and det.get("state") != "awaiting_analysis":
+                break
+            time.sleep(0.1)
+        check("upload EPUB analyzed (needs_review, 704 units)", st == 201 and comp.get("state") == "awaiting_analysis" and det.get("state") == "needs_review" and st2 == 200 and det.get("title") == "The Quiet River" and det.get("coord_total") == 704, f"{comp} {det}")
         st, _, _, _, pat = req(port, "PATCH", f"/api/v1/imports/{sid}", {"authors": ["Ursula K. Le Guin"]}, headers=web)
         check("patch import author", st == 200 and pat.get("authors") == ["Ursula K. Le Guin"], f"status={st}")
         st, _, _, _, appr = req(port, "POST", f"/api/v1/imports/{sid}/approve", {"mode": "new"}, headers=web)

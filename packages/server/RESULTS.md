@@ -314,3 +314,24 @@ python3 packages/server/live_sync_test.py --binary <tmp>/redspine-server --port 
 - **Bounded cover retry/backoff:** `cover.fetch` durable jobs store `{work_id,url}` payload, max_attempts 3, dedupe key `cover.fetch:<work_id>`. Transient failures (network/timeout/HTTP 408/429/5xx) re-queue with `waiting_retry⟧ + `run_after = now + 1000*attempts^2` ms (1 s then 4 s), final attempt fails; invalid URLs/working covers finish deterministically.
 - **Verification:** server tests **16/16** (new cover management + backoff test asserts provider fetch, 886-byte PNG, remove, forced replace, allowlist 422, CSRF 403, 1 s/4 s retry delays, 3-attempt failure cap, and successful `cover.fetch` job); `live_ingest_test.py` **70/70** (EPUB cover PNG 886 B and PDF DCTDecode JPEG 741 B extracted, attached on approval, served byte-exact); offline gate **PASS=17 FAIL=0**.
 - **Limits:** only first-page/first-four-page JPEG PDF images; no Flate/JPX image conversion, no embedded cover from existing works retroactively, no user binary upload/resizing, no cover fetch cancellation beyond job cancel.
+
+---
+
+## Background ingest analysis and conservative EPUB auto-approve (2026-12-23)
+
+- **Migration 11** (`ingest_stage`): new staged-import table with `auto_approve` and `state` including `awaiting_analysis`; existing `staged_import` rows copied into `ingest_stage`, and upload/import APIs now read/write `ingest_stage`.
+- **Async complete:** `POST /api/v1/uploads/{id}/complete` buffers JSON body (`{"auto_approve":true|false}`, default from `REDSPINE_INGEST_AUTO_APPROVE`), creates an `awaiting_analysis` stage and enqueues a durable `ingest.analyze` job (max 3 attempts, dedupe key per stage) returning `{staged_import_id,state:"awaiting_analysis",job_id,...}`. `main.blood` runs `BackgroundJobsTicker` every 500 ms with up to 4 jobs/tick via `job_run_all`, so queued analysis completes without client calls to `/jobs/run`.
+- **Analysis job (`jobs.blood`):** `ingest.analyze` decodes `IngestAnalyzePayload{staged_import_id}` and calls `ingest_process_staged`; missing stage/blob return errors for exponential retry, invalid EPUB/PDF/format failures mark the stage `failed` with the job succeeding and reporting the stage state, and successful analysis yields `needs_review` or auto-`approved`.
+- **Auto-approve rules:** only when requested/env-enabled, EPUB format with embeddable complete metadata (non-empty title and authors), and no active work with the same normalized title + author set; otherwise the import stays `needs_review`. Auto-approval reuses the normal approval path (work/edition/copy/asset, embedded cover attach, catalog log).
+- **Import job fields:** import detail and list include `job_id/job_state/job_error/job_progress` from the latest ingest job for the stage.
+- **Verification:** `blood check` OK; `BLOOD_NO_VERDICT_CACHE=1 blood test packages/server` → **17/17** (new test covers `ingest.analyze` retry backoff 1→2→3 attempts, `run_after` gating, cancel, retry); `live_ingest_test.py` → **78/78** (async complete awaiting_analysis + job id, import detail job state, `/jobs/run`, background ticker auto-approve with embedded PNG cover 886 B served byte-exact, jobs API lists succeeded ingest.analyze, duplicate title/author despite different bytes stays needs_review); offline gate **PASS=17 FAIL=0**.
+- **Limits:** single in-process ticker (no cross-process job leasing); conservative auto-approve (PDFs and missing/conflicting metadata stay for review); Web client polls import state for a bounded window rather than receiving push progress.
+
+---
+
+## Local cover image upload (2026-12-23)
+
+- **Route:** `POST /api/v1/works/{id}/cover/upload` (write auth + CSRF) reads raw image bytes from the buffered request body; server-wide `max_body` raised from 1 MiB to 4 MiB so the 2 MB handler cap can be reached, while JSON handlers keep their own 32 KiB/4 KiB caps. Empty body → 422 `validation_failed`; > 2 MB → 413; non PNG/JPEG/WebP magic → 422 `cover_invalid_image`; unknown work → 404.
+- **Storage:** reuses `cover_store_bytes` with source `upload`, forced replace (`replace=true`), content-addressed blob under `covers/`, image row, work cover id + revision bump and catalog upsert log.
+- **Verification:** `blood test packages/server` → **17/17** (cover test asserts no-CSRF 403, PNG upload 200 + served 886 B PNG, invalid bytes 422, empty body 422); `live_ingest_test.py` → **83/83** (JPEG upload replaces existing embedded PNG cover id, served JPEG byte-exact, invalid bytes 422, CSRF 403, unknown work 404); `live_sync_test.py` updated to await background ingest analysis → **63/63**; offline gate **PASS=17 FAIL=0**.
+- **Limits:** no resize/variants/crop; JPEG/WebP dimensions not parsed; old image rows/blobs retained.

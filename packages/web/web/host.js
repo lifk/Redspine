@@ -1129,16 +1129,72 @@ export async function start(opts = {}) {
         }
         offset = next
       }
+      const completeBody = typeof req?.body === 'string' ? req.body : ''
+      const completeHeaders = { ...csrfHeaders, Accept: 'application/json' }
+      if (completeBody) completeHeaders['Content-Type'] = 'application/json'
       res = await fetch(uploadPath + '/complete', {
         method: 'POST',
         credentials: 'same-origin',
         cache: 'no-store',
-        headers: { ...csrfHeaders, Accept: 'application/json' },
+        headers: completeHeaders,
+        body: completeBody || undefined,
       })
       text = await res.text()
+      if (res.ok) {
+        let complete = null
+        try { complete = JSON.parse(text) } catch {}
+        if (complete && complete.state === 'awaiting_analysis' && complete.staged_import_id) {
+          const importPath = '/api/v1/imports/' + encodeURIComponent(complete.staged_import_id)
+          for (let attempt = 0; attempt < 80; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 250))
+            try {
+              const poll = await fetch(importPath, {
+                method: 'GET',
+                credentials: 'same-origin',
+                cache: 'no-store',
+                headers: { Accept: 'application/json' },
+              })
+              if (!poll.ok) continue
+              const detail = await poll.json()
+              if (detail && detail.state && detail.state !== 'awaiting_analysis') {
+                complete.state = detail.state
+                complete.error_code = detail.error_code || null
+                complete.work_id = detail.work_id || ''
+                if (detail.job_id && !complete.job_id) complete.job_id = detail.job_id
+                text = JSON.stringify(complete)
+                break
+              }
+            } catch {}
+          }
+        }
+      }
       deliverApi(id, res.status, text)
     } catch (err) {
       deliverApi(id, 0, uploadProblem('network_error', 'Upload failed: ' + (err?.message || String(err))))
+    }
+  }
+
+  // Cover upload bridge: Blood queues COVER_UPLOAD; the host sends the selected #cover-file
+  // image bytes to /api/v1/works/{id}/cover/upload with CSRF and delivers the JSON WorkDetail.
+  async function runCoverUpload(id, req) {
+    const input = el('cover-file')
+    const file = input?.files?.[0] ?? null
+    if (!file) { deliverApi(id, 0, uploadProblem('no_file', 'Choose a cover image first')); return }
+    if (!file.size) { deliverApi(id, 0, uploadProblem('empty_file', 'The selected cover image is empty')); return }
+    if (file.size > 2000000) { deliverApi(id, 0, uploadProblem('too_large', 'Cover image is larger than 2 MB')); return }
+    const headers = { Accept: 'application/json', 'Content-Type': file.type || 'application/octet-stream' }
+    if (typeof req?.csrf === 'string' && req.csrf) headers['X-CSRF-Token'] = req.csrf
+    try {
+      const res = await fetch(String(req.path || ''), {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers,
+        body: file,
+      })
+      deliverApi(id, res.status, await res.text())
+    } catch (err) {
+      deliverApi(id, 0, uploadProblem('network_error', 'Cover upload failed: ' + (err?.message || String(err))))
     }
   }
 
@@ -1164,6 +1220,7 @@ export async function start(opts = {}) {
     }
     apiInFlight = true
     if (method === 'UPLOAD') { runUpload(id, req); return }
+    if (method === 'COVER_UPLOAD') { runCoverUpload(id, req); return }
     const headers = { Accept: 'application/json' }
     const csrf = typeof req?.csrf === 'string' ? req.csrf : ''
     if (csrf) headers['X-CSRF-Token'] = csrf
@@ -1324,6 +1381,17 @@ export async function start(opts = {}) {
       }
       listen(uploadFileInput, 'change', syncUploadFileLabel)
       syncUploadFileLabel()
+    }
+    const coverFileInput = el('cover-file')
+    if (coverFileInput) {
+      const syncCoverFileLabel = () => {
+        const node = el('cover-file-name')
+        if (!node) return
+        const selected = coverFileInput.files && coverFileInput.files[0]
+        node.textContent = selected ? `${selected.name} (${selected.size} bytes)` : 'No cover selected'
+      }
+      listen(coverFileInput, 'change', syncCoverFileLabel)
+      syncCoverFileLabel()
     }
     setText('status', `Blood / Wasm / ${kind}`)
     setText('renderer', kind === 'WebGPU' ? 'WebGPU uses the shared WGSL shader' : 'Canvas 2D draws the shapes here')

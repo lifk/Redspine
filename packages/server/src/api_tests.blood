@@ -49,7 +49,7 @@ priv fn job_or_default(move o: Option<JobView>) -> JobView {
 test "HTTP flow: setup, login/me, cookie/CSRF, works FTS5, errors and logout" {
     provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
         let applied: u64 = prepare_database()?
-        assert applied == 10u64
+        assert applied == 11u64
         provide { ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
             let srv: http.TestServer = http.TestServer.new()?
             let health: http.TestRes = srv.get("/healthz")
@@ -388,7 +388,7 @@ test "static admin serves fallback page and safe web bundle assets with CSP" {
 test "metadata cache, claims, locks, enrichment and durable job queue" {
     let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("REDSPINE_METADATA_FIXTURE", "1")])?
     provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Fixed(env_map), SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
-        assert prepare_database()? == 10u64
+        assert prepare_database()? == 11u64
         provide { ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
             let srv: http.TestServer = http.TestServer.new()?
             let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
@@ -576,7 +576,7 @@ test "metadata cache, claims, locks, enrichment and durable job queue" {
 test "cover management replace/delete and cover.fetch retry backoff" {
     let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("REDSPINE_METADATA_FIXTURE", "1")])?
     provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Fixed(env_map), SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
-        assert prepare_database()? == 10u64
+        assert prepare_database()? == 11u64
         provide { ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
             let srv: http.TestServer = http.TestServer.new()?
             let _ = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
@@ -620,6 +620,21 @@ test "cover management replace/delete and cover.fetch retry backoff" {
             let d2: WorkDetail = removed.json<WorkDetail>()?
             assert d2.cover_image_id == "" && d2.cover_url == ""
             assert d2.revision > d1.revision
+
+            let png_bytes: Vec<u8> = try { std.enc.base64_decode_vec(FIXTURE_COVER_B64, .Standard)? } catch { _ => { assert false; Vec.new<u8>() } }
+            assert png_bytes.len() == 886u64
+            let upload_no_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/cover/upload").header("Cookie", cookie.clone()).header("Content-Type", "image/png").body_bytes(png_bytes))
+            assert upload_no_csrf.status == 403u16
+            let uploaded: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/cover/upload").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "image/png").body_bytes(png_bytes))
+            assert uploaded.status == 200u16
+            let dup: WorkDetail = uploaded.json<WorkDetail>()?
+            assert dup.cover_image_id.len() == 36u64 && dup.cover_url == "/api/v1/images/${dup.cover_image_id}/cover"
+            let upload_img: http.TestRes = srv.call(http.TestReq.get(dup.cover_url.clone()).header("Cookie", cookie.clone()))
+            assert upload_img.status == 200u16 && upload_img.body.len() == 886u64 && header_clone(upload_img, "Content-Type") == "image/png"
+            let bad_upload: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/cover/upload").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "image/png").body_bytes(std.bytes.of_str("not an image")))
+            assert bad_upload.status == 422u16 && bad_upload.json<Problem>()?.code == "cover_invalid_image"
+            let empty_upload: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/cover/upload").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "image/png"))
+            assert empty_upload.status == 422u16
 
             let replaced: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/cover").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"url\":\"fixture://dune-cover\"}"))
             assert replaced.status == 200u16
@@ -668,6 +683,43 @@ test "cover management replace/delete and cover.fetch retry backoff" {
     }
 }
 
+test "background ingest jobs retry with backoff and support cancel/retry controls" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 11u64
+        provide { ServerEnvLive(18080u16, false, "/missing".clone(), "/blobs".clone()), redspine_egress.TlsNative, std.mem.Arena } {
+        let now: i64 = now_ms()
+        let payload: str = "{\"staged_import_id\":\"missing-stage-id\"}"
+        let job_opt: Option<JobView> = job_enqueue("ingest.analyze".clone(), payload, "ingest.analyze:test".clone(), 3u64, now)
+        let job: JobView = match job_opt { .Some(j) => j, .None => { assert false; return } }
+        assert job.kind == "ingest.analyze" && job.state == "queued" && job.max_attempts == 3u64
+        let r1: JobView = job_or_default(job_run_id(job.id.clone(), now))
+        assert r1.state == "waiting_retry" && r1.attempts == 1u64
+        assert r1.error.contains("ingest staged import not found")
+        assert r1.run_after > now
+        let early: Vec<JobView> = job_run_all(10u64, now + 1i64)
+        assert early.len() == 0u64
+        let r2: Vec<JobView> = job_run_all(10u64, r1.run_after)
+        assert r2.len() == 1u64 && r2[0].state == "waiting_retry" && r2[0].attempts == 2u64
+        assert r2[0].run_after > r1.run_after
+        let r3: Vec<JobView> = job_run_all(10u64, r2[0].run_after)
+        assert r3.len() == 1u64 && r3[0].state == "failed" && r3[0].attempts == 3u64
+        let none: Vec<JobView> = job_run_all(10u64, r3[0].run_after + 1000i64)
+        assert none.len() == 0u64
+
+        let job2_opt: Option<JobView> = job_enqueue("ingest.analyze".clone(), payload.clone(), "ingest.analyze:test2".clone(), 3u64, now)
+        let job2: JobView = match job2_opt { .Some(j) => j, .None => { assert false; return } }
+        let canceled: JobView = job_or_default(job_cancel(job2.id.clone(), now))
+        assert canceled.state == "canceled"
+        let retried: JobView = job_or_default(job_retry(job2.id.clone(), now))
+        assert retried.state == "queued" && retried.attempts == 0u64
+        let r4: JobView = job_or_default(job_run_id(job2.id.clone(), now))
+        assert r4.state == "waiting_retry" && r4.attempts == 1u64
+        let canceled2: JobView = job_or_default(job_cancel(job2.id.clone(), now))
+        assert canceled2.state == "canceled"
+        }
+    }
+}
+
 test "file-backed DB persists setup, session cookie, works, FTS5 and device token across reopen" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live, SodiumSys } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("redspine-server")?
@@ -681,7 +733,7 @@ test "file-backed DB persists setup, session cookie, works, FTS5 and device toke
         let device_token: str = ""
 
         provide { sql.sqlite.Open(db_path.clone(), readers: 2u64, busy_ms: 5000u64) } {
-            assert prepare_database()? == 10u64
+            assert prepare_database()? == 11u64
             let p: spike_store.StorePragmas = spike_store.read_pragmas()?
             assert p.journal_mode == "wal"
             assert p.synchronous == 2i64

@@ -237,7 +237,7 @@ def type_label(m, label, text, direction=1):
     m.type_into(f"input[aria-label='{label}']", text)
 
 
-def set_file(m, name, data, mime="application/epub+zip"):
+def set_file(m, name, data, mime="application/epub+zip", input_id="upload-file", label_id="upload-file-name"):
     b64 = base64.b64encode(data).decode()
     js = """const bin = atob(arguments[0]);
 const bytes = new Uint8Array(bin.length);
@@ -245,13 +245,17 @@ for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
 const f = new File([bytes], arguments[1], {type: arguments[2]});
 const dt = new DataTransfer();
 dt.items.add(f);
-const inp = document.getElementById('upload-file');
+const inp = document.getElementById(arguments[3]);
 inp.files = dt.files;
 inp.dispatchEvent(new Event('change', {bubbles: true}));
-return document.getElementById('upload-file-name').textContent;"""
-    label = exec_js(m, js, [b64, name, mime])
+return document.getElementById(arguments[4]).textContent;"""
+    label = exec_js(m, js, [b64, name, mime, input_id, label_id])
     assert name in label, label
     return label
+
+
+# Tiny valid 1x1 PNG used to prove local cover upload replaces the provider cover.
+UPLOAD_COVER_PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
 
 
 def make_epub(title, body, ident):
@@ -462,14 +466,22 @@ def main():
         label = set_file(m, "mini.epub", fixture.read_bytes(), "application/epub+zip")
         assert "mini.epub" in label and "3076" in label, label
         log.append(f"file picker selected {label!r} on Imports screen")
+        assert ws.control(st, "button:Auto-approve: off") is not None, st["controls"]
+        m.click("button[aria-label='Auto-approve: off']")
+        st = ws.wait_for(m, lambda s: ws.control(s, "button:Auto-approve: on") is not None, "auto-approve toggled on")
+        m.click("button[aria-label='Auto-approve: on']")
+        st = ws.wait_for(m, lambda s: ws.control(s, "button:Auto-approve: off") is not None, "auto-approve toggled off")
+        log.append("imports screen auto-approve toggle off -> on -> off")
         m.shot(str(EVIDENCE / "real-imports-empty.png"))
         click_label(m, "Upload file", direction=-1)
         st = ws.wait_for(m, lambda s: "The Quiet River" in s["screenText"]
                          and "needs_review" in s["screenText"]
                          and "Uploaded — needs review" in s["screenText"], "mini.epub staged", timeout=30.0)
+        st = wait_text(m, "Analysis job: succeeded", direction=1, timeout=15.0)
+        log.append("import detail shows background ingest job state: succeeded")
         wait_control(m, "Title", direction=1)
         st = m.state()
-        assert any(c == "input:Title=The Quiet River" for c in st["controls"]), st["controls"]
+        assert any(c == "input:Title=The Quiet River" for c in st["controls"]), (st["controls"], st["screenText"])
         assert any(c == "input:Authors=" for c in st["controls"]), st["controls"]
         assert "epub" in st["screenText"] and "704 units" in st["screenText"], st["screenText"]
         assert "mini.epub" in st["screenText"], st["screenText"]
@@ -482,6 +494,8 @@ def main():
         click_label(m, "Save import", direction=1)
         st = wait_text(m, "Saved import metadata", direction=1, timeout=25.0)
         assert "Ursula K. Le Guin" in st["screenText"], st["screenText"]
+        wait_control(m, "Title", direction=1)
+        st = m.state()
         assert ws.control(st, "input:Title") is not None, st["controls"]
         log.append("import authors saved via PATCH (Saved import metadata shown)")
         click_label(m, "Approve as new work", direction=1)
@@ -566,13 +580,31 @@ def main():
             wait_no_cover_image(m, "cover removed again before provider fetch")
             click_label(m, "Fetch cover from providers", direction=-1)
             wait_text(m, "Cover updated", direction=-1, timeout=20.0)
-            wait_cover_image(m, "work detail cover after provider fetch")
-            log.append(f"work detail cover management: remove cleared preview, URL replace and provider fetch restored cover ({covers_wd[-1]['src']!r})")
+            covers_provider = wait_cover_image(m, "work detail cover after provider fetch")
+            before_upload_src = covers_provider[-1]["src"]
+            label = set_file(m, "uploaded-cover.png", UPLOAD_COVER_PNG, "image/png", "cover-file", "cover-file-name")
+            assert "68" in label, label
+            click_label(m, "Upload cover file", direction=-1)
+            wait_text(m, "Cover uploaded", direction=-1, timeout=20.0)
+            up_src = ""
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                for c in cover_images(m):
+                    if c["src"].startswith("/api/v1/images/") and c["src"].endswith("/cover") and c["complete"] and c["w"] > 0 and c["src"] != before_upload_src:
+                        up_src = c["src"]
+                if up_src:
+                    break
+                time.sleep(0.15)
+            assert up_src, f"uploaded cover preview did not change from {before_upload_src}; covers={cover_images(m)}"
+            m.shot(str(EVIDENCE / "real-work-cover-uploaded.png"))
+            log.append(f"work detail cover management: remove cleared preview, URL replace, provider fetch ({before_upload_src!r}) and local PNG upload ({up_src!r})")
             click_label(m, "Jobs", direction=-1)
             st = ws.wait_for(m, lambda s: "Background jobs" in s["screenText"]
                              and "metadata.enrich" in s["screenText"]
                              and "succeeded" in s["screenText"]
                              and "Loading jobs" not in s["screenText"], "jobs screen with enrichment job", timeout=25.0)
+            st = wait_text(m, "ingest.analyze", direction=1, timeout=15.0)
+            log.append("jobs screen shows background ingest.analyze jobs")
             m.shot(str(EVIDENCE / "real-jobs.png"))
             log.append(f"metadata panel locked/unlocked field, fixture re-enrich added provider:fixture claims and Jobs screen showed succeeded metadata.enrich: {[x for x in st['screenText'].split(' | ') if 'metadata.enrich' in x][:1]!r}")
             m.click("button[aria-label='Library']")
@@ -606,7 +638,11 @@ def main():
         else:
             # 10. Metadata lookup in Catalog Add book; candidate click fills Title/Authors.
             m.click("button[aria-label='Library']")
-            ws.wait_for(m, lambda s: "Search catalog" in s["screenText"] and "Loading catalog" not in s["screenText"], "catalog ready for lookup")
+            st = ws.wait_for(m, lambda s: "Search catalog" in s["screenText"] and "Loading catalog" not in s["screenText"], "catalog ready for lookup")
+            if ws.control(st, "input:Lookup title") is None:
+                click_label(m, "Add a book", direction=1)
+                wait_control(m, "Lookup title", direction=1)
+            bring_control(m, "Lookup title", direction=1)
             type_label(m, "Lookup title", "The Quiet River", direction=1)
             click_label(m, "Lookup metadata", direction=1)
             wait_control(m, "Use result 1", direction=1, timeout=35.0)
@@ -775,9 +811,9 @@ return 'installed';""")
         logins = con.execute("SELECT COUNT(*) FROM web_session").fetchone()[0]
         quiet_authors = [r[0] for r in con.execute("SELECT c.name FROM works w JOIN contributions con ON con.work_id = w.id JOIN contributors c ON c.id = con.contributor_id WHERE w.title = 'The Quiet River' ORDER BY con.position").fetchall()]
         assets = con.execute("SELECT a.original_filename, a.coord_total, a.format, a.state FROM assets a JOIN copies cp ON cp.id = a.copy_id JOIN editions e ON e.id = cp.edition_id JOIN works w ON w.id = e.work_id WHERE w.title = 'The Quiet River' ORDER BY a.created_at, a.id").fetchall()
-        import_states = [r[0] for r in con.execute("SELECT state FROM staged_import ORDER BY created_at, id").fetchall()]
-        quiet_import_work = con.execute("SELECT work_id FROM staged_import WHERE filename = 'second.epub' LIMIT 1").fetchone()
-        rejected_import = con.execute("SELECT work_id, asset_id FROM staged_import WHERE filename = 'third.epub' LIMIT 1").fetchone()
+        import_states = [r[0] for r in con.execute("SELECT state FROM ingest_stage ORDER BY created_at, id").fetchall()]
+        quiet_import_work = con.execute("SELECT work_id FROM ingest_stage WHERE filename = 'second.epub' LIMIT 1").fetchone()
+        rejected_import = con.execute("SELECT work_id, asset_id FROM ingest_stage WHERE filename = 'third.epub' LIMIT 1").fetchone()
         con.close()
         titles = [r[0] for r in works]
         assert titles == ["The Left Hand of Darkness", "The Quiet River"], titles

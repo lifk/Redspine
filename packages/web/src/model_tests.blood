@@ -1218,6 +1218,23 @@ test "web work detail cover management replaces, fetches and removes covers" {
     assert !model.cover_action_busy
     assert model.cover_error.contains("temporarily unavailable")
 
+    model.upload_work_cover_file()
+    let ureq = unwrap_req(move model.outbox.take())
+    assert ureq.method == "COVER_UPLOAD"
+    assert ureq.path == "/api/v1/works/w1/cover/upload"
+    assert ureq.csrf == "csrf-cv"
+    assert ureq.body == ""
+    assert ureq.kind == redspine_web.model.Await.WorkCoverUpload
+    model.on_response(200u32, "{\"id\":\"w1\",\"title\":\"Dune\",\"authors\":[\"Frank Herbert\"],\"revision\":3,\"cover_image_id\":\"img-2\",\"cover_url\":\"/api/v1/images/img-2/cover\",\"editions\":[]}")
+    assert !model.cover_action_busy
+    assert model.cover_notice == "Cover uploaded"
+    assert model.cover_error == ""
+    model.upload_work_cover_file()
+    let _ = unwrap_req(move model.outbox.take())
+    model.on_response(422u32, "{\"code\":\"cover_invalid_image\",\"detail\":\"cover must be a PNG, JPEG or WebP image up to 2 MB\"}")
+    assert !model.cover_action_busy
+    assert model.cover_error.contains("PNG, JPEG or WebP")
+    model.cover_error = ""
     model.remove_work_cover()
     let dreq = unwrap_req(move model.outbox.take())
     assert dreq.method == "DELETE"
@@ -1233,4 +1250,34 @@ test "web work detail cover management replaces, fetches and removes covers" {
     let _ = unwrap_req(move model.outbox.take())
     model.on_response(401u32, "{\"code\":\"unauthenticated\"}")
     assert model.screen == redspine_web.model.Screen.Login
+}
+test "web background ingest UI state, auto-approve toggle and import job fields" {
+    let model = redspine_web.model.Model { screen: redspine_web.model.Screen.Imports, csrf: "csrf-bg" }
+    assert !model.auto_approve_uploads
+    model.toggle_auto_approve()
+    assert model.auto_approve_uploads
+    model.submit_upload()
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "UPLOAD" && req.path == "/api/v1/uploads"
+    assert redspine_web.model.field_bool(parse_val(req.body), "auto_approve")
+    model.on_response(201u32, "{\"staged_import_id\":\"imp-bg\",\"state\":\"awaiting_analysis\",\"error_code\":null,\"duplicate_asset\":null,\"job_id\":\"job-1\"}")
+    assert model.upload_state == "awaiting_analysis"
+    assert model.upload_notice.contains("analysis queued")
+    assert model.selected_import_id == "imp-bg"
+    let dreq = unwrap_req(move model.outbox.take())
+    assert dreq.path == "/api/v1/imports/imp-bg"
+    let lreq = unwrap_req(move model.outbox.take())
+    assert lreq.path == "/api/v1/imports"
+    let imp = redspine_web.model.parse_single_import("{\"id\":\"imp-bg\",\"state\":\"awaiting_analysis\",\"title\":\"Queued\",\"job_id\":\"job-1\",\"job_state\":\"queued\",\"job_error\":\"\",\"job_progress\":20}")
+    assert imp is .Some(_)
+    let parsed = match imp { .Some(v) => v, .None => { assert false; redspine_web.model.ImportDetail {} } }
+    assert parsed.job_id == "job-1" && parsed.job_state == "queued" && parsed.job_progress == 20u64
+    model.on_response(200u32, "{\"items\":[{\"id\":\"imp-bg\",\"state\":\"approved\",\"title\":\"Auto\",\"job_id\":\"job-1\",\"job_state\":\"succeeded\",\"job_progress\":100}],\"next_cursor\":null}")
+    assert model.imports.len() == 1u64 && model.imports[0u64].job_state == "succeeded"
+    model.on_response(200u32, "{\"id\":\"imp-bg\",\"state\":\"approved\",\"work_id\":\"w9\",\"title\":\"Auto\",\"job_id\":\"job-1\",\"job_state\":\"succeeded\",\"job_progress\":100}")
+    let auto_model = redspine_web.model.Model { screen: redspine_web.model.Screen.Imports, csrf: "c" }
+    auto_model.submit_upload()
+    let _ = unwrap_req(move auto_model.outbox.take())
+    auto_model.on_response(201u32, "{\"staged_import_id\":\"imp-a\",\"state\":\"approved\",\"work_id\":\"w1\",\"duplicate_asset\":null,\"job_id\":\"j2\"}")
+    assert auto_model.upload_notice.contains("auto-approved")
 }

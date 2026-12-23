@@ -33,6 +33,7 @@ enum Msg {
     CreatePairingCode
     RevokeDevice(str)
     Upload
+    ToggleAutoApprove
     SelectImport(str)
     EditTitle(str)
     EditAuthors(str)
@@ -57,6 +58,7 @@ enum Msg {
     CoverUrlChanged(str)
     ReplaceCoverUrl
     FetchCoverProvider
+    UploadCoverFile
     RemoveCover
     ReEnrich
     AcceptClaim(str, str, str)
@@ -638,6 +640,9 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                                 v.text("upload-busy", "Uploading…", muted_st)
                             }
                             v.button_styled("upload-submit", "Upload file", accent_st, Msg.Upload)
+                            let aa_label = if s.auto_approve_uploads { "Auto-approve: on" } else { "Auto-approve: off" }
+                            v.button_styled("upload-auto-approve", aa_label, ghost_st, Msg.ToggleAutoApprove)
+                            v.text("upload-auto-help", "When on, complete EPUB uploads with embedded title and authors are approved automatically after background analysis.", muted_st)
                             if s.upload_error.len() > 0 {
                                 v.text("upload-error", s.upload_error, error_st)
                             }
@@ -674,6 +679,18 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                                             sl.push(it.work_id.clone())
                                         }
                                         v.text("import-state-${i}", sl, muted_st)
+                                        if it.job_state.len() > 0u64 {
+                                            let jl = "Analysis job: "
+                                            jl.push(it.job_state.clone())
+                                            jl.push(" · ")
+                                            jl.push_u64(it.job_progress)
+                                            jl.push("%")
+                                            if it.job_error.len() > 0u64 {
+                                                jl.push(" · ")
+                                                jl.push(it.job_error.clone())
+                                            }
+                                            v.text("import-job-${i}", jl, info_st)
+                                        }
                                         let blabel = ""
                                         if it.state == "needs_review" { blabel = "Review import " } else { blabel = "View import " }
                                         blabel.push_u64(i + 1u64)
@@ -737,6 +754,22 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                                 ct.push(" · Error: ")
                                 if it.error_code.len() > 0 { ct.push(it.error_code.clone()) } else { ct.push("—") }
                                 v.text("import-detail-counts", ct, muted_st)
+                                if it.job_state.len() > 0u64 {
+                                    let jl = "Analysis job: "
+                                    jl.push(it.job_state.clone())
+                                    jl.push(" · progress ")
+                                    jl.push_u64(it.job_progress)
+                                    jl.push("%")
+                                    if it.job_id.len() > 0u64 {
+                                        jl.push(" · ")
+                                        jl.push(it.job_id.clone())
+                                    }
+                                    if it.job_error.len() > 0u64 {
+                                        jl.push(" · ")
+                                        jl.push(it.job_error.clone())
+                                    }
+                                    v.text("import-detail-job", jl, info_st)
+                                }
                                 if it.identifiers.len() > 0 {
                                     let idl = "Identifiers: "
                                     idl.push(redspine_web.model.join_authors(it.identifiers.clone()))
@@ -819,7 +852,9 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                                     v.button("import-reject", "Reject import", Msg.RejectImport)
                                 } else {
                                     let note = ""
-                                    if st == "duplicate" {
+                                    if st == "awaiting_analysis" {
+                                        note = "Analysis queued — the background worker is processing this file. Refresh shortly."
+                                    } else if st == "duplicate" {
                                         note = "Already in library — this file matches an existing asset."
                                     } else if st == "failed" {
                                         note = "Import failed — fix the file and upload again."
@@ -1199,7 +1234,7 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                                     }
                                 })
                                 v.col("work-cover-controls", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-                                    v.text("work-cover-help", "Allowlisted OpenLibrary cover URL, provider fetch, or remove. Embedded EPUB/PDF covers attach on import.", muted_st)
+                                    v.text("work-cover-help", "Upload a PNG/JPEG/WebP cover (pick it in the top bar), use an allowlisted OpenLibrary URL, fetch from providers, or remove. Embedded EPUB/PDF covers attach on import.", muted_st)
                                     v.text("cover-url-label", "Cover URL", muted_st)
                                     v.field("cover-url", "Cover URL", s.work_cover_url, ui.FieldSpec { style: field_st }, on_cover_url)
                                     if s.cover_action_busy {
@@ -1210,6 +1245,7 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                                             v.button_styled("cover-provider", "Fetch cover from providers", ghost_st, Msg.FetchCoverProvider)
                                             v.button_styled("cover-remove", "Remove cover", ghost_st, Msg.RemoveCover)
                                         })
+                                        v.button_styled("cover-upload", "Upload cover file", ghost_st, Msg.UploadCoverFile)
                                     }
                                     if s.cover_error.len() > 0 {
                                         v.text("cover-error", s.cover_error, error_st)
@@ -1368,6 +1404,7 @@ pub fn on(mut s: redspine_web.model.Model, move msg: Msg, move cmds: ui.Cmds<Msg
         Msg.CreatePairingCode => s.create_pairing_code()
         Msg.RevokeDevice(id) => s.revoke_device(id)
         Msg.Upload => s.submit_upload()
+        Msg.ToggleAutoApprove => s.toggle_auto_approve()
         Msg.SelectImport(id) => s.select_import(id)
         Msg.EditTitle(value) => {
             s.edit_title = move value
@@ -1418,6 +1455,7 @@ pub fn on(mut s: redspine_web.model.Model, move msg: Msg, move cmds: ui.Cmds<Msg
         }
         Msg.ReplaceCoverUrl => s.replace_work_cover_from_url()
         Msg.FetchCoverProvider => s.fetch_work_cover_from_provider()
+        Msg.UploadCoverFile => s.upload_work_cover_file()
         Msg.RemoveCover => s.remove_work_cover()
         Msg.ReEnrich => s.re_enrich_work()
         Msg.AcceptClaim(field, source_kind, source_name) => s.accept_claim(field, source_kind, source_name)

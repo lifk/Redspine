@@ -44,6 +44,7 @@ pub enum Await {
     MetadataAccept
     MetadataLock
     WorkCoverReplace
+    WorkCoverUpload
     WorkCoverRemove
     JobsList
     JobCancel
@@ -146,6 +147,10 @@ pub struct ImportDetail {
     pub edition_id: str = ""
     pub copy_id: str = ""
     pub asset_id: str = ""
+    pub job_id: str = ""
+    pub job_state: str = ""
+    pub job_error: str = ""
+    pub job_progress: u64 = 0u64
     pub created_at: str = ""
     pub updated_at: str = ""
 }
@@ -157,6 +162,7 @@ pub struct CompleteResult {
     pub duplicate_asset_id: str = ""
     pub duplicate_byte_size: u64 = 0u64
     pub duplicate_format: str = ""
+    pub job_id: str = ""
 }
 
 pub struct ApproveResult {
@@ -420,6 +426,7 @@ pub struct Model {
     pub upload_error: str = ""
     pub upload_notice: str = ""
     pub upload_state: str = ""
+    pub auto_approve_uploads: bool = false
     pub all_works: Vec<Work> = []
     pub all_works_loading: bool = false
     pub all_works_loaded: bool = false
@@ -1105,6 +1112,10 @@ pub fn parse_import_detail(v: std.json.Value) -> Option<ImportDetail> {
         edition_id: field_str(v, "edition_id"),
         copy_id: field_str(v, "copy_id"),
         asset_id: field_str(v, "asset_id"),
+        job_id: field_str(v, "job_id"),
+        job_state: field_str(v, "job_state"),
+        job_error: field_str(v, "job_error"),
+        job_progress: field_u64(v, "job_progress"),
         created_at: field_str(v, "created_at"),
         updated_at: field_str(v, "updated_at"),
     })
@@ -1155,6 +1166,7 @@ pub fn parse_complete(body: str) -> Option<CompleteResult> {
         duplicate_asset_id: dup_id,
         duplicate_byte_size: dup_bytes,
         duplicate_format: dup_format,
+        job_id: field_str(v, "job_id"),
     })
 }
 
@@ -1903,6 +1915,19 @@ pub fn Model.fetch_work_cover_from_provider(mut m: Model) {
     }
 }
 
+pub fn Model.upload_work_cover_file(mut m: Model) {
+    if m.cover_action_busy || m.work_detail_id.len() == 0 { return }
+    m.cover_action_busy = true
+    m.cover_error = ""
+    m.cover_notice = ""
+    let path = "${work_cover_path(m.work_detail_id)}/upload"
+    let req_id = m.outbox.enqueue("COVER_UPLOAD", path, "", m.csrf, .WorkCoverUpload)
+    if req_id == 0u64 {
+        m.cover_action_busy = false
+        m.cover_error = "A request is already in progress"
+    }
+}
+
 pub fn Model.remove_work_cover(mut m: Model) {
     if m.cover_action_busy || m.work_detail_id.len() == 0 { return }
     m.cover_action_busy = true
@@ -2320,13 +2345,23 @@ pub fn Model.reject_import(mut m: Model) {
     }
 }
 
+pub fn Model.toggle_auto_approve(mut m: Model) {
+    m.auto_approve_uploads = !m.auto_approve_uploads
+}
+
 pub fn Model.submit_upload(mut m: Model) {
     if m.upload_busy { return }
     m.upload_error = ""
     m.upload_notice = ""
     m.upload_state = ""
     m.upload_busy = true
-    let id = m.outbox.enqueue("UPLOAD", "/api/v1/uploads", "", m.csrf, .Upload)
+    let body: str = if m.auto_approve_uploads {
+        let o = std.json.object()
+        o.push("auto_approve", std.json.Value.Bool { value: true })
+        o.finish().encode()
+    } else { "".clone() }
+
+    let id = m.outbox.enqueue("UPLOAD", "/api/v1/uploads", body, m.csrf, .Upload)
     if id == 0u64 {
         m.upload_busy = false
         m.upload_error = "A request is already in progress"
@@ -2621,8 +2656,9 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .MetadataEnrich => m.on_metadata_enrich(status, body)
         .MetadataAccept => m.on_metadata_accept(status, body)
         .MetadataLock => m.on_metadata_lock(status, body)
-        .WorkCoverReplace => m.on_work_cover(status, body, true)
-        .WorkCoverRemove => m.on_work_cover(status, body, false)
+        .WorkCoverReplace => m.on_work_cover(status, body, true, false)
+        .WorkCoverUpload => m.on_work_cover(status, body, true, true)
+        .WorkCoverRemove => m.on_work_cover(status, body, false, false)
         .JobsList => m.on_jobs(status, body)
         .JobCancel => m.on_job_action(status, body, "Job canceled")
         .JobRetry => m.on_job_action(status, body, "Job queued for retry")
@@ -2935,6 +2971,10 @@ priv fn Model.on_upload(mut m: Model, status: u32, body: str) {
                 m.upload_state = res.state.clone()
                 if res.state == "needs_review" {
                     m.upload_notice = "Uploaded — needs review"
+                } else if res.state == "approved" {
+                    m.upload_notice = "Uploaded — auto-approved"
+                } else if res.state == "awaiting_analysis" {
+                    m.upload_notice = "Uploaded — analysis queued"
                 } else if res.state == "duplicate" {
                     let dup = "Already in library"
                     if res.duplicate_format.len() > 0 || res.duplicate_byte_size > 0 {
@@ -3272,7 +3312,7 @@ priv fn Model.on_metadata_lock(mut m: Model, status: u32, body: str) {
     m.work_metadata_error = problem_message(status, body, "Could not update metadata lock")
 }
 
-priv fn Model.on_work_cover(mut m: Model, status: u32, body: str, replaced: bool) {
+priv fn Model.on_work_cover(mut m: Model, status: u32, body: str, replaced: bool, uploaded: bool) {
     m.cover_action_busy = false
     if status == 200u32 {
         match parse_work_info(body) {
@@ -3281,7 +3321,9 @@ priv fn Model.on_work_cover(mut m: Model, status: u32, body: str, replaced: bool
                 m.work_detail_loaded = true
                 m.work_detail_error = ""
                 m.cover_error = ""
-                if replaced {
+                if uploaded {
+                    m.cover_notice = "Cover uploaded"
+                } else if replaced {
                     m.cover_notice = "Cover updated"
                 } else {
                     m.cover_notice = "Cover removed"
