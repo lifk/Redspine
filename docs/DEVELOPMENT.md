@@ -4,7 +4,7 @@ This document holds the engineering-facing material that used to live in the REA
 
 ## Architecture and implementation notes
 
-Redspine is built in **Blood** (pinned to v0.0.19, `.blood-version`; see [research 07](research/07-blood-v0.0.19-release.md)):
+Redspine is built in **Blood** (pinned to v0.0.21, `.blood-version`; see [research 07](research/07-blood-v0.0.19-release.md) and [research 09](research/09-blood-ecosystem-2026-12-24.md)):
 
 - **Redspine server** — blood HTTP API + Web admin host: `pkg/http`, `sql.sqlite` (pure-Blood SQLite 3 with WAL, transactions and external-content FTS5), content-addressed blobs, durable in-process jobs, auth via libsodium Argon2id FFI, OpenSSL TLS egress FFI, and an embedded **Blood Web** admin built with `pkg/ui`/`ui.web`. Runs behind Caddy/nginx; it binds loopback only.
 - **Redspine Reader (Android)** — Blood app using `pkg/ui` + `ui.android` + C23/Vulkan/JNI NDK host, with a Blood-native reader for reflowable EPUB 2/3 and rasterized PDF (PDFium FFI prebuilt `chromium/8218`).
@@ -60,7 +60,7 @@ More in [product doc §8](design/01-product.md#8-open-product-questions).
 
 ## Status and verification
 
-- **Design and research:** design docs 01–08, research notes 01–08, ADRs and gap register are written.
+- **Design and research:** design docs 01–08, research notes 01–09, ADRs and gap register are written.
 - **M1 spikes:** `bash spikes/run-all.sh` → **PASS=20, FAIL=0, SKIP=1**; combined integration scenario `INTEGRATION_OK`; evidence in [spikes/REPORT.md](../spikes/REPORT.md) and [M1-spikes.md](measurements/M1-spikes.md).
 - **Product packages:**
   - `packages/server`: file-backed bsqlite server with Argon2id auth, sessions/CSRF, pairing/Bearer devices, catalog + FTS5 search, work edit/delete, resumable uploads → EPUB/PDF analysis → staged import review/approve/reject → content-addressed asset blobs, asset HEAD/Range/ETag download, durable `/api/v1/sync/*`, derived work reading/annotations/overview APIs, work detail with editions/copies/assets, `/admin` hosting, OpenLibrary lookup with SQLite cache, provider claims/locks/metadata review, durable jobs (`metadata.enrich`, `cover.fetch`, `ingest.analyze`, `acquire.irc` with retry/backoff/cancel/run and a 500 ms ticker), cover pipeline (fetch, content-addressed storage, ETag/304 serving, server-side thumbnail/large JPEG variants, replace/remove/upload, embedded EPUB/PDF extraction, bounded retries), async analysis with conservative EPUB auto-approve, physical copy add/edit (`POST /works/{id}/copies`, `PATCH /copies/{id}`), borrower tracking (`lent_to`), IRC acquisition requests (`/api/v1/acquisition/requests`, migration 12) with TLS IRC search, DCC policy/download, safe extraction and inbox staging, and sync log compaction/archive (`POST /api/v1/sync/compact`, `GET /api/v1/sync/archive`, migration 13 `sync_archive`, materialized snapshot `state_json`, 410 cursor expiry).
@@ -70,17 +70,17 @@ More in [product doc §8](design/01-product.md#8-open-product-questions).
   - `packages/metadata`: ISBN-10/13 validation + OpenLibrary and Google Books search/ISBN adapters, cover URLs, optional Google Books API key and combined lookups with per-provider fallback.
   - `packages/android`: pairing, Keystore-encrypted token, HTTPS with platform trust/optional CA, real catalog, offline EPUB reader with TOC/search/bookmarks/highlights/notes, PDF via PDFium + Vulkan with outline contents, text search and zoom/pan controls, dwell-gated sync/resume/outbox with compacted-log retention indicator; signed arm64 APK with no DEX.
   - `scripts/`: standard-library operations — `backup.py` (online SQLite+blob backup/verify/restore), `calibre_import.py` (read-only Calibre migration via the public API with idempotency journal), release bundle/preview builders.
-- **Verification (latest):** offline CI gate (`REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 REDSPINE_SKIP_ANDROID=1 bash scripts/verify-m2.sh`) **20/20**; full local run **23/23** (adds public metadata/TLS checks and Android tests + APK build); metadata tests **4/4**, sync-store tests **11/11**, server tests **20/20**, Web VM tests **39/39**, live ingest **90/90**, live acquire **22/22**, live sync **84/84**, contract **78/78**, live metadata **11/11**, backup **22 checks**, Calibre import **18 checks**; real-browser smoke `WEB REAL SMOKE OK` (modern responsive shell + refreshed Blood views with masked passwords and Antigravity visual-review PASS, IRC acquisition UI + mock TLS server, Google Books fixture claims, thumbnail/large cover variants and Devices sync log compaction). Android base emulator runtime re-verified **57/57** pairing/catalog on the M19 APK; PDF reader runtime **47/47** (outline/TOC, text search, zoom/pan) and **32/32** core tests on M20; EPUB reader **82/82**, HTTPS/TLS + Keystore **41/41** previously verified. Benchmark ~118.8 EPUB ingests/s, p50 7.64 ms/book ([M3-ingest.md](measurements/M3-ingest.md)).
+- **Verification (latest, Blood v0.0.21):** `REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 bash scripts/verify-m2.sh` (Android included, public network skipped) **PASS=22 FAIL=0**; offline CI gate with Android skipped **20/20**; server tests **21/21**, sync-store **11/11**, metadata **8/8**, egress **3/3**, Web VM **43/43**, live ingest **90/90**, live sync **84/84**, live acquire **31/31**, contract **78/78**, local TLS **21/21**, backup **22 checks**, Calibre **18 checks**, real-browser smoke `WEB REAL SMOKE OK`; Android core tests **33/33**, signed debug APK **5,935,604 B**, emulator PDF runtime **47/47**. See [M25](measurements/M25-blood-0.0.21-upgrade.md) and [M22](measurements/M22-web-ui-refresh.md); upstream #229 still blocks a bare root `blood test` on Linux.
 - **CI / release workflows:**
-  - `.github/workflows/ci.yml` — core workspace check/tests, web build/tests, server live tests (offline gate), Android core tests + APK build, plus non-blocking public-network smoke, using pinned Blood v0.0.19.
+  - `.github/workflows/ci.yml` — core workspace check/tests, web build/tests, server live tests (offline gate), Android core tests + APK build, plus non-blocking public-network smoke, using pinned Blood v0.0.21.
   - `.github/workflows/preview.yml` — builds, smoke-tests and uploads the `redspine-preview-bundle` artifact on every push/PR or manual dispatch.
   - `.github/workflows/release.yml` — builds the no-Blood Linux server and preview tarballs plus the arm64 APK and publishes them to the GitHub **`edge`** prerelease (updates on every `main` push) or a tagged release (`v*`).
 - **Still open / not production-ready:** PDF rotation/pinch-or-drag zoom and pan, PDF highlights/notes, cross-page selection/note-edit UI, Android soft-keyboard/IME polish and physical-device testing, cover client-side crop/extra sizes/formats, additional metadata providers (Hardcover/Internet Archive), and richer acquisition (result picker, IRC auth/SASL, public-network validation). See [measurements](measurements/README.md) and the [gap register](gap-register.md).
 
-### Local build and verification (requires Blood v0.0.19)
+### Local build and verification (requires Blood v0.0.21)
 
 ```bash
-export PATH=/path/to/blood-v0.0.19/bin:$PATH
+export PATH=/path/to/blood-v0.0.21/bin:$PATH
 blood pkg fetch
 bash scripts/verify-m2.sh                 # full local gate (public + Android)
 REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 REDSPINE_SKIP_ANDROID=1 bash scripts/verify-m2.sh
@@ -114,9 +114,9 @@ redspine/
 └── docs/
     ├── DEVELOPMENT.md                this file
     ├── decisions.md, gap-register.md
-    ├── measurements/                 M1-spikes.md … M15-lending.md
+    ├── measurements/                 M1-spikes.md … M25-blood-0.0.21-upgrade.md
     ├── design/                       01-product … 08-roadmap
-    └── research/                     01-library-managers … 08-blood-community-ecosystem
+    └── research/                     01-library-managers … 09-blood-ecosystem-2026-12-24
 ```
 
 ---

@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-23  
 **Package:** `packages/android` (nested workspace; excluded from the repository root workspace)  
-**Compiler:** Blood v0.0.19 (`<blood-bin>/blood`)  
+**Compiler:** current pin Blood v0.0.21 (see [M25 upgrade addendum](#v0021-upgrade-addendum-2026-12-24)); historical sections below record v0.0.19/v0.2.0 M2–M20 runs.  
 **Server:** `<tmp>/redspine-server` built from `packages/server`  
 **Verdict:** **Wired and verified on an Android 15 emulator (API 35).** A real Blood
 `ui.android` app pairs with the real Blood server using a single-use pairing code, saves and
@@ -16,6 +16,14 @@ and syncs truthful dwell-gated reading evidence + positions through the durable 
 pure core has **20 native tests** (13 existing + 7 new), `scripts/reader_runtime_test.py`
 passes **47/47 checks** against the real server + emulator, and the legacy
 `scripts/runtime_test.py` still passes **56/56 checks**. Details are in the final section.
+
+---
+
+## v0.0.21 upgrade addendum (2026-12-24)
+
+- Vendored `host/pkg/ui/**` refreshed to Blood v0.0.21: upstream image store/Vulkan image lane replaces the temporary custom `vulkan_image_*` pass; printable keys/IME/Back/text fixes come from upstream; Redspine keeps only the bridge export rename, WindowHost adopt stubs and JNI VM hook.
+- Added pure-Blood `adonm/blood-html` v0.3.0 for tolerant XHTML parsing (EPUB chapters/nav); core engine namespaces moved under `redspine_android_core.*`.
+- Core tests **33/33** (v0.0.21); signed debug APK **5,935,604 B**; emulator PDF runtime **47/47** on API 35 with the upstream image pass (zoom 125/150%, pan, TOC/search, resume). Base/EPUB reader emulator scripts still carry pre-M23 tap coordinates and were not rerun in this pass. See [docs/measurements/M25-blood-0.0.21-upgrade.md](../../docs/measurements/M25-blood-0.0.21-upgrade.md).
 
 ---
 

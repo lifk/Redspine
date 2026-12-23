@@ -205,7 +205,7 @@ def run_flow(client, state, start_owned, restart=None):
           and obj.get("expires_at", "").endswith("Z"), f"{st} {raw!r}")
     check("login Set-Cookie flags", "redspine_admin=" in set_cookie and "HttpOnly" in set_cookie
           and "SameSite=Strict" in set_cookie and "Path=/" in set_cookie
-          and "Max-Age=43200" in set_cookie and "Secure" not in set_cookie, set_cookie)
+          and "Max-Age=2592000" in set_cookie and "Secure" not in set_cookie, set_cookie)
     cookie = set_cookie.split(";", 1)[0]
     csrf = obj.get("csrf_token", "") if isinstance(obj, dict) else ""
     state["cookie"] = cookie

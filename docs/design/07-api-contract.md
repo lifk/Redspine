@@ -90,13 +90,13 @@ Pairing QR carries the certificate fingerprint when TLS is used; the app shows i
 `POST /api/v1/auth/web-login`
 
 Request: `{ "username": "luis", "password": "..." }`  
-Response `200` with `Set-Cookie: redspine_admin=<opaque>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200` and body `{ "user": { "id", "username", "role" }, "csrf_token": "...", "expires_at": "..." }`.
+Response `200` with `Set-Cookie: redspine_admin=<opaque>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=2592000` and body `{ "user": { "id", "username", "role" }, "csrf_token": "...", "expires_at": "..." }`.
 
 - The session ID is a 256-bit random value stored hashed server-side; the cookie is HttpOnly (unreadable by wasm), Secure when served over HTTPS, SameSite=Strict. The CSRF token is returned in the body to the Blood Web app and kept only in wasm/app memory.
 - Every unsafe request (`POST`/`PATCH`/`PUT`/`DELETE`) authenticated by the cookie must include `X-CSRF-Token: <csrf_token>`; missing/mismatched token → `403 csrf_failed`. Requests with `Authorization: Bearer` are device requests and ignore cookies.
 - `GET /api/v1/auth/me` with a cookie returns `{ "user", "auth": "web_session", "expires_at" }` (with a Bearer token it returns the device shape above).
 - `POST /api/v1/auth/web-logout` revokes the session and clears the cookie (`204`). Logout is CSRF-protected as an unsafe request.
-- Max session lifetime 12 h [target]; login is rate-limited; a new login rotates the session ID. Sessions are listed/revoked in admin device/session management.
+- Max session lifetime 30 days [target] (persistent web sessions); login is rate-limited; a new login rotates the session ID. Sessions are listed/revoked in admin device/session management.
 - The Blood Web bundle is static and same-origin, so no CORS is required. `/admin` never receives device tokens; opening the admin in a browser logs in separately.
 
 ---

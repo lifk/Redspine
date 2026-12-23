@@ -46,7 +46,7 @@ else
     elif command -v blood >/dev/null 2>&1; then BLOOD="$(command -v blood)"
     elif [ -x "$HOME/.blood/bin/blood" ]; then BLOOD="$HOME/.blood/bin/blood"
     else
-      echo "Blood not found. Install Blood v0.0.19 (see README) or set BLOOD_BIN, or run inside the CI preview bundle." >&2
+      echo "Blood not found. Install Blood v0.0.21 (see README) or set BLOOD_BIN, or run inside the CI preview bundle." >&2
       exit 1
     fi
     echo "Building redspine-server (release)…" >&2
