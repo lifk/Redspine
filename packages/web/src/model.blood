@@ -34,6 +34,8 @@ pub enum Await {
     Metadata
     WorkDetail
     SaveWork
+    AddCopy
+    SaveCopy
     WorkReading
     DeleteWork
     Overview
@@ -204,6 +206,7 @@ pub struct DetailCopy {
     pub ownership_status: str = ""
     pub condition: str = ""
     pub location: str = ""
+    pub notes: str = ""
     pub assets: Vec<DetailAsset> = []
 }
 
@@ -452,6 +455,14 @@ pub struct Model {
     pub work_edit_busy: bool = false
     pub work_edit_error: str = ""
     pub work_edit_notice: str = ""
+    pub selected_copy_id: str = ""
+    pub copy_edit_ownership: str = ""
+    pub copy_edit_condition: str = ""
+    pub copy_edit_location: str = ""
+    pub copy_edit_notes: str = ""
+    pub copy_action_busy: bool = false
+    pub copy_error: str = ""
+    pub copy_notice: str = ""
     pub work_reading: Option<WorkReading> = .None
     pub work_reading_loading: bool = false
     pub work_reading_loaded: bool = false
@@ -766,6 +777,34 @@ pub fn work_metadata_lock_path(id: str) -> str {
     s.push(encode_query(id))
     s.push("/metadata/lock")
     s
+}
+
+pub fn work_copies_path(id: str) -> str {
+    let s = "/api/v1/works/"
+    s.push(id)
+    s.push("/copies")
+    s
+}
+
+pub fn copy_path(id: str) -> str {
+    let s = "/api/v1/copies/"
+    s.push(id)
+    s
+}
+
+pub fn add_copy_body() -> str {
+    let o = std.json.object()
+    o.push("binding", json_str("hardcover"))
+    o.finish().encode()
+}
+
+pub fn copy_edit_body(ownership: str, condition: str, location: str, notes: str) -> str {
+    let o = std.json.object()
+    o.push("ownership_status", json_str(ownership.trim()))
+    o.push("condition", json_str(condition.trim()))
+    o.push("location", json_str(location.trim()))
+    o.push("notes", json_str(notes.trim()))
+    o.finish().encode()
 }
 
 pub fn work_cover_path(id: str) -> str {
@@ -1387,6 +1426,7 @@ pub fn parse_work_info(body: str) -> Option<WorkInfo> {
                                             ownership_status: field_str(craw, "ownership_status"),
                                             condition: field_str(craw, "condition"),
                                             location: field_str(craw, "location"),
+                                            notes: field_str(craw, "notes"),
                                             assets: move assets,
                                         })
                                     }
@@ -2102,6 +2142,14 @@ pub fn Model.enter_dashboard(mut m: Model) {
     m.work_edit_busy = false
     m.work_edit_error = ""
     m.work_edit_notice = ""
+    m.selected_copy_id = ""
+    m.copy_edit_ownership = ""
+    m.copy_edit_condition = ""
+    m.copy_edit_location = ""
+    m.copy_edit_notes = ""
+    m.copy_action_busy = false
+    m.copy_error = ""
+    m.copy_notice = ""
     m.work_cover_url = ""
     m.cover_action_busy = false
     m.cover_error = ""
@@ -2475,6 +2523,54 @@ pub fn Model.open_work(mut m: Model, id: str) {
     }
 }
 
+pub fn Model.add_physical_copy(mut m: Model) {
+    if m.copy_action_busy || m.work_detail_id.len() == 0 { return }
+    m.copy_action_busy = true
+    m.copy_error = ""
+    m.copy_notice = ""
+    let body = add_copy_body()
+    let path = work_copies_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .AddCopy)
+    if req_id == 0u64 {
+        m.copy_action_busy = false
+        m.copy_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.select_copy(mut m: Model, id: str, ownership: str, condition: str, location: str, notes: str) {
+    m.selected_copy_id = id.clone()
+    m.copy_edit_ownership = ownership.clone()
+    m.copy_edit_condition = condition.clone()
+    m.copy_edit_location = location.clone()
+    m.copy_edit_notes = notes.clone()
+    m.copy_error = ""
+    m.copy_notice = ""
+}
+
+pub fn Model.cancel_copy_edit(mut m: Model) {
+    m.selected_copy_id = ""
+    m.copy_edit_ownership = ""
+    m.copy_edit_condition = ""
+    m.copy_edit_location = ""
+    m.copy_edit_notes = ""
+    m.copy_error = ""
+    m.copy_notice = ""
+}
+
+pub fn Model.save_copy_edit(mut m: Model) {
+    if m.copy_action_busy || m.selected_copy_id.len() == 0 { return }
+    m.copy_action_busy = true
+    m.copy_error = ""
+    m.copy_notice = ""
+    let body = copy_edit_body(m.copy_edit_ownership, m.copy_edit_condition, m.copy_edit_location, m.copy_edit_notes)
+    let path = copy_path(m.selected_copy_id)
+    let req_id = m.outbox.enqueue("PATCH", path, body, m.csrf, .SaveCopy)
+    if req_id == 0u64 {
+        m.copy_action_busy = false
+        m.copy_error = "A request is already in progress"
+    }
+}
+
 pub fn Model.reload_work_detail(mut m: Model) {
     if m.work_detail_loading || m.work_detail_id.len() == 0 { return }
     m.work_detail_loading = true
@@ -2692,6 +2788,8 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .Metadata => m.on_metadata(status, body)
         .WorkDetail => m.on_work_detail(status, body)
         .SaveWork => m.on_save_work(status, body)
+        .AddCopy => m.on_copy_action(status, body, true)
+        .SaveCopy => m.on_copy_action(status, body, false)
         .WorkReading => m.on_work_reading(status, body)
         .DeleteWork => m.on_delete_work(status, body)
         .Overview => m.on_overview(status, body)
@@ -3135,6 +3233,35 @@ priv fn Model.on_work_detail(mut m: Model, status: u32, body: str) {
     }
     m.work_detail_loaded = true
     m.work_detail_error = problem_message(status, body, "Could not load work details")
+}
+
+priv fn Model.on_copy_action(mut m: Model, status: u32, body: str, added: bool) {
+    m.copy_action_busy = false
+    if status == 200u32 || status == 201u32 {
+        match parse_work_info(body) {
+            .Some(d) => {
+                m.work_detail = .Some(move d)
+                m.work_detail_loaded = true
+                m.work_detail_error = ""
+                m.copy_error = ""
+                if added {
+                    m.copy_notice = "Physical copy added"
+                    m.selected_copy_id = ""
+                } else {
+                    m.copy_notice = "Copy updated"
+                }
+            }
+            .None => {
+                m.copy_error = "Unexpected work response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.copy_error = problem_message(status, body, "Could not update copy")
 }
 
 priv fn Model.on_save_work(mut m: Model, status: u32, body: str) {

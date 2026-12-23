@@ -679,6 +679,37 @@ test "cover management replace/delete and cover.fetch retry backoff" {
             assert dctrl.cover_image_id == cover_result.cover_image_id
             let ctrl_img: http.TestRes = srv.call(http.TestReq.get(dctrl.cover_url.clone()).header("Cookie", cookie.clone()))
             assert ctrl_img.status == 200u16 && ctrl_img.body.len() == 886u64
+
+            let add_copy: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/copies").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(AddCopyRequest { edition_id: Option.None, binding: Option.Some("paperback".clone()), location: Option.Some("Shelf A".clone()), ownership_status: Option.None, condition: Option.Some("good".clone()), notes: Option.None }))
+            assert add_copy.status == 201u16
+            let with_copy: WorkDetail = add_copy.json<WorkDetail>()?
+            assert with_copy.editions.len() == 1u64
+            assert with_copy.editions[0].binding == "paperback"
+            assert with_copy.editions[0].copies.len() == 1u64
+            let physical = with_copy.editions[0].copies[0].clone()
+            assert physical.kind == "physical" && physical.ownership_status == "owned" && physical.condition == "good"
+            assert match physical.location { .Some(v) => v == "Shelf A", .None => false }
+            assert physical.notes is .None
+            assert with_copy.revision > d3.revision
+            let copy_id: str = physical.id.clone()
+            let patched_copy: http.TestRes = srv.call(http.TestReq.patch("/api/v1/copies/${copy_id}").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"ownership_status\":\"lent\",\"condition\":\"fair\",\"location\":\"\",\"notes\":\"Borrowed by Sam\"}"))
+            assert patched_copy.status == 200u16
+            let pc_detail: WorkDetail = patched_copy.json<WorkDetail>()?
+            let pc = pc_detail.editions[0].copies[0].clone()
+            assert pc.ownership_status == "lent" && pc.condition == "fair"
+            assert pc.location is .None
+            assert match pc.notes { .Some(v) => v == "Borrowed by Sam", .None => false }
+            assert pc_detail.revision == with_copy.revision + 1u64
+            let bad_copy_owner: http.TestRes = srv.call(http.TestReq.patch("/api/v1/copies/${copy_id}").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"ownership_status\":\"stolen\"}"))
+            assert bad_copy_owner.status == 422u16
+            let empty_copy_patch: http.TestRes = srv.call(http.TestReq.patch("/api/v1/copies/${copy_id}").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{}"))
+            assert empty_copy_patch.status == 422u16
+            let no_csrf_copy: http.TestRes = srv.call(http.TestReq.patch("/api/v1/copies/${copy_id}").header("Cookie", cookie.clone()).header("Content-Type", "application/json").body_text("{\"condition\":\"good\"}"))
+            assert no_csrf_copy.status == 403u16
+            let missing_copy: http.TestRes = srv.call(http.TestReq.patch("/api/v1/copies/00000000-0000-7000-8000-000000000000").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"condition\":\"good\"}"))
+            assert missing_copy.status == 404u16
+            let bad_binding: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/copies").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"binding\":\"scroll\"}"))
+            assert bad_binding.status == 422u16
         }
     }
 }

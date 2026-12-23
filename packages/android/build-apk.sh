@@ -13,7 +13,8 @@ if [ -z "${ANDROID_NDK_HOME:-}" ]; then
 fi
 export ANDROID_HOME="$SDK"
 export ANDROID_SDK_ROOT="$SDK"
-BT="${ANDROID_BUILD_TOOLS:-$SDK/build-tools/35.0.0}"
+BT_RAW="${ANDROID_BUILD_TOOLS:-35.0.0}"
+if [ -d "$BT_RAW" ]; then BT="$BT_RAW"; else BT="$SDK/build-tools/$BT_RAW"; fi
 JAVA_HOME="${JAVA_HOME:-$SDK/jdk/21}"
 export JAVA_HOME
 export PATH="$JAVA_HOME/bin:$BT:$SDK/platform-tools:$PATH"

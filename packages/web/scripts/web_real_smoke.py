@@ -560,6 +560,30 @@ def main():
         assert any(c == "input:Work authors=Ursula K. Le Guin" for c in st["controls"]), st["controls"]
         m.shot(str(EVIDENCE / "real-work-metadata-edit.png"))
         log.append("work detail manual metadata edit saved subtitle 'River Edition' via PATCH /api/v1/works/{id}")
+        # 9a2. Physical copy add + edit: POST /works/{id}/copies then PATCH /copies/{id}.
+        click_label(m, "Add physical copy", direction=-1)
+        st = wait_text(m, "Physical copy added", direction=-1, timeout=25.0)
+        assert "Copy: physical" in st["screenText"], st["screenText"]
+        wait_control(m, "Edit copy", direction=-1, timeout=15.0)
+        click_label(m, "Edit copy", direction=-1)
+        wait_control(m, "Copy location", direction=-1, timeout=15.0)
+        for label, value in [
+            ("Copy location", "Shelf C"),
+            ("Copy ownership", "lent"),
+            ("Copy condition", "fair"),
+            ("Copy notes", "Borrowed by Sam"),
+        ]:
+            bring_control(m, label, direction=-1)
+            css = f"input[aria-label='{label}']"
+            exec_js(m, "const el = document.querySelector(arguments[0]); if (el) { el.focus(); el.setSelectionRange(0, el.value.length); } return 'ok';", [css])
+            m.type_into(css, value)
+            ws.wait_for(m, lambda s, label=label, value=value: any(c == f"input:{label}={value}" for c in s["controls"]), f"copy field {label} typed")
+        click_label(m, "Save copy", direction=-1)
+        st = wait_text(m, "Copy updated", direction=-1, timeout=20.0)
+        assert any("Copy: physical" in part and "lent" in part and "fair" in part and "Shelf C" in part for part in st["screenText"].split(" | ")), st["screenText"]
+        assert "Copy notes: Borrowed by Sam" in st["screenText"], st["screenText"]
+        m.shot(str(EVIDENCE / "real-work-copy-edited.png"))
+        log.append("work detail physical copy add + edit updated ownership=lent condition=fair location='Shelf C' notes='Borrowed by Sam'")
         # 9b. Metadata sources panel: lock/unlock a field and (offline fixture) re-enrich work.
         click_label(m, "Lock current value", direction=1)
         st = wait_text(m, "Metadata lock updated", direction=1, timeout=20.0)

@@ -22,6 +22,7 @@ struct CopyDetail {
     ownership_status: str,
     condition: str,
     location: Option<str>,
+    notes: Option<str>,
     assets: Vec<AssetDetail>,
 }
 
@@ -73,6 +74,7 @@ struct DetailCopyRow {
     ownership_status: str,
     condition: str,
     location: str,
+    notes: str,
 }
 
 @derive(sql.Row)
@@ -104,7 +106,7 @@ pub fn get_work_detail(work_id: str) -> Option<WorkDetail> needs { sql.Db } fail
     for i in 0..editions_rows.len() {
         let e = editions_rows[i].clone()
         let copies_rows: Vec<DetailCopyRow> = sql.query_as<DetailCopyRow>(
-            "SELECT id AS id, kind AS kind, ownership_status AS ownership_status, condition AS condition, COALESCE(location, '') AS location FROM copies WHERE edition_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
+            "SELECT id AS id, kind AS kind, ownership_status AS ownership_status, condition AS condition, COALESCE(location, '') AS location, COALESCE(notes, '') AS notes FROM copies WHERE edition_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
             [sql.text(e.id.clone())],
         )?
         let copies: Vec<CopyDetail> = Vec.with_capacity<CopyDetail>(copies_rows.len())
@@ -136,6 +138,7 @@ pub fn get_work_detail(work_id: str) -> Option<WorkDetail> needs { sql.Db } fail
                 ownership_status: c.ownership_status,
                 condition: c.condition,
                 location: if c.location.len > 0u64 { Option.Some(c.location) } else { Option.None },
+                notes: if c.notes.len > 0u64 { Option.Some(c.notes) } else { Option.None },
                 assets: assets,
             })
         }
@@ -334,5 +337,241 @@ pub fn handle_work_patch(req: http.Request) -> http.Response needs { sql.Db, std
         .Ok(Option.Some(d)) => http.Response.json(200u16, d),
         .Ok(Option.None) => error_404_detail("work not found"),
         .Err(_) => error_500(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Physical copies: add to a work and edit copy metadata
+// ---------------------------------------------------------------------------
+
+@derive(sql.Row)
+struct CopyWorkRow {
+    work_id: str,
+    revision: i64,
+    work_title: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct AddCopyRequest {
+    edition_id: Option<str>,
+    binding: Option<str>,
+    location: Option<str>,
+    ownership_status: Option<str>,
+    condition: Option<str>,
+    notes: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct CopyPatchRequest {
+    ownership_status: Option<str>,
+    condition: Option<str>,
+    location: Option<str>,
+    notes: Option<str>,
+}
+
+fn copy_ownership_valid(v: str) -> bool {
+    v == "owned" || v == "lent" || v == "borrowed" || v == "sold" || v == "lost"
+}
+
+fn copy_condition_valid(v: str) -> bool {
+    v == "new" || v == "like_new" || v == "very_good" || v == "good" || v == "fair" || v == "poor" || v == "unknown"
+}
+
+fn copy_binding_valid(v: str) -> bool {
+    v == "hardcover" || v == "paperback" || v == "mass_market" || v == "board_book" || v == "other" || v == "unknown"
+}
+
+fn copy_bump_work(tx: sql.Tx, work_id: str, rev: i64, now: i64) -> Result<bool, sql.Error> needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(spike_store.q(
+        "UPDATE works SET revision = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+        [sql.int(rev), sql.int(now), sql.text(work_id.clone())],
+    ))?
+    let _ = tx.exec(spike_store.q(
+        "INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'upsert', ?, ?)",
+        [sql.text(work_id), sql.int(rev), sql.int(now)],
+    ))?
+    Result.Ok(true)
+}
+
+/// POST /api/v1/works/{id}/copies — add a physical edition + copy to a work.
+pub fn handle_work_copy_add(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let text: str = if req.body_bytes().len() == 0u64 {
+        "{}".clone()
+    } else {
+        match read_json_limited(req, WORK_BODY_MAX) {
+            .Ok(s) => s,
+            .Empty => "{}".clone(),
+            .TooLarge => return error_413("request body exceeds 32 KiB"),
+            .BadContentType => return error_415(),
+            .BadJson => return error_400("malformed_json", "invalid JSON"),
+        }
+    }
+    let input: AddCopyRequest = try {
+        std.json.decode<AddCopyRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown copy field"),
+    }
+    let work_opt: Option<DetailWorkRow> = try {
+        sql.query_opt<DetailWorkRow>(
+            "SELECT w.id AS id, w.title AS title, COALESCE(w.subtitle, '') AS subtitle, COALESCE(w.description, '') AS description, w.revision AS revision, COALESCE(s.authors, '') AS authors, COALESCE(w.cover_image_id, '') AS cover_image_id FROM works w LEFT JOIN work_search s ON s.work_id = w.id WHERE w.id = ? AND w.deleted_at IS NULL LIMIT 1",
+            [sql.text(work_id.clone())],
+        )?
+    } catch { _ => return error_500() }
+    let work: DetailWorkRow = match work_opt { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let binding: str = "hardcover".clone()
+    if input.binding is .Some(b) {
+        let bt: str = b.trim().clone()
+        if !copy_binding_valid(bt.clone()) { return error_422("binding must be hardcover, paperback, mass_market, board_book, other or unknown") }
+        binding = bt
+    }
+    let ownership: str = "owned".clone()
+    if input.ownership_status is .Some(o) {
+        let ot: str = o.trim().clone()
+        if !copy_ownership_valid(ot.clone()) { return error_422("ownership_status must be owned, lent, borrowed, sold or lost") }
+        ownership = ot
+    }
+    let condition: str = "unknown".clone()
+    if input.condition is .Some(c) {
+        let ct: str = c.trim().clone()
+        if !copy_condition_valid(ct.clone()) { return error_422("condition must be new, like_new, very_good, good, fair, poor or unknown") }
+        condition = ct
+    }
+    let location: str = ""
+    if input.location is .Some(l) {
+        let lt: str = l.trim().clone()
+        if lt.len() > 200u64 { return error_422("location must be at most 200 characters") }
+        location = lt
+    }
+    let notes: str = ""
+    if input.notes is .Some(n) {
+        let nt: str = n.trim().clone()
+        if nt.len() > 2000u64 { return error_422("notes must be at most 2000 characters") }
+        notes = nt
+    }
+    let explicit_edition: str = match input.edition_id { .Some(v) => v.trim().clone(), .None => "".clone() }
+    if explicit_edition.len() > 0u64 {
+        let ed_ok: Option<IdRow> = try {
+            sql.query_opt<IdRow>("SELECT id AS id FROM editions WHERE id = ? AND work_id = ? AND deleted_at IS NULL LIMIT 1", [sql.text(explicit_edition.clone()), sql.text(work_id.clone())])?
+        } catch { _ => return error_500() }
+        if ed_ok is .None { return error_404_detail("edition not found for work") }
+    }
+    let now: i64 = now_ms()
+    let edition_id: str = if explicit_edition.len() > 0u64 { explicit_edition } else {
+        match new_uuid() { .Some(v) => v, .None => return error_500() }
+    }
+    let copy_id: str = match new_uuid() { .Some(v) => v, .None => return error_500() }
+    let rev: i64 = work.revision + 1i64
+    let loc_val: sql.Val = if location.len() > 0u64 { sql.text(location.clone()) } else { sql.null() }
+    let notes_val: sql.Val = if notes.len() > 0u64 { sql.text(notes.clone()) } else { sql.null() }
+    let ok: bool = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            if explicit_edition.len() == 0u64 {
+                let _ = tx.exec(spike_store.q(
+                    "INSERT INTO editions (id, work_id, title, binding, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    [sql.text(edition_id.clone()), sql.text(work_id.clone()), sql.text(work.title.clone()), sql.text(binding.clone()), sql.int(now), sql.int(now)],
+                ))?
+            }
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO copies (id, edition_id, kind, acquisition_source, ownership_status, condition, location, notes, created_at, updated_at) VALUES (?, ?, 'physical', 'other', ?, ?, ?, ?, ?, ?)",
+                [sql.text(copy_id.clone()), sql.text(edition_id.clone()), sql.text(ownership.clone()), sql.text(condition.clone()), loc_val.clone(), notes_val.clone(), sql.int(now), sql.int(now)],
+            ))?
+            let _ = copy_bump_work(tx, work_id.clone(), rev, now)?
+            true
+        })?
+    } catch { _ => false }
+    if !ok { return error_500() }
+    match (try get_work_detail(work_id)) {
+        .Ok(Option.Some(d)) => http.Response.json(201u16, d),
+        _ => error_500(),
+    }
+}
+
+/// PATCH /api/v1/copies/{id} — edit physical/digital copy ownership, condition, location, notes.
+pub fn handle_copy_patch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let copy_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("copy not found") }
+    let text: str = match read_json_limited(req, WORK_BODY_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 32 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: CopyPatchRequest = try {
+        std.json.decode<CopyPatchRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown copy field"),
+    }
+    if input.ownership_status is .None && input.condition is .None && input.location is .None && input.notes is .None {
+        return error_422("provide at least one of ownership_status, condition, location, notes")
+    }
+    let row: Option<CopyWorkRow> = try {
+        sql.query_opt<CopyWorkRow>(
+            "SELECT e.work_id AS work_id, w.revision AS revision, w.title AS work_title FROM copies c JOIN editions e ON e.id = c.edition_id JOIN works w ON w.id = e.work_id WHERE c.id = ? AND c.deleted_at IS NULL AND e.deleted_at IS NULL AND w.deleted_at IS NULL LIMIT 1",
+            [sql.text(copy_id.clone())],
+        )?
+    } catch { _ => return error_500() }
+    let cw: CopyWorkRow = match row { .Some(v) => v, .None => return error_404_detail("copy not found") }
+    let set_ownership: Option<str> = Option.None
+    if input.ownership_status is .Some(o) {
+        let ot: str = o.trim().clone()
+        if !copy_ownership_valid(ot.clone()) { return error_422("ownership_status must be owned, lent, borrowed, sold or lost") }
+        set_ownership = Option.Some(ot)
+    }
+    let set_condition: Option<str> = Option.None
+    if input.condition is .Some(c) {
+        let ct: str = c.trim().clone()
+        if !copy_condition_valid(ct.clone()) { return error_422("condition must be new, like_new, very_good, good, fair, poor or unknown") }
+        set_condition = Option.Some(ct)
+    }
+    let set_location: Option<str> = Option.None
+    if input.location is .Some(l) {
+        let lt: str = l.trim().clone()
+        if lt.len() > 200u64 { return error_422("location must be at most 200 characters") }
+        set_location = Option.Some(lt)
+    }
+    let set_notes: Option<str> = Option.None
+    if input.notes is .Some(n) {
+        let nt: str = n.trim().clone()
+        if nt.len() > 2000u64 { return error_422("notes must be at most 2000 characters") }
+        set_notes = Option.Some(nt)
+    }
+    let now: i64 = now_ms()
+    let rev: i64 = cw.revision + 1i64
+    let ok: bool = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let _ = tx.exec(spike_store.q("UPDATE copies SET revision = revision + 1, updated_at = ? WHERE id = ?", [sql.int(now), sql.text(copy_id.clone())]))?
+            if set_ownership is .Some(o) {
+                let _ = tx.exec(spike_store.q("UPDATE copies SET ownership_status = ? WHERE id = ?", [sql.text(o), sql.text(copy_id.clone())]))?
+            }
+            if set_condition is .Some(c) {
+                let _ = tx.exec(spike_store.q("UPDATE copies SET condition = ? WHERE id = ?", [sql.text(c), sql.text(copy_id.clone())]))?
+            }
+            if set_location is .Some(l) {
+                let lv: sql.Val = if l.len() > 0u64 { sql.text(l) } else { sql.null() }
+                let _ = tx.exec(spike_store.q("UPDATE copies SET location = ? WHERE id = ?", [lv, sql.text(copy_id.clone())]))?
+            }
+            if set_notes is .Some(n) {
+                let nv: sql.Val = if n.len() > 0u64 { sql.text(n) } else { sql.null() }
+                let _ = tx.exec(spike_store.q("UPDATE copies SET notes = ? WHERE id = ?", [nv, sql.text(copy_id.clone())]))?
+            }
+            let _ = copy_bump_work(tx, cw.work_id.clone(), rev, now)?
+            true
+        })?
+    } catch { _ => false }
+    if !ok { return error_500() }
+    match (try get_work_detail(cw.work_id.clone())) {
+        .Ok(Option.Some(d)) => http.Response.json(200u16, d),
+        _ => error_500(),
     }
 }

@@ -356,6 +356,32 @@ def main():
         st, _, _, _, _ = req(p, "POST", "/api/v1/works/missing-cover-work/cover/upload", COVER_PNG, headers={**web, "Content-Type": "image/png"})
         check("cover upload unknown work -> 404", st == 404, f"status={st}")
 
+        # Physical copy management: add a copy, edit ownership/condition/location/notes.
+        st, _, _, text, copy_add = req(p, "POST", f"/api/v1/works/{ce_work}/copies", {"binding": "paperback", "location": "Shelf B", "condition": "like_new"}, headers=web)
+        phys = None
+        for ed in (copy_add or {}).get("editions", []):
+            if ed.get("binding") == "paperback":
+                for c in ed.get("copies", []):
+                    if c.get("kind") == "physical":
+                        phys = c; break
+        check("add physical copy creates physical edition/copy", st == 201 and phys is not None and phys.get("ownership_status") == "owned" and phys.get("condition") == "like_new" and phys.get("location") == "Shelf B", f"status={st} {text[:200]}")
+        copy_id = (phys or {}).get("id", "")
+        st, _, _, text, copy_pat = req(p, "PATCH", f"/api/v1/copies/{copy_id}", {"ownership_status": "lent", "condition": "fair", "location": "", "notes": "Borrowed by Sam"}, headers=web)
+        pc = None
+        for ed in (copy_pat or {}).get("editions", []):
+            for c in ed.get("copies", []):
+                if c.get("id") == copy_id:
+                    pc = c
+        check("PATCH copy updates ownership/condition/clears location/notes", st == 200 and pc is not None and pc.get("ownership_status") == "lent" and pc.get("condition") == "fair" and pc.get("location") is None and pc.get("notes") == "Borrowed by Sam", f"status={st} {text[:200]}")
+        st, _, _, _, badcopy = req(p, "PATCH", f"/api/v1/copies/{copy_id}", {"ownership_status": "stolen"}, headers=web)
+        check("PATCH copy invalid ownership -> 422", st == 422, f"status={st}")
+        st, _, _, _, _ = req(p, "PATCH", f"/api/v1/copies/{copy_id}", {"condition": "good"}, headers={"Cookie": cookie, "Content-Type": "application/json"})
+        check("PATCH copy without CSRF -> 403", st == 403, f"status={st}")
+        st, _, _, _, _ = req(p, "PATCH", "/api/v1/copies/missing-copy-id", {"condition": "good"}, headers=web)
+        check("PATCH unknown copy -> 404", st == 404, f"status={st}")
+        st, _, _, _, _ = req(p, "POST", f"/api/v1/works/{ce_work}/copies", {"binding": "scroll"}, headers=web)
+        check("add copy invalid binding -> 422", st == 422, f"status={st}")
+
         # Background ingest pipeline: async complete -> queued job -> auto-approve complete EPUB.
         auto_epub = build_epub_with_cover("Auto Approved", "Auto Author", body="A complete EPUB eligible for auto-approve.")
         st, comp = upload_complete(p, auto_epub, "auto_approved.epub", bearer, complete_body={"auto_approve": True}, wait_async=False)

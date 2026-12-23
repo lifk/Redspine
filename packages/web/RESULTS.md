@@ -704,3 +704,11 @@ sources and evidence changed.
 - **Real browser smoke:** edits `Work subtitle` to `River Edition`, saves, waits for `Work metadata saved`, verifies the detail/fields and saves `evidence/real-work-metadata-edit.png`; the existing reading progress/annotation assertions, cover management, metadata lock/enrich, imports, devices and delete checks still pass; `WEB REAL SMOKE OK`.
 - **Artifact:** `web/surface.wasm` **1,415,523 B**, SHA-256 `db1c9669c63049911d4a515add657c83b002aed11b714ca722719cde0cd0c1ff`.
 - **Limits:** description is not editable here; editions/copies/assets remain read-only; no per-field dirty tracking or revision conflict check.
+
+## Extension — physical copy add and edit (2026-12-23)
+
+- **Model/parsers:** `DetailCopy` parses `notes`; helpers `work_copies_path`, `copy_path`, `add_copy_body` (hardcover binding) and `copy_edit_body` (ownership_status, condition, location, notes); `Await.AddCopy`/`SaveCopy`, `Msg.AddPhysicalCopy`/`SelectCopy(...)`/`CopyOwnershipChanged`/`CopyConditionChanged`/`CopyLocationChanged`/`CopyNotesChanged`/`SaveCopyEdit`/`CancelCopyEdit`; `Model.add_physical_copy`, `select_copy`, `cancel_copy_edit`, `save_copy_edit`; response handler updates `WorkDetail` with `Physical copy added`/`Copy updated` notices or inline errors and clears session on 401.
+- **UI:** work detail lists copy notes, adds **Add physical copy** (with busy/error/notice), and for physical copies an **Edit copy** action opening inline **Copy location/Ownership/Condition/Notes** fields with **Save copy**/**Cancel copy edit**.
+- **Tests:** VM test covers notes parsing, paths/body builders, select/edit/save request fields, response detail update/notices, add physical copy request/response, 422 error and cancel (**34/34** VM tests). Real-browser smoke adds a physical copy, edits it to `lent`/`fair`/`Shelf C`/`Borrowed by Sam`, verifies the rendered copy line and `Copy notes: Borrowed by Sam` and saves `evidence/real-work-copy-edited.png`; `WEB REAL SMOKE OK`.
+- **Artifact:** `web/surface.wasm` **1,434,573 B**, SHA-256 `44356110fc768ed3525884b3e2083497159bdbd51cc010f8426f08df06a89b4a`.
+- **Limits:** Web form edits physical copies only and always adds a hardcover edition; no edition/binding choice, copy delete, price/acquired/lent-to fields yet.

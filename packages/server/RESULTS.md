@@ -335,3 +335,11 @@ python3 packages/server/live_sync_test.py --binary <tmp>/redspine-server --port 
 - **Storage:** reuses `cover_store_bytes` with source `upload`, forced replace (`replace=true`), content-addressed blob under `covers/`, image row, work cover id + revision bump and catalog upsert log.
 - **Verification:** `blood test packages/server` → **17/17** (cover test asserts no-CSRF 403, PNG upload 200 + served 886 B PNG, invalid bytes 422, empty body 422); `live_ingest_test.py` → **83/83** (JPEG upload replaces existing embedded PNG cover id, served JPEG byte-exact, invalid bytes 422, CSRF 403, unknown work 404); `live_sync_test.py` updated to await background ingest analysis → **63/63**; offline gate **PASS=17 FAIL=0**.
 - **Limits:** no resize/variants/crop; JPEG/WebP dimensions not parsed; old image rows/blobs retained.
+
+## Physical copies: add and edit copy metadata (2026-12-23)
+
+- **Add copy:** `POST /api/v1/works/{id}/copies` (write auth + CSRF) creates a physical edition (binding allowlisted, default hardcover) + physical copy when `edition_id` is omitted, or adds a copy to an owned edition; accepts location (≤200), ownership_status, condition and notes (≤2000), bumps work revision/catalog log and returns `201 WorkDetail`.
+- **Edit copy:** `PATCH /api/v1/copies/{id}` (write auth + CSRF) updates ownership_status, condition, location and notes (empty clears location/notes to null), validates enums/lengths, bumps copy + parent work revision and catalog log and returns `WorkDetail`. Empty body 422, invalid values 422, unknown copy 404, missing CSRF 403.
+- **WorkDetail:** `CopyDetail` adds `notes` (nullable string).
+- **Verification:** `blood test packages/server` → **17/17** (cover test extended with add copy, copy patch, revision bump, validation, CSRF and 404 checks); `live_ingest_test.py` → **89/89**; offline gate **PASS=17 FAIL=0**.
+- **Limits:** no copy deletion, acquisition price/date/lent-to tracking or edition binding edit; Web copy edit form only targets physical copies.
