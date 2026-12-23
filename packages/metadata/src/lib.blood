@@ -5,6 +5,8 @@ namespace redspine_metadata
 pub const SOURCE_OPENLIBRARY: str = "openlibrary"
 pub const SOURCE_GOOGLEBOOKS: str = "googlebooks"
 pub const SOURCE_HARDCOVER: str = "hardcover"
+pub const SOURCE_AMAZON: str = "amazon"
+pub const SOURCE_GOODREADS: str = "goodreads"
 pub const OL_HOST: str = "openlibrary.org"
 pub const GB_HOST: str = "www.googleapis.com"
 pub const HC_HOST: str = "api.hardcover.app"
@@ -32,6 +34,8 @@ pub struct ProviderCandidate {
     pub genres: Vec<str> = []
     pub series_name: str = ""
     pub series_position: str = ""
+    pub rating: f64 = 0.0
+    pub rating_count: u64 = 0u64
     pub cover_id: Option<u64> = Option.None
     pub cover_url: str = ""
 }
@@ -1160,34 +1164,60 @@ fn merge_three(primary: Result<Vec<ProviderCandidate>, MetadataError>, second: R
     merge_provider_results(m12, third)
 }
 
-/// Looks up an ISBN across OpenLibrary, Google Books and Hardcover with explicit provider keys.
-pub fn lookup_isbn_all_configured(raw_isbn: str, timeout_ms: u32, gb_key: str, hardcover_key: str) -> Result<Vec<ProviderCandidate>, MetadataError>
+/// Looks up an ISBN across structured providers + optional Amazon/Goodreads scrapers.
+pub fn lookup_isbn_all_full(raw_isbn: str, timeout_ms: u32, gb_key: str, hardcover_key: str, amazon_enabled: bool, goodreads_enabled: bool) -> Result<Vec<ProviderCandidate>, MetadataError>
     needs { redspine_egress.TlsNative, std.mem.Arena } {
     let ol = lookup_isbn(raw_isbn.clone(), timeout_ms)
     let gb = lookup_googlebooks_isbn_with_key(raw_isbn.clone(), timeout_ms, gb_key)
-    let hc = lookup_hardcover_isbn(raw_isbn, timeout_ms, hardcover_key)
-    merge_three(ol, gb, hc)
+    let hc = lookup_hardcover_isbn(raw_isbn.clone(), timeout_ms, hardcover_key)
+    let mut_result = merge_three(ol, gb, hc)
+    if amazon_enabled {
+        mut_result = merge_provider_results(mut_result, lookup_amazon_isbn(raw_isbn.clone(), timeout_ms))
+    }
+    if goodreads_enabled {
+        mut_result = merge_provider_results(mut_result, lookup_goodreads_isbn(raw_isbn, timeout_ms))
+    }
+    mut_result
 }
 
-/// Searches OpenLibrary, Google Books and Hardcover by title/author with explicit provider keys.
-pub fn lookup_search_all_configured(title: str, author: str, limit: u64, timeout_ms: u32, gb_key: str, hardcover_key: str) -> Result<Vec<ProviderCandidate>, MetadataError>
+/// Searches structured providers + optional Amazon/Goodreads scrapers by title/author.
+pub fn lookup_search_all_full(title: str, author: str, limit: u64, timeout_ms: u32, gb_key: str, hardcover_key: str, amazon_enabled: bool, goodreads_enabled: bool) -> Result<Vec<ProviderCandidate>, MetadataError>
     needs { redspine_egress.TlsNative, std.mem.Arena } {
     let ol = lookup_search(title.clone(), author.clone(), limit, timeout_ms)
     let gb = lookup_googlebooks_search_with_key(title.clone(), author.clone(), limit, timeout_ms, gb_key)
     let hc = lookup_hardcover_search(title.clone(), author.clone(), limit, timeout_ms, hardcover_key)
-    merge_three(ol, gb, hc)
+    let mut_result = merge_three(ol, gb, hc)
+    if amazon_enabled {
+        mut_result = merge_provider_results(mut_result, lookup_amazon_search(title.clone(), author.clone(), limit, timeout_ms))
+    }
+    if goodreads_enabled {
+        mut_result = merge_provider_results(mut_result, lookup_goodreads_search(title, author, limit, timeout_ms))
+    }
+    mut_result
 }
 
-/// Looks up an ISBN across OpenLibrary, Google Books and Hardcover using env keys.
+/// Looks up an ISBN across core providers with explicit keys (no scraped providers).
+pub fn lookup_isbn_all_configured(raw_isbn: str, timeout_ms: u32, gb_key: str, hardcover_key: str) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    lookup_isbn_all_full(raw_isbn, timeout_ms, gb_key, hardcover_key, false, false)
+}
+
+/// Searches core providers by title/author with explicit keys (no scraped providers).
+pub fn lookup_search_all_configured(title: str, author: str, limit: u64, timeout_ms: u32, gb_key: str, hardcover_key: str) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    lookup_search_all_full(title, author, limit, timeout_ms, gb_key, hardcover_key, false, false)
+}
+
+/// Looks up an ISBN across all providers using env keys (scrapers enabled).
 pub fn lookup_isbn_all(raw_isbn: str, timeout_ms: u32) -> Result<Vec<ProviderCandidate>, MetadataError>
     needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
-    lookup_isbn_all_configured(raw_isbn, timeout_ms, googlebooks_api_key_env(), hardcover_api_key_env())
+    lookup_isbn_all_full(raw_isbn, timeout_ms, googlebooks_api_key_env(), hardcover_api_key_env(), true, true)
 }
 
-/// Searches OpenLibrary, Google Books and Hardcover by title/author using env keys.
+/// Searches all providers by title/author using env keys (scrapers enabled).
 pub fn lookup_search_all(title: str, author: str, limit: u64, timeout_ms: u32) -> Result<Vec<ProviderCandidate>, MetadataError>
     needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
-    lookup_search_all_configured(title, author, limit, timeout_ms, googlebooks_api_key_env(), hardcover_api_key_env())
+    lookup_search_all_full(title, author, limit, timeout_ms, googlebooks_api_key_env(), hardcover_api_key_env(), true, true)
 }
 
 fn egress_error_text(e: redspine_egress.EgressError) -> str {

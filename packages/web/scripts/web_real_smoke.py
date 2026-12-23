@@ -642,10 +642,10 @@ def main():
         log.append("work detail physical copy add + edit updated ownership=lent condition=fair location='Shelf C' notes='Borrowed by Sam'")
         # 9b. Metadata sources panel: lock/unlock a field and (offline fixture) re-enrich work.
         click_label(m, "Lock current value", direction=1)
-        st = wait_text(m, "Metadata lock updated", direction=1, timeout=20.0)
+        st = wait_text(m, "Metadata lock updated", direction=-1, timeout=20.0)
         assert any(c.startswith("button:Unlock field") for c in st["controls"]), st["controls"]
         click_label(m, "Unlock field", direction=1)
-        st = wait_text(m, "Metadata lock updated", direction=1, timeout=20.0)
+        st = wait_text(m, "Metadata lock updated", direction=-1, timeout=20.0)
         assert any(c.startswith("button:Lock current value") for c in st["controls"]), st["controls"]
         if SKIP_PUBLIC:
             type_label(m, "ISBN", "9780441013593", direction=1)

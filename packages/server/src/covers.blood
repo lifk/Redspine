@@ -9,6 +9,12 @@ pub const GOOGLEBOOKS_COVER_HOST: str = "books.google.com"
 pub const GOOGLEBOOKS_COVER_PREFIX: str = "https://books.google.com/books/content?"
 pub const HARDCOVER_COVER_HOST: str = "assets.hardcover.app"
 pub const HARDCOVER_COVER_PREFIX: str = "https://assets.hardcover.app/"
+pub const AMAZON_MEDIA_HOST: str = "m.media-amazon.com"
+pub const AMAZON_MEDIA_PREFIX: str = "https://m.media-amazon.com/"
+pub const AMAZON_IMAGES_HOST: str = "images-na.ssl-images-amazon.com"
+pub const AMAZON_IMAGES_PREFIX: str = "https://images-na.ssl-images-amazon.com/"
+pub const GOODREADS_ASSETS_HOST: str = "i.gr-assets.com"
+pub const GOODREADS_ASSETS_PREFIX: str = "https://i.gr-assets.com/"
 pub const FIXTURE_COVER_URL: str = "fixture://dune-cover"
 pub const FIXTURE_RETRY_URL: str = "fixture://retry-cover"
 pub const FIXTURE_COVER_B64: str = "iVBORw0KGgoAAAANSUhEUgAAALQAAAEECAIAAAAOEomkAAADPUlEQVR42u3dMU7CcBjG4c+mB2DzDO4mHsWFgxAPYDwIi97ExBnO4OYRHEgaUypQUon0fZ5JTXFof/mA9l+42bwtC4a0VbVebe0IepYvd233k91BZzcv2t7v0E2KdvCvhM+MgTjMDzOj/4L08BYEzoxf4zA/zIxDcZgf4TPjSBzmR/LM2GnsHcSBOBAH4kAciANxUPNZ7HOij6/PwxvcL27tUJMDcSAOEAfiQByIA3EgDsSBOBAH4gBxIA7EgTgQB+JAHIgDcSAOEAfiQByIA3EgDsSBOBAH4kAcIA7EgTgQB+JAHIgDcSAOxAHiQByIA3EgDsSBOKiQ73ib1tP7q73/d54fHk0OPK0gDsSBOBAH4kAcIA7EgTgQB+JAHIiDsp6j/uWihPm52FIYkwNxIA7EgTgQB+JAHIgDcVBOn1fyeWJMDsSBOBAH4kAciANxIA7EAeJAHIgDcSAOynoOtzqaHIgDcSAOEAfiQByIA3EgDsSBOBAH4kAcIA7EgTgQB+JAHIiDcmvCdVu+3J2y2Xq1NTlAHIgDcSAOxIE4EAfiQByIA8SBOBAH4qjLXq8ftWVZz5GTRe8haQs7GmVc5rHimHMZgX00ytBHehy9I7pebU9/AbG/cUgfTWYZZ/yTwD4aZegjNI4JywjsI+gF6VRnKXLOdjTennjzUjlnSH87WmcfxaMP7DaY2VBx4Q1xIA7EgTgQB+JAHIgDcSAOEAeVfOGtu/p1dDHH2R81OfkyEZPjWhdwVOryDqvPywKO0DgmX9UX8oSSMjkm7COqjJSnlUn6SCsj6Ebq9Wr78+iO6mN/45A1xlafe3sijr+5b0Uc+gj94pXED2/ZHeNRLzsyv48n99rKqLvsy4U3EAfiQByIA3EgDsSBOBAH4gBxIA7EQVnPUe5HMjkQB+JAHIgDcSAOEAfiQByIA3EgDsSBOBAH4gBxUNe7TDDnI6TrH69ZNDkQB+JAHIgDceCtrHvRTA7EgTgQB4gDcSAOxIE4EAfiQByIA3FAnXHJ/n5xa3+ZHCAOxIE4EAfiQByIg5rXSbDAz0HgpDjcVkRrZjAiDjOD4TjMDIbjMDMYjsPMYDgOM4N9N5u3pb3AoG8dCbZNvACetgAAAABJRU5ErkJggg=="
@@ -355,6 +361,35 @@ fn cover_fetch_hardcover(url: str) -> CoverFetchBytes needs { redspine_egress.Tl
     CoverFetchBytes.Bytes(resp.body)
 }
 
+fn cover_fetch_public_asset(url: str, prefix: str, host: str) -> CoverFetchBytes needs { redspine_egress.TlsNative, std.mem.Arena } {
+    if !std.text.starts_with(url, prefix.clone()) { return CoverFetchBytes.Invalid }
+    let path: str = url[prefix.len..url.len()].clone()
+    if path.len() == 0u64 || path.len() > 400u64 { return CoverFetchBytes.Invalid }
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 47u8 || b == 46u8 || b == 95u8 || b == 45u8 || b == 44u8 || b == 43u8 || b == 126u8
+        if !ok { return CoverFetchBytes.Invalid }
+        i += 1u64
+    }
+    if std.text.contains(path.clone(), "..") { return CoverFetchBytes.Invalid }
+    let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
+    headers.push(redspine_egress.HttpHeader { name: "Accept".clone(), value: "image/*".clone() })
+    let opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
+        timeout_ms: COVER_TIMEOUT_MS,
+        ca_file: "".clone(),
+        max_response_bytes: COVER_MAX_BYTES,
+    }
+    let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
+    let resp: redspine_egress.HttpsResponse = try {
+        redspine_egress.https_request("GET", host, 443u32, "/${path}", headers.view_of(), empty.view_of(), opts)?
+    } catch { _ => return CoverFetchBytes.Retryable }
+    if resp.status == 408u16 || resp.status == 429u16 || resp.status >= 500u16 { return CoverFetchBytes.Retryable }
+    if resp.status != 200u16 { return CoverFetchBytes.Invalid }
+    if resp.body.len() == 0u64 || resp.body.len() > COVER_MAX_BYTES { return CoverFetchBytes.Retryable }
+    CoverFetchBytes.Bytes(resp.body)
+}
+
 fn cover_fetch_bytes(url: str) -> CoverFetchBytes needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
     let u: str = url.trim().clone()
     if u.len == 0u64 { return CoverFetchBytes.Invalid }
@@ -373,6 +408,15 @@ fn cover_fetch_bytes(url: str) -> CoverFetchBytes needs { redspine_egress.TlsNat
     if std.text.starts_with(u.clone(), HARDCOVER_COVER_PREFIX) {
         return cover_fetch_hardcover(u)
     }
+    if std.text.starts_with(u.clone(), AMAZON_MEDIA_PREFIX) {
+        return cover_fetch_public_asset(u, AMAZON_MEDIA_PREFIX.clone(), AMAZON_MEDIA_HOST.clone())
+    }
+    if std.text.starts_with(u.clone(), AMAZON_IMAGES_PREFIX) {
+        return cover_fetch_public_asset(u, AMAZON_IMAGES_PREFIX.clone(), AMAZON_IMAGES_HOST.clone())
+    }
+    if std.text.starts_with(u.clone(), GOODREADS_ASSETS_PREFIX) {
+        return cover_fetch_public_asset(u, GOODREADS_ASSETS_PREFIX.clone(), GOODREADS_ASSETS_HOST.clone())
+    }
     CoverFetchBytes.Invalid
 }
 
@@ -390,7 +434,7 @@ pub fn cover_fetch_and_store(work_id: str, url: str, now_ms: i64, replace: bool)
         .Invalid => CoverFetchOutcome.Invalid,
         .Retryable => CoverFetchOutcome.Retryable,
         .Bytes(bytes) => {
-            let source: str = if std.text.starts_with(u.clone(), OPENLIBRARY_COVER_PREFIX) { "openlibrary".clone() } else if std.text.starts_with(u.clone(), GOOGLEBOOKS_COVER_PREFIX) { "googlebooks".clone() } else if std.text.starts_with(u.clone(), HARDCOVER_COVER_PREFIX) { "hardcover".clone() } else { "fixture".clone() }
+            let source: str = if std.text.starts_with(u.clone(), OPENLIBRARY_COVER_PREFIX) { "openlibrary".clone() } else if std.text.starts_with(u.clone(), GOOGLEBOOKS_COVER_PREFIX) { "googlebooks".clone() } else if std.text.starts_with(u.clone(), HARDCOVER_COVER_PREFIX) { "hardcover".clone() } else if std.text.starts_with(u.clone(), AMAZON_MEDIA_PREFIX) || std.text.starts_with(u.clone(), AMAZON_IMAGES_PREFIX) { "amazon".clone() } else if std.text.starts_with(u.clone(), GOODREADS_ASSETS_PREFIX) { "goodreads".clone() } else { "fixture".clone() }
             match cover_store_bytes(work_id, bytes.view_of(), source, u, now_ms, replace) {
                 .Some(id) => CoverFetchOutcome.Stored(id),
                 .None => CoverFetchOutcome.Invalid,

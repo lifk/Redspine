@@ -21,6 +21,8 @@ pub struct SettingsView {
     pub metadata_openlibrary: bool,
     pub metadata_googlebooks_configured: bool,
     pub metadata_hardcover_configured: bool,
+    pub metadata_amazon_enabled: bool,
+    pub metadata_goodreads_enabled: bool,
     pub metadata_fixture: bool,
 }
 
@@ -37,6 +39,8 @@ struct SettingsUpdateRequest {
     irc_timeout_ms: u64,
     google_books_api_key: Option<str>,
     hardcover_api_key: Option<str>,
+    amazon_enabled: Option<bool>,
+    goodreads_enabled: Option<bool>,
 }
 
 fn setting_get(key: str) -> Option<str> needs { sql.Db } {
@@ -151,6 +155,21 @@ fn setting_secret(db_key: str, env_one: str, env_two: str) -> str needs { sql.Db
     "".clone()
 }
 
+fn setting_flag_default_true(db_key: str) -> bool needs { sql.Db } {
+    match setting_get(db_key) {
+        .Some(v) => {
+            let t: str = std.text.lower(v.trim())
+            !(t == "0" || t == "false" || t == "off" || t == "no")
+        }
+        .None => true,
+    }
+}
+
+/// Whether scraped providers (Amazon, Goodreads) are enabled; both default on and can be toggled in Options.
+pub fn metadata_scraper_flags() -> (bool, bool) needs { sql.Db } {
+    (setting_flag_default_true("metadata_amazon_enabled".clone()), setting_flag_default_true("metadata_goodreads_enabled".clone()))
+}
+
 /// Effective provider API keys (stored from Options, falling back to environment variables).
 pub fn metadata_provider_keys() -> (str, str) needs { sql.Db, std.sys.Env } {
     let gb: str = setting_secret("metadata_googlebooks_key".clone(), "GOOGLE_BOOKS_API_KEY".clone(), "REDSPINE_GOOGLEBOOKS_KEY".clone())
@@ -191,6 +210,7 @@ pub fn settings_effective() -> SettingsView needs { sql.Db, std.sys.Env } {
     let provider_keys = metadata_provider_keys()
     let googlebooks: bool = provider_keys.0.len() > 0u64
     let hardcover: bool = provider_keys.1.len() > 0u64
+    let scrape_flags = metadata_scraper_flags()
     let fixture: bool = setting_env_flag("REDSPINE_METADATA_FIXTURE".clone()) || setting_env_flag("REDSPINE_GOOGLEBOOKS_FIXTURE".clone())
     SettingsView {
         acquisition_enabled: enabled,
@@ -206,6 +226,8 @@ pub fn settings_effective() -> SettingsView needs { sql.Db, std.sys.Env } {
         metadata_openlibrary: true,
         metadata_googlebooks_configured: googlebooks,
         metadata_hardcover_configured: hardcover,
+        metadata_amazon_enabled: scrape_flags.0,
+        metadata_goodreads_enabled: scrape_flags.1,
         metadata_fixture: fixture,
     }
 }
@@ -289,6 +311,12 @@ pub fn handle_options_put(req: http.Request) -> http.Response needs { sql.Db, st
     }
     if hc_key.len() > 0u64 {
         if !setting_put("metadata_hardcover_key".clone(), hc_key, now) { ok = false }
+    }
+    if input.amazon_enabled is .Some(v) {
+        if !setting_put("metadata_amazon_enabled".clone(), if v { "1".clone() } else { "0".clone() }, now) { ok = false }
+    }
+    if input.goodreads_enabled is .Some(v) {
+        if !setting_put("metadata_goodreads_enabled".clone(), if v { "1".clone() } else { "0".clone() }, now) { ok = false }
     }
     if !ok { return error_500() }
     http.Response.json(200u16, settings_effective())

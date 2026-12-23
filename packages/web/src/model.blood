@@ -205,6 +205,8 @@ pub struct MetadataCandidate {
     pub genres: Vec<str> = []
     pub series_name: str = ""
     pub series_position: str = ""
+    pub rating: f64 = 0.0
+    pub rating_count: u64 = 0u64
     pub cover_url: str = ""
 }
 
@@ -483,6 +485,8 @@ pub struct OptionsInfo {
     pub metadata_openlibrary: bool = true
     pub metadata_googlebooks_configured: bool = false
     pub metadata_hardcover_configured: bool = false
+    pub metadata_amazon_enabled: bool = true
+    pub metadata_goodreads_enabled: bool = true
     pub metadata_fixture: bool = false
 }
 
@@ -572,6 +576,7 @@ pub struct Model {
     pub work_edit_title: str = ""
     pub work_edit_subtitle: str = ""
     pub work_edit_authors: str = ""
+    pub work_edit_description: str = ""
     pub work_edit_busy: bool = false
     pub work_edit_error: str = ""
     pub work_edit_notice: str = ""
@@ -621,6 +626,8 @@ pub struct Model {
     pub work_metadata_notice: str = ""
     pub metadata_action_busy: bool = false
     pub metadata_isbn: str = ""
+    pub work_meta_query: str = ""
+    pub work_meta_author: str = ""
     pub work_cover_url: str = ""
     pub cover_action_busy: bool = false
     pub cover_error: str = ""
@@ -659,6 +666,8 @@ pub struct Model {
     pub opt_meta_openlibrary: bool = true
     pub opt_meta_googlebooks: bool = false
     pub opt_meta_hardcover: bool = false
+    pub opt_meta_amazon: bool = true
+    pub opt_meta_goodreads: bool = true
     pub opt_meta_fixture: bool = false
     pub opt_googlebooks_key: str = ""
     pub opt_hardcover_key: str = ""
@@ -814,6 +823,10 @@ pub fn work_body_full(
 }
 
 pub fn work_patch_body(title: str, authors_raw: str, subtitle: str) -> str {
+    work_patch_body_full(title, authors_raw, subtitle, "")
+}
+
+pub fn work_patch_body_full(title: str, authors_raw: str, subtitle: str, description: str) -> str {
     let o = std.json.object()
     o.push("title", json_str(title.trim()))
     let authors = split_authors(authors_raw)
@@ -823,6 +836,10 @@ pub fn work_patch_body(title: str, authors_raw: str, subtitle: str) -> str {
     }
     o.push("authors", std.json.Value.List { items: move list })
     o.push("subtitle", json_str(subtitle.trim()))
+    let desc = description.trim()
+    if desc.len() > 0 {
+        o.push("description", json_str(desc))
+    }
     o.finish().encode()
 }
 
@@ -1067,6 +1084,10 @@ pub fn options_body(enabled: bool, host: str, port: u64, channel: str, bot: str,
 }
 
 pub fn options_body_keys(enabled: bool, host: str, port: u64, channel: str, bot: str, nick: str, ca_file: str, timeout_ms: u64, gb_key: str, hc_key: str) -> str {
+    options_body_full(enabled, host, port, channel, bot, nick, ca_file, timeout_ms, gb_key, hc_key, true, true)
+}
+
+pub fn options_body_full(enabled: bool, host: str, port: u64, channel: str, bot: str, nick: str, ca_file: str, timeout_ms: u64, gb_key: str, hc_key: str, amazon_enabled: bool, goodreads_enabled: bool) -> str {
     let o = std.json.object()
     o.push("acquisition_enabled", std.json.Value.Bool { value: enabled })
     o.push("irc_host", json_str(host.trim()))
@@ -1078,6 +1099,8 @@ pub fn options_body_keys(enabled: bool, host: str, port: u64, channel: str, bot:
     o.push("irc_timeout_ms", std.json.Value.from_u64(timeout_ms))
     if gb_key.trim().len() > 0 { o.push("google_books_api_key", json_str(gb_key.trim())) }
     if hc_key.trim().len() > 0 { o.push("hardcover_api_key", json_str(hc_key.trim())) }
+    o.push("amazon_enabled", std.json.Value.Bool { value: amazon_enabled })
+    o.push("goodreads_enabled", std.json.Value.Bool { value: goodreads_enabled })
     o.finish().encode()
 }
 
@@ -1091,10 +1114,22 @@ pub fn acquisition_body(query: str, author: str) -> str {
 }
 
 pub fn metadata_enrich_body(isbn: str) -> str {
+    metadata_enrich_body_full(isbn, "", "")
+}
+
+pub fn metadata_enrich_body_full(isbn: str, q: str, author: str) -> str {
     let o = std.json.object()
     let ti = isbn.trim()
     if ti.len() > 0 {
         o.push("isbn", json_str(ti))
+    }
+    let tq = q.trim()
+    if tq.len() > 0 {
+        o.push("q", json_str(tq))
+    }
+    let ta = author.trim()
+    if ta.len() > 0 {
+        o.push("author", json_str(ta))
     }
     o.finish().encode()
 }
@@ -1545,6 +1580,8 @@ pub fn parse_candidate(v: std.json.Value) -> Option<MetadataCandidate> {
         genres: field_list(v, "genres"),
         series_name: field_str(v, "series_name"),
         series_position: field_str(v, "series_position"),
+        rating: field_f64(v, "rating"),
+        rating_count: field_u64(v, "rating_count"),
         cover_url: field_str(v, "cover_url"),
     })
 }
@@ -1733,6 +1770,8 @@ pub fn parse_options(body: str) -> Option<OptionsInfo> {
         metadata_openlibrary: field_bool(v, "metadata_openlibrary"),
         metadata_googlebooks_configured: field_bool(v, "metadata_googlebooks_configured"),
         metadata_hardcover_configured: field_bool(v, "metadata_hardcover_configured"),
+        metadata_amazon_enabled: if v is .Object && v.get_view("metadata_amazon_enabled") is .None { true } else { field_bool(v, "metadata_amazon_enabled") },
+        metadata_goodreads_enabled: if v is .Object && v.get_view("metadata_goodreads_enabled") is .None { true } else { field_bool(v, "metadata_goodreads_enabled") },
         metadata_fixture: field_bool(v, "metadata_fixture"),
     })
 }
@@ -2439,7 +2478,7 @@ pub fn Model.re_enrich_work(mut m: Model) {
     m.work_metadata_error = ""
     m.work_metadata_notice = ""
     let path = work_metadata_enrich_path(m.work_detail_id)
-    let body = metadata_enrich_body(m.metadata_isbn)
+    let body = metadata_enrich_body_full(m.metadata_isbn, m.work_meta_query, m.work_meta_author)
     let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .MetadataEnrich)
     if req_id == 0u64 {
         m.metadata_action_busy = false
@@ -2668,7 +2707,7 @@ pub fn Model.save_options(mut m: Model) {
     m.options_busy = true
     m.options_error = ""
     m.options_notice = ""
-    let body = options_body_keys(m.opt_acq_enabled, host, port, channel, bot, nick, m.opt_irc_ca_file.clone(), timeout, m.opt_googlebooks_key.clone(), m.opt_hardcover_key.clone())
+    let body = options_body_full(m.opt_acq_enabled, host, port, channel, bot, nick, m.opt_irc_ca_file.clone(), timeout, m.opt_googlebooks_key.clone(), m.opt_hardcover_key.clone(), m.opt_meta_amazon, m.opt_meta_goodreads)
     let req_id = m.outbox.enqueue("PUT", options_path(), body, m.csrf, .OptionsSave)
     if req_id == 0u64 {
         m.options_busy = false
@@ -2830,9 +2869,12 @@ pub fn Model.enter_dashboard(mut m: Model) {
     m.work_metadata_notice = ""
     m.metadata_action_busy = false
     m.metadata_isbn = ""
+    m.work_meta_query = ""
+    m.work_meta_author = ""
     m.work_edit_title = ""
     m.work_edit_subtitle = ""
     m.work_edit_authors = ""
+    m.work_edit_description = ""
     m.work_edit_busy = false
     m.work_edit_error = ""
     m.work_edit_notice = ""
@@ -2882,6 +2924,8 @@ pub fn Model.enter_catalog(mut m: Model) {
     m.work_metadata_notice = ""
     m.metadata_action_busy = false
     m.metadata_isbn = ""
+    m.work_meta_query = ""
+    m.work_meta_author = ""
     m.work_cover_url = ""
     m.cover_action_busy = false
     m.cover_error = ""
@@ -3266,6 +3310,8 @@ pub fn Model.open_work(mut m: Model, id: str) {
     m.work_metadata_notice = ""
     m.metadata_action_busy = false
     m.metadata_isbn = ""
+    m.work_meta_query = ""
+    m.work_meta_author = ""
     m.work_cover_url = ""
     m.cover_action_busy = false
     m.cover_error = ""
@@ -3350,7 +3396,7 @@ pub fn Model.save_work_edit(mut m: Model) {
     m.work_edit_busy = true
     m.work_edit_error = ""
     m.work_edit_notice = ""
-    let body = work_patch_body(m.work_edit_title, m.work_edit_authors, m.work_edit_subtitle)
+    let body = work_patch_body_full(m.work_edit_title, m.work_edit_authors, m.work_edit_subtitle, m.work_edit_description)
     let path = work_detail_path(m.work_detail_id)
     let req_id = m.outbox.enqueue("PATCH", path, body, m.csrf, .SaveWork)
     if req_id == 0u64 {
@@ -3529,6 +3575,8 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.work_metadata_notice = ""
     m.metadata_action_busy = false
     m.metadata_isbn = ""
+    m.work_meta_query = ""
+    m.work_meta_author = ""
     m.work_cover_url = ""
     m.cover_action_busy = false
     m.cover_error = ""
@@ -3567,6 +3615,8 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.opt_meta_openlibrary = true
     m.opt_meta_googlebooks = false
     m.opt_meta_hardcover = false
+    m.opt_meta_amazon = true
+    m.opt_meta_goodreads = true
     m.opt_meta_fixture = false
     m.opt_googlebooks_key = ""
     m.opt_hardcover_key = ""
@@ -4047,6 +4097,7 @@ priv fn Model.on_work_detail(mut m: Model, status: u32, body: str) {
                 m.work_edit_title = d.title.clone()
                 m.work_edit_subtitle = d.subtitle.clone()
                 m.work_edit_authors = join_authors(d.authors.clone())
+                m.work_edit_description = d.description.clone()
                 m.work_detail = .Some(move d)
                 m.work_detail_loaded = true
                 m.work_detail_error = ""
@@ -4105,6 +4156,7 @@ priv fn Model.on_save_work(mut m: Model, status: u32, body: str) {
                 m.work_edit_title = d.title.clone()
                 m.work_edit_subtitle = d.subtitle.clone()
                 m.work_edit_authors = join_authors(d.authors.clone())
+                m.work_edit_description = d.description.clone()
                 m.work_detail = .Some(move d)
                 m.work_detail_loaded = true
                 m.work_detail_error = ""
@@ -4510,6 +4562,8 @@ fn model_apply_options(mut m: Model, info: OptionsInfo) {
     m.opt_meta_openlibrary = info.metadata_openlibrary
     m.opt_meta_googlebooks = info.metadata_googlebooks_configured
     m.opt_meta_hardcover = info.metadata_hardcover_configured
+    m.opt_meta_amazon = info.metadata_amazon_enabled
+    m.opt_meta_goodreads = info.metadata_goodreads_enabled
     m.opt_meta_fixture = info.metadata_fixture
     m.opt_googlebooks_key = ""
     m.opt_hardcover_key = ""
