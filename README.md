@@ -13,6 +13,18 @@
 
 ---
 
+## Screenshots
+
+Screenshots show the built-in preview/demo library (The Quiet River fixture plus public-domain classics), not a private library.
+
+| Home | Library |
+|---|---|
+| ![Home in the Redspine Web library](docs/screenshots/web-home.png) | ![Library cover grid](docs/screenshots/web-library.png) |
+| **Book detail** | **Mobile library** |
+| ![Book detail with reading progress and highlights](docs/screenshots/web-book-detail.png) | ![Mobile library layout](docs/screenshots/web-mobile-library.png) |
+
+---
+
 ## Download and try it (no Blood toolchain needed)
 
 Prebuilt Linux and Android artifacts are published on the **[Releases page](https://github.com/lifk/Redspine/releases)**:
