@@ -23,6 +23,7 @@ struct CopyDetail {
     condition: str,
     location: Option<str>,
     notes: Option<str>,
+    lent_to: Option<str>,
     assets: Vec<AssetDetail>,
 }
 
@@ -75,6 +76,7 @@ struct DetailCopyRow {
     condition: str,
     location: str,
     notes: str,
+    lent_to: str,
 }
 
 @derive(sql.Row)
@@ -106,7 +108,7 @@ pub fn get_work_detail(work_id: str) -> Option<WorkDetail> needs { sql.Db } fail
     for i in 0..editions_rows.len() {
         let e = editions_rows[i].clone()
         let copies_rows: Vec<DetailCopyRow> = sql.query_as<DetailCopyRow>(
-            "SELECT id AS id, kind AS kind, ownership_status AS ownership_status, condition AS condition, COALESCE(location, '') AS location, COALESCE(notes, '') AS notes FROM copies WHERE edition_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
+            "SELECT id AS id, kind AS kind, ownership_status AS ownership_status, condition AS condition, COALESCE(location, '') AS location, COALESCE(notes, '') AS notes, COALESCE(lent_to, '') AS lent_to FROM copies WHERE edition_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
             [sql.text(e.id.clone())],
         )?
         let copies: Vec<CopyDetail> = Vec.with_capacity<CopyDetail>(copies_rows.len())
@@ -139,6 +141,7 @@ pub fn get_work_detail(work_id: str) -> Option<WorkDetail> needs { sql.Db } fail
                 condition: c.condition,
                 location: if c.location.len > 0u64 { Option.Some(c.location) } else { Option.None },
                 notes: if c.notes.len > 0u64 { Option.Some(c.notes) } else { Option.None },
+                lent_to: if c.lent_to.len > 0u64 { Option.Some(c.lent_to) } else { Option.None },
                 assets: assets,
             })
         }
@@ -360,6 +363,7 @@ struct AddCopyRequest {
     ownership_status: Option<str>,
     condition: Option<str>,
     notes: Option<str>,
+    lent_to: Option<str>,
 }
 
 @derive(std.Json)
@@ -369,6 +373,7 @@ struct CopyPatchRequest {
     condition: Option<str>,
     location: Option<str>,
     notes: Option<str>,
+    lent_to: Option<str>,
 }
 
 fn copy_ownership_valid(v: str) -> bool {
@@ -455,6 +460,12 @@ pub fn handle_work_copy_add(req: http.Request) -> http.Response needs { sql.Db, 
         if nt.len() > 2000u64 { return error_422("notes must be at most 2000 characters") }
         notes = nt
     }
+    let lent_to: str = ""
+    if input.lent_to is .Some(l) {
+        let lt2: str = l.trim().clone()
+        if lt2.len() > 100u64 { return error_422("lent_to must be at most 100 characters") }
+        lent_to = lt2
+    }
     let explicit_edition: str = match input.edition_id { .Some(v) => v.trim().clone(), .None => "".clone() }
     if explicit_edition.len() > 0u64 {
         let ed_ok: Option<IdRow> = try {
@@ -470,6 +481,7 @@ pub fn handle_work_copy_add(req: http.Request) -> http.Response needs { sql.Db, 
     let rev: i64 = work.revision + 1i64
     let loc_val: sql.Val = if location.len() > 0u64 { sql.text(location.clone()) } else { sql.null() }
     let notes_val: sql.Val = if notes.len() > 0u64 { sql.text(notes.clone()) } else { sql.null() }
+    let lent_val: sql.Val = if lent_to.len() > 0u64 { sql.text(lent_to.clone()) } else { sql.null() }
     let ok: bool = try {
         sql.tx_write(|mut tx: sql.Tx| -> bool {
             if explicit_edition.len() == 0u64 {
@@ -479,8 +491,8 @@ pub fn handle_work_copy_add(req: http.Request) -> http.Response needs { sql.Db, 
                 ))?
             }
             let _ = tx.exec(spike_store.q(
-                "INSERT INTO copies (id, edition_id, kind, acquisition_source, ownership_status, condition, location, notes, created_at, updated_at) VALUES (?, ?, 'physical', 'other', ?, ?, ?, ?, ?, ?)",
-                [sql.text(copy_id.clone()), sql.text(edition_id.clone()), sql.text(ownership.clone()), sql.text(condition.clone()), loc_val.clone(), notes_val.clone(), sql.int(now), sql.int(now)],
+                "INSERT INTO copies (id, edition_id, kind, acquisition_source, ownership_status, condition, location, notes, lent_to, created_at, updated_at) VALUES (?, ?, 'physical', 'other', ?, ?, ?, ?, ?, ?, ?)",
+                [sql.text(copy_id.clone()), sql.text(edition_id.clone()), sql.text(ownership.clone()), sql.text(condition.clone()), loc_val.clone(), notes_val.clone(), lent_val.clone(), sql.int(now), sql.int(now)],
             ))?
             let _ = copy_bump_work(tx, work_id.clone(), rev, now)?
             true
@@ -512,8 +524,8 @@ pub fn handle_copy_patch(req: http.Request) -> http.Response needs { sql.Db, std
     } catch {
         _ => return decode_failure(text, "invalid or unknown copy field"),
     }
-    if input.ownership_status is .None && input.condition is .None && input.location is .None && input.notes is .None {
-        return error_422("provide at least one of ownership_status, condition, location, notes")
+    if input.ownership_status is .None && input.condition is .None && input.location is .None && input.notes is .None && input.lent_to is .None {
+        return error_422("provide at least one of ownership_status, condition, location, notes, lent_to")
     }
     let row: Option<CopyWorkRow> = try {
         sql.query_opt<CopyWorkRow>(
@@ -546,6 +558,15 @@ pub fn handle_copy_patch(req: http.Request) -> http.Response needs { sql.Db, std
         if nt.len() > 2000u64 { return error_422("notes must be at most 2000 characters") }
         set_notes = Option.Some(nt)
     }
+    let set_lent_to: Option<str> = Option.None
+    if input.lent_to is .Some(l) {
+        let lt2: str = l.trim().clone()
+        if lt2.len() > 100u64 { return error_422("lent_to must be at most 100 characters") }
+        set_lent_to = Option.Some(lt2)
+    }
+    if set_ownership is .Some(o) && o != "lent" && set_lent_to is .None {
+        set_lent_to = Option.Some("".clone())
+    }
     let now: i64 = now_ms()
     let rev: i64 = cw.revision + 1i64
     let ok: bool = try {
@@ -564,6 +585,10 @@ pub fn handle_copy_patch(req: http.Request) -> http.Response needs { sql.Db, std
             if set_notes is .Some(n) {
                 let nv: sql.Val = if n.len() > 0u64 { sql.text(n) } else { sql.null() }
                 let _ = tx.exec(spike_store.q("UPDATE copies SET notes = ? WHERE id = ?", [nv, sql.text(copy_id.clone())]))?
+            }
+            if set_lent_to is .Some(l) {
+                let lv: sql.Val = if l.len() > 0u64 { sql.text(l) } else { sql.null() }
+                let _ = tx.exec(spike_store.q("UPDATE copies SET lent_to = ? WHERE id = ?", [lv, sql.text(copy_id.clone())]))?
             }
             let _ = copy_bump_work(tx, cw.work_id.clone(), rev, now)?
             true

@@ -40,4 +40,4 @@ REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 REDSPINE_SKIP_ANDROID=1 bash scripts/ver
 
 - New physical copies default to a new hardcover edition; binding/edition choice is not exposed in the Web form yet (API accepts `binding`/`edition_id`), and edition/copy deletion or copy prices/acquired-at/lent-to fields are not editable.
 - Copy edit form edits physical copies only in the Web UI (digital copies remain read-only in the UI though the API supports them).
-- `lent_to`/`lent_at` remain unused; marking ownership `lent` does not track borrower details yet.
+- `lent_to`/`lent_at` were unused at M13 time; borrower tracking (`lent_to`) was added in M15, `lent_at` remains unused.

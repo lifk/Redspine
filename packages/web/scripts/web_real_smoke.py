@@ -571,6 +571,7 @@ def main():
             ("Copy location", "Shelf C"),
             ("Copy ownership", "lent"),
             ("Copy condition", "fair"),
+            ("Copy lent to", "Sam"),
             ("Copy notes", "Borrowed by Sam"),
         ]:
             bring_control(m, label, direction=-1)
@@ -580,7 +581,7 @@ def main():
             ws.wait_for(m, lambda s, label=label, value=value: any(c == f"input:{label}={value}" for c in s["controls"]), f"copy field {label} typed")
         click_label(m, "Save copy", direction=-1)
         st = wait_text(m, "Copy updated", direction=-1, timeout=20.0)
-        assert any("Copy: physical" in part and "lent" in part and "fair" in part and "Shelf C" in part for part in st["screenText"].split(" | ")), st["screenText"]
+        assert any("Copy: physical" in part and "lent" in part and "fair" in part and "Shelf C" in part and "lent to Sam" in part for part in st["screenText"].split(" | ")), st["screenText"]
         assert "Copy notes: Borrowed by Sam" in st["screenText"], st["screenText"]
         m.shot(str(EVIDENCE / "real-work-copy-edited.png"))
         log.append("work detail physical copy add + edit updated ownership=lent condition=fair location='Shelf C' notes='Borrowed by Sam'")

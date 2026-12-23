@@ -712,3 +712,10 @@ sources and evidence changed.
 - **Tests:** VM test covers notes parsing, paths/body builders, select/edit/save request fields, response detail update/notices, add physical copy request/response, 422 error and cancel (**34/34** VM tests). Real-browser smoke adds a physical copy, edits it to `lent`/`fair`/`Shelf C`/`Borrowed by Sam`, verifies the rendered copy line and `Copy notes: Borrowed by Sam` and saves `evidence/real-work-copy-edited.png`; `WEB REAL SMOKE OK`.
 - **Artifact:** `web/surface.wasm` **1,434,573 B**, SHA-256 `44356110fc768ed3525884b3e2083497159bdbd51cc010f8426f08df06a89b4a`.
 - **Limits:** Web form edits physical copies only and always adds a hardcover edition; no edition/binding choice, copy delete, price/acquired/lent-to fields yet.
+
+## Extension — borrower tracking on copies (2026-12-23)
+
+- **Model/UI:** `DetailCopy` parses `lent_to`; copy line appends `· lent to <name>`; inline **Copy lent to** field added to the physical copy edit form (`Msg.CopyLentToChanged`, `Model.copy_edit_lent_to`, included in `copy_edit_body`, prefilled by `SelectCopy` and cleared by cancel/open). VM copy test asserts the PATCH `lent_to` field, response parsing and cancel reset (**34/34**).
+- **Real browser smoke:** fills `Copy lent to` = `Sam` alongside location/ownership/condition/notes, saves, and asserts the copy line contains `lent to Sam` plus `Copy notes: Borrowed by Sam`; `WEB REAL SMOKE OK`.
+- **Artifact:** `web/surface.wasm` **1,437,812 B**, SHA-256 `1c8a10f08ea4365fafa5e2575d1c405a27384beaf08f946e89bed9f15ef77547`.
+- **Limits:** free-text borrower only; no due date/history/contacts; Web-only editing.

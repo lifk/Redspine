@@ -366,13 +366,20 @@ def main():
                         phys = c; break
         check("add physical copy creates physical edition/copy", st == 201 and phys is not None and phys.get("ownership_status") == "owned" and phys.get("condition") == "like_new" and phys.get("location") == "Shelf B", f"status={st} {text[:200]}")
         copy_id = (phys or {}).get("id", "")
-        st, _, _, text, copy_pat = req(p, "PATCH", f"/api/v1/copies/{copy_id}", {"ownership_status": "lent", "condition": "fair", "location": "", "notes": "Borrowed by Sam"}, headers=web)
+        st, _, _, text, copy_pat = req(p, "PATCH", f"/api/v1/copies/{copy_id}", {"ownership_status": "lent", "condition": "fair", "location": "", "notes": "Borrowed by Sam", "lent_to": "Sam"}, headers=web)
         pc = None
         for ed in (copy_pat or {}).get("editions", []):
             for c in ed.get("copies", []):
                 if c.get("id") == copy_id:
                     pc = c
-        check("PATCH copy updates ownership/condition/clears location/notes", st == 200 and pc is not None and pc.get("ownership_status") == "lent" and pc.get("condition") == "fair" and pc.get("location") is None and pc.get("notes") == "Borrowed by Sam", f"status={st} {text[:200]}")
+        check("PATCH copy updates ownership/condition/clears location/notes", st == 200 and pc is not None and pc.get("ownership_status") == "lent" and pc.get("condition") == "fair" and pc.get("location") is None and pc.get("notes") == "Borrowed by Sam" and pc.get("lent_to") == "Sam", f"status={st} {text[:200]}")
+        st, _, _, text, copy_ret = req(p, "PATCH", f"/api/v1/copies/{copy_id}", {"ownership_status": "owned", "location": "Desk"}, headers=web)
+        rc = None
+        for ed in (copy_ret or {}).get("editions", []):
+            for c in ed.get("copies", []):
+                if c.get("id") == copy_id:
+                    rc = c
+        check("PATCH copy away from lent clears lent_to and sets location", st == 200 and rc is not None and rc.get("ownership_status") == "owned" and rc.get("lent_to") is None and rc.get("location") == "Desk", f"status={st} {text[:200]}")
         st, _, _, _, badcopy = req(p, "PATCH", f"/api/v1/copies/{copy_id}", {"ownership_status": "stolen"}, headers=web)
         check("PATCH copy invalid ownership -> 422", st == 422, f"status={st}")
         st, _, _, _, _ = req(p, "PATCH", f"/api/v1/copies/{copy_id}", {"condition": "good"}, headers={"Cookie": cookie, "Content-Type": "application/json"})

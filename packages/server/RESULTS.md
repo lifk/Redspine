@@ -343,3 +343,9 @@ python3 packages/server/live_sync_test.py --binary <tmp>/redspine-server --port 
 - **WorkDetail:** `CopyDetail` adds `notes` (nullable string).
 - **Verification:** `blood test packages/server` → **17/17** (cover test extended with add copy, copy patch, revision bump, validation, CSRF and 404 checks); `live_ingest_test.py` → **89/89**; offline gate **PASS=17 FAIL=0**.
 - **Limits:** no copy deletion, acquisition price/date/lent-to tracking or edition binding edit; Web copy edit form only targets physical copies.
+
+## Borrower tracking on copies (2026-12-23)
+
+- **API:** `CopyDetail` adds `lent_to`; `POST /api/v1/works/{id}/copies` and `PATCH /api/v1/copies/{id}` accept optional trimmed `lent_to` (≤100 chars, empty clears); PATCH clears `lent_to` automatically when `ownership_status` changes away from `lent` without an explicit `lent_to`. Empty patch includes `lent_to` in the required-one-of check.
+- **Verification:** `blood test packages/server` → **17/17**; `live_ingest_test.py` → **90/90** (lent_to set with lending patch, then cleared when ownership returns to owned + Desk location); offline gate **PASS=18 FAIL=0**.
+- **Limits:** no due dates/lending history/borrower contacts; `lent_at` remains unused.
