@@ -20,6 +20,7 @@ pub struct SettingsView {
     pub irc_timeout_ms: u64,
     pub metadata_openlibrary: bool,
     pub metadata_googlebooks_configured: bool,
+    pub metadata_hardcover_configured: bool,
     pub metadata_fixture: bool,
 }
 
@@ -34,6 +35,8 @@ struct SettingsUpdateRequest {
     irc_nick: str,
     irc_ca_file: str,
     irc_timeout_ms: u64,
+    google_books_api_key: Option<str>,
+    hardcover_api_key: Option<str>,
 }
 
 fn setting_get(key: str) -> Option<str> needs { sql.Db } {
@@ -129,6 +132,32 @@ fn setting_token_ok(value: str, max_len: u64) -> bool {
     true
 }
 
+fn setting_secret(db_key: str, env_one: str, env_two: str) -> str needs { sql.Db, std.sys.Env } {
+    match setting_get(db_key) {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() > 0u64 { return t }
+        }
+        .None => {}
+    }
+    match setting_env(env_one) {
+        .Some(v) => return v,
+        .None => {}
+    }
+    match setting_env(env_two) {
+        .Some(v) => return v,
+        .None => {}
+    }
+    "".clone()
+}
+
+/// Effective provider API keys (stored from Options, falling back to environment variables).
+pub fn metadata_provider_keys() -> (str, str) needs { sql.Db, std.sys.Env } {
+    let gb: str = setting_secret("metadata_googlebooks_key".clone(), "GOOGLE_BOOKS_API_KEY".clone(), "REDSPINE_GOOGLEBOOKS_KEY".clone())
+    let hc: str = setting_secret("metadata_hardcover_key".clone(), "HARDCOVER_API_KEY".clone(), "REDSPINE_HARDCOVER_KEY".clone())
+    (gb, hc)
+}
+
 /// Resolve effective options: database values saved from the Web Options page take
 /// precedence, falling back to environment variables and then safe defaults.
 pub fn settings_effective() -> SettingsView needs { sql.Db, std.sys.Env } {
@@ -159,7 +188,9 @@ pub fn settings_effective() -> SettingsView needs { sql.Db, std.sys.Env } {
     }
     let timeout_ms: u64 = setting_u64("irc_timeout_ms".clone(), "REDSPINE_IRC_TIMEOUT_MS".clone(), 15_000u64)
     let ready: bool = enabled && setting_host_ok(host.clone()) && port > 0u64 && port <= 65_535u64 && channel.starts_with("#")
-    let googlebooks: bool = setting_env("GOOGLE_BOOKS_API_KEY") is .Some(_) || setting_env("REDSPINE_GOOGLEBOOKS_KEY") is .Some(_)
+    let provider_keys = metadata_provider_keys()
+    let googlebooks: bool = provider_keys.0.len() > 0u64
+    let hardcover: bool = provider_keys.1.len() > 0u64
     let fixture: bool = setting_env_flag("REDSPINE_METADATA_FIXTURE".clone()) || setting_env_flag("REDSPINE_GOOGLEBOOKS_FIXTURE".clone())
     SettingsView {
         acquisition_enabled: enabled,
@@ -174,6 +205,7 @@ pub fn settings_effective() -> SettingsView needs { sql.Db, std.sys.Env } {
         irc_timeout_ms: timeout_ms,
         metadata_openlibrary: true,
         metadata_googlebooks_configured: googlebooks,
+        metadata_hardcover_configured: hardcover,
         metadata_fixture: fixture,
     }
 }
@@ -234,6 +266,14 @@ pub fn handle_options_put(req: http.Request) -> http.Response needs { sql.Db, st
     if input.irc_timeout_ms < 1_000u64 || input.irc_timeout_ms > 120_000u64 {
         return error_422("IRC timeout must be 1000..120000 milliseconds")
     }
+    let gb_key: str = match input.google_books_api_key { .Some(v) => v.trim().clone(), .None => "".clone() }
+    let hc_key: str = match input.hardcover_api_key { .Some(v) => v.trim().clone(), .None => "".clone() }
+    if gb_key.len() > 0u64 && (!setting_token_ok(gb_key.clone(), 512u64) || gb_key.len() > 512u64) {
+        return error_422("Google Books API key is invalid")
+    }
+    if hc_key.len() > 0u64 && (!setting_token_ok(hc_key.clone(), 512u64) || hc_key.len() > 512u64) {
+        return error_422("Hardcover API token is invalid")
+    }
     let now: i64 = now_ms()
     let ok: bool = true
     if !setting_put("irc_enabled".clone(), if input.acquisition_enabled { "1".clone() } else { "0".clone() }, now) { ok = false }
@@ -244,6 +284,12 @@ pub fn handle_options_put(req: http.Request) -> http.Response needs { sql.Db, st
     if !setting_put("irc_nick".clone(), nick, now) { ok = false }
     if !setting_put("irc_ca_file".clone(), ca_file, now) { ok = false }
     if !setting_put("irc_timeout_ms".clone(), setting_u64_text(input.irc_timeout_ms), now) { ok = false }
+    if gb_key.len() > 0u64 {
+        if !setting_put("metadata_googlebooks_key".clone(), gb_key, now) { ok = false }
+    }
+    if hc_key.len() > 0u64 {
+        if !setting_put("metadata_hardcover_key".clone(), hc_key, now) { ok = false }
+    }
     if !ok { return error_500() }
     http.Response.json(200u16, settings_effective())
 }

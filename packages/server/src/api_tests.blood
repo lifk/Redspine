@@ -1111,3 +1111,73 @@ test "cover resize variants thumbnail and large are generated, cached and served
         }
     }
 }
+
+test "rich metadata work create persists edition identifiers series genres and provider keys" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 14u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            let rich: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Dune".clone(),
+                authors: ["Frank Herbert".clone()],
+                subtitle: Option.Some("Deluxe Edition".clone()),
+                description: Option.Some("A desert planet.".clone()),
+                publisher: Option.Some("Ace Books".clone()),
+                published_date: Option.Some("1965-08-01".clone()),
+                language: Option.Some("en".clone()),
+                page_count: Option.Some(412u64),
+                isbn10: Option.Some("0441013597".clone()),
+                isbn13: Option.Some("9780441013593".clone()),
+                series_name: Option.Some("Dune Chronicles".clone()),
+                series_position: Option.Some("1".clone()),
+                genres: Option.Some(["Science Fiction".clone(), "Fiction".clone()]),
+            }))
+            assert rich.status == 201u16
+            let wid: str = rich.json<WorkView>()?.id.clone()
+            let det_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${wid}").header("Cookie", cookie.clone()))
+            assert det_res.status == 200u16
+            let det: WorkDetail = det_res.json<WorkDetail>()?
+            assert det.title == "Dune" && match det.description { .Some(d) => d == "A desert planet.", .None => false }
+            assert match det.first_published { .Some(d) => d == "1965-08-01", .None => false }
+            assert match det.series_name { .Some(s) => s == "Dune Chronicles", .None => false }
+            assert match det.series_position { .Some(s) => s == "1", .None => false }
+            assert det.genres.len() == 2u64 && det.genres[0u64] == "Science Fiction" && det.genres[1u64] == "Fiction"
+            assert det.editions.len() == 1u64
+            let ed = det.editions[0u64].clone()
+            assert match ed.publisher { .Some(v) => v == "Ace Books", .None => false }
+            assert match ed.publication_date { .Some(v) => v == "1965-08-01", .None => false }
+            assert match ed.language { .Some(v) => v == "en", .None => false }
+            assert ed.page_count == Option.Some(412u64)
+            assert match ed.isbn10 { .Some(v) => v == "0441013597", .None => false }
+            assert match ed.isbn13 { .Some(v) => v == "9780441013593", .None => false }
+
+            let bad_isbn: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"title\":\"Bad\",\"authors\":[\"A\"],\"isbn13\":\"9780441013594\"}"))
+            assert bad_isbn.status == 422u16
+            let bad_pages: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"title\":\"Bad\",\"authors\":[\"A\"],\"page_count\":999999}"))
+            assert bad_pages.status == 422u16
+
+            let gb_before: http.TestRes = srv.call(http.TestReq.get("/api/v1/options").header("Cookie", cookie.clone()))
+            assert gb_before.status == 200u16
+            let before_view: SettingsView = gb_before.json<SettingsView>()?
+            assert !before_view.metadata_googlebooks_configured && !before_view.metadata_hardcover_configured
+            let key_put: http.TestRes = srv.call(http.TestReq.put("/api/v1/options").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"acquisition_enabled\":false,\"irc_host\":\"irc.example\",\"irc_port\":6697,\"irc_channel\":\"#ebooks\",\"irc_bot\":\"search\",\"irc_nick\":\"Redspine\",\"irc_ca_file\":\"\",\"irc_timeout_ms\":15000,\"google_books_api_key\":\"secret-gb-key\",\"hardcover_api_key\":\"secret-hc-token\"}"))
+            assert key_put.status == 200u16
+            let after_view: SettingsView = key_put.json<SettingsView>()?
+            assert after_view.metadata_googlebooks_configured && after_view.metadata_hardcover_configured
+            let put_raw: str = key_put.body_text()?
+            assert !std.text.contains(put_raw.clone(), "secret-gb-key") && !std.text.contains(put_raw, "secret-hc-token")
+            let key_get: http.TestRes = srv.call(http.TestReq.get("/api/v1/options").header("Cookie", cookie.clone()))
+            let got: SettingsView = key_get.json<SettingsView>()?
+            assert got.metadata_googlebooks_configured && got.metadata_hardcover_configured
+            let get_raw: str = key_get.body_text()?
+            assert !std.text.contains(get_raw.clone(), "secret-gb-key") && !std.text.contains(get_raw, "secret-hc-token")
+        }
+    }
+}

@@ -33,6 +33,11 @@ struct EditionDetail {
     title: str,
     binding: str,
     page_count: Option<u64>,
+    publisher: Option<str>,
+    publication_date: Option<str>,
+    language: Option<str>,
+    isbn10: Option<str>,
+    isbn13: Option<str>,
     copies: Vec<CopyDetail>,
 }
 
@@ -43,6 +48,10 @@ struct WorkDetail {
     authors: Vec<str>,
     subtitle: Option<str>,
     description: Option<str>,
+    first_published: Option<str>,
+    series_name: Option<str>,
+    series_position: Option<str>,
+    genres: Vec<str>,
     revision: u64,
     cover_image_id: str,
     cover_url: str,
@@ -57,6 +66,7 @@ struct DetailWorkRow {
     title: str,
     subtitle: str,
     description: str,
+    first_published: str,
     revision: i64,
     authors: str,
     cover_image_id: str,
@@ -68,6 +78,26 @@ struct DetailEditionRow {
     title: str,
     binding: str,
     page_count: i64,
+    publisher: str,
+    publication_date: str,
+    language: str,
+}
+
+@derive(sql.Row)
+struct DetailIdentifierRow {
+    scheme: str,
+    value: str,
+}
+
+@derive(sql.Row)
+struct DetailSeriesRow {
+    name: str,
+    position_label: str,
+}
+
+@derive(sql.Row)
+struct DetailGenreRow {
+    name: str,
 }
 
 @derive(sql.Row)
@@ -97,18 +127,28 @@ struct DetailAssetRow {
 
 pub fn get_work_detail(work_id: str) -> Option<WorkDetail> needs { sql.Db } fails { sql.Error } {
     let row: Option<DetailWorkRow> = sql.query_opt<DetailWorkRow>(
-        "SELECT w.id AS id, w.title AS title, COALESCE(w.subtitle, '') AS subtitle, COALESCE(w.description, '') AS description, w.revision AS revision, COALESCE(s.authors, '') AS authors, COALESCE(w.cover_image_id, '') AS cover_image_id FROM works w LEFT JOIN work_search s ON s.work_id = w.id WHERE w.id = ? AND w.deleted_at IS NULL LIMIT 1",
+        "SELECT w.id AS id, w.title AS title, COALESCE(w.subtitle, '') AS subtitle, COALESCE(w.description, '') AS description, COALESCE(w.first_published, '') AS first_published, w.revision AS revision, COALESCE(s.authors, '') AS authors, COALESCE(w.cover_image_id, '') AS cover_image_id FROM works w LEFT JOIN work_search s ON s.work_id = w.id WHERE w.id = ? AND w.deleted_at IS NULL LIMIT 1",
         [sql.text(work_id)],
     )?
     let w: DetailWorkRow = match row { .Some(v) => v, .None => return Option.None }
     let authors: Vec<str> = authors_for_work(w.id.clone(), w.authors.clone())?
     let editions_rows: Vec<DetailEditionRow> = sql.query_as<DetailEditionRow>(
-        "SELECT id AS id, COALESCE(title, '') AS title, binding AS binding, COALESCE(page_count, 0) AS page_count FROM editions WHERE work_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
+        "SELECT id AS id, COALESCE(title, '') AS title, binding AS binding, COALESCE(page_count, 0) AS page_count, COALESCE(publisher, '') AS publisher, COALESCE(publication_date, '') AS publication_date, COALESCE(language, '') AS language FROM editions WHERE work_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
         [sql.text(work_id.clone())],
     )?
     let editions: Vec<EditionDetail> = Vec.with_capacity<EditionDetail>(editions_rows.len())
     for i in 0..editions_rows.len() {
         let e = editions_rows[i].clone()
+        let id_rows: Vec<DetailIdentifierRow> = sql.query_as<DetailIdentifierRow>(
+            "SELECT scheme AS scheme, value AS value FROM identifiers WHERE entity_type = 'edition' AND entity_id = ? AND scheme IN ('isbn10', 'isbn13') ORDER BY scheme ASC, created_at ASC",
+            [sql.text(e.id.clone())],
+        )?
+        let mut_isbn10: Option<str> = Option.None
+        let mut_isbn13: Option<str> = Option.None
+        for ii in 0..id_rows.len() {
+            if id_rows[ii].scheme == "isbn10" && mut_isbn10 is .None { mut_isbn10 = Option.Some(id_rows[ii].value.clone()) }
+            if id_rows[ii].scheme == "isbn13" && mut_isbn13 is .None { mut_isbn13 = Option.Some(id_rows[ii].value.clone()) }
+        }
         let copies_rows: Vec<DetailCopyRow> = sql.query_as<DetailCopyRow>(
             "SELECT id AS id, kind AS kind, ownership_status AS ownership_status, condition AS condition, COALESCE(location, '') AS location, COALESCE(notes, '') AS notes, COALESCE(lent_to, '') AS lent_to FROM copies WHERE edition_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
             [sql.text(e.id.clone())],
@@ -152,8 +192,29 @@ pub fn get_work_detail(work_id: str) -> Option<WorkDetail> needs { sql.Db } fail
             title: e.title,
             binding: e.binding,
             page_count: if e.page_count > 0i64 { Option.Some(e.page_count.to_u64()) } else { Option.None },
+            publisher: if e.publisher.len() > 0u64 { Option.Some(e.publisher) } else { Option.None },
+            publication_date: if e.publication_date.len() > 0u64 { Option.Some(e.publication_date) } else { Option.None },
+            language: if e.language.len() > 0u64 { Option.Some(e.language) } else { Option.None },
+            isbn10: mut_isbn10,
+            isbn13: mut_isbn13,
             copies: copies,
         })
+    }
+    let series_rows: Vec<DetailSeriesRow> = sql.query_as<DetailSeriesRow>(
+        "SELECT s.name AS name, COALESCE(ws.position_label, '') AS position_label FROM work_series ws JOIN series s ON s.id = ws.series_id WHERE ws.work_id = ? AND s.deleted_at IS NULL ORDER BY ws.is_primary DESC, s.name ASC LIMIT 1",
+        [sql.text(work_id.clone())],
+    )?
+    let genre_rows: Vec<DetailGenreRow> = sql.query_as<DetailGenreRow>(
+        "SELECT g.name AS name FROM work_genre wg JOIN genres g ON g.id = wg.genre_id WHERE wg.work_id = ? AND g.deleted_at IS NULL ORDER BY wg.is_primary DESC, g.name ASC LIMIT 12",
+        [sql.text(work_id.clone())],
+    )?
+    let genre_names: Vec<str> = Vec.with_capacity<str>(genre_rows.len())
+    for gi in 0..genre_rows.len() { genre_names.push(genre_rows[gi].name.clone()) }
+    let mut_series_name: Option<str> = Option.None
+    let mut_series_pos: Option<str> = Option.None
+    if series_rows.len() > 0u64 {
+        mut_series_name = Option.Some(series_rows[0u64].name.clone())
+        if series_rows[0u64].position_label.len() > 0u64 { mut_series_pos = Option.Some(series_rows[0u64].position_label.clone()) }
     }
     Option.Some(WorkDetail {
         id: w.id,
@@ -161,6 +222,10 @@ pub fn get_work_detail(work_id: str) -> Option<WorkDetail> needs { sql.Db } fail
         authors: authors,
         subtitle: if w.subtitle.len > 0u64 { Option.Some(w.subtitle) } else { Option.None },
         description: if w.description.len > 0u64 { Option.Some(w.description) } else { Option.None },
+        first_published: if w.first_published.len > 0u64 { Option.Some(w.first_published) } else { Option.None },
+        series_name: mut_series_name,
+        series_position: mut_series_pos,
+        genres: genre_names,
         revision: if w.revision > 0i64 { w.revision.to_u64() } else { 1u64 },
         cover_image_id: w.cover_image_id.clone(),
         cover_url: cover_url_for_id(w.cover_image_id.clone()),
@@ -429,7 +494,7 @@ pub fn handle_work_copy_add(req: http.Request) -> http.Response needs { sql.Db, 
     }
     let work_opt: Option<DetailWorkRow> = try {
         sql.query_opt<DetailWorkRow>(
-            "SELECT w.id AS id, w.title AS title, COALESCE(w.subtitle, '') AS subtitle, COALESCE(w.description, '') AS description, w.revision AS revision, COALESCE(s.authors, '') AS authors, COALESCE(w.cover_image_id, '') AS cover_image_id FROM works w LEFT JOIN work_search s ON s.work_id = w.id WHERE w.id = ? AND w.deleted_at IS NULL LIMIT 1",
+            "SELECT w.id AS id, w.title AS title, COALESCE(w.subtitle, '') AS subtitle, COALESCE(w.description, '') AS description, COALESCE(w.first_published, '') AS first_published, w.revision AS revision, COALESCE(s.authors, '') AS authors, COALESCE(w.cover_image_id, '') AS cover_image_id FROM works w LEFT JOIN work_search s ON s.work_id = w.id WHERE w.id = ? AND w.deleted_at IS NULL LIMIT 1",
             [sql.text(work_id.clone())],
         )?
     } catch { _ => return error_500() }

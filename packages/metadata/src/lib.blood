@@ -4,9 +4,12 @@ namespace redspine_metadata
 
 pub const SOURCE_OPENLIBRARY: str = "openlibrary"
 pub const SOURCE_GOOGLEBOOKS: str = "googlebooks"
+pub const SOURCE_HARDCOVER: str = "hardcover"
 pub const OL_HOST: str = "openlibrary.org"
 pub const GB_HOST: str = "www.googleapis.com"
-pub const OL_FIELDS: str = "key,title,author_name,first_publish_year,publisher,isbn,cover_i"
+pub const HC_HOST: str = "api.hardcover.app"
+pub const HC_GRAPHQL_PATH: str = "/v1/graphql"
+pub const OL_FIELDS: str = "key,title,subtitle,author_name,first_publish_year,publish_date,publisher,language,isbn,number_of_pages_median,subject,cover_i"
 pub const DEFAULT_TIMEOUT_MS: u32 = 12_000u32
 pub const DEFAULT_MAX_RESPONSE: u64 = 4_194_304u64
 pub const MAX_LIMIT: u64 = 20u64
@@ -18,9 +21,17 @@ pub struct ProviderCandidate {
     pub title: str = ""
     pub subtitle: str = ""
     pub authors: Vec<str> = []
+    pub description: str = ""
     pub publish_year: Option<u64> = Option.None
+    pub published_date: str = ""
     pub publishers: Vec<str> = []
+    pub language: str = ""
+    pub page_count: Option<u64> = Option.None
+    pub isbn10: Option<str> = Option.None
     pub isbn13: Option<str> = Option.None
+    pub genres: Vec<str> = []
+    pub series_name: str = ""
+    pub series_position: str = ""
     pub cover_id: Option<u64> = Option.None
     pub cover_url: str = ""
 }
@@ -38,10 +49,15 @@ pub enum MetadataError {
 struct OlDoc {
     key: Option<str>,
     title: Option<str>,
+    subtitle: Option<str>,
     author_name: Option<Vec<str>>,
     first_publish_year: Option<u64>,
+    publish_date: Option<Vec<str>>,
     publisher: Option<Vec<str>>,
+    language: Option<Vec<str>>,
     isbn: Option<Vec<str>>,
+    number_of_pages_median: Option<u64>,
+    subject: Option<Vec<str>>,
     cover_i: Option<u64>,
 }
 
@@ -149,6 +165,58 @@ pub fn url_encode(s: str) -> str {
     out.finish()
 }
 
+fn u64_text(n: u64) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(24u64)
+    b.push_u64(n)
+    b.finish()
+}
+
+/// Converts a valid 978 ISBN-13 into its ISBN-10 form when possible.
+pub fn isbn10_from_isbn13(isbn13: str) -> Option<str> {
+    let raw: str = isbn13.trim().clone()
+    if raw.len() != 13u64 || !std.text.starts_with(raw.clone(), "978") { return Option.None }
+    let sum: i64 = 0i64
+    for i in 0..9u64 {
+        let c: u8 = raw.byte(3u64 + i)
+        if c < 48u8 || c > 57u8 { return Option.None }
+        let d: i64 = (c - 48u8).to_i64()
+        sum += d * (10i64 - i.to_i64())
+    }
+    let check_val: i64 = (11i64 - (sum % 11i64)) % 11i64
+    let out: std.text.Builder = std.text.Builder.with_capacity(10u64)
+    for i in 0..9u64 { out.push_byte(raw.byte(3u64 + i)) }
+    if check_val == 10i64 { out.push_byte(88u8) } else { out.push_byte(48u8 + check_val.to_u8()) }
+    Option.Some(out.finish())
+}
+
+fn cap_strings(list: Option<Vec<str>>, max_n: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match list {
+        .Some(v) => {
+            let n: u64 = if v.len() > max_n { max_n } else { v.len() }
+            for i in 0..n {
+                let t: str = v[i].trim().clone()
+                if t.len() > 0u64 { out.push(t) }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+fn first_text(list: Option<Vec<str>>) -> str {
+    match list {
+        .Some(v) => {
+            for i in 0..v.len() {
+                let t: str = v[i].trim().clone()
+                if t.len() > 0u64 { return t }
+            }
+            "".clone()
+        }
+        .None => "".clone(),
+    }
+}
+
 pub fn ol_isbn_path(isbn13: str) -> str {
     "/search.json?q=isbn%3A${isbn13}&fields=${OL_FIELDS}&limit=3"
 }
@@ -230,6 +298,13 @@ pub fn parse_openlibrary(body: str) -> Result<Vec<ProviderCandidate>, MetadataEr
             },
             .None => Option.None,
         }
+        let isbn10: Option<str> = match isbn13.clone() {
+            .Some(n) => isbn10_from_isbn13(n),
+            .None => Option.None,
+        }
+        let genres: Vec<str> = cap_strings(d.subject.clone(), 12u64)
+        let pub_date: str = first_text(d.publish_date.clone())
+        let language: str = first_text(d.language.clone())
         let cover: Option<u64> = d.cover_i.clone()
         let c_url: str = match cover.clone() {
             .Some(id) => cover_url(id, "M"),
@@ -239,11 +314,19 @@ pub fn parse_openlibrary(body: str) -> Result<Vec<ProviderCandidate>, MetadataEr
             source: SOURCE_OPENLIBRARY.clone(),
             source_ref: match d.key.clone() { .Some(k) => k.clone(), .None => "".clone() },
             title: title,
-            subtitle: "".clone(),
+            subtitle: match d.subtitle.clone() { .Some(st) => st.trim().clone(), .None => "".clone() },
             authors: authors,
+            description: "".clone(),
             publish_year: d.first_publish_year.clone(),
+            published_date: pub_date,
             publishers: publishers,
+            language: language,
+            page_count: d.number_of_pages_median.clone(),
+            isbn10: isbn10,
             isbn13: isbn13,
+            genres: genres,
+            series_name: "".clone(),
+            series_position: "".clone(),
             cover_id: cover,
             cover_url: c_url,
         })
@@ -273,6 +356,10 @@ struct GbVolumeInfo {
     subtitle: Option<str>,
     authors: Option<Vec<str>>,
     publisher: Option<str>,
+    description: Option<str>,
+    language: Option<str>,
+    @std.Json(rename: "pageCount") page_count: Option<u64>,
+    categories: Option<Vec<str>>,
     @std.Json(rename: "publishedDate") published_date: Option<str>,
     @std.Json(rename: "industryIdentifiers") industry_identifiers: Option<Vec<GbIdentifier>>,
     @std.Json(rename: "imageLinks") image_links: Option<GbImageLinks>,
@@ -344,10 +431,10 @@ pub fn gb_year(raw: str) -> Option<u64> {
     Option.Some(y)
 }
 
-fn gb_isbn_from_identifiers(ids: Option<Vec<GbIdentifier>>) -> Option<str> {
+fn gb_isbns_from_identifiers(ids: Option<Vec<GbIdentifier>>) -> (Option<str>, Option<str>) {
     let list = match ids { .Some(v) => v, .None => Vec.new<GbIdentifier>() }
     let isbn13: Option<str> = Option.None
-    let isbn10: Option<str> = Option.None
+    let isbn10_raw: Option<str> = Option.None
     for i in 0..list.len() {
         let ent = list[i].clone()
         let raw = match ent.identifier { .Some(v) => v.trim().clone(), .None => "".clone() }
@@ -356,14 +443,19 @@ fn gb_isbn_from_identifiers(ids: Option<Vec<GbIdentifier>>) -> Option<str> {
         let kind = match ent.id_type { .Some(v) => v.trim().clone(), .None => "".clone() }
         if kind == "ISBN_13" && isbn13 is .None {
             isbn13 = Option.Some(norm)
-        } else if kind == "ISBN_10" && isbn10 is .None {
-            isbn10 = Option.Some(norm)
-        } else if isbn13 is .None && isbn10 is .None {
-            isbn10 = Option.Some(norm)
+        } else if kind == "ISBN_10" {
+            if isbn10_raw is .None { isbn10_raw = Option.Some(norm.clone()) }
+            if isbn13 is .None { isbn13 = Option.Some(norm) }
+        } else if isbn13 is .None && isbn10_raw is .None {
+            isbn10_raw = Option.Some(norm.clone())
+            isbn13 = Option.Some(norm)
         }
     }
-    if isbn13 is .Some(v) { return Option.Some(v) }
-    isbn10
+    let isbn10: Option<str> = match isbn10_raw {
+        .Some(raw) => isbn10_from_isbn13(raw)
+        .None => match isbn13.clone() { .Some(n) => isbn10_from_isbn13(n), .None => Option.None },
+    }
+    (isbn13, isbn10)
 }
 
 /// Parses a Google Books volumes JSON response into provider-neutral candidates.
@@ -402,11 +494,12 @@ pub fn parse_googlebooks(body: str) -> Result<Vec<ProviderCandidate>, MetadataEr
             },
             .None => {}
         }
-        let year: Option<u64> = match vi.published_date {
+        let pub_date: str = match vi.published_date.clone() { .Some(d) => d.trim().clone(), .None => "".clone() }
+        let year: Option<u64> = match vi.published_date.clone() {
             .Some(d) => gb_year(d),
             .None => Option.None,
         }
-        let isbn13: Option<str> = gb_isbn_from_identifiers(vi.industry_identifiers)
+        let (isbn13, isbn10) = gb_isbns_from_identifiers(vi.industry_identifiers)
         let cover_url: str = match vi.image_links {
             .Some(links) => match links.thumbnail {
                 .Some(u) => {
@@ -430,9 +523,17 @@ pub fn parse_googlebooks(body: str) -> Result<Vec<ProviderCandidate>, MetadataEr
             title: title,
             subtitle: match vi.subtitle { .Some(st) => st.trim().clone(), .None => "".clone() },
             authors: move authors,
+            description: match vi.description { .Some(d) => d.trim().clone(), .None => "".clone() },
             publish_year: year,
+            published_date: pub_date,
             publishers: move publishers,
+            language: match vi.language { .Some(l) => l.trim().clone(), .None => "".clone() },
+            page_count: vi.page_count,
+            isbn10: isbn10,
             isbn13: isbn13,
+            genres: cap_strings(vi.categories, 8u64),
+            series_name: "".clone(),
+            series_position: "".clone(),
             cover_id: Option.None,
             cover_url: cover_url,
         })
@@ -440,7 +541,7 @@ pub fn parse_googlebooks(body: str) -> Result<Vec<ProviderCandidate>, MetadataEr
     Result.Ok(out)
 }
 
-fn gb_append_api_key(path: str) -> str needs { std.sys.Env } {
+pub fn googlebooks_api_key_env() -> str needs { std.sys.Env } {
     let key: str = ""
     match std.sys.Env.var("GOOGLE_BOOKS_API_KEY") {
         .Some(v) => {
@@ -458,12 +559,17 @@ fn gb_append_api_key(path: str) -> str needs { std.sys.Env } {
             .None => {}
         }
     }
-    if key.len() == 0u64 { return path.clone() }
-    "${path}&key=${url_encode(key)}"
+    key
 }
 
-fn request_googlebooks(path: str, timeout_ms: u32, max_bytes: u64) -> Result<Vec<ProviderCandidate>, MetadataError>
-    needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
+fn gb_append_api_key_with(path: str, key: str) -> str {
+    let k: str = key.trim().clone()
+    if k.len() == 0u64 { return path.clone() }
+    "${path}&key=${url_encode(k)}"
+}
+
+fn request_googlebooks_with_key(path: str, timeout_ms: u32, max_bytes: u64, key: str) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
     let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
     headers.push(redspine_egress.HttpHeader { name: "Accept".clone(), value: "application/json".clone() })
     let opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
@@ -472,7 +578,7 @@ fn request_googlebooks(path: str, timeout_ms: u32, max_bytes: u64) -> Result<Vec
         max_response_bytes: if max_bytes == 0u64 { DEFAULT_MAX_RESPONSE } else { max_bytes },
     }
     let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
-    let full_path: str = gb_append_api_key(path)
+    let full_path: str = gb_append_api_key_with(path, key)
     let resp: redspine_egress.HttpsResponse = try {
         redspine_egress.https_request("GET", GB_HOST.clone(), 443u32, full_path, headers.view_of(), empty.view_of(), opts)?
     } catch {
@@ -489,32 +595,45 @@ fn request_googlebooks(path: str, timeout_ms: u32, max_bytes: u64) -> Result<Vec
     parse_googlebooks(body)
 }
 
-pub fn lookup_googlebooks_isbn(raw_isbn: str, timeout_ms: u32) -> Result<Vec<ProviderCandidate>, MetadataError>
-    needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
+pub fn lookup_googlebooks_isbn_with_key(raw_isbn: str, timeout_ms: u32, key: str) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
     let isbn: str = match normalize_isbn(raw_isbn) {
         .Some(n) => n,
         .None => return Result.Err(MetadataError.InvalidIsbn { input: raw_isbn.clone() }),
     }
     let path: str = gb_isbn_path(isbn.clone())
-    match request_googlebooks(path, timeout_ms, DEFAULT_MAX_RESPONSE) {
+    match request_googlebooks_with_key(path, timeout_ms, DEFAULT_MAX_RESPONSE, key) {
         .Err(e) => Result.Err(e),
         .Ok(list) => {
             for i in 0..list.len() {
                 list[i].isbn13 = Option.Some(isbn.clone())
+                if list[i].isbn10 is .None {
+                    list[i].isbn10 = isbn10_from_isbn13(isbn.clone())
+                }
             }
             Result.Ok(list)
         },
     }
 }
 
-pub fn lookup_googlebooks_search(title: str, author: str, limit: u64, timeout_ms: u32) -> Result<Vec<ProviderCandidate>, MetadataError>
+pub fn lookup_googlebooks_isbn(raw_isbn: str, timeout_ms: u32) -> Result<Vec<ProviderCandidate>, MetadataError>
     needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
+    lookup_googlebooks_isbn_with_key(raw_isbn, timeout_ms, googlebooks_api_key_env())
+}
+
+pub fn lookup_googlebooks_search_with_key(title: str, author: str, limit: u64, timeout_ms: u32, key: str) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
     let path: str = try {
         gb_search_path(title, author, limit)?
     } catch {
         e => return Result.Err(e),
     }
-    request_googlebooks(path, timeout_ms, DEFAULT_MAX_RESPONSE)
+    request_googlebooks_with_key(path, timeout_ms, DEFAULT_MAX_RESPONSE, key)
+}
+
+pub fn lookup_googlebooks_search(title: str, author: str, limit: u64, timeout_ms: u32) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
+    lookup_googlebooks_search_with_key(title, author, limit, timeout_ms, googlebooks_api_key_env())
 }
 
 fn merge_provider_results(
@@ -539,20 +658,536 @@ fn merge_provider_results(
     }
 }
 
-/// Looks up an ISBN across OpenLibrary and Google Books; a single provider failure falls back to the other.
-pub fn lookup_isbn_all(raw_isbn: str, timeout_ms: u32) -> Result<Vec<ProviderCandidate>, MetadataError>
-    needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
-    let ol = lookup_isbn(raw_isbn.clone(), timeout_ms)
-    let gb = lookup_googlebooks_isbn(raw_isbn, timeout_ms)
-    merge_provider_results(ol, gb)
+// ---------------------------------------------------------------------------
+// Hardcover provider (GraphQL API, optional bearer token)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+struct HcContributor {
+    author: Option<HcAuthor>,
+    contribution: Option<str>,
 }
 
-/// Searches OpenLibrary and Google Books by title/author; partial provider failures are tolerated.
+@derive(std.Json)
+struct HcAuthor {
+    name: Option<str>,
+}
+
+@derive(std.Json)
+struct HcImage {
+    url: Option<str>,
+}
+
+@derive(std.Json)
+struct HcNamed {
+    name: Option<str>,
+}
+
+@derive(std.Json)
+struct HcLanguage {
+    code2: Option<str>,
+}
+
+@derive(std.Json)
+struct HcSeries {
+    name: Option<str>,
+}
+
+@derive(std.Json)
+struct HcSeriesLink {
+    series: Option<HcSeries>,
+    position: Option<f64>,
+}
+
+@derive(std.Json)
+struct HcTag {
+    tag: Option<str>,
+}
+
+@derive(std.Json)
+struct HcCachedTags {
+    @std.Json(rename: "Genre")
+    genre: Option<Vec<HcTag>>,
+}
+
+@derive(std.Json)
+struct HcEdition {
+    title: Option<str>,
+    subtitle: Option<str>,
+    cached_contributors: Option<Vec<HcContributor>>,
+    pages: Option<u64>,
+    release_date: Option<str>,
+    release_year: Option<u64>,
+    image: Option<HcImage>,
+    publisher: Option<HcNamed>,
+    isbn_10: Option<str>,
+    isbn_13: Option<str>,
+    language: Option<HcLanguage>,
+}
+
+@derive(std.Json)
+struct HcBook {
+    id: Option<u64>,
+    slug: Option<str>,
+    title: Option<str>,
+    subtitle: Option<str>,
+    description: Option<str>,
+    cached_contributors: Option<Vec<HcContributor>>,
+    pages: Option<u64>,
+    release_date: Option<str>,
+    release_year: Option<u64>,
+    image: Option<HcImage>,
+    featured_book_series: Option<HcSeriesLink>,
+    cached_tags: Option<HcCachedTags>,
+    editions: Option<Vec<HcEdition>>,
+}
+
+@derive(std.Json)
+struct HcDoc {
+    id: Option<u64>,
+    slug: Option<str>,
+    title: Option<str>,
+    subtitle: Option<str>,
+    description: Option<str>,
+    author_names: Option<Vec<str>>,
+    contributions: Option<Vec<HcContributor>>,
+    cached_contributors: Option<Vec<HcContributor>>,
+    isbns: Option<Vec<str>>,
+    pages: Option<u64>,
+    release_date: Option<str>,
+    release_year: Option<u64>,
+    genres: Option<Vec<str>>,
+    image: Option<HcImage>,
+    featured_series: Option<HcSeriesLink>,
+    featured_book_series: Option<HcSeriesLink>,
+}
+
+@derive(std.Json)
+struct HcHit {
+    document: Option<HcDoc>,
+}
+
+@derive(std.Json)
+struct HcSearchResults {
+    hits: Option<Vec<HcHit>>,
+}
+
+@derive(std.Json)
+struct HcSearch {
+    results: Option<HcSearchResults>,
+}
+
+@derive(std.Json)
+struct HcData {
+    books: Option<Vec<HcBook>>,
+    search: Option<HcSearch>,
+}
+
+@derive(std.Json)
+struct HcResponse {
+    data: Option<HcData>,
+}
+
+fn hc_cover_url(raw: str) -> str {
+    let u: str = raw.trim().clone()
+    if u.len() == 0u64 { return u }
+    if std.text.starts_with(u.clone(), "https://assets.hardcover.app/") { return u }
+    "".clone()
+}
+
+fn hc_text(opt: Option<str>) -> str {
+    match opt {
+        .Some(s) => s.trim().clone(),
+        .None => "".clone(),
+    }
+}
+
+fn hc_num_text(opt: Option<f64>) -> str {
+    match opt {
+        .Some(f) => {
+            let whole: i64 = f.to_i64()
+            let frac: f64 = f - whole.to_f64()
+            if frac > 0.0001f64 || frac < -0.0001f64 {
+                let b: std.text.Builder = std.text.Builder.with_capacity(16u64)
+                b.push_u64(whole.to_u64())
+                let tenths: u64 = ((frac.abs() * 10.0f64) + 0.5f64).to_u64()
+                if tenths > 0u64 && tenths < 10u64 {
+                    b.push_byte(46u8)
+                    b.push_byte(48u8 + tenths.to_u8())
+                }
+                return b.finish()
+            }
+            u64_text(whole.to_u64())
+        }
+        .None => "".clone(),
+    }
+}
+
+fn hc_authors(contributors: Option<Vec<HcContributor>>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match contributors {
+        .Some(list) => {
+            for i in 0..list.len() {
+                let c = list[i].clone()
+                let contrib = hc_text(c.contribution)
+                if contrib.len() > 0u64 && !contrib.eq_ignore_ascii_case("author") { continue }
+                let name = match c.author.clone() {
+                    .Some(a) => hc_text(a.name),
+                    .None => "".clone(),
+                }
+                if name.len() > 0u64 {
+                    out.push(name)
+                    if out.len() >= 12u64 { break }
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+fn hc_pick_isbns(isbns: Option<Vec<str>>) -> (Option<str>, Option<str>) {
+    let isbn13: Option<str> = Option.None
+    let isbn10: Option<str> = Option.None
+    match isbns {
+        .Some(list) => {
+            for i in 0..list.len() {
+                match normalize_isbn(list[i].clone()) {
+                    .Some(n) => {
+                        if isbn13 is .None { isbn13 = Option.Some(n.clone()) }
+                        if isbn10 is .None { isbn10 = isbn10_from_isbn13(n) }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    (isbn13, isbn10)
+}
+
+fn hc_genres(tags: Option<HcCachedTags>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match tags {
+        .Some(t) => match t.genre {
+            .Some(list) => {
+                for i in 0..list.len() {
+                    let g = hc_text(list[i].tag.clone())
+                    if g.len() > 0u64 {
+                        out.push(g)
+                        if out.len() >= 12u64 { break }
+                    }
+                }
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    out
+}
+
+fn hc_series(link: Option<HcSeriesLink>) -> (str, str) {
+    match link {
+        .Some(l) => {
+            let name = match l.series {
+                .Some(s) => hc_text(s.name),
+                .None => "".clone(),
+            }
+            (name, hc_num_text(l.position))
+        }
+        .None => ("".clone(), "".clone()),
+    }
+}
+
+fn hc_image_url(img: Option<HcImage>) -> str {
+    match img {
+        .Some(i) => hc_cover_url(hc_text(i.url)),
+        .None => "".clone(),
+    }
+}
+
+fn hc_parse_book(book: HcBook) -> Option<ProviderCandidate> {
+    let slug = hc_text(book.slug.clone())
+    let id_text = match book.id { .Some(v) => u64_text(v), .None => "".clone() }
+    let source_ref: str = if slug.len() > 0u64 { "hc:${slug}" } else if id_text.len() > 0u64 { "hc:${id_text}" } else { "".clone() }
+    let editions: Vec<HcEdition> = match book.editions.clone() { .Some(v) => v, .None => Vec.new<HcEdition>() }
+    let has_edition: bool = editions.len() > 0u64
+    let edition: HcEdition = if has_edition { editions[0].clone() } else { HcEdition { title: Option.None, subtitle: Option.None, cached_contributors: Option.None, pages: Option.None, release_date: Option.None, release_year: Option.None, image: Option.None, publisher: Option.None, isbn_10: Option.None, isbn_13: Option.None, language: Option.None } }
+    let mut_title: str = if has_edition { hc_text(edition.title.clone()) } else { "".clone() }
+    if mut_title.len() == 0u64 { mut_title = hc_text(book.title.clone()) }
+    if mut_title.len() == 0u64 { return Option.None }
+    let mut_subtitle: str = if has_edition { hc_text(edition.subtitle.clone()) } else { "".clone() }
+    if mut_subtitle.len() == 0u64 { mut_subtitle = hc_text(book.subtitle.clone()) }
+    let mut_authors: Vec<str> = if has_edition { hc_authors(edition.cached_contributors.clone()) } else { Vec.new<str>() }
+    if mut_authors.len() == 0u64 { mut_authors = hc_authors(book.cached_contributors.clone()) }
+    let mut_isbn13: Option<str> = Option.None
+    let mut_isbn10: Option<str> = Option.None
+    if has_edition {
+        let ed13 = hc_text(edition.isbn_13.clone())
+        let ed10 = hc_text(edition.isbn_10.clone())
+        if ed13.len() > 0u64 {
+            match normalize_isbn(ed13.clone()) {
+                .Some(n) => { mut_isbn13 = Option.Some(n.clone()); mut_isbn10 = isbn10_from_isbn13(n) }
+                .None => {}
+            }
+        }
+        if mut_isbn13 is .None && ed10.len() > 0u64 {
+            match normalize_isbn(ed10.clone()) {
+                .Some(n) => { mut_isbn13 = Option.Some(n.clone()); mut_isbn10 = isbn10_from_isbn13(n) }
+                .None => {}
+            }
+        }
+    }
+    let mut_cover: str = if has_edition { hc_image_url(edition.image.clone()) } else { "".clone() }
+    if mut_cover.len() == 0u64 { mut_cover = hc_image_url(book.image.clone()) }
+    let publisher: str = if has_edition {
+        match edition.publisher.clone() {
+            .Some(p) => hc_text(p.name),
+            .None => "".clone(),
+        }
+    } else { "".clone() }
+    let language: str = if has_edition {
+        match edition.language.clone() {
+            .Some(l) => hc_text(l.code2),
+            .None => "".clone(),
+        }
+    } else { "".clone() }
+    let mut_pages: Option<u64> = if has_edition { edition.pages.clone() } else { Option.None }
+    if mut_pages is .None { mut_pages = book.pages.clone() }
+    let mut_release: str = if has_edition { hc_text(edition.release_date.clone()) } else { "".clone() }
+    if mut_release.len() == 0u64 { mut_release = hc_text(book.release_date.clone()) }
+    let mut_year: Option<u64> = gb_year(mut_release.clone())
+    if mut_year is .None {
+        let ey: Option<u64> = if has_edition { edition.release_year.clone() } else { Option.None }
+        match ey {
+            .Some(y) => mut_year = Option.Some(y),
+            .None => match book.release_year.clone() {
+                .Some(y) => mut_year = Option.Some(y),
+                .None => {}
+            }
+        }
+    }
+    let (series_name, series_position) = hc_series(book.featured_book_series.clone())
+    let genres = hc_genres(book.cached_tags.clone())
+    let publishers: Vec<str> = Vec.new<str>()
+    if publisher.len() > 0u64 { publishers.push(publisher) }
+    Option.Some(ProviderCandidate {
+        source: SOURCE_HARDCOVER.clone(),
+        source_ref: source_ref,
+        title: mut_title,
+        subtitle: mut_subtitle,
+        authors: mut_authors,
+        description: hc_text(book.description.clone()),
+        publish_year: mut_year,
+        published_date: mut_release,
+        publishers: publishers,
+        language: language,
+        page_count: mut_pages,
+        isbn10: mut_isbn10,
+        isbn13: mut_isbn13,
+        genres: genres,
+        series_name: series_name,
+        series_position: series_position,
+        cover_id: Option.None,
+        cover_url: mut_cover,
+    })
+}
+
+fn hc_parse_search_doc(doc: HcDoc) -> Option<ProviderCandidate> {
+    let title = hc_text(doc.title.clone())
+    if title.len() == 0u64 { return Option.None }
+    let slug = hc_text(doc.slug.clone())
+    let id_text = match doc.id { .Some(v) => u64_text(v), .None => "".clone() }
+    let source_ref: str = if slug.len() > 0u64 { "hc:${slug}" } else if id_text.len() > 0u64 { "hc:${id_text}" } else { "".clone() }
+    let authors: Vec<str> = {
+        let out: Vec<str> = Vec.new<str>()
+        match doc.author_names.clone() {
+            .Some(list) => {
+                for i in 0..list.len() {
+                    let name = list[i].trim().clone()
+                    if name.len() > 0u64 { out.push(name) }
+                    if out.len() >= 12u64 { break }
+                }
+            }
+            .None => {}
+        }
+        if out.len() > 0u64 { out } else {
+            let cons = hc_authors(doc.contributions.clone())
+            if cons.len() > 0u64 { cons } else { hc_authors(doc.cached_contributors.clone()) }
+        }
+    }
+    let (isbn13, isbn10) = hc_pick_isbns(doc.isbns.clone())
+    let cover = hc_image_url(doc.image.clone())
+    let mut_year: Option<u64> = doc.release_year.clone()
+    let rel_date = hc_text(doc.release_date.clone())
+    if mut_year is .None { mut_year = gb_year(rel_date.clone()) }
+    let mut_series = hc_series(doc.featured_series.clone())
+    if mut_series.0.len() == 0u64 { mut_series = hc_series(doc.featured_book_series.clone()) }
+    let genres: Vec<str> = cap_strings(doc.genres.clone(), 12u64)
+    Option.Some(ProviderCandidate {
+        source: SOURCE_HARDCOVER.clone(),
+        source_ref: source_ref,
+        title: title,
+        subtitle: hc_text(doc.subtitle.clone()),
+        authors: authors,
+        description: hc_text(doc.description.clone()),
+        publish_year: mut_year,
+        published_date: rel_date,
+        publishers: Vec.new<str>(),
+        language: "".clone(),
+        page_count: doc.pages.clone(),
+        isbn10: isbn10,
+        isbn13: isbn13,
+        genres: genres,
+        series_name: mut_series.0,
+        series_position: mut_series.1,
+        cover_id: Option.None,
+        cover_url: cover,
+    })
+}
+
+/// Parses a Hardcover GraphQL books-by-ISBN response.
+pub fn parse_hardcover_books(body: str) -> Result<Vec<ProviderCandidate>, MetadataError> {
+    let resp: HcResponse = try { std.json.decode<HcResponse>(body)? } catch { _ => return Result.Err(MetadataError.Parse { detail: "invalid Hardcover JSON" }) }
+    let data = match resp.data { .Some(d) => d, .None => return Result.Ok(Vec.new<ProviderCandidate>()) }
+    let books: Vec<HcBook> = match data.books { .Some(v) => v, .None => return Result.Ok(Vec.new<ProviderCandidate>()) }
+    let out: Vec<ProviderCandidate> = Vec.with_capacity<ProviderCandidate>(books.len())
+    for i in 0..books.len() {
+        match hc_parse_book(books[i].clone()) {
+            .Some(c) => out.push(c),
+            .None => {}
+        }
+    }
+    Result.Ok(out)
+}
+
+/// Parses a Hardcover GraphQL search response.
+pub fn parse_hardcover_search(body: str) -> Result<Vec<ProviderCandidate>, MetadataError> {
+    let resp: HcResponse = try { std.json.decode<HcResponse>(body)? } catch { _ => return Result.Err(MetadataError.Parse { detail: "invalid Hardcover search JSON" }) }
+    let data = match resp.data { .Some(d) => d, .None => return Result.Ok(Vec.new<ProviderCandidate>()) }
+    let search = match data.search { .Some(s) => s, .None => return Result.Ok(Vec.new<ProviderCandidate>()) }
+    let results = match search.results { .Some(r) => r, .None => return Result.Ok(Vec.new<ProviderCandidate>()) }
+    let hits: Vec<HcHit> = match results.hits { .Some(h) => h, .None => return Result.Ok(Vec.new<ProviderCandidate>()) }
+    let out: Vec<ProviderCandidate> = Vec.with_capacity<ProviderCandidate>(hits.len())
+    for i in 0..hits.len() {
+        let doc = match hits[i].clone().document { .Some(d) => d, .None => continue }
+        match hc_parse_search_doc(doc) {
+            .Some(c) => out.push(c),
+            .None => {}
+        }
+    }
+    Result.Ok(out)
+}
+
+pub fn hardcover_api_key_env() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HARDCOVER_API_KEY") {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() > 0u64 { return t }
+        }
+        .None => {}
+    }
+    match std.sys.Env.var("REDSPINE_HARDCOVER_KEY") {
+        .Some(v) => v.trim().clone(),
+        .None => "".clone(),
+    }
+}
+
+fn request_hardcover_graphql(query: str, variables_json: str, timeout_ms: u32, api_key: str) -> Result<str, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    let key: str = api_key.trim().clone()
+    let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
+    headers.push(redspine_egress.HttpHeader { name: "Accept".clone(), value: "application/json".clone() })
+    headers.push(redspine_egress.HttpHeader { name: "Content-Type".clone(), value: "application/json".clone() })
+    headers.push(redspine_egress.HttpHeader { name: "Authorization".clone(), value: "Bearer ${key}".clone() })
+    let opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
+        timeout_ms: if timeout_ms == 0u32 { DEFAULT_TIMEOUT_MS } else { timeout_ms },
+        ca_file: "".clone(),
+        max_response_bytes: DEFAULT_MAX_RESPONSE,
+    }
+    let body: str = "{\"query\":${std.json.encode(query)},\"variables\":${variables_json}}"
+    let bytes = std.bytes.of_str(body)
+    let resp: redspine_egress.HttpsResponse = try {
+        redspine_egress.https_request("POST", HC_HOST, 443u32, HC_GRAPHQL_PATH, headers.view_of(), bytes.view_of(), opts)?
+    } catch {
+        e => return Result.Err(MetadataError.Network { detail: egress_error_text(e) }),
+    }
+    if resp.status != 200u16 {
+        return Result.Err(MetadataError.Http { status: resp.status, detail: "Hardcover returned HTTP ${resp.status}" })
+    }
+    let text: str = try { std.bytes.to_str(resp.body.view_of())? } catch { _ => return Result.Err(MetadataError.Parse { detail: "Hardcover response is not UTF-8" }) }
+    Result.Ok(text)
+}
+
+fn lookup_hardcover_isbn_with_key(raw_isbn: str, timeout_ms: u32, api_key: str) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    let key: str = api_key.trim().clone()
+    if key.len() == 0u64 { return Result.Ok(Vec.new<ProviderCandidate>()) }
+    let isbn: str = match normalize_isbn(raw_isbn) {
+        .Some(n) => n,
+        .None => return Result.Err(MetadataError.InvalidIsbn { input: raw_isbn.clone() }),
+    }
+    let query: str = "query BookSearchByIsbn($$isbn: String!) { books(where: { editions: { _or: [{ isbn_13: { _eq: $$isbn } }, { isbn_10: { _eq: $$isbn } }] } }) { id slug title subtitle description cached_contributors pages release_date release_year image { url } featured_book_series { series { name } position } cached_tags editions(where: { _or: [{ isbn_13: { _eq: $$isbn } }, { isbn_10: { _eq: $$isbn } }] }) { id title subtitle pages release_date release_year image { url } publisher { name } isbn_10 isbn_13 language { code2 } reading_format_id } } }"
+    let vars: str = "{\"isbn\":${std.json.encode(isbn)}}"
+    let text: str = request_hardcover_graphql(query, vars, timeout_ms, key)?
+    parse_hardcover_books(text)
+}
+
+pub fn lookup_hardcover_isbn(raw_isbn: str, timeout_ms: u32, api_key: str) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    lookup_hardcover_isbn_with_key(raw_isbn, timeout_ms, api_key)
+}
+
+pub fn lookup_hardcover_search(title: str, author: str, limit: u64, timeout_ms: u32, api_key: str) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    let key: str = api_key.trim().clone()
+    if key.len() == 0u64 { return Result.Ok(Vec.new<ProviderCandidate>()) }
+    let t: str = title.trim().clone()
+    let a: str = author.trim().clone()
+    if t.len() == 0u64 && a.len() == 0u64 {
+        return Result.Err(MetadataError.InvalidQuery { detail: "title or author is required" })
+    }
+    let lim: u64 = if limit == 0u64 { 5u64 } else if limit > MAX_LIMIT { MAX_LIMIT } else { limit }
+    let query_text: str = if t.len() > 0u64 && a.len() > 0u64 { "${t} ${a}" } else if t.len() > 0u64 { t } else { a }
+    let query: str = "query BookSearch($$q: String!, $$limit: Int!) { search(query: $$q, query_type: \"Book\", per_page: $$limit, page: 1) { results } }"
+    let vars: str = "{\"q\":${std.json.encode(query_text)},\"limit\":${u64_text(lim)}}"
+    let text: str = request_hardcover_graphql(query, vars, timeout_ms, key)?
+    parse_hardcover_search(text)
+}
+
+fn merge_three(primary: Result<Vec<ProviderCandidate>, MetadataError>, second: Result<Vec<ProviderCandidate>, MetadataError>, third: Result<Vec<ProviderCandidate>, MetadataError>) -> Result<Vec<ProviderCandidate>, MetadataError> {
+    let m12 = merge_provider_results(primary, second)
+    merge_provider_results(m12, third)
+}
+
+/// Looks up an ISBN across OpenLibrary, Google Books and Hardcover with explicit provider keys.
+pub fn lookup_isbn_all_configured(raw_isbn: str, timeout_ms: u32, gb_key: str, hardcover_key: str) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    let ol = lookup_isbn(raw_isbn.clone(), timeout_ms)
+    let gb = lookup_googlebooks_isbn_with_key(raw_isbn.clone(), timeout_ms, gb_key)
+    let hc = lookup_hardcover_isbn(raw_isbn, timeout_ms, hardcover_key)
+    merge_three(ol, gb, hc)
+}
+
+/// Searches OpenLibrary, Google Books and Hardcover by title/author with explicit provider keys.
+pub fn lookup_search_all_configured(title: str, author: str, limit: u64, timeout_ms: u32, gb_key: str, hardcover_key: str) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    let ol = lookup_search(title.clone(), author.clone(), limit, timeout_ms)
+    let gb = lookup_googlebooks_search_with_key(title.clone(), author.clone(), limit, timeout_ms, gb_key)
+    let hc = lookup_hardcover_search(title.clone(), author.clone(), limit, timeout_ms, hardcover_key)
+    merge_three(ol, gb, hc)
+}
+
+/// Looks up an ISBN across OpenLibrary, Google Books and Hardcover using env keys.
+pub fn lookup_isbn_all(raw_isbn: str, timeout_ms: u32) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
+    lookup_isbn_all_configured(raw_isbn, timeout_ms, googlebooks_api_key_env(), hardcover_api_key_env())
+}
+
+/// Searches OpenLibrary, Google Books and Hardcover by title/author using env keys.
 pub fn lookup_search_all(title: str, author: str, limit: u64, timeout_ms: u32) -> Result<Vec<ProviderCandidate>, MetadataError>
     needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
-    let ol = lookup_search(title.clone(), author.clone(), limit, timeout_ms)
-    let gb = lookup_googlebooks_search(title, author, limit, timeout_ms)
-    merge_provider_results(ol, gb)
+    lookup_search_all_configured(title, author, limit, timeout_ms, googlebooks_api_key_env(), hardcover_api_key_env())
 }
 
 fn egress_error_text(e: redspine_egress.EgressError) -> str {

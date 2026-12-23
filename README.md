@@ -98,8 +98,8 @@ Open <http://127.0.0.1:8080/admin/>. The first visit creates the owner account a
 **Web admin**
 
 - Modern near-black Blood Web library (inspired by Runefin, Grimmory and BookOrbit): ambient gradient surfaces, line icons, responsive sidebar/nav, home dashboard with Continue reading, cover-forward library grid with search, work detail hero/edition/copy/reading panels, polished Imports, Activity, Devices, sync-log and Options views.
-- Add books manually or via Open Library + Google Books metadata lookup by title, author or ISBN, with covers and field suggestions; edit title, subtitle and authors on the work detail page.
-- Options page to enable/configure IRC book requests in the browser (host, port, channel, search bot, nick, optional CA file and timeout) and inspect metadata-provider status. Settings are stored in the database, with environment variables still supported as defaults/fallback.
+- Add books manually or via Open Library, Google Books and optional Hardcover metadata lookup by title, author or ISBN. Candidate results preview title/subtitle, authors, description, publisher, publish date, language, pages, ISBN-10/13, series and genres; Use result fills the Add book form (core fields plus expandable publisher/date/pages/ISBN/series/genres/description fields) and creating the work stores publisher, date, language, pages, ISBNs, series and genres on its edition/work records.
+- Options page to enable/configure IRC book requests in the browser (host, port, channel, search bot, nick, optional CA file and timeout), save optional Google Books API key and Hardcover API token, and inspect metadata-provider status. Settings and keys are stored in the database (never returned to the browser), with environment variables still supported as defaults/fallback.
 - Upload EPUB/PDF files through a chunked browser upload; background analysis extracts metadata, contents, text coordinates and embedded covers.
 - Staged Imports inbox with review/edit/approve/reject, duplicate detection, and an opt-in auto-approve toggle for complete EPUBs.
 - Rich work detail: editions, copies, assets, synced reading progress and annotations, metadata provenance claims with locks/accept/re-enrich, and interactive cover management.
@@ -154,7 +154,8 @@ For HTTPS, use a certificate trusted by Android or supply a CA file in the app. 
 | `REDSPINE_IRC_CA_FILE` | system trust | Optional explicit CA bundle for private/test CAs |
 | `REDSPINE_IRC_TIMEOUT_MS` | `15000` | Connect/offer timeout in milliseconds |
 | `REDSPINE_IRC_ALLOW_LOOPBACK=1` | off | Allow loopback DCC peers for local mock testing only |
-| `GOOGLE_BOOKS_API_KEY` | unset | Optional Google Books API key (without it lookups fall back to Open Library when Google rate-limits) |
+| `GOOGLE_BOOKS_API_KEY` | unset | Optional Google Books API key (can also be saved in Options; without it lookups fall back to Open Library when Google rate-limits) |
+| `HARDCOVER_API_KEY` | unset | Optional Hardcover GraphQL API token (can also be saved in Options; adds editions, series, genres, pages and covers) |
 | `REDSPINE_GOOGLEBOOKS_FIXTURE=1` | off | Offline deterministic Google Books fixture (testing only) |
 
 Data layout: one SQLite database (`redspine.db`) plus content-addressed blobs for uploads and covers. Keep both together when backing up or moving the library. The server binds loopback only; terminate TLS with a reverse proxy for remote access.
@@ -201,7 +202,7 @@ python3 scripts/calibre_import.py \
 - **Personal prototype:** single-owner first, no production hardening or multi-user permissions yet. Do not expose it directly to the internet.
 - **PDF reader:** fixed-page reading with outline contents, in-book text search and button/preset zoom-pan (100–400%); PDF rotation, pinch/drag gestures and PDF highlights/notes are not implemented yet.
 - **EPUB reader:** reflowable works; fixed-layout EPUB and comic archives (CBZ/CBR) are not supported.
-- **Metadata providers:** Open Library + Google Books (optional `GOOGLE_BOOKS_API_KEY`; falls back to Open Library when Google rate-limits), plus offline test fixtures. Hardcover and other providers are not built yet.
+- **Metadata providers:** Open Library, Google Books (optional API key) and Hardcover (optional API token saved in Options or env), with automatic fallback between providers, expanded candidate fields (description, publisher, publish date, language, pages, ISBN-10/13, series, genres) and offline test fixtures. Current gaps: edition fields are filled at Add book time and provider enrichment covers work-level fields + cover (edition-level re-enrichment is not exposed in the review UI yet); scraped/unlicensed providers (Amazon/Goodreads), paid ISBNdb, audiobook/comic specialists and custom external provider HTTP plugins are not implemented.
 - **Acquisition:** IRC search/DCC acquisition is implemented and stages results in Imports for manual review; searches now return a multi-result picker for EPUB/PDF/CBZ matches before downloading the chosen item, and Options saves the server settings in the database (off by default). It still has no IRC SASL/auth options and is tested against a local mock TLS server rather than public IRC networks.
 - **Covers:** server generates thumbnail and large JPEG variants on demand; no client-side crop, additional sizes, or WebP/AVIF output yet.
 - **Android:** emulator-verified; no physical-device test suite yet, and soft-keyboard/IME polish is open.

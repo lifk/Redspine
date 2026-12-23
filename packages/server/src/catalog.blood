@@ -102,12 +102,29 @@ pub fn search_works(query: str, limit: u64) -> Vec<WorkView> needs { sql.Db } fa
     out
 }
 
+pub struct WorkCreateMeta {
+    pub publisher: str = ""
+    pub published_date: str = ""
+    pub language: str = ""
+    pub page_count: u64 = 0u64
+    pub isbn10: str = ""
+    pub isbn13: str = ""
+    pub series_name: str = ""
+    pub series_position: str = ""
+    pub genres: Vec<str> = []
+}
+
+fn meta_has_edition(meta: WorkCreateMeta) -> bool {
+    meta.publisher.len() > 0u64 || meta.published_date.len() > 0u64 || meta.language.len() > 0u64 || meta.page_count > 0u64 || meta.isbn10.len() > 0u64 || meta.isbn13.len() > 0u64
+}
+
 pub fn create_work(
     work_id: str,
     title: str,
     authors: Vec<str>,
     subtitle: Option<str>,
     description: Option<str>,
+    meta: WorkCreateMeta,
     now_ms: i64,
 ) -> WorkView needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
     let cids: Vec<str> = Vec.with_capacity<str>(authors.len())
@@ -140,26 +157,38 @@ pub fn create_work(
         }
         authors_joined.push(authors[i].clone())
     }
+    let first_pub_text: str = meta.published_date.trim().clone()
+    let first_pub_val: sql.Val = if first_pub_text.len() > 0u64 { sql.text(first_pub_text.clone()) } else { sql.null() }
+    let genres_joined: str = ""
+    for i in 0..meta.genres.len() {
+        if i > 0u64 { genres_joined.push(", ") }
+        genres_joined.push(meta.genres[i].clone())
+    }
+    let series_joined: str = meta.series_name.trim().clone()
+    let make_edition: bool = meta_has_edition(meta.clone())
     let created: bool = sql.tx_write(|mut tx: sql.Tx| -> bool {
         let _ = tx.exec(spike_store.q(
-            "INSERT INTO works (id, title, sort_title, subtitle, description, extra, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '{}', 1, ?, ?)",
+            "INSERT INTO works (id, title, sort_title, subtitle, description, first_published, extra, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, '{}', 1, ?, ?)",
             [
                 sql.text(work_id.clone()),
                 sql.text(title.clone()),
                 sql.text(sort_title.clone()),
                 subtitle_val.clone(),
                 description_val.clone(),
+                first_pub_val.clone(),
                 sql.int(now_ms),
                 sql.int(now_ms),
             ],
         ))?
         let _ = tx.exec(spike_store.q(
-            "INSERT INTO work_search (work_id, title, subtitle, authors, contributors, series, genres, tags, description, updated_at) VALUES (?, ?, ?, ?, '', '', '', '', ?, ?)",
+            "INSERT INTO work_search (work_id, title, subtitle, authors, contributors, series, genres, tags, description, updated_at) VALUES (?, ?, ?, ?, '', ?, ?, '', ?, ?)",
             [
                 sql.text(work_id.clone()),
                 sql.text(title.clone()),
                 sql.text(subtitle_text.clone()),
                 sql.text(authors_joined.clone()),
+                sql.text(series_joined.clone()),
+                sql.text(genres_joined.clone()),
                 sql.text(description_text.clone()),
                 sql.int(now_ms),
             ],
@@ -174,6 +203,72 @@ pub fn create_work(
             let _ = tx.exec(spike_store.q(
                 "INSERT INTO contributions (id, contributor_id, work_id, role, position, created_at) VALUES (?, ?, ?, 'author', ?, ?)",
                 [sql.text(ctids[i].clone()), sql.text(cids[i].clone()), sql.text(work_id.clone()), sql.int(i.to_i64()), sql.int(now_ms)],
+            ))?
+        }
+        if make_edition {
+            let edition_id: str = try { std.Uuid.v7()?.text() } catch { _ => return false }
+            let ed_pub: sql.Val = if meta.publisher.trim().len() > 0u64 { sql.text(meta.publisher.trim().clone()) } else { sql.null() }
+            let ed_date: sql.Val = if meta.published_date.trim().len() > 0u64 { sql.text(meta.published_date.trim().clone()) } else { sql.null() }
+            let ed_lang: sql.Val = if meta.language.trim().len() > 0u64 { sql.text(meta.language.trim().clone()) } else { sql.null() }
+            let ed_pages: sql.Val = if meta.page_count > 0u64 { sql.int(meta.page_count.to_i64()) } else { sql.null() }
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO editions (id, work_id, title, publisher, publication_date, language, binding, page_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'unknown', ?, ?, ?)",
+                [sql.text(edition_id.clone()), sql.text(work_id.clone()), sql.text(title.clone()), ed_pub, ed_date, ed_lang, ed_pages, sql.int(now_ms), sql.int(now_ms)],
+            ))?
+            let ed10: str = meta.isbn10.trim().clone()
+            let ed13: str = meta.isbn13.trim().clone()
+            if ed10.len() > 0u64 {
+                let iid: str = try { std.Uuid.v7()?.text() } catch { _ => return false }
+                let _ = tx.exec(spike_store.q(
+                    "INSERT OR IGNORE INTO identifiers (id, entity_type, entity_id, scheme, value, normalized, source, created_at) VALUES (?, 'edition', ?, 'isbn10', ?, ?, 'web', ?)",
+                    [sql.text(iid), sql.text(edition_id.clone()), sql.text(ed10.clone()), sql.text(ed10.clone()), sql.int(now_ms)],
+                ))?
+            }
+            if ed13.len() > 0u64 {
+                let iid2: str = try { std.Uuid.v7()?.text() } catch { _ => return false }
+                let _ = tx.exec(spike_store.q(
+                    "INSERT OR IGNORE INTO identifiers (id, entity_type, entity_id, scheme, value, normalized, source, created_at) VALUES (?, 'edition', ?, 'isbn13', ?, ?, 'web', ?)",
+                    [sql.text(iid2), sql.text(edition_id.clone()), sql.text(ed13.clone()), sql.text(ed13.clone()), sql.int(now_ms)],
+                ))?
+            }
+        }
+        let series_name: str = meta.series_name.trim().clone()
+        if series_name.len() > 0u64 {
+            let sid: str = try { std.Uuid.v7()?.text() } catch { _ => return false }
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO series (id, name, sort_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                [sql.text(sid.clone()), sql.text(series_name.clone()), sql.text(std.text.lower(series_name.clone())), sql.int(now_ms), sql.int(now_ms)],
+            ))?
+            let ws_pos: sql.Val = if meta.series_position.trim().len() > 0u64 { sql.text(meta.series_position.trim().clone()) } else { sql.null() }
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO work_series (work_id, series_id, position, position_label, is_primary) VALUES (?, ?, NULL, ?, 1)",
+                [sql.text(work_id.clone()), sql.text(sid), ws_pos],
+            ))?
+        }
+        for gi in 0..meta.genres.len() {
+            let gname: str = meta.genres[gi].trim().clone()
+            if gname.len() == 0u64 { continue }
+            let gslug: str = std.text.lower(gname.clone())
+            let existing_g: Option<IdRow> = try {
+                tx.query_opt<IdRow>(spike_store.q(
+                    "SELECT id AS id FROM genres WHERE slug = ? AND parent_id IS NULL AND deleted_at IS NULL LIMIT 1",
+                    [sql.text(gslug.clone())],
+                ))?
+            } catch { _ => Option.None }
+            let gid: str = match existing_g {
+                .Some(r) => r.id,
+                .None => {
+                    let new_gid: str = try { std.Uuid.v7()?.text() } catch { _ => return false }
+                    let _ = tx.exec(spike_store.q(
+                        "INSERT INTO genres (id, parent_id, name, slug, sort_order, created_at, updated_at) VALUES (?, NULL, ?, ?, 0, ?, ?)",
+                        [sql.text(new_gid.clone()), sql.text(gname.clone()), sql.text(gslug.clone()), sql.int(now_ms), sql.int(now_ms)],
+                    ))?
+                    new_gid
+                }
+            }
+            let _ = tx.exec(spike_store.q(
+                "INSERT OR IGNORE INTO work_genre (work_id, genre_id, is_primary, source, created_at) VALUES (?, ?, ?, 'user', ?)",
+                [sql.text(work_id.clone()), sql.text(gid), sql.int(if gi == 0u64 { 1i64 } else { 0i64 }), sql.int(now_ms)],
             ))?
         }
         let _ = tx.exec(spike_store.q(
