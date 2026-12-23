@@ -2218,9 +2218,6 @@ pub fn reader_page_progress_text(s: AppState) -> str {
     if total == 0u64 { return "No pages".clone() }
     let cur: u64 = if s.reader_page < total { s.reader_page + 1u64 } else { total }
     let pct = reader_progression_milli(s) / 10u64
-    if s.reader_covered_units > 0u64 {
-        return "Page ${cur} of ${total} · ${pct}% · covered ${s.reader_covered_units}/${s.reader_total}"
-    }
     "Page ${cur} of ${total} · ${pct}%"
 }
 
@@ -2458,63 +2455,250 @@ fn card_style(mut v: ui.View<Msg>, bg: ui.Color, border: ui.Color) -> ui.StyleId
     })
 }
 
+priv fn android_cover_colors(seed: u64) -> (ui.Color, ui.Color) {
+    let rem = seed % 5u64
+    if rem == 0u64 { return (ui.Color.srgb(168u8, 61u8, 88u8, 1.0), ui.Color.srgb(66u8, 22u8, 38u8, 1.0)) }
+    if rem == 1u64 { return (ui.Color.srgb(48u8, 99u8, 132u8, 1.0), ui.Color.srgb(18u8, 40u8, 58u8, 1.0)) }
+    if rem == 2u64 { return (ui.Color.srgb(48u8, 108u8, 90u8, 1.0), ui.Color.srgb(16u8, 44u8, 36u8, 1.0)) }
+    if rem == 3u64 { return (ui.Color.srgb(154u8, 102u8, 46u8, 1.0), ui.Color.srgb(59u8, 36u8, 12u8, 1.0)) }
+    (ui.Color.srgb(104u8, 70u8, 128u8, 1.0), ui.Color.srgb(39u8, 24u8, 52u8, 1.0))
+}
+
+priv fn android_initial(title: str) -> str {
+    let t = one_line(title.clone())
+    if t.len == 0u64 { return "B".clone() }
+    redspine_android_core.reader.truncate_utf8(t, 1u64)
+}
+
+priv fn android_title_seed(title: str) -> u64 {
+    let sum = 7u64
+    let n = title.len()
+    for i in 0..n {
+        sum = (sum * 31u64 + title.byte(i).to_u64()) % 1000003u64
+    }
+    sum
+}
+
+priv fn android_short(text: str, max_chars: u64) -> str {
+    redspine_android_core.reader.truncate_utf8(one_line(text.clone()), max_chars)
+}
+
+priv fn android_book_card(
+    mut v: ui.View<Msg>,
+    idx: u64,
+    b: Book,
+    card_bg: ui.Color,
+    edge: ui.Color,
+    title_st: ui.StyleId,
+    meta_st: ui.StyleId,
+    cover_letter_st: ui.StyleId,
+    cover_title_st: ui.StyleId,
+    cover_author_st: ui.StyleId,
+) {
+    let card_st = v.style(ui.Style {
+        pad: ui.Insets.all(10.0)
+        radius: 14.0
+        bg: .Some(card_bg)
+        border_w: 1.0
+        border: .Some(edge)
+        shadow_blur: 10.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.22
+    })
+    let mat_st = v.style(ui.Style {
+        pad: ui.Insets.all(0.0)
+        radius: 0.0
+    })
+    let seed = android_title_seed(b.title.clone())
+    let (c1, c2) = android_cover_colors(seed)
+    let cover_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: c1, to: c2, vertical: true })
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14))
+        shadow_blur: 10.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.24
+        pad: ui.Insets.all(8.0)
+    })
+    v.col_at("book", idx, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }, |mut v| {
+        v.col("cover-wrap", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+            v.col("cover-mat", ui.Box { w: .Hug, h: .Hug, style: mat_st, align: .Center, justify: .Center }, |mut v| {
+                v.col("cover", ui.Box { w: .Fixed { pt: 98.0 }, h: .Fixed { pt: 140.0 }, gap: 4.0, pad: ui.Insets.all(8.0), style: cover_st, align: .Center, justify: .Center }, |mut v| {
+                    let tlines = wrap_text(one_line(b.title.clone()), 12u64)
+                    let l1 = if tlines.len() > 0u64 { tlines[0].clone() } else { android_short(b.title.clone(), 14u64) }
+                    v.text("cover-title-1", android_short(l1, 14u64), cover_title_st)
+                    if tlines.len() > 1u64 {
+                        v.text("cover-title-2", android_short(tlines[1].clone(), 14u64), cover_title_st)
+                    }
+                    v.text("cover-author", android_short(authors_text(b.clone()), 20u64), cover_author_st)
+                })
+            })
+        })
+        v.text_box("title", android_short(b.title.clone(), 28u64), .Fill, .Fixed { pt: 21.0 }, title_st)
+        v.text_box("author", android_short(authors_text(b.clone()), 26u64), .Fill, .Fixed { pt: 18.0 }, meta_st)
+        ui.kit.button(mut v, "read", "Read", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.OpenBook(b.id.clone()))
+    })
+}
+
+
+priv fn android_sync_small(s: AppState) -> str {
+    if s.sync_valid {
+        if s.outbox.len() > 0u64 {
+            let out = "Offline · "
+            out.push_u64(s.outbox.len())
+            out.push(" changes waiting")
+            return out
+        }
+        if s.sync_error.len > 0u64 { return "Offline" }
+        return "Synced"
+    }
+    if s.sync_error.len > 0u64 { return "Offline · changes will sync later" }
+    if s.loading { return "Syncing library…" }
+    "Ready"
+}
+
 pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
-    let page = ui.Color.srgb(16u8, 12u8, 16u8, 1.0)
-    let card = ui.Color.srgb(31u8, 24u8, 32u8, 1.0)
-    let edge = ui.Color.srgb(58u8, 46u8, 60u8, 1.0)
-    let blood = ui.Color.srgb(190u8, 44u8, 62u8, 1.0)
+    let page = ui.Color.srgb(11u8, 15u8, 24u8, 1.0)
+    let card = ui.Color.srgb(23u8, 30u8, 45u8, 1.0)
+    let edge = ui.Color.srgb(42u8, 53u8, 78u8, 1.0)
+    let ink = ui.Color.srgb(245u8, 241u8, 236u8, 1.0)
+    let muted = ui.Color.srgb(154u8, 167u8, 190u8, 1.0)
+    let gold = ui.Color.srgb(216u8, 183u8, 122u8, 1.0)
+    let blood = ui.Color.srgb(178u8, 47u8, 72u8, 1.0)
     let error_bg = ui.Color.srgb(58u8, 22u8, 28u8, 1.0)
     let root_st = v.style(ui.Style {
         pad: ui.Insets { left: 16.0, top: 40.0, right: 16.0, bottom: 16.0 }
-        bg: .Some(page)
-        color: .Some(t.text)
+        gradient: .Some(ui.Gradient { from: ui.Color.srgb(15u8, 20u8, 32u8, 1.0), to: ui.Color.srgb(9u8, 12u8, 19u8, 1.0), vertical: true })
+        color: .Some(ink)
     })
-    let title_st = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
-    let subtitle_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
-    let label_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.muted) })
-    let row_title_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
-    let row_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(21.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
+    let heading_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
+    let subtitle_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(muted) })
+    let overline_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(gold) })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(muted) })
+    let section_st = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
+    let row_title_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
+    let row_meta_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(muted) })
+    let cover_letter_st = v.style(ui.Style { font: ui.Font.sized(34.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(255u8, 245u8, 238u8, 0.94)) })
+    let cover_title_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(255u8, 246u8, 240u8, 0.96)) })
+    let cover_author_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_MEDIUM), color: .Some(ui.Color.srgb(255u8, 245u8, 238u8, 0.72)) })
     let field_st = v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 8.0)
-        radius: 8.0
+        pad: ui.Insets.xy(12.0, 10.0)
+        radius: 10.0
+        bg: .Some(ui.Color.srgb(13u8, 18u8, 29u8, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(164u8, 186u8, 220u8, 0.22))
+        color: .Some(ink)
+        focus_for: v.scope_id().child("field")
+    })
+    let panel_st = v.style(ui.Style {
+        pad: ui.Insets.all(14.0)
+        radius: 16.0
         bg: .Some(card)
         border_w: 1.0
         border: .Some(edge)
-        color: .Some(t.text)
-        focus_for: v.scope_id().child("field")
+        shadow_blur: 14.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.20
     })
-    let pill_bg = if s.paired { blood } else { edge }
-    let pill_st = v.style(ui.Style { corners: .Capsule, bg: .Some(pill_bg) })
-    let pill_txt = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(t.text) })
+    let reader_page_st = v.style(ui.Style {
+        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 }
+        radius: 0.0
+    })
+    let brand_mark_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: ui.Color.srgb(192u8, 60u8, 88u8, 1.0), to: ui.Color.srgb(120u8, 29u8, 51u8, 1.0), vertical: true })
+        color: .Some(ui.Color.srgb(255u8, 246u8, 241u8, 1.0))
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.16))
+    })
+    let brand_letter_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(255u8, 246u8, 241u8, 1.0)) })
+    let badge_text = status_badge(s)
+    let pill_bg = if badge_text == "Offline" || badge_text == "Error" {
+        ui.Color.srgb(70u8, 24u8, 32u8, 1.0)
+    } else if badge_text == "Paired" || badge_text == "Reading" {
+        ui.Color.srgb(26u8, 66u8, 58u8, 1.0)
+    } else if badge_text == "Syncing" || badge_text == "Pairing" || badge_text == "Opening" {
+        ui.Color.srgb(62u8, 48u8, 22u8, 1.0)
+    } else {
+        ui.Color.srgb(40u8, 47u8, 62u8, 1.0)
+    }
+    let pill_fg = if badge_text == "Offline" || badge_text == "Error" {
+        ui.Color.srgb(255u8, 178u8, 184u8, 1.0)
+    } else if badge_text == "Paired" || badge_text == "Reading" {
+        ui.Color.srgb(186u8, 240u8, 214u8, 1.0)
+    } else if badge_text == "Syncing" || badge_text == "Pairing" || badge_text == "Opening" {
+        ui.Color.srgb(244u8, 218u8, 160u8, 1.0)
+    } else {
+        ui.Color.srgb(208u8, 218u8, 234u8, 1.0)
+    }
+    let pill_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(pill_bg)
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let pill_txt = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(pill_fg) })
+    let wine_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(178u8, 47u8, 72u8, 1.0))
+        color: .Some(ui.Color.srgb(255u8, 247u8, 243u8, 1.0))
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.12))
+        font: ui.Font.aligned(13.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    let next_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(150u8, 42u8, 63u8, 1.0))
+        color: .Some(ui.Color.srgb(255u8, 244u8, 240u8, 1.0))
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
+        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    let ghost_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(23u8, 30u8, 45u8, 1.0))
+        color: .Some(ui.Color.srgb(208u8, 218u8, 234u8, 1.0))
+        radius: 9.0
+        border_w: 1.0
+        border: .Some(edge)
+        font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, ui.TextAlign.Center)
+    })
     let err_box_st = v.style(ui.Style {
         pad: ui.Insets.all(10.0)
-        radius: 8.0
+        radius: 10.0
         bg: .Some(error_bg)
         border_w: 1.0
-        border: .Some(blood)
+        border: .Some(ui.Color.srgb(178u8, 47u8, 72u8, 0.8))
     })
-    let err_txt_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(t.text) })
-    let note_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
-    let reader_line_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(t.text) })
-    let reader_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(t.muted) })
+    let err_txt_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(ui.Color.srgb(255u8, 205u8, 208u8, 1.0)) })
+    let note_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(130u8, 143u8, 168u8, 1.0)) })
+    let reader_line_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(240u8, 236u8, 230u8, 1.0)) })
+    let reader_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(muted) })
     let reader_hl_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(255u8, 228u8, 132u8, 1.0)), bg: .Some(ui.Color.srgb(64u8, 50u8, 20u8, 1.0)) })
     let reader_sel_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(180u8, 214u8, 255u8, 1.0)), bg: .Some(ui.Color.srgb(30u8, 48u8, 80u8, 1.0)) })
     let reader_sel_hl_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(255u8, 228u8, 132u8, 1.0)), bg: .Some(ui.Color.srgb(52u8, 68u8, 66u8, 1.0)) })
     let hl_title_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(255u8, 228u8, 132u8, 1.0)) })
-    let hl_quote_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.text) })
-    let hl_note_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let hl_quote_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(ink) })
+    let hl_note_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(muted) })
 
 
     v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root_st }) { mut v =>
+        if s.screen != Screen.Reader {
         v.row("header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            v.col("brand", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                v.text("title", APP_NAME, title_st)
-                v.text("tagline", TAGLINE, subtitle_st)
+            v.col("brand-mark", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, style: brand_mark_st, align: .Center, justify: .Center }, |mut v| {
+                v.text("brand-letter", "R", brand_letter_st)
+            })
+            v.col("brand", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                v.text("title", "Redspine Reader", title_st)
+                v.text("tagline", "Your personal library", subtitle_st)
             }
-            v.col("status", ui.Box { style: pill_st, pad: ui.Insets.xy(10.0, 5.0) }) { mut v =>
-                v.text("status_text", status_badge(s), pill_txt)
+            v.col("status", ui.Box { w: .Hug, h: .Hug, style: pill_st, align: .Center, justify: .Center }) { mut v =>
+                v.text("status_text", badge_text, pill_txt)
             }
+        }
         }
         if s.error.len > 0u64 {
             let err_lines = wrap_text(s.error, 44u64)
@@ -2525,62 +2709,101 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
             }
         }
         if s.screen is Screen.Pairing {
-            v.scroll("pair_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }, |mut v| {
-                v.col("pair_form", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                    v.text("server_label", "Server URL", label_st)
-                    v.field("server_url", "http://127.0.0.1:8080", s.server_url, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st }, |move q| Msg.ServerUrlChanged(move q))
-                    v.text("code_label", "Pairing code", label_st)
-                    v.field("pair_code", "8-character code", s.pair_code, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st }, |move q| Msg.PairCodeChanged(move q))
-                    v.text("device_label", "Device name", label_st)
-                    v.field("device_name", "Android Reader", s.device_name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st }, |move q| Msg.DeviceNameChanged(move q))
-                    v.spacer("gap", .Fill, .Fixed { pt: 4.0 })
-                    let pair_label = if s.loading { "Pairing…" } else { "Pair the device" }
-                    ui.kit.button(mut v, "pair", pair_label, ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.Pair)
-                }
-                let note_lines = wrap_text("Enter the server URL and a single-use pairing code from the Redspine admin page. If files/redspine.conf already contains server_url and pair_code, the app pairs automatically on launch. Use https://library.example.com for TLS (platform certificate verification) or http://127.0.0.1:8080 with adb reverse for local development.", 48u64)
-                v.col("notes", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                    for i in 0..note_lines.len() {
-                        v.text_box("note_${i}", note_lines[i], .Fill, .Fixed { pt: 17.0 }, note_st)
+            v.scroll("pair_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
+                v.col("pair-intro", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 4.0 }, |mut v| {
+                    v.text("pair-overline", "GET STARTED", overline_st)
+                    v.text("pair-heading", "Pair this device", heading_st)
+                    let intro = wrap_text("Connect to your Redspine server so your library and reading progress stay in sync.", 44u64)
+                    for i in 0..intro.len() {
+                        v.text_box("pair-intro-${i}", intro[i], .Fill, .Fixed { pt: 17.0 }, row_meta_st)
                     }
-                }
+                    v.col("pair-steps", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+                        v.text_box("pair-step-1", "1  Open Redspine admin → Devices", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                        v.text_box("pair-step-2", "2  Create a single-use pairing code", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                        v.text_box("pair-step-3", "3  Enter the server URL and code below", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                    })
+                })
+                v.col("pair_form", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: panel_st }, |mut v| {
+                    v.text("server_label", "Server URL", label_st)
+                    v.field("server_url", "http://127.0.0.1:8080", s.server_url, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 44.0 }, style: field_st }, |move q| Msg.ServerUrlChanged(move q))
+                    v.text("code_label", "Pairing code", label_st)
+                    v.field("pair_code", "8-character code", s.pair_code, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 44.0 }, style: field_st }, |move q| Msg.PairCodeChanged(move q))
+                    v.text("device_label", "Device name", label_st)
+                    v.field("device_name", "Android Reader", s.device_name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 44.0 }, style: field_st }, |move q| Msg.DeviceNameChanged(move q))
+                    v.spacer("gap", .Fill, .Fixed { pt: 4.0 })
+                    let pair_label = if s.loading { "Pairing…" } else { "Pair device" }
+                    v.button_box("pair", pair_label, .Fill, .Fixed { pt: 44.0 }, wine_btn_st, Msg.Pair)
+                })
+                let note_lines = wrap_text("Codes expire quickly and work once. Use the same server URL shown in the Redspine admin → Devices panel. HTTPS is recommended outside your home network.", 48u64)
+                v.col("notes", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                    for i in 0..note_lines.len() {
+                        v.text_box("note_${i}", note_lines[i], .Fill, .Fixed { pt: 16.0 }, note_st)
+                    }
+                })
             })
         } else if s.screen is Screen.Catalog {
-            v.field("search", "Search title or author", s.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st }, |move q| Msg.QueryChanged(move q))
-            v.row("sync_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.col("sync_col", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                    v.text_box("sync_line", sync_line(s), .Fill, .Fixed { pt: 20.0 }, subtitle_st)
+            v.field("search", "Search title or author", s.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 44.0 }, style: field_st }, |move q| Msg.QueryChanged(move q))
+            let total = s.books.len()
+            let matched: Vec<u64> = Vec.with_capacity<u64>(total)
+            for i in 0..total {
+                if book_matches(s.books[i], s.query) {
+                    matched.push(i)
                 }
             }
-            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                let refresh_label = if s.loading { "Refreshing…" } else { "Refresh" }
-                ui.kit.button(mut v, "refresh", refresh_label, ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.Refresh)
-                ui.kit.button(mut v, "forget", "Forget device", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true }, .Dark, Msg.Forget)
-            }
-            let total = s.books.len()
-            let shown = visible_count(s)
+            let shown = matched.len()
             let count_label = if s.query.len > 0u64 {
-                "${shown} of ${total} books match \"${s.query}\""
+                "${shown} of ${total} matches"
             } else {
                 "${total} books"
             }
-            v.text("count", count_label, subtitle_st)
-            if total == 0u64 {
-                let empty_label = if s.loading { "Loading catalog…" } else { "No books in the catalog yet." }
-                v.text("empty", empty_label, subtitle_st)
-            }
-            v.scroll("books", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
-                for i in 0..total {
-                    let b = s.books[i]
-                    if book_matches(b, s.query) {
-                        let row_st = card_style(mut v, card, edge)
-                        v.col_at("book", i, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: row_st, pad: ui.Insets.all(10.0) }) { mut v =>
-                            v.text_box("title", b.title, .Fill, .Fixed { pt: 21.0 }, row_title_st)
-                            v.text_box("sub", authors_text(b), .Fill, .Fixed { pt: 18.0 }, row_meta_st)
-                            ui.kit.button(mut v, "read", "Read", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.OpenBook(b.id.clone()))
-                        }
-                    }
+            v.row("catalog-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                v.col("catalog-title-col", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                    v.text("library-heading", "Your library", section_st)
+                    v.text_box("count", count_label, .Fill, .Fixed { pt: 17.0 }, subtitle_st)
+                })
+                let refresh_label = if s.loading { "Refreshing…" } else { "Refresh" }
+                ui.kit.button(mut v, "refresh", refresh_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: false }, .Dark, Msg.Refresh)
+            })
+            v.row("catalog-sync-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.text_box("sync_line", android_sync_small(s), .Fill, .Fixed { pt: 16.0 }, note_st)
+                if s.paired {
+                    v.button_box("forget", "Unpair", .Fixed { pt: 88.0 }, .Fixed { pt: 34.0 }, ghost_btn_st, Msg.Forget)
                 }
             })
+            if total == 0u64 {
+                let empty_label = if s.loading { "Loading catalog…" } else { "No books yet" }
+                let empty_sub = if s.loading { "Fetching your library from the server." } else { "Add books in Redspine admin, then tap Refresh." }
+                v.col("empty-card", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 6.0, align: .Center }, |mut v| {
+                    v.text("empty", empty_label, section_st)
+                    v.text_box("empty_sub", empty_sub, .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                })
+            } else if shown == 0u64 {
+                v.col("no-matches-card", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 6.0, align: .Center }, |mut v| {
+                    v.text("no-matches-title", "No matches", section_st)
+                    v.text("no-matches-sub", "Try another title or author.", row_meta_st)
+                    ui.kit.button(mut v, "clear_search", "Clear search", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.QueryChanged("".clone()))
+                })
+            } else {
+                v.scroll("books", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }, |mut v| {
+                    let idx = 0u64
+                    while idx < shown {
+                        let i1 = matched[idx]
+                        let b1 = s.books[i1]
+                        let row_key = "book-row-${idx}"
+                        v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start }, |mut v| {
+                            android_book_card(mut v, i1, b1, card, edge, row_title_st, row_meta_st, cover_letter_st, cover_title_st, cover_author_st)
+                            if idx + 1u64 < shown {
+                                let i2 = matched[idx + 1u64]
+                                let b2 = s.books[i2]
+                                android_book_card(mut v, i2, b2, card, edge, row_title_st, row_meta_st, cover_letter_st, cover_title_st, cover_author_st)
+                            } else {
+                                v.spacer("book-pad", .Fill, .Fixed { pt: 1.0 })
+                            }
+                        })
+                        idx = idx + 2u64
+                    }
+                })
+            }
         } else {
             // --- Reader screen -------------------------------------------------
             let back_style = ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: false }
@@ -2595,17 +2818,35 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                 }
                 if s.reader_loaded && s.reader_pages.len() > 0u64 {
                     v.row("bookmark_header_actions", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                        let bm_label = if s.bookmark_panel_open { "Marks (close)" } else { "Marks ${s.bookmarks.len()}" }
+                        let bm_label = if s.bookmark_panel_open { "Marks (close)" } else { "Marks ${s.bookmarks.len() + s.highlights.len()}" }
                         ui.kit.button(mut v, "bookmark_toggle", bm_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: false }, .Dark, Msg.ToggleBookmarks)
                         ui.kit.button(mut v, "bookmark_add", "Bookmark", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: false }, .Dark, Msg.AddBookmark)
                     }
                 }
             }
-            v.text_box("reader_sync", sync_line(s), .Fill, .Fixed { pt: 18.0 }, subtitle_st)
+            if s.sync_error.len > 0u64 || s.outbox.len() > 0u64 {
+                v.text_box("reader_sync", android_sync_small(s), .Fill, .Fixed { pt: 16.0 }, note_st)
+            }
             if s.reader_loading {
                 v.text("reader_opening", "Opening book… downloading and preparing pages", subtitle_st)
             } else if s.reader_loaded && s.reader_pages.len() > 0u64 {
-                v.text_box("reader_progress", reader_page_progress_text(s), .Fill, .Fixed { pt: 20.0 }, reader_meta_st)
+                v.text_box("reader_progress", reader_page_progress_text(s), .Fill, .Fixed { pt: 19.0 }, reader_meta_st)
+                let prog_track_st = v.style(ui.Style {
+                    corners: .Capsule
+                    bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
+                    clip_children: true
+                })
+                let prog_fill_st = v.style(ui.Style {
+                    corners: .Capsule
+                    bg: .Some(ui.Color.srgb(198u8, 66u8, 93u8, 1.0))
+                })
+                let pm: u64 = reader_progression_milli(s)
+                let frac: f32 = if pm == 0u64 { 0.001 } else if pm >= 1000u64 { 1.0 } else { pm.to_f32() / 1000.0 }
+                let rest: f32 = if frac >= 1.0 { 0.0001 } else { 1.0 - frac }
+                v.grid("reader_progress_bar", ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, style: prog_track_st }, [ui.GridTrack.Fr { n: frac }, ui.GridTrack.Fr { n: rest }], |mut v| {
+                    v.col("fill", ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, style: prog_fill_st }, |mut _v| {})
+                    v.spacer("rest", .Fill, .Fixed { pt: 5.0 })
+                })
                 if s.reader_kind == "pdf" {
                     if s.reader_evidence_disabled && s.reader_diagnostic.len > 0u64 {
                         v.text_box("reader_diagnostic_line", one_line(s.reader_diagnostic.clone()), .Fill, .Fixed { pt: 16.0 }, err_txt_st)
@@ -2695,7 +2936,9 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                         }
                     })
                 } else {
-                v.text_box("reader_highlight_info", highlight_info_text(s), .Fill, .Fixed { pt: 18.0 }, reader_meta_st)
+                if s.highlight_mode {
+                    v.text_box("reader_highlight_info", highlight_info_text(s), .Fill, .Fixed { pt: 18.0 }, reader_meta_st)
+                }
                 if s.highlight_mode {
                     v.col("highlight_controls", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                         v.text_box("highlight_hint", highlight_selection_label(s), .Fill, .Fixed { pt: 18.0 }, reader_meta_st)
@@ -2707,8 +2950,8 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                     }
                 } else {
                     v.row("reader_tools", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                        ui.kit.button(mut v, "highlight_toggle", "Highlight", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.EnterHighlightMode)
-                        ui.kit.button(mut v, "reader_refresh", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true }, .Dark, Msg.RefreshReader)
+                        ui.kit.button(mut v, "highlight_toggle", "Highlight", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EnterHighlightMode)
+                        ui.kit.button(mut v, "reader_refresh", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.RefreshReader)
                     }
                 }
                 if !s.highlight_mode {
@@ -2766,7 +3009,7 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                 }
                 let page_index = if s.reader_page < s.reader_pages.len() { s.reader_page } else { 0u64 }
                 let lines = s.reader_pages[page_index].lines
-                v.scroll("reader_scroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }, |mut v| {
+                v.scroll("reader_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.all(14.0), style: reader_page_st }, |mut v| {
                     if lines.len() == 0u64 {
                         v.text("no_lines", "(blank page)", subtitle_st)
                     }
@@ -2797,19 +3040,17 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                         }
                     }
                 })
-                if s.highlights.len() > 0u64 {
+                if s.highlights.len() > 0u64 && (s.highlight_mode || s.bookmark_panel_open) {
                     let panel_st = card_style(mut v, card, ui.Color.srgb(98u8, 78u8, 28u8, 1.0))
-                    v.col("highlights_panel", ui.Box { w: .Fill, h: .Fixed { pt: 150.0 }, gap: 4.0, pad: ui.Insets.all(6.0), style: panel_st }) { mut v =>
+                    v.col("highlights_panel", ui.Box { w: .Fill, h: .Fixed { pt: 150.0 }, gap: 4.0, pad: ui.Insets.all(8.0), style: panel_st }) { mut v =>
                         v.text_box("highlights_title", "Highlights (${s.highlights.len()})", .Fill, .Fixed { pt: 18.0 }, hl_title_st)
-                        v.scroll("highlights_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, |mut v| {
+                        v.scroll("highlights_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
                             for hi in 0..s.highlights.len() {
                                 let a = s.highlights[hi]
                                 let q = redspine_android_core.reader.truncate_utf8(one_line(a.quote.clone()), 180u64)
                                 let note = redspine_android_core.reader.truncate_utf8(one_line(a.note.clone()), 120u64)
-                                let meta = "${a.anchor} · range ${a.range_start}..${a.range_end}"
-                                v.col_at("highlight_item", hi, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.col_at("highlight_item", hi, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                                     v.text_box("hl_quote", "“${q}”", .Fill, .Fixed { pt: 17.0 }, hl_quote_st)
-                                    v.text_box("hl_meta", meta, .Fill, .Fixed { pt: 16.0 }, hl_note_st)
                                     if note.len > 0u64 {
                                         v.text_box("hl_note", "Note: ${note}", .Fill, .Fixed { pt: 16.0 }, hl_note_st)
                                     }
@@ -2841,7 +3082,6 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                                         }
                                         v.col_at("bookmark_item", bi, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                                             v.text_box("bm_quote", "p.${bm_page} · ${q}", .Fill, .Fixed { pt: 17.0 }, hl_quote_st)
-                                            v.text_box("bm_meta", bm.anchor.clone(), .Fill, .Fixed { pt: 16.0 }, hl_note_st)
                                             v.row("bm_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
                                                 ui.kit.button(mut v, "bookmark_jump", "Jump", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.JumpBookmark(bm.annotation_id.clone()))
                                                 ui.kit.button(mut v, "bookmark_delete", "Delete bookmark", ui.kit.ButtonStyle { kind: .Danger, size: .Sm, fill: true }, .Dark, Msg.DeleteBookmark(bm.annotation_id.clone()))
@@ -2855,7 +3095,7 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                 }
                 v.row("reader_nav", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                     ui.kit.button(mut v, "prev", "Prev", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true, disabled: s.reader_page == 0u64 }, .Dark, Msg.PrevPage)
-                    ui.kit.button(mut v, "next", "Next", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true, disabled: s.reader_page + 1u64 >= s.reader_pages.len() }, .Dark, Msg.NextPage)
+                    ui.kit.button(mut v, "next", "Next", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true, disabled: s.reader_page + 1u64 >= s.reader_pages.len() }, .Dark, Msg.NextPage)
                 }
             } else if s.reader_error.len > 0u64 {
                 v.text("reader_error_hint", "Could not open this book. Tap Library to return to the catalog.", subtitle_st)

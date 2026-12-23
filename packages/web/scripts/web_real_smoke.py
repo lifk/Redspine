@@ -304,7 +304,7 @@ def wait_no_cover_image(m, desc, timeout=10.0):
     last = []
     while time.time() < deadline:
         last = cover_images(m)
-        if len(last) == 0:
+        if not any(c["src"].startswith("/api/v1/images/") for c in last):
             return last
         time.sleep(0.2)
     raise AssertionError(f"timeout waiting for {desc}; covers={last}")
@@ -588,7 +588,7 @@ def main():
         m.shot(str(EVIDENCE / "real-overview-continue.png"))
         log.append(f"catalog after approve shows The Quiet River by Ursula K. Le Guin and overview: {[x for x in st['screenText'].split(' | ') if 'Continue reading' in x or 'reading ·' in x][:3]!r}")
         click_label(m, "Continue reading: The Quiet River · 43%", direction=-1)
-        st = ws.wait_for(m, lambda s: "Work details" in s["screenText"]
+        st = ws.wait_for(m, lambda s: "About this book" in s["screenText"]
                          and "The Quiet River" in s["screenText"]
                          and "Ursula K. Le Guin" in s["screenText"],
                          "work detail hero", timeout=25.0)
@@ -599,9 +599,8 @@ def main():
         assert "mini.epub" in st["screenText"], st["screenText"]
         wait_text(m, "reading · rating 4", direction=1, timeout=15.0)
         wait_text(m, "Bookmark at page 2", direction=1, timeout=15.0)
-        wait_text(m, "highlight · quote: \"The river ran quietly\"", direction=1, timeout=15.0)
-        st = wait_text(m, "note: Opening line", direction=1, timeout=15.0)
-        assert "range: 0-50" in st["screenText"], st["screenText"]
+        wait_text(m, "The river ran quietly", direction=1, timeout=15.0)
+        st = wait_text(m, "Note · Opening line", direction=1, timeout=15.0)
         wait_control(m, "Delete book", direction=1, timeout=20.0)
         st = m.state()
         m.shot(str(EVIDENCE / "real-work-detail-progress.png"))
@@ -660,28 +659,28 @@ def main():
             m.shot(str(EVIDENCE / "real-metadata-sources.png"))
             log.append("metadata sources panel shows Google Books provider claims alongside fixture claims (Deluxe Edition subtitle claim)")
             # Interactive cover management on work detail: remove -> replace from URL -> provider fetch.
-            bring_control(m, "Remove cover", direction=-1)
+            bring_control(m, "Remove cover", direction=1)
             wait_cover_image(m, "work detail cover preview")
-            click_label(m, "Remove cover", direction=-1)
-            st = wait_text(m, "Cover removed", direction=-1, timeout=20.0)
+            click_label(m, "Remove cover", direction=1)
+            st = wait_text(m, "Cover removed", direction=1, timeout=20.0)
             wait_no_cover_image(m, "cover removed from work detail")
-            type_label(m, "Cover URL", "fixture://dune-cover", direction=-1)
-            click_label(m, "Apply cover URL", direction=-1)
-            wait_text(m, "Cover updated", direction=-1, timeout=20.0)
+            type_label(m, "Cover URL", "fixture://dune-cover", direction=1)
+            click_label(m, "Apply cover URL", direction=1)
+            wait_text(m, "Cover updated", direction=1, timeout=20.0)
             covers_wd = wait_cover_image(m, "work detail cover after URL replace")
             m.shot(str(EVIDENCE / "real-work-cover-replaced.png"))
-            click_label(m, "Remove cover", direction=-1)
-            wait_text(m, "Cover removed", direction=-1, timeout=20.0)
+            click_label(m, "Remove cover", direction=1)
+            wait_text(m, "Cover removed", direction=1, timeout=20.0)
             wait_no_cover_image(m, "cover removed again before provider fetch")
-            click_label(m, "Fetch cover from providers", direction=-1)
-            wait_text(m, "Cover updated", direction=-1, timeout=20.0)
+            click_label(m, "Fetch cover from providers", direction=1)
+            wait_text(m, "Cover updated", direction=1, timeout=20.0)
             covers_provider = wait_cover_image(m, "work detail cover after provider fetch")
             before_upload_src = covers_provider[-1]["src"]
             assert "variant=large" in before_upload_src, covers_provider
             label = set_file(m, "uploaded-cover.png", UPLOAD_COVER_PNG, "image/png", "cover-file", "cover-file-name")
             assert "uploaded-cover.png" in label and "bytes" in label, label
-            click_label(m, "Upload cover file", direction=-1)
-            wait_text(m, "Cover uploaded", direction=-1, timeout=20.0)
+            click_label(m, "Upload cover file", direction=1)
+            wait_text(m, "Cover uploaded", direction=1, timeout=20.0)
             up_src = ""
             deadline = time.time() + 15.0
             while time.time() < deadline:
@@ -694,7 +693,7 @@ def main():
             assert up_src, f"uploaded cover preview did not change from {before_upload_src}; covers={cover_images(m)}"
             m.shot(str(EVIDENCE / "real-work-cover-uploaded.png"))
             log.append(f"work detail cover management: remove cleared preview, URL replace, provider fetch large variant ({before_upload_src!r}) and local PNG upload ({up_src!r})")
-            click_label(m, "Jobs", direction=-1)
+            click_label(m, "Activity", direction=-1)
             st = ws.wait_for(m, lambda s: "Background jobs" in s["screenText"]
                              and "Metadata enrichment" in s["screenText"]
                              and "Completed" in s["screenText"]
@@ -721,7 +720,7 @@ def main():
             ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
                          and "Loading catalog" not in s["screenText"], "catalog after dashboard", timeout=25.0)
             click_label(m, "Continue reading: The Quiet River · 43%", direction=-1)
-            ws.wait_for(m, lambda s: "Work details" in s["screenText"] and "The Quiet River" in s["screenText"], "work detail after metadata/jobs", timeout=25.0)
+            ws.wait_for(m, lambda s: "About this book" in s["screenText"] and "The Quiet River" in s["screenText"], "work detail after metadata/jobs", timeout=25.0)
         else:
             log.append("metadata panel lock/unlock OK; skipped fixture re-enrich in public network mode")
         # Back to catalog: overview continue-reading banner remains available.
@@ -821,7 +820,7 @@ def main():
             click_label(m, "View details", direction=1, index=card_ix)
             time.sleep(0.45)
             st = m.state()
-            if "Work details" in st["screenText"] and "Piranesi" in st["screenText"]:
+            if "About this book" in st["screenText"] and "Piranesi" in st["screenText"]:
                 opened_piranesi = True
                 break
             if ws.control(st, "button:Back to catalog") is not None:
@@ -889,11 +888,11 @@ return 'installed';""")
                          and "Sync position" in s["screenText"] and "smoke-reader" in s["screenText"]
                          and ws.control(s, "button:Revoke device"), "devices screen")
         assert "smoke-reader" in st["screenText"] and ws.control(st, "button:Revoke device"), st["screenText"]
-        assert "Archived range" in st["screenText"] and "Active " in st["screenText"], st["screenText"]
+        assert "No archived operations yet" in st["screenText"] and "active" in st["screenText"], st["screenText"]
         m.shot(str(EVIDENCE / "real-devices.png"))
         click_label(m, "Compact sync log", direction=1)
         st = ws.wait_for(m, lambda s: "Sync log compacted through seq" in s["screenText"]
-                         and "Active 0" in s["screenText"] and "Archived range" in s["screenText"],
+                         and "0 active" in s["screenText"] and "archived operations" in s["screenText"],
                          "sync log compacted", timeout=25.0)
         m.shot(str(EVIDENCE / "real-sync-compacted.png"))
         con = sqlite3.connect(db)
@@ -955,16 +954,16 @@ return 'installed';""")
 
         # 17. IRC acquisition UI: queue a request, refresh to import_queued, open the staged import, check Jobs.
         m.click("button[aria-label='Imports']")
-        wait_control(m, "Request acquisition", direction=1, timeout=25.0)
-        st = wait_text(m, "Request a book via IRC", direction=1, timeout=20.0)
+        wait_control(m, "Request book", direction=1, timeout=25.0)
+        st = wait_text(m, "Request a book", direction=1, timeout=20.0)
         type_label(m, "Search query", "the quiet river", direction=1)
         type_label(m, "Author (optional)", "Test Author", direction=1)
         ws.wait_for(m, lambda s: any(c == "input:Search query=the quiet river" for c in s["controls"]), "acquisition query typed")
-        click_label(m, "Request acquisition", direction=1)
+        click_label(m, "Request book", direction=1)
         st = wait_text(m, "Acquisition queued", direction=1, timeout=20.0)
         acq_ready = False
         for _ in range(40):
-            click_label(m, "Refresh acquisition requests", direction=1)
+            click_label(m, "Refresh requests", direction=1)
             time.sleep(0.25)
             wheel_delta(m, 180)
             time.sleep(0.12)
@@ -980,7 +979,7 @@ return 'installed';""")
         st = wait_text(m, "The Quiet River.epub", direction=1, timeout=20.0)
         st = wait_text(m, "Approve as new work", direction=1, timeout=20.0)
         log.append("IRC acquisition UI: queued request, refreshed to import_queued with selected result, opened staged import The Quiet River.epub (needs_review)")
-        m.click("button[aria-label='Jobs']")
+        m.click("button[aria-label='Activity']")
         st = ws.wait_for(m, lambda s: "Background jobs" in s["screenText"] and "IRC acquisition" in s["screenText"] and "Completed" in s["screenText"] and "Loading jobs" not in s["screenText"], "jobs screen with acquire.irc", timeout=25.0)
         m.shot(str(EVIDENCE / "real-jobs-acquire.png"))
         log.append("Jobs screen shows succeeded acquire.irc job")

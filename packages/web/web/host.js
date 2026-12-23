@@ -195,12 +195,13 @@ export function createAnnouncer(politeEl, assertiveEl) {
   return { announce, destroy }
 }
 
+const AUTHENTICATED_SCREENS = new Set(['home', 'catalog', 'work', 'imports', 'jobs', 'devices', 'shell'])
 const SHELL_SCREEN_META = {
   home: { label: 'Home', nav: 'Home' },
   catalog: { label: 'Library', nav: 'Library' },
-  work: { label: 'Book details', nav: 'Library' },
-  imports: { label: 'Imports', nav: 'Imports' },
-  jobs: { label: 'Jobs', nav: 'Jobs' },
+  work: { label: 'Book', nav: 'Library' },
+  imports: { label: 'Add books', nav: 'Imports' },
+  jobs: { label: 'Activity', nav: 'Activity' },
   devices: { label: 'Devices', nav: 'Devices' },
   setup: { label: 'Set up', nav: '' },
   login: { label: 'Sign in', nav: '' },
@@ -253,20 +254,26 @@ export function deriveShellState(frame) {
     else if (key === 'devices') screen = 'devices'
     else screen = 'shell'
   } else {
-    const allText = runs.map(r => (typeof r?.text === 'string' ? r.text : '')).join(' | ')
-    if (allText.includes('Upload, request and review incoming books')) screen = 'imports'
-    else if (allText.includes('Reader pairing and sync health')) screen = 'devices'
-    else if (allText.includes('Background processing queue')) screen = 'jobs'
-    else if (allText.includes('Editions, copies, reading progress and metadata')) screen = 'work'
-    else if (allText.includes('Browse and manage your collection')) screen = 'catalog'
-    else if (allText.includes('Your library at a glance')) screen = 'home'
-    else if (names.has('Create library')) screen = 'setup'
+    const allText = runs.map(r => (typeof r?.text === 'string' ? r.text : '')).join(' ').replace(/\s+/g, ' ')
+    if (names.has('Create library')) screen = 'setup'
     else if (names.has('Sign in')) screen = 'login'
+    else if (names.has('Back to catalog') || names.has('Save work metadata') || names.has('Add physical copy')) screen = 'work'
+    else if (names.has('Search catalog')) screen = 'catalog'
+    else if (names.has('Run queued jobs') || names.has('Refresh jobs')) screen = 'jobs'
+    else if (names.has('Create pairing code')) screen = 'devices'
+    else if (names.has('Upload file') || names.has('Request book')) screen = 'imports'
+    else if (names.has('Resume reading') || names.has('Add a book')) screen = 'home'
+    else if (allText.includes('Upload files, request a title')) screen = 'imports'
+    else if (allText.includes('Pair your reader and keep reading in sync')) screen = 'devices'
+    else if (allText.includes('Background jobs and library activity')) screen = 'jobs'
+    else if (allText.includes('Reading progress, your copy and book details')) screen = 'work'
+    else if (allText.includes('Every book on your shelves')) screen = 'catalog'
+    else if (allText.includes('Your reading life at a glance')) screen = 'home'
     else if (controls.length > 0 || allText.includes('Connecting to the Redspine server')) screen = 'boot'
   }
   const meta = SHELL_SCREEN_META[screen] || SHELL_SCREEN_META.unknown
   const label = meta.label || viewing
-  const title = label ? `${label} · Redspine Admin` : DEFAULT_DOCUMENT_TITLE
+  const title = label ? `${label} · Redspine` : DEFAULT_DOCUMENT_TITLE
   return { screen, viewing, label, title, nav: meta.nav }
 }
 
@@ -289,6 +296,12 @@ function coverFallbackUrl(slot) {
     + '<path d="M115 92c-12-6-23-6-35 0v58c12-6 23-6 35 0z" fill="#fff" fill-opacity="0.66"/>'
     + '</svg>'
   return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)
+}
+
+function accessibleLabel(raw) {
+  const text = typeof raw === 'string' ? raw : (raw == null ? '' : String(raw))
+  const trimmed = text.replace(/^[^\p{L}\p{N}]+/u, '').trim()
+  return trimmed || text.trim()
 }
 
 function setCoverState(img, state) {
@@ -632,6 +645,50 @@ function initPagePolish({ surface, access, accessOverlay, getState }) {
         } catch {}
       })
     }
+  }
+
+  // Pointer cursor over every interactive canvas control (a11y mirror buttons/inputs and
+  // on_click cards expose their bounds there). Text fields keep the native text caret.
+  if (surface && typeof surface.querySelectorAll === 'function' && win && typeof win.requestAnimationFrame === 'function') {
+    let cursorRaf = 0
+    let lastX = 0
+    let lastY = 0
+    const applyCursor = () => {
+      cursorRaf = 0
+      const sr = surface.getBoundingClientRect()
+      const px = lastX - sr.left
+      const py = lastY - sr.top
+      let cur = ''
+      const inputs = surface.querySelectorAll('#access input, #access-overlay input')
+      for (const n of inputs) {
+        const r = n.getBoundingClientRect()
+        if (r.width <= 0 || r.height <= 0) continue
+        const x = r.left - sr.left, y = r.top - sr.top
+        if (px >= x && py >= y && px <= x + r.width && py <= y + r.height) { cur = 'text'; break }
+      }
+      if (!cur) {
+        const buttons = surface.querySelectorAll('#access button, #access-overlay button, #covers a, #covers button')
+        for (const n of buttons) {
+          const r = n.getBoundingClientRect()
+          if (r.width <= 0 || r.height <= 0) continue
+          const x = r.left - sr.left, y = r.top - sr.top
+          if (px >= x && py >= y && px <= x + r.width && py <= y + r.height) { cur = 'pointer'; break }
+        }
+      }
+      if (surface.style.cursor !== cur) surface.style.cursor = cur
+      const canvases = surface.querySelectorAll('canvas')
+      for (const c of canvases) if (c.style.cursor !== cur) c.style.cursor = cur
+    }
+    listen(surface, 'pointermove', e => {
+      lastX = e.clientX
+      lastY = e.clientY
+      if (!cursorRaf) cursorRaf = win.requestAnimationFrame(applyCursor)
+    }, { passive: true })
+    listen(surface, 'pointerleave', () => {
+      if (cursorRaf) { win.cancelAnimationFrame(cursorRaf); cursorRaf = 0 }
+      surface.style.cursor = ''
+    })
+    cleanups.push(() => { if (cursorRaf) win.cancelAnimationFrame(cursorRaf) })
   }
 
   return {
@@ -986,6 +1043,11 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         else if (wasPointer) send(ev.key, 0, 0)
         return
       }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault()
+        if (!e.repeat) send(ev.key, 0, 13)
+        return
+      }
       if (e.key === 'Tab') {
         setClass('pointer-focus', false)
         if (wasPointer) send(ev.key, 0, 0)
@@ -1062,7 +1124,8 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         if (input) {
           if (b.readOnly !== readOnly) b.readOnly = readOnly
         }
-        if (b.ariaLabel !== c.name) b.ariaLabel = c.name
+        const label = accessibleLabel(c.name)
+        if (b.ariaLabel !== label) b.ariaLabel = label
         if (input) b.syncEditor(c, frame)
         const isPlainButton = !input && c.role !== ROLE.switch
         if (isPlainButton && (c.flags & A11Y_FLAG.selectable)) b.ariaPressed = String(!!(c.flags & A11Y_FLAG.selected))
@@ -1342,7 +1405,7 @@ export async function start(opts = {}) {
   let pagePolish = null
   let lastShellKey = ''
   let lastAnnouncedScreen = null
-  const shellState = { screen: 'unknown', viewing: '', label: '', title: 'Redspine Admin · Blood Web', nav: '' }
+  const shellState = { screen: 'unknown', viewing: '', label: '', title: 'Redspine · Your library', nav: '' }
   let showShapes = el('back-toggle')?.checked !== false, showLabels = el('labels-toggle')?.checked !== false, lastInterleaved = false
   function applyShapesVis() {
     const vis = showShapes ? 'visible' : 'hidden'
@@ -1440,7 +1503,7 @@ export async function start(opts = {}) {
         img.alt = ''
         img.decoding = 'async'
         img.draggable = false
-        img.className = 'redspine-cover is-loading'
+        img.className = slot === 30 ? 'redspine-cover redspine-logo is-loading' : 'redspine-cover is-loading'
         img.dataset.coverSlot = String(slot)
         img.dataset.coverState = 'loading'
         img.addEventListener('load', () => {
@@ -1482,6 +1545,7 @@ export async function start(opts = {}) {
   // hard-fail-safe so optional/missing elements never break the render loop.
   function applyShellState(frame) {
     const next = deriveShellState(frame)
+    const prevScreen = shellState.screen
     shellState.screen = next.screen
     shellState.viewing = next.viewing
     shellState.label = next.label
@@ -1490,6 +1554,11 @@ export async function start(opts = {}) {
     try {
       const body = document.body
       const docEl = document.documentElement
+      if (surface && prevScreen !== next.screen) {
+        surface.classList.remove('screen-enter')
+        void surface.offsetWidth
+        surface.classList.add('screen-enter')
+      }
       if (body) {
         if (body.dataset.screen !== next.screen) body.dataset.screen = next.screen
         const authed = AUTHENTICATED_SCREENS.has(next.screen) ? 'true' : 'false'
@@ -1597,6 +1666,8 @@ export async function start(opts = {}) {
   }
 
   let apiInFlight = false
+  let pendingUpload = null
+  let pendingCover = null
 
   // Finishes one bridge request: unlocks the bridge, hands the response to Blood and
   // triggers a step so any follow-up queued request is polled immediately.
@@ -1623,7 +1694,14 @@ export async function start(opts = {}) {
   async function runUpload(id, req) {
     const input = el('upload-file')
     const file = input?.files?.[0] ?? null
-    if (!file) { deliverApi(id, 0, uploadProblem('no_file', 'Choose a book file first')); return }
+    if (!file) {
+      if (input) {
+        pendingUpload = { id, req }
+        try { input.value = ''; input.click(); return } catch {}
+        pendingUpload = null
+      }
+      deliverApi(id, 0, uploadProblem('no_file', 'Choose a book file first')); return
+    }
     if (!file.size) { deliverApi(id, 0, uploadProblem('empty_file', 'The selected file is empty')); return }
     if (file.size > 33554432) { deliverApi(id, 0, uploadProblem('too_large', 'File is larger than 32 MiB')); return }
     const csrfHeaders = {}
@@ -1730,7 +1808,14 @@ export async function start(opts = {}) {
   async function runCoverUpload(id, req) {
     const input = el('cover-file')
     const file = input?.files?.[0] ?? null
-    if (!file) { deliverApi(id, 0, uploadProblem('no_file', 'Choose a cover image first')); return }
+    if (!file) {
+      if (input) {
+        pendingCover = { id, req }
+        try { input.value = ''; input.click(); return } catch {}
+        pendingCover = null
+      }
+      deliverApi(id, 0, uploadProblem('no_file', 'Choose a cover image first')); return
+    }
     if (!file.size) { deliverApi(id, 0, uploadProblem('empty_file', 'The selected cover image is empty')); return }
     if (file.size > 2000000) { deliverApi(id, 0, uploadProblem('too_large', 'Cover image is larger than 2 MB')); return }
     const headers = { Accept: 'application/json', 'Content-Type': file.type || 'application/octet-stream' }
@@ -1935,7 +2020,13 @@ export async function start(opts = {}) {
         const selected = uploadFileInput.files && uploadFileInput.files[0]
         node.textContent = selected ? `${selected.name} (${selected.size} bytes)` : 'No file chosen'
       }
-      listen(uploadFileInput, 'change', syncUploadFileLabel)
+      listen(uploadFileInput, 'change', () => {
+        syncUploadFileLabel()
+        if (pendingUpload) { const p = pendingUpload; pendingUpload = null; runUpload(p.id, p.req) }
+      })
+      listen(uploadFileInput, 'cancel', () => {
+        if (pendingUpload) { const p = pendingUpload; pendingUpload = null; deliverApi(p.id, 422, uploadProblem('no_file', 'No file selected')) }
+      })
       syncUploadFileLabel()
     }
     const coverFileInput = el('cover-file')
@@ -1946,7 +2037,13 @@ export async function start(opts = {}) {
         const selected = coverFileInput.files && coverFileInput.files[0]
         node.textContent = selected ? `${selected.name} (${selected.size} bytes)` : 'No image chosen'
       }
-      listen(coverFileInput, 'change', syncCoverFileLabel)
+      listen(coverFileInput, 'change', () => {
+        syncCoverFileLabel()
+        if (pendingCover) { const p = pendingCover; pendingCover = null; runCoverUpload(p.id, p.req) }
+      })
+      listen(coverFileInput, 'cancel', () => {
+        if (pendingCover) { const p = pendingCover; pendingCover = null; deliverApi(p.id, 422, uploadProblem('no_file', 'No image selected')) }
+      })
       syncCoverFileLabel()
     }
     setText('status', 'Connected')
@@ -2071,6 +2168,10 @@ export async function start(opts = {}) {
       if (e.key === 'Escape') {
         e.preventDefault()
         if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, 27)
+        else syncKeyMode()
+      } else if (e.key === 'Enter') {
+        e.preventDefault()
+        if (!e.repeat) send(ev.key, 0, 13)
         else syncKeyMode()
       } else if (typeof e.key === 'string' && e.key.length === 1) {
         e.preventDefault()

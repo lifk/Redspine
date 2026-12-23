@@ -19,6 +19,7 @@ pub enum Screen {
 pub enum Await {
     None
     Boot
+    BootSession
     Setup
     Login
     Works
@@ -583,6 +584,9 @@ pub struct Model {
     pub acq_busy_id: str = ""
     /// Incremented on screen navigation / content-changing actions so scroll containers remount at top.
     pub view_rev: u64 = 0u64
+    /// Library browser state: page index, grid/list mode.
+    pub catalog_page: u64 = 0u64
+    pub catalog_list_view: bool = false
 }
 
 /// Percent-encodes `q` for a URL query parameter (RFC 3986 unreserved kept, UTF-8 bytes escaped).
@@ -752,6 +756,7 @@ pub fn reject_body(reason: str) -> str {
 pub fn works_path(q: str) -> str {
     let s = "/api/v1/works?q="
     s.push(encode_query(q))
+    s.push("&limit=200")
     s
 }
 
@@ -2116,6 +2121,49 @@ pub fn Model.boot(mut m: Model) {
     let _ = m.outbox.enqueue("GET", "/api/v1/setup/status", "", "", .Boot)
 }
 
+pub fn Model.begin_restore_session(mut m: Model) {
+    m.screen = .Boot
+    m.boot_error = ""
+    let id = m.outbox.enqueue("GET", "/api/v1/auth/me", "", "", .BootSession)
+    if id == 0u64 {
+        m.screen = .Login
+    }
+}
+
+pub fn Model.restore_session(mut m: Model, info: LoginInfo) {
+    m.screen = .Dashboard
+    m.user_name = info.user_name.clone()
+    m.user_role = info.user_role.clone()
+    m.csrf = info.csrf.clone()
+    m.expires_at = info.expires_at.clone()
+    m.login_password = ""
+    m.login_error = ""
+    m.login_busy = false
+    m.works.clear()
+    m.works_loaded = false
+    m.works_loading = true
+    m.works_error = ""
+    m.search_query = ""
+    m.catalog_page = 0u64
+    m.new_title = ""
+    m.new_authors = ""
+    m.new_subtitle = ""
+    m.add_error = ""
+    m.add_busy = false
+    m.overview = .None
+    m.overview_loading = false
+    m.overview_loaded = false
+    m.overview_error = ""
+    m.catalog_notice = ""
+    let path = works_path("")
+    let id = m.outbox.enqueue("GET", path, "", "", .Works)
+    if id == 0u64 {
+        m.works_loading = false
+        m.works_error = "Could not start loading the catalog"
+    }
+    m.refresh_overview()
+}
+
 pub fn Model.submit_setup(mut m: Model) {
     if m.setup_busy { return }
     let err = validate_setup(m.setup_username, m.setup_password)
@@ -2451,6 +2499,7 @@ pub fn Model.sign_out(mut m: Model) {
 
 pub fn Model.enter_dashboard(mut m: Model) {
     m.screen = .Dashboard
+    m.search_query = ""
     m.view_rev = m.view_rev + 1u64
     m.catalog_notice = ""
     m.work_detail_id = ""
@@ -2497,6 +2546,7 @@ pub fn Model.enter_dashboard(mut m: Model) {
 
 pub fn Model.enter_catalog(mut m: Model) {
     m.screen = .Catalog
+    m.catalog_page = 0u64
     m.view_rev = m.view_rev + 1u64
     m.add_panel_open = m.works.len() == 0u64
     m.import_notice = ""
@@ -3163,6 +3213,7 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
     m.outbox.active_id = 0u64
     match kind {
         .Boot => m.on_boot(status, body)
+        .BootSession => m.on_boot_session(status, body)
         .Setup => m.on_setup(status, body)
         .Login => m.on_login(status, body)
         .Works => m.on_works(status, body)
@@ -3214,8 +3265,7 @@ priv fn Model.on_boot(mut m: Model, status: u32, body: str) {
     }
     match parse_initialized(body) {
         .Some(true) => {
-            m.screen = .Login
-            m.boot_error = ""
+            m.begin_restore_session()
         }
         .Some(false) => {
             m.screen = .Setup
@@ -3225,6 +3275,22 @@ priv fn Model.on_boot(mut m: Model, status: u32, body: str) {
             m.boot_error = "Unexpected response from server"
         }
     }
+}
+
+priv fn Model.on_boot_session(mut m: Model, status: u32, body: str) {
+    if status == 200u32 {
+        match parse_login(body) {
+            .Some(info) => {
+                m.restore_session(info)
+                return
+            }
+            .None => ()
+        }
+    }
+    m.screen = .Login
+    m.boot_error = ""
+    m.login_error = ""
+    m.login_busy = false
 }
 
 priv fn Model.on_setup(mut m: Model, status: u32, body: str) {
@@ -4137,5 +4203,42 @@ priv fn Model.on_logout(mut m: Model, status: u32, body: str) {
 /// Applies a search/refresh request when the user submits the catalog search field.
 pub fn Model.search(mut m: Model) {
     if m.screen != .Catalog { return }
+    m.catalog_page = 0u64
     m.refresh_works()
+}
+
+/// Percent-decodes a URL component (UTF-8 bytes pass through for non-% sequences).
+pub fn percent_decode(raw: str) -> str {
+    let out = ""
+    let n = raw.len()
+    let i = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 37u8 && i + 2u64 < n {
+            let h1 = raw.byte(i + 1u64)
+            let h2 = raw.byte(i + 2u64)
+            let v1 = if h1 >= 48u8 && h1 <= 57u8 { h1 - 48u8 } else if h1 >= 65u8 && h1 <= 70u8 { h1 - 55u8 } else if h1 >= 97u8 && h1 <= 102u8 { h1 - 87u8 } else { 255u8 }
+            let v2 = if h2 >= 48u8 && h2 <= 57u8 { h2 - 48u8 } else if h2 >= 65u8 && h2 <= 70u8 { h2 - 55u8 } else if h2 >= 97u8 && h2 <= 102u8 { h2 - 87u8 } else { 255u8 }
+            if v1 != 255u8 && v2 != 255u8 {
+                out.push_byte((v1 << 4u8) | v2)
+                i = i + 3u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    out
+}
+
+/// Extracts the decoded server URL from a pairing QR payload.
+pub fn pairing_server_url(payload: str) -> str {
+    let p = payload.trim()
+    let key = "url="
+    let at = p.find(key) catch { _ => return "".clone() }
+    let start = at + key.len()
+    let rest = p[start..p.len()].clone()
+    let amp = rest.find("&") catch { _ => 0u64 }
+    let raw = if amp > 0u64 { rest[0..amp].clone() } else { rest.clone() }
+    percent_decode(raw)
 }
