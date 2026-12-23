@@ -661,3 +661,93 @@ test "PDF state waits for rasterizer validation, syncs fixed_pages evidence and 
     assert s.screen is redspine_android_core.Screen.Catalog
     assert s.reader_kind == "epub" && s.pdf_path == "" && ui.ImageId.is_none(s.pdf_image) && !s.pdf_needs_image
 }
+
+test "EPUB table of contents and in-book search jump pages with jump positions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load_reader_book()?
+        assert book.toc.len() == 4u64
+        assert book.toc[0].title == "The Quiet River" && book.toc[0].page == 0u64
+        assert book.toc[1].title == "Maps and Marks" && book.toc[1].page == 1u64
+        assert book.toc[2].title == "Plate" && book.toc[2].page == 2u64
+        assert book.toc[3].title == "Chapter Three" && book.toc[3].page == 3u64
+
+        let hits = redspine_android_core.reader.search_pages(book.pages.clone(), "QUIET RIVER", 10u64)
+        assert hits.len() == 3u64
+        assert hits[0].page == 0u64 && hits[1].page == 1u64 && hits[2].page == 3u64
+        assert std.text.contains(hits[0].snippet.clone(), "Quiet River")
+        let one = redspine_android_core.reader.search_pages(book.pages.clone(), "quiet river", 1u64)
+        assert one.len() == 1u64 && one[0].page == 0u64
+        assert redspine_android_core.reader.search_pages(book.pages.clone(), "not-a-real-term", 10u64).len() == 0u64
+        assert redspine_android_core.reader.search_pages(book.pages.clone(), "   ", 10u64).len() == 0u64
+
+        let s = redspine_android_core.AppState {}
+        s.paired = true
+        s.token = "sng_test".clone()
+        s.device_id = "019b0000-1111-7000-8000-000000000001".clone()
+        s.server_url = "http://127.0.0.1:18090".clone()
+        let t0: u64 = 1_700_000_000_000_000_000u64
+        s.now_ns = t0
+        s.page_shown_ns = t0
+        s.screen = redspine_android_core.Screen.Reader
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderLoaded(book, 0u64, false, 0u64))
+        assert s.reader_toc.len() == 4u64
+        assert s.outbox.len() == 1u64
+
+        redspine_android_core.update(mut s, redspine_android_core.Msg.EpubTocToggle)
+        assert s.epub_toc_open && !s.epub_search_open
+        redspine_android_core.update(mut s, redspine_android_core.Msg.EpubSearchToggle)
+        assert s.epub_search_open && !s.epub_toc_open
+
+        // TOC jump from page 1 to page 3 (plate): dwell < 2s -> position jump only.
+        s.now_ns = t0 + 1_000_000_000u64
+        redspine_android_core.update(mut s, redspine_android_core.Msg.EpubJumpTo(2u64))
+        assert s.reader_page == 2u64 && !s.epub_toc_open
+        assert s.outbox.len() == 2u64
+        assert std.text.contains(s.outbox[1].json.clone(), "\"type\":\"position.update\"")
+        assert std.text.contains(s.outbox[1].json.clone(), "\"reason\":\"jump\"")
+        assert std.text.contains(s.outbox[1].json.clone(), "\"kind\":\"epub_flow\"")
+        assert std.text.contains(s.outbox[1].json.clone(), "\"page\":3")
+
+        // Search jumps to the first hit page (page 1) and records a jump position.
+        redspine_android_core.update(mut s, redspine_android_core.Msg.EpubSearchQueryChanged("quiet river".clone()))
+        redspine_android_core.update(mut s, redspine_android_core.Msg.EpubSearchSubmit)
+        assert s.epub_search_ran && s.epub_search_hits.len() == 3u64 && s.epub_search_index == 0i64
+        assert s.reader_page == 0u64
+        assert s.outbox.len() == 3u64
+        assert std.text.contains(s.outbox[2].json.clone(), "\"reason\":\"jump\"")
+        assert std.text.contains(s.outbox[2].json.clone(), "\"page\":1")
+        let result0 = redspine_android_core.epub_search_result_text(s)
+        assert std.text.contains(result0.clone(), "1 of 3") && std.text.contains(result0.clone(), "p.1:")
+        let st = redspine_android_core.status_summary(s)
+        assert std.text.contains(st.clone(), "epub_toc_count=4\n")
+        assert std.text.contains(st.clone(), "epub_toc_titles=The Quiet River@1 | Maps and Marks@2 | Plate@3 | Chapter Three@4\n")
+        assert std.text.contains(st.clone(), "epub_search_hits=3\n")
+        assert std.text.contains(st.clone(), "epub_search_index=0\n")
+
+        redspine_android_core.update(mut s, redspine_android_core.Msg.EpubNextHit)
+        assert s.epub_search_index == 1i64 && s.reader_page == 1u64
+        assert s.outbox.len() == 4u64 && std.text.contains(s.outbox[3].json.clone(), "\"page\":2")
+        redspine_android_core.update(mut s, redspine_android_core.Msg.EpubNextHit)
+        assert s.epub_search_index == 2i64 && s.reader_page == 3u64
+        redspine_android_core.update(mut s, redspine_android_core.Msg.EpubNextHit)
+        assert s.epub_search_index == 0i64 && s.reader_page == 0u64
+        redspine_android_core.update(mut s, redspine_android_core.Msg.EpubPrevHit)
+        assert s.epub_search_index == 2i64 && s.reader_page == 3u64
+
+        // No-match search reports no hits and adds no sync op.
+        let before = s.outbox.len()
+        redspine_android_core.update(mut s, redspine_android_core.Msg.EpubSearchQueryChanged("zzzz-no-hit".clone()))
+        redspine_android_core.update(mut s, redspine_android_core.Msg.EpubSearchSubmit)
+        assert s.epub_search_hits.len() == 0u64 && s.epub_search_index == -1i64
+        assert s.outbox.len() == before
+        let none = redspine_android_core.epub_search_result_text(s)
+        assert std.text.contains(none, "No matches")
+
+        // Entering highlight mode closes contents/search panels (stable layout there).
+        redspine_android_core.update(mut s, redspine_android_core.Msg.EpubTocToggle)
+        redspine_android_core.update(mut s, redspine_android_core.Msg.EnterHighlightMode)
+        assert !s.epub_toc_open && !s.epub_search_open
+        redspine_android_core.update(mut s, redspine_android_core.Msg.BackToCatalog)
+        assert s.reader_toc.len() == 0u64 && s.epub_search_hits.len() == 0u64 && !s.epub_search_ran
+    }
+}

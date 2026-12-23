@@ -637,7 +637,33 @@ return 'installed';""")
                    for e in flog[del_ix + 1:]), flog
         log.append(f"delete book: two-step confirm (cancel then confirm) sent DELETE /api/v1/works/{piranesi_id} with X-CSRF-Token -> 204; catalog refreshed works + reading/overview (200), 'Book deleted' shown, Piranesi gone and stays gone after Refresh; browser fetch log={flog!r}")
 
-        # 15. Verify persisted real DB state from all flows.
+        # 15. Devices & pairing screen: create a pairing code and revoke a device.
+        m.click("button[aria-label='Devices']")
+        st = ws.wait_for(m, lambda s: ws.control(s, "button:Create pairing code") and "Pair a reader" in s["screenText"]
+                         and "smoke-reader" in s["screenText"] and ws.control(s, "button:Revoke device"), "devices screen")
+        assert "smoke-reader" in st["screenText"] and ws.control(st, "button:Revoke device"), st["screenText"]
+        m.shot(str(EVIDENCE / "real-devices.png"))
+        con = sqlite3.connect(db)
+        codes_before = con.execute("SELECT COUNT(*) FROM pairing_code").fetchone()[0]
+        con.close()
+        m.click("button[aria-label='Create pairing code']")
+        st = ws.wait_for(m, lambda s: "Pairing code created" in s["screenText"] and "Expires at" in s["screenText"], "pairing code created")
+        m.shot(str(EVIDENCE / "real-pairing-code.png"))
+        con = sqlite3.connect(db)
+        codes_after = con.execute("SELECT COUNT(*) FROM pairing_code").fetchone()[0]
+        con.close()
+        assert codes_after == codes_before + 1, (codes_before, codes_after)
+        log.append(f"devices screen: created pairing code (pairing_code rows {codes_before}->{codes_after}); screen text={st['screenText']!r}")
+        m.click("button[aria-label='Revoke device']")
+        st = ws.wait_for(m, lambda s: "Device revoked" in s["screenText"] and "revoked" in s["screenText"], "device revoked")
+        m.shot(str(EVIDENCE / "real-device-revoked.png"))
+        con = sqlite3.connect(db)
+        revoked_devices = con.execute("SELECT COUNT(*) FROM devices WHERE revoked_at IS NOT NULL").fetchone()[0]
+        con.close()
+        assert revoked_devices >= 1, revoked_devices
+        log.append(f"devices screen: revoked smoke-reader device (revoked rows={revoked_devices})")
+
+        # 16. Verify persisted real DB state from all flows.
         time.sleep(0.4)
         con = sqlite3.connect(db)
         works = con.execute("SELECT title FROM works WHERE deleted_at IS NULL ORDER BY title").fetchall()

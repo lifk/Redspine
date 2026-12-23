@@ -10,6 +10,7 @@ pub enum Screen {
     Catalog
     Imports
     WorkDetail
+    Devices
 }
 
 @derive(Copy, Eq)
@@ -33,6 +34,9 @@ pub enum Await {
     WorkReading
     DeleteWork
     Overview
+    Devices
+    PairingCode
+    RevokeDevice
 }
 
 pub struct Work {
@@ -292,6 +296,21 @@ pub struct ReadingOverview {
     pub entries: Vec<OverviewEntry> = []
 }
 
+pub struct DeviceItem {
+    pub id: str = ""
+    pub name: str = ""
+    pub platform: str = ""
+    pub created_at: str = ""
+    pub last_seen_at: str = ""
+    pub revoked_at: str = ""
+}
+
+pub struct PairingCodeInfo {
+    pub code: str = ""
+    pub expires_at: str = ""
+    pub qr_payload: str = ""
+}
+
 pub struct Model {
     pub screen: Screen = .Boot
     pub boot_error: str = ""
@@ -374,6 +393,18 @@ pub struct Model {
     pub overview_loading: bool = false
     pub overview_loaded: bool = false
     pub overview_error: str = ""
+    pub devices: Vec<DeviceItem> = []
+    pub devices_loading: bool = false
+    pub devices_loaded: bool = false
+    pub devices_error: str = ""
+    pub devices_notice: str = ""
+    pub pairing_code: str = ""
+    pub pairing_expires_at: str = ""
+    pub pairing_qr_payload: str = ""
+    pub pairing_busy: bool = false
+    pub pairing_error: str = ""
+    pub pairing_notice: str = ""
+    pub revoke_busy_id: str = ""
     /// Incremented on screen navigation / content-changing actions so scroll containers remount at top.
     pub view_rev: u64 = 0u64
 }
@@ -553,6 +584,12 @@ pub fn import_reject_path(id: str) -> str {
     s.push(encode_query(id))
     s.push("/reject")
     s
+}
+
+pub fn device_path(id: str) -> str {
+    let out = "/api/v1/devices/"
+    out.push(id)
+    out
 }
 
 pub fn work_detail_path(id: str) -> str {
@@ -753,6 +790,42 @@ pub fn parse_login(body: str) -> Option<LoginInfo> {
     if csrf.len() == 0 { return .None }
     let expires = field_str(v, "expires_at")
     .Some(LoginInfo { user_name: username, user_role: role, csrf: csrf, expires_at: expires })
+}
+
+pub fn parse_pairing_code(body: str) -> Option<PairingCodeInfo> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    let code = field_str(v, "code")
+    if code.len() == 0 { return .None }
+    .Some(PairingCodeInfo {
+        code: code,
+        expires_at: field_str(v, "expires_at"),
+        qr_payload: field_str(v, "qr_payload"),
+    })
+}
+
+pub fn parse_devices(body: str) -> Option<Vec<DeviceItem>> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    let items = match v.get_view("items") {
+        .Some(x) => x.clone(),
+        .None => return .None,
+    }
+    if !(items is .List) { return .None }
+    let out: Vec<DeviceItem> = []
+    let n = items.len()
+    for i in 0..n {
+        let raw = items.at(i) ?? std.json.Value.Null
+        let id = field_str(raw, "id")
+        if id.len() == 0 { continue }
+        out.push(DeviceItem {
+            id: id,
+            name: field_str(raw, "name"),
+            platform: field_str(raw, "platform"),
+            created_at: field_str(raw, "created_at"),
+            last_seen_at: field_str(raw, "last_seen_at"),
+            revoked_at: field_str(raw, "revoked_at"),
+        })
+    }
+    .Some(out)
 }
 
 pub fn parse_work(v: std.json.Value) -> Option<Work> {
@@ -1536,6 +1609,52 @@ pub fn Model.enter_imports(mut m: Model) {
     m.refresh_all_works()
 }
 
+pub fn Model.refresh_devices(mut m: Model) {
+    if m.devices_loading { return }
+    m.devices_loading = true
+    m.devices_error = ""
+    let id = m.outbox.enqueue("GET", "/api/v1/devices", "", "", .Devices)
+    if id == 0u64 {
+        m.devices_loading = false
+        m.devices_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.enter_devices(mut m: Model) {
+    m.screen = .Devices
+    m.view_rev = m.view_rev + 1u64
+    m.devices_notice = ""
+    m.devices_error = ""
+    m.pairing_error = ""
+    m.pairing_notice = ""
+    m.refresh_devices()
+}
+
+pub fn Model.create_pairing_code(mut m: Model) {
+    if m.pairing_busy { return }
+    m.pairing_busy = true
+    m.pairing_error = ""
+    m.pairing_notice = ""
+    let id = m.outbox.enqueue("POST", "/api/v1/devices/pairing-codes", "{}", m.csrf.clone(), .PairingCode)
+    if id == 0u64 {
+        m.pairing_busy = false
+        m.pairing_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.revoke_device(mut m: Model, id: str) {
+    if id.len() == 0 || m.revoke_busy_id.len() > 0 { return }
+    m.revoke_busy_id = id.clone()
+    m.devices_error = ""
+    m.devices_notice = ""
+    let path = device_path(id)
+    let rid = m.outbox.enqueue("DELETE", path, "", m.csrf.clone(), .RevokeDevice)
+    if rid == 0u64 {
+        m.revoke_busy_id = ""
+        m.devices_error = "A request is already in progress"
+    }
+}
+
 pub fn Model.refresh(mut m: Model) {
     match m.screen {
         .Catalog => {
@@ -1547,6 +1666,7 @@ pub fn Model.refresh(mut m: Model) {
             m.refresh_all_works()
         }
         .WorkDetail => m.reload_work_detail()
+        .Devices => m.refresh_devices()
         _ => {}
     }
 }
@@ -1896,6 +2016,18 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.overview_loading = false
     m.overview_loaded = false
     m.overview_error = ""
+    m.devices.clear()
+    m.devices_loading = false
+    m.devices_loaded = false
+    m.devices_error = ""
+    m.devices_notice = ""
+    m.pairing_code = ""
+    m.pairing_expires_at = ""
+    m.pairing_qr_payload = ""
+    m.pairing_busy = false
+    m.pairing_error = ""
+    m.pairing_notice = ""
+    m.revoke_busy_id = ""
 }
 
 pub fn Model.on_response(mut m: Model, status: u32, body: str) {
@@ -1921,6 +2053,9 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .WorkReading => m.on_work_reading(status, body)
         .DeleteWork => m.on_delete_work(status, body)
         .Overview => m.on_overview(status, body)
+        .Devices => m.on_devices(status, body)
+        .PairingCode => m.on_pairing_code(status, body)
+        .RevokeDevice => m.on_revoke_device(status, body)
         .None => {}
     }
 }
@@ -2402,6 +2537,71 @@ priv fn Model.on_overview(mut m: Model, status: u32, body: str) {
     }
     m.overview = .None
     m.overview_error = problem_message(status, body, "Could not load reading overview")
+}
+
+priv fn Model.on_devices(mut m: Model, status: u32, body: str) {
+    m.devices_loading = false
+    if status == 200u32 {
+        match parse_devices(body) {
+            .Some(items) => {
+                m.devices = move items
+                m.devices_loaded = true
+                m.devices_error = ""
+            }
+            .None => {
+                m.devices_loaded = true
+                m.devices_error = "Unexpected response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.devices_loaded = true
+    m.devices_error = problem_message(status, body, "Could not load devices")
+}
+
+priv fn Model.on_pairing_code(mut m: Model, status: u32, body: str) {
+    m.pairing_busy = false
+    if status == 200u32 {
+        match parse_pairing_code(body) {
+            .Some(info) => {
+                m.pairing_code = info.code
+                m.pairing_expires_at = info.expires_at
+                m.pairing_qr_payload = info.qr_payload
+                m.pairing_error = ""
+                m.pairing_notice = "Pairing code created — enter it in Redspine Reader with this server URL"
+            }
+            .None => {
+                m.pairing_error = "Unexpected response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.pairing_error = problem_message(status, body, "Could not create pairing code")
+}
+
+priv fn Model.on_revoke_device(mut m: Model, status: u32, body: str) {
+    m.revoke_busy_id = ""
+    if status == 204u32 || status == 200u32 {
+        m.devices_notice = "Device revoked"
+        m.devices_error = ""
+        m.refresh_devices()
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    let msg = problem_message(status, body, "Could not revoke device")
+    if status == 404u32 { m.refresh_devices() }
+    m.devices_error = move msg
 }
 
 priv fn Model.on_create(mut m: Model, status: u32, body: str) {

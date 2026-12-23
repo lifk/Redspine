@@ -50,6 +50,12 @@ TAP_NEXT = (794, 2305)
 TAP_LIBRARY = (124, 290)
 TAP_HIGHLIGHT = (284, 640)
 TAP_READER_REFRESH = (794, 640)
+TAP_CONTENTS = (284, 755)
+TAP_SEARCH = (794, 755)
+TAP_TOC_FIRST = (540, 870)
+TAP_SEARCH_FIELD = (400, 880)
+TAP_SEARCH_FIND = (900, 880)
+TAP_SEARCH_NEXT = (794, 1045)
 TAP_NOTE_FIELD = (540, 705)
 TAP_SAVE_HIGHLIGHT = (284, 808)
 TAP_DELETE_HIGHLIGHT = (540, 2085)
@@ -822,6 +828,85 @@ def main():
               st.get("highlights") == "0" and st.get("highlight_list") == "",
               f"highlights={st.get('highlights')} list={st.get('highlight_list')!r}")
         (EVIDENCE / "status-highlight-after-delete-refresh.txt").write_text(status_txt)
+
+        # --- EPUB contents (TOC) and in-book search ---------------------------
+        adb_shell("input", "tap", *TAP_CONTENTS)
+        st, status_txt = wait_status(
+            lambda x: x.get("epub_toc_open") == "1" and x.get("epub_toc_count") == "4"
+            and "The Quiet River@1" in x.get("epub_toc_titles", "")
+            and "Chapter Three@4" in x.get("epub_toc_titles", ""),
+            "EPUB contents panel open")
+        (EVIDENCE / "status-epub-toc-open.txt").write_text(status_txt)
+        check("Contents lists 4 EPUB chapters with page numbers",
+              st.get("epub_toc_titles") == "The Quiet River@1 | Maps and Marks@2 | Plate@3 | Chapter Three@4",
+              st.get("epub_toc_titles"))
+        screenshot("15-epub-contents.png")
+
+        adb_shell("input", "tap", *TAP_TOC_FIRST)
+        st, status_txt = wait_status(
+            lambda x: x.get("reader_page") == "1" and x.get("epub_toc_open") == "0"
+            and x.get("reader_range_start") == "0" and x.get("reader_range_end") == "302",
+            "TOC jump to first chapter")
+        (EVIDENCE / "status-epub-toc-jump.txt").write_text(status_txt)
+        check("TOC entry jumps to The Quiet River page 1 and closes contents",
+              st.get("reader_page") == "1" and st.get("reader_range_start") == "0" and st.get("epub_toc_open") == "0")
+        screenshot("16-epub-toc-jump.png")
+
+        def toc_jump_pos():
+            rd = api.work_reading(token, work_id)
+            a = [x for x in rd["assets"] if x["asset_id"] == asset_id][0]
+            latest = sorted(a["positions"], key=lambda p: p["seq"])[-1]
+            if latest["page"] == 1 and latest["global_offset"] == 0 and latest["reason"] == "jump":
+                return rd
+            return None
+        rd_toc = wait_server(toc_jump_pos, "TOC jump position synced")
+        (EVIDENCE / "reading-after-toc-jump.json").write_text(json.dumps(rd_toc, indent=2))
+        check("TOC jump syncs position.update reason jump page 1 offset 0", True)
+
+        adb_shell("input", "tap", *TAP_SEARCH)
+        st, status_txt = wait_status(lambda x: x.get("epub_search_open") == "1", "EPUB search panel open")
+        screenshot("17-epub-search-open.png")
+        adb_shell("input", "tap", *TAP_SEARCH_FIELD)
+        time.sleep(0.3)
+        adb_shell("input", "text", "quiet%sriver")
+        st, status_txt = wait_status(lambda x: x.get("epub_search_query") == "quiet river", "search query typed")
+        adb_shell("input", "tap", *TAP_SEARCH_FIND)
+        st, status_txt = wait_status(
+            lambda x: x.get("epub_search_ran") == "1" and x.get("epub_search_hits") == "3"
+            and x.get("epub_search_index") == "0" and x.get("reader_page") == "1",
+            "EPUB search results and jump to first hit")
+        (EVIDENCE / "status-epub-search-results.txt").write_text(status_txt)
+        check("Search 'quiet river' finds 3 pages and jumps to first hit page 1",
+              st.get("epub_search_hits") == "3" and st.get("epub_search_index") == "0"
+              and st.get("reader_page") == "1" and "1 of 3" in st.get("epub_search_result", "")
+              and "p.1:" in st.get("epub_search_result", ""),
+              st.get("epub_search_result"))
+        screenshot("18-epub-search-results.png")
+
+        adb_shell("input", "tap", *TAP_SEARCH_NEXT)
+        st, status_txt = wait_status(
+            lambda x: x.get("epub_search_index") == "1" and x.get("reader_page") == "2",
+            "next search hit jumps to page 2")
+        (EVIDENCE / "status-epub-search-next.txt").write_text(status_txt)
+        check("Next hit advances to page 2 (2 of 3)",
+              st.get("epub_search_index") == "1" and st.get("reader_page") == "2"
+              and "2 of 3" in st.get("epub_search_result", ""), st.get("epub_search_result"))
+        screenshot("19-epub-search-next-hit.png")
+
+        def search_jump_pos():
+            rd = api.work_reading(token, work_id)
+            a = [x for x in rd["assets"] if x["asset_id"] == asset_id][0]
+            latest = sorted(a["positions"], key=lambda p: p["seq"])[-1]
+            if latest["page"] == 2 and latest["global_offset"] == 302 and latest["reason"] == "jump":
+                return rd
+            return None
+        rd_search = wait_server(search_jump_pos, "search hit jump position synced")
+        (EVIDENCE / "reading-after-search-jump.json").write_text(json.dumps(rd_search, indent=2))
+        check("Search hit jump syncs position.update reason jump page 2 offset 302", True)
+
+        adb_shell("input", "tap", *TAP_SEARCH)
+        st, status_txt = wait_status(lambda x: x.get("epub_search_open") == "0", "EPUB search panel closed")
+        check("Search toggle closes the search panel", st.get("epub_search_open") == "0")
 
         # --- Crash / log / token / DB checks ----------------------------------
         crash = crash_log()

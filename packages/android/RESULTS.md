@@ -767,3 +767,23 @@ TLS runtime evidence excerpt (`evidence/tls/tls-runtime-test.txt`):
 Android soft-keyboard IME polish, PDF zoom/pan/TOC/search, cross-page selection/note edit UI,
 metadata cache/claims/jobs, IRC acquisition worker, sync compaction/archive, hosted emulator
 runtime in CI (preview bundle CI now added for server+web), physical-device testing.
+
+# Extension — EPUB contents + in-book search (2026-12-23)
+
+- **EPUB contents:** `open_epub` now extracts a table of contents from EPUB3 nav documents
+  (`properties="nav"`), EPUB2 NCX (`application/x-dtbncx+xml`), or falls back to each spine
+  item's first heading/title. `ReaderBook.toc` maps entries to reader pages; the Android
+  reader shows a Contents panel with chapter/page buttons and jumps with a synced
+  `position.update` (`reason: jump`).
+- **In-book search:** `reader.search_pages` finds case-insensitive ASCII substring matches
+  across laid-out pages (one hit per page with snippet). The reader Search panel has a
+  query field, Find, result summary, Prev/Next hit, and a clickable hit list; jumps sync
+  positions and respect dwell-gated evidence.
+- **PDF remains MVP:** fixed-pages reading, PDFium raster, zoom/TOC/search deferred per
+  current priority on EPUB + Web admin.
+- **Verified:** core **27/27**; EPUB/highlight runtime **72/72** (new TOC open/jump and
+  search/find/next-hit checks); base **57/57**, PDF **37/37**, TLS **41/41**; APK
+  **5,571,060 bytes**, SHA-256 `b69aa1a5d9ed004f207382ee7a889c4d72b95ef12d65d227ecb1f7691644172e`.
+  Evidence: `evidence/reader/reader-runtime-test.txt`, screenshots `15-epub-contents.png`,
+  `16-epub-toc-jump.png`, `17-epub-search-open.png`, `18-epub-search-results.png`,
+  `19-epub-search-next-hit.png`.

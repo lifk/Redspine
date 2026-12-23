@@ -22,6 +22,9 @@ enum Msg {
     SignOut
     GotoCatalog
     GotoImports
+    GotoDevices
+    CreatePairingCode
+    RevokeDevice(str)
     Upload
     SelectImport(str)
     EditTitle(str)
@@ -163,7 +166,7 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                 v.button_styled("login-submit", "Sign in", accent_st, Msg.SubmitLogin)
                 v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.SubmitLogin)
             }
-            .Catalog | .Imports | .WorkDetail => {
+            .Catalog | .Imports | .WorkDetail | .Devices => {
                 let lib_line = ""
                 lib_line.push(s.library_name)
                 lib_line.push(" · ")
@@ -184,9 +187,11 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                 v.row("nav-row", ui.Box { gap: 8.0, align: .Center }, |mut v| {
                     v.button("nav-catalog", "Catalog", Msg.GotoCatalog)
                     v.button("nav-imports", "Imports", Msg.GotoImports)
+                    v.button("nav-devices", "Devices", Msg.GotoDevices)
                     let here = "Viewing: "
                     if s.screen == .Catalog { here.push("Catalog") }
                     else if s.screen == .Imports { here.push("Imports") }
+                    else if s.screen == .Devices { here.push("Devices") }
                     else { here.push("Work details") }
                     v.text("screen-label", here, muted_st)
                 })
@@ -536,6 +541,83 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                             }
                         })
                     })
+                } else if s.screen == .Devices {
+                    v.scroll("devices-scroll-${s.view_rev}", ui.Box { h: .Fill, gap: 10.0 }, |mut v| {
+                        v.col("pairing-panel", ui.Box { style: panel_st, gap: 6.0 }, |mut v| {
+                            v.text("pairing-heading", "Pair a reader", heading_st)
+                            v.text("pairing-help", "In Redspine Reader, enter this server URL (the address in your browser) and a single-use pairing code below. Codes expire quickly and work once.", muted_st)
+                            if s.pairing_busy {
+                                v.text("pairing-busy", "Creating pairing code…", muted_st)
+                            }
+                            v.button_styled("pairing-create", "Create pairing code", accent_st, Msg.CreatePairingCode)
+                            if s.pairing_error.len() > 0 {
+                                v.text("pairing-error", s.pairing_error, error_st)
+                            }
+                            if s.pairing_notice.len() > 0 {
+                                v.text("pairing-notice", s.pairing_notice, success_st)
+                            }
+                            if s.pairing_code.len() > 0 {
+                                v.text("pairing-code-label", "Pairing code", muted_st)
+                                v.text("pairing-code", s.pairing_code.clone(), title_st)
+                                if s.pairing_expires_at.len() > 0 {
+                                    let exp = "Expires at "
+                                    exp.push(s.pairing_expires_at.clone())
+                                    v.text("pairing-expires", exp, muted_st)
+                                }
+                                if s.pairing_qr_payload.len() > 0 {
+                                    let qr = "QR payload: "
+                                    qr.push(s.pairing_qr_payload.clone())
+                                    v.text("pairing-qr", qr, muted_st)
+                                }
+                            }
+                        })
+                        v.col("devices-panel", ui.Box { style: panel_st, gap: 8.0 }, |mut v| {
+                            v.text("devices-heading", "Paired devices", heading_st)
+                            if s.devices_loading {
+                                v.text("devices-loading", "Loading devices…", muted_st)
+                            }
+                            if s.devices_error.len() > 0 {
+                                v.text("devices-error", s.devices_error, error_st)
+                            }
+                            if s.devices_notice.len() > 0 {
+                                v.text("devices-notice", s.devices_notice, success_st)
+                            }
+                            if s.devices_loaded && !s.devices_loading && s.devices_error.len() == 0 && s.devices.len() == 0 {
+                                v.text("devices-empty", "No paired devices yet. Create a pairing code above and enter it in Redspine Reader.", muted_st)
+                            }
+                            let dn = s.devices.len()
+                            for i in 0..dn {
+                                let d = s.devices[i].clone()
+                                v.col("device-${i}", ui.Box { style: card_st, gap: 3.0 }, |mut v| {
+                                    let title = d.name.clone()
+                                    if d.platform.len() > 0 {
+                                        title.push(" · ")
+                                        title.push(d.platform.clone())
+                                    }
+                                    if d.revoked_at.len() > 0 { title.push(" · revoked") }
+                                    v.text("device-title-${i}", title, strong_st)
+                                    let meta = "Created "
+                                    meta.push(d.created_at.clone())
+                                    if d.last_seen_at.len() > 0 {
+                                        meta.push(" · last seen ")
+                                        meta.push(d.last_seen_at.clone())
+                                    }
+                                    if d.revoked_at.len() > 0 {
+                                        meta.push(" · revoked ")
+                                        meta.push(d.revoked_at.clone())
+                                    }
+                                    v.text("device-meta-${i}", meta, muted_st)
+                                    if d.revoked_at.len() == 0 {
+                                        if s.revoke_busy_id == d.id {
+                                            v.text("device-revoking-${i}", "Revoking…", muted_st)
+                                        } else {
+                                            v.button("device-revoke-${i}", "Revoke device", Msg.RevokeDevice(d.id.clone()))
+                                        }
+                                    }
+                                })
+                            }
+                        })
+                    })
                 } else {
                     v.scroll("work-detail-scroll-${s.view_rev}", ui.Box { h: .Fill, gap: 10.0 }, |mut v| {
                         v.col("work-detail-panel", ui.Box { style: panel_st, gap: 6.0 }, |mut v| {
@@ -788,6 +870,9 @@ pub fn on(mut s: redspine_web.model.Model, move msg: Msg, move cmds: ui.Cmds<Msg
         Msg.SignOut => s.sign_out()
         Msg.GotoCatalog => s.enter_catalog()
         Msg.GotoImports => s.enter_imports()
+        Msg.GotoDevices => s.enter_devices()
+        Msg.CreatePairingCode => s.create_pairing_code()
+        Msg.RevokeDevice(id) => s.revoke_device(id)
         Msg.Upload => s.submit_upload()
         Msg.SelectImport(id) => s.select_import(id)
         Msg.EditTitle(value) => {

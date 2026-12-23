@@ -56,6 +56,13 @@ pub enum Msg {
     SaveHighlight
     DeleteHighlight(str)
     RefreshReader
+    EpubTocToggle
+    EpubSearchToggle
+    EpubSearchQueryChanged(str)
+    EpubSearchSubmit
+    EpubJumpTo(u64)
+    EpubNextHit
+    EpubPrevHit
     SyncPushed(PushResponse)
     SyncFailed(str)
     Idle
@@ -289,6 +296,13 @@ pub struct AppState {
     pub reader_pages: Vec<redspine_android_core.reader.ReaderPage> = []
     pub reader_covered_units: u64 = 0u64
     pub reader_resumed: bool = false
+    pub reader_toc: Vec<redspine_android_core.reader.ReaderTocEntry> = []
+    pub epub_toc_open: bool = false
+    pub epub_search_open: bool = false
+    pub epub_search_query: str = ""
+    pub epub_search_hits: Vec<redspine_android_core.reader.ReaderSearchHit> = []
+    pub epub_search_index: i64 = -1i64
+    pub epub_search_ran: bool = false
     pub page_shown_ns: u64 = 0u64
     pub now_ns: u64 = 0u64
     pub want_open_book: bool = false
@@ -792,11 +806,8 @@ pub struct AppConfig {
 }
 
 fn clean_value(value: str) -> str {
-    let out = ""
-    for i in 0..value.len {
-        let b = value.byte(i)
-        if b == 10u8 || b == 13u8 { out.push_byte(32u8) } else { out.push_byte(b) }
-    }
+    let out = std.text.replace(value.clone(), "\n", " ")
+    out = std.text.replace(out, "\r", " ")
     out
 }
 
@@ -1095,6 +1106,40 @@ pub fn highlight_summary_text(s: AppState) -> str {
     out
 }
 
+fn jump_reader_page(mut s: AppState, page_idx: u64, reason: str) {
+    if !s.reader_loaded || page_idx >= s.reader_pages.len() { return }
+    if page_idx == s.reader_page { return }
+    if !s.reader_evidence_disabled && dwell_ns(s) >= redspine_android_core.reader.PAGE_DWELL_NS {
+        enqueue_evidence(mut s, s.reader_page)
+    }
+    s.reader_page = page_idx
+    s.page_shown_ns = s.now_ns
+    if s.reader_kind == "pdf" {
+        s.pdf_needs_image = true
+        s.pdf_error = ""
+    }
+    if s.highlight_mode {
+        s.highlight_sel_start = -1i64
+        s.highlight_sel_end = -1i64
+        s.highlight_error = ""
+    }
+    if !s.reader_evidence_disabled {
+        enqueue_position(mut s, page_idx, reason)
+    }
+    if s.outbox.len() > 0u64 { s.want_sync = true }
+}
+
+pub fn epub_search_result_text(s: AppState) -> str {
+    if !s.epub_search_ran { return "".clone() }
+    if s.epub_search_hits.len() == 0u64 {
+        return "No matches for \"${one_line(s.epub_search_query.clone())}\"".clone()
+    }
+    let idx: u64 = if s.epub_search_index < 0i64 { 0u64 } else { s.epub_search_index.to_u64() }
+    if idx >= s.epub_search_hits.len() { return "".clone() }
+    let h = s.epub_search_hits[idx]
+    "${idx + 1u64} of ${s.epub_search_hits.len()} · p.${h.page + 1u64}: ${one_line(h.snippet.clone())}"
+}
+
 fn step_reader_page(mut s: AppState, dir: i64) {
     if !s.reader_loaded || s.reader_pages.len() == 0u64 { return }
     let cur = s.reader_page
@@ -1150,6 +1195,13 @@ pub fn clear_reader(mut s: AppState) {
     s.highlights = []
     s.want_reader_refresh = false
     s.reader_kind = "epub".clone()
+    s.reader_toc = []
+    s.epub_toc_open = false
+    s.epub_search_open = false
+    s.epub_search_query = ""
+    s.epub_search_hits = []
+    s.epub_search_index = -1i64
+    s.epub_search_ran = false
     s.pdf_path = ""
     s.pdf_image = ui.ImageId.none()
     s.pdf_image_page = 0u64
@@ -1314,6 +1366,13 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.highlights = []
             s.want_reader_refresh = false
             s.reader_kind = "epub".clone()
+            s.reader_toc = []
+            s.epub_toc_open = false
+            s.epub_search_open = false
+            s.epub_search_query = ""
+            s.epub_search_hits = []
+            s.epub_search_index = -1i64
+            s.epub_search_ran = false
             s.pdf_path = ""
             s.pdf_image = ui.ImageId.none()
             s.pdf_image_page = 0u64
@@ -1365,6 +1424,13 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.highlights = []
             s.want_reader_refresh = false
             s.reader_kind = "epub".clone()
+            s.reader_toc = []
+            s.epub_toc_open = false
+            s.epub_search_open = false
+            s.epub_search_query = ""
+            s.epub_search_hits = []
+            s.epub_search_index = -1i64
+            s.epub_search_ran = false
             s.pdf_path = ""
             s.pdf_image = ui.ImageId.none()
             s.pdf_image_page = 0u64
@@ -1396,6 +1462,13 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.reader_covered_units = covered_units
             s.reader_resumed = resumed
             s.reader_kind = book.kind.clone()
+            s.reader_toc = book.toc.clone()
+            s.epub_toc_open = false
+            s.epub_search_open = false
+            s.epub_search_query = ""
+            s.epub_search_hits = []
+            s.epub_search_index = -1i64
+            s.epub_search_ran = false
             s.pdf_path = book.source_path.clone()
             s.pdf_image = ui.ImageId.none()
             s.pdf_image_page = 0u64
@@ -1503,9 +1576,55 @@ pub fn update(mut s: AppState, move msg: Msg) {
         Msg.ReaderRefreshFailed(message) => {
             s.highlight_error = move message
         }
+        Msg.EpubTocToggle => {
+            if s.reader_kind != "epub" || !s.reader_loaded { return }
+            s.epub_toc_open = !s.epub_toc_open
+            if s.epub_toc_open { s.epub_search_open = false }
+        }
+        Msg.EpubSearchToggle => {
+            if s.reader_kind != "epub" || !s.reader_loaded { return }
+            s.epub_search_open = !s.epub_search_open
+            if s.epub_search_open { s.epub_toc_open = false }
+        }
+        Msg.EpubSearchQueryChanged(q) => { s.epub_search_query = move q }
+        Msg.EpubSearchSubmit => {
+            if s.reader_kind != "epub" || !s.reader_loaded { return }
+            let hits = redspine_android_core.reader.search_pages(s.reader_pages.clone(), s.epub_search_query.clone(), 40u64)
+            s.epub_search_hits = hits.clone()
+            s.epub_search_ran = true
+            if hits.len() > 0u64 {
+                s.epub_search_index = 0i64
+                jump_reader_page(mut s, hits[0u64].page, "jump".clone())
+            } else {
+                s.epub_search_index = -1i64
+            }
+        }
+        Msg.EpubJumpTo(page) => {
+            if s.reader_kind != "epub" || !s.reader_loaded { return }
+            jump_reader_page(mut s, page, "jump".clone())
+            s.epub_toc_open = false
+        }
+        Msg.EpubNextHit => {
+            if s.epub_search_hits.len() == 0u64 { return }
+            let n = s.epub_search_hits.len().to_i64()
+            let cur = if s.epub_search_index < 0i64 { -1i64 } else { s.epub_search_index }
+            let nxt = if cur + 1i64 >= n { 0i64 } else { cur + 1i64 }
+            s.epub_search_index = nxt
+            jump_reader_page(mut s, s.epub_search_hits[nxt.to_u64()].page, "jump".clone())
+        }
+        Msg.EpubPrevHit => {
+            if s.epub_search_hits.len() == 0u64 { return }
+            let n = s.epub_search_hits.len().to_i64()
+            let cur = if s.epub_search_index < 0i64 { 0i64 } else { s.epub_search_index }
+            let prv = if cur <= 0i64 { n - 1i64 } else { cur - 1i64 }
+            s.epub_search_index = prv
+            jump_reader_page(mut s, s.epub_search_hits[prv.to_u64()].page, "jump".clone())
+        }
         Msg.EnterHighlightMode => {
             if s.reader_loaded && s.reader_pages.len() > 0u64 {
                 s.highlight_mode = true
+                s.epub_toc_open = false
+                s.epub_search_open = false
                 s.highlight_sel_start = -1i64
                 s.highlight_sel_end = -1i64
                 s.highlight_note = ""
@@ -1822,6 +1941,25 @@ pub fn status_summary(s: AppState) -> str {
     out.push("reader_kind=${s.reader_kind}\n")
     out.push("reader_evidence_disabled=${if s.reader_evidence_disabled { "1" } else { "0" }}\n")
     out.push("reader_diagnostic=${one_line(s.reader_diagnostic)}\n")
+    out.push("epub_toc_count=${s.reader_toc.len()}\n")
+    out.push("epub_toc_open=${if s.epub_toc_open { "1" } else { "0" }}\n")
+    let toc_titles = ""
+    for i in 0..s.reader_toc.len() {
+        if i > 0u64 { std.text.push(mut toc_titles, " | ") }
+        std.text.push(mut toc_titles, s.reader_toc[i].title.clone())
+        std.text.push(mut toc_titles, "@")
+        std.text.push_u64(mut toc_titles, s.reader_toc[i].page + 1u64)
+    }
+    let toc_line = one_line(toc_titles.clone())
+    out.push("epub_toc_titles=${toc_line}\n")
+    out.push("epub_search_open=${if s.epub_search_open { "1" } else { "0" }}\n")
+    let query_line = one_line(s.epub_search_query.clone())
+    out.push("epub_search_query=${query_line}\n")
+    out.push("epub_search_ran=${if s.epub_search_ran { "1" } else { "0" }}\n")
+    out.push("epub_search_hits=${s.epub_search_hits.len()}\n")
+    out.push("epub_search_index=${s.epub_search_index}\n")
+    let result_line = one_line(epub_search_result_text(s))
+    out.push("epub_search_result=${result_line}\n")
     out.push("reader_title=${one_line(s.reader_title)}\n")
     out.push("reader_authors=${one_line(s.reader_authors)}\n")
     out.push("reader_page=${if s.reader_pages.len() > 0u64 { s.reader_page + 1u64 } else { 0u64 }}\n")
@@ -2165,6 +2303,56 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                     v.row("reader_tools", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                         ui.kit.button(mut v, "highlight_toggle", "Highlight", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.EnterHighlightMode)
                         ui.kit.button(mut v, "reader_refresh", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true }, .Dark, Msg.RefreshReader)
+                    }
+                }
+                if !s.highlight_mode {
+                    v.row("epub_tools", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                        let toc_label = if s.epub_toc_open { "Contents (close)" } else { "Contents (${s.reader_toc.len()})" }
+                        ui.kit.button(mut v, "epub_toc_toggle", toc_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubTocToggle)
+                        let search_label = if s.epub_search_open { "Search (close)" } else { "Search" }
+                        ui.kit.button(mut v, "epub_search_toggle", search_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubSearchToggle)
+                    })
+                    if s.epub_toc_open {
+                        if s.reader_toc.len() == 0u64 {
+                            v.text("epub_toc_empty", "No table of contents in this EPUB.", subtitle_st)
+                        } else {
+                            let toc_panel_st = card_style(mut v, card, edge)
+                            v.scroll("epub_toc_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 110.0 }, gap: 4.0, pad: ui.Insets.all(4.0), style: toc_panel_st }, |mut v| {
+                                for i in 0..s.reader_toc.len() {
+                                    let e = s.reader_toc[i]
+                                    let indent = if e.depth > 0u64 { "  " } else { "" }
+                                    let label = "${indent}${e.title} · p.${e.page + 1u64}"
+                                    ui.kit.button(mut v, "epub_toc_${i}", label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubJumpTo(e.page))
+                                }
+                            })
+                        }
+                    }
+                    if s.epub_search_open {
+                        v.row("epub_search_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            v.field("epub_search", "Search this book", s.epub_search_query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st }, |move q| Msg.EpubSearchQueryChanged(move q))
+                            ui.kit.button(mut v, "epub_search_submit", "Find", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.EpubSearchSubmit)
+                        })
+                        if s.epub_search_ran {
+                            v.text_box("epub_search_result", epub_search_result_text(s), .Fill, .Fixed { pt: 17.0 }, reader_meta_st)
+                        }
+                        if s.epub_search_hits.len() > 1u64 {
+                            v.row("epub_search_nav", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                                ui.kit.button(mut v, "epub_hit_prev", "Prev hit", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubPrevHit)
+                                ui.kit.button(mut v, "epub_hit_next", "Next hit", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubNextHit)
+                            })
+                        }
+                        if s.epub_search_hits.len() > 0u64 {
+                            let hits = s.epub_search_hits.clone()
+                            let hit_panel_st = card_style(mut v, card, edge)
+                            v.scroll("epub_hits_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 104.0 }, gap: 4.0, pad: ui.Insets.all(4.0), style: hit_panel_st }, |mut v| {
+                                for hi in 0..hits.len() {
+                                    let h = hits[hi]
+                                    let snippet = redspine_android_core.reader.truncate_utf8(one_line(h.snippet.clone()), 70u64)
+                                    let label = "p.${h.page + 1u64}: ${snippet}"
+                                    ui.kit.button(mut v, "epub_hit_${hi}", label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubJumpTo(h.page))
+                                }
+                            })
+                        }
                     }
                 }
                 if s.highlight_error.len > 0u64 {

@@ -941,3 +941,56 @@ test "delete work confirm flow, DELETE with CSRF, refresh and errors" {
     assert exp.work_detail_id == "" && exp.work_reading is .None && !exp.work_reading_loaded
     assert exp.catalog_notice == ""
 }
+
+test "devices screen lists devices, creates pairing code and revokes" {
+    let m = redspine_web.model.Model { screen: redspine_web.model.Screen.Catalog, csrf: "csrf-dev" }
+    m.enter_devices()
+    assert m.screen == redspine_web.model.Screen.Devices && m.devices_loading
+    let req = unwrap_req(move m.outbox.take())
+    assert req.method == "GET" && req.path == "/api/v1/devices" && req.kind == redspine_web.model.Await.Devices
+    m.on_response(200u32, "{\"items\":[{\"id\":\"d1\",\"name\":\"Pixel\",\"platform\":\"android\",\"created_at\":\"2026-12-23T10:00:00.000Z\",\"last_seen_at\":\"2026-12-23T10:05:00.000Z\",\"revoked_at\":null},{\"id\":\"d2\",\"name\":\"Old\",\"platform\":null,\"created_at\":\"2026-12-22T09:00:00.000Z\",\"last_seen_at\":null,\"revoked_at\":\"2026-12-22T10:00:00.000Z\"}]}")
+    assert !m.devices_loading && m.devices_loaded && m.devices_error == ""
+    assert m.devices.len() == 2u64
+    assert m.devices[0u64].id == "d1" && m.devices[0u64].name == "Pixel" && m.devices[0u64].platform == "android"
+    assert m.devices[0u64].last_seen_at == "2026-12-23T10:05:00.000Z" && m.devices[0u64].revoked_at == ""
+    assert m.devices[1u64].platform == "" && m.devices[1u64].revoked_at == "2026-12-22T10:00:00.000Z"
+
+    m.create_pairing_code()
+    assert m.pairing_busy
+    let preq = unwrap_req(move m.outbox.take())
+    assert preq.method == "POST" && preq.path == "/api/v1/devices/pairing-codes" && preq.body == "{}"
+    assert preq.csrf == "csrf-dev" && preq.kind == redspine_web.model.Await.PairingCode
+    m.on_response(200u32, "{\"code\":\"ABCD2345\",\"expires_at\":\"2026-12-23T12:00:00.000Z\",\"qr_payload\":\"redspine://pair?url=http%3A%2F%2F127.0.0.1%3A8080&code=ABCD2345\"}")
+    assert !m.pairing_busy && m.pairing_error == ""
+    assert m.pairing_code == "ABCD2345" && m.pairing_expires_at == "2026-12-23T12:00:00.000Z"
+    assert m.pairing_qr_payload == "redspine://pair?url=http%3A%2F%2F127.0.0.1%3A8080&code=ABCD2345"
+    assert m.pairing_notice.contains("Pairing code created")
+
+    m.revoke_device("d1")
+    assert m.revoke_busy_id == "d1"
+    let dreq = unwrap_req(move m.outbox.take())
+    assert dreq.method == "DELETE" && dreq.path == "/api/v1/devices/d1" && dreq.csrf == "csrf-dev"
+    assert dreq.kind == redspine_web.model.Await.RevokeDevice
+    m.on_response(204u32, "")
+    assert m.revoke_busy_id == "" && m.devices_notice == "Device revoked"
+    let rreq = unwrap_req(move m.outbox.take())
+    assert rreq.method == "GET" && rreq.path == "/api/v1/devices" && rreq.kind == redspine_web.model.Await.Devices
+    m.on_response(200u32, "{\"items\":[{\"id\":\"d1\",\"name\":\"Pixel\",\"platform\":\"android\",\"created_at\":\"2026-12-23T10:00:00.000Z\",\"last_seen_at\":null,\"revoked_at\":\"2026-12-23T11:00:00.000Z\"}]}")
+    assert m.devices.len() == 1u64 && m.devices[0u64].revoked_at == "2026-12-23T11:00:00.000Z"
+
+    let err = redspine_web.model.Model { screen: redspine_web.model.Screen.Devices, csrf: "c" }
+    err.create_pairing_code()
+    let _ = unwrap_req(move err.outbox.take())
+    err.on_response(500u32, "{\"code\":\"internal\",\"detail\":\"boom\"}")
+    assert !err.pairing_busy && err.pairing_error == "boom"
+    err.revoke_device("d1")
+    let _ = unwrap_req(move err.outbox.take())
+    err.on_response(404u32, "{\"code\":\"not_found\",\"detail\":\"device not found\"}")
+    assert err.revoke_busy_id == "" && err.devices_error == "device not found"
+
+    let exp = redspine_web.model.Model { screen: redspine_web.model.Screen.Devices, csrf: "c" }
+    exp.create_pairing_code()
+    let _ = unwrap_req(move exp.outbox.take())
+    exp.on_response(401u32, "{\"code\":\"unauthenticated\"}")
+    assert exp.screen == redspine_web.model.Screen.Login && exp.pairing_code == "" && exp.devices.len() == 0u64
+}

@@ -31,6 +31,12 @@ pub struct SpineItem {
     pub text: str
 }
 
+pub struct EpubTocItem {
+    pub title: str
+    pub spine_index: u64
+    pub depth: u64
+}
+
 pub struct EpubBook {
     pub title: str
     pub opf_path: str
@@ -38,6 +44,7 @@ pub struct EpubBook {
     pub spine: Vec<SpineItem>
     pub flows: Vec<spike_reader.flow.ChapterFlow>
     pub model: spike_reader.text.TextModel
+    pub toc: Vec<EpubTocItem> = []
 }
 
 /// Directory part of a zip path ("OEBPS/content.opf" -> "OEBPS"; "content.opf" -> "").
@@ -107,6 +114,140 @@ priv fn parse_xhtml_dom(bytes: [u8]) -> spike_reader.dom.Dom fails { EpubError }
     d
 }
 
+fn spine_index_for_path(spine: Vec<SpineItem>, path: str) -> Option<u64> {
+    for i in 0..spine.len() {
+        if spine[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+priv fn href_path_only(href: str) -> str {
+    let cut: u64 = href.len
+    for i in 0..href.len {
+        let b = href.byte(i)
+        if b == '#' || b == '?' { cut = i; break }
+    }
+    href[0..cut].clone()
+}
+
+priv fn props_has_nav(props: str) -> bool {
+    for p in std.text.split(props, " ") {
+        if p == "nav" { return true }
+    }
+    false
+}
+
+priv fn collect_anchor_ids(dom: spike_reader.dom.Dom, id: u64, mut out: Vec<u64>) {
+    let node = dom.nodes[id]
+    if node.tag == "a" { out.push(id) }
+    for c in node.children {
+        collect_anchor_ids(dom, c, mut out)
+    }
+}
+
+priv fn parse_nav_toc(archive: zip.Archive, nav_path: str, spine: Vec<SpineItem>) -> Vec<EpubTocItem> fails { EpubError } {
+    let out: Vec<EpubTocItem> = []
+    let bytes = entry_bytes(archive, nav_path.clone())?
+    let dom = parse_xhtml_dom(bytes.view_of())?
+    let nav_id: Option<u64> = dom.find("nav")
+    let anchors: Vec<u64> = []
+    match nav_id {
+        .Some(id) => collect_anchor_ids(dom, id, mut anchors)
+        .None => collect_anchor_ids(dom, dom.root, mut anchors)
+    }
+    let base = path_dir(nav_path)
+    for aid in anchors {
+        let node = dom.nodes[aid]
+        let href = node.attr("href") ?? ""
+        if href.is_empty() { continue }
+        let resolved = join_path(base.clone(), href_path_only(href))
+        let title = std.text.trim(dom.text_of(aid))
+        match spine_index_for_path(spine.clone(), resolved) {
+            .Some(si) => out.push(EpubTocItem {
+                title: if title.len > 0u64 { title } else { "Chapter".clone() }
+                spine_index: si
+                depth: 0u64
+            })
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn ncx_first_text(dom: spike_reader.dom.Dom, id: u64) -> str {
+    let node = dom.nodes[id]
+    if node.tag == "text" {
+        let t = std.text.trim(dom.text_of(id))
+        if t.len > 0u64 { return t }
+    }
+    for c in node.children {
+        let t = ncx_first_text(dom, c)
+        if t.len > 0u64 { return t }
+    }
+    "".clone()
+}
+
+priv fn ncx_first_src(dom: spike_reader.dom.Dom, id: u64) -> str {
+    let node = dom.nodes[id]
+    if node.tag == "content" {
+        return node.attr("src") ?? ""
+    }
+    for c in node.children {
+        let s = ncx_first_src(dom, c)
+        if s.len > 0u64 { return s }
+    }
+    "".clone()
+}
+
+priv fn collect_ncx(dom: spike_reader.dom.Dom, id: u64, depth: u64, base: str, spine: Vec<SpineItem>, mut out: Vec<EpubTocItem>) {
+    let node = dom.nodes[id]
+    let child_depth: u64 = if node.tag == "navPoint" {
+        let src = ncx_first_src(dom, id)
+        if src.len > 0u64 {
+            let resolved = join_path(base.clone(), href_path_only(src))
+            match spine_index_for_path(spine.clone(), resolved) {
+                .Some(si) => {
+                    let title = ncx_first_text(dom, id)
+                    out.push(EpubTocItem {
+                        title: if title.len > 0u64 { title } else { "Chapter".clone() }
+                        spine_index: si
+                        depth: depth
+                    })
+                }
+                .None => {}
+            }
+        }
+        depth + 1u64
+    } else {
+        depth
+    }
+    for c in node.children {
+        collect_ncx(dom, c, child_depth, base.clone(), spine.clone(), mut out)
+    }
+}
+
+priv fn parse_ncx_toc(archive: zip.Archive, ncx_path: str, spine: Vec<SpineItem>) -> Vec<EpubTocItem> fails { EpubError } {
+    let out: Vec<EpubTocItem> = []
+    let bytes = entry_bytes(archive, ncx_path.clone())?
+    let dom = parse_xml(bytes.view_of())?
+    collect_ncx(dom, dom.root, 0u64, path_dir(ncx_path), spine, mut out)
+    out
+}
+
+priv fn first_heading(dom: spike_reader.dom.Dom) -> str {
+    let tags = ["h1", "h2", "h3", "h4", "h5", "h6", "title"]
+    for tag in tags {
+        match dom.find(tag.clone()) {
+            .Some(id) => {
+                let t = std.text.trim(dom.text_of(id))
+                if t.len > 0u64 { return t }
+            }
+            .None => {}
+        }
+    }
+    "".clone()
+}
+
 pub fn open_epub(data: [u8]) -> EpubBook fails { EpubError } {
     let archive = try {
         zip.Archive.from_bytes(data)?
@@ -145,12 +286,19 @@ pub fn open_epub(data: [u8]) -> EpubBook fails { EpubError } {
     }
     // Manifest.
     let manifest: Vec<ManifestItem> = []
+    let nav_path: str = ""
+    let ncx_path: str = ""
     for iid in opf.elements("item") {
         let inode = opf.nodes[iid]
         let id: str = inode.attr("id") ?? ""
         let href: str = inode.attr("href") ?? ""
         let media_type: str = inode.attr("media-type") ?? ""
         if !id.is_empty() && !href.is_empty() {
+            if media_type == "application/x-dtbncx+xml" { ncx_path = join_path(opf_dir.clone(), href.clone()) }
+            match inode.attr("properties") {
+                .Some(props) => { if props_has_nav(props) { nav_path = join_path(opf_dir.clone(), href.clone()) } }
+                .None => {}
+            }
             manifest.push(ManifestItem { id, href: href.clone(), path: join_path(opf_dir, href), media_type })
         }
     }
@@ -160,6 +308,7 @@ pub fn open_epub(data: [u8]) -> EpubBook fails { EpubError } {
     let spine: Vec<SpineItem> = []
     let flows: Vec<spike_reader.flow.ChapterFlow> = []
     let infos: Vec<spike_reader.text.SpineInfo> = []
+    let headings: Vec<str> = []
     let cumulative: u64 = 0u64
     let sindex: u64 = 0u64
     for rid in refs {
@@ -178,6 +327,8 @@ pub fn open_epub(data: [u8]) -> EpubBook fails { EpubError } {
         }
         let xhtml_bytes = entry_bytes(archive, mitem.path)?
         let d = parse_xhtml_dom(xhtml_bytes.view_of())?
+        let heading = first_heading(d)
+        headings.push(if heading.len > 0u64 { heading } else { mitem.href.clone() })
         let ch = spike_reader.flow.build_from_dom(d, mitem.href.clone())
         infos.push(spike_reader.text.spine_info(sindex, mitem.href.clone(), ch.text))
         spine.push(SpineItem {
@@ -193,7 +344,19 @@ pub fn open_epub(data: [u8]) -> EpubBook fails { EpubError } {
         sindex += 1u64
     }
     let model = spike_reader.text.TextModel.finalize(spike_reader.text.MODEL_VERSION, infos.view_of())
-    EpubBook { title, opf_path, manifest, spine, flows, model }
+    let toc: Vec<EpubTocItem> = []
+    if nav_path.len > 0u64 {
+        toc = try { parse_nav_toc(archive, nav_path.clone(), spine.clone())? } catch { _ => Vec.new<EpubTocItem>() }
+    }
+    if toc.len() == 0u64 && ncx_path.len > 0u64 {
+        toc = try { parse_ncx_toc(archive, ncx_path.clone(), spine.clone())? } catch { _ => Vec.new<EpubTocItem>() }
+    }
+    if toc.len() == 0u64 {
+        for i in 0..spine.len() {
+            toc.push(EpubTocItem { title: headings[i].clone(), spine_index: i, depth: 0u64 })
+        }
+    }
+    EpubBook { title, opf_path, manifest, spine, flows, model, toc }
 }
 
 /// Compare the locally recomputed model with a server manifest. Returns the first mismatch

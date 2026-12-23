@@ -23,10 +23,10 @@ All eight spikes are complete and combined: see [M1-spikes.md](M1-spikes.md) for
 |---|---|---|
 | `packages/server` (`redspine_server`) | [packages/server/RESULTS.md](../../packages/server/RESULTS.md) | **done (core + sync + ingest + reading APIs)** — 14 tests; 78 contract + 62 ingest + 63 sync live checks; restart persisted |
 | `packages/sync-store` (`redspine_sync_store`) | [packages/sync-store/RESULTS.md](../../packages/sync-store/RESULTS.md) | **done** — 10 tests incl. snapshot JSON; replay hash parity; file-backed |
-| `packages/web` (`redspine_web`) | [packages/web/RESULTS.md](../../packages/web/RESULTS.md) | **done** — wasm 1,106,097 B; 25 VM tests; real-server Firefox smoke OK (upload/imports/approve/reject/detail/metadata) |
+| `packages/web` (`redspine_web`) | [packages/web/RESULTS.md](../../packages/web/RESULTS.md) | **done** — wasm 1,127,128 B; 26 VM tests; real-server Firefox smoke OK (upload/imports/approve/reject/detail/metadata/devices pairing + revoke) |
 | `packages/egress` (`redspine_egress`) | [packages/egress/RESULTS.md](../../packages/egress/RESULTS.md) | **done (Linux x86-64)** — 3/3 tests + 26/26 live TLS checks (local mock + public); Android ABI pending |
 | `packages/metadata` (`redspine_metadata`) | [packages/metadata/RESULTS.md](../../packages/metadata/RESULTS.md) | **done (OpenLibrary)** — 3/3 tests + 11/11 live lookup checks via `/api/v1/metadata/lookup` |
-| `packages/android` (`redspine_android`) | [packages/android/RESULTS.md](../../packages/android/RESULTS.md) | **wired + emulator-verified** — 26 core tests; APK 5,546,484 B; 57/57 base + 65/65 EPUB/annotations + 37/37 PDF + 41/41 HTTPS/TLS/Keystore runtime checks (pairing, catalog, EPUB + PDF readers, dwell-gated sync, resume, outbox, HTTPS + Keystore-encrypted token; soft-IME polish pending) |
+| `packages/android` (`redspine_android`) | [packages/android/RESULTS.md](../../packages/android/RESULTS.md) | **wired + emulator-verified** — 27 core tests; APK 5,571,060 B; 57/57 base + 72/72 EPUB/annotations/contents/search + 37/37 PDF + 41/41 HTTPS/TLS/Keystore runtime checks (pairing, catalog, EPUB + PDF readers, dwell-gated sync, resume, outbox, HTTPS + Keystore-encrypted token; soft-IME polish pending) |
 
 Full M2 summary and verified numbers: [M2-product.md](M2-product.md); one-shot check script: `bash scripts/verify-m2.sh` (PASS=20 FAIL=0).
 

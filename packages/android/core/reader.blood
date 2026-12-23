@@ -41,6 +41,18 @@ pub struct ReaderLine {
     pub end: u64
 }
 
+pub struct ReaderTocEntry {
+    pub title: str = ""
+    pub page: u64 = 0u64
+    pub depth: u64 = 0u64
+}
+
+pub struct ReaderSearchHit {
+    pub page: u64 = 0u64
+    pub line: u64 = 0u64
+    pub snippet: str = ""
+}
+
 pub struct ReaderBook {
     pub work_id: str = ""
     pub asset_id: str = ""
@@ -52,6 +64,7 @@ pub struct ReaderBook {
     pub kind: str = "epub"
     pub source_path: str = ""
     pub pages: Vec<ReaderPage> = []
+    pub toc: Vec<ReaderTocEntry> = []
 }
 
 /// Reconstruct the display lines for one page from the laid-out glyph vector. Image-only
@@ -120,8 +133,10 @@ pub fn build_reader_book(work_id: str, asset_id: str, title: str, authors: str, 
     let cfg = reader_layout()
     let total: u64 = book.model.total
     let pages: Vec<ReaderPage> = []
+    let spine_first_page: Vec<u64> = []
     for i in 0..book.spine.len() {
         if i >= book.flows.len() { break }
+        spine_first_page.push(pages.len())
         let base: u64 = book.spine[i].cumulative
         let layout = spike_reader.layout.lay_out(book.flows[i], cfg)
         for p in 0..layout.page_count {
@@ -143,6 +158,13 @@ pub fn build_reader_book(work_id: str, asset_id: str, title: str, authors: str, 
             })
         }
     }
+    let toc: Vec<ReaderTocEntry> = []
+    for ti in 0..book.toc.len() {
+        let t = book.toc[ti]
+        if t.spine_index < spine_first_page.len() {
+            toc.push(ReaderTocEntry { title: t.title.clone(), page: spine_first_page[t.spine_index], depth: t.depth })
+        }
+    }
     ReaderBook {
         work_id: work_id.clone()
         asset_id: asset_id.clone()
@@ -154,6 +176,7 @@ pub fn build_reader_book(work_id: str, asset_id: str, title: str, authors: str, 
         kind: "epub".clone()
         source_path: "".clone()
         pages
+        toc
     }
 }
 
@@ -201,6 +224,7 @@ pub fn build_pdf_reader_book(
         kind: "pdf".clone()
         source_path: source_path.clone()
         pages: pdf_reader_pages(page_count)
+        toc: []
     }
 }
 
@@ -484,3 +508,60 @@ pub fn build_annotation_delete_op(op_id: str, hlc: str, annotation_id: str) -> s
     out
 }
 
+
+// ---------------------------------------------------------------------------
+// In-book search over laid-out EPUB pages (case-insensitive ASCII substring)
+// ---------------------------------------------------------------------------
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = ""
+    for i in 0..s.len {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out
+}
+
+priv fn ascii_contains_lower(hay: str, lower_needle: str) -> bool {
+    let n = lower_needle.len
+    if n == 0u64 || hay.len < n { return false }
+    let last = hay.len - n
+    for i in 0..last + 1u64 {
+        let ok = true
+        for j in 0..n {
+            if ascii_lower_byte(hay.byte(i + j)) != lower_needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Find up to `max_hits` pages containing `query` (case-insensitive ASCII substring),
+/// returning one hit per matching page with a trimmed snippet of the first matching line.
+pub fn search_pages(pages: Vec<ReaderPage>, query: str, max_hits: u64) -> Vec<ReaderSearchHit> {
+    let out: Vec<ReaderSearchHit> = []
+    let needle = ascii_lower_str(std.text.trim(query))
+    if needle.len == 0u64 || max_hits == 0u64 { return out }
+    for i in 0..pages.len() {
+        if out.len() >= max_hits { break }
+        let p = pages[i]
+        for li in 0..p.lines.len() {
+            let line = p.lines[li]
+            if ascii_contains_lower(line, needle.clone()) {
+                out.push(ReaderSearchHit {
+                    page: i
+                    line: li
+                    snippet: truncate_utf8(std.text.trim(line.clone()), 120u64)
+                })
+                break
+            }
+        }
+    }
+    out
+}

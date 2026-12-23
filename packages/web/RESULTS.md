@@ -625,3 +625,20 @@ sources and evidence changed.
   full screen-reader audit; screenshots show Canvas 2D. Real smoke still needs external
   OpenLibrary egress for the metadata lookup step; CSP remains strict with external
   `admin.css`/`host.js` and zero wasm imports.
+
+## Extension — Devices & pairing screen (2026-12-23)
+
+- **Devices screen:** new Web admin nav tab (`Devices`) with a **Pair a reader** panel
+  (Create pairing code → shows the 8-character code, expiry, QR payload and instructions)
+  and a **Paired devices** list (name/platform/created/last seen/revoked) with **Revoke
+  device** actions. Uses existing `POST /api/v1/devices/pairing-codes`, `GET /api/v1/devices`,
+  `DELETE /api/v1/devices/{id}` with CSRF; 401 clears the session; errors keep the screen
+  retryable.
+- **Model/tests:** `Screen.Devices`, `Await.Devices/PairingCode/RevokeDevice`,
+  `parse_pairing_code`, `parse_devices`, `enter_devices`, `refresh_devices`,
+  `create_pairing_code`, `revoke_device`, response handlers and session cleanup; new VM test
+  covers list/create/revoke/error/401 flows (**26/26** VM tests).
+- **Real browser smoke:** `scripts/web_real_smoke.py` now clicks Devices, verifies the seeded
+  `smoke-reader` device, creates a pairing code (DB `pairing_code` rows 1→2), and revokes the
+  device (DB revoked row ≥1); `WEB REAL SMOKE OK`. Wasm **1,127,128 B**; screenshots
+  `evidence/real-devices.png`, `real-pairing-code.png`, `real-device-revoked.png`.
