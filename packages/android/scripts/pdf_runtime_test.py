@@ -31,7 +31,7 @@ JAVA_HOME = SDK / "jdk" / "21"
 AVD = os.environ.get("AVD", "redspine35x")
 SERVER_BIN = Path(os.environ.get("REDSPINE_SERVER", str(TMP_ROOT / "redspine-server")))
 APK = ROOT / "artifacts" / "redspine-android-debug.apk"
-PDF_FIXTURE = ROOT.parent.parent / "spikes" / "s3-pdf" / "fixtures" / "simple_2page.pdf"
+PDF_FIXTURE = ROOT / "core" / "fixtures" / "pdf_outline_2page.pdf"
 PKG = "dev.luis.redspine.app"
 ACT = PKG + "/android.app.NativeActivity"
 FILES = "/data/user/0/dev.luis.redspine.app/files"
@@ -48,6 +48,18 @@ TAP_READ_FIRST = (540, 820)
 TAP_PREV = (284, 2305)
 TAP_NEXT = (794, 2305)
 TAP_LIBRARY = (124, 290)
+TAP_PDF_CONTENTS = (284, 560)
+TAP_PDF_SEARCH = (795, 560)
+TAP_PDF_ZOOM_OUT = (200, 656)
+TAP_PDF_ZOOM_IN = (540, 656)
+TAP_PDF_ZOOM_RESET = (878, 656)
+TAP_PDF_TOC_FIRST = (540, 771)
+TAP_PDF_SEARCH_FIELD = (400, 772)
+TAP_PDF_SEARCH_FIND = (915, 772)
+TAP_PDF_PAN_LEFT = (162, 741)
+TAP_PDF_PAN_RIGHT = (414, 741)
+TAP_PDF_PAN_UP = (666, 741)
+TAP_PDF_PAN_DOWN = (918, 741)
 
 log_lines = []
 checks = []
@@ -295,7 +307,15 @@ class Api:
             raise RuntimeError(f"upload complete failed {s}: {b!r}")
         comp = json.loads(b)
         sid = comp["staged_import_id"]
-        log(f"uploaded simple_2page.pdf ({size} bytes sha256 {sha[:12]}…) -> import {sid} state={comp.get('state')}")
+        state = comp.get("state")
+        for _ in range(100):
+            if state != "awaiting_analysis":
+                break
+            time.sleep(0.1)
+            s, _, b = self.req("GET", f"/api/v1/imports/{sid}")
+            if s == 200:
+                state = json.loads(b).get("state")
+        log(f"uploaded pdf_outline_2page.pdf ({size} bytes sha256 {sha[:12]}…) -> import {sid} state={state}")
         s, _, b = self.req("PATCH", f"/api/v1/imports/{sid}", {"authors": ["PDF Fixture Author"]})
         if s != 200:
             raise RuntimeError(f"import patch failed {s}: {b!r}")
@@ -331,7 +351,7 @@ def main():
     log(f"APK: {APK.relative_to(ROOT)} ({APK.stat().st_size} bytes, sha256 {hashlib.sha256(APK.read_bytes()).hexdigest()})")
     check("APK exists", APK.exists(), str(APK.relative_to(ROOT)))
     check("server binary exists", SERVER_BIN.exists(), str(SERVER_BIN))
-    check("simple_2page.pdf fixture exists", PDF_FIXTURE.exists(), str(PDF_FIXTURE.relative_to(ROOT.parent.parent)))
+    check("pdf_outline_2page.pdf fixture exists", PDF_FIXTURE.exists(), str(PDF_FIXTURE.relative_to(ROOT.parent.parent)))
 
     server = None
     try:
@@ -414,6 +434,13 @@ def main():
               st.get("reader_evidence_disabled") == "0" and st.get("pdf_error") == ""
               and st.get("reader_diagnostic") == "" and st.get("reader_excerpt") == "PDF page 1",
               f"disabled={st.get('reader_evidence_disabled')} error={st.get('pdf_error')} excerpt={st.get('reader_excerpt')!r}")
+        check("PDF outline + text layer extracted by PDFium shim",
+              st.get("pdf_content_loaded") == "1" and st.get("pdf_has_text") == "1"
+              and st.get("epub_toc_count") == "3"
+              and "Introduction@1" in st.get("epub_toc_titles", "")
+              and "Chapter Two@2" in st.get("epub_toc_titles", "")
+              and "Details@2" in st.get("epub_toc_titles", ""),
+              f"content={st.get('pdf_content_loaded')} text={st.get('pdf_has_text')} toc={st.get('epub_toc_titles')!r}")
         cached = adb_shell("run-as", PKG, "ls", "-l", FILES + "/books", check_rc=False)
         check("PDF cached app-privately under files/books/<asset>.pdf", f"{asset_id}.pdf" in cached, cached.strip())
         w, h = screenshot("02-pdf-page1.png")
@@ -568,6 +595,121 @@ def main():
         check("resume emits fixed_pages jump position at page 2",
               p3["kind"] == "fixed_pages" and p3["page"] == 2 and p3["global_offset"] == 1 and p3["reason"] == "jump",
               f"page={p3['page']} offset={p3['global_offset']} reason={p3['reason']} kind={p3['kind']}")
+
+        # --- PDF contents, search, zoom and pan -------------------------------
+        adb_shell("input", "tap", *TAP_PDF_CONTENTS)
+        st, status_txt = wait_status(
+            lambda x: x.get("epub_toc_open") == "1" and x.get("epub_toc_count") == "3",
+            "PDF contents panel open")
+        (EVIDENCE / "status-pdf-toc-open.txt").write_text(status_txt)
+        check("Contents lists the PDF outline with page numbers",
+              st.get("epub_toc_titles") == "Introduction@1 | Chapter Two@2 | Details@2",
+              st.get("epub_toc_titles"))
+        screenshot("07-pdf-toc-open.png")
+        adb_shell("input", "tap", *TAP_PDF_TOC_FIRST)
+        st, status_txt = wait_status(
+            lambda x: x.get("reader_page") == "1" and x.get("epub_toc_open") == "0"
+            and x.get("pdf_image_ready") == "1" and x.get("pdf_image_page") == "0",
+            "PDF contents jump to page 1")
+        (EVIDENCE / "status-pdf-toc-jump.txt").write_text(status_txt)
+        check("PDF contents entry jumps to page 1 and closes the panel",
+              st.get("reader_page") == "1" and st.get("reader_range_start") == "0"
+              and st.get("reader_range_end") == "1" and st.get("epub_toc_open") == "0")
+        screenshot("08-pdf-toc-jump.png")
+
+        adb_shell("input", "tap", *TAP_PDF_SEARCH)
+        st, status_txt = wait_status(lambda x: x.get("epub_search_open") == "1", "PDF search panel open")
+        screenshot("09-pdf-search-open.png")
+        adb_shell("input", "tap", *TAP_PDF_SEARCH_FIELD)
+        time.sleep(0.3)
+        adb_shell("input", "text", "second%spage")
+        st, status_txt = wait_status(lambda x: x.get("epub_search_query") == "second page", "PDF search query typed")
+        adb_shell("input", "tap", *TAP_PDF_SEARCH_FIND)
+        st, status_txt = wait_status(
+            lambda x: x.get("epub_search_ran") == "1" and x.get("epub_search_hits") == "1"
+            and x.get("epub_search_index") == "0" and x.get("reader_page") == "2"
+            and x.get("pdf_image_ready") == "1" and x.get("pdf_image_page") == "1",
+            "PDF search result and jump to page 2")
+        (EVIDENCE / "status-pdf-search-result.txt").write_text(status_txt)
+        check("PDF search finds 'second page' on page 2 and jumps there",
+              st.get("epub_search_hits") == "1" and "1 of 1" in st.get("epub_search_result", "")
+              and "p.2" in st.get("epub_search_result", "") and st.get("reader_page") == "2",
+              st.get("epub_search_result"))
+        screenshot("10-pdf-search-result.png")
+        adb_shell("input", "tap", *TAP_PDF_SEARCH)
+        st, status_txt = wait_status(lambda x: x.get("epub_search_open") == "0", "PDF search panel closed")
+        check("PDF search toggle closes the search panel", st.get("epub_search_open") == "0")
+
+        rc0 = int(st.get("pdf_render_count", "0"))
+        adb_shell("input", "tap", *TAP_PDF_ZOOM_IN)
+        st, status_txt = wait_status(
+            lambda x: x.get("pdf_zoom_percent") == "125"
+            and int(x.get("pdf_render_count", "0")) >= rc0 + 1
+            and x.get("pdf_image_ready") == "1" and x.get("pdf_image_w") == "2048"
+            and x.get("pdf_image_h") == "1536",
+            "PDF zoom 125% re-render")
+        check("Zoom + renders 125% at 2048x1536", st.get("pdf_zoom_percent") == "125"
+              and st.get("pdf_image_w") == "2048" and st.get("pdf_image_h") == "1536")
+        adb_shell("input", "tap", *TAP_PDF_ZOOM_IN)
+        rc1 = int(st.get("pdf_render_count", "0"))
+        st, status_txt = wait_status(
+            lambda x: x.get("pdf_zoom_percent") == "150"
+            and int(x.get("pdf_render_count", "0")) >= rc1 + 1
+            and x.get("pdf_image_ready") == "1",
+            "PDF zoom 150% re-render")
+        screenshot("11-pdf-zoomed.png")
+        rc_pan = int(st.get("pdf_render_count", "0"))
+        adb_shell("input", "tap", *TAP_PDF_PAN_LEFT)
+        wait_status(lambda x: x.get("pdf_pan_x") == "400", "PDF pan left")
+        adb_shell("input", "tap", *TAP_PDF_PAN_RIGHT)
+        wait_status(lambda x: x.get("pdf_pan_x") == "500", "PDF pan right to center")
+        adb_shell("input", "tap", *TAP_PDF_PAN_RIGHT)
+        wait_status(lambda x: x.get("pdf_pan_x") == "600", "PDF pan right")
+        adb_shell("input", "tap", *TAP_PDF_PAN_UP)
+        wait_status(lambda x: x.get("pdf_pan_y") == "400", "PDF pan up")
+        adb_shell("input", "tap", *TAP_PDF_PAN_DOWN)
+        st, status_txt = wait_status(
+            lambda x: x.get("pdf_pan_y") == "500" and x.get("pdf_pan_x") == "600"
+            and int(x.get("pdf_render_count", "0")) >= rc_pan + 1 and x.get("pdf_image_ready") == "1",
+            "PDF pan down and re-render")
+        (EVIDENCE / "status-pdf-zoomed-panned.txt").write_text(status_txt)
+        check("Pan buttons move the 150% viewport and clamp around center",
+              st.get("pdf_zoom_percent") == "150" and st.get("pdf_pan_x") == "600" and st.get("pdf_pan_y") == "500",
+              f"zoom={st.get('pdf_zoom_percent')} pan={st.get('pdf_pan_x')},{st.get('pdf_pan_y')}")
+        screenshot("12-pdf-panned.png")
+        check("Pan re-render changes the zoomed page raster",
+              (SHOTS / "12-pdf-panned.png").read_bytes() != (SHOTS / "11-pdf-zoomed.png").read_bytes())
+        adb_shell("input", "tap", *TAP_PDF_ZOOM_OUT)
+        st, status_txt = wait_status(lambda x: x.get("pdf_zoom_percent") == "125", "PDF zoom out to 125%")
+        rc2 = int(st.get("pdf_render_count", "0"))
+        adb_shell("input", "tap", *TAP_PDF_ZOOM_OUT)
+        st, status_txt = wait_status(
+            lambda x: x.get("pdf_zoom_percent") == "100" and x.get("pdf_pan_x") == "500"
+            and x.get("pdf_pan_y") == "500" and int(x.get("pdf_render_count", "0")) >= rc2 + 1
+            and x.get("pdf_image_ready") == "1" and x.get("pdf_image_w") == "1024"
+            and x.get("pdf_image_h") == "768",
+            "PDF zoom out to 100%")
+        (EVIDENCE / "status-pdf-zoom-reset.txt").write_text(status_txt)
+        check("Zoom - returns to 100% with centered pan and 1024x768 raster",
+              st.get("pdf_zoom_percent") == "100" and st.get("pdf_pan_x") == "500"
+              and st.get("pdf_pan_y") == "500" and st.get("pdf_image_w") == "1024"
+              and st.get("pdf_image_h") == "768")
+        adb_shell("input", "tap", *TAP_PDF_ZOOM_IN)
+        st, status_txt = wait_status(
+            lambda x: x.get("pdf_zoom_percent") == "125" and x.get("pdf_image_ready") == "1",
+            "PDF zoom in before reset")
+        rc_reset = int(st.get("pdf_render_count", "0"))
+        adb_shell("input", "tap", *TAP_PDF_ZOOM_RESET)
+        st, status_txt = wait_status(
+            lambda x: x.get("pdf_zoom_percent") == "100" and x.get("pdf_pan_x") == "500"
+            and x.get("pdf_pan_y") == "500" and int(x.get("pdf_render_count", "0")) >= rc_reset + 1
+            and x.get("pdf_image_ready") == "1" and x.get("pdf_image_w") == "1024"
+            and x.get("pdf_image_h") == "768",
+            "PDF zoom reset button")
+        check("100% reset button restores centered 100% raster",
+              st.get("pdf_zoom_percent") == "100" and st.get("pdf_pan_x") == "500"
+              and st.get("pdf_pan_y") == "500" and st.get("pdf_image_w") == "1024"
+              and st.get("pdf_image_h") == "768")
 
         # --- Crash/log/token/DB hygiene ---
         crash = crash_log()

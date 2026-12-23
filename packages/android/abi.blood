@@ -31,6 +31,9 @@ pub shareable extern service Pdfium {
     priv fn page_count(doc: std.ffi.MutPtr<u8>) -> u64 = "redspine_pdfium_page_count";
     priv fn render_size(doc: std.ffi.MutPtr<u8>, page: u32, max_dim: u32, mut out_w: u32, mut out_h: u32) -> u64 = "redspine_pdfium_render_size";
     priv fn render(doc: std.ffi.MutPtr<u8>, page: u32, width: u32, height: u32, mut out: [u8]) -> u64 = "redspine_pdfium_render";
+    priv fn render_view(doc: std.ffi.MutPtr<u8>, page: u32, zoom: u32, pan_x: u32, pan_y: u32, width: u32, height: u32, mut out: [u8]) -> u64 = "redspine_pdfium_render_view";
+    priv fn toc(doc: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "redspine_pdfium_toc";
+    priv fn page_text(doc: std.ffi.MutPtr<u8>, page: u32, mut out: [u8]) -> u64 = "redspine_pdfium_page_text";
     priv fn close(doc: std.ffi.MutPtr<u8>) = "redspine_pdfium_close";
 }
 
@@ -729,6 +732,40 @@ priv fn pdf_upload_image(handle: u64, old_id: ui.ImageId, rgba: [u8], w: u64, h:
     out
 }
 
+priv fn pdf_extract_content(mut h: AppHost) needs { Pdfium } {
+    let doc = match h.pdf_doc {
+        .Some(d) => d,
+        .None => return,
+    }
+    let pages = Pdfium.page_count(doc)
+    let toc_entries: Vec<redspine_android_core.reader.ReaderTocEntry> = []
+    let probe = std.bytes.Bytes.zeroed(1u64)
+    let toc_need = Pdfium.toc(doc, mut probe.slice_mut(0u64, 1u64))
+    if toc_need > 0u64 && toc_need <= 1048576u64 {
+        let tbuf = std.bytes.Bytes.zeroed(toc_need)
+        let got = Pdfium.toc(doc, mut tbuf.slice_mut(0u64, toc_need))
+        if got > 0u64 && got <= toc_need {
+            toc_entries = redspine_android_core.reader.decode_pdf_toc(tbuf.view_of(), pages)
+        }
+    }
+    let page_lines: Vec<redspine_android_core.reader.PdfPageLines> = []
+    for p in 0..pages {
+        let lines: Vec<str> = []
+        let pp = std.bytes.Bytes.zeroed(1u64)
+        let need = Pdfium.page_text(doc, p.to_u32(), mut pp.slice_mut(0u64, 1u64))
+        if need > 0u64 && need <= 1048576u64 {
+            let buf = std.bytes.Bytes.zeroed(need)
+            let got = Pdfium.page_text(doc, p.to_u32(), mut buf.slice_mut(0u64, need))
+            if got > 0u64 && got <= need {
+                let text: str = try { std.text.from_utf8_slice(buf.view_of())? } catch { _ => "".clone() }
+                lines = redspine_android_core.reader.pdf_page_lines(text)
+            }
+        }
+        page_lines.push(redspine_android_core.reader.PdfPageLines { lines: lines })
+    }
+    redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfContentLoaded(toc_entries, page_lines))
+}
+
 priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std.sys.Fs, Pdfium } {
     let state_pdf = h.state.reader_kind == "pdf" && h.state.reader_loaded && h.state.pdf_path.len > 0u64
     if !state_pdf {
@@ -767,6 +804,7 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
         } else {
             redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfDocumentReady)
         }
+        pdf_extract_content(mut h)
     }
     if h.state.pdf_needs_image {
         let doc = match h.pdf_doc {
@@ -779,7 +817,10 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
             redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF page is outside the rasterized page range".clone()))
             return true
         }
-        let max_dim: u32 = 1024u32
+        let zoom = h.state.pdf_zoom_percent
+        let pan_x = h.state.pdf_pan_x
+        let pan_y = h.state.pdf_pan_y
+        let max_dim: u32 = if zoom > 100u64 { 2048u32 } else { 1024u32 }
         let out_w: u32 = 0u32
         let out_h: u32 = 0u32
         let sized = Pdfium.render_size(doc, page.to_u32(), max_dim, mut out_w, mut out_h)
@@ -794,7 +835,8 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
         }
         let byte_len = pixels * 4u64
         let rgba = std.bytes.Bytes.zeroed(byte_len)
-        let rendered = Pdfium.render(doc, page.to_u32(), out_w, out_h, mut rgba.slice_mut(0u64, byte_len))
+        let zoom_permille: u32 = (zoom * 10u64).to_u32()
+        let rendered = Pdfium.render_view(doc, page.to_u32(), zoom_permille, pan_x.to_u32(), pan_y.to_u32(), out_w, out_h, mut rgba.slice_mut(0u64, byte_len))
         if rendered == 0u64 {
             redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF page rasterization failed".clone()))
             return true

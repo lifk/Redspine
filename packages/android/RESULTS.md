@@ -826,3 +826,27 @@ runtime in CI (preview bundle CI now added for server+web), physical-device test
   (EPUB 82/82, PDF 37/37, TLS 41/41 previously verified).
 - **Artifact:** APK **5,595,636 bytes**, SHA-256
   `2a12ae7518b0467b95406a20a9ed1b3f984b6592b0be21da6598142c37a4de1b`.
+
+# Extension — PDF outline/TOC, text search, zoom and pan (2026-12-23)
+
+- **PDFium shim:** resolves bookmark/text/render-matrix symbols and adds `redspine_pdfium_toc`
+  (binary `RTOC` v1 outline: page/depth/UTF-8 title, nested bookmarks), `redspine_pdfium_page_text`
+  (normalized UTF-8 page text) and `redspine_pdfium_render_view` (matrix-rendered zoom/pan crop,
+  upright orientation, 100–400%, 8M-pixel cap).
+- **Core/UI:** `decode_pdf_toc`, `pdf_page_lines`, `apply_pdf_content` attach extracted outline
+  and text to fixed pages so the existing EPUB search engine and TOC panels work for PDFs.
+  New `PdfContentLoaded`, `PdfZoomIn/Out/Reset`, `PdfPanLeft/Right/Up/Down` messages; state adds
+  `pdf_zoom_percent`, `pdf_pan_x`, `pdf_pan_y`, `pdf_has_text`, `pdf_content_loaded` (status
+  mirrors these). PDF UI adds Contents/Search row, Zoom -/Zoom +/percent row, and pan row when
+  zoomed; host extracts outline/text once on open and renders at max 1024px (100%) or 2048px
+  (>100%).
+- **Tests:** `packages/android/run-tests.sh` → **32/32** core tests. New outline+text fixture
+  `core/fixtures/pdf_outline_2page.pdf`; `scripts/pdf_runtime_test.py` → **47/47** checks on the
+  emulator (existing 37 plus outline extraction/panel/jump, search `second page` hit/jump,
+  125%/150% re-render dimensions, pan state + changed raster, Zoom - center reset, 100% reset
+  button; upload polling fixed for async ingest). Screenshots `evidence/pdf/shots/07-pdf-toc-open.png`
+  … `12-pdf-panned.png`.
+- **Artifact:** APK **5,620,212 bytes**, SHA-256
+  `4850a7247688727b4950749476a08fb5feb34a0f78969f12803d2b9b167a4483`.
+- **Limits:** button zoom/pan only (no pinch/drag), one match per page, ASCII case-insensitive
+  search, no PDF text layer for scanned files, no PDF rotation/highlights/notes.

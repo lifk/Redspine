@@ -98,7 +98,7 @@ Open <http://127.0.0.1:8080/admin/>. The first visit creates the owner account a
 - Pair with the server using a single-use code; stores the token encrypted in Android Keystore.
 - Connects over HTTPS with platform certificate/hostname verification (optional explicit CA file for private CAs).
 - Renders the real catalog, downloads and reads reflowable EPUB 2/3 books offline: pagination, table of contents (nav/NCX/headings), in-book search, page bookmarks, highlights and notes.
-- Reads PDFs (MVP fixed-page reader) with on-device PDFium rasterization and a Vulkan image pass.
+- Reads PDFs with on-device PDFium rasterization and a Vulkan image pass, plus outline contents, in-book text search, and zoom/pan controls (100–400%).
 - Syncs reading truth: only content visible for a dwell window counts as read; resume positions are per-device; offline changes queue in a persistent outbox and sync when online.
 
 **Backup helper**

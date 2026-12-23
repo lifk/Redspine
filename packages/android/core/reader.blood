@@ -203,6 +203,86 @@ pub fn pdf_reader_pages(page_count: u64) -> Vec<ReaderPage> {
     pages
 }
 
+/// One PDF page's extracted text lines, supplied by the host PDFium shim.
+pub struct PdfPageLines {
+    pub lines: Vec<str> = []
+}
+
+fn pdf_u32_le(bytes: [u8], at: u64) -> u64 {
+    let b0 = bytes[at].to_u64()
+    let b1 = bytes[at + 1u64].to_u64()
+    let b2 = bytes[at + 2u64].to_u64()
+    let b3 = bytes[at + 3u64].to_u64()
+    b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
+}
+
+/// Decode the PDFium shim's binary outline: `"RTOC"`, version u32, count u32, then repeated
+/// `{page u32, depth u32, title_len u32, UTF-8 title bytes}`. Invalid/truncated input yields
+/// no entries (never panics), and entries outside `page_count` are dropped.
+pub fn decode_pdf_toc(bytes: [u8], page_count: u64) -> Vec<ReaderTocEntry> {
+    let out: Vec<ReaderTocEntry> = []
+    if bytes.len < 12u64 { return out }
+    if bytes[0] != 'R' || bytes[1] != 'T' || bytes[2] != 'O' || bytes[3] != 'C' { return out }
+    if pdf_u32_le(bytes, 4u64) != 1u64 { return out }
+    let count = pdf_u32_le(bytes, 8u64)
+    if count > 500u64 { return out }
+    let at: u64 = 12u64
+    for _ in 0..count {
+        if at + 12u64 > bytes.len { break }
+        let page = pdf_u32_le(bytes, at)
+        let depth = pdf_u32_le(bytes, at + 4u64)
+        let title_len = pdf_u32_le(bytes, at + 8u64)
+        at += 12u64
+        if title_len > 65536u64 || at + title_len > bytes.len { break }
+        let title: str = std.text.from_utf8_slice(bytes[at..at + title_len]) ?? ""
+        at += title_len
+        if page >= page_count { continue }
+        if depth > 8u64 { continue }
+        if title.len == 0u64 { continue }
+        out.push(ReaderTocEntry { title: std.text.trim(title).clone(), page: page, depth: depth })
+    }
+    out
+}
+
+/// Split extracted PDF page text into searchable lines (trimmed, blanks dropped, capped).
+pub fn pdf_page_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.len == 0u64 { return out }
+    let parts = std.text.split(text, "\n")
+    for part in parts {
+        if out.len() >= 400u64 { break }
+        let t = std.text.trim(part).clone()
+        if t.len > 0u64 { out.push(t) }
+    }
+    out
+}
+
+/// Attach host-extracted PDF TOC and page text to the fixed-page reader pages.
+pub fn apply_pdf_content(
+    pages: Vec<ReaderPage>,
+    toc: Vec<ReaderTocEntry>,
+    page_lines: Vec<PdfPageLines>,
+) -> Vec<ReaderPage> {
+    let out: Vec<ReaderPage> = []
+    for i in 0..pages.len() {
+        let p = pages[i].clone()
+        let lines: Vec<str> = if i < page_lines.len() { page_lines[i].lines.clone() } else { [] }
+        let line_ranges = p.line_ranges.clone()
+        out.push(ReaderPage {
+            flow_index: p.flow_index
+            page_index: p.page_index
+            flow_href: p.flow_href.clone()
+            global_start: p.global_start
+            global_end: p.global_end
+            progression_milli: p.progression_milli
+            ranges: p.ranges.clone()
+            lines: lines
+            line_ranges: line_ranges
+        })
+    }
+    out
+}
+
 /// Build a PDF reader book whose canonical space is the server-validated page count.
 pub fn build_pdf_reader_book(
     work_id: str,
