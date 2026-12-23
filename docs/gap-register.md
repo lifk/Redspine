@@ -27,10 +27,11 @@
 - **G-ANDROID-HOST runtime:** S4 APK launch/render/touch/scroll/offline toggle/rotation PASS on an Android 15 API 35 emulator (x86_64 Play Store image + ARM64 translation); IME text entry and Back handling remain stock-host gaps; no physical arm64 device yet — see `spikes/s4-android/artifacts/runtime/SUMMARY.txt`.
 - **G-TLS-EGRESS consumer:** `packages/metadata` (OpenLibrary search/ISBN over egress, ISBN validation, covers) wired to `GET /api/v1/metadata/lookup`; 11/11 live checks (see `packages/metadata/RESULTS.md`). Provider cache/claims/jobs and other providers remain open.
 - **G-ANDROID-HOST app wiring:** `packages/android` app pairs via real device pairing code, reuses saved Bearer token, renders real `/api/v1/works` catalog + `/api/v1/sync/status`; 13/13 core tests and 56/56 emulator runtime checks (`packages/android/RESULTS.md`). Still open: Android TLS/Keystore, soft IME, reader/sync-ops, physical devices.
+- **Ingest/upload path:** `packages/server/src/uploads.blood` + migration 8 implement resumable uploads, EPUB/PDF analysis, staged imports, approve/reject and content-addressed blobs (`docs/measurements/M3-ingest.md`; 47/47 live checks; sync suite 59/59 on a real uploaded asset). Job queue, cover extraction, broader metadata and Range asset serving remain open.
 - **G-KDF:** `packages/server` uses libsodium FFI `crypto_pwhash_str`/`_verify` Argon2id for setup/login; 78/78 live auth/catalog checks pass (see `packages/server/RESULTS.md`).
 - **G-FTS-RANK / G-HTTP-EDGE / G-BACKUP (partial):** persistent bsqlite catalog+FTS5 search, problem+json/CSRF/cookies/body caps, and `/admin` static bundle + fallback are wired in `packages/server`; backup/upload/range APIs remain open.
 - **Sync persistence:** `packages/sync-store` + server `/api/v1/sync/*` routes pass 54/54 live checks including snapshot ETag, conflict copies, 410/409 and restart replay; compaction/archive and partial indexes remain open.
 - **G-ANDROID-HOST runtime details + Web admin:** see `spikes/s4-android/artifacts/runtime/SUMMARY.txt` and `packages/web/RESULTS.md`; Android production app wiring remains open.
-- **M2 summary:** `docs/measurements/M2-product.md` (`bash scripts/verify-m2.sh` → PASS=19 FAIL=0).
+- **M2 summary:** `docs/measurements/M2-product.md` (`bash scripts/verify-m2.sh` → PASS=20 FAIL=0).
 
 **Out of scope for this register:** Blood compiler/stdlib bugs we report upstream but do not work around in Sanguine; temporary spike code under `/tmp` or unmerged branches.

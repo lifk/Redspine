@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M2 product verification: server + sync + metadata + web admin + egress + Android app build.
+# M2 product verification: server + ingest + sync + metadata + web admin + egress + Android app build.
 # Requires Blood v0.0.19 at /tmp/opencode/blood-bin/v0.0.19/blood (override BLOOD_BIN),
 # Firefox for the headless browser smoke, Android SDK/NDK (ANDROID_HOME or /tmp/opencode/android-sdk)
 # for the APK build, and network access for public TLS/OpenLibrary checks. The Android on-device
@@ -20,7 +20,7 @@ run_step() {
   local out="$LOG_DIR/${name}.log"
   if "$@" > "$out" 2>&1; then
     PASS=$((PASS + 1))
-    printf 'PASS %-32s %s\n' "$name" "$(grep -E 'ok: check|ok listed=|SUMMARY:|METADATA_LIVE_TESTS|TLS_LIVE_TESTS|WEB REAL SMOKE OK|^ok: built' "$out" | tail -1)" | tee -a "$STEP_LOG"
+    printf 'PASS %-32s %s\n' "$name" "$(grep -E 'ok: check|ok listed=|SUMMARY:|METADATA_LIVE_TESTS|INGEST_LIVE_TESTS|TLS_LIVE_TESTS|WEB REAL SMOKE OK|^ok: built' "$out" | tail -1)" | tee -a "$STEP_LOG"
   else
     FAIL=$((FAIL + 1))
     printf 'FAIL %-32s (see %s)\n' "$name" "$out" | tee -a "$STEP_LOG"
@@ -43,6 +43,7 @@ run_step build_metadata_cli blood build sanguine_metadata.main -o /tmp/opencode/
 run_step egress_live_tls bash -c "cd packages/egress && python3 scripts/tls_live_test.py"
 run_step server_live_contract python3 packages/server/live_test.py --binary /tmp/opencode/sanguine-server --port 18082
 run_step server_live_sync python3 packages/server/live_sync_test.py --binary /tmp/opencode/sanguine-server --port 18083
+run_step server_live_ingest python3 packages/server/live_ingest_test.py --binary /tmp/opencode/sanguine-server --port 18089
 run_step server_live_metadata python3 packages/server/live_metadata_test.py --binary /tmp/opencode/sanguine-server --port 18084
 run_step web_real_smoke python3 packages/web/scripts/web_real_smoke.py
 run_step android_tests bash -c "cd packages/android && ./run-tests.sh"

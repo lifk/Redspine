@@ -8,12 +8,10 @@ validation/limits, revoked device, and state persistence across a real process r
 Usage: python3 packages/server/live_sync_test.py --binary /tmp/opencode/sanguine-server --port 18083
 """
 import argparse
-import hashlib
 import http.client
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -126,9 +124,6 @@ def main():
         cookie = cookie_from(hdrs)
         csrf = js["csrf_token"]
         web = {"Cookie": cookie, "X-CSRF-Token": csrf}
-        st, hdrs, _, _, work = req(port, "POST", "/api/v1/works", {"title": "The Left Hand of Darkness", "authors": ["Ursula K. Le Guin"]}, headers=web)
-        check("create work", st == 201 and work.get("id"), f"status={st}")
-        work_id = work["id"]
 
         def pair(name):
             st, _, _, _, code = req(port, "POST", "/api/v1/devices/pairing-codes", {}, headers=web)
@@ -143,21 +138,26 @@ def main():
         tok2, dev2 = pair("Phone B")
         check("two devices paired", tok1.startswith("sng_") and tok2.startswith("sng_") and dev1 != dev2, f"dev1={dev1} dev2={dev2}")
 
-        # Register a ready asset for the work by direct DB fixture (ingest creates these in M3).
-        asset_id = "019b5c2a-3333-7000-8000-000000000020"
-        ed_id = "019b5c2a-3333-7000-8000-000000000032"
-        copy_id = "019b5c2a-3333-7000-8000-000000000031"
-        now_ms = base_ms
-        con = sqlite3.connect(db, timeout=10)
-        con.execute("PRAGMA busy_timeout=5000")
-        con.execute("INSERT INTO editions (id, work_id, title, binding, created_at, updated_at) VALUES (?, ?, ?, 'ebook', ?, ?)", (ed_id, work_id, "The Left Hand of Darkness", now_ms, now_ms))
-        con.execute("INSERT INTO copies (id, edition_id, kind, created_at, updated_at) VALUES (?, ?, 'digital', ?, ?)", (copy_id, ed_id, now_ms, now_ms))
-        con.execute(
-            "INSERT INTO assets (id, copy_id, sha256, byte_size, format, media_type, original_filename, state, coord_space, coord_total, coord_version, created_at, updated_at) VALUES (?, ?, ?, ?, 'epub', 'application/epub+zip', 'left-hand.epub', 'ready', 'epub_text', 100, 'epub_text_v1', ?, ?)",
-            (asset_id, copy_id, hashlib.sha256(b"sync-live-fixture").hexdigest(), 3076, now_ms, now_ms),
-        )
-        con.commit()
-        con.close()
+        # Real ingest pipeline: upload the mini EPUB, patch author, approve as a new work + asset.
+        epub_path = os.path.join(repo, "spikes", "s1-s2-reader", "fixtures", "mini.epub")
+        epub = open(epub_path, "rb").read()
+        st, _, _, _, up = req(port, "POST", "/api/v1/uploads", {"filename": "mini.epub", "byte_size": len(epub)}, headers=web)
+        check("upload create for sync asset", st == 201 and up.get("upload_id"), f"status={st} {up}")
+        uid = up["upload_id"]
+        h = dict(web); h["Content-Type"] = "application/octet-stream"; h["Content-Range"] = f"bytes 0-{len(epub)-1}/{len(epub)}"
+        st, _, _, _, _ = req(port, "PUT", f"/api/v1/uploads/{uid}", epub, headers=h)
+        check("upload EPUB bytes", st == 200, f"status={st}")
+        st, _, _, _, comp = req(port, "POST", f"/api/v1/uploads/{uid}/complete", b"", headers=web)
+        sid = comp.get("staged_import_id", "") if isinstance(comp, dict) else ""
+        st2, _, _, _, det = req(port, "GET", f"/api/v1/imports/{sid}", headers={"Cookie": cookie})
+        check("upload EPUB analyzed (needs_review, 704 units)", st == 201 and comp.get("state") == "needs_review" and st2 == 200 and det.get("title") == "The Quiet River" and det.get("coord_total") == 704, f"{comp} {det}")
+        st, _, _, _, pat = req(port, "PATCH", f"/api/v1/imports/{sid}", {"authors": ["Ursula K. Le Guin"]}, headers=web)
+        check("patch import author", st == 200 and pat.get("authors") == ["Ursula K. Le Guin"], f"status={st}")
+        st, _, _, _, appr = req(port, "POST", f"/api/v1/imports/{sid}/approve", {"mode": "new"}, headers=web)
+        check("approve upload -> work + asset", st == 200 and appr.get("work_id") and appr.get("asset_id"), f"status={st} {appr}")
+        work_id = appr.get("work_id", "")
+        asset_id = appr.get("asset_id", "")
+        base_ms = int(time.time() * 1000)
 
         def op(op_id, dev, typ, payload, extra=None, counter=0, base=0, at_ms=None):
             o = {"op_id": op_id, "type": typ, "hlc": hlc(at_ms if at_ms is not None else base_ms + 100, dev, counter), "base_seq": base, "payload": payload}
@@ -260,6 +260,8 @@ def main():
         etag = hdrs.get("etag")
         ok = st == 200 and snap["snapshot_seq"] == seq_after_conflict and snap["log_epoch"] == epoch and etag and snap["catalog"]["works"] and snap["assets"]
         check("snapshot envelope + catalog + assets + etag", bool(ok), f"status={st} etag={etag} text={text[:200]}")
+        snap_asset = next((a for a in snap.get("assets", []) if a.get("asset_id") == asset_id), None) if isinstance(snap, dict) else None
+        check("snapshot asset is the uploaded EPUB (704 units, epub_text_v1)", snap_asset is not None and snap_asset.get("coord_total") == 704 and snap_asset.get("coord_version") == "epub_text_v1" and snap_asset.get("deleted") is False, str(snap_asset))
         personal = snap.get("personal", {}) if isinstance(snap, dict) else {}
         anns = {a["annotation_id"]: a for a in personal.get("annotations", [])}
         rstates = {r["asset_id"]: r for r in personal.get("read_state", [])}
@@ -276,7 +278,7 @@ def main():
         # ---- Catalog sync ----
         st, _, _, text, cat = req(port, "GET", "/api/v1/sync/catalog?after=0", headers=bearer(tok1))
         ch = cat.get("changes", []) if isinstance(cat, dict) else []
-        check("catalog sync returns work change", st == 200 and any(c["id"] == work_id and c["op"] == "upsert" and c["data"]["title"] == "The Left Hand of Darkness" for c in ch) and cat["next_cursor"] >= 1, text[:300])
+        check("catalog sync returns work change", st == 200 and any(c["id"] == work_id and c["op"] == "upsert" and c["data"]["title"] == "The Quiet River" for c in ch) and cat["next_cursor"] >= 1, text[:300])
         st, _, _, _, cat2 = req(port, "GET", f"/api/v1/sync/catalog?after={cat['next_cursor']}", headers=bearer(tok1))
         check("catalog sync empty after latest", st == 200 and cat2["changes"] == [] and cat2["has_more"] is False)
 
@@ -291,7 +293,7 @@ def main():
         seq_after_epoch_ok = js["server_seq"]
 
         # ---- Validation / limits ----
-        bad_range = [op("op-bad-range", dev1, "read.evidence", {"asset_id": asset_id, "ranges": [[90, 101]], "source": "page_view"}, {"asset_id": asset_id}, 21)]
+        bad_range = [op("op-bad-range", dev1, "read.evidence", {"asset_id": asset_id, "ranges": [[700, 705]], "source": "page_view"}, {"asset_id": asset_id}, 21)]
         st, _, _, text, js = push(tok1, dev1, epoch, bad_range)
         check("invalid evidence range rejected not clamped", st == 200 and any(r["op_id"] == "op-bad-range" and r["code"] == "range_out_of_bounds" for r in js.get("rejected", [])) and status_seq(port, tok1) == seq_after_epoch_ok, text[:300])
         unknown_asset = [op("op-bad-asset", dev1, "position.update", {"asset_id": "missing-asset", "locator": {"kind": "epub_flow", "page": 1, "global_offset": 0, "progression_milli": 0}, "reason": "open", "progression": 0, "total_progression": 10}, {"asset_id": "missing-asset"}, 22)]

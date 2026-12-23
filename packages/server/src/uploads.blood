@@ -1,0 +1,1309 @@
+/// Upload sessions, synchronous ingest analysis (EPUB via spike_reader, PDF via pkg/pdf),
+/// staged imports and approval into catalog work/edition/copy/asset rows with content-addressed blobs.
+namespace sanguine_server
+
+pub const UPLOAD_CHUNK_SIZE: u64 = 524_288u64
+pub const MAX_UPLOAD_BYTES: u64 = 33_554_432u64
+pub const UPLOAD_TTL_MS: u64 = 86_400_000u64
+pub const UPLOAD_JSON_MAX: u64 = 8_192u64
+pub const IMPORT_JSON_MAX: u64 = 8_192u64
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct UploadCreateRequest {
+    filename: str,
+    byte_size: Option<u64>,
+    sha256: Option<str>,
+}
+
+@derive(std.Json)
+struct AssetRefView {
+    id: str,
+    sha256: str,
+    byte_size: u64,
+    format: str,
+    media_type: str,
+    state: str,
+}
+
+@derive(std.Json)
+struct UploadCreateResponse {
+    upload_id: str,
+    chunk_size: u64,
+    expires_at: str,
+    existing_asset: Option<AssetRefView>,
+}
+
+@derive(std.Json)
+struct UploadChunkResponse {
+    received_bytes: u64,
+    next_offset: u64,
+}
+
+@derive(std.Json)
+struct ProblemOffset {
+    @std.Json(rename: "type") kind: str,
+    title: str,
+    status: u16,
+    code: str,
+    detail: str,
+    next_offset: u64,
+}
+
+@derive(std.Json)
+struct CompleteResponse {
+    staged_import_id: str,
+    state: str,
+    duplicate_asset: Option<AssetRefView>,
+    error_code: Option<str>,
+}
+
+@derive(std.Json)
+struct ImportProposal {
+    title: str,
+    authors: Vec<str>,
+    language: str,
+    publisher: str,
+    identifiers: Vec<str>,
+    format: str,
+    media_type: str,
+    coord_space: str,
+    coord_total: u64,
+    coord_version: str,
+    spine_count: Option<u64>,
+    page_count: Option<u64>,
+    text_model_hash: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ImportPatchRequest {
+    title: Option<str>,
+    authors: Option<Vec<str>>,
+    language: Option<str>,
+    publisher: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ImportApproveRequest {
+    mode: Option<str>,
+    work_id: Option<str>,
+    lock_fields: Option<Vec<str>>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ImportRejectRequest {
+    reason: Option<str>,
+}
+
+@derive(std.Json)
+struct ImportDetail {
+    id: str,
+    state: str,
+    error_code: Option<str>,
+    filename: str,
+    media_type: str,
+    sniffed_format: str,
+    byte_size: u64,
+    sha256: str,
+    title: str,
+    authors: Vec<str>,
+    language: str,
+    publisher: str,
+    identifiers: Vec<str>,
+    format: str,
+    coord_space: str,
+    coord_total: u64,
+    coord_version: str,
+    spine_count: Option<u64>,
+    page_count: Option<u64>,
+    text_model_hash: str,
+    duplicate_asset_id: Option<str>,
+    work_id: Option<str>,
+    edition_id: Option<str>,
+    copy_id: Option<str>,
+    asset_id: Option<str>,
+    created_at: str,
+    updated_at: str,
+}
+
+@derive(std.Json)
+struct ImportListResponse {
+    items: Vec<ImportDetail>,
+    next_cursor: Option<str>,
+}
+
+@derive(std.Json)
+struct ApproveResponse {
+    work_id: str,
+    edition_id: str,
+    copy_id: str,
+    asset_id: str,
+}
+
+@derive(sql.Row)
+struct UploadRow {
+    id: str,
+    user_id: str,
+    filename: str,
+    byte_size: i64,
+    expected_sha256: str,
+    chunk_size: i64,
+    received_bytes: i64,
+    next_offset: i64,
+    temp_path: str,
+    completed_at: i64,
+    canceled_at: i64,
+    created_at: i64,
+    expires_at: i64,
+}
+
+@derive(sql.Row)
+struct StagedRow {
+    id: str,
+    user_id: str,
+    upload_id: str,
+    blob_sha256: str,
+    byte_size: i64,
+    filename: str,
+    media_type: str,
+    sniffed_format: str,
+    state: str,
+    error_code: str,
+    title: str,
+    authors_json: str,
+    proposed_json: str,
+    analysis_json: str,
+    duplicate_asset_id: str,
+    work_id: str,
+    edition_id: str,
+    copy_id: str,
+    asset_id: str,
+    created_at: i64,
+    updated_at: i64,
+}
+
+@derive(sql.Row)
+struct AssetRefRow {
+    id: str,
+    sha256: str,
+    byte_size: i64,
+    format: str,
+    media_type: str,
+    state: str,
+}
+
+@derive(sql.Row)
+struct AssetFileRow {
+    id: str,
+    sha256: str,
+    byte_size: i64,
+    media_type: str,
+    original_filename: str,
+    state: str,
+}
+
+struct AnalyzeOutcome {
+    ok: bool,
+    error_code: str,
+    detail: str,
+    proposal: ImportProposal,
+}
+
+enum WriteAuthOutcome {
+    Allowed(UserView),
+    Denied(http.Response),
+}
+
+enum JsonReadOutcome {
+    Ok(str),
+    Empty,
+    TooLarge,
+    BadContentType,
+    BadJson,
+}
+
+fn upload_json_error(r: JsonReadOutcome, too_large_detail: str) -> Option<http.Response> {
+    match r {
+        .Ok(_) => Option.None,
+        .Empty => Option.Some(error_400("malformed_json", "request body is required")),
+        .TooLarge => Option.Some(error_413(too_large_detail)),
+        .BadContentType => Option.Some(error_415()),
+        .BadJson => Option.Some(error_400("malformed_json", "request body must be valid UTF-8 JSON")),
+    }
+}
+
+fn read_json_limited(req: http.Request, max_bytes: u64) -> JsonReadOutcome {
+    if !has_json_content_type(req) { return JsonReadOutcome.BadContentType }
+    let raw: [u8] = req.body_bytes()
+    if raw.len == 0u64 { return JsonReadOutcome.Empty }
+    if raw.len > max_bytes { return JsonReadOutcome.TooLarge }
+    let s: str = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        _ => return JsonReadOutcome.BadJson,
+    }
+    JsonReadOutcome.Ok(s)
+}
+
+fn require_write_auth(req: http.Request) -> WriteAuthOutcome needs { sql.Db, std.sys.Clock } {
+    if has_authorization_header(req) {
+        match authenticate_bearer(req) {
+            .Ok(d) => WriteAuthOutcome.Allowed(d.user),
+            .Unauthenticated => WriteAuthOutcome.Denied(error_401_code("unauthenticated", "valid device Bearer token required")),
+        }
+    } else {
+        match authenticate_session(req) {
+            .Ok(s) => {
+                if csrf_ok(req, s.csrf_token.clone()) {
+                    WriteAuthOutcome.Allowed(s.user)
+                } else {
+                    WriteAuthOutcome.Denied(error_403_csrf())
+                }
+            },
+            .Unauthenticated => WriteAuthOutcome.Denied(error_401()),
+        }
+    }
+}
+
+fn sanitize_upload_filename(raw: str) -> Option<str> {
+    let t: str = raw.trim().clone()
+    if t.len == 0u64 || t.len > 240u64 { return Option.None }
+    let start: u64 = 0u64
+    for i in 0..t.len {
+        let c = t.byte(i)
+        if c == 47u8 || c == 92u8 { start = i + 1u64 }
+    }
+    let name: str = t[start..t.len].trim().clone()
+    if name.len == 0u64 || name.len > 200u64 || name == "." || name == ".." { return Option.None }
+    for i in 0..name.len {
+        let c = name.byte(i)
+        if c < 32u8 || c == 127u8 { return Option.None }
+    }
+    Option.Some(name)
+}
+
+fn filename_stem(name: str) -> str {
+    let dot: u64 = name.len
+    let found: bool = false
+    for i in 0..name.len {
+        if name.byte(i) == 46u8 {
+            dot = i
+            found = true
+        }
+    }
+    let stem: str = if found && dot > 0u64 { name[0..dot].trim().clone() } else { name.trim().clone() }
+    if stem.len == 0u64 { "Untitled".clone() } else { stem }
+}
+
+fn normalize_sha256(raw: str) -> Option<str> {
+    let t: str = raw.trim().clone()
+    if t.len != 64u64 { return Option.None }
+    let mut_b: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    for i in 0..t.len {
+        let c = t.byte(i)
+        let lc = if c >= 65u8 && c <= 70u8 { c + 32u8 } else { c }
+        if !((lc >= 48u8 && lc <= 57u8) || (lc >= 97u8 && lc <= 102u8)) { return Option.None }
+        mut_b.push_byte(lc)
+    }
+    Option.Some(mut_b.finish())
+}
+
+fn sha256_hex_bytes(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+fn ensure_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+fn uploads_dir() -> str needs { ServerEnv } {
+    "${ServerEnv.blob_dir()}/uploads"
+}
+
+fn blob_path(sha: str) -> str needs { ServerEnv } {
+    "${ServerEnv.blob_dir()}/sha256/${sha[0..2]}/${sha[2..4]}/${sha}"
+}
+
+fn blob_dir_for(sha: str) -> str needs { ServerEnv } {
+    "${ServerEnv.blob_dir()}/sha256/${sha[0..2]}/${sha[2..4]}"
+}
+
+fn write_blob(sha: str, data: [u8]) -> bool needs { std.sys.Fs, ServerEnv } {
+    if !ensure_dir(blob_dir_for(sha)) { return false }
+    let path: str = blob_path(sha)
+    try {
+        std.sys.Fs.write_atomic(path, data)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+fn load_upload(id: str, user_id: str) -> Option<UploadRow> needs { sql.Db } {
+    try {
+        sql.query_opt<UploadRow>(
+            "SELECT id AS id, user_id AS user_id, filename AS filename, byte_size AS byte_size, COALESCE(expected_sha256, '') AS expected_sha256, chunk_size AS chunk_size, received_bytes AS received_bytes, next_offset AS next_offset, temp_path AS temp_path, COALESCE(completed_at, 0) AS completed_at, COALESCE(canceled_at, 0) AS canceled_at, created_at AS created_at, expires_at AS expires_at FROM upload_session WHERE id = ? AND user_id = ? LIMIT 1",
+            [sql.text(id), sql.text(user_id)],
+        )?
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn load_staged(id: str, user_id: str) -> Option<StagedRow> needs { sql.Db } {
+    try {
+        sql.query_opt<StagedRow>(
+            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, created_at AS created_at, updated_at AS updated_at FROM staged_import WHERE id = ? AND user_id = ? LIMIT 1",
+            [sql.text(id), sql.text(user_id)],
+        )?
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn find_asset_by_sha(sha: str) -> Option<AssetRefView> needs { sql.Db } {
+    try {
+        let row: Option<AssetRefRow> = sql.query_opt<AssetRefRow>(
+            "SELECT id AS id, sha256 AS sha256, byte_size AS byte_size, format AS format, media_type AS media_type, state AS state FROM assets WHERE sha256 = ? AND state = 'ready' AND deleted_at IS NULL LIMIT 1",
+            [sql.text(sha)],
+        )?
+        match row {
+            .Some(r) => Option.Some(AssetRefView {
+                id: r.id,
+                sha256: r.sha256,
+                byte_size: if r.byte_size > 0i64 { r.byte_size.to_u64() } else { 0u64 },
+                format: r.format,
+                media_type: r.media_type,
+                state: r.state,
+            }),
+            .None => Option.None,
+        }
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn opt_nonempty(s: str) -> Option<str> {
+    if s.len() > 0u64 { Option.Some(s.clone()) } else { Option.None }
+}
+
+fn default_proposal() -> ImportProposal {
+    ImportProposal {
+        title: "".clone(),
+        authors: Vec.new<str>(),
+        language: "".clone(),
+        publisher: "".clone(),
+        identifiers: Vec.new<str>(),
+        format: "".clone(),
+        media_type: "application/octet-stream".clone(),
+        coord_space: "".clone(),
+        coord_total: 0u64,
+        coord_version: "".clone(),
+        spine_count: Option.None,
+        page_count: Option.None,
+        text_model_hash: "".clone(),
+    }
+}
+
+fn failed_analysis(code: str, detail: str) -> AnalyzeOutcome {
+    AnalyzeOutcome { ok: false, error_code: code.clone(), detail: detail.clone(), proposal: default_proposal() }
+}
+
+fn starts_with_bytes(data: [u8], prefix: [u8]) -> bool {
+    if data.len < prefix.len { return false }
+    for i in 0..prefix.len {
+        if data[i] != prefix[i] { return false }
+    }
+    true
+}
+
+fn is_pdf_bytes(data: [u8]) -> bool {
+    data.len >= 5u64 && data[0] == 37u8 && data[1] == 80u8 && data[2] == 68u8 && data[3] == 70u8 && data[4] == 45u8
+}
+
+fn is_zip_bytes(data: [u8]) -> bool {
+    data.len >= 4u64 && data[0] == 80u8 && data[1] == 75u8 && (data[2] == 3u8 || data[2] == 5u8 || data[2] == 7u8) && (data[3] == 4u8 || data[3] == 6u8 || data[3] == 8u8)
+}
+
+fn epub_meta_from_zip(data: [u8], fallback_title: str) -> (str, Vec<str>, str, str, Vec<str>) {
+    let title: str = fallback_title.clone()
+    let authors: Vec<str> = Vec.new<str>()
+    let language: str = "".clone()
+    let publisher: str = "".clone()
+    let identifiers: Vec<str> = Vec.new<str>()
+    try {
+        let archive = zip.Archive.from_bytes(data)?
+        let container = zip.Archive.bytes(archive, "META-INF/container.xml", zip.Options.default())?
+        let cdom = spike_reader.dom.parse(container.view_of())?
+        match cdom.find("rootfile") {
+            .None => return (title, authors, language, publisher, identifiers),
+            .Some(root_id) => {
+                let opf_path: str = cdom.nodes[root_id].attr("full-path") ?? ""
+                if opf_path.len == 0u64 { return (title, authors, language, publisher, identifiers) }
+                let opf_bytes = zip.Archive.bytes(archive, opf_path, zip.Options.default())?
+                let opf = spike_reader.dom.parse(opf_bytes.view_of())?
+                let titles = opf.elements("title")
+                if titles.len() > 0u64 {
+                    let t: str = opf.text_of(titles[0]).trim().clone()
+                    if t.len() > 0u64 { title = t }
+                }
+                for cid in opf.elements("creator") {
+                    let a: str = opf.text_of(cid).trim().clone()
+                    if a.len() > 0u64 { authors.push(a) }
+                }
+                let langs = opf.elements("language")
+                if langs.len() > 0u64 { language = opf.text_of(langs[0]).trim().clone() }
+                let pubs = opf.elements("publisher")
+                if pubs.len() > 0u64 { publisher = opf.text_of(pubs[0]).trim().clone() }
+                for iid in opf.elements("identifier") {
+                    let v: str = opf.text_of(iid).trim().clone()
+                    if v.len() > 0u64 { identifiers.push(v) }
+                }
+            },
+        }
+    } catch {
+        _ => (),
+    }
+    (title, authors, language, publisher, identifiers)
+}
+
+fn epub_drm_present(data: [u8]) -> bool {
+    try {
+        let archive = zip.Archive.from_bytes(data)?
+        if archive.find("META-INF/rights.xml") is .Some(_) { return true }
+        if archive.find("META-INF/license.lcpl") is .Some(_) { return true }
+        if archive.find("META-INF/encryption.xml") is .Some(idx) {
+            let enc = zip.Archive.bytes_at(archive, idx, zip.Options.default())?
+            let text: str = std.bytes.to_str(enc.view_of()) ?? ""
+            if text.contains("http://www.w3.org/2001/04/xmlenc#") || text.contains("http://ns.adobe.com/") {
+                return true
+            }
+        }
+        false
+    } catch {
+        _ => false,
+    }
+}
+
+fn analyze_epub(data: [u8], filename: str) -> AnalyzeOutcome {
+    let stem: str = filename_stem(filename)
+    if epub_drm_present(data) {
+        return failed_analysis("drm_protected", "EPUB contains DRM/rights encryption markers")
+    }
+    let book = try {
+        spike_reader.epub.open_epub(data)?
+    } catch {
+        e => {
+            let code: str = match e {
+                spike_reader.epub.EpubError.FixedLayout => "unsupported_fixed_layout",
+                spike_reader.epub.EpubError.BadZip => "unsupported_format",
+                spike_reader.epub.EpubError.BadContainer => "unsupported_format",
+                spike_reader.epub.EpubError.MissingOpf => "invalid_epub",
+                spike_reader.epub.EpubError.BadOpf => "invalid_epub",
+                spike_reader.epub.EpubError.EmptySpine => "invalid_epub",
+                spike_reader.epub.EpubError.MissingManifestItem => "invalid_epub",
+                spike_reader.epub.EpubError.MissingEntry => "invalid_epub",
+                spike_reader.epub.EpubError.InvalidXhtml => "invalid_epub",
+            }
+            return failed_analysis(code, "EPUB analysis failed: ${e}")
+        },
+    }
+    let meta = epub_meta_from_zip(data, stem.clone())
+    let (title, authors, language, publisher, identifiers) = meta
+    let final_title: str = if title.trim().len() > 0u64 { title } else { stem }
+    AnalyzeOutcome {
+        ok: true,
+        error_code: "".clone(),
+        detail: "".clone(),
+        proposal: ImportProposal {
+            title: final_title,
+            authors: authors,
+            language: language,
+            publisher: publisher,
+            identifiers: identifiers,
+            format: "epub".clone(),
+            media_type: "application/epub+zip".clone(),
+            coord_space: "epub_text".clone(),
+            coord_total: book.model.total,
+            coord_version: book.model.version.clone(),
+            spine_count: Option.Some(book.spine.len()),
+            page_count: Option.None,
+            text_model_hash: book.model.text_model_hash.clone(),
+        },
+    }
+}
+
+fn analyze_pdf(data: [u8], filename: str) -> AnalyzeOutcome {
+    let stem: str = filename_stem(filename)
+    let doc = try {
+        pdf.parse_doc(data)?
+    } catch {
+        e => {
+            let code: str = match e {
+                pdf.Error.Unsupported { .. } => "drm_protected",
+                pdf.Error.LimitExceeded { .. } => "too_large",
+                pdf.Error.DepthLimitExceeded => "too_large",
+                _ => "pdf_unreadable",
+            }
+            return failed_analysis(code, "PDF analysis failed: ${pdf.format_pdf_error(e)}")
+        },
+    }
+    let pages = try {
+        let _summary = pdf.check_doc(data, mut doc)?
+        let quick = pdf.quick_page_count(data, mut doc)?
+        let _ = quick
+        pdf.collect_pages(data, mut doc)?
+    } catch {
+        e => {
+            let code: str = match e {
+                pdf.Error.Unsupported { .. } => "drm_protected",
+                pdf.Error.LimitExceeded { .. } => "too_large",
+                pdf.Error.DepthLimitExceeded => "too_large",
+                _ => "pdf_unreadable",
+            }
+            return failed_analysis(code, "PDF analysis failed: ${pdf.format_pdf_error(e)}")
+        },
+    }
+    let page_count: u64 = pages.len()
+    if page_count == 0u64 {
+        return failed_analysis("pdf_unreadable", "PDF has no pages")
+    }
+    AnalyzeOutcome {
+        ok: true,
+        error_code: "".clone(),
+        detail: "".clone(),
+        proposal: ImportProposal {
+            title: stem,
+            authors: Vec.new<str>(),
+            language: "".clone(),
+            publisher: "".clone(),
+            identifiers: Vec.new<str>(),
+            format: "pdf".clone(),
+            media_type: "application/pdf".clone(),
+            coord_space: "fixed_pages".clone(),
+            coord_total: page_count,
+            coord_version: "fixed_pages".clone(),
+            spine_count: Option.None,
+            page_count: Option.Some(page_count),
+            text_model_hash: "".clone(),
+        },
+    }
+}
+
+fn analyze_upload(data: [u8], filename: str) -> AnalyzeOutcome {
+    if is_pdf_bytes(data) { return analyze_pdf(data, filename) }
+    if is_zip_bytes(data) { return analyze_epub(data, filename) }
+    failed_analysis("unsupported_format", "sniffed format is not PDF or reflowable EPUB")
+}
+
+fn proposal_from_row(row: StagedRow) -> ImportProposal {
+    try {
+        return std.json.decode<ImportProposal>(row.proposed_json.clone())?
+    } catch {
+        _ => (),
+    }
+    let authors: Vec<str> = try {
+        std.json.decode<Vec<str>>(row.authors_json.clone())?
+    } catch {
+        _ => Vec.new<str>(),
+    }
+    let p: ImportProposal = default_proposal()
+    p.title = row.title.clone()
+    p.authors = authors
+    p.format = row.sniffed_format.clone()
+    p.media_type = row.media_type.clone()
+    p
+}
+
+fn detail_from_row(row: StagedRow) -> ImportDetail {
+    let p: ImportProposal = proposal_from_row(row.clone())
+    ImportDetail {
+        id: row.id.clone(),
+        state: row.state.clone(),
+        error_code: opt_nonempty(row.error_code.clone()),
+        filename: row.filename.clone(),
+        media_type: row.media_type.clone(),
+        sniffed_format: row.sniffed_format.clone(),
+        byte_size: if row.byte_size > 0i64 { row.byte_size.to_u64() } else { 0u64 },
+        sha256: row.blob_sha256.clone(),
+        title: p.title,
+        authors: p.authors,
+        language: p.language,
+        publisher: p.publisher,
+        identifiers: p.identifiers,
+        format: p.format,
+        coord_space: p.coord_space,
+        coord_total: p.coord_total,
+        coord_version: p.coord_version,
+        spine_count: p.spine_count,
+        page_count: p.page_count,
+        text_model_hash: p.text_model_hash,
+        duplicate_asset_id: opt_nonempty(row.duplicate_asset_id.clone()),
+        work_id: opt_nonempty(row.work_id.clone()),
+        edition_id: opt_nonempty(row.edition_id.clone()),
+        copy_id: opt_nonempty(row.copy_id.clone()),
+        asset_id: opt_nonempty(row.asset_id.clone()),
+        created_at: rfc3339_from_ms(row.created_at),
+        updated_at: rfc3339_from_ms(row.updated_at),
+    }
+}
+fn decode_failure(text: str, detail: str) -> http.Response {
+    let valid: bool = try {
+        let _v: std.json.Value = std.json.Value.parse(text)?
+        true
+    } catch {
+        _ => false,
+    }
+    if valid {
+        error_422(detail)
+    } else {
+        error_400("malformed_json", "invalid JSON")
+    }
+}
+
+fn parse_content_range(raw: str) -> Option<(u64, u64, u64)> {
+    let t: str = raw.trim().clone()
+    if !t.starts_with("bytes ") { return Option.None }
+    let rest: str = t[6u64..t.len].trim().clone()
+    let slash: i64 = -1i64
+    for i in 0..rest.len {
+        if rest.byte(i) == 47u8 { slash = i.to_i64() }
+    }
+    if slash <= 0i64 { return Option.None }
+    let su: u64 = slash.to_u64()
+    let range_part: str = rest[0..su].trim().clone()
+    let total_part: str = rest[su + 1u64..rest.len].trim().clone()
+    let dash: i64 = -1i64
+    for i in 0..range_part.len {
+        if range_part.byte(i) == 45u8 { dash = i.to_i64() }
+    }
+    if dash <= 0i64 { return Option.None }
+    let du: u64 = dash.to_u64()
+    let start_opt: Option<u64> = try { Option.Some(std.num.parse_u64(range_part[0..du].trim())?) } catch { _ => Option.None }
+    let end_opt: Option<u64> = try { Option.Some(std.num.parse_u64(range_part[du + 1u64..range_part.len].trim())?) } catch { _ => Option.None }
+    let total_opt: Option<u64> = try { Option.Some(std.num.parse_u64(total_part)?) } catch { _ => Option.None }
+    let start: u64 = match start_opt { .Some(v) => v, .None => return Option.None }
+    let end: u64 = match end_opt { .Some(v) => v, .None => return Option.None }
+    let total: u64 = match total_opt { .Some(v) => v, .None => return Option.None }
+    if total == 0u64 || end < start || end >= total { return Option.None }
+    Option.Some((start, end, total))
+}
+
+fn offset_mismatch_response(expected_next: u64) -> http.Response {
+    let p: ProblemOffset = ProblemOffset {
+        kind: "https://sanguine.dev/problems/upload_offset_mismatch".clone(),
+        title: "Conflict".clone(),
+        status: 409u16,
+        code: "upload_offset_mismatch".clone(),
+        detail: "chunk does not start at the next expected offset".clone(),
+        next_offset: expected_next,
+    }
+    http.Response.text(409u16, std.json.encode(p)).with_content_type("application/problem+json")
+}
+
+/// POST /api/v1/uploads
+pub fn handle_upload_create(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let text: str = match read_json_limited(req, UPLOAD_JSON_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 8 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: UploadCreateRequest = try {
+        std.json.decode<UploadCreateRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown upload field"),
+    }
+    let filename: str = match sanitize_upload_filename(input.filename.clone()) {
+        .Some(v) => v,
+        .None => return error_422("filename must be a non-empty single path component without control characters"),
+    }
+    let byte_size: u64 = match input.byte_size.clone() {
+        .Some(n) => {
+            if n == 0u64 || n > MAX_UPLOAD_BYTES { return error_413("upload size must be 1 byte to 32 MiB") }
+            n
+        },
+        .None => 0u64,
+    }
+    let expected_sha: str = match input.sha256.clone() {
+        .Some(raw) => match normalize_sha256(raw) {
+            .Some(h) => h,
+            .None => return error_422("sha256 must be 64 hex characters"),
+        },
+        .None => "".clone(),
+    }
+    let existing: Option<AssetRefView> = if expected_sha.len > 0u64 { find_asset_by_sha(expected_sha.clone()) } else { Option.None }
+    let upload_id: str = match new_uuid() { .Some(v) => v, .None => return error_500() }
+    let now: i64 = now_ms()
+    let expires_at: i64 = now + UPLOAD_TTL_MS.to_i64()
+    let temp_path: str = "${uploads_dir()}/${upload_id}.part"
+    if !ensure_dir(uploads_dir()) { return error_500() }
+    let expected_val: sql.Val = if expected_sha.len > 0u64 { sql.text(expected_sha.clone()) } else { sql.null() }
+    let inserted = try {
+        sql.exec(
+            "INSERT INTO upload_session (id, user_id, filename, byte_size, expected_sha256, chunk_size, received_bytes, next_offset, temp_path, completed_at, canceled_at, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, NULL, ?, ?)",
+            [
+                sql.text(upload_id.clone()), sql.text(user.id.clone()), sql.text(filename), sql.int(byte_size.to_i64()), expected_val,
+                sql.int(UPLOAD_CHUNK_SIZE.to_i64()), sql.text(temp_path.clone()), sql.int(now), sql.int(expires_at),
+            ],
+        )?
+        true
+    } catch {
+        _ => false,
+    }
+    if !inserted { return error_500() }
+    let body: UploadCreateResponse = UploadCreateResponse {
+        upload_id: upload_id,
+        chunk_size: UPLOAD_CHUNK_SIZE,
+        expires_at: rfc3339_from_ms(expires_at),
+        existing_asset: existing,
+    }
+    http.Response.json(201u16, body)
+}
+
+/// PUT /api/v1/uploads/{id} with Content-Range: bytes start-end/total
+pub fn handle_upload_chunk(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let upload_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("upload not found") }
+    let up: UploadRow = match load_upload(upload_id.clone(), user.id.clone()) {
+        .Some(r) => r,
+        .None => return error_404_detail("upload not found"),
+    }
+    let now: i64 = now_ms()
+    if up.completed_at != 0i64 || up.canceled_at != 0i64 {
+        return problem_response(409u16, "Conflict", "upload_closed", "upload session is already completed or canceled")
+    }
+    if now >= up.expires_at {
+        return problem_response(410u16, "Gone", "upload_expired", "upload session has expired")
+    }
+    let cr: str = match req.header("Content-Range") { .Some(v) => v, .None => return error_400("missing_content_range", "Content-Range header is required") }
+    let (start, end, total): (u64, u64, u64) = match parse_content_range(cr) {
+        .Some(v) => v,
+        .None => return error_400("invalid_content_range", "expected Content-Range: bytes start-end/total"),
+    }
+    let body: [u8] = req.body_bytes()
+    let want_len: u64 = end - start + 1u64
+    if body.len != want_len {
+        return error_422("Content-Range length does not match request body")
+    }
+    if total > MAX_UPLOAD_BYTES {
+        return error_413("upload size exceeds 32 MiB")
+    }
+    if up.byte_size > 0i64 && total != up.byte_size.to_u64() {
+        return error_422("Content-Range total does not match declared byte_size")
+    }
+    let expected_next: u64 = up.next_offset.to_u64()
+    if start != expected_next {
+        return offset_mismatch_response(expected_next)
+    }
+    let fd = try { std.sys.Fs.open(up.temp_path.clone(), std.sys.OpenHow.Append)? } catch { _ => return error_500() }
+    let write_ok: bool = try {
+        std.sys.Fs.write_all(fd, body)?
+        true
+    } catch {
+        _ => false,
+    }
+    let close_ok: bool = try {
+        std.sys.Fs.close(move fd)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !write_ok || !close_ok { return error_500() }
+    let new_received: u64 = up.received_bytes.to_u64() + want_len
+    let new_next: u64 = end + 1u64
+    let updated = try {
+        sql.exec(
+            "UPDATE upload_session SET received_bytes = ?, next_offset = ?, byte_size = ? WHERE id = ? AND next_offset = ?",
+            [sql.int(new_received.to_i64()), sql.int(new_next.to_i64()), sql.int(total.to_i64()), sql.text(upload_id), sql.int(up.next_offset)],
+        )?
+        true
+    } catch {
+        _ => false,
+    }
+    if !updated { return error_500() }
+    let out: UploadChunkResponse = UploadChunkResponse { received_bytes: new_received, next_offset: new_next }
+    http.Response.json(200u16, out)
+}
+
+/// DELETE /api/v1/uploads/{id}
+fn handle_upload_cancel(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let upload_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("upload not found") }
+    let up: UploadRow = match load_upload(upload_id.clone(), user.id.clone()) {
+        .Some(r) => r,
+        .None => return error_404_detail("upload not found"),
+    }
+    if up.completed_at != 0i64 {
+        return problem_response(409u16, "Conflict", "upload_closed", "upload session is already completed")
+    }
+    remove_file_quiet(up.temp_path.clone())
+    let _ = try {
+        sql.exec("UPDATE upload_session SET canceled_at = ? WHERE id = ? AND canceled_at IS NULL", [sql.int(now_ms()), sql.text(upload_id)])?
+        true
+    } catch {
+        _ => false,
+    }
+    http.Response.no_content()
+}
+
+/// POST /api/v1/uploads/{id}/complete — verifies hash, analyzes synchronously, writes blob + staged import.
+pub fn handle_upload_complete(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let upload_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("upload not found") }
+    let up: UploadRow = match load_upload(upload_id.clone(), user.id.clone()) {
+        .Some(r) => r,
+        .None => return error_404_detail("upload not found"),
+    }
+    let now: i64 = now_ms()
+    if up.completed_at != 0i64 || up.canceled_at != 0i64 {
+        return problem_response(409u16, "Conflict", "upload_closed", "upload session is already completed or canceled")
+    }
+    if now >= up.expires_at {
+        return problem_response(410u16, "Gone", "upload_expired", "upload session has expired")
+    }
+    let declared: u64 = up.byte_size.to_u64()
+    let received: u64 = up.received_bytes.to_u64()
+    let next_off: u64 = up.next_offset.to_u64()
+    if declared == 0u64 || received != declared || next_off != declared {
+        return problem_response(409u16, "Conflict", "upload_incomplete", "upload bytes are incomplete")
+    }
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(up.temp_path.clone())?
+    } catch {
+        _ => return error_500(),
+    }
+    if data.len() != declared {
+        return problem_response(409u16, "Conflict", "upload_incomplete", "staged upload file size does not match session")
+    }
+    let sha: str = sha256_hex_bytes(data.view_of())
+    if up.expected_sha256.len > 0u64 && up.expected_sha256 != sha {
+        return problem_response(422u16, "Unprocessable Content", "checksum_mismatch", "uploaded bytes do not match expected sha256")
+    }
+    let duplicate: Option<AssetRefView> = find_asset_by_sha(sha.clone())
+    let staged_id: str = match new_uuid() { .Some(v) => v, .None => return error_500() }
+    let state: str = if duplicate is .Some(_) { "duplicate".clone() } else { "".clone() }
+    let error_code: Option<str> = Option.None
+    let proposal: ImportProposal = default_proposal()
+    if duplicate is .None {
+        let outcome: AnalyzeOutcome = analyze_upload(data.view_of(), up.filename.clone())
+        if outcome.ok {
+            if !write_blob(sha.clone(), data.view_of()) { return error_500() }
+            state = "needs_review".clone()
+            proposal = outcome.proposal
+        } else {
+            state = "failed".clone()
+            error_code = Option.Some(outcome.error_code.clone())
+        }
+    }
+    let title: str = proposal.title.clone()
+    let authors_json: str = std.json.encode(proposal.authors.clone())
+    let proposed_json: str = if state == "needs_review" { std.json.encode(proposal.clone()) } else { "{}".clone() }
+    let analysis_json: str = "{}".clone()
+    let dup_val: sql.Val = match duplicate.clone() { .Some(a) => sql.text(a.id), .None => sql.null() }
+    let err_val: sql.Val = match error_code.clone() { .Some(e) => sql.text(e), .None => sql.null() }
+    let inserted: bool = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO staged_import (id, user_id, upload_id, blob_sha256, byte_size, filename, media_type, sniffed_format, state, error_code, title, authors_json, proposed_json, analysis_json, duplicate_asset_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text(staged_id.clone()), sql.text(user.id.clone()), sql.text(upload_id.clone()), sql.text(sha.clone()),
+                    sql.int(data.len().to_i64()), sql.text(up.filename.clone()),
+                    sql.text(if proposal.media_type.len > 0u64 { proposal.media_type.clone() } else { "application/octet-stream".clone() }),
+                    sql.text(proposal.format.clone()), sql.text(state.clone()), err_val.clone(), sql.text(title.clone()),
+                    sql.text(authors_json.clone()), sql.text(proposed_json.clone()), sql.text(analysis_json.clone()), dup_val.clone(),
+                    sql.int(now), sql.int(now),
+                ],
+            ))?
+            let _ = tx.exec(spike_store.q("UPDATE upload_session SET completed_at = ? WHERE id = ? AND completed_at IS NULL", [sql.int(now), sql.text(upload_id.clone())]))?
+            true
+        })?
+    } catch {
+        _ => false,
+    }
+    if !inserted { return error_500() }
+    remove_file_quiet(up.temp_path.clone())
+    let body: CompleteResponse = CompleteResponse {
+        staged_import_id: staged_id,
+        state: state,
+        duplicate_asset: duplicate,
+        error_code: error_code,
+    }
+    http.Response.json(201u16, body)
+}
+
+/// GET /api/v1/imports?state=&limit=
+pub fn handle_imports_list(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let pairs: Vec<(str, str)> = match sync_query_pairs(req) {
+        .Some(p) => p,
+        .None => return error_400("malformed_request", "malformed query string"),
+    }
+    let state: str = "".clone()
+    let limit: u64 = 50u64
+    for i in 0..pairs.len() {
+        let k: str = pairs[i].0.clone()
+        let v: str = pairs[i].1.clone()
+        if k == "state" {
+            state = v.trim().clone()
+        } else if k == "limit" {
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(v.trim())?) } catch { _ => Option.None }
+            match parsed {
+                .Some(n) => if n > 0u64 { limit = if n > 200u64 { 200u64 } else { n } },
+                .None => return error_422("limit must be a positive integer"),
+            }
+        }
+    }
+    let rows: Vec<StagedRow> = if state.len > 0u64 {
+        match (try sql.query_as<StagedRow>(
+            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, created_at AS created_at, updated_at AS updated_at FROM staged_import WHERE user_id = ? AND state = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+            [sql.text(user.id.clone()), sql.text(state.clone()), sql.int(limit.to_i64())],
+        )) {
+            .Ok(v) => v,
+            .Err(_) => return error_500(),
+        }
+    } else {
+        match (try sql.query_as<StagedRow>(
+            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, created_at AS created_at, updated_at AS updated_at FROM staged_import WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+            [sql.text(user.id.clone()), sql.int(limit.to_i64())],
+        )) {
+            .Ok(v) => v,
+            .Err(_) => return error_500(),
+        }
+    }
+    let items: Vec<ImportDetail> = Vec.with_capacity<ImportDetail>(rows.len())
+    for i in 0..rows.len() { items.push(detail_from_row(rows[i].clone())) }
+    let body: ImportListResponse = ImportListResponse { items: items, next_cursor: Option.None }
+    http.Response.json(200u16, body)
+}
+
+fn import_not_found() -> http.Response {
+    error_404_detail("staged import not found")
+}
+
+/// GET /api/v1/imports/{id}
+pub fn handle_import_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return import_not_found() }
+    let row: StagedRow = match load_staged(id, user.id.clone()) {
+        .Some(r) => r,
+        .None => return import_not_found(),
+    }
+    http.Response.json(200u16, detail_from_row(row))
+}
+
+fn validate_proposal(title: str, authors: Vec<str>) -> Option<str> {
+    let t: str = title.trim().clone()
+    if t.len == 0u64 || t.len > TITLE_MAX { return Option.Some("title must be 1..200 characters") }
+    if authors.len() == 0u64 || authors.len() > AUTHORS_MAX { return Option.Some("authors must contain 1..50 entries") }
+    for i in 0..authors.len() {
+        let a: str = authors[i].trim().clone()
+        if a.len == 0u64 || a.len > AUTHOR_MAX { return Option.Some("each author must be 1..100 characters") }
+    }
+    Option.None
+}
+
+/// PATCH /api/v1/imports/{id} — correct proposed title/authors/language/publisher before approval.
+pub fn handle_import_patch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return import_not_found() }
+    let row: StagedRow = match load_staged(id.clone(), user.id.clone()) {
+        .Some(r) => r,
+        .None => return import_not_found(),
+    }
+    if row.state != "needs_review" {
+        return problem_response(409u16, "Conflict", "import_not_editable", "only staged imports in needs_review can be edited")
+    }
+    let text: str = match read_json_limited(req, IMPORT_JSON_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 8 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: ImportPatchRequest = try {
+        std.json.decode<ImportPatchRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown import field"),
+    }
+    let p: ImportProposal = proposal_from_row(row.clone())
+    if input.title is .Some(t) { p.title = t.trim().clone() }
+    if input.authors is .Some(a) {
+        let cleaned: Vec<str> = Vec.with_capacity<str>(a.len())
+        for i in 0..a.len() { cleaned.push(a[i].trim().clone()) }
+        p.authors = cleaned
+    }
+    if input.language is .Some(v) { p.language = v.trim().clone() }
+    if input.publisher is .Some(v) { p.publisher = v.trim().clone() }
+    match validate_proposal(p.title.clone(), p.authors.clone()) {
+        .Some(detail) => return error_422(detail),
+        .None => (),
+    }
+    let authors_json: str = std.json.encode(p.authors.clone())
+    let proposed_json: str = std.json.encode(p.clone())
+    let now: i64 = now_ms()
+    let updated: bool = try {
+        sql.exec(
+            "UPDATE staged_import SET title = ?, authors_json = ?, proposed_json = ?, updated_at = ? WHERE id = ? AND user_id = ? AND state = 'needs_review'",
+            [sql.text(p.title.clone()), sql.text(authors_json), sql.text(proposed_json), sql.int(now), sql.text(id), sql.text(user.id)],
+        )?
+        true
+    } catch {
+        _ => false,
+    }
+    if !updated { return error_500() }
+    match load_staged(id, user.id.clone()) {
+        .Some(r2) => http.Response.json(200u16, detail_from_row(r2)),
+        .None => import_not_found(),
+    }
+}
+
+/// POST /api/v1/imports/{id}/approve — atomically create/attach work, edition, digital copy and asset.
+pub fn handle_import_approve(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return import_not_found() }
+    let row: StagedRow = match load_staged(id.clone(), user.id.clone()) {
+        .Some(r) => r,
+        .None => return import_not_found(),
+    }
+    if row.state == "approved" {
+        return problem_response(409u16, "Conflict", "import_already_approved", "staged import was already approved")
+    }
+    if row.state != "needs_review" {
+        return problem_response(409u16, "Conflict", "import_not_approvable", "staged import is not awaiting review")
+    }
+    let text: str = match read_json_limited(req, IMPORT_JSON_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 8 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: ImportApproveRequest = try {
+        std.json.decode<ImportApproveRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown approval field"),
+    }
+    let mode: str = match input.mode.clone() {
+        .Some(m) => m.trim().clone(),
+        .None => "new".clone(),
+    }
+    if mode != "new" && mode != "existing" {
+        return error_422("mode must be 'new' or 'existing'")
+    }
+    let p: ImportProposal = proposal_from_row(row.clone())
+    let mut_existing_work: Option<WorkView> = Option.None
+    let work_id: str = if mode == "existing" {
+        let wid: str = match input.work_id.clone() {
+            .Some(v) => v.trim().clone(),
+            .None => "".clone(),
+        }
+        if wid.len == 0u64 { return error_422("work_id is required when mode is 'existing'") }
+        let found: Option<WorkView> = try { get_work(wid.clone())? } catch { _ => return error_500() }
+        match found {
+            .Some(w) => {
+                mut_existing_work = Option.Some(w)
+                wid
+            },
+            .None => return error_404_detail("work not found"),
+        }
+    } else {
+        match validate_proposal(p.title.clone(), p.authors.clone()) {
+            .Some(detail) => return error_422(detail),
+            .None => (),
+        }
+        match new_uuid() { .Some(v) => v, .None => return error_500() }
+    }
+    let new_title: str = p.title.trim().clone()
+    let new_authors: Vec<str> = Vec.with_capacity<str>(p.authors.len())
+    for i in 0..p.authors.len() { new_authors.push(p.authors[i].trim().clone()) }
+    let work_title: str = if mode == "existing" {
+        match mut_existing_work.clone() { .Some(w) => w.title.clone(), .None => new_title.clone() }
+    } else { new_title.clone() }
+    let edition_id: str = match new_uuid() { .Some(v) => v, .None => return error_500() }
+    let copy_id: str = match new_uuid() { .Some(v) => v, .None => return error_500() }
+    let asset_id: str = match new_uuid() { .Some(v) => v, .None => return error_500() }
+    let contributor_ids: Vec<str> = Vec.with_capacity<str>(new_authors.len())
+    let contribution_ids: Vec<str> = Vec.with_capacity<str>(new_authors.len())
+    if mode == "new" {
+        for _ in 0..new_authors.len() {
+            match new_uuid() { .Some(v) => contributor_ids.push(v), .None => return error_500() }
+        }
+        for _ in 0..new_authors.len() {
+            match new_uuid() { .Some(v) => contribution_ids.push(v), .None => return error_500() }
+        }
+    }
+    let now: i64 = now_ms()
+    let sort_title: str = std.text.lower(new_title.clone())
+    let authors_joined: str = ""
+    for i in 0..new_authors.len() {
+        if i > 0u64 { authors_joined.push(", ") }
+        authors_joined.push(new_authors[i].clone())
+    }
+    let existing_revision: u64 = match mut_existing_work.clone() { .Some(w) => w.revision, .None => 0u64 }
+    let new_revision: u64 = if mode == "existing" { existing_revision + 1u64 } else { 1u64 }
+    let tx_ok: bool = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            if mode == "new" {
+                let _ = tx.exec(spike_store.q(
+                    "INSERT INTO works (id, title, sort_title, subtitle, description, extra, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '{}', 1, ?, ?)",
+                    [sql.text(work_id.clone()), sql.text(new_title.clone()), sql.text(sort_title.clone()), sql.null(), sql.null(), sql.int(now), sql.int(now)],
+                ))?
+                let _ = tx.exec(spike_store.q(
+                    "INSERT INTO work_search (work_id, title, subtitle, authors, contributors, series, genres, tags, description, updated_at) VALUES (?, ?, '', ?, '', '', '', '', '', ?)",
+                    [sql.text(work_id.clone()), sql.text(new_title.clone()), sql.text(authors_joined.clone()), sql.int(now)],
+                ))?
+                for i in 0..new_authors.len() {
+                    let name: str = new_authors[i].clone()
+                    let sort_name: str = std.text.lower(name.clone())
+                    let _ = tx.exec(spike_store.q(
+                        "INSERT INTO contributors (id, name, sort_name, kind, created_at, updated_at) VALUES (?, ?, ?, 'person', ?, ?)",
+                        [sql.text(contributor_ids[i].clone()), sql.text(name), sql.text(sort_name), sql.int(now), sql.int(now)],
+                    ))?
+                    let _ = tx.exec(spike_store.q(
+                        "INSERT INTO contributions (id, contributor_id, work_id, role, position, created_at) VALUES (?, ?, ?, 'author', ?, ?)",
+                        [sql.text(contribution_ids[i].clone()), sql.text(contributor_ids[i].clone()), sql.text(work_id.clone()), sql.int(i.to_i64()), sql.int(now)],
+                    ))?
+                }
+            } else {
+                let _ = tx.exec(spike_store.q("UPDATE works SET revision = ?, updated_at = ? WHERE id = ?", [sql.int(new_revision.to_i64()), sql.int(now), sql.text(work_id.clone())]))?
+            }
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'upsert', ?, ?)",
+                [sql.text(work_id.clone()), sql.int(new_revision.to_i64()), sql.int(now)],
+            ))?
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO editions (id, work_id, title, binding, created_at, updated_at) VALUES (?, ?, ?, 'ebook', ?, ?)",
+                [sql.text(edition_id.clone()), sql.text(work_id.clone()), sql.text(work_title.clone()), sql.int(now), sql.int(now)],
+            ))?
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO copies (id, edition_id, kind, acquisition_source, ownership_status, condition, created_at, updated_at) VALUES (?, ?, 'digital', 'upload', 'owned', 'unknown', ?, ?)",
+                [sql.text(copy_id.clone()), sql.text(edition_id.clone()), sql.int(now), sql.int(now)],
+            ))?
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO assets (id, copy_id, sha256, byte_size, format, media_type, original_filename, state, coord_space, coord_total, coord_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?)",
+                [
+                    sql.text(asset_id.clone()), sql.text(copy_id.clone()), sql.text(row.blob_sha256.clone()), sql.int(row.byte_size),
+                    sql.text(row.sniffed_format.clone()), sql.text(row.media_type.clone()), sql.text(row.filename.clone()),
+                    sql.text(p.coord_space.clone()), sql.int(p.coord_total.to_i64()), sql.text(p.coord_version.clone()), sql.int(now), sql.int(now),
+                ],
+            ))?
+            let _ = tx.exec(spike_store.q(
+                "UPDATE staged_import SET state = 'approved', work_id = ?, edition_id = ?, copy_id = ?, asset_id = ?, updated_at = ? WHERE id = ? AND user_id = ? AND state = 'needs_review'",
+                [sql.text(work_id.clone()), sql.text(edition_id.clone()), sql.text(copy_id.clone()), sql.text(asset_id.clone()), sql.int(now), sql.text(id.clone()), sql.text(user.id.clone())],
+            ))?
+            true
+        })?
+    } catch {
+        _ => false,
+    }
+    if !tx_ok { return error_500() }
+    let body: ApproveResponse = ApproveResponse { work_id: work_id, edition_id: edition_id, copy_id: copy_id, asset_id: asset_id }
+    http.Response.json(200u16, body)
+}
+
+/// POST /api/v1/imports/{id}/reject
+pub fn handle_import_reject(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return import_not_found() }
+    let row: StagedRow = match load_staged(id.clone(), user.id.clone()) {
+        .Some(r) => r,
+        .None => return import_not_found(),
+    }
+    if row.state == "approved" {
+        return problem_response(409u16, "Conflict", "import_already_approved", "approved imports cannot be rejected")
+    }
+    if row.state != "rejected" {
+        let now: i64 = now_ms()
+        let ok: bool = try {
+            sql.exec("UPDATE staged_import SET state = 'rejected', updated_at = ? WHERE id = ? AND user_id = ?", [sql.int(now), sql.text(id.clone()), sql.text(user.id.clone())])?
+            true
+        } catch {
+            _ => false,
+        }
+        if !ok { return error_500() }
+        let refs: i64 = try {
+            sql.scalar<i64>("SELECT count(*) FROM assets WHERE sha256 = ? AND deleted_at IS NULL", [sql.text(row.blob_sha256.clone())])?
+        } catch {
+            _ => 0i64,
+        }
+        if refs == 0i64 { remove_file_quiet(blob_path(row.blob_sha256.clone())) }
+    }
+    http.Response.no_content()
+}
+
+/// GET /api/v1/assets/{id}/file — returns original uploaded bytes (no Range support yet).
+pub fn handle_asset_file(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let asset_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("asset not found") }
+    let row: Option<AssetFileRow> = try {
+        sql.query_opt<AssetFileRow>(
+            "SELECT id AS id, sha256 AS sha256, byte_size AS byte_size, media_type AS media_type, original_filename AS original_filename, state AS state FROM assets WHERE id = ? AND state = 'ready' AND deleted_at IS NULL LIMIT 1",
+            [sql.text(asset_id)],
+        )?
+    } catch {
+        _ => return error_500(),
+    }
+    let asset: AssetFileRow = match row { .Some(r) => r, .None => return error_404_detail("asset not found") }
+    let data: Vec<u8> = try { std.sys.Fs.read(blob_path(asset.sha256.clone()))? } catch { _ => return error_500() }
+    let display: str = sanitize_upload_filename(asset.original_filename.clone()) ?? { "book.bin".clone() }
+    let safe_display: str = std.text.replace(std.text.replace(display, "\"", "_"), ";", "_")
+    let etag: str = "\"${asset.sha256}\""
+    let resp: http.Response = http.Response.bytes(200u16, data)
+    resp.with_content_type(asset.media_type.clone())
+        .with_header("ETag", etag)
+        .with_header("Content-Disposition", "inline; filename=\"${safe_display}\"")
+        .with_header("Cache-Control", "private, no-cache")
+}

@@ -250,3 +250,26 @@ Added `packages/server/src/metadata_api.blood` and `Dep { name: "sanguine_metada
 - `GET /api/v1/metadata/lookup?q=<title>&author=<author>&isbn=<isbn>&limit=<n>` — requires web session cookie or device Bearer token. `isbn` takes precedence; otherwise title/author search (`limit` 1..10, default 5). Calls `sanguine_metadata` (OpenLibrary over OpenSSL TLS egress with system trust store) and returns `{candidates:[{source,source_ref,title,subtitle,authors,publish_year,publishers,isbn13,cover_id,cover_url}]}`. Never creates catalog works. 422 `invalid_isbn`/`validation_failed`; 502 `provider_unavailable`/`provider_error`.
 - Verified by `python3 packages/server/live_metadata_test.py --binary /tmp/opencode/sanguine-server --port 18084` → **METADATA_LIVE_TESTS passed=11 failed=0** (transcript `packages/server/evidence/metadata-live.log`), plus server's existing 14 Blood tests, 78 contract checks and 54 sync checks.
 - Limitation: live network lookup per request, no cache/job/claims persistence yet; handler blocks the connection worker for up to the 10 s provider timeout (acceptable for M2 loopback; move to job/worker pool in M3).
+
+---
+
+## Upload → ingest → asset pipeline (2026-12-23)
+
+Migration 8 adds `upload_session` and `staged_import`; `src/uploads.blood` wires resumable uploads, synchronous analysis with `spike_reader` (EPUB) and `pkg/pdf` (PDF), staged review/edit, atomic approval into work/edition/copy/asset rows and content-addressed blobs under `SANGUINE_BLOB_DIR` (default `<db-dir>/blobs`). New deps: `spike_reader`, `zip`, `pdf` (all workspace/Blood packages) and `ServerEnv.blob_dir()`.
+
+Routes: `POST /api/v1/uploads`, `PUT/DELETE /api/v1/uploads/{id}`, `POST /api/v1/uploads/{id}/complete`, `GET /api/v1/imports`, `GET/PATCH /api/v1/imports/{id}`, `POST /api/v1/imports/{id}/approve|reject`, `GET /api/v1/assets/{id}/file`. Write routes accept cookie+CSRF or device Bearer; read routes accept cookie or Bearer.
+
+Verification (run from repo root with `PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH`):
+
+```sh
+blood check packages/server
+# ok: check
+blood test packages/server
+# ok listed=0 picked=14 executed=8 passed=14 failed=0 skipped=0 refused=0 cached=6
+python3 packages/server/live_ingest_test.py --binary /tmp/opencode/sanguine-server --port 18089
+# INGEST_LIVE_TESTS passed=47 failed=0   (packages/server/evidence/ingest-live.log)
+python3 packages/server/live_sync_test.py --binary /tmp/opencode/sanguine-server --port 18083
+# SUMMARY: 59 passed, 0 failed   (now uploads mini.epub and approves the asset; no direct SQL seed)
+```
+
+`live_ingest_test.py` covers chunked upload (3 chunks), wrong-offset conflict with `next_offset`, EPUB analysis (704 code points, 4 spine items, `epub_text_v1`, text-model hash, OPF title/language/identifier), author PATCH, approve new, catalog visibility, byte-exact asset download via cookie and Bearer with ETag, catalog sync, duplicate upload, second EPUB approved into an existing work (revision 2), PDF 1-page/2-page analysis with fixed_pages, reject/cancel flows, encrypted/corrupt/unsupported failure states, checksum mismatch, restart persistence, blob/temp-file checks and secret-free log. Details and limits: `docs/measurements/M3-ingest.md`.

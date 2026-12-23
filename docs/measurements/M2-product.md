@@ -1,6 +1,6 @@
 # M2 — Product wiring results (Blood v0.0.19)
 
-**Date:** 2026-12-23 · **Compiler:** Blood v0.0.19 (`#5e13f0cd`), Linux x86-64 · **Verification:** `bash scripts/verify-m2.sh` → **M2_CHECKS PASS=19 FAIL=0** (includes metadata lookup + Android core tests/APK build); Android on-device runtime test separately **56/56**.
+**Date:** 2026-12-23 · **Compiler:** Blood v0.0.19 (`#5e13f0cd`), Linux x86-64 · **Verification:** `bash scripts/verify-m2.sh` → **M2_CHECKS PASS=20 FAIL=0** (includes metadata lookup + Android core tests/APK build); Android on-device runtime test separately **56/56**.
 
 M2 wired the M1 spikes into product packages in the root Blood workspace: a file-backed bsqlite server with libsodium KDF auth, durable personal sync + snapshots, the wired Blood wasm admin, and audited-native TLS egress. The Android spike APK was additionally launched and exercised on an Android 15 API 35 emulator.
 
@@ -8,7 +8,7 @@ M2 wired the M1 spikes into product packages in the root Blood workspace: a file
 
 | Package | Role | Record | Verified result |
 |---|---|---|---|
-| `packages/server` (`sanguine_server`) | `pkg/http` server: setup/login/sessions/CSRF, Argon2id via libsodium FFI, persistent catalog+FTS5, pairing/Bearer devices, `/admin` static hosting, sync routes | [RESULTS.md](../../packages/server/RESULTS.md) | 14/14 Blood tests; 78/78 live contract checks; **54/54 live sync checks** including conflict copy + restart |
+| `packages/server` (`sanguine_server`) | `pkg/http` server: setup/login/sessions/CSRF, Argon2id via libsodium FFI, persistent catalog+FTS5, pairing/Bearer devices, `/admin` static hosting, sync routes | [RESULTS.md](../../packages/server/RESULTS.md) | 14/14 Blood tests; 78/78 live contract checks; **47/47 ingest checks**; **59/59 live sync checks** on a real uploaded EPUB including conflict copy + restart |
 | `packages/sync-store` (`sanguine_sync_store`) | Strict JSON codec for all 11 ops, transactional bsqlite persistence, replay loader, pull pages, personal snapshot JSON | [RESULTS.md](../../packages/sync-store/RESULTS.md) | 10/10 Blood tests (all op roundtrips, conflict copies, 410/epoch, file-backed reopen, snapshot JSON); lint 0 findings |
 | `packages/web` (`sanguine_web`) | Blood `pkg/ui`+`ui.web` wasm admin wired to `/api/v1` via export-driven JS bridge; strict CSP bundle served at `/admin` | [RESULTS.md](../../packages/web/RESULTS.md) | wasm **887,632 B**, zero imports; 12/12 VM model tests; stub browser smoke; **real-server browser smoke OK** + persisted SQLite state |
 | `packages/egress` (`sanguine_egress`) | OpenSSL FFI HTTPS client + raw TLS stream, no skip-verify/plaintext fallback | [RESULTS.md](../../packages/egress/RESULTS.md) | 3/3 Blood tests; 26/26 live TLS checks (local mock + public endpoints) |
@@ -18,6 +18,7 @@ M2 wired the M1 spikes into product packages in the root Blood workspace: a file
 
 ## Integration surface implemented
 
+- **Upload/ingest:** resumable chunked uploads, synchronous EPUB (`spike_reader`) and PDF (`pkg/pdf`) analysis, staged imports with PATCH/approve/reject, content-addressed blobs, work/edition/copy/asset creation, asset file download — see [M3-ingest.md](M3-ingest.md).
 - **Server persistence:** `SANGUINE_DB` file bsqlite (WAL, `synchronous=FULL`, FK ON, migrations 1–7), explicit Blood timestamps; data survives real process restarts (sessions, devices, works, FTS5, sync ops, snapshots).
 - **Auth:** one-time setup; web-cookie sessions (`HttpOnly`, `SameSite=Strict`, CSRF `X-CSRF-Token`), 12 h TTL, revocable; device pairing codes and `sng_` Bearer tokens (hash stored); libsodium `crypto_pwhash_str`/`_verify` Argon2id.
 - **Catalog:** persistent works + FTS5 + Blood ranking; `catalog_log` appended on work creation.
@@ -43,12 +44,13 @@ PASS metadata_tests                   ok listed=0 picked=3 executed=3 passed=3 f
 PASS build_metadata_cli               ok: built sanguine_metadata.main -> /tmp/opencode/sanguine-metadata
 PASS egress_live_tls                  TLS_LIVE_TESTS passed=26 failed=0 skipped=0
 PASS server_live_contract             SUMMARY: 78 passed, 0 failed
-PASS server_live_sync                 SUMMARY: 54 passed, 0 failed
+PASS server_live_sync                 SUMMARY: 59 passed, 0 failed
+PASS server_live_ingest               INGEST_LIVE_TESTS passed=47 failed=0
 PASS server_live_metadata             METADATA_LIVE_TESTS passed=11 failed=0
 PASS web_real_smoke                   WEB REAL SMOKE OK
 PASS android_tests                    ok listed=0 picked=13 executed=2 passed=13 failed=0 skipped=0 refused=0
 PASS android_build_apk                ok: built sanguine_android -> build/libsanguine_android.so
-M2_CHECKS PASS=19 FAIL=0
+M2_CHECKS PASS=20 FAIL=0
 ```
 
 Android on-device runtime test (separate; starts the real server + Android 15 API 35 emulator, `adb reverse` to loopback, tears both down):
@@ -60,16 +62,16 @@ python3 packages/android/scripts/runtime_test.py
 
 It verifies: install + cold launch (1,205 ms) + auto-pair from app-private config, saved `sng_` token/device_id, real catalog rendered (`Piranesi; The Left Hand of Darkness`), sync status matching server (`epoch=01a2a009`, `personal_seq=0`, `catalog_seq=2`), DB device row with `token_hash = SHA-256(token)` and no plaintext, API-added `Kindred` appears on refresh (3 books), relaunch reuses token (no new device row, 442 ms), landscape rotation, search filter, Forget device, manual URL/code entry, used-code 401 error + recovery, no crash and no token in logs/server log, memory PSS 64,497 kB. Evidence: `packages/android/evidence/runtime-test.txt` + 10 screenshots.
 
-Evidence transcripts: `packages/server/evidence/sync-live.log`, `packages/server/evidence/metadata-live.log`, `packages/egress/evidence/tls-live.log`, `packages/web/evidence/web-real-smoke.txt` (+ real-*.png), `packages/android/evidence/runtime-test.txt` (+ screenshots), and per-package `RESULTS.md`.
+Evidence transcripts: `packages/server/evidence/ingest-live.log`, `packages/server/evidence/sync-live.log`, `packages/server/evidence/metadata-live.log`, `packages/egress/evidence/tls-live.log`, `packages/web/evidence/web-real-smoke.txt` (+ real-*.png), `packages/android/evidence/runtime-test.txt` (+ screenshots), and per-package `RESULTS.md`.
 
 ## Sync live test coverage (54 checks)
 
-Setup/login/work/pairing of two devices; registering a ready asset fixture (ingest APIs arrive in M3); 8-op device-1 batch (position, evidence, unread mask, annotation, collection+item, reading state, session); duplicate replay returns same seqs; same op_id with different body → `op_id_conflict`; device-2 evidence; annotation create/delete then concurrent patch → conflict copy stored at its own seq and returned in `conflict_copies`; 6-page pull pagination contiguity; empty pull; beyond-seq 410 `cursor_expired`; `types` filter; snapshot envelope (catalog works + assets + personal) with read state (`covered_units=25`, ranges `[[0,5],[10,30]]`, frontier 5, furthest 30, mask) + both device positions + deleted original/conflict copy + collection/reading/session/daily stats; ETag and 304; catalog changes; epoch mismatch 409 without seq advance then re-push; invalid range/unknown asset rejected not clamped; malformed 400 / unknown field 422 / wrong CT 415 / body-device mismatch 403 / no auth 401 / 501 ops 413; device revocation 401; real process restart preserving token, seq, epoch, snapshot ETag/personal state, dedupe and next-seq push; server log contains no password/tokens/notes.
+Setup/login/pairing of two devices; real upload of `mini.epub` (chunked, analyzed 704 code points, author PATCH, approve new work+asset); 8-op device-1 batch (position, evidence, unread mask, annotation, collection+item, reading state, session); duplicate replay returns same seqs; same op_id with different body → `op_id_conflict`; device-2 evidence; annotation create/delete then concurrent patch → conflict copy stored at its own seq and returned in `conflict_copies`; 6-page pull pagination contiguity; empty pull; beyond-seq 410 `cursor_expired`; `types` filter; snapshot envelope (catalog works + assets + personal) with read state (`covered_units=25`, ranges `[[0,5],[10,30]]`, frontier 5, furthest 30, mask) + both device positions + deleted original/conflict copy + collection/reading/session/daily stats; ETag and 304; catalog changes; epoch mismatch 409 without seq advance then re-push; invalid range/unknown asset rejected not clamped; malformed 400 / unknown field 422 / wrong CT 415 / body-device mismatch 403 / no auth 401 / 501 ops 413; device revocation 401; real process restart preserving token, seq, epoch, snapshot ETag/personal state, dedupe and next-seq push; server log contains no password/tokens/notes.
 
 ## Still open / not claimed
 
 - **Android production app** is now wired to real pairing/auth/catalog/sync status, but still lacks: Android TLS/platform bridge (plain HTTP only, cleartext enabled for dev), Keystore-encrypted token storage (currently plaintext app-private file), soft-keyboard IME, reader UI/asset download, sync-ops/annotations, pairing QR scanner, physical-device checks.
-- **Assets/ingest** (EPUB/PDF upload/import, editions/copies/assets APIs, blobs) are not implemented; sync validates against `assets` rows, so the sync test seeds one directly. Catalog books can be added but have no assets/readable files yet.
+- **Assets/ingest:** upload/analyze/approve now creates work/edition/copy/asset rows and blobs (see [M3-ingest.md](M3-ingest.md)); remaining gaps are synchronous analysis (no job queue), 32 MiB/512 KiB chunk limits, basic OPF/PDF metadata only, no cover/content extraction or auto-approve rules, and Android does not consume asset files yet.
 - **Compaction** is metadata-only in `sync-store`; raw log is fully retained (`min_retained_seq` stays 1 unless DB metadata is updated); no archive tables/snapshot state_json materialization/gzip.
 - **Replay cost:** server calls `load_server_catalog` per sync request (O(N) ops); no per-user cache yet. `server_hlc` time aligned to wall clock on each load.
 - **Snapshot/catalog shapes:** snapshot `catalog.works` uses the current WorkView summary (not full WorkDetail); `catalog_log` records work creation only; catalog/genres revisions are minimal.
