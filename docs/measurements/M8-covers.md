@@ -30,8 +30,7 @@ REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 REDSPINE_SKIP_ANDROID=1 bash scripts/ver
 - Web: `packages/web/web/{host.js,window.js,admin.css}`, `packages/web/src/web.blood`, `packages/web/RESULTS.md`.
 - Wasm 1,383,938 B SHA-256 `c3a28c90182d98a0755accfa0c75b501e36dc0899be4223c88531fb01697e923`.
 
-## Limits
+## Limits at M8 (partly superseded by M9)
 
-- First successful provider cover is kept; no replace/remove, user upload, embedded EPUB/PDF extraction, resizing or size variants.
-- Only OpenLibrary/fixture cover URLs; no background retry/backoff job for cover fetches.
-- Android cover display not wired yet.
+- First successful provider cover was kept at M8 time; replace/remove, embedded EPUB/PDF extraction and bounded retry jobs are covered in [M9-cover-management.md](M9-cover-management.md).
+- Still open: user-uploaded cover files, resizing/size variants, Android cover display.

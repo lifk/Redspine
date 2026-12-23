@@ -283,6 +283,17 @@ def cover_images(m):
     return json.loads(raw) if raw else []
 
 
+def wait_no_cover_image(m, desc, timeout=10.0):
+    deadline = time.time() + timeout
+    last = []
+    while time.time() < deadline:
+        last = cover_images(m)
+        if len(last) == 0:
+            return last
+        time.sleep(0.2)
+    raise AssertionError(f"timeout waiting for {desc}; covers={last}")
+
+
 def wait_cover_image(m, desc, timeout=15.0):
     deadline = time.time() + timeout
     last = []
@@ -539,6 +550,24 @@ def main():
             assert "Dune" in st["screenText"], st["screenText"]
             assert any(c.startswith("button:Accept claim") for c in st["controls"]), st["controls"]
             m.shot(str(EVIDENCE / "real-metadata-sources.png"))
+            # Interactive cover management on work detail: remove -> replace from URL -> provider fetch.
+            bring_control(m, "Remove cover", direction=-1)
+            wait_cover_image(m, "work detail cover preview")
+            click_label(m, "Remove cover", direction=-1)
+            st = wait_text(m, "Cover removed", direction=-1, timeout=20.0)
+            wait_no_cover_image(m, "cover removed from work detail")
+            type_label(m, "Cover URL", "fixture://dune-cover", direction=-1)
+            click_label(m, "Replace cover", direction=-1)
+            wait_text(m, "Cover updated", direction=-1, timeout=20.0)
+            covers_wd = wait_cover_image(m, "work detail cover after URL replace")
+            m.shot(str(EVIDENCE / "real-work-cover-replaced.png"))
+            click_label(m, "Remove cover", direction=-1)
+            wait_text(m, "Cover removed", direction=-1, timeout=20.0)
+            wait_no_cover_image(m, "cover removed again before provider fetch")
+            click_label(m, "Fetch cover from providers", direction=-1)
+            wait_text(m, "Cover updated", direction=-1, timeout=20.0)
+            wait_cover_image(m, "work detail cover after provider fetch")
+            log.append(f"work detail cover management: remove cleared preview, URL replace and provider fetch restored cover ({covers_wd[-1]['src']!r})")
             click_label(m, "Jobs", direction=-1)
             st = ws.wait_for(m, lambda s: "Background jobs" in s["screenText"]
                              and "metadata.enrich" in s["screenText"]
@@ -657,8 +686,8 @@ def main():
                     and "Loading catalog" not in s["screenText"], "catalog before delete", timeout=25.0)
         click_label(m, "Details: Piranesi", direction=1)
         st = ws.wait_for(m, lambda s: "Work details" in s["screenText"]
-                         and "Piranesi" in s["screenText"]
-                         and ws.control(s, "button:Delete book"), "Piranesi work detail", timeout=25.0)
+                         and "Piranesi" in s["screenText"], "Piranesi work detail", timeout=25.0)
+        wait_control(m, "Delete book", direction=1, timeout=20.0)
         exec_js(m, """window.__redspineFetchLog = [];
 const orig = window.fetch.bind(window);
 window.fetch = async function(input, init) {
@@ -671,18 +700,18 @@ window.fetch = async function(input, init) {
 };
 return 'installed';""")
         click_label(m, "Delete book", direction=1)
-        st = ws.wait_for(m, lambda s: ws.control(s, "button:Confirm delete")
-                         and ws.control(s, "button:Cancel delete")
-                         and "Delete this book and its editions, copies and assets?" in s["screenText"]
-                         and "Work details" in s["screenText"], "delete confirm state", timeout=15.0)
+        wait_control(m, "Confirm delete", direction=1, timeout=15.0)
+        wait_control(m, "Cancel delete", direction=1, timeout=15.0)
+        st = wait_text(m, "Delete this book and its editions, copies and assets?", direction=1, timeout=15.0)
         pre = json.loads(exec_js(m, "return JSON.stringify(window.__redspineFetchLog || [])"))
         assert not any(e["method"] == "DELETE" for e in pre), pre
         m.shot(str(EVIDENCE / "real-work-delete-confirm.png"))
         click_label(m, "Cancel delete", direction=1)
-        ws.wait_for(m, lambda s: ws.control(s, "button:Delete book")
-                    and not ws.control(s, "button:Confirm delete"), "delete cancelled", timeout=10.0)
+        wait_control(m, "Delete book", direction=1, timeout=10.0)
+        st = m.state()
+        assert ws.control(st, "button:Confirm delete") is None, st["controls"]
         click_label(m, "Delete book", direction=1)
-        ws.wait_for(m, lambda s: ws.control(s, "button:Confirm delete"), "delete re-armed", timeout=10.0)
+        wait_control(m, "Confirm delete", direction=1, timeout=10.0)
         click_label(m, "Confirm delete", direction=1)
         st = ws.wait_for(m, lambda s: "Book deleted" in s["screenText"]
                          and "Piranesi" not in s["screenText"]

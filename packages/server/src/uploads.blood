@@ -181,6 +181,8 @@ struct StagedRow {
     edition_id: str,
     copy_id: str,
     asset_id: str,
+    cover_sha256: str,
+    cover_media_type: str,
     created_at: i64,
     updated_at: i64,
 }
@@ -205,11 +207,18 @@ struct AssetFileRow {
     state: str,
 }
 
+@derive(std.Json)
+struct CoverAnalysis {
+    cover_sha256: str,
+    cover_media_type: str,
+}
+
 struct AnalyzeOutcome {
     ok: bool,
     error_code: str,
     detail: str,
     proposal: ImportProposal,
+    cover: Option<ExtractedCover>,
 }
 
 enum WriteAuthOutcome {
@@ -370,7 +379,7 @@ fn load_upload(id: str, user_id: str) -> Option<UploadRow> needs { sql.Db } {
 fn load_staged(id: str, user_id: str) -> Option<StagedRow> needs { sql.Db } {
     try {
         sql.query_opt<StagedRow>(
-            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, created_at AS created_at, updated_at AS updated_at FROM staged_import WHERE id = ? AND user_id = ? LIMIT 1",
+            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, COALESCE(json_extract(analysis_json, '$.cover_sha256'), '') AS cover_sha256, COALESCE(json_extract(analysis_json, '$.cover_media_type'), '') AS cover_media_type, created_at AS created_at, updated_at AS updated_at FROM staged_import WHERE id = ? AND user_id = ? LIMIT 1",
             [sql.text(id), sql.text(user_id)],
         )?
     } catch {
@@ -423,7 +432,7 @@ fn default_proposal() -> ImportProposal {
 }
 
 fn failed_analysis(code: str, detail: str) -> AnalyzeOutcome {
-    AnalyzeOutcome { ok: false, error_code: code.clone(), detail: detail.clone(), proposal: default_proposal() }
+    AnalyzeOutcome { ok: false, error_code: code.clone(), detail: detail.clone(), proposal: default_proposal(), cover: Option.None }
 }
 
 fn starts_with_bytes(data: [u8], prefix: [u8]) -> bool {
@@ -528,10 +537,12 @@ fn analyze_epub(data: [u8], filename: str) -> AnalyzeOutcome {
     let meta = epub_meta_from_zip(data, stem.clone())
     let (title, authors, language, publisher, identifiers) = meta
     let final_title: str = if title.trim().len() > 0u64 { title } else { stem }
+    let embedded_cover: Option<ExtractedCover> = extract_embedded_cover(data, "epub".clone())
     AnalyzeOutcome {
         ok: true,
         error_code: "".clone(),
         detail: "".clone(),
+        cover: embedded_cover,
         proposal: ImportProposal {
             title: final_title,
             authors: authors,
@@ -566,10 +577,9 @@ fn analyze_pdf(data: [u8], filename: str) -> AnalyzeOutcome {
         },
     }
     let pages = try {
-        let _summary = pdf.check_doc(data, mut doc)?
         let quick = pdf.quick_page_count(data, mut doc)?
         let _ = quick
-        pdf.collect_pages(data, mut doc)?
+        pdf.collect_pages_strict(data, mut doc)?
     } catch {
         e => {
             let code: str = match e {
@@ -585,10 +595,12 @@ fn analyze_pdf(data: [u8], filename: str) -> AnalyzeOutcome {
     if page_count == 0u64 {
         return failed_analysis("pdf_unreadable", "PDF has no pages")
     }
+    let embedded_cover: Option<ExtractedCover> = extract_embedded_cover(data, "pdf".clone())
     AnalyzeOutcome {
         ok: true,
         error_code: "".clone(),
         detail: "".clone(),
+        cover: embedded_cover,
         proposal: ImportProposal {
             title: stem,
             authors: Vec.new<str>(),
@@ -916,12 +928,27 @@ pub fn handle_upload_complete(req: http.Request) -> http.Response needs { sql.Db
     let state: str = if duplicate is .Some(_) { "duplicate".clone() } else { "".clone() }
     let error_code: Option<str> = Option.None
     let proposal: ImportProposal = default_proposal()
+    let cover_sha: str = "".clone()
+    let cover_media_type: str = "".clone()
+    let analysis_json: str = "{}".clone()
     if duplicate is .None {
         let outcome: AnalyzeOutcome = analyze_upload(data.view_of(), up.filename.clone())
         if outcome.ok {
             if !write_blob(sha.clone(), data.view_of()) { return error_500() }
             state = "needs_review".clone()
             proposal = outcome.proposal
+            let cover_maybe: Option<ExtractedCover> = outcome.cover
+            if cover_maybe is .Some(c) {
+                let mt: str = cover_magic_media_type(c.bytes.view_of())
+                if mt.len > 0u64 && c.bytes.len() > 0u64 && c.bytes.len() <= COVER_MAX_BYTES {
+                    let csha: str = std.enc.hex_32(std.crypto.sha256(c.bytes.view_of()))
+                    if cover_write_blob(csha.clone(), c.bytes.view_of()) {
+                        cover_sha = csha
+                        cover_media_type = mt
+                        analysis_json = std.json.encode(CoverAnalysis { cover_sha256: cover_sha.clone(), cover_media_type: cover_media_type.clone() })
+                    }
+                }
+            }
         } else {
             state = "failed".clone()
             error_code = Option.Some(outcome.error_code.clone())
@@ -930,7 +957,6 @@ pub fn handle_upload_complete(req: http.Request) -> http.Response needs { sql.Db
     let title: str = proposal.title.clone()
     let authors_json: str = std.json.encode(proposal.authors.clone())
     let proposed_json: str = if state == "needs_review" { std.json.encode(proposal.clone()) } else { "{}".clone() }
-    let analysis_json: str = "{}".clone()
     let dup_val: sql.Val = match duplicate.clone() { .Some(a) => sql.text(a.id), .None => sql.null() }
     let err_val: sql.Val = match error_code.clone() { .Some(e) => sql.text(e), .None => sql.null() }
     let inserted: bool = try {
@@ -991,7 +1017,7 @@ pub fn handle_imports_list(req: http.Request) -> http.Response needs { sql.Db, s
     }
     let rows: Vec<StagedRow> = if state.len > 0u64 {
         match (try sql.query_as<StagedRow>(
-            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, created_at AS created_at, updated_at AS updated_at FROM staged_import WHERE user_id = ? AND state = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, COALESCE(json_extract(analysis_json, '$.cover_sha256'), '') AS cover_sha256, COALESCE(json_extract(analysis_json, '$.cover_media_type'), '') AS cover_media_type, created_at AS created_at, updated_at AS updated_at FROM staged_import WHERE user_id = ? AND state = ? ORDER BY created_at DESC, id DESC LIMIT ?",
             [sql.text(user.id.clone()), sql.text(state.clone()), sql.int(limit.to_i64())],
         )) {
             .Ok(v) => v,
@@ -999,7 +1025,7 @@ pub fn handle_imports_list(req: http.Request) -> http.Response needs { sql.Db, s
         }
     } else {
         match (try sql.query_as<StagedRow>(
-            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, created_at AS created_at, updated_at AS updated_at FROM staged_import WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+            "SELECT id AS id, user_id AS user_id, COALESCE(upload_id, '') AS upload_id, blob_sha256 AS blob_sha256, byte_size AS byte_size, filename AS filename, media_type AS media_type, sniffed_format AS sniffed_format, state AS state, COALESCE(error_code, '') AS error_code, title AS title, authors_json AS authors_json, proposed_json AS proposed_json, analysis_json AS analysis_json, COALESCE(duplicate_asset_id, '') AS duplicate_asset_id, COALESCE(work_id, '') AS work_id, COALESCE(edition_id, '') AS edition_id, COALESCE(copy_id, '') AS copy_id, COALESCE(asset_id, '') AS asset_id, COALESCE(json_extract(analysis_json, '$.cover_sha256'), '') AS cover_sha256, COALESCE(json_extract(analysis_json, '$.cover_media_type'), '') AS cover_media_type, created_at AS created_at, updated_at AS updated_at FROM staged_import WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
             [sql.text(user.id.clone()), sql.int(limit.to_i64())],
         )) {
             .Ok(v) => v,
@@ -1101,7 +1127,7 @@ pub fn handle_import_patch(req: http.Request) -> http.Response needs { sql.Db, s
 }
 
 /// POST /api/v1/imports/{id}/approve — atomically create/attach work, edition, digital copy and asset.
-pub fn handle_import_approve(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+pub fn handle_import_approve(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv } {
     let user: UserView = match require_write_auth(req) {
         .Allowed(u) => u,
         .Denied(r) => return r,
@@ -1245,6 +1271,10 @@ pub fn handle_import_approve(req: http.Request) -> http.Response needs { sql.Db,
     if !tx_ok { return error_500() }
     if mode == "new" {
         metadata_record_initial_claims(work_id.clone(), new_title.clone(), Option.None, Option.None, new_authors.clone(), "import".clone(), now)
+    }
+    if row.cover_sha256.len > 0u64 {
+        let stored: Option<str> = cover_store_from_blob(work_id.clone(), row.cover_sha256.clone(), "embedded".clone(), row.filename.clone(), now, false)
+        let _ = stored
     }
     let body: ApproveResponse = ApproveResponse { work_id: work_id, edition_id: edition_id, copy_id: copy_id, asset_id: asset_id }
     http.Response.json(200u16, body)

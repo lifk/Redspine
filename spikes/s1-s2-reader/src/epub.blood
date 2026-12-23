@@ -258,3 +258,110 @@ pub fn locate_global(book: EpubBook, offset: u64) -> (u64, u64) {
     let s = book.spine[last]
     (last, s.weight)
 }
+
+pub struct CoverImage {
+    pub bytes: Vec<u8>,
+    pub media_type: str,
+}
+
+priv fn cover_media_from_path(path: str, manifest_media: str) -> str {
+    let mt: str = std.text.lower(manifest_media.trim().clone())
+    if std.text.starts_with(mt.clone(), "image/") { return mt }
+    let lp: str = std.text.lower(path)
+    if std.text.ends_with(lp.clone(), ".png") { return "image/png".clone() }
+    if std.text.ends_with(lp.clone(), ".webp") { return "image/webp".clone() }
+    if std.text.ends_with(lp.clone(), ".jpg") || std.text.ends_with(lp.clone(), ".jpeg") { return "image/jpeg".clone() }
+    "".clone()
+}
+
+/// Best-effort embedded cover extraction: EPUB3 manifest properties="cover-image",
+/// EPUB2 <meta name="cover" content="id">, manifest id/href containing "cover" with an
+/// image media type, or guide <reference type="cover">. Returns None on any failure.
+pub fn extract_cover(data: [u8]) -> Option<CoverImage> {
+    let archive = try { zip.Archive.from_bytes(data)? } catch { _ => return .None }
+    let container_bytes = try { entry_bytes(archive, "META-INF/container.xml")? } catch { _ => return .None }
+    let cdom = try { spike_reader.dom.parse(container_bytes.view_of())? } catch { _ => return .None }
+    let rootfile_id: Option<u64> = cdom.find("rootfile")
+    let opf_path: str = match rootfile_id {
+        .Some(id) => cdom.nodes[id].attr("full-path") ?? "",
+        .None => return .None,
+    }
+    if opf_path.is_empty() { return .None }
+    let opf_bytes = try { entry_bytes(archive, opf_path.clone())? } catch { _ => return .None }
+    let opf = try { spike_reader.dom.parse(opf_bytes.view_of())? } catch { _ => return .None }
+    let opf_dir: str = path_dir(opf_path)
+    let ids: Vec<str> = []
+    let paths: Vec<str> = []
+    let mts: Vec<str> = []
+    let props: Vec<str> = []
+    for iid in opf.elements("item") {
+        let inode = opf.nodes[iid]
+        let id: str = inode.attr("id") ?? ""
+        let href: str = inode.attr("href") ?? ""
+        let media_type: str = inode.attr("media-type") ?? ""
+        let properties: str = inode.attr("properties") ?? ""
+        if id.is_empty() || href.is_empty() { continue }
+        ids.push(id)
+        paths.push(join_path(opf_dir.clone(), href))
+        mts.push(media_type)
+        props.push(properties)
+    }
+    let cover_path: Option<str> = .None
+    let cover_media: Option<str> = .None
+    for i in 0..ids.len() {
+        if std.text.contains(props[i].clone(), "cover-image") {
+            cover_path = .Some(paths[i].clone())
+            cover_media = .Some(mts[i].clone())
+            break
+        }
+    }
+    if cover_path is .None {
+        for mid in opf.elements("meta") {
+            let mnode = opf.nodes[mid]
+            if mnode.attr("name") is .Some(name) {
+                if std.text.lower(name.trim().clone()) == "cover" {
+                    if mnode.attr("content") is .Some(content) {
+                        for i in 0..ids.len() {
+                            if ids[i] == content {
+                                cover_path = .Some(paths[i].clone())
+                                cover_media = .Some(mts[i].clone())
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if cover_path is .Some(_) { break }
+        }
+    }
+    if cover_path is .None {
+        for i in 0..ids.len() {
+            let mt: str = std.text.lower(mts[i].trim().clone())
+            if std.text.starts_with(mt.clone(), "image/")
+                && (std.text.contains(std.text.lower(ids[i].clone()), "cover")
+                    || std.text.contains(std.text.lower(paths[i].clone()), "cover")) {
+                cover_path = .Some(paths[i].clone())
+                cover_media = .Some(mts[i].clone())
+                break
+            }
+        }
+    }
+    if cover_path is .None {
+        for rid in opf.elements("reference") {
+            let rnode = opf.nodes[rid]
+            if rnode.attr("type") is .Some(t) {
+                if std.text.lower(t.trim().clone()) == "cover" {
+                    if rnode.attr("href") is .Some(href) {
+                        cover_path = .Some(join_path(opf_dir.clone(), href))
+                        cover_media = .Some("".clone())
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let path: str = match cover_path { .Some(p) => p, .None => return .None }
+    let bytes = try { entry_bytes(archive, path.clone())? } catch { _ => return .None }
+    let media_type: str = cover_media_from_path(path, match cover_media { .Some(v) => v, .None => "".clone() })
+    Option.Some(CoverImage { bytes, media_type })
+}

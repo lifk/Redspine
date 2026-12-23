@@ -2,6 +2,7 @@
 namespace redspine_server
 
 pub const JOB_KIND_METADATA_ENRICH: str = "metadata.enrich"
+pub const JOB_KIND_COVER_FETCH: str = "cover.fetch"
 pub const JOB_LEASE_MS: i64 = 60_000i64
 
 @derive(sql.Row)
@@ -243,6 +244,36 @@ fn job_reclaim_expired(now_ms: i64) needs { sql.Db } {
 }
 
 fn job_execute(row: JobRow, now_ms: i64) -> JobView needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
+    if row.kind == JOB_KIND_COVER_FETCH {
+        let payload: CoverFetchPayload = try {
+            std.json.decode<CoverFetchPayload>(row.payload_json.clone())?
+        } catch {
+            _ => {
+                job_finish(row.id.clone(), "failed".clone(), "{}".clone(), "invalid cover.fetch payload".clone(), 0u64, now_ms)
+                return match job_get(row.id) { .Some(v) => v, .None => job_view(row) }
+            }
+        }
+        match cover_fetch_and_store(payload.work_id.clone(), payload.url.clone(), now_ms, false) {
+            .Stored(image_id) => {
+                let result_json: str = std.json.encode(CoverJobResult { outcome: "stored".clone(), cover_image_id: image_id })
+                job_finish(row.id.clone(), "succeeded".clone(), result_json, "".clone(), 100u64, now_ms)
+            }
+            .Already => {
+                let result_json: str = std.json.encode(CoverJobResult { outcome: "already".clone(), cover_image_id: "".clone() })
+                job_finish(row.id.clone(), "succeeded".clone(), result_json, "".clone(), 100u64, now_ms)
+            }
+            .Retryable => {
+                job_fail_or_retry(row.clone(), "{}".clone(), "cover fetch transient failure".clone(), now_ms)
+            }
+            .Invalid => {
+                job_finish(row.id.clone(), "failed".clone(), "{}".clone(), "cover URL invalid or work missing".clone(), 0u64, now_ms)
+            }
+            .NoUrl => {
+                job_finish(row.id.clone(), "failed".clone(), "{}".clone(), "cover URL missing".clone(), 0u64, now_ms)
+            }
+        }
+        return match job_get(row.id) { .Some(v) => v, .None => job_view(row) }
+    }
     if row.kind != JOB_KIND_METADATA_ENRICH {
         job_finish(row.id.clone(), "failed".clone(), "{}".clone(), "unknown job kind".clone(), 0u64, now_ms)
         return match job_get(row.id) { .Some(v) => v, .None => job_view(row) }

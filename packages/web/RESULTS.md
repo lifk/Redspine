@@ -671,3 +671,11 @@ sources and evidence changed.
 - **Real browser smoke:** offline fixture re-enrich stores the cover; smoke waits for loaded cover images on Library and Dashboard, logs URL/natural 180×260 image, and saves `evidence/real-library-cover.png` and `evidence/real-dashboard.png`; `WEB REAL SMOKE OK`.
 - **Artifact:** `web/surface.wasm` **1,383,938 B**, SHA-256 `c3a28c90182d98a0755accfa0c75b501e36dc0899be4223c88531fb01697e923`. Offline gate **PASS=17 FAIL=0**.
 - **Limits:** DOM image layer is Web-host specific (Android cover display not wired yet); no cover size variants, lazy placeholder shimmer, broken-image fallback text, user upload/remove/replace, or cover editing UI in work detail.
+
+## Extension — interactive cover management on work detail (2026-12-23)
+
+- **Cover panel:** work detail now shows the current cover preview (external slot 64 via the DOM cover layer), a Cover URL input, and **Replace cover**, **Fetch cover from providers**, **Remove cover** actions with busy/error/success states. Replace posts an allowlisted URL, provider fetch uses the work title/author lookup, remove deletes the selection; responses update the WorkDetail immediately.
+- **Model/tests:** `Await.WorkCoverReplace/WorkCoverRemove`, `work_cover_path/cover_url_body/cover_provider_body`, `replace_work_cover_from_url/fetch_work_cover_from_provider/remove_work_cover`, response/error/401 handlers and resets; VM tests **31/31** (new cover management test).
+- **Real browser smoke:** after fixture provider enrich the smoke removes the work cover (preview disappears), replaces it from `fixture://dune-cover` (preview returns, screenshot `evidence/real-work-cover-replaced.png`), removes again, fetches from providers, and verifies the cover returns before Library/Dashboard cover checks; `WEB REAL SMOKE OK`.
+- **Artifact:** `web/surface.wasm` **1,396,037 B**, SHA-256 `9c928ca854748011c6dd07dee691d512f64391283cf97a0b0b9de56e5af09ec6`.
+- **Limits:** cover URL must be allowlisted (or fixture mode); no local file picker binary upload, cropping/resize variants, or undo history; cover panel sits below reading progress on work detail so it is scrolled into view.

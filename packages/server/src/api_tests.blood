@@ -34,6 +34,18 @@ priv fn work_body(title: str, authors: Vec<str>) -> WorkCreate {
     WorkCreate { title: title.clone(), authors: authors.clone(), subtitle: Option.None, description: Option.None }
 }
 
+priv fn job_or_default(move o: Option<JobView>) -> JobView {
+    match o {
+        .Some(j) => j,
+        .None => JobView {
+            id: "".clone(), kind: "".clone(), state: "".clone(), payload_json: "".clone(), result_json: "".clone(),
+            error: "".clone(), attempts: 0u64, max_attempts: 0u64, dedupe_key: "".clone(), priority: 0i64,
+            progress: 0u64, run_after: 0i64, lease_until: 0i64, cancel_requested: false, created_at: 0i64,
+            updated_at: 0i64, started_at: 0i64, finished_at: 0i64,
+        }
+    }
+}
+
 test "HTTP flow: setup, login/me, cookie/CSRF, works FTS5, errors and logout" {
     provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
         let applied: u64 = prepare_database()?
@@ -499,8 +511,8 @@ test "metadata cache, claims, locks, enrichment and durable job queue" {
             let works_page: CatalogPage = works_res.json<CatalogPage>()?
             assert works_page.items[0].cover_image_id == cover_id
             assert works_page.items[0].cover_url == detail.cover_url
-            let blocked_cover: Option<str> = cover_store_from_url(work_id.clone(), "https://evil.example/cover.jpg".clone(), now_ms())
-            assert blocked_cover is .None
+            let blocked_cover: CoverFetchOutcome = cover_fetch_and_store(work_id.clone(), "https://evil.example/cover.jpg".clone(), now_ms(), true)
+            assert blocked_cover is .Invalid
 
             let accept_missing: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/accept").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"field\":\"title\",\"source_kind\":\"provider\",\"source_name\":\"nope\"}"))
             assert accept_missing.status == 404u16
@@ -557,6 +569,101 @@ test "metadata cache, claims, locks, enrichment and durable job queue" {
             assert ran.jobs[0].state == "succeeded"
             let get_job_missing: http.TestRes = srv.call(http.TestReq.post("/api/v1/jobs/019b0000-0000-7000-8000-000000000000/cancel").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
             assert get_job_missing.status == 404u16
+        }
+    }
+}
+
+test "cover management replace/delete and cover.fetch retry backoff" {
+    let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("REDSPINE_METADATA_FIXTURE", "1")])?
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Fixed(env_map), SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 10u64
+        provide { ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let _ = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            let created: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Cover Target".clone(),
+                authors: ["Fixture Author".clone()],
+                subtitle: Option.None,
+                description: Option.None,
+            }))
+            assert created.status == 201u16
+            let work_id: str = created.json<WorkView>()?.id.clone()
+            let control: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Retry Target".clone(),
+                authors: ["Fixture Author".clone()],
+                subtitle: Option.None,
+                description: Option.None,
+            }))
+            assert control.status == 201u16
+            let control_id: str = control.json<WorkView>()?.id.clone()
+
+            let initial: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}").header("Cookie", cookie.clone()))
+            assert initial.status == 200u16
+            let d0: WorkDetail = initial.json<WorkDetail>()?
+            assert d0.cover_image_id == "" && d0.cover_url == ""
+
+            let provider: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/cover").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"from_provider\":true}"))
+            assert provider.status == 200u16
+            let d1: WorkDetail = provider.json<WorkDetail>()?
+            assert d1.cover_image_id.len() == 36u64
+            assert d1.cover_url == "/api/v1/images/${d1.cover_image_id}/cover"
+            let img1: http.TestRes = srv.call(http.TestReq.get(d1.cover_url.clone()).header("Cookie", cookie.clone()))
+            assert img1.status == 200u16 && header_clone(img1, "Content-Type") == "image/png" && img1.body.len() == 886u64
+
+            let removed: http.TestRes = srv.call(http.TestReq.delete("/api/v1/works/${work_id}/cover").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert removed.status == 200u16
+            let d2: WorkDetail = removed.json<WorkDetail>()?
+            assert d2.cover_image_id == "" && d2.cover_url == ""
+            assert d2.revision > d1.revision
+
+            let replaced: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/cover").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"url\":\"fixture://dune-cover\"}"))
+            assert replaced.status == 200u16
+            let d3: WorkDetail = replaced.json<WorkDetail>()?
+            assert d3.cover_image_id.len() == 36u64 && d3.cover_url.len() > 10u64
+
+            let bad_url: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/cover").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"url\":\"https://evil.example/cover.jpg\"}"))
+            assert bad_url.status == 422u16
+            assert bad_url.json<Problem>()?.code == "cover_invalid_url"
+            let no_csrf: http.TestRes = srv.call(http.TestReq.delete("/api/v1/works/${work_id}/cover").header("Cookie", cookie.clone()))
+            assert no_csrf.status == 403u16
+            let missing_work: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}/metadata").header("Cookie", cookie.clone()))
+            assert missing_work.status == 200u16
+
+            let now: i64 = now_ms()
+            let job_opt: Option<JobView> = cover_schedule_fetch(control_id.clone(), FIXTURE_RETRY_URL.clone(), now)
+            let job: JobView = match job_opt { .Some(j) => j, .None => { assert false; return } }
+            assert job.kind == "cover.fetch" && job.state == "queued" && job.max_attempts == 3u64
+            let attempted1: JobView = job_or_default(job_run_id(job.id.clone(), now))
+            assert attempted1.state == "waiting_retry" && attempted1.attempts == 1u64
+            assert attempted1.error.contains("cover fetch transient failure")
+            assert attempted1.run_after > now
+            let too_early: JobView = job_or_default(job_run_id(job.id.clone(), now + 1i64))
+            assert too_early.state == "waiting_retry" && too_early.attempts == 1u64
+            let first_retry: Vec<JobView> = job_run_all(10u64, attempted1.run_after)
+            assert first_retry.len() == 1u64 && first_retry[0].state == "waiting_retry" && first_retry[0].attempts == 2u64
+            let second_retry: Vec<JobView> = job_run_all(10u64, first_retry[0].run_after)
+            assert second_retry.len() == 1u64 && second_retry[0].state == "failed" && second_retry[0].attempts == 3u64
+            let after_final: JobView = job_or_default(job_get(job.id.clone()))
+            assert after_final.state == "failed" && after_final.attempts == 3u64
+            let no_more: Vec<JobView> = job_run_all(10u64, second_retry[0].run_after + 60_000i64)
+            assert no_more.len() == 0u64
+
+            let job2_opt: Option<JobView> = cover_schedule_fetch(control_id.clone(), FIXTURE_COVER_URL.clone(), now)
+            let job2: JobView = match job2_opt { .Some(j) => j, .None => { assert false; return } }
+            let done: JobView = job_or_default(job_run_id(job2.id.clone(), now))
+            assert done.state == "succeeded" && done.attempts == 1u64
+            let cover_result: CoverJobResult = std.json.decode<CoverJobResult>(done.result_json.clone())?
+            assert cover_result.outcome == "stored" && cover_result.cover_image_id.len() == 36u64
+            let ctrl: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${control_id}").header("Cookie", cookie.clone()))
+            let dctrl: WorkDetail = ctrl.json<WorkDetail>()?
+            assert dctrl.cover_image_id == cover_result.cover_image_id
+            let ctrl_img: http.TestRes = srv.call(http.TestReq.get(dctrl.cover_url.clone()).header("Cookie", cookie.clone()))
+            assert ctrl_img.status == 200u16 && ctrl_img.body.len() == 886u64
         }
     }
 }

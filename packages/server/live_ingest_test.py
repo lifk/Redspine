@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Live ingest pipeline test: resumable upload -> analysis (EPUB/PDF) -> staged import -> approve -> asset -> sync."""
-import argparse, hashlib, http.client, io, json, os, shutil, subprocess, sys, tempfile, time, zipfile
+import argparse, base64, hashlib, http.client, io, json, os, shutil, subprocess, sys, tempfile, time, zipfile
 import tempfile
 
 def req(port, method, path, body=None, headers=None, timeout=20):
@@ -37,6 +37,55 @@ def build_epub(title="Second Book", author="Second Author"):
         z.writestr("OEBPS/content.opf", f'<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:uuid:22222222-2222-2222-2222-222222222222</dc:identifier><dc:title>{title}</dc:title><dc:creator>{author}</dc:creator><dc:language>en</dc:language></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>')
         z.writestr("OEBPS/ch1.xhtml", f'<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>{title}</title></head><body><h1>{title}</h1><p>Hello from the second uploaded book.</p></body></html>')
     return buf.getvalue()
+
+COVER_PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAALQAAAEECAIAAAAOEomkAAADPUlEQVR42u3dMU7CcBjG4c+mB2DzDO4mHsWFgxAPYDwIi97ExBnO4OYRHEgaUypQUon0fZ5JTXFof/mA9l+42bwtC4a0VbVebe0IepYvd233k91BZzcv2t7v0E2KdvCvhM+MgTjMDzOj/4L08BYEzoxf4zA/zIxDcZgf4TPjSBzmR/LM2GnsHcSBOBAH4kAciANxUPNZ7HOij6/PwxvcL27tUJMDcSAOEAfiQByIA3EgDsSBOBAH4gBxIA7EgTgQB+JAHIgDcSAOEAfiQByIA3EgDsSBOBAH4kAcIA7EgTgQB+JAHIgDcSAOxAHiQByIA3EgDsSBOKiQ73ib1tP7q73/d54fHk0OPK0gDsSBOBAH4kAcIA7EgTgQB+JAHIiDsp6j/uWihPm52FIYkwNxIA7EgTgQB+JAHIgDcVBOn1fyeWJMDsSBOBAH4kAciANxIA7EAeJAHIgDcSAOynoOtzqaHIgDcSAOEAfiQByIA3EgDsSBOBAH4kAcIA7EgTgQB+JAHIiDcmvCdVu+3J2y2Xq1NTlAHIgDcSAOxIE4EAfiQByIA8SBOBAH4qjLXq8ftWVZz5GTRe8haQs7GmVc5rHimHMZgX00ytBHehy9I7pebU9/AbG/cUgfTWYZZ/yTwD4aZegjNI4JywjsI+gF6VRnKXLOdjTennjzUjlnSH87WmcfxaMP7DaY2VBx4Q1xIA7EgTgQB+JAHIgDcSAOEAeVfOGtu/p1dDHH2R81OfkyEZPjWhdwVOryDqvPywKO0DgmX9UX8oSSMjkm7COqjJSnlUn6SCsj6Ebq9Wr78+iO6mN/45A1xlafe3sijr+5b0Uc+gj94pXED2/ZHeNRLzsyv48n99rKqLvsy4U3EAfiQByIA3EgDsSBOBAH4gBxIA7EQVnPUe5HMjkQB+JAHIgDcSAOEAfiQByIA3EgDsSBOBAH4gBxUNe7TDDnI6TrH69ZNDkQB+JAHIgDceCtrHvRTA7EgTgQB4gDcSAOxIE4EAfiQByIA3FAnXHJ/n5xa3+ZHCAOxIE4EAfiQByIg5rXSbDAz0HgpDjcVkRrZjAiDjOD4TjMDIbjMDMYjsPMYDgOM4N9N5u3pb3AoG8dCbZNvACetgAAAABJRU5ErkJggg==")
+COVER_JPEG = base64.b64decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA4KCw0LCQ4NDA0QDw4RFiQXFhQUFiwgIRokNC43NjMuMjI6QVNGOj1OPjIySGJJTlZYXV5dOEVmbWVabFNbXVn/2wBDAQ8QEBYTFioXFypZOzI7WVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVn/wAARCABUADwDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDDoopa9I80SlopaChKWiikMKWiigY2ilopmQUUUtIoKKKWgYUUUtIYyloopmQUtFFIoKWiigYUUtFIY2iilpmQlLRS0FCUtFFIYUtFFBQ2ilooMQoopaCgopaKQwoopaChlLRRTMgooopDFooooKFooooGf//Z")
+
+def build_epub_with_cover(title="Cover Book", author="Cover Author", cover=None):
+    cover = cover if cover is not None else COVER_PNG
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        zi = zipfile.ZipInfo("mimetype"); zi.compress_type = zipfile.ZIP_STORED; z.writestr(zi, "application/epub+zip")
+        z.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+        z.writestr("OEBPS/content.opf", f'<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:uuid:33333333-3333-3333-3333-333333333333</dc:identifier><dc:title>{title}</dc:title><dc:creator>{author}</dc:creator><dc:language>en</dc:language></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="cov" href="cover.png" media-type="image/png" properties="cover-image"/></manifest><spine><itemref idref="ch1"/></spine></package>')
+        z.writestr("OEBPS/ch1.xhtml", f'<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>{title}</title></head><body><h1>{title}</h1><p>A book with an embedded cover image.</p></body></html>')
+        z.writestr("OEBPS/cover.png", cover)
+    return buf.getvalue()
+
+def build_pdf_with_cover(jpeg=None):
+    jpeg = jpeg if jpeg is not None else COVER_JPEG
+    content = b"q 180 0 0 260 0 0 cm /Im0 Do Q\n"
+    objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 180 260] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        b"4 0 obj\n<< /Type /XObject /Subtype /Image /Width 60 /Height 84 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + str(len(jpeg)).encode() + b" >>\nstream\n" + jpeg + b"\nendstream\nendobj\n",
+        b"5 0 obj\n<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"endstream\nendobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for o in objs:
+        offsets.append(len(out)); out.extend(o)
+    xref = len(out)
+    out.extend(f"xref\n0 {len(objs)+1}\n".encode())
+    out.extend(b"0000000000 65535 f \n")
+    for off in offsets:
+        out.extend(f"{off:010d} 00000 n \n".encode())
+    out.extend(f"trailer\n<< /Size {len(objs)+1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    return bytes(out)
+
+def upload_complete(p, data, filename, bearer):
+    sha = hashlib.sha256(data).hexdigest()
+    st, _, _, text, up = req(p, "POST", "/api/v1/uploads", {"filename": filename, "byte_size": len(data), "sha256": sha}, headers=bearer)
+    if st != 201 or up.get("existing_asset") is not None:
+        return st, {"error": "create upload failed", "text": text}
+    uid = up["upload_id"]
+    h = dict(bearer); h["Content-Type"] = "application/octet-stream"; h["Content-Range"] = f"bytes 0-{len(data)-1}/{len(data)}"
+    st, _, _, text, _ = req(p, "PUT", f"/api/v1/uploads/{uid}", data, headers=h)
+    if st != 200:
+        return st, {"error": "chunk failed", "text": text}
+    st, _, _, text, comp = req(p, "POST", f"/api/v1/uploads/{uid}/complete", b"", headers=bearer)
+    return st, comp
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--binary", default=os.path.join(tempfile.gettempdir(), "redspine-server")); ap.add_argument("--port", type=int, default=18089)
@@ -251,6 +300,32 @@ def main():
         st, _, _, _, catd = req(p, "GET", "/api/v1/sync/catalog?after=0&limit=500", headers=bearer)
         check("catalog sync emits delete for deleted work", st == 200 and any(c["id"] == work_id and c["op"] == "delete" and c["data"] is None for c in catd.get("changes", [])), str(catd)[:200])
         log = open(db + ".log", "rb").read().decode("utf-8", "replace")
+        # Embedded covers extracted during EPUB/PDF analysis and attached on approval.
+        cov_epub = build_epub_with_cover()
+        st, comp = upload_complete(p, cov_epub, "cover_book.epub", bearer)
+        ce_id = (comp or {}).get("staged_import_id", "")
+        check("EPUB with embedded cover completes needs_review", st == 201 and (comp or {}).get("state") == "needs_review" and ce_id, str(comp)[:160])
+        st, _, _, text, app_ce = req(p, "POST", f"/api/v1/imports/{ce_id}/approve", {"mode": "new"}, headers=web)
+        check("approve EPUB with embedded cover", st == 200 and (app_ce or {}).get("work_id"), f"status={st} {text[:180]}")
+        ce_work = (app_ce or {}).get("work_id", "")
+        st, _, _, _, ce_det = req(p, "GET", f"/api/v1/works/{ce_work}", headers=cookie_h)
+        check("embedded EPUB cover attached to approved work", st == 200 and ce_det.get("cover_image_id") and ce_det.get("cover_url") == f"/api/v1/images/{ce_det.get('cover_image_id')}/cover", str(ce_det)[:240])
+        st, hd, raw, _, _ = req(p, "GET", ce_det.get("cover_url", "/missing"), headers=cookie_h)
+        check("embedded EPUB cover bytes served exactly", st == 200 and hd.get("content-type") == "image/png" and raw == COVER_PNG, f"status={st} type={hd.get('content-type')} len={len(raw)}")
+
+        cov_pdf = build_pdf_with_cover()
+        st, comp = upload_complete(p, cov_pdf, "cover_page.pdf", bearer)
+        cp_id = (comp or {}).get("staged_import_id", "")
+        check("PDF with embedded JPEG cover completes needs_review", st == 201 and (comp or {}).get("state") == "needs_review" and cp_id, str(comp)[:160])
+        st, _, _, _, _ = req(p, "PATCH", f"/api/v1/imports/{cp_id}", {"authors": ["PDF Cover Author"]}, headers=web)
+        st, _, _, text, app_cp = req(p, "POST", f"/api/v1/imports/{cp_id}/approve", {"mode": "new"}, headers=web)
+        check("approve PDF with embedded cover", st == 200 and (app_cp or {}).get("work_id"), f"status={st} {text[:180]}")
+        cp_work = (app_cp or {}).get("work_id", "")
+        st, _, _, _, cp_det = req(p, "GET", f"/api/v1/works/{cp_work}", headers=cookie_h)
+        check("embedded PDF cover attached to approved work", st == 200 and cp_det.get("cover_image_id") and cp_det.get("cover_url") == f"/api/v1/images/{cp_det.get('cover_image_id')}/cover", str(cp_det)[:240])
+        st, hd, raw, _, _ = req(p, "GET", cp_det.get("cover_url", "/missing"), headers=cookie_h)
+        check("embedded PDF cover bytes served exactly", st == 200 and hd.get("content-type") == "image/jpeg" and raw == COVER_JPEG, f"status={st} type={hd.get('content-type')} len={len(raw)}")
+
         check("server log has no secrets", "redspine-pass-123" not in log and tok not in log)
     finally:
         srv.terminate()

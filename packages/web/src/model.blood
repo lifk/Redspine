@@ -43,6 +43,8 @@ pub enum Await {
     MetadataEnrich
     MetadataAccept
     MetadataLock
+    WorkCoverReplace
+    WorkCoverRemove
     JobsList
     JobCancel
     JobRetry
@@ -467,6 +469,10 @@ pub struct Model {
     pub work_metadata_notice: str = ""
     pub metadata_action_busy: bool = false
     pub metadata_isbn: str = ""
+    pub work_cover_url: str = ""
+    pub cover_action_busy: bool = false
+    pub cover_error: str = ""
+    pub cover_notice: str = ""
     pub jobs: Vec<JobItem> = []
     pub jobs_loading: bool = false
     pub jobs_loaded: bool = false
@@ -733,6 +739,25 @@ pub fn work_metadata_lock_path(id: str) -> str {
     s.push(encode_query(id))
     s.push("/metadata/lock")
     s
+}
+
+pub fn work_cover_path(id: str) -> str {
+    let s = "/api/v1/works/"
+    s.push(encode_query(id))
+    s.push("/cover")
+    s
+}
+
+pub fn cover_url_body(url: str) -> str {
+    let o = std.json.object()
+    o.push("url", json_str(url.trim()))
+    o.finish().encode()
+}
+
+pub fn cover_provider_body() -> str {
+    let o = std.json.object()
+    o.push("from_provider", std.json.Value.Bool { value: true })
+    o.finish().encode()
 }
 
 pub fn jobs_path() -> str {
@@ -1845,6 +1870,52 @@ pub fn Model.toggle_metadata_lock(mut m: Model, field: str, locked: bool) {
     }
 }
 
+pub fn Model.replace_work_cover_from_url(mut m: Model) {
+    if m.cover_action_busy || m.work_detail_id.len() == 0 { return }
+    let url: str = m.work_cover_url.trim().clone()
+    if url.len() == 0u64 {
+        m.cover_error = "Enter a cover URL".clone()
+        return
+    }
+    m.cover_action_busy = true
+    m.cover_error = ""
+    m.cover_notice = ""
+    let path = work_cover_path(m.work_detail_id)
+    let body = cover_url_body(url)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .WorkCoverReplace)
+    if req_id == 0u64 {
+        m.cover_action_busy = false
+        m.cover_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.fetch_work_cover_from_provider(mut m: Model) {
+    if m.cover_action_busy || m.work_detail_id.len() == 0 { return }
+    m.cover_action_busy = true
+    m.cover_error = ""
+    m.cover_notice = ""
+    let path = work_cover_path(m.work_detail_id)
+    let body = cover_provider_body()
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .WorkCoverReplace)
+    if req_id == 0u64 {
+        m.cover_action_busy = false
+        m.cover_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.remove_work_cover(mut m: Model) {
+    if m.cover_action_busy || m.work_detail_id.len() == 0 { return }
+    m.cover_action_busy = true
+    m.cover_error = ""
+    m.cover_notice = ""
+    let path = work_cover_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("DELETE", path, "", m.csrf, .WorkCoverRemove)
+    if req_id == 0u64 {
+        m.cover_action_busy = false
+        m.cover_error = "A request is already in progress"
+    }
+}
+
 pub fn Model.refresh_jobs(mut m: Model) {
     if m.jobs_loading { return }
     m.jobs_loading = true
@@ -1980,6 +2051,10 @@ pub fn Model.enter_dashboard(mut m: Model) {
     m.work_metadata_notice = ""
     m.metadata_action_busy = false
     m.metadata_isbn = ""
+    m.work_cover_url = ""
+    m.cover_action_busy = false
+    m.cover_error = ""
+    m.cover_notice = ""
     m.refresh_works()
     m.refresh_overview()
 }
@@ -2012,6 +2087,10 @@ pub fn Model.enter_catalog(mut m: Model) {
     m.work_metadata_notice = ""
     m.metadata_action_busy = false
     m.metadata_isbn = ""
+    m.work_cover_url = ""
+    m.cover_action_busy = false
+    m.cover_error = ""
+    m.cover_notice = ""
     m.refresh_works()
     m.refresh_overview()
 }
@@ -2323,6 +2402,10 @@ pub fn Model.open_work(mut m: Model, id: str) {
     m.work_metadata_notice = ""
     m.metadata_action_busy = false
     m.metadata_isbn = ""
+    m.work_cover_url = ""
+    m.cover_action_busy = false
+    m.cover_error = ""
+    m.cover_notice = ""
     let path = work_detail_path(id)
     let req_id = m.outbox.enqueue("GET", path, "", "", .WorkDetail)
     if req_id == 0u64 {
@@ -2496,6 +2579,10 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.work_metadata_notice = ""
     m.metadata_action_busy = false
     m.metadata_isbn = ""
+    m.work_cover_url = ""
+    m.cover_action_busy = false
+    m.cover_error = ""
+    m.cover_notice = ""
     m.jobs.clear()
     m.jobs_loading = false
     m.jobs_loaded = false
@@ -2534,6 +2621,8 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .MetadataEnrich => m.on_metadata_enrich(status, body)
         .MetadataAccept => m.on_metadata_accept(status, body)
         .MetadataLock => m.on_metadata_lock(status, body)
+        .WorkCoverReplace => m.on_work_cover(status, body, true)
+        .WorkCoverRemove => m.on_work_cover(status, body, false)
         .JobsList => m.on_jobs(status, body)
         .JobCancel => m.on_job_action(status, body, "Job canceled")
         .JobRetry => m.on_job_action(status, body, "Job queued for retry")
@@ -3181,6 +3270,34 @@ priv fn Model.on_metadata_lock(mut m: Model, status: u32, body: str) {
         return
     }
     m.work_metadata_error = problem_message(status, body, "Could not update metadata lock")
+}
+
+priv fn Model.on_work_cover(mut m: Model, status: u32, body: str, replaced: bool) {
+    m.cover_action_busy = false
+    if status == 200u32 {
+        match parse_work_info(body) {
+            .Some(d) => {
+                m.work_detail = .Some(move d)
+                m.work_detail_loaded = true
+                m.work_detail_error = ""
+                m.cover_error = ""
+                if replaced {
+                    m.cover_notice = "Cover updated"
+                } else {
+                    m.cover_notice = "Cover removed"
+                }
+            }
+            .None => {
+                m.cover_error = "Unexpected work response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.cover_error = problem_message(status, body, "Could not update cover")
 }
 
 priv fn Model.on_jobs(mut m: Model, status: u32, body: str) {
