@@ -331,10 +331,18 @@ def main():
         m.click("button[aria-label='Create library']")
         st = ws.wait_for(m, lambda s: ws.control(s, "button:Sign out") and ws.control(s, "button:Refresh")
                          and "Signed in as luis" in s["screenText"]
-                         and "Loading catalog" not in s["screenText"], "empty catalog after setup", timeout=25.0)
+                         and "Welcome back, luis" in s["screenText"]
+                         and "Recently added" in s["screenText"]
+                         and "Loading library" not in s["screenText"], "dashboard after setup", timeout=25.0)
         assert "Luis Library" in st["screenText"], st["screenText"]
         assert "redspine_admin" not in st["cookie"], st["cookie"]
-        log.append(f"setup+auto-login OK; empty catalog text={st['screenText']!r}")
+        m.shot(str(EVIDENCE / "real-dashboard-empty.png"))
+        log.append(f"setup+auto-login OK; dashboard text={st['screenText']!r}")
+        m.click("button[aria-label='Library']")
+        st = ws.wait_for(m, lambda s: "Search catalog" in s["screenText"]
+                         and "Loading catalog" not in s["screenText"], "empty library after setup", timeout=25.0)
+        assert "No books in the catalog yet." in st["screenText"], st["screenText"]
+        log.append(f"library empty state text={st['screenText']!r}")
         m.shot(str(EVIDENCE / "real-empty-catalog.png"))
 
         # 3. Add first book through the UI (CSRF POST /api/v1/works).
@@ -403,13 +411,14 @@ def main():
         m.click("button[aria-label='Sign in']")
         st = ws.wait_for(m, lambda s: "Piranesi" in s["screenText"]
                          and "The Left Hand of Darkness" in s["screenText"]
-                         and "Signed in as luis" in s["screenText"], "catalog after re-login", timeout=25.0)
+                         and "Signed in as luis" in s["screenText"]
+                         and "Welcome back, luis" in s["screenText"], "dashboard after re-login", timeout=25.0)
         assert "redspine_admin" not in st["cookie"], st["cookie"]
         storage = m.val(m.cmd("WebDriver:ExecuteScript", {
             "script": "return JSON.stringify({local: {...localStorage}, session: {...sessionStorage}})", "args": []}))
         assert storage == '{"local":{},"session":{}}', storage
         m.shot(str(EVIDENCE / "real-login-again.png"))
-        log.append(f"re-login after reload shows both books; cookie HttpOnly; web storage={storage}")
+        log.append(f"re-login after reload shows dashboard with both books; cookie HttpOnly; web storage={storage}")
 
         # 7. Library management: file upload via the Blood/host upload bridge.
         fixture = REPO / "spikes/s1-s2-reader/fixtures/mini.epub"
@@ -459,7 +468,7 @@ def main():
 
         # 9. Catalog shows the approved work + continue-reading overview; clicking it opens
         #    work detail which also fetches /works/{id}/reading and shows progress/annotations.
-        m.click("button[aria-label='Catalog']")
+        m.click("button[aria-label='Library']")
         st = ws.wait_for(m, lambda s: "The Quiet River" in s["screenText"]
                          and "Ursula K. Le Guin" in s["screenText"]
                          and "Continue reading: The Quiet River · 43%" in s["screenText"]
@@ -516,7 +525,7 @@ def main():
                              and "Loading jobs" not in s["screenText"], "jobs screen with enrichment job", timeout=25.0)
             m.shot(str(EVIDENCE / "real-jobs.png"))
             log.append(f"metadata panel locked/unlocked field, fixture re-enrich added provider:fixture claims and Jobs screen showed succeeded metadata.enrich: {[x for x in st['screenText'].split(' | ') if 'metadata.enrich' in x][:1]!r}")
-            m.click("button[aria-label='Catalog']")
+            m.click("button[aria-label='Library']")
             ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
                          and "Loading catalog" not in s["screenText"], "catalog after metadata/jobs", timeout=25.0)
             click_label(m, "Continue reading: The Quiet River · 43%", direction=-1)
@@ -524,7 +533,7 @@ def main():
         else:
             log.append("metadata panel lock/unlock OK; skipped fixture re-enrich in public network mode")
         # Back to catalog: overview continue-reading banner remains available.
-        m.click("button[aria-label='Catalog']")
+        m.click("button[aria-label='Library']")
         st = ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
                          and "Loading catalog" not in s["screenText"]
                          and "Loading reading overview" not in s["screenText"], "catalog overview after reading view", timeout=25.0)
@@ -534,7 +543,7 @@ def main():
             log.append("SKIP OpenLibrary metadata lookup (REDSPINE_SKIP_PUBLIC=1)")
         else:
             # 10. Metadata lookup in Catalog Add book; candidate click fills Title/Authors.
-            m.click("button[aria-label='Catalog']")
+            m.click("button[aria-label='Library']")
             ws.wait_for(m, lambda s: "Search catalog" in s["screenText"] and "Loading catalog" not in s["screenText"], "catalog ready for lookup")
             type_label(m, "Lookup title", "The Quiet River", direction=1)
             click_label(m, "Lookup metadata", direction=1)
@@ -610,7 +619,7 @@ def main():
         con0 = sqlite3.connect(db)
         piranesi_id = con0.execute("SELECT id FROM works WHERE title = 'Piranesi'").fetchone()[0]
         con0.close()
-        m.click("button[aria-label='Catalog']")
+        m.click("button[aria-label='Library']")
         ws.wait_for(m, lambda s: "Piranesi" in s["screenText"]
                     and "Loading catalog" not in s["screenText"], "catalog before delete", timeout=25.0)
         click_label(m, "Details: Piranesi", direction=1)
