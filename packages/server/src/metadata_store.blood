@@ -1,0 +1,713 @@
+/// Metadata cache, claims/locks, review/resolution and enrichment helpers.
+namespace redspine_server
+
+pub const METADATA_CACHE_TTL_S: u64 = 86_400u64
+pub const METADATA_EMPTY_TTL_S: u64 = 300u64
+pub const METADATA_FIXTURE_ENV: str = "REDSPINE_METADATA_FIXTURE"
+
+@derive(sql.Row)
+struct MetadataCacheRow {
+    cache_key: str,
+    outcome: str,
+    response_json: str,
+    expires_at: i64,
+    hit_count: i64,
+}
+
+@derive(sql.Row)
+struct MetadataClaimRow {
+    id: str,
+    field: str,
+    value_json: str,
+    source_kind: str,
+    source_name: str,
+    source_ref: str,
+    confidence: f64,
+    fetched_at: i64,
+}
+
+@derive(std.Json)
+pub struct MetadataClaimView {
+    pub source_kind: str,
+    pub source_name: str,
+    pub source_ref: str,
+    pub value_json: str,
+    pub confidence: f64,
+    pub fetched_at: i64,
+}
+
+@derive(std.Json)
+pub struct MetadataFieldView {
+    pub field: str,
+    pub current_value: str,
+    pub locked: bool,
+    pub needs_review: bool,
+    pub claims: Vec<MetadataClaimView>,
+}
+
+@derive(std.Json)
+pub struct MetadataReviewResponse {
+    pub work_id: str,
+    pub fields: Vec<MetadataFieldView>,
+}
+
+pub struct LookupOutcome {
+    pub candidates: Vec<redspine_metadata.ProviderCandidate>,
+    pub cache_hit: bool,
+    pub outcome: str,
+    pub cache_key: str,
+}
+
+pub struct EnrichOutcome {
+    pub review: MetadataReviewResponse,
+    pub applied_fields: Vec<str>,
+    pub cache_hit: bool,
+    pub candidates: u64,
+    pub claims_recorded: u64,
+    pub outcome: str,
+}
+
+pub fn metadata_supported_field(field: str) -> bool {
+    field == "title" || field == "subtitle" || field == "authors" || field == "description" || field == "first_published"
+}
+
+pub fn metadata_cache_key(isbn: str, q: str, author: str, limit: u64) -> str {
+    if isbn.len() > 0u64 {
+        return "isbn:${isbn}".clone()
+    }
+    "search:${std.text.lower(q.trim())}|${std.text.lower(author.trim())}|${limit}"
+}
+
+pub fn metadata_fixture_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(METADATA_FIXTURE_ENV) {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+        }
+        .None => false,
+    }
+}
+
+fn metadata_cache_get(key: str, now_ms: i64) -> Option<MetadataCacheRow> needs { sql.Db } fails { sql.Error } {
+    let row: Option<MetadataCacheRow> = sql.query_opt<MetadataCacheRow>(
+        "SELECT cache_key AS cache_key, outcome AS outcome, response_json AS response_json, expires_at AS expires_at, hit_count AS hit_count FROM metadata_cache WHERE cache_key = ? LIMIT 1",
+        [sql.text(key.clone())],
+    )?
+    match row {
+        .Some(r) => {
+            if r.expires_at > now_ms {
+                let _ = sql.exec("UPDATE metadata_cache SET hit_count = hit_count + 1 WHERE cache_key = ?", [sql.text(key)])?
+                Option.Some(r)
+            } else {
+                let _ = sql.exec("DELETE FROM metadata_cache WHERE cache_key = ?", [sql.text(key)])?
+                Option.None
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+fn metadata_cache_put(key: str, kind: str, query: str, outcome: str, response_json: str, ttl_s: u64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM metadata_cache WHERE cache_key = ?", [sql.text(key.clone())])?
+    let expires_at: i64 = now_ms + (ttl_s * 1000u64).to_i64()
+    let _ = sql.exec(
+        "INSERT INTO metadata_cache (cache_key, kind, query, outcome, response_json, fetched_at, expires_at, hit_count) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+        [sql.text(key), sql.text(kind), sql.text(query), sql.text(outcome), sql.text(response_json), sql.int(now_ms), sql.int(expires_at)],
+    )?
+}
+
+pub fn metadata_candidate_views(cands: Vec<redspine_metadata.ProviderCandidate>) -> Vec<MetadataCandidateView> {
+    let views: Vec<MetadataCandidateView> = Vec.with_capacity<MetadataCandidateView>(cands.len())
+    for i in 0..cands.len() {
+        let c = cands[i]
+        views.push(MetadataCandidateView {
+            source: c.source.clone(),
+            source_ref: c.source_ref.clone(),
+            title: c.title.clone(),
+            subtitle: c.subtitle.clone(),
+            authors: c.authors.clone(),
+            publish_year: c.publish_year.clone(),
+            publishers: c.publishers.clone(),
+            isbn13: c.isbn13.clone(),
+            cover_id: c.cover_id.clone(),
+            cover_url: c.cover_url.clone(),
+        })
+    }
+    views
+}
+
+fn metadata_candidates_from_views(views: Vec<MetadataCandidateView>) -> Vec<redspine_metadata.ProviderCandidate> {
+    let out: Vec<redspine_metadata.ProviderCandidate> = Vec.with_capacity<redspine_metadata.ProviderCandidate>(views.len())
+    for i in 0..views.len() {
+        let v = views[i]
+        out.push(redspine_metadata.ProviderCandidate {
+            source: v.source.clone(),
+            source_ref: v.source_ref.clone(),
+            title: v.title.clone(),
+            subtitle: v.subtitle.clone(),
+            authors: v.authors.clone(),
+            publish_year: v.publish_year.clone(),
+            publishers: v.publishers.clone(),
+            isbn13: v.isbn13.clone(),
+            cover_id: v.cover_id.clone(),
+            cover_url: v.cover_url.clone(),
+        })
+    }
+    out
+}
+
+/// Deterministic offline provider used only when REDSPINE_METADATA_FIXTURE=1 (tests/dev).
+pub fn metadata_fixture_candidates(isbn: str, q: str, author: str, limit: u64) -> Vec<redspine_metadata.ProviderCandidate> {
+    let out: Vec<redspine_metadata.ProviderCandidate> = []
+    if isbn == "9780000000002" || std.text.lower(q.trim()) == "zzzz-no-match" {
+        return out
+    }
+    if isbn == "9780441013593" {
+        out.push(redspine_metadata.ProviderCandidate {
+            source: "fixture".clone()
+            source_ref: "fixture:isbn:9780441013593".clone()
+            title: "Dune".clone()
+            subtitle: "".clone()
+            authors: ["Frank Herbert".clone()]
+            publish_year: Option.Some(1965u64)
+            publishers: ["Ace".clone()]
+            isbn13: Option.Some("9780441013593".clone())
+            cover_id: Option.None
+            cover_url: "".clone()
+        })
+        return out
+    }
+    if isbn.len() > 0u64 {
+        let a = if author.trim().len > 0u64 { author.trim().clone() } else { "Fixture Author".clone() }
+        out.push(redspine_metadata.ProviderCandidate {
+            source: "fixture".clone()
+            source_ref: "fixture:isbn:${isbn}".clone()
+            title: "Fixture ISBN ${isbn}".clone()
+            subtitle: "".clone()
+            authors: [a]
+            publish_year: Option.Some(2000u64)
+            publishers: ["Fixture Press".clone()]
+            isbn13: Option.Some(isbn.clone())
+            cover_id: Option.None
+            cover_url: "".clone()
+        })
+        return out
+    }
+    let title = if q.trim().len > 0u64 { q.trim().clone() } else { "Fixture Book".clone() }
+    let a = if author.trim().len > 0u64 { author.trim().clone() } else { "Fixture Author".clone() }
+    let n: u64 = if limit == 0u64 { 1u64 } else if limit > 3u64 { 3u64 } else { limit }
+    for i in 0..n {
+        let t: str = if i == 0u64 { title.clone() } else { "${title} (variant ${i + 1u64})".clone() }
+        out.push(redspine_metadata.ProviderCandidate {
+            source: "fixture".clone()
+            source_ref: "fixture:search:${i + 1u64}".clone()
+            title: t
+            subtitle: "".clone()
+            authors: [a.clone()]
+            publish_year: Option.Some(1968u64 + i)
+            publishers: ["Fixture Press".clone()]
+            isbn13: Option.None
+            cover_id: Option.None
+            cover_url: "".clone()
+        })
+    }
+    out
+}
+
+pub fn metadata_lookup_cached(
+    isbn: str, q: str, author: str, limit: u64, now_ms: i64,
+) -> Result<LookupOutcome, redspine_metadata.MetadataError>
+    needs { sql.Db, std.sys.Clock, std.sys.Env, redspine_egress.TlsNative, std.mem.Arena } {
+    let kind: str = if isbn.len() > 0u64 { "isbn".clone() } else { "search".clone() }
+    let query_text: str = if isbn.len() > 0u64 { isbn.clone() } else { "${q.trim()}|${author.trim()}|${limit}" }
+    let key: str = metadata_cache_key(isbn.clone(), q.clone(), author.clone(), limit)
+    let cached: Option<MetadataCacheRow> = try { metadata_cache_get(key.clone(), now_ms)? } catch { _ => Option.None }
+    match cached {
+        .Some(r) => {
+            let decoded: Option<MetadataLookupResponse> = try {
+                Option.Some(std.json.decode<MetadataLookupResponse>(r.response_json.clone())?)
+            } catch { _ => Option.None }
+            match decoded {
+                .Some(resp) => {
+                    return Result.Ok(LookupOutcome {
+                        candidates: metadata_candidates_from_views(resp.candidates)
+                        cache_hit: true
+                        outcome: r.outcome
+                        cache_key: key
+                    })
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let fixture: bool = metadata_fixture_enabled()
+    let result: Result<Vec<redspine_metadata.ProviderCandidate>, redspine_metadata.MetadataError> = if fixture {
+        .Ok(metadata_fixture_candidates(isbn.clone(), q.clone(), author.clone(), limit))
+    } else if isbn.len() > 0u64 {
+        redspine_metadata.lookup_isbn(isbn.clone(), 10_000u32)
+    } else {
+        redspine_metadata.lookup_search(q.clone(), author.clone(), limit, 10_000u32)
+    }
+    let cands: Vec<redspine_metadata.ProviderCandidate> = match result {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let outcome: str = if cands.len() == 0u64 { "empty".clone() } else { "ok".clone() }
+    let ttl: u64 = if outcome == "empty" { METADATA_EMPTY_TTL_S } else { METADATA_CACHE_TTL_S }
+    let views = metadata_candidate_views(cands.clone())
+    let resp_json: str = std.json.encode(MetadataLookupResponse { candidates: views })
+    let _ = try { metadata_cache_put(key.clone(), kind, query_text, outcome.clone(), resp_json, ttl, now_ms)?; true } catch { _ => false }
+    Result.Ok(LookupOutcome { candidates: cands, cache_hit: false, outcome, cache_key: key })
+}
+
+// ---------------------------------------------------------------------------
+// Claims and locks
+// ---------------------------------------------------------------------------
+
+fn metadata_claim_upsert(
+    entity_type: str, entity_id: str, field: str, value_json: str,
+    source_kind: str, source_name: str, source_ref: str, confidence: f64, now_ms: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let existing: Option<MetadataClaimRow> = sql.query_opt<MetadataClaimRow>(
+        "SELECT id AS id, field AS field, value_json AS value_json, source_kind AS source_kind, source_name AS source_name, source_ref AS source_ref, confidence AS confidence, fetched_at AS fetched_at FROM metadata_claim WHERE entity_type = ? AND entity_id = ? AND field = ? AND source_kind = ? AND source_name = ? AND source_ref = ? LIMIT 1",
+        [sql.text(entity_type.clone()), sql.text(entity_id.clone()), sql.text(field.clone()), sql.text(source_kind.clone()), sql.text(source_name.clone()), sql.text(source_ref.clone())],
+    )?
+    match existing {
+        .Some(r) => {
+            let _ = sql.exec(
+                "UPDATE metadata_claim SET value_json = ?, confidence = ?, fetched_at = ? WHERE id = ?",
+                [sql.text(value_json), sql.real(confidence), sql.int(now_ms), sql.text(r.id)],
+            )?
+        }
+        .None => {
+            let id: str = "${entity_type}:${entity_id}:${field}:${source_kind}:${source_name}:${source_ref}"
+            let _ = sql.exec(
+                "INSERT INTO metadata_claim (id, entity_type, entity_id, field, value_json, source_kind, source_name, source_ref, confidence, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [sql.text(id), sql.text(entity_type), sql.text(entity_id), sql.text(field), sql.text(value_json), sql.text(source_kind), sql.text(source_name), sql.text(source_ref), sql.real(confidence), sql.int(now_ms)],
+            )?
+        }
+    }
+}
+
+pub fn metadata_record_claim(
+    work_id: str, field: str, value_json: str, source_kind: str, source_name: str,
+    source_ref: str, confidence: f64, now_ms: i64,
+) needs { sql.Db } {
+    let _ = try {
+        metadata_claim_upsert("work".clone(), work_id, field, value_json, source_kind, source_name, source_ref, confidence, now_ms)?
+        true
+    } catch { _ => false }
+}
+
+fn metadata_set_lock_raw(work_id: str, field: str, locked: bool, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    if locked {
+        let existing: i64 = sql.scalar<i64>(
+            "SELECT count(*) FROM metadata_lock WHERE entity_type = 'work' AND entity_id = ? AND field = ?",
+            [sql.text(work_id.clone()), sql.text(field.clone())],
+        )?
+        if existing == 0i64 {
+            let _ = sql.exec(
+                "INSERT INTO metadata_lock (entity_type, entity_id, field, locked_at) VALUES ('work', ?, ?, ?)",
+                [sql.text(work_id), sql.text(field), sql.int(now_ms)],
+            )?
+        }
+    } else {
+        let _ = sql.exec(
+            "DELETE FROM metadata_lock WHERE entity_type = 'work' AND entity_id = ? AND field = ?",
+            [sql.text(work_id), sql.text(field)],
+        )?
+    }
+}
+
+fn metadata_claims_for_work(work_id: str) -> Vec<MetadataClaimRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<MetadataClaimRow>(
+        "SELECT id AS id, field AS field, value_json AS value_json, source_kind AS source_kind, source_name AS source_name, COALESCE(source_ref, '') AS source_ref, confidence AS confidence, fetched_at AS fetched_at FROM metadata_claim WHERE entity_type = 'work' AND entity_id = ? ORDER BY field ASC, confidence DESC, source_name ASC, source_ref ASC",
+        [sql.text(work_id)],
+    )?
+}
+
+fn metadata_field_locked(work_id: str, field: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n: i64 = sql.scalar<i64>(
+        "SELECT count(*) FROM metadata_lock WHERE entity_type = 'work' AND entity_id = ? AND field = ?",
+        [sql.text(work_id), sql.text(field)],
+    )?
+    n > 0i64
+}
+
+fn metadata_work_first_published(work_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql.scalar<str>("SELECT COALESCE(first_published, '') FROM works WHERE id = ? LIMIT 1", [sql.text(work_id)])?
+}
+
+fn metadata_current_json(field: str, title: str, subtitle: str, description: str, authors: Vec<str>, first_published: str) -> str {
+    if field == "title" { return std.json.encode(title) }
+    if field == "subtitle" { return std.json.encode(subtitle) }
+    if field == "description" { return std.json.encode(description) }
+    if field == "first_published" { return std.json.encode(first_published) }
+    if field == "authors" { return std.json.encode(authors) }
+    "null".clone()
+}
+
+fn metadata_current_text(field: str, title: str, subtitle: str, description: str, authors: Vec<str>, first_published: str) -> str {
+    if field == "title" { return title.clone() }
+    if field == "subtitle" { return subtitle.clone() }
+    if field == "description" { return description.clone() }
+    if field == "first_published" { return first_published.clone() }
+    if field == "authors" {
+        let out = ""
+        for i in 0..authors.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push(authors[i].clone())
+        }
+        return out
+    }
+    "".clone()
+}
+
+pub fn metadata_review(work_id: str) -> Option<MetadataReviewResponse> needs { sql.Db } {
+    let detail: WorkDetail = match (try get_work_detail(work_id.clone())) {
+        .Ok(Option.Some(d)) => d,
+        _ => return Option.None,
+    }
+    let claims: Vec<MetadataClaimRow> = try { metadata_claims_for_work(work_id.clone())? } catch { _ => return Option.None }
+    let first_published: str = try { metadata_work_first_published(work_id.clone())? } catch { _ => "".clone() }
+    let subtitle: str = match detail.subtitle { .Some(s) => s.clone(), .None => "".clone() }
+    let description: str = match detail.description { .Some(s) => s.clone(), .None => "".clone() }
+    let fields: Vec<MetadataFieldView> = []
+    let names = ["title", "subtitle", "authors", "description", "first_published"]
+    for name in names {
+        let locked: bool = try { metadata_field_locked(work_id.clone(), name.clone())? } catch { _ => false }
+        let current_json: str = metadata_current_json(name.clone(), detail.title.clone(), subtitle.clone(), description.clone(), detail.authors.clone(), first_published.clone())
+        let current_text: str = metadata_current_text(name.clone(), detail.title.clone(), subtitle.clone(), description.clone(), detail.authors.clone(), first_published.clone())
+        let field_claims: Vec<MetadataClaimView> = []
+        let differs: bool = false
+        for i in 0..claims.len() {
+            let c = claims[i].clone()
+            if c.field != name { continue }
+            if c.value_json != current_json { differs = true }
+            field_claims.push(MetadataClaimView {
+                source_kind: c.source_kind.clone()
+                source_name: c.source_name.clone()
+                source_ref: c.source_ref.clone()
+                value_json: c.value_json.clone()
+                confidence: c.confidence
+                fetched_at: c.fetched_at
+            })
+        }
+        fields.push(MetadataFieldView {
+            field: name.clone()
+            current_value: current_text
+            locked: locked
+            needs_review: !locked && differs
+            claims: field_claims
+        })
+    }
+    Option.Some(MetadataReviewResponse { work_id: work_id.clone(), fields: fields })
+}
+
+fn metadata_apply_work_field(work_id: str, field: str, value_json: str, now_ms: i64) -> bool needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let detail: WorkDetail = match (try get_work_detail(work_id.clone())) {
+        .Ok(Option.Some(d)) => d,
+        _ => return false,
+    }
+    let mut_title: str = detail.title.clone()
+    let mut_subtitle: str = match detail.subtitle { .Some(s) => s.clone(), .None => "".clone() }
+    let mut_description: str = match detail.description { .Some(s) => s.clone(), .None => "".clone() }
+    let mut_authors: Vec<str> = detail.authors.clone()
+    let mut_first_published: str = try { metadata_work_first_published(work_id.clone())? } catch { _ => "".clone() }
+    let mut_authors_changed: bool = false
+    if field == "title" {
+        let v: str = try { std.json.decode<str>(value_json.clone())? } catch { _ => return false }
+        let t: str = v.trim().clone()
+        if t.len == 0u64 || t.len > TITLE_MAX { return false }
+        mut_title = t
+    } else if field == "subtitle" {
+        let v: str = try { std.json.decode<str>(value_json.clone())? } catch { _ => return false }
+        mut_subtitle = v.trim().clone()
+        if mut_subtitle.len > 300u64 { return false }
+    } else if field == "description" {
+        let v: str = try { std.json.decode<str>(value_json.clone())? } catch { _ => return false }
+        mut_description = v.trim().clone()
+        if mut_description.len > 10_000u64 { return false }
+    } else if field == "first_published" {
+        let v: str = try { std.json.decode<str>(value_json.clone())? } catch { _ => return false }
+        mut_first_published = v.trim().clone()
+        if mut_first_published.len > 32u64 { return false }
+    } else if field == "authors" {
+        let list: Vec<str> = try { std.json.decode<Vec<str>>(value_json.clone())? } catch { _ => return false }
+        if list.len() == 0u64 || list.len() > AUTHORS_MAX { return false }
+        let cleaned: Vec<str> = []
+        for i in 0..list.len() {
+            let a: str = list[i].trim().clone()
+            if a.len == 0u64 || a.len > AUTHOR_MAX { return false }
+            cleaned.push(a)
+        }
+        mut_authors = cleaned
+        mut_authors_changed = true
+    } else {
+        return false
+    }
+    let contributor_ids: Vec<str> = Vec.with_capacity<str>(mut_authors.len())
+    let contribution_ids: Vec<str> = Vec.with_capacity<str>(mut_authors.len())
+    if mut_authors_changed {
+        for _ in 0..mut_authors.len() {
+            match new_uuid() { .Some(v) => contributor_ids.push(v), .None => return false }
+        }
+        for _ in 0..mut_authors.len() {
+            match new_uuid() { .Some(v) => contribution_ids.push(v), .None => return false }
+        }
+    }
+    let rev: u64 = detail.revision + 1u64
+    let sort_title: str = std.text.lower(mut_title.clone())
+    let authors_joined = ""
+    for i in 0..mut_authors.len() {
+        if i > 0u64 { authors_joined.push(", ") }
+        authors_joined.push(mut_authors[i].clone())
+    }
+    let sub_val: sql.Val = if mut_subtitle.len > 0u64 { sql.text(mut_subtitle.clone()) } else { sql.null() }
+    let desc_val: sql.Val = if mut_description.len > 0u64 { sql.text(mut_description.clone()) } else { sql.null() }
+    let fp_val: sql.Val = if mut_first_published.len > 0u64 { sql.text(mut_first_published.clone()) } else { sql.null() }
+    let ok: bool = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let _ = tx.exec(spike_store.q(
+                "UPDATE works SET title = ?, sort_title = ?, subtitle = ?, description = ?, first_published = ?, revision = ?, updated_at = ? WHERE id = ?",
+                [sql.text(mut_title.clone()), sql.text(sort_title.clone()), sub_val.clone(), desc_val.clone(), fp_val.clone(), sql.int(rev.to_i64()), sql.int(now_ms), sql.text(work_id.clone())],
+            ))?
+            let _ = tx.exec(spike_store.q(
+                "UPDATE work_search SET title = ?, subtitle = ?, authors = ?, description = ?, updated_at = ? WHERE work_id = ?",
+                [sql.text(mut_title.clone()), sql.text(mut_subtitle.clone()), sql.text(authors_joined.clone()), sql.text(mut_description.clone()), sql.int(now_ms), sql.text(work_id.clone())],
+            ))?
+            if mut_authors_changed {
+                let _ = tx.exec(spike_store.q("DELETE FROM contributions WHERE work_id = ?", [sql.text(work_id.clone())]))?
+                for i in 0..mut_authors.len() {
+                    let name: str = mut_authors[i].clone()
+                    let sort_name: str = std.text.lower(name.clone())
+                    let _ = tx.exec(spike_store.q(
+                        "INSERT INTO contributors (id, name, sort_name, kind, created_at, updated_at) VALUES (?, ?, ?, 'person', ?, ?)",
+                        [sql.text(contributor_ids[i].clone()), sql.text(name), sql.text(sort_name), sql.int(now_ms), sql.int(now_ms)],
+                    ))?
+                    let _ = tx.exec(spike_store.q(
+                        "INSERT INTO contributions (id, contributor_id, work_id, role, position, created_at) VALUES (?, ?, ?, 'author', ?, ?)",
+                        [sql.text(contribution_ids[i].clone()), sql.text(contributor_ids[i].clone()), sql.text(work_id.clone()), sql.int(i.to_i64()), sql.int(now_ms)],
+                    ))?
+                }
+            }
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'upsert', ?, ?)",
+                [sql.text(work_id.clone()), sql.int(rev.to_i64()), sql.int(now_ms)],
+            ))?
+            true
+        })?
+    } catch { _ => false }
+    ok
+}
+
+fn metadata_resolve_work_claims(work_id: str, now_ms: i64) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let applied: Vec<str> = []
+    let detail: WorkDetail = match (try get_work_detail(work_id.clone())) {
+        .Ok(Option.Some(d)) => d,
+        _ => return applied,
+    }
+    let claims: Vec<MetadataClaimRow> = try { metadata_claims_for_work(work_id.clone())? } catch { _ => return applied }
+    let first_published: str = try { metadata_work_first_published(work_id.clone())? } catch { _ => "".clone() }
+    let subtitle: str = match detail.subtitle { .Some(s) => s.clone(), .None => "".clone() }
+    let description: str = match detail.description { .Some(s) => s.clone(), .None => "".clone() }
+    let names = ["title", "subtitle", "authors", "description", "first_published"]
+    for name in names {
+        let locked: bool = try { metadata_field_locked(work_id.clone(), name.clone())? } catch { _ => true }
+        if locked { continue }
+        let current_json: str = metadata_current_json(name.clone(), detail.title.clone(), subtitle.clone(), description.clone(), detail.authors.clone(), first_published.clone())
+        let current_text: str = metadata_current_text(name.clone(), detail.title.clone(), subtitle.clone(), description.clone(), detail.authors.clone(), first_published.clone())
+        if current_text.len > 0u64 { continue }
+        let best: Option<MetadataClaimRow> = .None
+        for i in 0..claims.len() {
+            let c = claims[i].clone()
+            if c.field != name { continue }
+            if c.value_json == current_json { continue }
+            match best {
+                .None => { best = .Some(c) }
+                .Some(b) => {
+                    if c.confidence > b.confidence || (c.confidence == b.confidence && c.source_name < b.source_name) {
+                        best = .Some(c)
+                    }
+                }
+            }
+        }
+        match best {
+            .Some(b) => {
+                if metadata_apply_work_field(work_id.clone(), name.clone(), b.value_json.clone(), now_ms) {
+                    applied.push(name.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    applied
+}
+
+pub fn metadata_record_initial_claims(
+    work_id: str, title: str, subtitle: Option<str>, description: Option<str>,
+    authors: Vec<str>, source_name: str, now_ms: i64,
+) needs { sql.Db } {
+    metadata_record_claim(work_id.clone(), "title".clone(), std.json.encode(title), "user".clone(), source_name.clone(), "".clone(), 1.0, now_ms)
+    metadata_record_claim(work_id.clone(), "authors".clone(), std.json.encode(authors), "user".clone(), source_name.clone(), "".clone(), 1.0, now_ms)
+    let _ = try { metadata_set_lock_raw(work_id.clone(), "title".clone(), true, now_ms)?; true } catch { _ => false }
+    let _ = try { metadata_set_lock_raw(work_id.clone(), "authors".clone(), true, now_ms)?; true } catch { _ => false }
+    match subtitle {
+        .Some(s) => {
+            if s.trim().len > 0u64 {
+                metadata_record_claim(work_id.clone(), "subtitle".clone(), std.json.encode(s.trim().clone()), "user".clone(), source_name.clone(), "".clone(), 1.0, now_ms)
+                let _ = try { metadata_set_lock_raw(work_id.clone(), "subtitle".clone(), true, now_ms)?; true } catch { _ => false }
+            }
+        }
+        .None => {}
+    }
+    match description {
+        .Some(s) => {
+            if s.trim().len > 0u64 {
+                metadata_record_claim(work_id.clone(), "description".clone(), std.json.encode(s.trim().clone()), "user".clone(), source_name.clone(), "".clone(), 1.0, now_ms)
+                let _ = try { metadata_set_lock_raw(work_id.clone(), "description".clone(), true, now_ms)?; true } catch { _ => false }
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn metadata_record_patch_claims(
+    work_id: str, title: Option<str>, subtitle: Option<str>, description: Option<str>,
+    authors: Option<Vec<str>>, source_name: str, now_ms: i64,
+) needs { sql.Db } {
+    match title {
+        .Some(t) => {
+            metadata_record_claim(work_id.clone(), "title".clone(), std.json.encode(t.trim().clone()), "user".clone(), source_name.clone(), "".clone(), 1.0, now_ms)
+            let _ = try { metadata_set_lock_raw(work_id.clone(), "title".clone(), true, now_ms)?; true } catch { _ => false }
+        }
+        .None => {}
+    }
+    match subtitle {
+        .Some(s) => {
+            metadata_record_claim(work_id.clone(), "subtitle".clone(), std.json.encode(s.trim().clone()), "user".clone(), source_name.clone(), "".clone(), 1.0, now_ms)
+            let _ = try { metadata_set_lock_raw(work_id.clone(), "subtitle".clone(), true, now_ms)?; true } catch { _ => false }
+        }
+        .None => {}
+    }
+    match description {
+        .Some(s) => {
+            metadata_record_claim(work_id.clone(), "description".clone(), std.json.encode(s.trim().clone()), "user".clone(), source_name.clone(), "".clone(), 1.0, now_ms)
+            let _ = try { metadata_set_lock_raw(work_id.clone(), "description".clone(), true, now_ms)?; true } catch { _ => false }
+        }
+        .None => {}
+    }
+    match authors {
+        .Some(list) => {
+            metadata_record_claim(work_id.clone(), "authors".clone(), std.json.encode(list), "user".clone(), source_name.clone(), "".clone(), 1.0, now_ms)
+            let _ = try { metadata_set_lock_raw(work_id.clone(), "authors".clone(), true, now_ms)?; true } catch { _ => false }
+        }
+        .None => {}
+    }
+}
+
+pub fn metadata_accept_claim(work_id: str, field: str, source_kind: str, source_name: str, now_ms: i64) -> Result<MetadataReviewResponse, str> needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    if !metadata_supported_field(field.clone()) { return Result.Err("unsupported metadata field") }
+    let claims: Vec<MetadataClaimRow> = try { metadata_claims_for_work(work_id.clone())? } catch { _ => return Result.Err("metadata lookup failed") }
+    let found: Option<MetadataClaimRow> = .None
+    for i in 0..claims.len() {
+        let c = claims[i].clone()
+        if c.field == field && c.source_kind == source_kind && c.source_name == source_name {
+            found = .Some(c)
+            break
+        }
+    }
+    let claim: MetadataClaimRow = match found {
+        .Some(c) => c,
+        .None => return Result.Err("claim not found"),
+    }
+    if !metadata_apply_work_field(work_id.clone(), field.clone(), claim.value_json.clone(), now_ms) {
+        return Result.Err("could not apply claim")
+    }
+    metadata_record_claim(work_id.clone(), field.clone(), claim.value_json.clone(), "user".clone(), "web".clone(), "".clone(), 1.0, now_ms)
+    let _ = try { metadata_set_lock_raw(work_id.clone(), field.clone(), true, now_ms)?; true } catch { _ => false }
+    match metadata_review(work_id) {
+        .Some(r) => Result.Ok(r),
+        .None => Result.Err("could not load metadata review"),
+    }
+}
+
+pub fn metadata_set_lock(work_id: str, field: str, locked: bool, now_ms: i64) -> Result<MetadataReviewResponse, str> needs { sql.Db } {
+    if !metadata_supported_field(field.clone()) { return Result.Err("unsupported metadata field") }
+    let ok: bool = try { metadata_set_lock_raw(work_id.clone(), field.clone(), locked, now_ms)?; true } catch { _ => false }
+    if !ok { return Result.Err("could not update metadata lock") }
+    match metadata_review(work_id) {
+        .Some(r) => Result.Ok(r),
+        .None => Result.Err("work not found"),
+    }
+}
+
+fn metadata_error_text(move e: redspine_metadata.MetadataError) -> str {
+    match e {
+        .InvalidIsbn { .. } => "invalid ISBN".clone(),
+        .InvalidQuery { detail } => detail.clone(),
+        .Network { detail } => "provider unavailable: ${detail.clone()}".clone(),
+        .Http { status, .. } => "provider returned HTTP ${status}".clone(),
+        .Parse { detail } => "provider response error: ${detail.clone()}".clone(),
+    }
+}
+
+pub fn metadata_enrich_work(
+    work_id: str, isbn_opt: Option<str>, q_opt: Option<str>, author_opt: Option<str>, now_ms: i64,
+) -> Result<EnrichOutcome, str>
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, redspine_egress.TlsNative, std.mem.Arena } {
+    let detail: WorkDetail = match (try get_work_detail(work_id.clone())) {
+        .Ok(Option.Some(d)) => d,
+        _ => return Result.Err("work not found"),
+    }
+    let isbn: str = match isbn_opt { .Some(v) => v.trim().clone(), .None => "".clone() }
+    let q: str = match q_opt { .Some(v) => v.trim().clone(), .None => detail.title.clone() }
+    let author: str = match author_opt {
+        .Some(v) => v.trim().clone(),
+        .None => if detail.authors.len() > 0u64 { detail.authors[0].clone() } else { "".clone() },
+    }
+    let lookup: LookupOutcome = match metadata_lookup_cached(isbn.clone(), q, author, 3u64, now_ms) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(metadata_error_text(e)),
+    }
+    let claims_recorded: u64 = 0u64
+    let confidence: f64 = if isbn.len() > 0u64 { 0.9 } else { 0.7 }
+    let n: u64 = if lookup.candidates.len() > 3u64 { 3u64 } else { lookup.candidates.len() }
+    for i in 0..n {
+        let c = lookup.candidates[i]
+        if c.title.trim().len > 0u64 {
+            metadata_record_claim(work_id.clone(), "title".clone(), std.json.encode(c.title.trim().clone()), "provider".clone(), c.source.clone(), c.source_ref.clone(), confidence, now_ms)
+            claims_recorded += 1u64
+        }
+        if c.subtitle.trim().len > 0u64 {
+            metadata_record_claim(work_id.clone(), "subtitle".clone(), std.json.encode(c.subtitle.trim().clone()), "provider".clone(), c.source.clone(), c.source_ref.clone(), confidence, now_ms)
+            claims_recorded += 1u64
+        }
+        if c.authors.len() > 0u64 {
+            metadata_record_claim(work_id.clone(), "authors".clone(), std.json.encode(c.authors.clone()), "provider".clone(), c.source.clone(), c.source_ref.clone(), confidence, now_ms)
+            claims_recorded += 1u64
+        }
+        match c.publish_year {
+            .Some(y) => {
+                let ys: str = "${y}"
+                metadata_record_claim(work_id.clone(), "first_published".clone(), std.json.encode(ys), "provider".clone(), c.source.clone(), c.source_ref.clone(), confidence, now_ms)
+                claims_recorded += 1u64
+            }
+            .None => {}
+        }
+    }
+    let applied: Vec<str> = metadata_resolve_work_claims(work_id.clone(), now_ms)
+    let review: MetadataReviewResponse = match metadata_review(work_id) {
+        .Some(r) => r,
+        .None => return Result.Err("could not load metadata review"),
+    }
+    Result.Ok(EnrichOutcome {
+        review: review
+        applied_fields: applied
+        cache_hit: lookup.cache_hit
+        candidates: lookup.candidates.len()
+        claims_recorded: claims_recorded
+        outcome: lookup.outcome
+    })
+}

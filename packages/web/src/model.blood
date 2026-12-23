@@ -11,6 +11,7 @@ pub enum Screen {
     Imports
     WorkDetail
     Devices
+    Jobs
 }
 
 @derive(Copy, Eq)
@@ -37,6 +38,14 @@ pub enum Await {
     Devices
     PairingCode
     RevokeDevice
+    WorkMetadata
+    MetadataEnrich
+    MetadataAccept
+    MetadataLock
+    JobsList
+    JobCancel
+    JobRetry
+    JobsRun
 }
 
 pub struct Work {
@@ -311,6 +320,46 @@ pub struct PairingCodeInfo {
     pub qr_payload: str = ""
 }
 
+pub struct MetadataClaim {
+    pub source_kind: str = ""
+    pub source_name: str = ""
+    pub source_ref: str = ""
+    pub value_json: str = ""
+    pub confidence_pct: u64 = 0u64
+    pub fetched_at: i64 = 0i64
+}
+
+pub struct MetadataField {
+    pub field: str = ""
+    pub current_value: str = ""
+    pub locked: bool = false
+    pub needs_review: bool = false
+    pub claims: Vec<MetadataClaim> = []
+}
+
+pub struct MetadataReview {
+    pub work_id: str = ""
+    pub fields: Vec<MetadataField> = []
+}
+
+pub struct JobItem {
+    pub id: str = ""
+    pub kind: str = ""
+    pub state: str = ""
+    pub payload_json: str = ""
+    pub result_json: str = ""
+    pub error: str = ""
+    pub attempts: u64 = 0u64
+    pub max_attempts: u64 = 0u64
+    pub dedupe_key: str = ""
+    pub progress: u64 = 0u64
+    pub cancel_requested: bool = false
+    pub created_at: i64 = 0i64
+    pub updated_at: i64 = 0i64
+    pub started_at: i64 = 0i64
+    pub finished_at: i64 = 0i64
+}
+
 pub struct Model {
     pub screen: Screen = .Boot
     pub boot_error: str = ""
@@ -405,6 +454,19 @@ pub struct Model {
     pub pairing_error: str = ""
     pub pairing_notice: str = ""
     pub revoke_busy_id: str = ""
+    pub work_metadata: Option<MetadataReview> = .None
+    pub work_metadata_loading: bool = false
+    pub work_metadata_loaded: bool = false
+    pub work_metadata_error: str = ""
+    pub work_metadata_notice: str = ""
+    pub metadata_action_busy: bool = false
+    pub metadata_isbn: str = ""
+    pub jobs: Vec<JobItem> = []
+    pub jobs_loading: bool = false
+    pub jobs_loaded: bool = false
+    pub jobs_error: str = ""
+    pub jobs_notice: str = ""
+    pub job_busy_id: str = ""
     /// Incremented on screen navigation / content-changing actions so scroll containers remount at top.
     pub view_rev: u64 = 0u64
 }
@@ -639,6 +701,76 @@ pub fn metadata_path(q: str, author: str, isbn: str, limit: u64) -> str {
     path
 }
 
+pub fn work_metadata_path(id: str) -> str {
+    let s = "/api/v1/works/"
+    s.push(encode_query(id))
+    s.push("/metadata")
+    s
+}
+
+pub fn work_metadata_enrich_path(id: str) -> str {
+    let s = "/api/v1/works/"
+    s.push(encode_query(id))
+    s.push("/metadata/enrich")
+    s
+}
+
+pub fn work_metadata_accept_path(id: str) -> str {
+    let s = "/api/v1/works/"
+    s.push(encode_query(id))
+    s.push("/metadata/accept")
+    s
+}
+
+pub fn work_metadata_lock_path(id: str) -> str {
+    let s = "/api/v1/works/"
+    s.push(encode_query(id))
+    s.push("/metadata/lock")
+    s
+}
+
+pub fn jobs_path() -> str {
+    "/api/v1/jobs?limit=100"
+}
+
+pub fn job_cancel_path(id: str) -> str {
+    let s = "/api/v1/jobs/"
+    s.push(encode_query(id))
+    s.push("/cancel")
+    s
+}
+
+pub fn job_retry_path(id: str) -> str {
+    let s = "/api/v1/jobs/"
+    s.push(encode_query(id))
+    s.push("/retry")
+    s
+}
+
+pub fn metadata_enrich_body(isbn: str) -> str {
+    let o = std.json.object()
+    let ti = isbn.trim()
+    if ti.len() > 0 {
+        o.push("isbn", json_str(ti))
+    }
+    o.finish().encode()
+}
+
+pub fn metadata_accept_body(field: str, source_kind: str, source_name: str) -> str {
+    let o = std.json.object()
+    o.push("field", json_str(field))
+    o.push("source_kind", json_str(source_kind))
+    o.push("source_name", json_str(source_name))
+    o.finish().encode()
+}
+
+pub fn metadata_lock_body(field: str, locked: bool) -> str {
+    let o = std.json.object()
+    o.push("field", json_str(field))
+    o.push("locked", std.json.Value.Bool { value: locked })
+    o.finish().encode()
+}
+
 pub fn request_json(req: Req) -> str {
     let o = std.json.object()
     o.push("id", std.json.Value.from_u64(req.id))
@@ -722,6 +854,36 @@ pub fn field_bool(v: std.json.Value, key: str) -> bool {
     } else {
         false
     }
+}
+
+pub fn field_f64(v: std.json.Value, key: str) -> f64 {
+    if v is .Object {
+        match v.get_view(key) {
+            .Some(x) => x.as_f64() ?? 0.0,
+            .None => 0.0,
+        }
+    } else {
+        0.0
+    }
+}
+
+/// Human-readable form of a JSON-encoded metadata claim value (string or string list).
+pub fn claim_value_text(value_json: str) -> str {
+    let v = try { std.json.Value.parse(value_json)? } catch { std.json.Bad { .. } => return value_json.clone() }
+    if v.as_str() is .Some(s) { return s.clone() }
+    if v is .List {
+        let out = ""
+        let n = v.len()
+        for i in 0..n {
+            let item = v.at(i) ?? std.json.Value.Null
+            if item.as_str() is .Some(s) {
+                if out.len() > 0 { out.push(", ") }
+                out.push(s.clone())
+            }
+        }
+        if out.len() > 0 { return out }
+    }
+    value_json.clone()
 }
 
 pub fn field_opt_u64(v: std.json.Value, key: str) -> Option<u64> {
@@ -998,6 +1160,106 @@ pub fn parse_lookup(body: str) -> Option<Vec<MetadataCandidate>> {
     for i in 0..n {
         let raw = items.at(i) ?? std.json.Value.Null
         if parse_candidate(raw) is .Some(c) { out.push(c) }
+    }
+    .Some(out)
+}
+
+pub fn parse_metadata_claim(v: std.json.Value) -> MetadataClaim {
+    let conf = field_f64(v, "confidence")
+    MetadataClaim {
+        source_kind: field_str(v, "source_kind")
+        source_name: field_str(v, "source_name")
+        source_ref: field_str(v, "source_ref")
+        value_json: field_str(v, "value_json")
+        confidence_pct: (conf * 100.0).to_u64()
+        fetched_at: field_u64(v, "fetched_at").to_i64()
+    }
+}
+
+pub fn parse_metadata_review_obj(v: std.json.Value) -> Option<MetadataReview> {
+    let work_id = field_str(v, "work_id")
+    let fields_raw = match v.get_view("fields") {
+        .Some(x) => x.clone(),
+        .None => return .None,
+    }
+    if !(fields_raw is .List) { return .None }
+    let out: Vec<MetadataField> = []
+    let n = fields_raw.len()
+    for i in 0..n {
+        let raw = fields_raw.at(i) ?? std.json.Value.Null
+        let fname = field_str(raw, "field")
+        if fname.len() == 0 { continue }
+        let claims: Vec<MetadataClaim> = []
+        if raw is .Object {
+            if raw.get_view("claims") is .Some(cv) {
+                if cv is .List {
+                    let cn = cv.len()
+                    for ci in 0..cn {
+                        let craw = cv.at(ci) ?? std.json.Value.Null
+                        claims.push(parse_metadata_claim(craw))
+                    }
+                }
+            }
+        }
+        out.push(MetadataField {
+            field: fname
+            current_value: field_str(raw, "current_value")
+            locked: field_bool(raw, "locked")
+            needs_review: field_bool(raw, "needs_review")
+            claims: move claims
+        })
+    }
+    .Some(MetadataReview { work_id: work_id, fields: move out })
+}
+
+pub fn parse_metadata_review(body: str) -> Option<MetadataReview> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    parse_metadata_review_obj(v)
+}
+
+pub fn parse_enrich_review(body: str) -> Option<MetadataReview> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    let meta = match v.get_view("metadata") {
+        .Some(m) => m.clone(),
+        .None => return .None,
+    }
+    parse_metadata_review_obj(meta)
+}
+
+pub fn parse_job_item(v: std.json.Value) -> Option<JobItem> {
+    let id = field_str(v, "id")
+    if id.len() == 0 { return .None }
+    .Some(JobItem {
+        id: id
+        kind: field_str(v, "kind")
+        state: field_str(v, "state")
+        payload_json: field_str(v, "payload_json")
+        result_json: field_str(v, "result_json")
+        error: field_str(v, "error")
+        attempts: field_u64(v, "attempts")
+        max_attempts: field_u64(v, "max_attempts")
+        dedupe_key: field_str(v, "dedupe_key")
+        progress: field_u64(v, "progress")
+        cancel_requested: field_bool(v, "cancel_requested")
+        created_at: field_u64(v, "created_at").to_i64()
+        updated_at: field_u64(v, "updated_at").to_i64()
+        started_at: field_u64(v, "started_at").to_i64()
+        finished_at: field_u64(v, "finished_at").to_i64()
+    })
+}
+
+pub fn parse_jobs(body: str) -> Option<Vec<JobItem>> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    let items = match v.get_view("items") {
+        .Some(x) => x.clone(),
+        .None => return .None,
+    }
+    if !(items is .List) { return .None }
+    let out: Vec<JobItem> = []
+    let n = items.len()
+    for i in 0..n {
+        let raw = items.at(i) ?? std.json.Value.Null
+        if parse_job_item(raw) is .Some(j) { out.push(j) }
     }
     .Some(out)
 }
@@ -1499,6 +1761,133 @@ pub fn Model.submit_login(mut m: Model) {
     }
 }
 
+pub fn Model.request_work_metadata(mut m: Model) {
+    if m.work_detail_id.len() == 0 { return }
+    if m.work_metadata_loading { return }
+    m.work_metadata_loading = true
+    m.work_metadata_error = ""
+    let path = work_metadata_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .WorkMetadata)
+    if req_id == 0u64 {
+        m.work_metadata_loading = false
+        m.work_metadata_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.reload_work_metadata(mut m: Model) {
+    if m.work_detail_id.len() == 0 { return }
+    if m.work_metadata_loading { return }
+    m.work_metadata_loading = true
+    m.work_metadata_error = ""
+    let path = work_metadata_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .WorkMetadata)
+    if req_id == 0u64 {
+        m.work_metadata_loading = false
+        m.work_metadata_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.re_enrich_work(mut m: Model) {
+    if m.metadata_action_busy || m.work_detail_id.len() == 0 { return }
+    m.metadata_action_busy = true
+    m.work_metadata_error = ""
+    m.work_metadata_notice = ""
+    let path = work_metadata_enrich_path(m.work_detail_id)
+    let body = metadata_enrich_body(m.metadata_isbn)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .MetadataEnrich)
+    if req_id == 0u64 {
+        m.metadata_action_busy = false
+        m.work_metadata_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.accept_claim(mut m: Model, field: str, source_kind: str, source_name: str) {
+    if m.metadata_action_busy || m.work_detail_id.len() == 0 { return }
+    m.metadata_action_busy = true
+    m.work_metadata_error = ""
+    m.work_metadata_notice = ""
+    let path = work_metadata_accept_path(m.work_detail_id)
+    let body = metadata_accept_body(field, source_kind, source_name)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .MetadataAccept)
+    if req_id == 0u64 {
+        m.metadata_action_busy = false
+        m.work_metadata_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.toggle_metadata_lock(mut m: Model, field: str, locked: bool) {
+    if m.metadata_action_busy || m.work_detail_id.len() == 0 { return }
+    m.metadata_action_busy = true
+    m.work_metadata_error = ""
+    m.work_metadata_notice = ""
+    let path = work_metadata_lock_path(m.work_detail_id)
+    let body = metadata_lock_body(field, locked)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .MetadataLock)
+    if req_id == 0u64 {
+        m.metadata_action_busy = false
+        m.work_metadata_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_jobs(mut m: Model) {
+    if m.jobs_loading { return }
+    m.jobs_loading = true
+    m.jobs_error = ""
+    let path = jobs_path()
+    let req_id = m.outbox.enqueue("GET", path, "", "", .JobsList)
+    if req_id == 0u64 {
+        m.jobs_loading = false
+        m.jobs_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.enter_jobs(mut m: Model) {
+    m.screen = .Jobs
+    m.view_rev = m.view_rev + 1u64
+    m.jobs_notice = ""
+    m.jobs_error = ""
+    m.job_busy_id = ""
+    m.refresh_jobs()
+}
+
+pub fn Model.cancel_job(mut m: Model, id: str) {
+    if id.len() == 0 || m.job_busy_id.len() > 0 { return }
+    m.job_busy_id = id.clone()
+    m.jobs_error = ""
+    m.jobs_notice = ""
+    let path = job_cancel_path(id)
+    let req_id = m.outbox.enqueue("POST", path, "", m.csrf, .JobCancel)
+    if req_id == 0u64 {
+        m.job_busy_id = ""
+        m.jobs_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.retry_job(mut m: Model, id: str) {
+    if id.len() == 0 || m.job_busy_id.len() > 0 { return }
+    m.job_busy_id = id.clone()
+    m.jobs_error = ""
+    m.jobs_notice = ""
+    let path = job_retry_path(id)
+    let req_id = m.outbox.enqueue("POST", path, "", m.csrf, .JobRetry)
+    if req_id == 0u64 {
+        m.job_busy_id = ""
+        m.jobs_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.run_jobs(mut m: Model) {
+    if m.job_busy_id.len() > 0 { return }
+    m.job_busy_id = "run".clone()
+    m.jobs_error = ""
+    m.jobs_notice = ""
+    let req_id = m.outbox.enqueue("POST", "/api/v1/jobs/run", "", m.csrf, .JobsRun)
+    if req_id == 0u64 {
+        m.job_busy_id = ""
+        m.jobs_error = "A request is already in progress"
+    }
+}
+
 pub fn Model.refresh_works(mut m: Model) {
     if m.screen != .Catalog { return }
     if m.works_loading { return }
@@ -1572,6 +1961,13 @@ pub fn Model.enter_catalog(mut m: Model) {
     m.delete_confirm = false
     m.delete_busy = false
     m.delete_error = ""
+    m.work_metadata = .None
+    m.work_metadata_loading = false
+    m.work_metadata_loaded = false
+    m.work_metadata_error = ""
+    m.work_metadata_notice = ""
+    m.metadata_action_busy = false
+    m.metadata_isbn = ""
     m.refresh_works()
     m.refresh_overview()
 }
@@ -1667,6 +2063,7 @@ pub fn Model.refresh(mut m: Model) {
         }
         .WorkDetail => m.reload_work_detail()
         .Devices => m.refresh_devices()
+        .Jobs => m.refresh_jobs()
         _ => {}
     }
 }
@@ -1862,6 +2259,13 @@ pub fn Model.open_work(mut m: Model, id: str) {
     m.delete_confirm = false
     m.delete_busy = false
     m.delete_error = ""
+    m.work_metadata = .None
+    m.work_metadata_loading = false
+    m.work_metadata_loaded = false
+    m.work_metadata_error = ""
+    m.work_metadata_notice = ""
+    m.metadata_action_busy = false
+    m.metadata_isbn = ""
     let path = work_detail_path(id)
     let req_id = m.outbox.enqueue("GET", path, "", "", .WorkDetail)
     if req_id == 0u64 {
@@ -2028,6 +2432,19 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.pairing_error = ""
     m.pairing_notice = ""
     m.revoke_busy_id = ""
+    m.work_metadata = .None
+    m.work_metadata_loading = false
+    m.work_metadata_loaded = false
+    m.work_metadata_error = ""
+    m.work_metadata_notice = ""
+    m.metadata_action_busy = false
+    m.metadata_isbn = ""
+    m.jobs.clear()
+    m.jobs_loading = false
+    m.jobs_loaded = false
+    m.jobs_error = ""
+    m.jobs_notice = ""
+    m.job_busy_id = ""
 }
 
 pub fn Model.on_response(mut m: Model, status: u32, body: str) {
@@ -2056,6 +2473,14 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .Devices => m.on_devices(status, body)
         .PairingCode => m.on_pairing_code(status, body)
         .RevokeDevice => m.on_revoke_device(status, body)
+        .WorkMetadata => m.on_work_metadata(status, body)
+        .MetadataEnrich => m.on_metadata_enrich(status, body)
+        .MetadataAccept => m.on_metadata_accept(status, body)
+        .MetadataLock => m.on_metadata_lock(status, body)
+        .JobsList => m.on_jobs(status, body)
+        .JobCancel => m.on_job_action(status, body, "Job canceled")
+        .JobRetry => m.on_job_action(status, body, "Job queued for retry")
+        .JobsRun => m.on_job_action(status, body, "Processed queued jobs")
         .None => {}
     }
 }
@@ -2457,6 +2882,7 @@ priv fn Model.on_work_detail(mut m: Model, status: u32, body: str) {
                 m.work_detail_loaded = true
                 m.work_detail_error = ""
                 m.request_work_reading()
+                m.request_work_metadata()
             }
             .None => {
                 m.work_detail_loaded = true
@@ -2602,6 +3028,140 @@ priv fn Model.on_revoke_device(mut m: Model, status: u32, body: str) {
     let msg = problem_message(status, body, "Could not revoke device")
     if status == 404u32 { m.refresh_devices() }
     m.devices_error = move msg
+}
+
+priv fn Model.on_work_metadata(mut m: Model, status: u32, body: str) {
+    m.work_metadata_loading = false
+    m.work_metadata_loaded = true
+    if status == 200u32 {
+        match parse_metadata_review(body) {
+            .Some(r) => {
+                m.work_metadata = .Some(move r)
+                m.work_metadata_error = ""
+            }
+            .None => {
+                m.work_metadata = .None
+                m.work_metadata_error = "Unexpected metadata review response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.work_metadata = .None
+    m.work_metadata_error = problem_message(status, body, "Could not load metadata sources")
+}
+
+priv fn Model.on_metadata_enrich(mut m: Model, status: u32, body: str) {
+    m.metadata_action_busy = false
+    if status == 200u32 {
+        match parse_enrich_review(body) {
+            .Some(r) => {
+                m.work_metadata = .Some(move r)
+                m.work_metadata_loaded = true
+                m.work_metadata_error = ""
+                m.work_metadata_notice = "Metadata enriched — review suggestions below"
+            }
+            .None => {
+                m.work_metadata_error = "Unexpected enrich response from server"
+            }
+        }
+        m.reload_work_detail()
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.work_metadata_error = problem_message(status, body, "Could not re-enrich metadata")
+}
+
+priv fn Model.on_metadata_accept(mut m: Model, status: u32, body: str) {
+    m.metadata_action_busy = false
+    if status == 200u32 {
+        match parse_metadata_review(body) {
+            .Some(r) => {
+                m.work_metadata = .Some(move r)
+                m.work_metadata_error = ""
+                m.work_metadata_notice = "Metadata claim accepted and field locked"
+            }
+            .None => {
+                m.work_metadata_error = "Unexpected metadata response from server"
+            }
+        }
+        m.reload_work_detail()
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.work_metadata_error = problem_message(status, body, "Could not accept metadata claim")
+}
+
+priv fn Model.on_metadata_lock(mut m: Model, status: u32, body: str) {
+    m.metadata_action_busy = false
+    if status == 200u32 {
+        match parse_metadata_review(body) {
+            .Some(r) => {
+                m.work_metadata = .Some(move r)
+                m.work_metadata_error = ""
+                m.work_metadata_notice = "Metadata lock updated"
+            }
+            .None => {
+                m.work_metadata_error = "Unexpected metadata response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.work_metadata_error = problem_message(status, body, "Could not update metadata lock")
+}
+
+priv fn Model.on_jobs(mut m: Model, status: u32, body: str) {
+    m.jobs_loading = false
+    m.jobs_loaded = true
+    if status == 200u32 {
+        match parse_jobs(body) {
+            .Some(items) => {
+                m.jobs = move items
+                m.jobs_error = ""
+            }
+            .None => {
+                m.jobs_loaded = true
+                m.jobs_error = "Unexpected jobs response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.jobs_loaded = true
+    m.jobs_error = problem_message(status, body, "Could not load jobs")
+}
+
+priv fn Model.on_job_action(mut m: Model, status: u32, body: str, ok_notice: str) {
+    m.job_busy_id = ""
+    if status == 200u32 {
+        m.jobs_error = ""
+        m.jobs_notice = ok_notice.clone()
+        m.refresh_jobs()
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    let msg = problem_message(status, body, "Job action failed")
+    m.refresh_jobs()
+    m.jobs_error = move msg
 }
 
 priv fn Model.on_create(mut m: Model, status: u32, body: str) {

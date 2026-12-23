@@ -21,13 +21,13 @@ All eight spikes are complete and combined: see [M1-spikes.md](M1-spikes.md) for
 
 | Package | Record | Status |
 |---|---|---|
-| `packages/server` (`redspine_server`) | [packages/server/RESULTS.md](../../packages/server/RESULTS.md) | **done (core + sync + ingest + reading APIs)** — 14 tests; 78 contract + 62 ingest + 63 sync live checks; restart persisted |
+| `packages/server` (`redspine_server`) | [packages/server/RESULTS.md](../../packages/server/RESULTS.md) | **done (core + sync + ingest + reading + metadata/jobs)** — 15 tests; 78 contract + 62 ingest + 63 sync live checks; restart persisted |
 | `packages/sync-store` (`redspine_sync_store`) | [packages/sync-store/RESULTS.md](../../packages/sync-store/RESULTS.md) | **done** — 10 tests incl. snapshot JSON; replay hash parity; file-backed |
-| `packages/web` (`redspine_web`) | [packages/web/RESULTS.md](../../packages/web/RESULTS.md) | **done** — wasm 1,127,128 B; 26 VM tests; real-server Firefox smoke OK (upload/imports/approve/reject/detail/metadata/devices pairing + revoke) |
+| `packages/web` (`redspine_web`) | [packages/web/RESULTS.md](../../packages/web/RESULTS.md) | **done** — wasm 1,318,728 B; 30 VM tests; real-server Firefox smoke OK (upload/imports/approve/reject/detail/metadata sources + jobs/devices pairing + revoke) |
 | `packages/egress` (`redspine_egress`) | [packages/egress/RESULTS.md](../../packages/egress/RESULTS.md) | **done (Linux x86-64)** — 3/3 tests + 26/26 live TLS checks (local mock + public); Android ABI pending |
 | `packages/metadata` (`redspine_metadata`) | [packages/metadata/RESULTS.md](../../packages/metadata/RESULTS.md) | **done (OpenLibrary)** — 3/3 tests + 11/11 live lookup checks via `/api/v1/metadata/lookup` |
 | `packages/android` (`redspine_android`) | [packages/android/RESULTS.md](../../packages/android/RESULTS.md) | **wired + emulator-verified** — 27 core tests; APK 5,571,060 B; 57/57 base + 72/72 EPUB/annotations/contents/search + 37/37 PDF + 41/41 HTTPS/TLS/Keystore runtime checks (pairing, catalog, EPUB + PDF readers, dwell-gated sync, resume, outbox, HTTPS + Keystore-encrypted token; soft-IME polish pending) |
 
 Full M2 summary and verified numbers: [M2-product.md](M2-product.md); one-shot check script: `bash scripts/verify-m2.sh` (PASS=20 FAIL=0).
 
-M3 ingest pipeline: [M3-ingest.md](M3-ingest.md) — **57/57** live ingest checks; sync suite uses a real uploaded EPUB. M4 reading/Android reader: [M4-reader.md](M4-reader.md) — **63/63** sync checks, Android reader runtime **47/47**, base runtime **56/56** (`PASS=20 FAIL=0` in `scripts/verify-m2.sh`).
+M3 ingest pipeline: [M3-ingest.md](M3-ingest.md) — **57/57** live ingest checks; sync suite uses a real uploaded EPUB. M4 reading/Android reader: [M4-reader.md](M4-reader.md) — **63/63** sync checks, Android reader runtime **47/47**, base runtime **56/56**. M5 metadata/jobs + admin extension: [M5-library.md](M5-library.md) — server **15/15** tests, Web VM **30/30**, offline gate **17/17** (`PASS=17 FAIL=0` in `scripts/verify-m2.sh` with public/Android skipped).

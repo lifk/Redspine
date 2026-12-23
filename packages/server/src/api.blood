@@ -40,6 +40,14 @@ priv const ROUTE_ANNOTATIONS: u32 = 36u32
 priv const ROUTE_READING_OVERVIEW: u32 = 37u32
 priv const ROUTE_WORK_DELETE: u32 = 38u32
 priv const ROUTE_WORK_PATCH: u32 = 39u32
+priv const ROUTE_WORK_METADATA: u32 = 40u32
+priv const ROUTE_WORK_METADATA_ENRICH: u32 = 41u32
+priv const ROUTE_WORK_METADATA_ACCEPT: u32 = 42u32
+priv const ROUTE_WORK_METADATA_LOCK: u32 = 43u32
+priv const ROUTE_JOBS_GET: u32 = 44u32
+priv const ROUTE_JOBS_RUN: u32 = 45u32
+priv const ROUTE_JOB_CANCEL: u32 = 46u32
+priv const ROUTE_JOB_RETRY: u32 = 47u32
 
 priv const API_CSP: str = "default-src 'none'; frame-ancestors 'none'"
 priv const ADMIN_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
@@ -244,7 +252,7 @@ fn trim_optional_text(v: Option<str>) -> Option<str> {
 }
 
 /// The Redspine API + admin static hosting exchange.
-pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs, ServerEnv, SodiumSys, redspine_egress.TlsNative, std.mem.Arena } {
+pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, ServerEnv, SodiumSys, redspine_egress.TlsNative, std.mem.Arena } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let discard: http.BodyPlan = http.BodyPlan.Discard
         // Bodies are buffered up to the server-wide 1 MiB limit and each handler enforces its
@@ -288,6 +296,14 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         b.add_with_plan(http.Method.Get, "/api/v1/works/{id}/reading", ROUTE_WORK_READING, discard)?
         b.add_with_plan(http.Method.Delete, "/api/v1/works/{id}", ROUTE_WORK_DELETE, discard)?
         b.add_with_plan(http.Method.Patch, "/api/v1/works/{id}", ROUTE_WORK_PATCH, work_buf)?
+        b.add_with_plan(http.Method.Get, "/api/v1/works/{id}/metadata", ROUTE_WORK_METADATA, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/works/{id}/metadata/enrich", ROUTE_WORK_METADATA_ENRICH, work_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/works/{id}/metadata/accept", ROUTE_WORK_METADATA_ACCEPT, work_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/works/{id}/metadata/lock", ROUTE_WORK_METADATA_LOCK, work_buf)?
+        b.add_with_plan(http.Method.Get, "/api/v1/jobs", ROUTE_JOBS_GET, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/jobs/run", ROUTE_JOBS_RUN, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/jobs/{id}/cancel", ROUTE_JOB_CANCEL, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/jobs/{id}/retry", ROUTE_JOB_RETRY, discard)?
         b.add_with_plan(http.Method.Get, "/api/v1/annotations", ROUTE_ANNOTATIONS, discard)?
         b.add_with_plan(http.Method.Get, "/api/v1/reading/overview", ROUTE_READING_OVERVIEW, discard)?
         b.add_with_plan(http.Method.Get, "/admin", ROUTE_ADMIN_INDEX, discard)?
@@ -405,6 +421,30 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         }
         if rid == ROUTE_WORK_PATCH {
             return http.Outcome.Reply(handle_work_patch(req))
+        }
+        if rid == ROUTE_WORK_METADATA {
+            return http.Outcome.Reply(handle_work_metadata(req))
+        }
+        if rid == ROUTE_WORK_METADATA_ENRICH {
+            return http.Outcome.Reply(handle_work_metadata_enrich(req))
+        }
+        if rid == ROUTE_WORK_METADATA_ACCEPT {
+            return http.Outcome.Reply(handle_work_metadata_accept(req))
+        }
+        if rid == ROUTE_WORK_METADATA_LOCK {
+            return http.Outcome.Reply(handle_work_metadata_lock(req))
+        }
+        if rid == ROUTE_JOBS_GET {
+            return http.Outcome.Reply(handle_jobs_get(req))
+        }
+        if rid == ROUTE_JOBS_RUN {
+            return http.Outcome.Reply(handle_jobs_run(req))
+        }
+        if rid == ROUTE_JOB_CANCEL {
+            return http.Outcome.Reply(handle_job_cancel(req))
+        }
+        if rid == ROUTE_JOB_RETRY {
+            return http.Outcome.Reply(handle_job_retry(req))
         }
         if rid == ROUTE_ADMIN_INDEX || rid == ROUTE_ADMIN_INDEX_SLASH {
             return http.Outcome.Reply(serve_admin_index())
@@ -778,11 +818,13 @@ fn handle_works_post(req: http.Request) -> http.Response needs { sql.Db, std.sys
     }
     let subtitle: Option<str> = trim_optional_text(input.subtitle.clone())
     let description: Option<str> = trim_optional_text(input.description.clone())
+    let created_at: i64 = now_ms()
     let work: WorkView = try {
-        create_work(work_id.clone(), title, authors, subtitle, description, now_ms())?
+        create_work(work_id.clone(), title.clone(), authors.clone(), subtitle.clone(), description.clone(), created_at)?
     } catch {
         _ => return error_500(),
     }
+    metadata_record_initial_claims(work_id.clone(), title, subtitle, description, authors, "web".clone(), created_at)
     let location: str = "/api/v1/works/${work_id}"
     let r: http.Response = http.Response.json(201u16, work)
     r.with_header("Location", location)

@@ -46,7 +46,7 @@ fn metadata_error_response(e: redspine_metadata.MetadataError) -> http.Response 
 }
 
 /// GET /api/v1/metadata/lookup?q=&author=&isbn=&limit= — lookup only; creates nothing.
-pub fn handle_metadata_lookup(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+pub fn handle_metadata_lookup(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Env, redspine_egress.TlsNative, std.mem.Arena } {
     match authenticate_any(req) {
         .Web(_) => (),
         .Device(_) => (),
@@ -88,30 +88,14 @@ pub fn handle_metadata_lookup(req: http.Request) -> http.Response needs { sql.Db
     if isbn.len() == 0u64 && q.len() == 0u64 && author.len() == 0u64 {
         return error_422("provide q/title or isbn")
     }
-    let result: Result<Vec<redspine_metadata.ProviderCandidate>, redspine_metadata.MetadataError> = if isbn.len() > 0u64 {
-        redspine_metadata.lookup_isbn(isbn.clone(), 10_000u32)
-    } else {
-        redspine_metadata.lookup_search(q.clone(), author.clone(), limit, 10_000u32)
-    }
-    let cands: Vec<redspine_metadata.ProviderCandidate> = match result {
+    let outcome: LookupOutcome = match metadata_lookup_cached(isbn.clone(), q.clone(), author.clone(), limit, now_ms()) {
         .Ok(v) => v,
         .Err(e) => return metadata_error_response(e),
     }
-    let views: Vec<MetadataCandidateView> = Vec.with_capacity<MetadataCandidateView>(cands.len())
-    for i in 0..cands.len() {
-        let c = cands[i]
-        views.push(MetadataCandidateView {
-            source: c.source.clone(),
-            source_ref: c.source_ref.clone(),
-            title: c.title.clone(),
-            subtitle: c.subtitle.clone(),
-            authors: c.authors.clone(),
-            publish_year: c.publish_year.clone(),
-            publishers: c.publishers.clone(),
-            isbn13: c.isbn13.clone(),
-            cover_id: c.cover_id.clone(),
-            cover_url: c.cover_url.clone(),
-        })
-    }
-    http.Response.json(200u16, MetadataLookupResponse { candidates: views })
+    let cache_header: str = if outcome.cache_hit { "hit".clone() } else { "miss".clone() }
+    let views: Vec<MetadataCandidateView> = metadata_candidate_views(outcome.candidates)
+    let resp: http.Response = http.Response.json(200u16, MetadataLookupResponse { candidates: views })
+    resp.with_header("X-Redspine-Metadata-Cache", cache_header)
+        .with_header("X-Redspine-Metadata-Outcome", outcome.outcome.clone())
+        .with_header("X-Redspine-Metadata-Cache-Key", outcome.cache_key.clone())
 }

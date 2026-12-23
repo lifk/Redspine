@@ -642,3 +642,12 @@ sources and evidence changed.
   `smoke-reader` device, creates a pairing code (DB `pairing_code` rows 1→2), and revokes the
   device (DB revoked row ≥1); `WEB REAL SMOKE OK`. Wasm **1,127,128 B**; screenshots
   `evidence/real-devices.png`, `real-pairing-code.png`, `real-device-revoked.png`.
+
+## Extension — Metadata sources & Jobs screen (2026-12-23)
+
+- **Work detail metadata panel:** loads `GET /api/v1/works/{id}/metadata` alongside reading progress; shows each field (current value, locked / needs review), provenance-tagged claims with decoded value + confidence, **Accept claim**, **Lock current value / Unlock field**, optional ISBN input and **Re-enrich from providers** (`POST /works/{id}/metadata/enrich`), with notices/errors and 401 session cleanup. Enrich/accept reload work detail so title/authors updates appear immediately.
+- **Jobs screen:** new nav tab (`Jobs`) lists jobs from `GET /api/v1/jobs?limit=100` (kind, state, attempts/max, progress, dedupe key, payload/result/error), **Run queued jobs** (`POST /jobs/run`), **Cancel job** for queued/running/waiting jobs, **Retry job** for failed/canceled jobs; busy/error/notice states and refresh after actions.
+- **Model/tests:** `Screen.Jobs`, `Await.WorkMetadata/MetadataEnrich/MetadataAccept/MetadataLock/JobsList/JobCancel/JobRetry/JobsRun`, claim/review/job parsers, paths/body builders, request/response handlers and session cleanup; new VM tests cover parsing, contract bodies, metadata actions/errors and jobs run/retry/cancel/401 (**30/30** VM tests).
+- **Real browser smoke:** `scripts/web_real_smoke.py` (offline mode sets `REDSPINE_METADATA_FIXTURE=1`) now locks/unlocks a metadata field, re-enriches Quiet River with ISBN 9780441013593, verifies `Dune — provider:fixture (90%)` claims and Accept button, then opens Jobs and verifies `metadata.enrich · succeeded · attempt 1/3 · 100%`; screenshots `evidence/real-metadata-sources.png`, `evidence/real-jobs.png`; `WEB REAL SMOKE OK`.
+- **Artifact:** `web/surface.wasm` **1,318,728 B**, SHA-256 `14f7e7f1f47a2ef849bc18067131759c182bc3acd5678ca416177125e804f70d`. Offline gate `scripts/verify-m2.sh` → **PASS=17 FAIL=0**.
+- **Limits:** metadata UI is single-work only (no bulk enrich); Accept claim buttons all share the same label; no pagination/filter controls on Jobs (server supports `state`/`limit`); no live progress polling (Refresh/Run required).

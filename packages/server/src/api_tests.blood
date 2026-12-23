@@ -35,9 +35,9 @@ priv fn work_body(title: str, authors: Vec<str>) -> WorkCreate {
 }
 
 test "HTTP flow: setup, login/me, cookie/CSRF, works FTS5, errors and logout" {
-    provide { std.sys.Random.Live, std.sys.Clock.Live, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
         let applied: u64 = prepare_database()?
-        assert applied == 8u64
+        assert applied == 9u64
         provide { ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
             let srv: http.TestServer = http.TestServer.new()?
             let health: http.TestRes = srv.get("/healthz")
@@ -209,7 +209,7 @@ test "HTTP flow: setup, login/me, cookie/CSRF, works FTS5, errors and logout" {
 }
 
 test "pairing creates device, Bearer works, device list and revocation enforce CSRF" {
-    provide { std.sys.Random.Live, std.sys.Clock.Live, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
         let _ = prepare_database()?
         provide { ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
             let srv: http.TestServer = http.TestServer.new()?
@@ -289,7 +289,7 @@ test "pairing creates device, Bearer works, device list and revocation enforce C
 }
 
 test "static admin serves fallback page and safe web bundle assets with CSP" {
-    provide { std.sys.Random.Live, std.sys.Clock.Live, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
         provide { ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
             let srv: http.TestServer = http.TestServer.new()?
             let page: http.TestRes = srv.get("/admin")
@@ -321,7 +321,7 @@ test "static admin serves fallback page and safe web bundle assets with CSP" {
             assert not_found.status == 404u16
         }
     }
-    provide { std.sys.Random.Live, std.sys.Clock.Live, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
         std.sys.Fs.make_dir_all("/web")?
         std.sys.Fs.write("/web/index.html", std.bytes.of_str("<html><body>real admin</body></html>"))?
         std.sys.Fs.write("/web/app.js", std.bytes.of_str("console.log('ok');"))?
@@ -373,6 +373,167 @@ test "static admin serves fallback page and safe web bundle assets with CSP" {
     }
 }
 
+test "metadata cache, claims, locks, enrichment and durable job queue" {
+    let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("REDSPINE_METADATA_FIXTURE", "1")])?
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Fixed(env_map), SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 9u64
+        provide { ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            let unauth_lookup: http.TestRes = srv.get("/api/v1/metadata/lookup?q=Dune")
+            assert unauth_lookup.status == 401u16
+
+            let created: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Original Title".clone(),
+                authors: ["Fixture Author".clone()],
+                subtitle: Option.None,
+                description: Option.Some("User description".clone()),
+            }))
+            assert created.status == 201u16
+            let work_id: str = created.json<WorkView>()?.id.clone()
+
+            let review_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}/metadata").header("Cookie", cookie.clone()))
+            assert review_res.status == 200u16
+            let review: MetadataReviewResponse = review_res.json<MetadataReviewResponse>()?
+            assert review.work_id == work_id
+            assert review.fields.len() == 5u64
+            assert review.fields[0].field == "title"
+            assert review.fields[0].current_value == "Original Title"
+            assert review.fields[0].locked == true
+            assert review.fields[0].claims.len() >= 1u64
+            assert review.fields[0].claims[0].source_kind == "user"
+            assert review.fields[1].field == "subtitle"
+            assert review.fields[1].locked == false
+            assert review.fields[1].current_value == ""
+
+            let lookup_miss: http.TestRes = srv.call(http.TestReq.get("/api/v1/metadata/lookup?q=Dune&author=Frank%20Herbert&limit=2").header("Cookie", cookie.clone()))
+            assert lookup_miss.status == 200u16
+            assert header_clone(lookup_miss, "X-Redspine-Metadata-Cache") == "miss"
+            assert header_clone(lookup_miss, "X-Redspine-Metadata-Outcome") == "ok"
+            let lookup_body: MetadataLookupResponse = lookup_miss.json<MetadataLookupResponse>()?
+            assert lookup_body.candidates.len() == 2u64
+            assert lookup_body.candidates[0].title == "Dune"
+            let lookup_hit: http.TestRes = srv.call(http.TestReq.get("/api/v1/metadata/lookup?q=dune&author=frank%20herbert&limit=2").header("Cookie", cookie.clone()))
+            assert lookup_hit.status == 200u16
+            assert header_clone(lookup_hit, "X-Redspine-Metadata-Cache") == "hit"
+            assert lookup_hit.json<MetadataLookupResponse>()?.candidates.len() == 2u64
+
+            let empty_miss: http.TestRes = srv.call(http.TestReq.get("/api/v1/metadata/lookup?isbn=9780000000002").header("Cookie", cookie.clone()))
+            assert empty_miss.status == 200u16
+            assert header_clone(empty_miss, "X-Redspine-Metadata-Cache") == "miss"
+            assert header_clone(empty_miss, "X-Redspine-Metadata-Outcome") == "empty"
+            assert empty_miss.json<MetadataLookupResponse>()?.candidates.len() == 0u64
+            let empty_hit: http.TestRes = srv.call(http.TestReq.get("/api/v1/metadata/lookup?isbn=9780000000002").header("Cookie", cookie.clone()))
+            assert empty_hit.status == 200u16
+            assert header_clone(empty_hit, "X-Redspine-Metadata-Cache") == "hit"
+            assert header_clone(empty_hit, "X-Redspine-Metadata-Outcome") == "empty"
+
+            let enrich_body: str = "{\"q\":\"Dune\",\"author\":\"Frank Herbert\"}"
+            let enrich_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/enrich").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(enrich_body))
+            assert enrich_res.status == 200u16
+            let enrich: MetadataEnrichResponse = enrich_res.json<MetadataEnrichResponse>()?
+            assert enrich.job.kind == "metadata.enrich"
+            assert enrich.job.state == "succeeded"
+            assert enrich.job.attempts == 1u64
+            assert enrich.job.progress == 100u64
+            assert enrich.job.dedupe_key == "metadata.enrich:${work_id}"
+            let job_result: MetadataEnrichJobResult = std.json.decode<MetadataEnrichJobResult>(enrich.job.result_json.clone())?
+            assert job_result.cache_hit == false
+            assert job_result.outcome == "ok"
+            assert job_result.candidates == 3u64
+            assert job_result.claims_recorded == 9u64
+            assert job_result.applied_fields.len() == 1u64 && job_result.applied_fields[0] == "first_published"
+            assert enrich.metadata.fields[4].current_value == "1968"
+            assert enrich.metadata.fields[0].current_value == "Original Title"
+            assert enrich.metadata.fields[0].needs_review == false
+            assert enrich.metadata.fields[0].claims.len() >= 4u64
+
+            let enrich2_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/enrich").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(enrich_body))
+            assert enrich2_res.status == 200u16
+            let enrich2: MetadataEnrichResponse = enrich2_res.json<MetadataEnrichResponse>()?
+            let job_result2: MetadataEnrichJobResult = std.json.decode<MetadataEnrichJobResult>(enrich2.job.result_json.clone())?
+            assert job_result2.cache_hit == true
+            assert job_result2.applied_fields.len() == 0u64
+
+            let accept_body: str = "{\"field\":\"title\",\"source_kind\":\"provider\",\"source_name\":\"fixture\"}"
+            let accept_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/accept").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(accept_body))
+            assert accept_res.status == 200u16
+            let accepted: MetadataReviewResponse = accept_res.json<MetadataReviewResponse>()?
+            assert accepted.fields[0].current_value == "Dune"
+            assert accepted.fields[0].locked == true
+            assert accepted.fields[0].needs_review == false
+            let detail_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}").header("Cookie", cookie.clone()))
+            assert detail_res.status == 200u16
+            let detail: WorkDetail = detail_res.json<WorkDetail>()?
+            assert detail.title == "Dune"
+            assert detail.revision == 3u64
+            assert detail.authors[0] == "Fixture Author"
+
+            let accept_missing: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/accept").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"field\":\"title\",\"source_kind\":\"provider\",\"source_name\":\"nope\"}"))
+            assert accept_missing.status == 404u16
+            let accept_bad_field: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/accept").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"field\":\"isbn\",\"source_kind\":\"provider\",\"source_name\":\"fixture\"}"))
+            assert accept_bad_field.status == 422u16
+            let accept_no_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/accept").header("Cookie", cookie.clone()).header("Content-Type", "application/json").body_text(accept_body.clone()))
+            assert accept_no_csrf.status == 403u16
+
+            let unlock_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/lock").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"field\":\"title\",\"locked\":false}"))
+            assert unlock_res.status == 200u16
+            assert unlock_res.json<MetadataReviewResponse>()?.fields[0].locked == false
+            let lock_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/lock").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"field\":\"title\",\"locked\":true}"))
+            assert lock_res.status == 200u16
+            assert lock_res.json<MetadataReviewResponse>()?.fields[0].locked == true
+            let lock_bad: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/lock").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"field\":\"pages\",\"locked\":true}"))
+            assert lock_bad.status == 422u16
+
+            let jobs_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/jobs").header("Cookie", cookie.clone()))
+            assert jobs_res.status == 200u16
+            let jobs: JobList = jobs_res.json<JobList>()?
+            assert jobs.items.len() >= 2u64
+            assert jobs.items[0].state == "succeeded"
+            let succeeded_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/jobs?state=succeeded&limit=1").header("Cookie", cookie.clone()))
+            assert succeeded_res.status == 200u16
+            assert succeeded_res.json<JobList>()?.items.len() == 1u64
+            let bad_limit: http.TestRes = srv.call(http.TestReq.get("/api/v1/jobs?limit=0").header("Cookie", cookie.clone()))
+            assert bad_limit.status == 422u16
+            let jobs_unauth: http.TestRes = srv.get("/api/v1/jobs")
+            assert jobs_unauth.status == 401u16
+
+            let payload: str = "{\"work_id\":\"${work_id}\",\"isbn\":null,\"q\":\"Dune\",\"author\":\"Frank Herbert\"}"
+            let enqueued: Option<JobView> = job_enqueue("metadata.enrich".clone(), payload, "test:queued".clone(), 3u64, now_ms())
+            let queued: JobView = match enqueued {
+                .Some(j) => j,
+                .None => return,
+            }
+            assert queued.state == "queued"
+            let queued_id: str = queued.id.clone()
+            let cancel_no_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/jobs/${queued_id}/cancel").header("Cookie", cookie.clone()))
+            assert cancel_no_csrf.status == 403u16
+            let cancel_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/jobs/${queued_id}/cancel").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert cancel_res.status == 200u16
+            assert cancel_res.json<JobView>()?.state == "canceled"
+            let retry_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/jobs/${queued_id}/retry").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert retry_res.status == 200u16
+            let retried: JobView = retry_res.json<JobView>()?
+            assert retried.state == "queued"
+            assert retried.attempts == 0u64
+            let run_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/jobs/run").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert run_res.status == 200u16
+            let ran: JobRunResponse = run_res.json<JobRunResponse>()?
+            assert ran.processed >= 1u64
+            assert ran.jobs[0].id == queued_id
+            assert ran.jobs[0].state == "succeeded"
+            let get_job_missing: http.TestRes = srv.call(http.TestReq.post("/api/v1/jobs/019b0000-0000-7000-8000-000000000000/cancel").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert get_job_missing.status == 404u16
+        }
+    }
+}
+
 test "file-backed DB persists setup, session cookie, works, FTS5 and device token across reopen" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live, SodiumSys } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("redspine-server")?
@@ -386,7 +547,7 @@ test "file-backed DB persists setup, session cookie, works, FTS5 and device toke
         let device_token: str = ""
 
         provide { sql.sqlite.Open(db_path.clone(), readers: 2u64, busy_ms: 5000u64) } {
-            assert prepare_database()? == 8u64
+            assert prepare_database()? == 9u64
             let p: spike_store.StorePragmas = spike_store.read_pragmas()?
             assert p.journal_mode == "wal"
             assert p.synchronous == 2i64

@@ -631,6 +631,10 @@ test "work detail parses editions, copies and assets and opens via GET" {
     assert !model.work_reading_loading
     assert model.work_reading_loaded
     assert model.work_reading_error == ""
+    let mreq = unwrap_req(move model.outbox.take())
+    assert mreq.path == "/api/v1/works/w1/metadata"
+    assert mreq.kind == redspine_web.model.Await.WorkMetadata
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"fields\":[]}")
     model.enter_catalog()
     assert model.screen == redspine_web.model.Screen.Catalog
     let wreq = unwrap_req(move model.outbox.take())
@@ -783,6 +787,9 @@ test "work detail fetches reading separately and tolerates reading errors" {
     let rd = unwrap_reading(model.work_reading.clone())
     assert rd.assets[0u64].asset_id == "a1"
     assert redspine_web.model.progress_text(rd.assets[0u64].covered_units, rd.assets[0u64].coord_total) == "302 / 704 units · 43%"
+    let mreq1 = unwrap_req(move model.outbox.take())
+    assert mreq1.path == "/api/v1/works/w1/metadata"
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"fields\":[]}")
     // Reload fetches reading again; a reading error is isolated from work detail.
     model.reload_work_detail()
     let wreq2 = unwrap_req(move model.outbox.take())
@@ -797,6 +804,9 @@ test "work detail fetches reading separately and tolerates reading errors" {
     assert model.screen == redspine_web.model.Screen.WorkDetail
     assert model.work_detail_loaded && model.work_detail_error == ""
     assert unwrap_work_info(model.work_detail.clone()).title == "The Quiet River"
+    let mreq2 = unwrap_req(move model.outbox.take())
+    assert mreq2.path == "/api/v1/works/w1/metadata"
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"fields\":[]}")
     // Bad reading payload reports an error without clearing the loaded work.
     model.reload_work_detail()
     let _wreq3 = unwrap_req(move model.outbox.take())
@@ -993,4 +1003,181 @@ test "devices screen lists devices, creates pairing code and revokes" {
     let _ = unwrap_req(move exp.outbox.take())
     exp.on_response(401u32, "{\"code\":\"unauthenticated\"}")
     assert exp.screen == redspine_web.model.Screen.Login && exp.pairing_code == "" && exp.devices.len() == 0u64
+}
+
+test "metadata review, enrich and jobs JSON parse with decoded claim values" {
+    let review_json = "{\"work_id\":\"w1\",\"fields\":[{\"field\":\"title\",\"current_value\":\"Original\",\"locked\":true,\"needs_review\":false,\"claims\":[{\"source_kind\":\"user\",\"source_name\":\"web\",\"source_ref\":\"\",\"value_json\":\"\\\"Original\\\"\",\"confidence\":1.0,\"fetched_at\":100},{\"source_kind\":\"provider\",\"source_name\":\"fixture\",\"source_ref\":\"fixture:search:1\",\"value_json\":\"\\\"Dune\\\"\",\"confidence\":0.7,\"fetched_at\":101}]},{\"field\":\"authors\",\"current_value\":\"Fixture Author\",\"locked\":true,\"needs_review\":false,\"claims\":[]}]}"
+    let r = redspine_web.model.parse_metadata_review(review_json)
+    assert r is .Some(_)
+    let md = match r {
+        .Some(v) => v,
+        .None => {
+            assert false
+            redspine_web.model.MetadataReview {}
+        }
+    }
+    assert md.work_id == "w1"
+    assert md.fields.len() == 2u64
+    assert md.fields[0u64].field == "title"
+    assert md.fields[0u64].locked
+    assert !md.fields[0u64].needs_review
+    assert md.fields[0u64].claims.len() == 2u64
+    assert md.fields[0u64].claims[1u64].source_kind == "provider"
+    assert md.fields[0u64].claims[1u64].confidence_pct == 70u64
+    assert redspine_web.model.claim_value_text("\"Dune\"") == "Dune"
+    assert redspine_web.model.claim_value_text("[\"Frank Herbert\",\"Brian Herbert\"]") == "Frank Herbert, Brian Herbert"
+    assert redspine_web.model.claim_value_text("plain") == "plain"
+
+    let enrich_json = "{\"job\":{\"id\":\"j1\",\"kind\":\"metadata.enrich\",\"state\":\"succeeded\"},\"metadata\":{\"work_id\":\"w1\",\"fields\":[{\"field\":\"title\",\"current_value\":\"Dune\",\"locked\":true,\"needs_review\":false,\"claims\":[]}]}}"
+    let er = redspine_web.model.parse_enrich_review(enrich_json)
+    assert er is .Some(_)
+    let emd = match er {
+        .Some(v) => v,
+        .None => {
+            assert false
+            redspine_web.model.MetadataReview {}
+        }
+    }
+    assert emd.fields[0u64].current_value == "Dune"
+
+    let jobs_json = "{\"items\":[{\"id\":\"j1\",\"kind\":\"metadata.enrich\",\"state\":\"succeeded\",\"payload_json\":\"{}\",\"result_json\":\"{\\\"candidates\\\":3}\",\"error\":\"\",\"attempts\":1,\"max_attempts\":3,\"dedupe_key\":\"metadata.enrich:w1\",\"progress\":100,\"cancel_requested\":false,\"created_at\":10,\"updated_at\":11,\"started_at\":10,\"finished_at\":11}]}"
+    let js = redspine_web.model.parse_jobs(jobs_json)
+    assert js is .Some(_)
+    let jobs = match js {
+        .Some(v) => v,
+        .None => {
+            assert false
+            Vec.new<redspine_web.model.JobItem>()
+        }
+    }
+    assert jobs.len() == 1u64
+    assert jobs[0u64].kind == "metadata.enrich"
+    assert jobs[0u64].state == "succeeded"
+    assert jobs[0u64].attempts == 1u64 && jobs[0u64].max_attempts == 3u64
+    assert jobs[0u64].progress == 100u64
+    assert !jobs[0u64].cancel_requested
+    assert redspine_web.model.parse_jobs("{\"nope\":1}") is .None
+}
+
+test "metadata and jobs paths and request bodies match the server contract" {
+    assert redspine_web.model.work_metadata_path("w1") == "/api/v1/works/w1/metadata"
+    assert redspine_web.model.work_metadata_enrich_path("w1") == "/api/v1/works/w1/metadata/enrich"
+    assert redspine_web.model.work_metadata_accept_path("w1") == "/api/v1/works/w1/metadata/accept"
+    assert redspine_web.model.work_metadata_lock_path("w1") == "/api/v1/works/w1/metadata/lock"
+    assert redspine_web.model.jobs_path() == "/api/v1/jobs?limit=100"
+    assert redspine_web.model.job_cancel_path("j1") == "/api/v1/jobs/j1/cancel"
+    assert redspine_web.model.job_retry_path("j1") == "/api/v1/jobs/j1/retry"
+    assert redspine_web.model.metadata_enrich_body("") == "{}"
+    let eb = parse_val(redspine_web.model.metadata_enrich_body(" 9780441013593 "))
+    assert redspine_web.model.field_str(eb, "isbn") == "9780441013593"
+    let ab = parse_val(redspine_web.model.metadata_accept_body("title", "provider", "fixture"))
+    assert redspine_web.model.field_str(ab, "field") == "title"
+    assert redspine_web.model.field_str(ab, "source_kind") == "provider"
+    assert redspine_web.model.field_str(ab, "source_name") == "fixture"
+    let lb = parse_val(redspine_web.model.metadata_lock_body("title", true))
+    assert redspine_web.model.field_str(lb, "field") == "title"
+    assert redspine_web.model.field_bool(lb, "locked")
+}
+
+test "web metadata review actions enqueue requests, apply responses and recover from errors" {
+    let model = redspine_web.model.Model { screen: redspine_web.model.Screen.WorkDetail, user_name: "luis", csrf: "csrf-m", work_detail_id: "w1" }
+    model.request_work_metadata()
+    assert model.work_metadata_loading
+    let mreq = unwrap_req(move model.outbox.take())
+    assert mreq.method == "GET"
+    assert mreq.path == "/api/v1/works/w1/metadata"
+    assert mreq.kind == redspine_web.model.Await.WorkMetadata
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"fields\":[{\"field\":\"title\",\"current_value\":\"Original\",\"locked\":true,\"needs_review\":false,\"claims\":[{\"source_kind\":\"provider\",\"source_name\":\"fixture\",\"source_ref\":\"fixture:1\",\"value_json\":\"\\\"Dune\\\"\",\"confidence\":0.7,\"fetched_at\":1}]}]}")
+    assert model.work_metadata_loaded
+    assert !model.work_metadata_loading
+    let has_review = match model.work_metadata {
+        .Some(_) => true,
+        .None => false,
+    }
+    assert has_review
+    assert model.work_metadata_error == ""
+
+    model.metadata_isbn = " 9780441013593 "
+    model.re_enrich_work()
+    assert model.metadata_action_busy
+    let ereq = unwrap_req(move model.outbox.take())
+    assert ereq.method == "POST"
+    assert ereq.path == "/api/v1/works/w1/metadata/enrich"
+    assert ereq.csrf == "csrf-m"
+    assert redspine_web.model.field_str(parse_val(ereq.body), "isbn") == "9780441013593"
+    assert ereq.kind == redspine_web.model.Await.MetadataEnrich
+    model.on_response(200u32, "{\"job\":{\"id\":\"j1\",\"kind\":\"metadata.enrich\",\"state\":\"succeeded\"},\"metadata\":{\"work_id\":\"w1\",\"fields\":[{\"field\":\"title\",\"current_value\":\"Original\",\"locked\":true,\"needs_review\":false,\"claims\":[]}]}}")
+    assert !model.metadata_action_busy
+    assert model.work_metadata_notice == "Metadata enriched — review suggestions below"
+    let dreq = unwrap_req(move model.outbox.take())
+    assert dreq.path == "/api/v1/works/w1"
+    assert dreq.kind == redspine_web.model.Await.WorkDetail
+    model.work_detail_loading = false
+
+    model.accept_claim("title", "provider", "fixture")
+    let areq = unwrap_req(move model.outbox.take())
+    assert areq.path == "/api/v1/works/w1/metadata/accept"
+    assert redspine_web.model.field_str(parse_val(areq.body), "source_name") == "fixture"
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"fields\":[{\"field\":\"title\",\"current_value\":\"Dune\",\"locked\":true,\"needs_review\":false,\"claims\":[]}]}")
+    assert !model.metadata_action_busy
+    assert model.work_metadata_notice == "Metadata claim accepted and field locked"
+    let dreq2 = unwrap_req(move model.outbox.take())
+    assert dreq2.path == "/api/v1/works/w1"
+
+    model.toggle_metadata_lock("title", false)
+    let lreq = unwrap_req(move model.outbox.take())
+    assert lreq.path == "/api/v1/works/w1/metadata/lock"
+    assert !redspine_web.model.field_bool(parse_val(lreq.body), "locked")
+    model.on_response(422u32, "{\"code\":\"validation_failed\",\"detail\":\"unsupported metadata field\"}")
+    assert !model.metadata_action_busy
+    assert model.work_metadata_error == "unsupported metadata field"
+}
+
+test "web jobs screen lists, runs, retries, cancels and signs out on expiry" {
+    let model = redspine_web.model.Model { screen: redspine_web.model.Screen.Catalog, user_name: "luis", csrf: "csrf-j" }
+    model.enter_jobs()
+    assert model.screen == redspine_web.model.Screen.Jobs
+    let jreq = unwrap_req(move model.outbox.take())
+    assert jreq.method == "GET"
+    assert jreq.path == "/api/v1/jobs?limit=100"
+    assert jreq.kind == redspine_web.model.Await.JobsList
+    model.on_response(200u32, "{\"items\":[{\"id\":\"j1\",\"kind\":\"metadata.enrich\",\"state\":\"queued\",\"attempts\":0,\"max_attempts\":3,\"progress\":0,\"created_at\":1,\"updated_at\":1,\"started_at\":0,\"finished_at\":0}]}")
+    assert model.jobs_loaded
+    assert model.jobs.len() == 1u64
+    assert model.jobs[0u64].state == "queued"
+
+    model.run_jobs()
+    assert model.job_busy_id == "run"
+    let rreq = unwrap_req(move model.outbox.take())
+    assert rreq.path == "/api/v1/jobs/run"
+    assert rreq.csrf == "csrf-j"
+    assert rreq.kind == redspine_web.model.Await.JobsRun
+    model.job_busy_id = ""
+    model.on_response(200u32, "{\"processed\":1,\"jobs\":[{\"id\":\"j1\",\"kind\":\"metadata.enrich\",\"state\":\"succeeded\"}]}")
+    assert model.jobs_notice == "Processed queued jobs"
+    let jreq2 = unwrap_req(move model.outbox.take())
+    assert jreq2.path == "/api/v1/jobs?limit=100"
+
+    model.on_response(200u32, "{\"items\":[]}")
+    model.cancel_job("j1")
+    let creq = unwrap_req(move model.outbox.take())
+    assert creq.path == "/api/v1/jobs/j1/cancel"
+    assert creq.method == "POST"
+    model.on_response(200u32, "{\"id\":\"j1\",\"state\":\"canceled\"}")
+    assert model.jobs_notice == "Job canceled"
+    let jreq3 = unwrap_req(move model.outbox.take())
+    assert jreq3.path == "/api/v1/jobs?limit=100"
+
+    model.on_response(200u32, "{\"items\":[]}")
+    model.retry_job("j1")
+    let treq = unwrap_req(move model.outbox.take())
+    assert treq.path == "/api/v1/jobs/j1/retry"
+    model.on_response(404u32, "{\"code\":\"not_found\",\"detail\":\"job not found\"}")
+    assert model.jobs_error == "job not found"
+    let jreq4 = unwrap_req(move model.outbox.take())
+    assert jreq4.path == "/api/v1/jobs?limit=100"
+    model.on_response(401u32, "{\"code\":\"unauthenticated\"}")
+    assert model.screen == redspine_web.model.Screen.Login
+    assert model.jobs.len() == 0u64
+    assert model.jobs_notice == ""
 }

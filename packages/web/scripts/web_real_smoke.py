@@ -293,6 +293,8 @@ def main():
     env = dict(os.environ)
     env["REDSPINE_DB"] = db
     env["REDSPINE_WEB_DIR"] = str(ROOT / "web")
+    if os.environ.get("REDSPINE_SKIP_PUBLIC"):
+        env["REDSPINE_METADATA_FIXTURE"] = "1"
     srv_log = open(os.path.join(tmp, "server.log"), "wb")
     srv = subprocess.Popen([SERVER, "--port", str(port)], env=env, stdout=srv_log, stderr=subprocess.STDOUT)
     log = []
@@ -492,6 +494,35 @@ def main():
         st = m.state()
         m.shot(str(EVIDENCE / "real-work-detail-progress.png"))
         log.append(f"continue-reading click opened work detail: asset {approved_asset_id} 302 / 704 units 43%, status reading rating 4 notes 'Bookmark at page 2', position page 2 offset 302 progression 428, annotation highlight range 0-50 quote/note")
+        # 9b. Metadata sources panel: lock/unlock a field and (offline fixture) re-enrich work.
+        click_label(m, "Lock current value", direction=1)
+        st = wait_text(m, "Metadata lock updated", direction=1, timeout=20.0)
+        assert any(c.startswith("button:Unlock field") for c in st["controls"]), st["controls"]
+        click_label(m, "Unlock field", direction=1)
+        st = wait_text(m, "Metadata lock updated", direction=1, timeout=20.0)
+        assert any(c.startswith("button:Lock current value") for c in st["controls"]), st["controls"]
+        if SKIP_PUBLIC:
+            type_label(m, "ISBN", "9780441013593", direction=1)
+            click_label(m, "Re-enrich from providers", direction=1)
+            st = wait_text(m, "Metadata enriched — review suggestions below", direction=1, timeout=30.0)
+            st = wait_text(m, "provider:fixture", direction=1, timeout=20.0)
+            assert "Dune" in st["screenText"], st["screenText"]
+            assert any(c.startswith("button:Accept claim") for c in st["controls"]), st["controls"]
+            m.shot(str(EVIDENCE / "real-metadata-sources.png"))
+            click_label(m, "Jobs", direction=-1)
+            st = ws.wait_for(m, lambda s: "Background jobs" in s["screenText"]
+                             and "metadata.enrich" in s["screenText"]
+                             and "succeeded" in s["screenText"]
+                             and "Loading jobs" not in s["screenText"], "jobs screen with enrichment job", timeout=25.0)
+            m.shot(str(EVIDENCE / "real-jobs.png"))
+            log.append(f"metadata panel locked/unlocked field, fixture re-enrich added provider:fixture claims and Jobs screen showed succeeded metadata.enrich: {[x for x in st['screenText'].split(' | ') if 'metadata.enrich' in x][:1]!r}")
+            m.click("button[aria-label='Catalog']")
+            ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
+                         and "Loading catalog" not in s["screenText"], "catalog after metadata/jobs", timeout=25.0)
+            click_label(m, "Continue reading: The Quiet River · 43%", direction=-1)
+            ws.wait_for(m, lambda s: "Work details" in s["screenText"] and "The Quiet River" in s["screenText"], "work detail after metadata/jobs", timeout=25.0)
+        else:
+            log.append("metadata panel lock/unlock OK; skipped fixture re-enrich in public network mode")
         # Back to catalog: overview continue-reading banner remains available.
         m.click("button[aria-label='Catalog']")
         st = ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]

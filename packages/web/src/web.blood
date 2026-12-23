@@ -23,6 +23,11 @@ enum Msg {
     GotoCatalog
     GotoImports
     GotoDevices
+    GotoJobs
+    RefreshJobs
+    RunJobs
+    CancelJob(str)
+    RetryJob(str)
     CreatePairingCode
     RevokeDevice(str)
     Upload
@@ -45,6 +50,10 @@ enum Msg {
     ConfirmDelete
     CancelDelete
     ContinueWork(str)
+    MetadataIsbn(str)
+    ReEnrich
+    AcceptClaim(str, str, str)
+    ToggleLock(str, bool)
 }
 
 priv fn on_setup_user(move value: str) -> Msg { Msg.SetupUser(move value) }
@@ -62,6 +71,7 @@ priv fn on_edit_language(move value: str) -> Msg { Msg.EditLanguage(move value) 
 priv fn on_edit_publisher(move value: str) -> Msg { Msg.EditPublisher(move value) }
 priv fn on_lookup_title(move value: str) -> Msg { Msg.LookupTitle(move value) }
 priv fn on_lookup_author(move value: str) -> Msg { Msg.LookupAuthor(move value) }
+priv fn on_metadata_isbn(move value: str) -> Msg { Msg.MetadataIsbn(move value) }
 
 priv fn authors_text(w: redspine_web.model.Work) -> str {
     let out = ""
@@ -166,7 +176,7 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                 v.button_styled("login-submit", "Sign in", accent_st, Msg.SubmitLogin)
                 v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.SubmitLogin)
             }
-            .Catalog | .Imports | .WorkDetail | .Devices => {
+            .Catalog | .Imports | .WorkDetail | .Devices | .Jobs => {
                 let lib_line = ""
                 lib_line.push(s.library_name)
                 lib_line.push(" · ")
@@ -188,10 +198,12 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                     v.button("nav-catalog", "Catalog", Msg.GotoCatalog)
                     v.button("nav-imports", "Imports", Msg.GotoImports)
                     v.button("nav-devices", "Devices", Msg.GotoDevices)
+                    v.button("nav-jobs", "Jobs", Msg.GotoJobs)
                     let here = "Viewing: "
                     if s.screen == .Catalog { here.push("Catalog") }
                     else if s.screen == .Imports { here.push("Imports") }
                     else if s.screen == .Devices { here.push("Devices") }
+                    else if s.screen == .Jobs { here.push("Jobs") }
                     else { here.push("Work details") }
                     v.text("screen-label", here, muted_st)
                 })
@@ -618,6 +630,87 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                             }
                         })
                     })
+                } else if s.screen == .Jobs {
+                    v.scroll("jobs-scroll-${s.view_rev}", ui.Box { h: .Fill, gap: 10.0 }, |mut v| {
+                        v.col("jobs-panel", ui.Box { style: panel_st, gap: 6.0 }, |mut v| {
+                            v.text("jobs-heading", "Background jobs", heading_st)
+                            v.text("jobs-help", "Enrichment, import analysis, covers and maintenance jobs. Queued jobs run when processed; failed jobs can be retried.", muted_st)
+                            v.row("jobs-actions", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+                                if s.job_busy_id == "run" {
+                                    v.text("jobs-running", "Running queued jobs…", muted_st)
+                                } else {
+                                    v.button_styled("jobs-run", "Run queued jobs", accent_st, Msg.RunJobs)
+                                }
+                                v.button("jobs-refresh", "Refresh jobs", Msg.RefreshJobs)
+                            })
+                            if s.jobs_loading {
+                                v.text("jobs-loading", "Loading jobs…", muted_st)
+                            }
+                            if s.jobs_error.len() > 0 {
+                                v.text("jobs-error", s.jobs_error, error_st)
+                            }
+                            if s.jobs_notice.len() > 0 {
+                                v.text("jobs-notice", s.jobs_notice, success_st)
+                            }
+                            if s.jobs_loaded && !s.jobs_loading && s.jobs_error.len() == 0 && s.jobs.len() == 0 {
+                                v.text("jobs-empty", "No jobs recorded yet. Re-enrich a book from its detail page to queue one.", muted_st)
+                            }
+                            let jn = s.jobs.len()
+                            for ji in 0..jn {
+                                let j = s.jobs[ji].clone()
+                                v.col("job-${ji}", ui.Box { style: card_st, gap: 3.0 }, |mut v| {
+                                    let jt = j.kind.clone()
+                                    jt.push(" · ")
+                                    jt.push(j.state.clone())
+                                    jt.push(" · attempt ")
+                                    jt.push_u64(j.attempts)
+                                    jt.push("/")
+                                    jt.push_u64(j.max_attempts)
+                                    jt.push(" · ")
+                                    jt.push_u64(j.progress)
+                                    jt.push("%")
+                                    if j.cancel_requested { jt.push(" · cancel requested") }
+                                    v.text("job-title-${ji}", jt, strong_st)
+                                    let jm = "Job "
+                                    jm.push(j.id.clone())
+                                    if j.dedupe_key.len() > 0 {
+                                        jm.push(" · ")
+                                        jm.push(j.dedupe_key.clone())
+                                    }
+                                    v.text("job-meta-${ji}", jm, muted_st)
+                                    if j.payload_json.len() > 0 && j.payload_json != "{}" {
+                                        let jp = "Payload: "
+                                        jp.push(j.payload_json.clone())
+                                        v.text("job-payload-${ji}", jp, muted_st)
+                                    }
+                                    if j.result_json.len() > 0 && j.result_json != "{}" {
+                                        let jr = "Result: "
+                                        jr.push(j.result_json.clone())
+                                        v.text("job-result-${ji}", jr, muted_st)
+                                    }
+                                    if j.error.len() > 0 {
+                                        let je = "Error: "
+                                        je.push(j.error.clone())
+                                        v.text("job-error-${ji}", je, error_st)
+                                    }
+                                    if j.state == "queued" || j.state == "waiting_retry" || j.state == "running" {
+                                        if s.job_busy_id == j.id {
+                                            v.text("job-busy-${ji}", "Updating job…", muted_st)
+                                        } else if !j.cancel_requested {
+                                            v.button("job-cancel-${ji}", "Cancel job", Msg.CancelJob(j.id.clone()))
+                                        }
+                                    }
+                                    if j.state == "failed" || j.state == "canceled" {
+                                        if s.job_busy_id == j.id {
+                                            v.text("job-retry-busy-${ji}", "Updating job…", muted_st)
+                                        } else {
+                                            v.button("job-retry-${ji}", "Retry job", Msg.RetryJob(j.id.clone()))
+                                        }
+                                    }
+                                })
+                            }
+                        })
+                    })
                 } else {
                     v.scroll("work-detail-scroll-${s.view_rev}", ui.Box { h: .Fill, gap: 10.0 }, |mut v| {
                         v.col("work-detail-panel", ui.Box { style: panel_st, gap: 6.0 }, |mut v| {
@@ -800,6 +893,71 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                                     v.text("work-reading-empty", "No reading progress or annotations yet.", muted_st)
                                 }
                             })
+                            v.col("work-metadata-panel", ui.Box { style: card_st, gap: 3.0 }, |mut v| {
+                                v.text("work-metadata-heading", "Metadata sources", strong_st)
+                                if s.work_metadata_loading {
+                                    v.text("work-metadata-loading", "Loading metadata sources…", muted_st)
+                                }
+                                if s.work_metadata_error.len() > 0 {
+                                    v.text("work-metadata-error", s.work_metadata_error, error_st)
+                                }
+                                if s.work_metadata_notice.len() > 0 {
+                                    v.text("work-metadata-notice", s.work_metadata_notice, success_st)
+                                }
+                                v.row("metadata-enrich-row", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+                                    v.text("metadata-isbn-label", "ISBN for re-enrich (optional)", muted_st)
+                                    v.field("metadata-isbn", "ISBN", s.metadata_isbn, ui.FieldSpec {}, on_metadata_isbn)
+                                    if s.metadata_action_busy {
+                                        v.text("metadata-enrich-busy", "Updating metadata…", muted_st)
+                                    } else {
+                                        v.button("metadata-enrich", "Re-enrich from providers", Msg.ReEnrich)
+                                    }
+                                })
+                                let md = s.work_metadata.clone()
+                                if md is .Some(m) {
+                                    if m.fields.len() == 0u64 {
+                                        v.text("work-metadata-empty", "No metadata fields recorded.", muted_st)
+                                    }
+                                    let fn_n = m.fields.len()
+                                    for fi in 0..fn_n {
+                                        let f = m.fields[fi].clone()
+                                        let fl = f.field.clone()
+                                        fl.push(": ")
+                                        if f.current_value.len() > 0 { fl.push(f.current_value.clone()) } else { fl.push("(empty)") }
+                                        if f.locked { fl.push(" · locked") }
+                                        if f.needs_review { fl.push(" · needs review") }
+                                        v.text("metadata-field-${fi}", fl, strong_st)
+                                        if s.metadata_action_busy {
+                                            v.text("metadata-busy-${fi}", "Updating…", muted_st)
+                                        } else {
+                                            if f.locked {
+                                                v.button("metadata-unlock-${fi}", "Unlock field", Msg.ToggleLock(f.field.clone(), false))
+                                            } else {
+                                                v.button("metadata-lock-${fi}", "Lock current value", Msg.ToggleLock(f.field.clone(), true))
+                                            }
+                                        }
+                                        let cn = f.claims.len()
+                                        for ci in 0..cn {
+                                            let c = f.claims[ci].clone()
+                                            let cval = redspine_web.model.claim_value_text(c.value_json.clone())
+                                            let cl = cval.clone()
+                                            cl.push(" — ")
+                                            cl.push(c.source_kind.clone())
+                                            cl.push(":")
+                                            cl.push(c.source_name.clone())
+                                            cl.push(" (")
+                                            cl.push_u64(c.confidence_pct)
+                                            cl.push("%)")
+                                            v.text("metadata-claim-${fi}-${ci}", cl, muted_st)
+                                            if !s.metadata_action_busy && c.source_kind != "user" {
+                                                v.button("metadata-accept-${fi}-${ci}", "Accept claim", Msg.AcceptClaim(f.field.clone(), c.source_kind.clone(), c.source_name.clone()))
+                                            }
+                                        }
+                                    }
+                                } else if s.work_metadata_loaded && s.work_metadata_error.len() == 0 {
+                                    v.text("work-metadata-empty", "No metadata sources yet.", muted_st)
+                                }
+                            })
                             if s.work_detail.is_some() {
                                 if s.delete_confirm {
                                     v.text("delete-confirm-text", "Delete this book and its editions, copies and assets?", error_st)
@@ -871,6 +1029,11 @@ pub fn on(mut s: redspine_web.model.Model, move msg: Msg, move cmds: ui.Cmds<Msg
         Msg.GotoCatalog => s.enter_catalog()
         Msg.GotoImports => s.enter_imports()
         Msg.GotoDevices => s.enter_devices()
+        Msg.GotoJobs => s.enter_jobs()
+        Msg.RefreshJobs => s.refresh_jobs()
+        Msg.RunJobs => s.run_jobs()
+        Msg.CancelJob(id) => s.cancel_job(id)
+        Msg.RetryJob(id) => s.retry_job(id)
         Msg.CreatePairingCode => s.create_pairing_code()
         Msg.RevokeDevice(id) => s.revoke_device(id)
         Msg.Upload => s.submit_upload()
@@ -913,6 +1076,13 @@ pub fn on(mut s: redspine_web.model.Model, move msg: Msg, move cmds: ui.Cmds<Msg
         Msg.ConfirmDelete => s.confirm_delete()
         Msg.CancelDelete => s.cancel_delete()
         Msg.ContinueWork(id) => s.continue_work(id)
+        Msg.MetadataIsbn(value) => {
+            s.metadata_isbn = move value
+            s.work_metadata_error = ""
+        }
+        Msg.ReEnrich => s.re_enrich_work()
+        Msg.AcceptClaim(field, source_kind, source_name) => s.accept_claim(field, source_kind, source_name)
+        Msg.ToggleLock(field, locked) => s.toggle_metadata_lock(field, locked)
     }
     cmds
 }

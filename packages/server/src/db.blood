@@ -106,10 +106,73 @@ CREATE INDEX idx_staged_import_user_state ON staged_import(user_id, state, creat
 """
 }
 
+/// Migration 9: metadata cache, claims/locks and durable job queue.
+fn migration_9_up() -> str {
+    """
+CREATE TABLE metadata_cache (
+    cache_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    query TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('ok', 'empty')),
+    response_json TEXT NOT NULL CHECK(json_valid(response_json)),
+    fetched_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    hit_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE metadata_claim (
+    id TEXT PRIMARY KEY,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    field TEXT NOT NULL,
+    value_json TEXT NOT NULL CHECK(json_valid(value_json)),
+    source_kind TEXT NOT NULL,
+    source_name TEXT NOT NULL,
+    source_ref TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 0.5,
+    fetched_at INTEGER NOT NULL,
+    UNIQUE(entity_type, entity_id, field, source_kind, source_name, source_ref)
+);
+CREATE INDEX idx_metadata_claim_entity ON metadata_claim(entity_type, entity_id, field);
+
+CREATE TABLE metadata_lock (
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    field TEXT NOT NULL,
+    locked_at INTEGER NOT NULL,
+    PRIMARY KEY(entity_type, entity_id, field)
+);
+
+CREATE TABLE job (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('queued', 'running', 'succeeded', 'failed', 'canceled', 'waiting_retry')),
+    payload_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(payload_json)),
+    result_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(result_json)),
+    error TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    dedupe_key TEXT,
+    priority INTEGER NOT NULL DEFAULT 0,
+    progress INTEGER NOT NULL DEFAULT 0,
+    run_after INTEGER NOT NULL,
+    lease_until INTEGER,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER
+);
+CREATE INDEX idx_job_state ON job(state, priority DESC, run_after, created_at);
+CREATE INDEX idx_job_dedupe ON job(dedupe_key);
+"""
+}
+
 pub fn all_migrations() -> Vec<sql.Migration> {
     let out: Vec<sql.Migration> = spike_store.migrations()
     out.push(sql.Migration { version: 7i64, name: "product_auth_devices_catalog", up: migration_7_up() })
     out.push(sql.Migration { version: 8i64, name: "uploads_and_staging", up: migration_8_up() })
+    out.push(sql.Migration { version: 9i64, name: "metadata_cache_claims_jobs", up: migration_9_up() })
     out
 }
 

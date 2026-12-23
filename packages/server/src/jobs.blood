@@ -1,0 +1,534 @@
+/// Durable job queue (metadata enrichment now; extensible by kind) and job API handlers.
+namespace redspine_server
+
+pub const JOB_KIND_METADATA_ENRICH: str = "metadata.enrich"
+pub const JOB_LEASE_MS: i64 = 60_000i64
+
+@derive(sql.Row)
+struct JobRow {
+    id: str,
+    kind: str,
+    state: str,
+    payload_json: str,
+    result_json: str,
+    error: str,
+    attempts: i64,
+    max_attempts: i64,
+    dedupe_key: str,
+    priority: i64,
+    progress: i64,
+    run_after: i64,
+    lease_until: i64,
+    cancel_requested: i64,
+    created_at: i64,
+    updated_at: i64,
+    started_at: i64,
+    finished_at: i64,
+}
+
+@derive(std.Json)
+pub struct JobView {
+    pub id: str,
+    pub kind: str,
+    pub state: str,
+    pub payload_json: str,
+    pub result_json: str,
+    pub error: str,
+    pub attempts: u64,
+    pub max_attempts: u64,
+    pub dedupe_key: str,
+    pub priority: i64,
+    pub progress: u64,
+    pub run_after: i64,
+    pub lease_until: i64,
+    pub cancel_requested: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub started_at: i64,
+    pub finished_at: i64,
+}
+
+@derive(std.Json)
+pub struct JobList {
+    pub items: Vec<JobView>,
+}
+
+@derive(std.Json)
+pub struct JobRunResponse {
+    pub processed: u64,
+    pub jobs: Vec<JobView>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct MetadataEnrichRequest {
+    isbn: Option<str>,
+    q: Option<str>,
+    author: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct MetadataAcceptRequest {
+    field: str,
+    source_kind: str,
+    source_name: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct MetadataLockRequest {
+    field: str,
+    locked: bool,
+}
+
+@derive(std.Json)
+struct MetadataEnrichJobPayload {
+    work_id: str,
+    isbn: Option<str>,
+    q: Option<str>,
+    author: Option<str>,
+}
+
+@derive(std.Json)
+struct MetadataEnrichJobResult {
+    applied_fields: Vec<str>,
+    cache_hit: bool,
+    candidates: u64,
+    claims_recorded: u64,
+    outcome: str,
+}
+
+@derive(std.Json)
+struct MetadataEnrichResponse {
+    job: JobView,
+    metadata: MetadataReviewResponse,
+}
+
+const JOB_SELECT: str = "SELECT id AS id, kind AS kind, state AS state, payload_json AS payload_json, result_json AS result_json, COALESCE(error, '') AS error, attempts AS attempts, max_attempts AS max_attempts, COALESCE(dedupe_key, '') AS dedupe_key, priority AS priority, progress AS progress, run_after AS run_after, COALESCE(lease_until, 0) AS lease_until, cancel_requested AS cancel_requested, created_at AS created_at, updated_at AS updated_at, COALESCE(started_at, 0) AS started_at, COALESCE(finished_at, 0) AS finished_at FROM job"
+
+fn job_view(r: JobRow) -> JobView {
+    JobView {
+        id: r.id.clone()
+        kind: r.kind.clone()
+        state: r.state.clone()
+        payload_json: r.payload_json.clone()
+        result_json: r.result_json.clone()
+        error: r.error.clone()
+        attempts: r.attempts.to_u64()
+        max_attempts: r.max_attempts.to_u64()
+        dedupe_key: r.dedupe_key.clone()
+        priority: r.priority
+        progress: r.progress.to_u64()
+        run_after: r.run_after
+        lease_until: r.lease_until
+        cancel_requested: r.cancel_requested != 0i64
+        created_at: r.created_at
+        updated_at: r.updated_at
+        started_at: r.started_at
+        finished_at: r.finished_at
+    }
+}
+
+fn job_row_get(id: str) -> Option<JobRow> needs { sql.Db } {
+    let q: str = "${JOB_SELECT} WHERE id = ? LIMIT 1"
+    try { sql.query_opt<JobRow>(q, [sql.text(id)])? } catch { _ => Option.None }
+}
+
+pub fn job_get(id: str) -> Option<JobView> needs { sql.Db } {
+    match job_row_get(id) {
+        .Some(r) => Option.Some(job_view(r))
+        .None => Option.None,
+    }
+}
+
+pub fn job_list(state_filter: str, limit: u64) -> Vec<JobView> needs { sql.Db } {
+    let lim: i64 = if limit == 0u64 { 50i64 } else if limit > 100u64 { 100i64 } else { limit.to_i64() }
+    let rows: Vec<JobRow> = if state_filter.len() > 0u64 {
+        let q: str = "${JOB_SELECT} WHERE state = ? ORDER BY created_at DESC, id DESC LIMIT ?"
+        try { sql.query_as<JobRow>(q, [sql.text(state_filter), sql.int(lim)])? } catch { _ => Vec.new<JobRow>() }
+    } else {
+        let q: str = "${JOB_SELECT} ORDER BY created_at DESC, id DESC LIMIT ?"
+        try { sql.query_as<JobRow>(q, [sql.int(lim)])? } catch { _ => Vec.new<JobRow>() }
+    }
+    let out: Vec<JobView> = Vec.with_capacity<JobView>(rows.len())
+    for i in 0..rows.len() { out.push(job_view(rows[i].clone())) }
+    out
+}
+
+pub fn job_enqueue(kind: str, payload_json: str, dedupe_key: str, max_attempts: u64, now_ms: i64) -> Option<JobView> needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    if dedupe_key.len() > 0u64 {
+        let q: str = "${JOB_SELECT} WHERE dedupe_key = ? AND state IN ('queued', 'running', 'waiting_retry') ORDER BY created_at ASC, id ASC LIMIT 1"
+        let existing: Option<JobRow> = try { sql.query_opt<JobRow>(q, [sql.text(dedupe_key.clone())])? } catch { _ => Option.None }
+        match existing {
+            .Some(r) => return Option.Some(job_view(r))
+            .None => {}
+        }
+    }
+    let id: str = match new_uuid() { .Some(v) => v, .None => return Option.None }
+    let max_a: i64 = if max_attempts == 0u64 { 3i64 } else { max_attempts.to_i64() }
+    let ok: bool = try {
+        let _ = sql.exec(
+            "INSERT INTO job (id, kind, state, payload_json, result_json, error, attempts, max_attempts, dedupe_key, priority, progress, run_after, lease_until, cancel_requested, created_at, updated_at, started_at, finished_at) VALUES (?, ?, 'queued', ?, '{}', NULL, 0, ?, ?, 0, 0, ?, NULL, 0, ?, ?, NULL, NULL)",
+            [sql.text(id.clone()), sql.text(kind), sql.text(payload_json), sql.int(max_a), sql.text(dedupe_key), sql.int(now_ms), sql.int(now_ms), sql.int(now_ms)],
+        )?
+        true
+    } catch { _ => false }
+    if !ok { return Option.None }
+    job_get(id)
+}
+
+fn job_claim_row(id: str, now_ms: i64) -> Option<JobRow> needs { sql.Db } {
+    let row: JobRow = match job_row_get(id.clone()) {
+        .Some(r) => r,
+        .None => return Option.None,
+    }
+    if row.state != "queued" && row.state != "waiting_retry" { return Option.Some(row) }
+    if row.run_after > now_ms { return Option.Some(row) }
+    let lease_until: i64 = now_ms + JOB_LEASE_MS
+    let ok: bool = try {
+        let _ = sql.exec(
+            "UPDATE job SET state = 'running', attempts = attempts + 1, started_at = ?, updated_at = ?, lease_until = ?, error = NULL WHERE id = ? AND state IN ('queued', 'waiting_retry')",
+            [sql.int(now_ms), sql.int(now_ms), sql.int(lease_until), sql.text(id.clone())],
+        )?
+        true
+    } catch { _ => false }
+    if !ok { return Option.None }
+    job_row_get(id)
+}
+
+fn job_claim_next(now_ms: i64) -> Option<JobRow> needs { sql.Db } {
+    let q: str = "${JOB_SELECT} WHERE state IN ('queued', 'waiting_retry') AND run_after <= ? ORDER BY priority DESC, run_after ASC, created_at ASC, id ASC LIMIT 1"
+    let row: Option<JobRow> = try { sql.query_opt<JobRow>(q, [sql.int(now_ms)])? } catch { _ => Option.None }
+    match row {
+        .Some(r) => job_claim_row(r.id.clone(), now_ms)
+        .None => Option.None,
+    }
+}
+
+fn job_finish(id: str, state: str, result_json: str, error: str, progress: u64, now_ms: i64) needs { sql.Db } {
+    let _ = try {
+        let finished: sql.Val = if state == "running" || state == "queued" || state == "waiting_retry" { sql.null() } else { sql.int(now_ms) }
+        let _ = sql.exec(
+            "UPDATE job SET state = ?, result_json = ?, error = ?, progress = ?, updated_at = ?, finished_at = ?, lease_until = NULL WHERE id = ?",
+            [sql.text(state), sql.text(result_json), sql.text(error), sql.int(progress.to_i64()), sql.int(now_ms), finished, sql.text(id)],
+        )?
+        true
+    } catch { _ => false }
+}
+
+fn job_fail_or_retry(row: JobRow, result_json: str, error: str, now_ms: i64) needs { sql.Db } {
+    if row.attempts < row.max_attempts {
+        let delay: i64 = 1000i64 * row.attempts * row.attempts
+        let retry_at: i64 = now_ms + delay
+        let _ = try {
+            let _ = sql.exec(
+                "UPDATE job SET state = 'waiting_retry', result_json = ?, error = ?, progress = 0, updated_at = ?, run_after = ?, lease_until = NULL WHERE id = ?",
+                [sql.text(result_json), sql.text(error), sql.int(now_ms), sql.int(retry_at), sql.text(row.id.clone())],
+            )?
+            true
+        } catch { _ => false }
+    } else {
+        job_finish(row.id.clone(), "failed".clone(), result_json, error, 0u64, now_ms)
+    }
+}
+
+fn job_reclaim_expired(now_ms: i64) needs { sql.Db } {
+    let q: str = "${JOB_SELECT} WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until < ? ORDER BY created_at ASC LIMIT 20"
+    let expired: Vec<JobRow> = try { sql.query_as<JobRow>(q, [sql.int(now_ms)])? } catch { _ => Vec.new<JobRow>() }
+    for i in 0..expired.len() {
+        let r: JobRow = expired[i].clone()
+        job_fail_or_retry(r, "{}".clone(), "worker lease expired".clone(), now_ms)
+    }
+}
+
+fn job_execute(row: JobRow, now_ms: i64) -> JobView needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, redspine_egress.TlsNative, std.mem.Arena } {
+    if row.kind != JOB_KIND_METADATA_ENRICH {
+        job_finish(row.id.clone(), "failed".clone(), "{}".clone(), "unknown job kind".clone(), 0u64, now_ms)
+        return match job_get(row.id) { .Some(v) => v, .None => job_view(row) }
+    }
+    let payload: MetadataEnrichJobPayload = try {
+        std.json.decode<MetadataEnrichJobPayload>(row.payload_json.clone())?
+    } catch {
+        _ => {
+            job_finish(row.id.clone(), "failed".clone(), "{}".clone(), "invalid metadata.enrich payload".clone(), 0u64, now_ms)
+            return match job_get(row.id) { .Some(v) => v, .None => job_view(row) }
+        }
+    }
+    match metadata_enrich_work(payload.work_id.clone(), payload.isbn.clone(), payload.q.clone(), payload.author.clone(), now_ms) {
+        .Ok(out) => {
+            let result: MetadataEnrichJobResult = MetadataEnrichJobResult {
+                applied_fields: out.applied_fields.clone()
+                cache_hit: out.cache_hit
+                candidates: out.candidates
+                claims_recorded: out.claims_recorded
+                outcome: out.outcome.clone()
+            }
+            let result_json: str = std.json.encode(result)
+            job_finish(row.id.clone(), "succeeded".clone(), result_json, "".clone(), 100u64, now_ms)
+        }
+        .Err(msg) => {
+            job_fail_or_retry(row.clone(), "{}".clone(), msg, now_ms)
+        }
+    }
+    match job_get(row.id) { .Some(v) => v, .None => job_view(row) }
+}
+
+pub fn job_run_id(id: str, now_ms: i64) -> Option<JobView> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, redspine_egress.TlsNative, std.mem.Arena } {
+    let row: JobRow = match job_claim_row(id.clone(), now_ms) {
+        .Some(r) => r,
+        .None => return Option.None,
+    }
+    if row.state != "running" {
+        return Option.Some(job_view(row))
+    }
+    Option.Some(job_execute(row, now_ms))
+}
+
+pub fn job_run_all(limit: u64, now_ms: i64) -> Vec<JobView> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, redspine_egress.TlsNative, std.mem.Arena } {
+    let out: Vec<JobView> = []
+    job_reclaim_expired(now_ms)
+    let cap: u64 = if limit == 0u64 { 10u64 } else if limit > 50u64 { 50u64 } else { limit }
+    for _ in 0..cap {
+        let row: JobRow = match job_claim_next(now_ms) {
+            .Some(r) => r,
+            .None => break,
+        }
+        if row.state == "running" {
+            out.push(job_execute(row, now_ms))
+        }
+    }
+    out
+}
+
+pub fn job_cancel(id: str, now_ms: i64) -> Option<JobView> needs { sql.Db, std.sys.Clock } {
+    let row: JobRow = match job_row_get(id.clone()) {
+        .Some(r) => r,
+        .None => return Option.None,
+    }
+    if row.state == "queued" || row.state == "waiting_retry" {
+        let _ = try {
+            let _ = sql.exec(
+                "UPDATE job SET state = 'canceled', cancel_requested = 1, finished_at = ?, updated_at = ?, lease_until = NULL WHERE id = ?",
+                [sql.int(now_ms), sql.int(now_ms), sql.text(id.clone())],
+            )?
+            true
+        } catch { _ => false }
+    } else if row.state == "running" {
+        let _ = try {
+            let _ = sql.exec("UPDATE job SET cancel_requested = 1, updated_at = ? WHERE id = ?", [sql.int(now_ms), sql.text(id.clone())])?
+            true
+        } catch { _ => false }
+    }
+    job_get(id)
+}
+
+pub fn job_retry(id: str, now_ms: i64) -> Option<JobView> needs { sql.Db, std.sys.Clock } {
+    let row: JobRow = match job_row_get(id.clone()) {
+        .Some(r) => r,
+        .None => return Option.None,
+    }
+    if row.state == "failed" || row.state == "canceled" {
+        let _ = try {
+            let _ = sql.exec(
+                "UPDATE job SET state = 'queued', attempts = 0, error = NULL, result_json = '{}', progress = 0, run_after = ?, lease_until = NULL, cancel_requested = 0, started_at = NULL, finished_at = NULL, updated_at = ? WHERE id = ?",
+                [sql.int(now_ms), sql.int(now_ms), sql.text(id.clone())],
+            )?
+            true
+        } catch { _ => false }
+    }
+    job_get(id)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP handlers
+// ---------------------------------------------------------------------------
+
+pub fn handle_work_metadata(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    match metadata_review(work_id) {
+        .Some(review) => http.Response.json(200u16, review),
+        .None => error_404_detail("work not found"),
+    }
+}
+
+pub fn handle_work_metadata_enrich(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, redspine_egress.TlsNative, std.mem.Arena } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    match (try get_work_detail(work_id.clone())) {
+        .Ok(Option.Some(_)) => (),
+        .Ok(Option.None) => return error_404_detail("work not found"),
+        .Err(_) => return error_500(),
+    }
+    let isbn: Option<str> = Option.None
+    let q: Option<str> = Option.None
+    let author: Option<str> = Option.None
+    if req.body_bytes().len > 0u64 {
+        let text: str = match read_json_limited(req, WORK_BODY_MAX) {
+            .Ok(s) => s,
+            .Empty => "{}".clone(),
+            .TooLarge => return error_413("request body exceeds 32 KiB"),
+            .BadContentType => return error_415(),
+            .BadJson => return error_400("malformed_json", "invalid JSON"),
+        }
+        let input: MetadataEnrichRequest = try {
+            std.json.decode<MetadataEnrichRequest>(text.clone())?
+        } catch {
+            _ => return decode_failure(text, "invalid or unknown enrich field"),
+        }
+        isbn = input.isbn
+        q = input.q
+        author = input.author
+    }
+    let now: i64 = now_ms()
+    let payload: MetadataEnrichJobPayload = MetadataEnrichJobPayload {
+        work_id: work_id.clone()
+        isbn: isbn
+        q: q
+        author: author
+    }
+    let payload_json: str = std.json.encode(payload)
+    let dedupe: str = "metadata.enrich:${work_id}"
+    let job: JobView = match job_enqueue(JOB_KIND_METADATA_ENRICH.clone(), payload_json, dedupe, 3u64, now) {
+        .Some(j) => j,
+        .None => return error_500(),
+    }
+    let ran: JobView = match job_run_id(job.id.clone(), now) {
+        .Some(j) => j,
+        .None => job,
+    }
+    let review: MetadataReviewResponse = match metadata_review(work_id) {
+        .Some(r) => r,
+        .None => return error_500(),
+    }
+    http.Response.json(200u16, MetadataEnrichResponse { job: ran, metadata: review })
+}
+
+pub fn handle_work_metadata_accept(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let text: str = match read_json_limited(req, WORK_BODY_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 32 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: MetadataAcceptRequest = try {
+        std.json.decode<MetadataAcceptRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown accept field"),
+    }
+    match metadata_accept_claim(work_id, input.field, input.source_kind, input.source_name, now_ms()) {
+        .Ok(review) => http.Response.json(200u16, review),
+        .Err(msg) => {
+            if msg == "claim not found" { return error_404_detail("claim not found") }
+            if msg == "unsupported metadata field" { return error_422(msg) }
+            if msg == "work not found" { return error_404_detail("work not found") }
+            error_500()
+        }
+    }
+}
+
+pub fn handle_work_metadata_lock(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let text: str = match read_json_limited(req, WORK_BODY_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 32 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: MetadataLockRequest = try {
+        std.json.decode<MetadataLockRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown lock field"),
+    }
+    match metadata_set_lock(work_id, input.field, input.locked, now_ms()) {
+        .Ok(review) => http.Response.json(200u16, review),
+        .Err(msg) => {
+            if msg == "unsupported metadata field" { return error_422(msg) }
+            if msg == "work not found" { return error_404_detail("work not found") }
+            error_500()
+        }
+    }
+}
+
+pub fn handle_jobs_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let state_filter: str = "".clone()
+    let limit: u64 = 50u64
+    match metadata_query_pairs(req) {
+        .Some(pairs) => {
+            for i in 0..pairs.len() {
+                let k = pairs[i].0.clone()
+                let v = pairs[i].1.clone()
+                if k == "state" { state_filter = v.trim().clone() }
+                else if k == "limit" {
+                    let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(v.trim().clone())?) } catch { _ => Option.None }
+                    match parsed {
+                        .Some(n) => {
+                            if n == 0u64 { return error_422("limit must be a positive integer") }
+                            limit = n
+                        }
+                        .None => return error_422("limit must be a positive integer"),
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    http.Response.json(200u16, JobList { items: job_list(state_filter, limit) })
+}
+
+pub fn handle_job_cancel(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("job not found") }
+    match job_cancel(id, now_ms()) {
+        .Some(job) => http.Response.json(200u16, job),
+        .None => error_404_detail("job not found"),
+    }
+}
+
+pub fn handle_job_retry(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("job not found") }
+    match job_retry(id, now_ms()) {
+        .Some(job) => http.Response.json(200u16, job),
+        .None => error_404_detail("job not found"),
+    }
+}
+
+pub fn handle_jobs_run(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, redspine_egress.TlsNative, std.mem.Arena } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let jobs: Vec<JobView> = job_run_all(10u64, now_ms())
+    http.Response.json(200u16, JobRunResponse { processed: jobs.len(), jobs: jobs })
+}
