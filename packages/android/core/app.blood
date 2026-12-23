@@ -43,6 +43,10 @@ pub enum Msg {
     PrevPage
     ReaderLoaded(redspine_android_core.reader.ReaderBook, u64, bool, u64)
     ReaderFailed(str)
+    PdfDocumentReady
+    PdfPageCountMismatch(u64, u64)
+    PdfPageReady(ui.ImageId, u64, u64, u64)
+    PdfRenderFailed(str)
     ReadingAnnotationsLoaded(Vec<ReadingAnnotation>, u64)
     ReaderRefreshFailed(str)
     EnterHighlightMode
@@ -288,6 +292,20 @@ pub struct AppState {
     pub now_ns: u64 = 0u64
     pub want_open_book: bool = false
     pub open_work_id: str = ""
+    // --- PDF fixed-page reader state ----------------------------------------
+    pub reader_kind: str = "epub"
+    pub pdf_path: str = ""
+    pub pdf_image: ui.ImageId = ui.ImageId.none()
+    pub pdf_image_page: u64 = 0u64
+    pub pdf_image_w: u64 = 0u64
+    pub pdf_image_h: u64 = 0u64
+    pub pdf_needs_image: bool = false
+    pub pdf_render_count: u64 = 0u64
+    pub pdf_error: str = ""
+    pub pdf_position_pending: bool = false
+    pub pdf_position_reason: str = ""
+    pub reader_evidence_disabled: bool = false
+    pub reader_diagnostic: str = ""
     // --- Highlights / notes (annotations) -----------------------------------
     pub highlight_mode: bool = false
     pub highlight_sel_start: i64 = -1i64
@@ -539,6 +557,34 @@ pub fn find_ready_epub(detail: WorkDetail) -> Option<AssetDetail> {
             for ai in 0..copy.assets.len() {
                 let a = copy.assets[ai]
                 if a.state == "ready" && (a.format == "epub" || a.media_type == "application/epub+zip") {
+                    return .Some(AssetDetail {
+                        id: a.id.clone()
+                        sha256: a.sha256.clone()
+                        byte_size: a.byte_size
+                        format: a.format.clone()
+                        media_type: a.media_type.clone()
+                        original_filename: a.original_filename.clone()
+                        state: a.state.clone()
+                        coord_space: a.coord_space.clone()
+                        coord_total: a.coord_total
+                        coord_version: a.coord_version.clone()
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// First ready PDF asset in the work detail (EPUB-only / no PDF -> None).
+pub fn find_ready_pdf(detail: WorkDetail) -> Option<AssetDetail> {
+    for ei in 0..detail.editions.len() {
+        let ed = detail.editions[ei]
+        for ci in 0..ed.copies.len() {
+            let copy = ed.copies[ci]
+            for ai in 0..copy.assets.len() {
+                let a = copy.assets[ai]
+                if a.state == "ready" && (a.format == "pdf" || a.media_type == "application/pdf") {
                     return .Some(AssetDetail {
                         id: a.id.clone()
                         sha256: a.sha256.clone()
@@ -832,9 +878,14 @@ fn enqueue_evidence(mut s: AppState, page_idx: u64) {
     let op_id = redspine_android_core.reader.make_op_id(ms, s.op_seq, s.device_id.clone())
     let hlc = next_hlc(mut s)
     let session = "android-${s.device_id}-${s.op_seq}"
+    let fingerprint: str = if s.reader_kind == "pdf" {
+        redspine_android_core.reader.PDF_LAYOUT_FINGERPRINT.clone()
+    } else {
+        redspine_android_core.reader.LAYOUT_FINGERPRINT.clone()
+    }
     let json = redspine_android_core.reader.build_evidence_op(
         op_id.clone(), hlc, s.reader_asset_id.clone(), ranges.view_of(), session,
-        redspine_android_core.reader.LAYOUT_FINGERPRINT.clone())
+        fingerprint)
     s.outbox.push(redspine_android_core.reader.OutboxOp { op_id: op_id, json: json })
     s.outbox_dirty = true
 }
@@ -849,7 +900,13 @@ fn enqueue_position(mut s: AppState, page_idx: u64, reason: str) {
     let ms = s.now_ns / 1_000_000u64
     let op_id = redspine_android_core.reader.make_op_id(ms, s.op_seq, s.device_id.clone())
     let hlc = next_hlc(mut s)
-    let json = redspine_android_core.reader.build_position_op(op_id.clone(), hlc, asset, page_one, global_offset, progression, reason)
+    let json: str = if s.reader_kind == "pdf" {
+        redspine_android_core.reader.build_position_op_kind(
+            op_id.clone(), hlc, asset, redspine_android_core.reader.PDF_LOCATOR_KIND.clone(),
+            page_one, global_offset, progression, reason)
+    } else {
+        redspine_android_core.reader.build_position_op(op_id.clone(), hlc, asset, page_one, global_offset, progression, reason)
+    }
     s.outbox.push(redspine_android_core.reader.OutboxOp { op_id: op_id, json: json })
     s.outbox_dirty = true
 }
@@ -1010,17 +1067,23 @@ fn step_reader_page(mut s: AppState, dir: i64) {
         if cur == 0u64 { return }
         next = cur - 1u64
     }
-    if dwell_ns(s) >= redspine_android_core.reader.PAGE_DWELL_NS {
+    if !s.reader_evidence_disabled && dwell_ns(s) >= redspine_android_core.reader.PAGE_DWELL_NS {
         enqueue_evidence(mut s, cur)
     }
     s.reader_page = next
     s.page_shown_ns = s.now_ns
+    if s.reader_kind == "pdf" {
+        s.pdf_needs_image = true
+        s.pdf_error = ""
+    }
     if s.highlight_mode {
         s.highlight_sel_start = -1i64
         s.highlight_sel_end = -1i64
         s.highlight_error = ""
     }
-    enqueue_position(mut s, next, "page_turn".clone())
+    if !s.reader_evidence_disabled {
+        enqueue_position(mut s, next, "page_turn".clone())
+    }
     if s.outbox.len() > 0u64 { s.want_sync = true }
 }
 
@@ -1047,6 +1110,18 @@ pub fn clear_reader(mut s: AppState) {
     s.highlight_error = ""
     s.highlights = []
     s.want_reader_refresh = false
+    s.reader_kind = "epub".clone()
+    s.pdf_path = ""
+    s.pdf_image = ui.ImageId.none()
+    s.pdf_image_page = 0u64
+    s.pdf_image_w = 0u64
+    s.pdf_image_h = 0u64
+    s.pdf_needs_image = false
+    s.pdf_error = ""
+    s.pdf_position_pending = false
+    s.pdf_position_reason = ""
+    s.reader_evidence_disabled = false
+    s.reader_diagnostic = ""
 }
 
 pub fn update(mut s: AppState, move msg: Msg) {
@@ -1198,6 +1273,18 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.highlight_error = ""
             s.highlights = []
             s.want_reader_refresh = false
+            s.reader_kind = "epub".clone()
+            s.pdf_path = ""
+            s.pdf_image = ui.ImageId.none()
+            s.pdf_image_page = 0u64
+            s.pdf_image_w = 0u64
+            s.pdf_image_h = 0u64
+            s.pdf_needs_image = false
+            s.pdf_error = ""
+            s.pdf_position_pending = false
+            s.pdf_position_reason = ""
+            s.reader_evidence_disabled = false
+            s.reader_diagnostic = ""
             s.error = ""
             s.loading = true
             // Show the catalog title while loading; ABI replaces it from work detail.
@@ -1215,7 +1302,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
         }
         Msg.BackToCatalog => {
             if s.reader_loaded && s.reader_pages.len() > 0u64 && s.reader_page < s.reader_pages.len() {
-                if dwell_ns(s) >= redspine_android_core.reader.PAGE_DWELL_NS {
+                if !s.reader_evidence_disabled && dwell_ns(s) >= redspine_android_core.reader.PAGE_DWELL_NS {
                     enqueue_evidence(mut s, s.reader_page)
                 }
             }
@@ -1237,6 +1324,18 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.highlight_error = ""
             s.highlights = []
             s.want_reader_refresh = false
+            s.reader_kind = "epub".clone()
+            s.pdf_path = ""
+            s.pdf_image = ui.ImageId.none()
+            s.pdf_image_page = 0u64
+            s.pdf_image_w = 0u64
+            s.pdf_image_h = 0u64
+            s.pdf_needs_image = false
+            s.pdf_error = ""
+            s.pdf_position_pending = false
+            s.pdf_position_reason = ""
+            s.reader_evidence_disabled = false
+            s.reader_diagnostic = ""
             if s.outbox.len() > 0u64 { s.want_sync = true }
         }
         Msg.NextPage => { step_reader_page(mut s, 1i64) }
@@ -1256,6 +1355,19 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.reader_pages = book.pages.clone()
             s.reader_covered_units = covered_units
             s.reader_resumed = resumed
+            s.reader_kind = book.kind.clone()
+            s.pdf_path = book.source_path.clone()
+            s.pdf_image = ui.ImageId.none()
+            s.pdf_image_page = 0u64
+            s.pdf_image_w = 0u64
+            s.pdf_image_h = 0u64
+            s.pdf_render_count = 0u64
+            s.pdf_error = ""
+            s.pdf_needs_image = book.kind == "pdf"
+            s.pdf_position_pending = book.kind == "pdf"
+            s.pdf_position_reason = if resumed { "jump".clone() } else { "open".clone() }
+            s.reader_evidence_disabled = false
+            s.reader_diagnostic = ""
             let page: u64 = if s.reader_pages.len() == 0u64 || start_page >= s.reader_pages.len() { 0u64 } else { start_page }
             s.reader_page = page
             s.page_shown_ns = s.now_ns
@@ -1266,7 +1378,9 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.highlight_error = ""
             s.highlights = []
             s.want_reader_refresh = false
-            enqueue_position(mut s, page, if resumed { "jump".clone() } else { "open".clone() })
+            if s.reader_kind != "pdf" {
+                enqueue_position(mut s, page, if resumed { "jump".clone() } else { "open".clone() })
+            }
             if s.outbox.len() > 0u64 { s.want_sync = true }
         }
         Msg.ReaderFailed(message) => {
@@ -1276,6 +1390,49 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.reader_error = message.clone()
             s.error = move message
             s.want_open_book = false
+            s.pdf_needs_image = false
+            s.pdf_image = ui.ImageId.none()
+            s.pdf_position_pending = false
+        }
+        Msg.PdfDocumentReady => {
+            if s.reader_kind != "pdf" || !s.reader_loaded { return }
+            s.pdf_error = ""
+            if s.pdf_position_pending && !s.reader_evidence_disabled {
+                let reason = if s.pdf_position_reason.len > 0u64 { s.pdf_position_reason.clone() } else { "open".clone() }
+                enqueue_position(mut s, s.reader_page, reason)
+                s.pdf_position_pending = false
+                s.pdf_position_reason = ""
+                if s.outbox.len() > 0u64 { s.want_sync = true }
+            }
+        }
+        Msg.PdfPageCountMismatch(raster_pages, server_pages) => {
+            if s.reader_kind != "pdf" || !s.reader_loaded || raster_pages == 0u64 { return }
+            s.reader_pages = redspine_android_core.reader.pdf_reader_pages(raster_pages)
+            s.reader_total = raster_pages
+            if s.reader_page >= raster_pages { s.reader_page = raster_pages - 1u64 }
+            s.reader_evidence_disabled = true
+            s.reader_diagnostic = "page_count_mismatch: rasterizer=${raster_pages} server=${server_pages}; evidence and position sync disabled".clone()
+            s.pdf_position_pending = false
+            s.pdf_position_reason = ""
+            s.pdf_needs_image = true
+            s.pdf_image_page = 0xFFFFFFFFFFFFFFFFu64
+            s.pdf_error = ""
+        }
+        Msg.PdfPageReady(image, page, image_w, image_h) => {
+            if s.reader_kind != "pdf" || !s.reader_loaded { return }
+            s.pdf_image = image
+            s.pdf_image_page = page
+            s.pdf_image_w = image_w
+            s.pdf_image_h = image_h
+            s.pdf_render_count += 1u64
+            s.pdf_error = ""
+            s.pdf_needs_image = page != s.reader_page
+        }
+        Msg.PdfRenderFailed(message) => {
+            if s.reader_kind != "pdf" { return }
+            s.pdf_error = move message
+            s.pdf_needs_image = false
+            s.pdf_position_pending = false
         }
         Msg.ReadingAnnotationsLoaded(annotations, covered_units) => {
             s.reader_covered_units = covered_units
@@ -1621,6 +1778,9 @@ pub fn status_summary(s: AppState) -> str {
     out.push("reader_loaded=${if s.reader_loaded { "1" } else { "0" }}\n")
     out.push("reader_work_id=${s.reader_work_id}\n")
     out.push("reader_asset_id=${s.reader_asset_id}\n")
+    out.push("reader_kind=${s.reader_kind}\n")
+    out.push("reader_evidence_disabled=${if s.reader_evidence_disabled { "1" } else { "0" }}\n")
+    out.push("reader_diagnostic=${one_line(s.reader_diagnostic)}\n")
     out.push("reader_title=${one_line(s.reader_title)}\n")
     out.push("reader_authors=${one_line(s.reader_authors)}\n")
     out.push("reader_page=${if s.reader_pages.len() > 0u64 { s.reader_page + 1u64 } else { 0u64 }}\n")
@@ -1641,7 +1801,16 @@ pub fn status_summary(s: AppState) -> str {
             }
         }
     }
+    if s.reader_kind == "pdf" && excerpt.len == 0u64 && s.reader_loaded && s.reader_pages.len() > 0u64 {
+        excerpt = "PDF page ${s.reader_page + 1u64}".clone()
+    }
     out.push("reader_excerpt=${excerpt}\n")
+    out.push("pdf_image_ready=${if !ui.ImageId.is_none(s.pdf_image) && s.pdf_image_page == s.reader_page { "1" } else { "0" }}\n")
+    out.push("pdf_image_page=${s.pdf_image_page}\n")
+    out.push("pdf_image_w=${s.pdf_image_w}\n")
+    out.push("pdf_image_h=${s.pdf_image_h}\n")
+    out.push("pdf_render_count=${s.pdf_render_count}\n")
+    out.push("pdf_error=${one_line(s.pdf_error)}\n")
     out.push("reader_error=${one_line(s.reader_error)}\n")
     out.push("highlights=${s.highlights.len()}\n")
     out.push("highlights_on_page=${highlights_on_page(s)}\n")
@@ -1914,9 +2083,33 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
             }
             v.text_box("reader_sync", sync_line(s), .Fill, .Fixed { pt: 18.0 }, subtitle_st)
             if s.reader_loading {
-                v.text("reader_opening", "Opening book… downloading and paginating EPUB", subtitle_st)
+                v.text("reader_opening", "Opening book… downloading and preparing pages", subtitle_st)
             } else if s.reader_loaded && s.reader_pages.len() > 0u64 {
                 v.text_box("reader_progress", reader_page_progress_text(s), .Fill, .Fixed { pt: 20.0 }, reader_meta_st)
+                if s.reader_kind == "pdf" {
+                    if s.reader_evidence_disabled && s.reader_diagnostic.len > 0u64 {
+                        v.text_box("reader_diagnostic_line", one_line(s.reader_diagnostic.clone()), .Fill, .Fixed { pt: 16.0 }, err_txt_st)
+                    }
+                    if s.pdf_error.len > 0u64 {
+                        v.text_box("pdf_error_line", one_line(s.pdf_error.clone()), .Fill, .Fixed { pt: 16.0 }, err_txt_st)
+                    }
+                    let page_index = if s.reader_page < s.reader_pages.len() { s.reader_page } else { 0u64 }
+                    let img_ok = !ui.ImageId.is_none(s.pdf_image) && s.pdf_image_page == page_index && s.pdf_image_w > 0u64 && s.pdf_image_h > 0u64
+                    v.scroll("pdf_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
+                        if img_ok {
+                            let iw = s.pdf_image_w.to_f32()
+                            let ih = s.pdf_image_h.to_f32()
+                            let sw = 370.0 / iw
+                            let sh = 520.0 / ih
+                            let scale = if sw < sh { sw } else { sh }
+                            let dw = iw * scale
+                            let dh = ih * scale
+                            v.image("pdf_page", ui.Size { w: dw, h: dh }, s.pdf_image)
+                        } else {
+                            v.text("pdf_page_pending", "Rendering PDF page…", subtitle_st)
+                        }
+                    })
+                } else {
                 v.text_box("reader_highlight_info", highlight_info_text(s), .Fill, .Fixed { pt: 18.0 }, reader_meta_st)
                 if s.highlight_mode {
                     v.col("highlight_controls", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
@@ -1990,6 +2183,7 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                             }
                         })
                     }
+                }
                 }
                 v.row("reader_nav", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                     ui.kit.button(mut v, "prev", "Prev", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true, disabled: s.reader_page == 0u64 }, .Dark, Msg.PrevPage)

@@ -7,6 +7,7 @@
 # Android on-device runtime tests are separate (need an emulator/device):
 #   python3 packages/android/scripts/runtime_test.py
 #   python3 packages/android/scripts/reader_runtime_test.py
+#   python3 packages/android/scripts/pdf_runtime_test.py
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"

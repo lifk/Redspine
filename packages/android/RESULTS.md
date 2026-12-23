@@ -641,3 +641,68 @@ Screenshots visually inspected in `evidence/reader/shots/`:
   blocking network on UI thread with 5 s connect timeout/no read timeout, no physical arm64
   device (emulator ARM64 translation on x86_64 SwiftShader), no accessibility tree/clipboard/share/
   background bridges, and app-private file paths hardcoded to `dev.luis.redspine.app`.
+
+# Extension — Android PDF fixed-pages reader (2026-12-23)
+
+The Android reader now opens PDF assets on-device with the v1 `fixed_pages` coordinate
+space (page `p` ↔ canonical unit `[p, p+1)`). EPUB remains preferred when a work has both
+an EPUB and a PDF; PDF-only works open directly.
+
+## 1. New / changed files
+
+| File | Purpose |
+|---|---|
+| `pdfium_shim.c` | C ABI shim over PDFium loaded lazily via `dlopen("libpdfium.so")`: open copied in-memory PDF bytes, page count, fit-in-max-dim raster dimensions, BGRA→RGBA8 render on a white page background. No headers/link-time PDFium dependency. |
+| `tools/fetch-pdfium.sh`, `third_party/pdfium/README.md` | Pinned PDFium `chromium/8218` (`android-arm64`) download with archive and `libpdfium.so` SHA-256 verification; binary is gitignored. |
+| `build-apk.sh`, `package.blood` | Compile/link the PDFium shim into the Blood cdylib, package `libpdfium.so` in the APK, keep the pinned fetch step in the build. |
+| `core/reader.blood` | `ReaderBook.kind/source_path`, `pdf_reader_pages`, `build_pdf_reader_book`, `pdf_page_count_matches`, `PDF_LAYOUT_FINGERPRINT = "pdf_pages_v1"`, `PDF_LOCATOR_KIND = "fixed_pages"`, and `build_position_op_kind` (existing EPUB `build_position_op` kept). |
+| `core/app.blood` | `find_ready_pdf`; PDF state (image, rendered page/dims, pending render, diagnostic, evidence-disabled, initial position reason); `PdfDocumentReady`/`PdfPageCountMismatch`/`PdfPageReady`/`PdfRenderFailed` messages; PDF reader UI branch (progress, diagnostic/error, page image fit within 370×520 dp, Prev/Next, shared Library/header); PDF status fields; highlight UI hidden for PDF pages. |
+| `abi.blood` | `AppHost` owns the PDFium document handle, cached path and host image id; `Pdfium` extern service; `do_open_book` downloads/caches `files/books/<asset>.pdf` and builds the fixed-pages book; `pdf_sync` validates PDFium page count against server `coord_total` (mismatch disables evidence/position sync with a `page_count_mismatch` diagnostic), rasterizes the current page at max dim 1024 px, uploads/replaces the image, and releases it when leaving the reader. |
+| `host/pkg/ui/android/host/vulkan_image_android.c/.h`, `shaders/image.vert/.frag`, `shaders_image_spv.h` | Vulkan 1.1 sampled-image pass: uploaded straight-alpha sRGB RGBA8 textures, banded image draw between quads and text, rounded clip coverage, tint, `ImageInst` instancing, per-frame vertex/staging buffers, deferred GPU teardown, layout transitions. |
+| `host/pkg/ui/android/host/android_renderer.h`, `native_activity.c`, `vulkan_android.c` | Renderer `image_upload`/`image_release` callbacks; `blood_ui_image`/`blood_ui_image_release`; minimal `blood_ui_capabilities/adopt/set_theme/set_min_size` shims so `ui.Window.adopt(...).replace_image(...)` works from inside event dispatch; present waits all frame fences when image work is pending and rebuilds the image pipeline on swapchain recreate. |
+| `core/reader_tests.blood` | 2 new tests (26 total): fixed-pages book/range/resume/position-op kind; PDF state validation wait, `PdfDocumentReady` jump/open position, page-ready status, dwell-gated `[0,1)` evidence with `pdf_pages_v1`, short-dwell no evidence, mismatch disabling sync, render failure and BackToCatalog cleanup. |
+| `scripts/pdf_runtime_test.py` | End-to-end emulator runtime test: upload `spikes/s3-pdf/fixtures/simple_2page.pdf` through the real server pipeline, verify `fixed_pages` asset + original bytes endpoint, pair app, open PDF → PDFium raster → 1024×768 page image, initial `fixed_pages` position, dwell + Next → `[0,1)` evidence + page 2 position, short-dwell Prev → position only, relaunch → resume page 2 + `jump`, screenshots and token/log/DB checks. |
+| `evidence/pdf/`, `evidence/reader/` | PDF runtime transcript/json/screenshots; refreshed EPUB reader regression transcript with the new APK. |
+
+## 2. Verified results
+
+- `packages/android/run-tests.sh`: **26/26** native core tests pass.
+- `python3 packages/android/scripts/pdf_runtime_test.py`: **37/37** checks pass
+  (`evidence/pdf/pdf-runtime-test.txt`); APK installed with `libpdfium.so`; page 1
+  screenshot (`evidence/pdf/shots/02-pdf-page1.png`) visually shows the red box, line,
+  "Blood pkg/pdf + PDFium spike" and blue "Redspine S3 - page one" bar; page 2/resume
+  screenshots captured.
+- `python3 packages/android/scripts/reader_runtime_test.py`: **65/65** EPUB/highlight
+  regression checks still pass with the new APK.
+- APK: `artifacts/redspine-android-debug.apk` **5,509,620 bytes**, SHA-256
+  `16b69f996008f7a0b35576dbb6c2ff3668c697ea5d9835dc8cb29d53e417474f`; contains
+  `lib/arm64-v8a/libredspine_android.so` (1,955,176 B) and `lib/arm64-v8a/libpdfium.so`
+  (6,778,064 B, deflated).
+
+## 3. PDF runtime transcript excerpt
+
+```
+[PASS] server asset is fixed_pages PDF with 2 pages — format=pdf space=fixed_pages total=2 ...
+[PASS] server asset file endpoint serves the original PDF bytes — status=200 bytes=1771 etag=...
+[PASS] PDF page raster image is 1024x768 (400x300 fixture at max dim 1024) — image=1024x768 renders=1
+[PASS] initial PDF position synced as fixed_pages page 1 global_offset 0 — kind=fixed_pages page=1 offset=0 ...
+[PASS] server evidence covers PDF page 1 canonical range [0,1) — ranges=[{'start': 0, 'end': 1}] covered=1
+[PASS] server position advanced to fixed_pages page 2 global_offset 1 progression 500 — kind=fixed_pages ...
+[PASS] Prev syncs fixed_pages page 1 offset 0 with short dwell — ...
+[PASS] short PDF dwell adds no evidence range for page 2 — ...
+[PASS] reopen resumes PDF at server-saved page 2 (offset 1) — page=2 resumed=1 range=1..2
+[PASS] resume emits fixed_pages jump position at page 2 — page=2 offset=1 reason=jump kind=fixed_pages
+SUMMARY: 37/37 checks passed, 0 failed
+```
+
+## 4. Verified vs limitations
+
+- **Implemented/verified:** PDF-only works open from the real catalog; original PDF cached
+  app-privately; PDFium page count validated against server `coord_total`; on-device
+  rasterization and Vulkan image display; page navigation; dwell-gated `fixed_pages`
+  evidence and position sync; resume/jump; mismatch disables evidence/position sync;
+  EPUB reader/highlight regression remains 65/65.
+- **Not yet:** PDF zoom/pan/rotation UI, PDF text search, PDF highlights/notes (hidden for
+  PDF pages per v1), PDF TOC/bookmarks UI; Android TLS/Keystore/soft IME; host emulator
+  runtime in hosted CI; physical-device runtime.
+

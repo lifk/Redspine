@@ -5,6 +5,8 @@ namespace redspine_android_core.reader
 pub const PAGE_DWELL_NS: u64 = 2_000_000_000u64
 pub const SOURCE_PAGE_VIEW: str = "page_view"
 pub const LAYOUT_FINGERPRINT: str = "epub_flow:360x520:16px"
+pub const PDF_LAYOUT_FINGERPRINT: str = "pdf_pages_v1"
+pub const PDF_LOCATOR_KIND: str = "fixed_pages"
 
 /// Layout used for the Android reader pages. Deliberately deterministic and pure.
 pub fn reader_layout() -> spike_reader.layout.LayoutConfig {
@@ -47,6 +49,8 @@ pub struct ReaderBook {
     pub coord_total: u64 = 0u64
     pub coord_version: str = ""
     pub model_hash: str = ""
+    pub kind: str = "epub"
+    pub source_path: str = ""
     pub pages: Vec<ReaderPage> = []
 }
 
@@ -147,8 +151,62 @@ pub fn build_reader_book(work_id: str, asset_id: str, title: str, authors: str, 
         coord_total: total
         coord_version: book.model.version.clone()
         model_hash: book.model.text_model_hash.clone()
+        kind: "epub".clone()
+        source_path: "".clone()
         pages
     }
+}
+
+/// Build the fixed-page coordinate space: PDF page p (0-based) is canonical unit [p, p+1).
+pub fn pdf_reader_pages(page_count: u64) -> Vec<ReaderPage> {
+    let pages: Vec<ReaderPage> = []
+    for i in 0..page_count {
+        let ranges: Vec<spike_reader.ranges.Range> = []
+        ranges.push(spike_reader.ranges.Range { start: i, end: i + 1u64 })
+        let lines: Vec<str> = []
+        let line_ranges: Vec<ReaderLine> = []
+        pages.push(ReaderPage {
+            flow_index: 0u64
+            page_index: i
+            flow_href: "page_${i + 1u64}"
+            global_start: i
+            global_end: i + 1u64
+            progression_milli: page_progression_milli(i, page_count)
+            ranges
+            lines
+            line_ranges
+        })
+    }
+    pages
+}
+
+/// Build a PDF reader book whose canonical space is the server-validated page count.
+pub fn build_pdf_reader_book(
+    work_id: str,
+    asset_id: str,
+    title: str,
+    authors: str,
+    source_path: str,
+    page_count: u64,
+    coord_version: str,
+) -> ReaderBook {
+    ReaderBook {
+        work_id: work_id.clone()
+        asset_id: asset_id.clone()
+        title: title.clone()
+        authors: authors.clone()
+        coord_total: page_count
+        coord_version: coord_version.clone()
+        model_hash: "".clone()
+        kind: "pdf".clone()
+        source_path: source_path.clone()
+        pages: pdf_reader_pages(page_count)
+    }
+}
+
+/// The on-device rasterizer page count must match the server's canonical page count.
+pub fn pdf_page_count_matches(raster_pages: u64, server_pages: u64) -> bool {
+    raster_pages > 0u64 && raster_pages == server_pages
 }
 
 /// Page containing global canonical offset, else nearest page start; clamps to the last page.
@@ -245,10 +303,10 @@ pub fn make_op_id(physical_ms: u64, counter: u64, device_id: str) -> str {
     std.Uuid.v7_from(ms, rand_a, rand_b).text()
 }
 
-/// JSON op object for position.update (compact, one line).
-pub fn build_position_op(op_id: str, hlc: str, asset_id: str, page_one_based: u64, global_offset: u64, progression_milli: u64, reason: str) -> str {
+/// JSON op object for position.update with an explicit locator kind (epub_flow or fixed_pages).
+pub fn build_position_op_kind(op_id: str, hlc: str, asset_id: str, locator_kind: str, page_one_based: u64, global_offset: u64, progression_milli: u64, reason: str) -> str {
     let out = "{\"op_id\":\"${jstr(op_id)}\",\"type\":\"position.update\",\"hlc\":\"${jstr(hlc)}\",\"base_seq\":0,\"payload\":{"
-    std.text.push(mut out, "\"asset_id\":\"${jstr(asset_id)}\",\"locator\":{\"kind\":\"epub_flow\",\"page\":")
+    std.text.push(mut out, "\"asset_id\":\"${jstr(asset_id)}\",\"locator\":{\"kind\":\"${jstr(locator_kind)}\",\"page\":")
     std.text.push_u64(mut out, page_one_based)
     std.text.push(mut out, ",\"global_offset\":")
     std.text.push_u64(mut out, global_offset)
@@ -258,6 +316,11 @@ pub fn build_position_op(op_id: str, hlc: str, asset_id: str, page_one_based: u6
     std.text.push_u64(mut out, progression_milli)
     std.text.push(mut out, ",\"total_progression\":1000}}")
     out
+}
+
+/// JSON op object for EPUB position.update (locator kind epub_flow).
+pub fn build_position_op(op_id: str, hlc: str, asset_id: str, page_one_based: u64, global_offset: u64, progression_milli: u64, reason: str) -> str {
+    build_position_op_kind(op_id, hlc, asset_id, "epub_flow".clone(), page_one_based, global_offset, progression_milli, reason)
 }
 
 /// JSON op object for read.evidence (compact, one line) from canonical ranges.

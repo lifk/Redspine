@@ -537,3 +537,127 @@ test "reading JSON annotations parse and highlight mode draw" {
 
 
 
+
+priv fn pdf_test_image() -> ui.ImageId {
+    match ui.ExternalSlot.new(1u32) {
+        .Some(s) => ui.ImageId.external(s)
+        .None => ui.ImageId.none()
+    }
+}
+
+test "PDF fixed_pages book uses page units, resume mapping and locator ops" {
+    let book = redspine_android_core.reader.build_pdf_reader_book(
+        "w-pdf".clone(), "a-pdf".clone(), "Plate Book".clone(), "Author".clone(),
+        "/data/user/0/dev.luis.redspine.app/files/books/a-pdf.pdf".clone(), 2u64, "fixed_pages".clone())
+    assert book.kind == "pdf"
+    assert book.coord_total == 2u64
+    assert book.pages.len() == 2u64
+    assert book.pages[0].global_start == 0u64 && book.pages[0].global_end == 1u64
+    assert book.pages[0].ranges.len() == 1u64 && book.pages[0].ranges[0].start == 0u64 && book.pages[0].ranges[0].end == 1u64
+    assert book.pages[0].progression_milli == 0u64
+    assert book.pages[1].global_start == 1u64 && book.pages[1].global_end == 2u64
+    assert book.pages[1].progression_milli == 500u64
+    assert book.pages[1].flow_href == "page_2"
+    assert book.pages[0].lines.len() == 0u64
+    assert redspine_android_core.reader.page_for_offset(book.clone(), 1u64) == 1u64
+    assert redspine_android_core.reader.page_for_offset(book.clone(), 0u64) == 0u64
+    assert redspine_android_core.reader.pdf_page_count_matches(2u64, 2u64)
+    assert !redspine_android_core.reader.pdf_page_count_matches(3u64, 2u64)
+    assert !redspine_android_core.reader.pdf_page_count_matches(0u64, 0u64)
+    let view = redspine_android_core.ReadingView {
+        work_id: "w-pdf".clone()
+        assets: [redspine_android_core.ReadingAssetView {
+            asset_id: "a-pdf".clone(), coord_total: 2u64, coord_version: "fixed_pages".clone(),
+            covered_units: 1u64, ranges: [redspine_android_core.ReadingRange { start: 0u64, end: 1u64 }],
+            contiguous_frontier_end: 1u64, furthest_read_end: 1u64, max_visited_end: 1u64,
+            suggested_finish: false,
+            positions: [redspine_android_core.ReadingPositionView {
+                device_id: "dev".clone(), kind: "fixed_pages".clone(), page: 2u64, global_offset: 1u64,
+                progression_milli: 500u64, reason: "page_turn".clone(), seq: 9u64,
+            }]
+        }]
+    }
+    let info = redspine_android_core.resolve_resume(book, view)
+    assert info.resumed && info.page == 1u64 && info.global_offset == 1u64 && info.covered_units == 1u64
+    let op = redspine_android_core.reader.build_position_op_kind(
+        "op".clone(), "1-0000-dev".clone(), "a-pdf".clone(), "fixed_pages".clone(), 2u64, 1u64, 500u64, "page_turn".clone())
+    assert std.text.contains(op.clone(), "\"kind\":\"fixed_pages\"")
+    assert std.text.contains(op.clone(), "\"page\":2")
+    assert std.text.contains(op.clone(), "\"global_offset\":1")
+    assert std.text.contains(op, "\"progression_milli\":500")
+    let epub_op = redspine_android_core.reader.build_position_op(
+        "op".clone(), "1-0000-dev".clone(), "a-epub".clone(), 2u64, 302u64, 429u64, "page_turn".clone())
+    assert std.text.contains(epub_op, "\"kind\":\"epub_flow\"")
+}
+
+test "PDF state waits for rasterizer validation, syncs fixed_pages evidence and handles mismatch" {
+    let book = redspine_android_core.reader.build_pdf_reader_book(
+        "w-pdf".clone(), "a-pdf".clone(), "Plate Book".clone(), "Author".clone(),
+        "/books/a-pdf.pdf".clone(), 2u64, "fixed_pages".clone())
+    let s = redspine_android_core.AppState {}
+    s.paired = true
+    s.token = "sng_test".clone()
+    s.device_id = "019b0000-1111-7000-8000-000000000001".clone()
+    s.server_url = "http://127.0.0.1:18090".clone()
+    let t0: u64 = 1_700_000_000_000_000_000u64
+    s.now_ns = t0
+    s.page_shown_ns = t0
+    s.screen = redspine_android_core.Screen.Reader
+    redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderLoaded(book.clone(), 1u64, true, 0u64))
+    assert s.reader_kind == "pdf" && s.pdf_path == "/books/a-pdf.pdf"
+    assert s.reader_page == 1u64 && s.pdf_needs_image
+    assert s.pdf_position_pending && s.pdf_position_reason == "jump"
+    assert s.outbox.len() == 0u64
+    let img = pdf_test_image()
+    assert !ui.ImageId.is_none(img)
+    redspine_android_core.update(mut s, redspine_android_core.Msg.PdfDocumentReady)
+    assert !s.pdf_position_pending
+    assert s.outbox.len() == 1u64
+    assert std.text.contains(s.outbox[0].json.clone(), "\"kind\":\"fixed_pages\"")
+    assert std.text.contains(s.outbox[0].json.clone(), "\"page\":2")
+    assert std.text.contains(s.outbox[0].json.clone(), "\"global_offset\":1")
+    assert std.text.contains(s.outbox[0].json.clone(), "\"reason\":\"jump\"")
+    redspine_android_core.update(mut s, redspine_android_core.Msg.PdfPageReady(img, 1u64, 1024u64, 768u64))
+    assert !s.pdf_needs_image && s.pdf_render_count == 1u64 && s.pdf_image_page == 1u64
+    let st = redspine_android_core.status_summary(s)
+    assert std.text.contains(st.clone(), "reader_kind=pdf\n")
+    assert std.text.contains(st.clone(), "pdf_image_ready=1\n")
+    assert std.text.contains(st.clone(), "pdf_render_count=1\n")
+    assert std.text.contains(st.clone(), "reader_range_start=1\n")
+    // Short dwell back to page 0: position only, fixed_pages kind.
+    s.now_ns = t0 + 1_000_000_000u64
+    redspine_android_core.update(mut s, redspine_android_core.Msg.PrevPage)
+    assert s.reader_page == 0u64 && s.pdf_needs_image
+    assert s.outbox.len() == 2u64
+    assert std.text.contains(s.outbox[1].json.clone(), "\"kind\":\"fixed_pages\"")
+    assert std.text.contains(s.outbox[1].json.clone(), "\"page\":1")
+    assert !std.text.contains(s.outbox[1].json.clone(), "read.evidence")
+    // Dwell >= 2s then Next: page 0 evidence [0,1) with PDF fingerprint + page 1 position.
+    s.now_ns = t0 + 4_000_000_000u64
+    redspine_android_core.update(mut s, redspine_android_core.Msg.NextPage)
+    assert s.reader_page == 1u64
+    assert s.outbox.len() == 4u64
+    let ev = s.outbox[2].json.clone()
+    assert std.text.contains(ev.clone(), "\"type\":\"read.evidence\"")
+    assert std.text.contains(ev.clone(), "\"ranges\":[[0,1]]")
+    assert std.text.contains(ev.clone(), "\"layout_fingerprint\":\"pdf_pages_v1\"")
+    assert std.text.contains(s.outbox[3].json.clone(), "\"kind\":\"fixed_pages\"")
+    assert std.text.contains(s.outbox[3].json.clone(), "\"page\":2")
+    // Mismatch disables evidence and position sync and rebuilds display pages.
+    let before = s.outbox.len()
+    redspine_android_core.update(mut s, redspine_android_core.Msg.PdfPageCountMismatch(3u64, 2u64))
+    assert s.reader_pages.len() == 3u64 && s.reader_total == 3u64
+    assert s.reader_evidence_disabled
+    assert std.text.contains(s.reader_diagnostic.clone(), "page_count_mismatch")
+    assert s.pdf_needs_image
+    s.now_ns = t0 + 8_000_000_000u64
+    redspine_android_core.update(mut s, redspine_android_core.Msg.NextPage)
+    assert s.reader_page == 2u64
+    assert s.outbox.len() == before
+    // Page render failure is surfaced without blocking navigation.
+    redspine_android_core.update(mut s, redspine_android_core.Msg.PdfRenderFailed("raster failed".clone()))
+    assert s.pdf_error == "raster failed" && !s.pdf_needs_image
+    redspine_android_core.update(mut s, redspine_android_core.Msg.BackToCatalog)
+    assert s.screen is redspine_android_core.Screen.Catalog
+    assert s.reader_kind == "epub" && s.pdf_path == "" && ui.ImageId.is_none(s.pdf_image) && !s.pdf_needs_image
+}

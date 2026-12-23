@@ -1072,6 +1072,68 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_font_metrics(
     return written;
 }
 
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_image(
+    uint64_t host,
+    uint64_t id,
+    const uint8_t *rgba_ptr,
+    uint64_t rgba_len,
+    uint64_t w,
+    uint64_t h) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (s == NULL) return 0uLL;
+    uint64_t out = 0uLL;
+    if (s->has_renderer && s->renderer != NULL && s->renderer_ops.image_upload != NULL &&
+        id <= UINT32_MAX && w > 0uLL && h > 0uLL && w <= UINT32_MAX && h <= UINT32_MAX &&
+        rgba_ptr != NULL && w <= (UINT64_MAX / h) &&
+        w * h <= 8388608uLL && // matches BLOOD_VK_IMAGE_MAX_PIXELS in vulkan_image_android.h
+        rgba_len == w * h * 4uLL) {
+        BloodAndroidRenderer *r = s->renderer;
+        BloodAndroidRendererOps r_ops = s->renderer_ops;
+        out = (uint64_t)r_ops.image_upload(r, (uint32_t)id, rgba_ptr, (uint32_t)w, (uint32_t)h);
+    }
+    (void)blood_android_unpin(s);
+    return out;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_image_release(uint64_t host, uint64_t id) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (s == NULL) return 0uLL;
+    uint64_t out = 0uLL;
+    if (s->has_renderer && s->renderer != NULL && s->renderer_ops.image_release != NULL &&
+        id > 0uLL && id <= UINT32_MAX) {
+        BloodAndroidRenderer *r = s->renderer;
+        BloodAndroidRendererOps r_ops = s->renderer_ops;
+        out = r_ops.image_release(r, (uint32_t)id) ? 1uLL : 0uLL;
+    }
+    (void)blood_android_unpin(s);
+    return out;
+}
+
+// Minimal WindowHost surface needed by `ui.Window.adopt` for image upload/release from the
+// app: the Android NativeActivity host owns the window outside `pkg/ui`'s Window.open flow.
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_capabilities(void) { return 0uLL; }
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_adopt(uint64_t host) {
+    if (host == 0uLL) return 0uLL;
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (s == NULL) return 0uLL;
+    (void)blood_android_unpin(s);
+    return host;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_set_theme(uint64_t host, uint64_t light) {
+    (void)host;
+    (void)light;
+    return 1uLL;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_set_min_size(uint64_t host, float min_w_pt, float min_h_pt) {
+    (void)host;
+    (void)min_w_pt;
+    (void)min_h_pt;
+    return 1uLL;
+}
+
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
     (void)host;
     return 0uLL;

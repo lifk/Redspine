@@ -6,6 +6,9 @@ namespace redspine_android
 struct AppHost {
     surface: ui.android.Surface<redspine_android_core.Msg>
     state: redspine_android_core.AppState
+    pdf_doc: Option<std.ffi.MutPtr<u8>>
+    pdf_doc_path: str
+    pdf_image: ui.ImageId
 }
 
 struct HttpReply {
@@ -19,6 +22,16 @@ struct HttpReply {
 /// blood_redspine_native_activity_on_create compiled from native_activity.c).
 pub extern service AndroidActivityEntry {
     fn on_create(activity: u64, saved_state: u64, saved_state_size: u64) = "blood_redspine_activity_entry"
+}
+
+/// PDFium rasterizer shim (pdfium_shim.c). PDFium executes as audited native code loaded
+/// lazily from libpdfium.so; Blood owns file caching, page coordinates, evidence and UI.
+pub shareable extern service Pdfium {
+    priv fn open(data: [u8]) -> Option<std.ffi.MutPtr<u8>> = "redspine_pdfium_open";
+    priv fn page_count(doc: std.ffi.MutPtr<u8>) -> u64 = "redspine_pdfium_page_count";
+    priv fn render_size(doc: std.ffi.MutPtr<u8>, page: u32, max_dim: u32, mut out_w: u32, mut out_h: u32) -> u64 = "redspine_pdfium_render_size";
+    priv fn render(doc: std.ffi.MutPtr<u8>, page: u32, width: u32, height: u32, mut out: [u8]) -> u64 = "redspine_pdfium_render";
+    priv fn close(doc: std.ffi.MutPtr<u8>) = "redspine_pdfium_close";
 }
 
 /// Public NativeActivity symbol; the Blood cdylib version script keeps only
@@ -434,21 +447,28 @@ priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net,
         authors_join.push(detail.authors[i])
     }
     let has_other = redspine_android_core.has_ready_non_epub(detail.clone())
-    let chosen = redspine_android_core.find_ready_epub(detail)
+    let chosen_epub = redspine_android_core.find_ready_epub(detail.clone())
+    let chosen_pdf = redspine_android_core.find_ready_pdf(detail)
+    let chosen = match chosen_epub {
+        .Some(a) => Option.Some(a)
+        .None => chosen_pdf
+    }
     let asset = match chosen {
         .Some(a) => a
         .None => {
             let msg = if has_other {
-                "No readable EPUB asset for \"${title}\". A PDF/other asset exists, but PDF reading is not implemented yet.".clone()
+                "No readable EPUB or PDF asset for \"${title}\". Only unsupported assets exist.".clone()
             } else {
-                "No readable EPUB asset for \"${title}\". Import an EPUB to read it here.".clone()
+                "No readable EPUB or PDF asset for \"${title}\". Import an EPUB or PDF to read it here.".clone()
             }
             redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
             return
         }
     }
+    let is_pdf = asset.format == "pdf" || asset.media_type == "application/pdf"
     let asset_id = asset.id.clone()
-    let book_path = "${redspine_android_core.BOOKS_DIR}/${asset_id}.epub"
+    let book_ext = if is_pdf { "pdf" } else { "epub" }
+    let book_path = "${redspine_android_core.BOOKS_DIR}/${asset_id}.${book_ext}"
     let cached: Option<Vec<u8>> = try {
         let b = std.sys.Fs.read(book_path.clone())?
         if b.len() > 0u64 { Option.Some(b) } else { Option.None }
@@ -486,20 +506,38 @@ priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net,
         } catch { _ => false }
         bytes = dl.body
     }
-    let parsed: Option<spike_reader.epub.EpubBook> = try {
-        Option.Some(spike_reader.epub.open_epub(bytes.view_of())?)
-    } catch { _ => Option.None }
-    let mut_epub = match parsed {
-        .Some(e) => e
-        .None => {
-            let msg = "EPUB parse failed for \"${title}\": not a supported reflowable EPUB".clone()
-            redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
+    let reader_book: redspine_android_core.reader.ReaderBook = if is_pdf {
+        let server_pages = match asset.coord_total {
+            .Some(n) => n
+            .None => 0u64
+        }
+        if server_pages == 0u64 {
+            redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed("PDF asset has no page count from the server".clone()))
             return
         }
+        let coord_version = match asset.coord_version {
+            .Some(v) => v
+            .None => "fixed_pages".clone()
+        }
+        redspine_android_core.reader.build_pdf_reader_book(
+            work_id.clone(), asset_id.clone(), title.clone(), authors_join.clone(),
+            book_path.clone(), server_pages, coord_version)
+    } else {
+        let parsed: Option<spike_reader.epub.EpubBook> = try {
+            Option.Some(spike_reader.epub.open_epub(bytes.view_of())?)
+        } catch { _ => Option.None }
+        let mut_epub = match parsed {
+            .Some(e) => e
+            .None => {
+                let msg = "EPUB parse failed for \"${title}\": not a supported reflowable EPUB".clone()
+                redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
+                return
+            }
+        }
+        redspine_android_core.reader.build_reader_book(work_id.clone(), asset_id.clone(), title.clone(), authors_join.clone(), mut_epub)
     }
-    let reader_book = redspine_android_core.reader.build_reader_book(work_id.clone(), asset_id.clone(), title.clone(), authors_join.clone(), mut_epub)
     if reader_book.pages.len() == 0u64 {
-        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed("EPUB pagination produced no pages".clone()))
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed("Book produced no readable pages".clone()))
         return
     }
     // Resume from GET /works/{id}/reading (highest seq for this asset) and load annotations.
@@ -563,6 +601,124 @@ priv fn do_refresh_reading(mut s: redspine_android_core.AppState) needs { std.sy
     }
 }
 
+// ---------------------------------------------------------------------------
+// PDF fixed-page rasterization/images
+// ---------------------------------------------------------------------------
+
+priv fn pdf_close_doc(mut h: AppHost) needs { Pdfium } {
+    match h.pdf_doc {
+        .Some(doc) => {
+            Pdfium.close(doc)
+            h.pdf_doc = Option.None
+        }
+        .None => {}
+    }
+    h.pdf_doc_path = ""
+}
+
+priv fn pdf_release_image(mut h: AppHost, handle: u64) needs { ui.WindowHost } {
+    if ui.ImageId.is_none(h.pdf_image) { return }
+    let win = ui.Window.adopt(handle, ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    if ui.Window.is_open(win) {
+        ui.Window.release_image(mut win, h.pdf_image)
+    }
+    let _ = ui.Window.detach(move win)
+    h.pdf_image = ui.ImageId.none()
+}
+
+priv fn pdf_upload_image(handle: u64, old_id: ui.ImageId, rgba: [u8], w: u64, h: u64) -> ui.ImageId needs { ui.WindowHost } {
+    let win = ui.Window.adopt(handle, ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    let out: ui.ImageId = if ui.Window.is_open(win) {
+        ui.Window.replace_image(mut win, old_id, rgba, w, h)
+    } else {
+        ui.ImageId.none()
+    }
+    let _ = ui.Window.detach(move win)
+    out
+}
+
+priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std.sys.Fs, Pdfium } {
+    let state_pdf = h.state.reader_kind == "pdf" && h.state.reader_loaded && h.state.pdf_path.len > 0u64
+    if !state_pdf {
+        let had = h.pdf_doc is .Some || h.pdf_doc_path.len > 0u64 || !ui.ImageId.is_none(h.pdf_image)
+        pdf_close_doc(mut h)
+        pdf_release_image(mut h, handle)
+        return had
+    }
+    let path = h.state.pdf_path.clone()
+    let changed = false
+    if h.pdf_doc_path != path || h.pdf_doc is .None {
+        pdf_close_doc(mut h)
+        let bytes: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path.clone())?) } catch { _ => Option.None }
+        let data = match bytes {
+            .Some(b) => b
+            .None => {
+                redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("Could not read cached PDF file".clone()))
+                return true
+            }
+        }
+        let opened = Pdfium.open(data.view_of())
+        let doc = match opened {
+            .Some(d) => d
+            .None => {
+                redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF could not be opened by PDFium".clone()))
+                return true
+            }
+        }
+        h.pdf_doc = Option.Some(doc)
+        h.pdf_doc_path = path.clone()
+        changed = true
+        let raster_pages = Pdfium.page_count(doc)
+        let server_pages = h.state.reader_total
+        if !redspine_android_core.reader.pdf_page_count_matches(raster_pages, server_pages) {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfPageCountMismatch(raster_pages, server_pages))
+        } else {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfDocumentReady)
+        }
+    }
+    if h.state.pdf_needs_image {
+        let doc = match h.pdf_doc {
+            .Some(d) => d
+            .None => return changed
+        }
+        let page = h.state.reader_page
+        let pages = Pdfium.page_count(doc)
+        if page >= pages {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF page is outside the rasterized page range".clone()))
+            return true
+        }
+        let max_dim: u32 = 1024u32
+        let out_w: u32 = 0u32
+        let out_h: u32 = 0u32
+        let sized = Pdfium.render_size(doc, page.to_u32(), max_dim, mut out_w, mut out_h)
+        if sized == 0u64 || out_w == 0u32 || out_h == 0u32 {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("Could not size PDF page raster".clone()))
+            return true
+        }
+        let pixels = out_w.to_u64() * out_h.to_u64()
+        if pixels == 0u64 || pixels > 8388608u64 {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF page raster is too large".clone()))
+            return true
+        }
+        let byte_len = pixels * 4u64
+        let rgba = std.bytes.Bytes.zeroed(byte_len)
+        let rendered = Pdfium.render(doc, page.to_u32(), out_w, out_h, mut rgba.slice_mut(0u64, byte_len))
+        if rendered == 0u64 {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF page rasterization failed".clone()))
+            return true
+        }
+        let img = pdf_upload_image(handle, h.pdf_image, rgba.view_of(), out_w.to_u64(), out_h.to_u64())
+        if ui.ImageId.is_none(img) {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("Could not upload PDF page image".clone()))
+            return true
+        }
+        h.pdf_image = img
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfPageReady(img, page, out_w.to_u64(), out_h.to_u64()))
+        changed = true
+    }
+    changed
+}
+
 priv fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
     let guard: u64 = 0u64
     while (s.want_pair || s.want_refresh || s.want_status || s.want_forget || s.want_open_book || s.want_reader_refresh || s.want_sync) && guard < 16u64 {
@@ -620,7 +776,7 @@ priv fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.N
 pub fn android_open(snapshot: [u8]) -> u64 {
     let state = if snapshot.len > 0u64 { redspine_android_core.decode_snapshot(snapshot) } else { redspine_android_core.AppState {} }
     let surface = ui.android.Surface.new<redspine_android_core.Msg>(256u64, ui.tokens.Theme.Dark)
-    let host = AppHost { surface, state }
+    let host = AppHost { surface, state, pdf_doc: Option.None, pdf_doc_path: "".clone(), pdf_image: ui.ImageId.none() }
     match std.hot.try_box_new<AppHost>(move host) {
         .Ok(handle) => handle
         .Err(unboxed) => {
@@ -635,6 +791,12 @@ pub fn android_close(handle: u64) -> bool {
     if handle == 0u64 { return false }
     match std.hot.try_box_take<AppHost>(handle) {
         .Some(host) => {
+            provide { Pdfium } {
+                match host.pdf_doc {
+                    .Some(d) => { Pdfium.close(d) }
+                    .None => {}
+                }
+            }
             let _ = host
             true
         }
@@ -655,7 +817,7 @@ pub fn android_event(
 ) -> u32 {
     let scalar = if kind == ui.engine.EV_TEXT && b <= 0 && text.len > 0u64 { first_scalar(text) } else { b }
     let ev = ui.engine.HostEvent { kind, mods, a, b: scalar, t_ns: now_ns }
-    provide { ui.WindowHost, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } {
+    provide { ui.WindowHost, Pdfium, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } {
         match std.hot.try_with_box_mut<AppHost, u32>(
             handle,
             |mut h: AppHost| -> u32 {
@@ -675,6 +837,16 @@ pub fn android_event(
                 } else {
                     save_outbox(mut h.state)
                     write_status(h.state)
+                }
+                let pdf_changed = pdf_sync(mut h, handle)
+                if pdf_changed {
+                    h.surface.inner.window.invalidate()
+                    save_outbox(mut h.state)
+                    write_status(h.state)
+                }
+                if h.state.want_sync {
+                    process_pending(mut h.state)
+                    h.surface.inner.window.invalidate()
                 }
                 h.surface.frame(h.state, handle)
                 let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32

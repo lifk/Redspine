@@ -72,6 +72,15 @@ typedef struct BloodAndroidRendererOps {
         uint32_t face,
         float out[4]);
     uint64_t (*dropped_frames)(BloodAndroidRenderer *r);
+    // Optional sampled-image upload/release. `upload` replaces `id` when non-zero and
+    // returns the stored image id (0 on failure); texels are straight-alpha sRGB RGBA8.
+    uint32_t (*image_upload)(
+        BloodAndroidRenderer *r,
+        uint32_t id,
+        const uint8_t *rgba,
+        uint32_t w,
+        uint32_t h);
+    bool (*image_release)(BloodAndroidRenderer *r, uint32_t id);
     // Optional; invoked by `ANativeActivity_onCreate` when `activity->vm != NULL`.
     void (*on_activity_create)(JavaVM *vm);
 } BloodAndroidRendererOps;

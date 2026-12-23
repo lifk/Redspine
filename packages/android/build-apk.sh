@@ -22,27 +22,44 @@ unset BLOOD_CC
 cd "$ROOT"
 mkdir -p build artifacts build/apk/staging/lib/arm64-v8a
 
+PDFIUM_LIB="${REDSPINE_PDFIUM_LIB:-}"
+if [ -z "$PDFIUM_LIB" ]; then
+  PDFIUM_LIB="$ROOT/third_party/pdfium/arm64-v8a/libpdfium.so"
+  if [ ! -f "$PDFIUM_LIB" ]; then
+    bash "$ROOT/tools/fetch-pdfium.sh"
+  fi
+fi
+if [ ! -f "$PDFIUM_LIB" ]; then
+  echo "libpdfium.so not found at $PDFIUM_LIB" >&2
+  exit 1
+fi
+
 echo "[1/6] Blood cdylib (target android-arm64)"
 "$BLOOD_BIN" build redspine_android --target android-arm64 --emit cdylib -o build/libredspine_android.so
 
-echo "[2/6] NativeActivity manifest/resources + native lib"
+echo "[2/6] NativeActivity manifest/resources + native libs"
 cp build/libredspine_android.so build/apk/staging/lib/arm64-v8a/libredspine_android.so
+cp "$PDFIUM_LIB" build/apk/staging/lib/arm64-v8a/libpdfium.so
 aapt2 compile --dir android/res -o build/apk/res.zip
 aapt2 link -o build/apk/base.apk -I "$SDK/platforms/android-35/android.jar" \
   --manifest android/AndroidManifest.xml \
   --min-sdk-version 28 --target-sdk-version 35 \
   --version-code 2 --version-name 0.2.0 build/apk/res.zip
-python3 - "$ROOT/build/apk/base.apk" "$ROOT/build/apk/unaligned.apk" "$ROOT/build/apk/staging/lib/arm64-v8a/libredspine_android.so" <<'PY'
+python3 - "$ROOT/build/apk/base.apk" "$ROOT/build/apk/unaligned.apk" "$ROOT/build/apk/staging/lib/arm64-v8a/libredspine_android.so" "$ROOT/build/apk/staging/lib/arm64-v8a/libpdfium.so" <<'PY'
 import sys, zipfile
-src, dst, so = sys.argv[1], sys.argv[2], sys.argv[3]
+src, dst, so, pdfium = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, 'w') as zout:
     for item in zin.infolist():
         zout.writestr(item, zin.read(item.filename))
-    zi = zipfile.ZipInfo('lib/arm64-v8a/libredspine_android.so', date_time=(2026, 12, 23, 0, 0, 0))
-    zi.compress_type = zipfile.ZIP_STORED
-    zi.external_attr = 0o100755 << 16
-    with open(so, 'rb') as f:
-        zout.writestr(zi, f.read())
+    for name, path, method in [
+        ('lib/arm64-v8a/libredspine_android.so', so, zipfile.ZIP_STORED),
+        ('lib/arm64-v8a/libpdfium.so', pdfium, zipfile.ZIP_DEFLATED),
+    ]:
+        zi = zipfile.ZipInfo(name, date_time=(2026, 12, 23, 0, 0, 0))
+        zi.compress_type = method
+        zi.external_attr = 0o100755 << 16
+        with open(path, 'rb') as f:
+            zout.writestr(zi, f.read())
 PY
 
 echo "[3/6] zipalign (16 KiB page alignment)"
