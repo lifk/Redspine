@@ -1,0 +1,227 @@
+name: Release artifacts
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  bundles:
+    name: Linux server and preview bundles
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libsodium-dev libssl-dev pkg-config openssl \
+            ca-certificates curl git xz-utils unzip zip python3
+
+      - name: Cache Blood package store
+        uses: actions/cache@v4
+        with:
+          path: |
+            .blood
+            packages/server/.blood
+            packages/web/.blood
+          key: blood-preview-${{ runner.os }}-${{ hashFiles('package.lock', '**/package.lock') }}
+          restore-keys: blood-preview-${{ runner.os }}-
+
+      - name: Install pinned Blood toolchain
+        run: |
+          BLOOD_VERSION="$(cat .blood-version)"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION" --root "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/bin/blood" --version
+          "$RUNNER_TEMP/blood/bin/blood" pkg fetch
+
+      - name: Build no-Blood release bundles
+        run: bash scripts/make-release.sh dist/release
+
+      - name: Smoke-test extracted server bundle
+        run: |
+          rm -rf "$RUNNER_TEMP/server-smoke"
+          mkdir -p "$RUNNER_TEMP/server-smoke"
+          tar xzf dist/release/redspine-server-linux-x86_64.tar.gz -C "$RUNNER_TEMP/server-smoke"
+          cd "$RUNNER_TEMP/server-smoke/redspine-server"
+          REDSPINE_PORT=18096 ./scripts/run-server.sh >"$RUNNER_TEMP/server-smoke.log" 2>&1 &
+          PID=$!
+          trap 'kill $PID 2>/dev/null || true' EXIT
+          for _ in $(seq 1 100); do
+            curl -fsS http://127.0.0.1:18096/healthz >/dev/null 2>&1 && break
+            sleep 0.1
+          done
+          curl -fsS http://127.0.0.1:18096/api/v1/healthz >/dev/null
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18096/admin/)" = "200"
+          kill $PID 2>/dev/null || true
+          wait $PID 2>/dev/null || true
+
+      - name: Smoke-test extracted preview bundle
+        run: |
+          rm -rf "$RUNNER_TEMP/preview-smoke"
+          mkdir -p "$RUNNER_TEMP/preview-smoke"
+          tar xzf dist/release/redspine-preview-linux-x86_64.tar.gz -C "$RUNNER_TEMP/preview-smoke"
+          REDSPINE_PREVIEW_PORT=18097 bash "$RUNNER_TEMP/preview-smoke/redspine-preview/scripts/preview.sh" --smoke --reset
+
+      - name: Upload Linux bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-bundles
+          path: dist/release/*
+          retention-days: 14
+
+  android:
+    name: Android arm64 debug APK
+    runs-on: ubuntu-24.04
+    env:
+      ANDROID_API: "35"
+      ANDROID_BUILD_TOOLS: "35.0.0"
+      ANDROID_NDK_VERSION: "29.0.14206865"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libfreetype-dev libharfbuzz-dev \
+            pkg-config ca-certificates curl git xz-utils unzip zip
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platform-tools" "platforms;android-${ANDROID_API}" "build-tools;${ANDROID_BUILD_TOOLS}" "ndk;${ANDROID_NDK_VERSION}"
+
+      - name: Cache Blood package store
+        uses: actions/cache@v4
+        with:
+          path: |
+            .blood
+            packages/android/.blood
+            packages/android/core/.blood
+          key: blood-android-${{ runner.os }}-${{ hashFiles('package.lock', 'packages/android/package.lock', 'packages/android/core/package.lock') }}
+          restore-keys: blood-android-${{ runner.os }}-
+
+      - name: Install pinned Blood toolchain
+        run: |
+          BLOOD_VERSION="$(cat .blood-version)"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION" --root "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/bin/blood" --version
+          (cd packages/android && "$RUNNER_TEMP/blood/bin/blood" pkg fetch)
+
+      - name: Cache pinned PDFium Android prebuilt
+        uses: actions/cache@v4
+        with:
+          path: packages/android/third_party/pdfium/arm64-v8a
+          key: pdfium-chromium-8218-${{ runner.os }}
+
+      - name: Build signed Android APK
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}"
+          test -x "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          cd packages/android
+          ./build-apk.sh
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-apk
+          path: |
+            packages/android/artifacts/redspine-android-debug.apk
+            packages/android/artifacts/SHA256SUMS
+            packages/android/artifacts/apk-verify.txt
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub release assets
+    needs: [bundles, android]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-linux-bundles
+          path: dist/release
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-android-apk
+          path: dist/apk
+
+      - name: Assemble release assets
+        id: meta
+        run: |
+          mkdir -p dist/release
+          cp dist/apk/redspine-android-debug.apk dist/release/redspine-android-arm64-debug.apk
+          ( cd dist/release && sha256sum redspine-android-arm64-debug.apk > redspine-android-arm64-debug.apk.sha256 )
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "title=Redspine ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=edge" >> "$GITHUB_OUTPUT"
+            echo "title=Redspine edge build (main)" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          fi
+          cat > dist/release-notes.md <<'EOF'
+          ## Redspine downloadable artifacts (no Blood toolchain needed)
+
+          - **redspine-server-linux-x86_64.tar.gz** — real Redspine server + Web admin + launcher + backup helper. Extract, run `./redspine-server/scripts/run-server.sh`, open `http://127.0.0.1:8080/admin/` and create the owner account.
+          - **redspine-preview-linux-x86_64.tar.gz** — seeded demo (EPUB, PDF, catalog-only work). Extract, run `./redspine-preview/scripts/preview.sh`, open `http://127.0.0.1:8090/admin/` and log in with `demo` / `redspine-demo`.
+          - **redspine-android-arm64-debug.apk** — debug-signed arm64 Android reader (pair it from Web admin → Devices).
+
+          SHA-256 files are published next to each asset. Built from commit `${{ github.sha }}`.
+          These are test builds of a personal prototype, not production software.
+          EOF
+          ls -lh dist/release
+
+      - name: Create or update GitHub release and upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          TITLE="${{ steps.meta.outputs.title }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes-file dist/release-notes.md
+          else
+            if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+              gh release create "$TAG" --target "${{ github.sha }}" --title "$TITLE" --prerelease --notes-file dist/release-notes.md
+            else
+              gh release create "$TAG" --target "${{ github.sha }}" --title "$TITLE" --notes-file dist/release-notes.md
+            fi
+          fi
+          gh release upload "$TAG" dist/release/* --clobber
+
+      - name: Write download summary
+        run: |
+          {
+            echo "### Redspine downloadable artifacts";
+            echo "Release tag: \`${{ steps.meta.outputs.tag }}\`";
+            echo "https://github.com/${{ github.repository }}/releases/tag/${{ steps.meta.outputs.tag }}";
+            echo '```';
+            ls -lh dist/release;
+            echo '```';
+          } >> "$GITHUB_STEP_SUMMARY"
