@@ -734,3 +734,11 @@ sources and evidence changed.
 - **Tests:** VM metadata parser test covers Google Books candidate fields (`source`, `source_ref`, subtitle, publisher, ISBN, cover URL) → **36/36** VM tests. Real-browser smoke (offline mode sets `REDSPINE_GOOGLEBOOKS_FIXTURE=1`) re-enriches a work, waits for `provider:googlebooks`, verifies the Google `Deluxe Edition` subtitle claim alongside fixture claims, saves `evidence/real-metadata-sources.png`, and logs the Google Books panel check; `WEB REAL SMOKE OK`.
 - **Artifact:** `web/surface.wasm` unchanged **1,463,274 B**, SHA-256 `33928ab58e860ebfea6c4f477e53fd2ed0211bbf18c2eb50c66a4061dc7eb999`.
 - **Limits:** provider choice is automatic (both queried, OpenLibrary first); no per-provider toggle or priority UI yet; Google cover thumbnails are fetched only for allowlisted `books.google.com/books/content` URLs.
+
+## Extension — cover thumbnail/large variants in Web admin (2026-12-23)
+
+- **Model:** `Work` and `WorkInfo` parse `cover_thumb_url` and `cover_large_url`; `parse_work`/`parse_work_info` default missing fields to empty for compatibility.
+- **Rendering:** `api_covers` maps Library/Dashboard card slots to `cover_thumb_url` (fallback `cover_url`) and the work-detail preview slot 64 to `cover_large_url` (fallback `cover_url`).
+- **Tests:** VM test verifies variant URL parsing and legacy fallback (**37/37**). Real-browser smoke asserts work-detail preview uses `?variant=large` through provider fetch and local upload, Library and Dashboard cards load `?variant=thumb` images with non-zero natural dimensions, and refreshes the cover screenshots; `WEB REAL SMOKE OK`.
+- **Artifact:** `web/surface.wasm` **1,464,746 B**, SHA-256 `78ee663dacf336d38b4fb8855c044240146e1a9016a8536b35acd2f32d798a9e`.
+- **Limits:** no `srcset` negotiation and only thumb/large JPEG variants; browser still receives explicit variant URLs.

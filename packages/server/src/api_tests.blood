@@ -1009,3 +1009,82 @@ test "metadata Google Books fixture flows through lookup cache, claims and accep
         }
     }
 }
+
+test "cover resize variants thumbnail and large are generated, cached and served" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 12u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+            let created: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Variant Target".clone(),
+                authors: ["Author".clone()],
+                subtitle: Option.None,
+                description: Option.None,
+            }))
+            assert created.status == 201u16
+            let work_id: str = created.json<WorkView>()?.id.clone()
+
+            let pixels: Vec<u8> = Vec.filled(800u64 * 1200u64 * 4u64, 200u8)
+            let big_img: image.Image = image.Image { w: 800u32, h: 1200u32, pixels: pixels }
+            let big_png_opt: Option<Vec<u8>> = try { Option.Some(image.png_encode(big_img)?) } catch { _ => Option.None }
+            let big_png: Vec<u8> = match big_png_opt { .Some(v) => v, .None => { assert false; return } }
+            assert big_png.len() > 100u64
+            let cover_opt: Option<str> = cover_store_bytes(work_id.clone(), big_png.view_of(), "test".clone(), "".clone(), now_ms(), true)
+            let cover_id: str = match cover_opt { .Some(v) => v, .None => { assert false; return } }
+
+            let detail_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}").header("Cookie", cookie.clone()))
+            let detail: WorkDetail = detail_res.json<WorkDetail>()?
+            assert detail.cover_url == "/api/v1/images/${cover_id}/cover"
+            assert detail.cover_thumb_url == "/api/v1/images/${cover_id}/cover?variant=thumb"
+            assert detail.cover_large_url == "/api/v1/images/${cover_id}/cover?variant=large"
+            let list_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone()))
+            let page: CatalogPage = list_res.json<CatalogPage>()?
+            assert page.items[0].cover_thumb_url == detail.cover_thumb_url
+            assert page.items[0].cover_large_url == detail.cover_large_url
+
+            let thumb: http.TestRes = srv.call(http.TestReq.get(detail.cover_thumb_url.clone()).header("Cookie", cookie.clone()))
+            assert thumb.status == 200u16
+            assert header_clone(thumb, "Content-Type") == "image/jpeg"
+            assert header_clone(thumb, "X-Redspine-Image-Variant") == "thumb"
+            assert thumb.body.len() > 100u64
+            assert thumb.body[0] == 255u8 && thumb.body[1] == 216u8 && thumb.body[2] == 255u8
+            let thdr_opt: Option<image.Header> = try { Option.Some(image.inspect(thumb.body.view_of(), image.Caps.default())?) } catch { _ => Option.None }
+            let thdr: image.Header = match thdr_opt { .Some(v) => v, .None => { assert false; return } }
+            assert thdr.format is image.Format.Jpeg
+            assert thdr.w == 180u32 && thdr.h == 270u32
+            let thumb_etag: str = header_clone(thumb, "ETag")
+            assert thumb_etag == "\"sha256:${cover_id}-thumb\"" || thumb_etag.len() > 10u64
+            let thumb_304: http.TestRes = srv.call(http.TestReq.get(detail.cover_thumb_url.clone()).header("Cookie", cookie.clone()).header("If-None-Match", thumb_etag.clone()))
+            assert thumb_304.status == 304u16 && thumb_304.body.len() == 0u64
+            let thumb_again: http.TestRes = srv.call(http.TestReq.get(detail.cover_thumb_url.clone()).header("Cookie", cookie.clone()))
+            assert thumb_again.status == 200u16 && thumb_again.body.len() == thumb.body.len()
+            let thumb_unauth: http.TestRes = srv.get(detail.cover_thumb_url.clone())
+            assert thumb_unauth.status == 401u16
+
+            let large: http.TestRes = srv.call(http.TestReq.get(detail.cover_large_url.clone()).header("Cookie", cookie.clone()))
+            assert large.status == 200u16
+            assert header_clone(large, "Content-Type") == "image/jpeg"
+            assert header_clone(large, "X-Redspine-Image-Variant") == "large"
+            assert large.body[0] == 255u8 && large.body[1] == 216u8 && large.body[2] == 255u8
+            let lhdr_opt: Option<image.Header> = try { Option.Some(image.inspect(large.body.view_of(), image.Caps.default())?) } catch { _ => Option.None }
+            let lhdr: image.Header = match lhdr_opt { .Some(v) => v, .None => { assert false; return } }
+            assert lhdr.format is image.Format.Jpeg
+            assert lhdr.w == 720u32 && lhdr.h == 1080u32
+            let large_unauth: http.TestRes = srv.get(detail.cover_large_url.clone())
+            assert large_unauth.status == 401u16
+
+            let bad_variant: http.TestRes = srv.call(http.TestReq.get("/api/v1/images/${cover_id}/cover?variant=huge").header("Cookie", cookie.clone()))
+            assert bad_variant.status == 400u16
+            assert bad_variant.json<Problem>()?.code == "validation_failed"
+
+            let base: http.TestRes = srv.call(http.TestReq.get(detail.cover_url.clone()).header("Cookie", cookie.clone()))
+            assert base.status == 200u16 && header_clone(base, "Content-Type") == "image/png" && base.body.len() == big_png.len()
+        }
+    }
+}

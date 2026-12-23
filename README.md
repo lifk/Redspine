@@ -87,7 +87,7 @@ Open <http://127.0.0.1:8080/admin/>. The first visit creates the owner account a
 - Upload EPUB/PDF files through a chunked browser upload; background analysis extracts metadata, contents, text coordinates and embedded covers.
 - Staged Imports inbox with review/edit/approve/reject, duplicate detection, and an opt-in auto-approve toggle for complete EPUBs.
 - Rich work detail: editions, copies, assets, synced reading progress and annotations, metadata provenance claims with locks/accept/re-enrich, and interactive cover management.
-- Cover pipeline: provider fetch, embedded EPUB/PDF covers, allowlisted URL replace, local PNG/JPEG/WebP upload, authenticated content-addressed serving with ETag/304.
+- Cover pipeline: provider fetch, embedded EPUB/PDF covers, allowlisted URL replace, local PNG/JPEG/WebP upload, authenticated content-addressed serving with ETag/304, and server-generated `thumb` (180×270 max) and `large` (720×1080 max) JPEG variants used by the Web cards and work detail.
 - Physical copy tracking: add physical copies and edit ownership, condition, location, notes and borrower (`lent_to`), with automatic borrower clearing when returned.
 - Jobs screen for durable background jobs (metadata enrichment, cover fetch retries, ingest analysis, IRC acquisition) with run/cancel/retry controls.
 - IRC acquisition: request a book from the Imports screen; the background worker connects over verified TLS, runs the search, downloads the first allowed EPUB/PDF/CBZ result via DCC with sender/address/size policy, extracts it safely and stages it in Imports for review.
@@ -169,7 +169,7 @@ A backup contains `redspine.db`, `blobs/`, and a `manifest.json` with SHA-256 ch
 - **EPUB reader:** reflowable works; fixed-layout EPUB and comic archives (CBZ/CBR) are not supported.
 - **Metadata providers:** Open Library + Google Books (optional `GOOGLE_BOOKS_API_KEY`; falls back to Open Library when Google rate-limits), plus offline test fixtures. Hardcover and other providers are not built yet.
 - **Acquisition:** IRC search/DCC acquisition is implemented and stages results in Imports for manual review; it selects the first allowed result (no result picker yet), has no IRC SASL/auth options, and is tested against a local mock TLS server rather than public IRC networks.
-- **Covers:** no resized variants or client-side crop/resize yet.
+- **Covers:** server generates thumbnail and large JPEG variants on demand; no client-side crop, additional sizes, or WebP/AVIF output yet.
 - **Android:** emulator-verified; no physical-device test suite yet, and soft-keyboard/IME polish is open.
 
 ---

@@ -304,7 +304,7 @@ def wait_cover_image(m, desc, timeout=15.0):
     last = []
     while time.time() < deadline:
         last = cover_images(m)
-        if any(c["src"].startswith("/api/v1/images/") and c["src"].endswith("/cover") and c["complete"]
+        if any(c["src"].startswith("/api/v1/images/") and "/cover" in c["src"] and c["complete"]
                and c["w"] > 0 and c["h"] > 0 and c["display"] != "none" for c in last):
             return last
         time.sleep(0.2)
@@ -653,6 +653,7 @@ def main():
             wait_text(m, "Cover updated", direction=-1, timeout=20.0)
             covers_provider = wait_cover_image(m, "work detail cover after provider fetch")
             before_upload_src = covers_provider[-1]["src"]
+            assert "variant=large" in before_upload_src, covers_provider
             label = set_file(m, "uploaded-cover.png", UPLOAD_COVER_PNG, "image/png", "cover-file", "cover-file-name")
             assert "68" in label, label
             click_label(m, "Upload cover file", direction=-1)
@@ -661,14 +662,14 @@ def main():
             deadline = time.time() + 15.0
             while time.time() < deadline:
                 for c in cover_images(m):
-                    if c["src"].startswith("/api/v1/images/") and c["src"].endswith("/cover") and c["complete"] and c["w"] > 0 and c["src"] != before_upload_src:
+                    if c["src"].startswith("/api/v1/images/") and "/cover" in c["src"] and c["complete"] and c["w"] > 0 and c["src"] != before_upload_src:
                         up_src = c["src"]
                 if up_src:
                     break
                 time.sleep(0.15)
             assert up_src, f"uploaded cover preview did not change from {before_upload_src}; covers={cover_images(m)}"
             m.shot(str(EVIDENCE / "real-work-cover-uploaded.png"))
-            log.append(f"work detail cover management: remove cleared preview, URL replace, provider fetch ({before_upload_src!r}) and local PNG upload ({up_src!r})")
+            log.append(f"work detail cover management: remove cleared preview, URL replace, provider fetch large variant ({before_upload_src!r}) and local PNG upload ({up_src!r})")
             click_label(m, "Jobs", direction=-1)
             st = ws.wait_for(m, lambda s: "Background jobs" in s["screenText"]
                              and "metadata.enrich" in s["screenText"]
@@ -682,14 +683,16 @@ def main():
             ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
                          and "Loading catalog" not in s["screenText"], "catalog after metadata/jobs", timeout=25.0)
             covers_lib = wait_cover_image(m, "library cover image")
+            assert any("variant=thumb" in c["src"] for c in covers_lib), covers_lib
             m.shot(str(EVIDENCE / "real-library-cover.png"))
-            log.append(f"library card rendered real cover via /api/v1/images/<id>/cover: {[c for c in covers_lib if c['src'].startswith('/api/v1/images/')][:2]!r}")
+            log.append(f"library card rendered real cover thumbnail variant: {[c for c in covers_lib if c['src'].startswith('/api/v1/images/')][:2]!r}")
             m.click("button[aria-label='Home']")
             ws.wait_for(m, lambda s: "Welcome back, luis" in s["screenText"] and "Recently added" in s["screenText"]
                          and "Loading library" not in s["screenText"], "dashboard after metadata/jobs", timeout=25.0)
             covers_dash = wait_cover_image(m, "dashboard cover image")
+            assert any("variant=thumb" in c["src"] for c in covers_dash), covers_dash
             m.shot(str(EVIDENCE / "real-dashboard.png"))
-            log.append(f"dashboard recently-added card rendered real cover: {[c for c in covers_dash if c['src'].startswith('/api/v1/images/')][:2]!r}")
+            log.append(f"dashboard recently-added card rendered real cover thumbnail variant: {[c for c in covers_dash if c['src'].startswith('/api/v1/images/')][:2]!r}")
             m.click("button[aria-label='Library']")
             ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
                          and "Loading catalog" not in s["screenText"], "catalog after dashboard", timeout=25.0)

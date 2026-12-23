@@ -95,6 +95,104 @@ pub fn cover_url_for_id(image_id: str) -> str {
     "/api/v1/images/${image_id}/cover"
 }
 
+pub fn cover_variant_url_for_id(image_id: str, variant: str) -> str {
+    if image_id.len == 0u64 { return "".clone() }
+    "/api/v1/images/${image_id}/cover?variant=${variant}"
+}
+
+pub fn cover_thumb_url_for_id(image_id: str) -> str {
+    cover_variant_url_for_id(image_id, "thumb".clone())
+}
+
+pub fn cover_large_url_for_id(image_id: str) -> str {
+    cover_variant_url_for_id(image_id, "large".clone())
+}
+
+pub const COVER_THUMB_MAX_W: u32 = 180u32
+pub const COVER_THUMB_MAX_H: u32 = 270u32
+pub const COVER_LARGE_MAX_W: u32 = 720u32
+pub const COVER_LARGE_MAX_H: u32 = 1080u32
+pub const COVER_VARIANT_QUALITY: u32 = 82u32
+
+fn cover_variant_path(sha: str, variant: str) -> str needs { ServerEnv } {
+    "${ServerEnv.blob_dir()}/cover_variants/${variant}/${sha}.jpg"
+}
+
+fn cover_fit_dimensions(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if w == 0u32 || h == 0u32 { return (0u32, 0u32) }
+    if w <= max_w && h <= max_h { return (w, h) }
+    let w64: u64 = w.to_u64()
+    let h64: u64 = h.to_u64()
+    let mw: u64 = max_w.to_u64()
+    let mh: u64 = max_h.to_u64()
+    if w64 * mh > h64 * mw {
+        let oh: u64 = (h64 * mw + w64 / 2u64) / w64
+        let ohc: u64 = if oh < 1u64 { 1u64 } else { oh }
+        ((mw).to_u32(), if ohc > mh { mh.to_u32() } else { ohc.to_u32() })
+    } else {
+        let ow: u64 = (w64 * mh + h64 / 2u64) / h64
+        let owc: u64 = if ow < 1u64 { 1u64 } else { ow }
+        (if owc > mw { mw.to_u32() } else { owc.to_u32() }, (mh).to_u32())
+    }
+}
+
+fn cover_generate_variant(data: [u8], variant: str) -> Option<Vec<u8>> {
+    let caps: image.Caps = image.Caps.default()
+    let src: image.Image = image.decode(data, caps) catch { _ => return Option.None }
+    if src.w == 0u32 || src.h == 0u32 { return Option.None }
+    let max_w: u32 = if variant == "thumb" { COVER_THUMB_MAX_W } else { COVER_LARGE_MAX_W }
+    let max_h: u32 = if variant == "thumb" { COVER_THUMB_MAX_H } else { COVER_LARGE_MAX_H }
+    let dims: (u32, u32) = cover_fit_dimensions(src.w, src.h, max_w, max_h)
+    if dims.0 == 0u32 || dims.1 == 0u32 { return Option.None }
+    let resized: image.Image = if dims.0 == src.w && dims.1 == src.h {
+        src
+    } else {
+        image.resize(src, dims.0, dims.1) catch { _ => return Option.None }
+    }
+    let flat: image.Image = image.flatten_rgba(resized, 0xffffffffu32) catch { _ => return Option.None }
+    let jpg: Vec<u8> = image.jpeg_encode(flat, COVER_VARIANT_QUALITY) catch { _ => return Option.None }
+    if jpg.len() == 0u64 { return Option.None }
+    Option.Some(jpg)
+}
+
+fn cover_variant_bytes(sha: str, variant: str, original: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs, ServerEnv } {
+    let path: str = cover_variant_path(sha.clone(), variant.clone())
+    let existing: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path.clone())?) } catch { _ => Option.None }
+    match existing {
+        .Some(b) => {
+            if b.len() > 0u64 { return Option.Some(b) }
+        }
+        .None => {}
+    }
+    let generated: Vec<u8> = match cover_generate_variant(original, variant.clone()) {
+        .Some(b) => b,
+        .None => return Option.None,
+    }
+    let dir: str = "${ServerEnv.blob_dir()}/cover_variants/${variant}"
+    let _ = ensure_dir(dir)
+    let _ = try { std.sys.Fs.write_atomic(path, generated.view_of())?; true } catch { _ => false }
+    Option.Some(generated)
+}
+
+fn cover_query_variant(req: http.Request) -> Option<str> {
+    let raw: str = match (try std.text.from_utf8_slice(req.query())) {
+        .Ok(s) => s,
+        .Err(_) => return Option.None,
+    }
+    if raw.trim().len == 0u64 { return Option.Some("".clone()) }
+    let pairs = try {
+        http.parse_query_pairs(raw)?
+    } catch {
+        _ => return Option.None,
+    }
+    for i in 0..pairs.len() {
+        if pairs[i].0 == "variant" {
+            return Option.Some(pairs[i].1.trim().clone())
+        }
+    }
+    Option.Some("".clone())
+}
+
 fn cover_blob_path(sha: str) -> str needs { ServerEnv } {
     "${ServerEnv.blob_dir()}/covers/${sha}"
 }
@@ -593,7 +691,16 @@ pub fn handle_image_cover(req: http.Request) -> http.Response needs { sql.Db, st
         )?
     } catch { _ => return error_500() }
     let img: ImageRow = match row { .Some(r) => r, .None => return error_404_detail("image not found") }
-    let etag: str = "\"sha256:${img.sha256}\""
+    let variant: str = match cover_query_variant(req) {
+        .Some(v) => v,
+        .None => return error_400("malformed_request", "malformed query string"),
+    }
+    if variant.len() > 0u64 && variant != "thumb" && variant != "large" {
+        return problem_response(400u16, "Bad Request", "validation_failed", "variant must be thumb or large")
+    }
+    let original_etag: str = "\"sha256:${img.sha256}\""
+    let use_variant: bool = variant.len() > 0u64
+    let etag: str = if use_variant { "\"sha256:${img.sha256}-${variant}\"" } else { original_etag.clone() }
     let cached: bool = match req.header("If-None-Match") {
         .Some(v) => {
             let t: str = v.trim().clone()
@@ -605,9 +712,22 @@ pub fn handle_image_cover(req: http.Request) -> http.Response needs { sql.Db, st
         let r: http.Response = http.Response.empty(304u16)
         return r.with_header("ETag", etag).with_header("Cache-Control", "private, max-age=86400")
     }
-    let data: Vec<u8> = try { std.sys.Fs.read(cover_blob_path(img.sha256.clone()))? } catch { _ => return error_404_detail("image not found") }
-    let r: http.Response = http.Response.bytes(200u16, data).with_content_type(img.media_type.clone())
-    r.with_header("ETag", etag)
+    let original: Vec<u8> = try { std.sys.Fs.read(cover_blob_path(img.sha256.clone()))? } catch { _ => return error_404_detail("image not found") }
+    if use_variant {
+        match cover_variant_bytes(img.sha256.clone(), variant.clone(), original.view_of()) {
+            .Some(bytes) => {
+                let variant_size: u64 = bytes.len()
+                let r: http.Response = http.Response.bytes(200u16, move bytes).with_content_type("image/jpeg".clone())
+                return r.with_header("ETag", etag)
+                    .with_header("Cache-Control", "private, max-age=86400")
+                    .with_header("X-Redspine-Image-Variant", variant.clone())
+                    .with_header("X-Redspine-Image-Size", "${variant_size}")
+            }
+            .None => {}
+        }
+    }
+    let r: http.Response = http.Response.bytes(200u16, original).with_content_type(img.media_type.clone())
+    r.with_header("ETag", original_etag)
         .with_header("Cache-Control", "private, max-age=86400")
         .with_header("X-Redspine-Image-Size", "${img.byte_size}")
 }

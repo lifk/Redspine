@@ -370,3 +370,12 @@ python3 packages/server/live_sync_test.py --binary <tmp>/redspine-server --port 
 - **Covers:** `covers.blood` now allowlists `https://books.google.com/books/content?` URLs with strict `id=` + character validation and stores covers with source `googlebooks`; invalid Google cover URLs are rejected without network.
 - **Verification:** `blood test packages/server` → **19/19** (new Google Books fixture pipeline test; cover test adds invalid Google cover URL rejection); `live_metadata_test.py` → **11/11**; offline gate **PASS=19 FAIL=0**.
 - **Limits:** Google Books unauthenticated quota can return HTTP 429 (falls back to OpenLibrary); no Google volume editions/TOC; no Hardcover provider yet.
+
+---
+
+## Cover resize variants thumbnail and large (2026-12-23)
+
+- **Resize:** added `pkg/image` dependency; `cover_generate_variant` decodes originals, fits aspect ratio downscaling only, flattens to white and encodes JPEG quality 82 for `thumb` (max 180×270) and `large` (max 720×1080). Variants cache at `<blob_dir>/cover_variants/<variant>/<sha>.jpg` and are generated atomically on first request.
+- **API:** `GET /api/v1/images/{id}/cover?variant=thumb|large` serves JPEG variants with `X-Redspine-Image-Variant`, actual `X-Redspine-Image-Size`, variant ETag (`sha256:<sha>-<variant>`), `If-None-Match` 304 and the same auth/cache headers; unknown variant 400 `validation_failed`; base cover response unchanged. `WorkView` and `WorkDetail` add `cover_thumb_url` and `cover_large_url` (empty when no cover).
+- **Verification:** `blood test packages/server` → **20/20** (new test stores an 800×1200 PNG, verifies URLs, thumb JPEG 180×270, large JPEG 720×1080, cache reuse, 304, unauth 401, unknown variant 400, original PNG byte preservation); offline gate **PASS=19 FAIL=0**.
+- **Limits:** two sizes only, JPEG output, lazy generation, no eviction/background pre-generation; alpha/animation flattened to white/first frame; variant cache lives under blobs and is backed up.
