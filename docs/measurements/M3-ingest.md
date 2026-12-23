@@ -40,3 +40,23 @@ Sync test `packages/server/live_sync_test.py` now uploads `mini.epub`, patches t
 - Approval creates only work/edition(`ebook`)/digital copy/asset; no physical copy fields, cover extraction, identifiers/genres/claims rows, edition overrides, or merge handling; `lock_fields` accepted but ignored.
 - EPUB metadata is limited to basic OPF fields (no series/Calibre meta/subtitle/description/date); PDF title is the filename stem (no XMP/DocInfo extraction); archive hardening relies on spike_reader/zip defaults (no configurable caps yet).
 - Asset download is full-body only (no Range/HEAD/If-Range yet); Android reader/app does not yet consume asset files or upload.
+## Quick ingest benchmark (2026-12-23)
+
+Run: `python3 packages/server/bench_ingest.py --binary /tmp/opencode/sanguine-server --port 18095 --books 100` (release binary, temp bsqlite DB, persistent HTTP connection, Bearer auth, 3 warmup books excluded, 100 unique generated 2,734 B EPUBs with one chapter; transcript `packages/server/evidence/bench-ingest.txt`).
+
+```text
+ingest benchmark: 100 unique EPUBs (mean 2734 B, max 2734 B), persistent connection, Bearer auth
+create         n= 100 min= 1.35ms p50= 1.70ms p95= 2.51ms p99= 2.74ms max= 2.75ms mean= 1.84ms
+upload         n= 100 min= 1.36ms p50= 1.62ms p95= 2.27ms p99= 2.70ms max= 3.13ms mean= 1.79ms
+complete       n= 100 min= 1.98ms p50= 2.25ms p95= 3.24ms p99= 3.86ms max= 4.34ms mean= 2.53ms
+approve        n= 100 min= 1.59ms p50= 1.98ms p95= 2.74ms p99= 2.94ms max= 3.08ms mean= 2.07ms
+total          n= 100 min= 6.37ms p50= 7.64ms p95= 10.46ms p99= 11.18ms max= 11.43ms mean= 8.27ms
+ingest wall=0.842s throughput=118.8 books/s (475 API req/s)
+list50         n= 100 min= 4.11ms p50= 4.22ms p95= 5.05ms p99= 5.26ms max= 5.44ms mean= 4.33ms
+search         n= 100 min= 2.66ms p50= 2.76ms p95= 2.91ms p99= 3.46ms max= 3.61ms mean= 2.78ms
+sync_status    n= 100 min= 2.23ms p50= 2.30ms p95= 2.60ms p99= 3.08ms max= 3.57ms mean= 2.34ms
+healthz keep-alive: n=2000 wall=0.073s throughput=27219 req/s mean=0.037ms
+storage: db+wal=4.59 MiB, blobs=103, server VmRSS=29612 kB, VmHWM=90376 kB
+```
+
+Caveats: each stage is a separate HTTP request on one loopback connection; `complete` includes SHA-256, EPUB analysis (704-ish code points per synthetic book), blob write and DB insert; `approve` includes a work/edition/copy/asset transaction. Synthetic 2.7 KB EPUBs do not represent large chapters, embedded images, PDFs, concurrent clients or real network latency; RSS/VmHWM are process snapshots after 100 books and include allocator plateau/peak. All numbers are single-host loopback on the M1 machine.
