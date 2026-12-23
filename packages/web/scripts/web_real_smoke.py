@@ -54,6 +54,116 @@ def wait_health(base, timeout=15.0):
     raise RuntimeError("server did not become healthy")
 
 
+def http_req(port, method, path, obj=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    hdrs = dict(headers or {})
+    data = None
+    if obj is not None:
+        data = json.dumps(obj).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    conn.request(method, path, body=data, headers=hdrs)
+    res = conn.getresponse()
+    raw = res.read()
+    cookies = res.headers.get_all("Set-Cookie") or []
+    status = res.status
+    conn.close()
+    try:
+        parsed = json.loads(raw.decode("utf-8")) if raw else None
+    except Exception:
+        parsed = None
+    return status, parsed, cookies, raw
+
+
+def seed_reading_state(port, work_id, asset_id):
+    """Seed reading state through the real pairing + sync ops HTTP API."""
+    st, login, cookies, raw = http_req(port, "POST", "/api/v1/auth/web-login",
+                                       {"username": "luis", "password": "sanguine-pass-123"})
+    assert st == 200, (st, raw)
+    cookie = cookies[0].split(";", 1)[0]
+    csrf = login["csrf_token"]
+    st, pair_code, _, raw = http_req(port, "POST", "/api/v1/devices/pairing-codes",
+                                     {"ttl_seconds": 300},
+                                     {"Cookie": cookie, "X-CSRF-Token": csrf})
+    assert st == 200 and pair_code.get("code"), (st, raw)
+    st, paired, _, raw = http_req(port, "POST", "/api/v1/auth/pair", {
+        "code": pair_code["code"],
+        "device": {"name": "smoke-reader", "platform": "linux", "app_version": "0.1.0"},
+    })
+    assert st == 200 and paired.get("token") and paired.get("device_id"), (st, raw)
+    token = paired["token"]
+    device_id = paired["device_id"]
+    auth = {"Authorization": f"Bearer {token}"}
+    st, status, _, raw = http_req(port, "GET", "/api/v1/sync/status", headers=auth)
+    assert st == 200, (st, raw)
+    epoch = status["log_epoch"]
+    base_ms = int(status["server_hlc"].split("-")[0])
+    prefix = device_id[:8]
+    quote = "The river ran quietly"
+    note = "Opening line"
+    ops = [
+        {
+            "op_id": str(uuid.uuid4()), "type": "position.update",
+            "hlc": f"{base_ms + 1}-0000-{prefix}", "base_seq": 0,
+            "payload": {
+                "asset_id": asset_id,
+                "locator": {"kind": "epub_flow", "page": 2, "global_offset": 302, "progression_milli": 428},
+                "reason": "page_turn", "progression": 428, "total_progression": 1000,
+            },
+        },
+        {
+            "op_id": str(uuid.uuid4()), "type": "read.evidence",
+            "hlc": f"{base_ms + 2}-0000-{prefix}", "base_seq": 0,
+            "payload": {"asset_id": asset_id, "ranges": [[0, 302]], "source": "page_view"},
+        },
+        {
+            "op_id": str(uuid.uuid4()), "type": "annotation.create",
+            "hlc": f"{base_ms + 3}-0000-{prefix}", "base_seq": 0,
+            "payload": {
+                "annotation_id": str(uuid.uuid4()), "asset_id": asset_id,
+                "kind": "highlight", "anchor": "epub_text:0-50", "range": [0, 50],
+                "quote": quote, "note": note, "style": "yellow", "chapter_title": "Chapter One",
+            },
+        },
+        {
+            "op_id": str(uuid.uuid4()), "type": "reading_state.patch",
+            "hlc": f"{base_ms + 4}-0000-{prefix}", "base_seq": 0,
+            "payload": {
+                "asset_id": asset_id,
+                "fields": {"status": "reading", "rating": 4, "notes": "Bookmark at page 2", "started_at": base_ms},
+            },
+        },
+    ]
+    st, pushed, _, raw = http_req(port, "POST", "/api/v1/sync/ops",
+                                  {"device_id": device_id, "log_epoch": epoch, "ops": ops}, auth)
+    assert st == 200, (st, raw)
+    accepted = {a["op_id"] for a in pushed.get("accepted", [])}
+    assert accepted == {op["op_id"] for op in ops}, pushed
+    assert not pushed.get("rejected"), pushed
+    st, reading, _, raw = http_req(port, "GET", f"/api/v1/works/{work_id}/reading", headers={"Cookie": cookie})
+    assert st == 200, (st, raw)
+    ra = next(a for a in reading["assets"] if a["asset_id"] == asset_id)
+    assert ra["coord_total"] == 704 and ra["covered_units"] == 302, ra
+    assert any(r == {"start": 0, "end": 302} for r in ra["ranges"]), ra["ranges"]
+    assert any(p["page"] == 2 and p["global_offset"] == 302 and p["progression_milli"] == 428
+               and p["device_id"] == device_id for p in ra["positions"]), ra["positions"]
+    rs = next(s for s in reading["reading_states"] if s["asset_id"] == asset_id)
+    assert rs["status"] == "reading" and rs["rating"] == 4 and rs["notes"] == "Bookmark at page 2", rs
+    ann = next(a for a in reading["annotations"] if a["asset_id"] == asset_id)
+    assert ann["kind"] == "highlight" and ann["quote"] == quote and ann["note"] == note, ann
+    assert ann["range"] == {"start": 0, "end": 50}, ann
+    st, overview, _, raw = http_req(port, "GET", "/api/v1/reading/overview", headers={"Cookie": cookie})
+    assert st == 200, (st, raw)
+    ent = next(e for e in overview["entries"] if e["work_id"] == work_id)
+    assert ent["title"] == "The Quiet River" and ent["covered_units"] == 302
+    assert ent["coord_total"] == 704 and ent["status"] == "reading" and ent["annotation_count"] == 1, ent
+    assert ent["resume_seq"] > 0 and ent["resume_page"] == 2 and ent["resume_progression_milli"] == 428, ent
+    return {
+        "device_id": device_id, "accepted": sorted(pushed["accepted"], key=lambda a: a["seq"]),
+        "quote": quote, "note": note,
+        "overview_entry": ent,
+    }
+
+
 def exec_js(m, script, args=None):
     return m.val(m.cmd("WebDriver:ExecuteScript", {"script": script, "args": args or []}))
 
@@ -339,23 +449,53 @@ def main():
         st = wait_text(m, "Approved — the work and asset are in the catalog.", direction=1, timeout=15.0)
         log.append(f"approved new work_id={approved_work_id} asset_id={approved_asset_id}; notice={mt.group(0)!r}")
 
-        # 9. Catalog shows the approved work; work detail fetches /works/{id} and shows asset coords.
+        # 8b. Seed reading progress/state/annotation through the real device pairing + sync API.
+        seed = seed_reading_state(port, approved_work_id, approved_asset_id)
+        log.append(f"seeded reading on asset {approved_asset_id} via device {seed['device_id']}: position page 2 offset 302 progression 428, evidence 0-302, annotation 0-50, reading state rating 4; accepted={seed['accepted']}")
+
+        # 9. Catalog shows the approved work + continue-reading overview; clicking it opens
+        #    work detail which also fetches /works/{id}/reading and shows progress/annotations.
         m.click("button[aria-label='Catalog']")
         st = ws.wait_for(m, lambda s: "The Quiet River" in s["screenText"]
                          and "Ursula K. Le Guin" in s["screenText"]
-                         and "Loading catalog" not in s["screenText"], "catalog shows approved work", timeout=25.0)
+                         and "Continue reading: The Quiet River · 43%" in s["screenText"]
+                         and "1 reading · 0 finished" in s["screenText"]
+                         and "Loading catalog" not in s["screenText"]
+                         and "Loading reading overview" not in s["screenText"],
+                         "catalog with continue reading overview", timeout=25.0)
+        assert ws.control(st, "button:Continue reading: The Quiet River · 43%") is not None, st["controls"]
         m.shot(str(EVIDENCE / "real-catalog-after-import.png"))
-        log.append(f"catalog after approve shows The Quiet River by Ursula K. Le Guin")
-        click_label(m, "Details: The Quiet River", direction=1)
+        m.shot(str(EVIDENCE / "real-overview-continue.png"))
+        log.append(f"catalog after approve shows The Quiet River by Ursula K. Le Guin and overview: {[x for x in st['screenText'].split(' | ') if 'Continue reading' in x or 'reading ·' in x][:3]!r}")
+        click_label(m, "Continue reading: The Quiet River · 43%", direction=-1)
         st = ws.wait_for(m, lambda s: "Work details" in s["screenText"]
                          and "The Quiet River" in s["screenText"]
                          and "704 units" in s["screenText"]
-                         and "epub_text_v1" in s["screenText"], "work detail", timeout=25.0)
+                         and "epub_text_v1" in s["screenText"]
+                         and "302 / 704 units · 43%" in s["screenText"]
+                         and "reading · rating 4" in s["screenText"]
+                         and "Bookmark at page 2" in s["screenText"]
+                         and "page 2" in s["screenText"]
+                         and "offset 302" in s["screenText"]
+                         and "progression 428/1000" in s["screenText"]
+                         and "highlight · quote: \"The river ran quietly\"" in s["screenText"]
+                         and "note: Opening line" in s["screenText"]
+                         and "range: 0-50" in s["screenText"], "work detail with seeded reading", timeout=25.0)
         assert approved_asset_id in st["screenText"], st["screenText"]
         assert "epub" in st["screenText"] and "3076 bytes" in st["screenText"], st["screenText"]
         assert "mini.epub" in st["screenText"] and "Ursula K. Le Guin" in st["screenText"], st["screenText"]
+        assert "[0-302]" in st["screenText"], st["screenText"]
         m.shot(str(EVIDENCE / "real-work-detail.png"))
-        log.append(f"work detail shows approved asset {approved_asset_id} epub 3076 bytes, coord epub_text 704 units")
+        wait_control(m, "Delete book", direction=1, timeout=20.0)
+        st = m.state()
+        m.shot(str(EVIDENCE / "real-work-detail-progress.png"))
+        log.append(f"continue-reading click opened work detail: asset {approved_asset_id} 302 / 704 units 43%, status reading rating 4 notes 'Bookmark at page 2', position page 2 offset 302 progression 428, annotation highlight range 0-50 quote/note")
+        # Back to catalog: overview continue-reading banner remains available.
+        m.click("button[aria-label='Catalog']")
+        st = ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
+                         and "Loading catalog" not in s["screenText"]
+                         and "Loading reading overview" not in s["screenText"], "catalog overview after reading view", timeout=25.0)
+        log.append("returned to catalog; continue-reading overview banner still shown")
 
         # 10. Metadata lookup in Catalog Add book; candidate click fills Title/Authors.
         m.click("button[aria-label='Catalog']")
@@ -430,10 +570,75 @@ return JSON.stringify({title: t ? t.value : null, authors: a ? a.value : null});
         m.shot(str(EVIDENCE / "real-import-rejected.png"))
         log.append("third EPUB rejected via POST /imports/{id}/reject (204) and shown read-only rejected")
 
-        # 14. Verify persisted real DB state from all flows.
+        # 14. Delete a work from Work detail via two-step confirm; verify 204 + list refresh + SQLite.
+        con0 = sqlite3.connect(db)
+        piranesi_id = con0.execute("SELECT id FROM works WHERE title = 'Piranesi'").fetchone()[0]
+        con0.close()
+        m.click("button[aria-label='Catalog']")
+        ws.wait_for(m, lambda s: "Piranesi" in s["screenText"]
+                    and "Loading catalog" not in s["screenText"], "catalog before delete", timeout=25.0)
+        click_label(m, "Details: Piranesi", direction=1)
+        st = ws.wait_for(m, lambda s: "Work details" in s["screenText"]
+                         and "Piranesi" in s["screenText"]
+                         and ws.control(s, "button:Delete book"), "Piranesi work detail", timeout=25.0)
+        exec_js(m, """window.__sanguineFetchLog = [];
+const orig = window.fetch.bind(window);
+window.fetch = async function(input, init) {
+  const res = await orig(input, init);
+  try {
+    const h = (init && init.headers) || {};
+    window.__sanguineFetchLog.push({method: String((init && init.method) || 'GET'), url: String(input), status: res.status, csrf: !!h['X-CSRF-Token']});
+  } catch (e) {}
+  return res;
+};
+return 'installed';""")
+        click_label(m, "Delete book", direction=1)
+        st = ws.wait_for(m, lambda s: ws.control(s, "button:Confirm delete")
+                         and ws.control(s, "button:Cancel delete")
+                         and "Delete this book and its editions, copies and assets?" in s["screenText"]
+                         and "Work details" in s["screenText"], "delete confirm state", timeout=15.0)
+        pre = json.loads(exec_js(m, "return JSON.stringify(window.__sanguineFetchLog || [])"))
+        assert not any(e["method"] == "DELETE" for e in pre), pre
+        m.shot(str(EVIDENCE / "real-work-delete-confirm.png"))
+        click_label(m, "Cancel delete", direction=1)
+        ws.wait_for(m, lambda s: ws.control(s, "button:Delete book")
+                    and not ws.control(s, "button:Confirm delete"), "delete cancelled", timeout=10.0)
+        click_label(m, "Delete book", direction=1)
+        ws.wait_for(m, lambda s: ws.control(s, "button:Confirm delete"), "delete re-armed", timeout=10.0)
+        click_label(m, "Confirm delete", direction=1)
+        st = ws.wait_for(m, lambda s: "Book deleted" in s["screenText"]
+                         and "Piranesi" not in s["screenText"]
+                         and "The Quiet River" in s["screenText"]
+                         and "The Left Hand of Darkness" in s["screenText"]
+                         and "Loading catalog" not in s["screenText"]
+                         and "Loading reading overview" not in s["screenText"],
+                         "catalog refreshed after delete", timeout=25.0)
+        m.shot(str(EVIDENCE / "real-work-deleted.png"))
+        m.click("button[aria-label='Refresh']")
+        st = ws.wait_for(m, lambda s: "Piranesi" not in s["screenText"]
+                         and "The Quiet River" in s["screenText"]
+                         and "Loading catalog" not in s["screenText"]
+                         and "Loading reading overview" not in s["screenText"],
+                         "catalog stays deleted after refresh", timeout=25.0)
+        flog = json.loads(exec_js(m, "return JSON.stringify(window.__sanguineFetchLog || [])"))
+        dels = [e for e in flog if e["method"] == "DELETE"]
+        assert len(dels) == 1, dels
+        assert dels[0]["url"] == f"/api/v1/works/{piranesi_id}", dels[0]
+        assert dels[0]["status"] == 204 and dels[0]["csrf"], dels[0]
+        del_ix = flog.index(dels[0])
+        assert any(e["method"] == "GET" and e["url"].startswith("/api/v1/works?q=") and e["status"] == 200
+                   for e in flog[del_ix + 1:]), flog
+        assert any(e["method"] == "GET" and e["url"] == "/api/v1/reading/overview" and e["status"] == 200
+                   for e in flog[del_ix + 1:]), flog
+        log.append(f"delete book: two-step confirm (cancel then confirm) sent DELETE /api/v1/works/{piranesi_id} with X-CSRF-Token -> 204; catalog refreshed works + reading/overview (200), 'Book deleted' shown, Piranesi gone and stays gone after Refresh; browser fetch log={flog!r}")
+
+        # 15. Verify persisted real DB state from all flows.
         time.sleep(0.4)
         con = sqlite3.connect(db)
-        works = con.execute("SELECT title FROM works ORDER BY title").fetchall()
+        works = con.execute("SELECT title FROM works WHERE deleted_at IS NULL ORDER BY title").fetchall()
+        all_works = con.execute("SELECT title, deleted_at FROM works ORDER BY title").fetchall()
+        deleted_work = con.execute("SELECT deleted_at, revision FROM works WHERE id = ?", (piranesi_id,)).fetchone()
+        catalog_deletes = con.execute("SELECT entity_type, entity_id, op, revision FROM catalog_log WHERE op = 'delete' ORDER BY catalog_seq").fetchall()
         logins = con.execute("SELECT COUNT(*) FROM web_session").fetchone()[0]
         quiet_authors = [r[0] for r in con.execute("SELECT c.name FROM works w JOIN contributions con ON con.work_id = w.id JOIN contributors c ON c.id = con.contributor_id WHERE w.title = 'The Quiet River' ORDER BY con.position").fetchall()]
         assets = con.execute("SELECT a.original_filename, a.coord_total, a.format, a.state FROM assets a JOIN copies cp ON cp.id = a.copy_id JOIN editions e ON e.id = cp.edition_id JOIN works w ON w.id = e.work_id WHERE w.title = 'The Quiet River' ORDER BY a.created_at, a.id").fetchall()
@@ -442,7 +647,10 @@ return JSON.stringify({title: t ? t.value : null, authors: a ? a.value : null});
         rejected_import = con.execute("SELECT work_id, asset_id FROM staged_import WHERE filename = 'third.epub' LIMIT 1").fetchone()
         con.close()
         titles = [r[0] for r in works]
-        assert titles == ["Piranesi", "The Left Hand of Darkness", "The Quiet River"], titles
+        assert titles == ["The Left Hand of Darkness", "The Quiet River"], titles
+        assert [r[0] for r in all_works] == ["Piranesi", "The Left Hand of Darkness", "The Quiet River"], all_works
+        assert deleted_work is not None and deleted_work[0] is not None and deleted_work[1] == 2, deleted_work
+        assert catalog_deletes == [("work", piranesi_id, "delete", 2)], catalog_deletes
         assert quiet_authors == ["Ursula K. Le Guin"], quiet_authors
         asset_map = {a[0]: a[1:] for a in assets}
         assert len(assets) == 2, assets
@@ -451,7 +659,7 @@ return JSON.stringify({title: t ? t.value : null, authors: a ? a.value : null});
         assert sorted(import_states) == ["approved", "approved", "duplicate", "rejected"], import_states
         assert quiet_import_work and quiet_import_work[0] == approved_work_id, quiet_import_work
         assert rejected_import == (None, None), rejected_import
-        log.append(f"sqlite works={titles}; web_session rows={logins}; quiet authors={quiet_authors}; assets={assets}; import states={import_states}")
+        log.append(f"sqlite active works={titles}; all works={all_works}; deleted Piranesi row deleted_at set revision={deleted_work[1]}; catalog_log delete={catalog_deletes}; web_session rows={logins}; quiet authors={quiet_authors}; assets={assets}; import states={import_states}")
         log.append("WEB REAL SMOKE OK")
         report = "\n".join(log) + "\n"
         print(report)

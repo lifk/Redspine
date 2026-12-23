@@ -502,13 +502,18 @@ priv fn do_open_book(mut s: sanguine_android_core.AppState) needs { std.sys.Net,
         sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderFailed("EPUB pagination produced no pages".clone()))
         return
     }
-    // Resume from GET /works/{id}/reading (highest seq for this asset). Non-fatal if unavailable.
+    // Resume from GET /works/{id}/reading (highest seq for this asset) and load annotations.
+    // Non-fatal if unavailable.
     let resume = sanguine_android_core.ResumeInfo {}
+    let annotations: Vec<sanguine_android_core.ReadingAnnotation> = []
     let reading_path = "/api/v1/works/${work_id}/reading"
     let rd = http_request("GET", s.server_url, reading_path, s.token, "")
     if rd.connected && rd.status == 200u16 {
         match sanguine_android_core.parse_reading(rd.body.view_of()) {
-            .Some(view) => { resume = sanguine_android_core.resolve_resume(reader_book.clone(), view) }
+            .Some(view) => {
+                annotations = view.annotations.clone()
+                resume = sanguine_android_core.resolve_resume(reader_book.clone(), view)
+            }
             .None => {}
         }
     } else if rd.connected && rd.status == 401u16 {
@@ -520,11 +525,47 @@ priv fn do_open_book(mut s: sanguine_android_core.AppState) needs { std.sys.Net,
     let resumed = resume.resumed
     let covered = resume.covered_units
     sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderLoaded(reader_book, page, resumed, covered))
+    sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReadingAnnotationsLoaded(annotations, covered))
+}
+
+priv fn do_refresh_reading(mut s: sanguine_android_core.AppState) needs { std.sys.Net, std.sys.Clock } {
+    let work_id = s.reader_work_id.clone()
+    if work_id.len == 0u64 { return }
+    let reading_path = "/api/v1/works/${work_id}/reading"
+    let rd = http_request("GET", s.server_url, reading_path, s.token, "")
+    if !rd.connected {
+        let msg = "Reading refresh failed: ${rd.error}"
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderRefreshFailed(move msg))
+        return
+    }
+    if rd.status == 401u16 {
+        let msg = sanguine_android_core.auth_lost_message(rd.status, rd.body.view_of())
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.AuthLost(move msg))
+        return
+    }
+    if rd.status != 200u16 {
+        let msg = sanguine_android_core.http_error_message("Reading refresh", rd.status, rd.body.view_of())
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderRefreshFailed(move msg))
+        return
+    }
+    match sanguine_android_core.parse_reading(rd.body.view_of()) {
+        .Some(view) => {
+            let covered: u64 = 0u64
+            for i in 0..view.assets.len() {
+                if view.assets[i].asset_id == s.reader_asset_id { covered = view.assets[i].covered_units }
+            }
+            let annotations = view.annotations.clone()
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReadingAnnotationsLoaded(annotations, covered))
+        }
+        .None => {
+            sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderRefreshFailed("Reading refresh failed: invalid response from server".clone()))
+        }
+    }
 }
 
 priv fn process_pending(mut s: sanguine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
     let guard: u64 = 0u64
-    while (s.want_pair || s.want_refresh || s.want_status || s.want_forget || s.want_open_book || s.want_sync) && guard < 16u64 {
+    while (s.want_pair || s.want_refresh || s.want_status || s.want_forget || s.want_open_book || s.want_reader_refresh || s.want_sync) && guard < 16u64 {
         guard += 1u64
         if s.want_forget {
             s.want_forget = false
@@ -551,6 +592,10 @@ priv fn process_pending(mut s: sanguine_android_core.AppState) needs { std.sys.N
             s.want_open_book = false
             do_open_book(mut s)
             if s.outbox.len() > 0u64 { s.want_sync = true }
+        }
+        if s.want_reader_refresh {
+            s.want_reader_refresh = false
+            do_refresh_reading(mut s)
         }
         if s.want_sync {
             s.want_sync = false
@@ -620,7 +665,7 @@ pub fn android_event(
                 h.state.now_ns = now_ns
                 bootstrap(mut h.state)
                 h.surface.inner.window.invalidate()
-                let pending = h.state.want_pair || h.state.want_refresh || h.state.want_status || h.state.want_forget || h.state.want_open_book || h.state.want_sync
+                let pending = h.state.want_pair || h.state.want_refresh || h.state.want_status || h.state.want_forget || h.state.want_open_book || h.state.want_reader_refresh || h.state.want_sync
                 if pending {
                     h.surface.frame(h.state, handle)
                     process_pending(mut h.state)

@@ -248,6 +248,26 @@ priv fn unwrap_work_info(move o: Option<sanguine_web.model.WorkInfo>) -> sanguin
     }
 }
 
+priv fn unwrap_reading(move o: Option<sanguine_web.model.WorkReading>) -> sanguine_web.model.WorkReading {
+    match o {
+        .Some(v) => v,
+        .None => {
+            assert false
+            sanguine_web.model.WorkReading {}
+        }
+    }
+}
+
+priv fn unwrap_overview(move o: Option<sanguine_web.model.ReadingOverview>) -> sanguine_web.model.ReadingOverview {
+    match o {
+        .Some(v) => v,
+        .None => {
+            assert false
+            sanguine_web.model.ReadingOverview {}
+        }
+    }
+}
+
 test "import list and detail responses parse with optional and unknown fields" {
     let body = "{\"items\":[{\"id\":\"imp-1\",\"state\":\"needs_review\",\"error_code\":null,\"filename\":\"mini.epub\",\"media_type\":\"application/epub+zip\",\"sniffed_format\":\"epub\",\"byte_size\":3076,\"sha256\":\"d8e7\",\"title\":\"The Quiet River\",\"authors\":[],\"language\":\"en\",\"publisher\":\"\",\"identifiers\":[\"urn:uuid:1\"],\"format\":\"epub\",\"coord_space\":\"epub_text\",\"coord_total\":704,\"coord_version\":\"epub_text_v1\",\"spine_count\":4,\"page_count\":null,\"text_model_hash\":\"sha256:t\",\"duplicate_asset_id\":null,\"work_id\":null,\"edition_id\":null,\"copy_id\":null,\"asset_id\":null,\"created_at\":\"t0\",\"updated_at\":\"t1\",\"unknown_future\":{\"x\":1}}],\"next_cursor\":null}"
     let items: Vec<sanguine_web.model.ImportDetail> = match sanguine_web.model.parse_import_list(body) {
@@ -602,6 +622,15 @@ test "work detail parses editions, copies and assets and opens via GET" {
     assert model.work_detail_error == ""
     let wd = unwrap_work_info(model.work_detail.clone())
     assert wd.editions[0u64].copies[0u64].assets[0u64].coord_total == 704u64
+    assert model.work_reading_loading
+    let rreq = unwrap_req(move model.outbox.take())
+    assert rreq.method == "GET"
+    assert rreq.path == "/api/v1/works/w1/reading"
+    assert rreq.kind == sanguine_web.model.Await.WorkReading
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"assets\":[],\"reading_states\":[],\"annotations\":[]}")
+    assert !model.work_reading_loading
+    assert model.work_reading_loaded
+    assert model.work_reading_error == ""
     model.enter_catalog()
     assert model.screen == sanguine_web.model.Screen.Catalog
     let wreq = unwrap_req(move model.outbox.take())
@@ -662,4 +691,253 @@ test "401 on imports clears session and all new screen state" {
     assert model.work_detail_id == ""
     assert model.work_detail is .None
     assert !model.work_detail_loaded
+}
+
+test "work reading response parses assets, positions, states and annotations" {
+    let body = "{\"work_id\":\"w1\",\"assets\":[{\"asset_id\":\"a1\",\"coord_total\":704,\"coord_version\":\"epub_text_v1\",\"covered_units\":302,\"ranges\":[{\"start\":0,\"end\":302},{\"start\":400,\"end\":420}],\"contiguous_frontier_end\":302,\"furthest_read_end\":420,\"max_visited_end\":430,\"suggested_finish\":false,\"positions\":[{\"device_id\":\"d1\",\"kind\":\"epub_flow\",\"page\":2,\"global_offset\":302,\"progression_milli\":428,\"reason\":\"page_turn\",\"seq\":1},{\"device_id\":\"d2\",\"kind\":\"epub_flow\",\"page\":3,\"global_offset\":400,\"progression_milli\":568,\"reason\":\"open\",\"seq\":3}]}],\"reading_states\":[{\"asset_id\":\"a1\",\"status\":\"reading\",\"rating\":4,\"notes\":\"Good so far\",\"started_at\":1000,\"finished_at\":null,\"physical_page\":0}],\"annotations\":[{\"annotation_id\":\"an1\",\"asset_id\":\"a1\",\"kind\":\"highlight\",\"anchor\":\"epub:r1\",\"quote\":\"The river ran quietly\",\"note\":\"Opening\",\"style\":\"yellow\",\"chapter_title\":\"Chapter 1\",\"range\":{\"start\":0,\"end\":50},\"deleted\":false,\"conflict_of\":\"\"},{\"annotation_id\":\"an2\",\"asset_id\":\"a1\",\"kind\":\"note\",\"anchor\":\"epub:r2\",\"quote\":\"old\",\"note\":\"\",\"style\":\"\",\"chapter_title\":\"\",\"range\":null,\"deleted\":true,\"conflict_of\":\"an1\"}]}"
+    let r = unwrap_reading(sanguine_web.model.parse_work_reading(body))
+    assert r.work_id == "w1"
+    assert r.assets.len() == 1u64
+    let a = r.assets[0u64]
+    assert a.asset_id == "a1"
+    assert a.coord_total == 704u64
+    assert a.coord_version == "epub_text_v1"
+    assert a.covered_units == 302u64
+    assert a.ranges.len() == 2u64
+    assert a.ranges[0u64].start == 0u64 && a.ranges[0u64].end == 302u64
+    assert a.ranges[1u64].start == 400u64 && a.ranges[1u64].end == 420u64
+    assert a.contiguous_frontier_end == 302u64
+    assert a.furthest_read_end == 420u64
+    assert a.max_visited_end == 430u64
+    assert !a.suggested_finish
+    assert a.positions.len() == 2u64
+    assert a.positions[0u64].device_id == "d1"
+    assert a.positions[0u64].kind == "epub_flow"
+    assert a.positions[0u64].page == 2u64
+    assert a.positions[0u64].global_offset == 302u64
+    assert a.positions[0u64].progression_milli == 428u64
+    assert a.positions[0u64].reason == "page_turn"
+    assert a.positions[0u64].seq == 1u64
+    assert r.reading_states.len() == 1u64
+    let st = r.reading_states[0u64]
+    assert st.asset_id == "a1"
+    assert st.status == "reading"
+    assert st.rating == 4u64
+    assert st.notes == "Good so far"
+    assert st.started_at == 1000u64
+    assert st.finished_at is .None
+    assert r.annotations.len() == 2u64
+    let an = r.annotations[0u64]
+    assert an.annotation_id == "an1"
+    assert an.kind == "highlight"
+    assert an.quote == "The river ran quietly"
+    assert an.note == "Opening"
+    assert an.chapter_title == "Chapter 1"
+    assert an.has_range
+    assert an.range_start == 0u64 && an.range_end == 50u64
+    assert !an.deleted && an.conflict_of == ""
+    let an2 = r.annotations[1u64]
+    assert an2.deleted && an2.conflict_of == "an1" && !an2.has_range
+    // Server serializes range as {start,end}; array pairs remain accepted too.
+    let list_range = unwrap_reading(move sanguine_web.model.parse_work_reading("{\"work_id\":\"w1\",\"assets\":[{\"asset_id\":\"a1\",\"coord_total\":10,\"ranges\":[[0,5]]}]}"))
+    assert list_range.assets[0u64].ranges[0u64].end == 5u64
+    assert list_range.reading_states.len() == 0u64
+    assert list_range.annotations.len() == 0u64
+    assert sanguine_web.model.parse_work_reading("{}") is .None
+    assert sanguine_web.model.parse_work_reading("not json") is .None
+    // Display strings for progress, ranges, state, positions and annotations.
+    assert sanguine_web.model.progress_text(302u64, 704u64) == "302 / 704 units · 43%"
+    assert sanguine_web.model.progress_text(0u64, 704u64) == "0 / 704 units · 0%"
+    assert sanguine_web.model.progress_text(302u64, 0u64) == "302 units"
+    assert sanguine_web.model.progress_percent(704u64, 704u64) == 100u64
+    assert sanguine_web.model.ranges_summary(a.ranges.clone()) == "[0-302], [400-420]"
+    assert sanguine_web.model.ranges_summary([]) == "none"
+    assert sanguine_web.model.reading_state_text("reading", 4u64, "Good so far") == "reading · rating 4 · notes: Good so far"
+    assert sanguine_web.model.reading_state_text("", 0u64, "") == "unread · rating — · notes: —"
+    let lp = match sanguine_web.model.latest_position(a.clone()) {
+        .Some(p) => p,
+        .None => { assert false; sanguine_web.model.ReadingPosition {} }
+    }
+    assert lp.seq == 3u64
+    assert sanguine_web.model.position_text(lp) == "page 3 · offset 400 · progression 568/1000 · reason open · device d2 · seq 3"
+    assert sanguine_web.model.annotation_line(an) == "highlight · quote: \"The river ran quietly\" · note: Opening · range: 0-50 · chapter: Chapter 1"
+    assert sanguine_web.model.annotation_line(an2) == "deleted · Conflict copy of an1 · note · quote: \"old\" · note: — · range: none"
+}
+
+test "work detail fetches reading separately and tolerates reading errors" {
+    let work_body = "{\"id\":\"w1\",\"title\":\"The Quiet River\",\"authors\":[\"Ursula K. Le Guin\"],\"revision\":1,\"editions\":[]}"
+    let model = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Catalog, csrf: "c", works_loaded: true }
+    model.open_work("w1")
+    assert model.work_reading is .None && !model.work_reading_loaded
+    let wreq = unwrap_req(move model.outbox.take())
+    assert wreq.path == "/api/v1/works/w1"
+    model.on_response(200u32, work_body)
+    assert model.work_reading_loading
+    let rreq = unwrap_req(move model.outbox.take())
+    assert rreq.method == "GET"
+    assert rreq.path == "/api/v1/works/w1/reading"
+    assert rreq.kind == sanguine_web.model.Await.WorkReading
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"assets\":[{\"asset_id\":\"a1\",\"coord_total\":704,\"covered_units\":302,\"ranges\":[{\"start\":0,\"end\":302}],\"positions\":[{\"device_id\":\"dev-1\",\"kind\":\"epub_flow\",\"page\":2,\"global_offset\":302,\"progression_milli\":428,\"reason\":\"page_turn\",\"seq\":1}]}],\"reading_states\":[{\"asset_id\":\"a1\",\"status\":\"reading\",\"rating\":4,\"notes\":\"Good so far\",\"started_at\":1000,\"finished_at\":null,\"physical_page\":0}],\"annotations\":[{\"annotation_id\":\"an1\",\"asset_id\":\"a1\",\"kind\":\"highlight\",\"anchor\":\"a\",\"quote\":\"The river ran quietly\",\"note\":\"Opening\",\"style\":\"yellow\",\"chapter_title\":\"Chapter 1\",\"range\":{\"start\":0,\"end\":50},\"deleted\":false,\"conflict_of\":\"\"}]}")
+    assert model.work_reading_loaded && !model.work_reading_loading
+    assert model.work_reading_error == ""
+    let rd = unwrap_reading(model.work_reading.clone())
+    assert rd.assets[0u64].asset_id == "a1"
+    assert sanguine_web.model.progress_text(rd.assets[0u64].covered_units, rd.assets[0u64].coord_total) == "302 / 704 units · 43%"
+    // Reload fetches reading again; a reading error is isolated from work detail.
+    model.reload_work_detail()
+    let wreq2 = unwrap_req(move model.outbox.take())
+    assert wreq2.path == "/api/v1/works/w1"
+    model.on_response(200u32, work_body)
+    let rreq2 = unwrap_req(move model.outbox.take())
+    assert rreq2.path == "/api/v1/works/w1/reading"
+    model.on_response(404u32, "{\"code\":\"not_found\",\"detail\":\"reading unavailable\"}")
+    assert model.work_reading_loaded && !model.work_reading_loading
+    assert model.work_reading_error == "reading unavailable"
+    assert model.work_reading is .None
+    assert model.screen == sanguine_web.model.Screen.WorkDetail
+    assert model.work_detail_loaded && model.work_detail_error == ""
+    assert unwrap_work_info(model.work_detail.clone()).title == "The Quiet River"
+    // Bad reading payload reports an error without clearing the loaded work.
+    model.reload_work_detail()
+    let _wreq3 = unwrap_req(move model.outbox.take())
+    model.on_response(200u32, work_body)
+    let _rreq3 = unwrap_req(move model.outbox.take())
+    model.on_response(200u32, "{}")
+    assert model.work_reading_error.contains("Unexpected reading response")
+    assert model.work_detail_loaded && model.work_detail is .Some(_)
+}
+
+test "reading overview parses counts/entries, banner and continue work selection" {
+    let body = "{\"counts\":{\"unread\":2,\"reading\":1,\"finished\":0,\"with_progress\":1},\"entries\":[{\"work_id\":\"w1\",\"title\":\"The Quiet River\",\"authors\":[\"Ursula K. Le Guin\"],\"asset_id\":\"a1\",\"format\":\"epub\",\"coord_total\":704,\"coord_version\":\"epub_text_v1\",\"status\":\"reading\",\"rating\":4,\"covered_units\":302,\"annotation_count\":1,\"resume_device_id\":\"dev-1\",\"resume_page\":2,\"resume_global_offset\":302,\"resume_progression_milli\":428,\"resume_seq\":3},{\"work_id\":\"w2\",\"title\":\"Piranesi\",\"authors\":[\"Susanna Clarke\"],\"asset_id\":\"a2\",\"format\":\"epub\",\"coord_total\":100,\"coord_version\":\"epub_text_v1\",\"status\":\"unread\",\"rating\":0,\"covered_units\":0,\"annotation_count\":0,\"resume_device_id\":null,\"resume_page\":null,\"resume_global_offset\":null,\"resume_progression_milli\":null,\"resume_seq\":0,\"future_field\":true}],\"extra\":1}"
+    let ov = unwrap_overview(sanguine_web.model.parse_reading_overview(body))
+    assert ov.counts.unread == 2u64 && ov.counts.reading == 1u64 && ov.counts.finished == 0u64 && ov.counts.with_progress == 1u64
+    assert ov.entries.len() == 2u64
+    let e = ov.entries[0u64]
+    assert e.work_id == "w1" && e.title == "The Quiet River"
+    assert e.authors[0u64] == "Ursula K. Le Guin"
+    assert e.asset_id == "a1" && e.format == "epub"
+    assert e.coord_total == 704u64 && e.coord_version == "epub_text_v1"
+    assert e.status == "reading" && e.rating == 4u64
+    assert e.covered_units == 302u64 && e.annotation_count == 1u64
+    assert e.resume_device_id == "dev-1"
+    assert e.resume_page == .Some(2u64)
+    assert e.resume_global_offset == .Some(302u64)
+    assert e.resume_progression_milli == .Some(428u64)
+    assert e.resume_seq == 3u64
+    let e2 = ov.entries[1u64]
+    assert e2.resume_device_id == ""
+    assert e2.resume_page is .None && e2.resume_global_offset is .None && e2.resume_progression_milli is .None
+    assert sanguine_web.model.overview_counts_text(ov.clone()) == "1 reading · 0 finished · 2 unread"
+    assert sanguine_web.model.overview_banner(ov.clone()) == "Continue reading: The Quiet River · 43%"
+    let cand = match sanguine_web.model.overview_continue_candidate(ov.clone()) {
+        .Some(x) => x,
+        .None => { assert false; sanguine_web.model.OverviewEntry {} }
+    }
+    assert cand.work_id == "w1"
+    let empty = unwrap_overview(sanguine_web.model.parse_reading_overview("{\"counts\":{\"unread\":0,\"reading\":0,\"finished\":0,\"with_progress\":0},\"entries\":[]}"))
+    assert sanguine_web.model.overview_continue_candidate(empty.clone()) is .None
+    assert sanguine_web.model.overview_banner(empty.clone()) == "0 reading · 0 finished"
+    assert sanguine_web.model.parse_reading_overview("{}") is .None
+    assert sanguine_web.model.parse_reading_overview("{\"entries\":\"bad\"}") is .None
+    assert sanguine_web.model.parse_reading_overview("not json") is .None
+    // Catalog overview fetch and continue-reading click (only opens works in catalog).
+    let model = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Catalog, csrf: "c", works_loaded: true }
+    model.works = [sanguine_web.model.Work { id: "w1", title: "The Quiet River", subtitle: "", authors: ["Ursula K. Le Guin"], revision: 1u64 }]
+    model.refresh_overview()
+    assert model.overview_loading
+    let oreq = unwrap_req(move model.outbox.take())
+    assert oreq.method == "GET"
+    assert oreq.path == "/api/v1/reading/overview"
+    assert oreq.kind == sanguine_web.model.Await.Overview
+    model.on_response(200u32, body)
+    assert !model.overview_loading && model.overview_loaded && model.overview_error == ""
+    assert sanguine_web.model.overview_banner(unwrap_overview(model.overview.clone())) == "Continue reading: The Quiet River · 43%"
+    model.continue_work("missing")
+    assert model.screen == sanguine_web.model.Screen.Catalog
+    assert model.outbox.first.is_none()
+    model.continue_work("w1")
+    assert model.screen == sanguine_web.model.Screen.WorkDetail
+    let wreq = unwrap_req(move model.outbox.take())
+    assert wreq.path == "/api/v1/works/w1"
+    // Overview error stays on the catalog with an isolated error message.
+    let err = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Catalog, csrf: "c", works_loaded: true }
+    err.refresh_overview()
+    let _ = unwrap_req(move err.outbox.take())
+    err.on_response(404u32, "{\"code\":\"not_found\",\"detail\":\"overview unavailable\"}")
+    assert err.screen == sanguine_web.model.Screen.Catalog
+    assert err.overview_loaded && !err.overview_loading
+    assert err.overview_error == "overview unavailable"
+    assert err.overview is .None
+    // Catalog navigation/refresh queues works then overview.
+    let nav = sanguine_web.model.Model { screen: sanguine_web.model.Screen.Catalog, csrf: "c" }
+    nav.enter_catalog()
+    let n1 = unwrap_req(move nav.outbox.take())
+    assert n1.path == "/api/v1/works?q="
+    let n2 = unwrap_req(move nav.outbox.take())
+    assert n2.path == "/api/v1/reading/overview"
+}
+
+test "delete work confirm flow, DELETE with CSRF, refresh and errors" {
+    let work_body = "{\"id\":\"w1\",\"title\":\"Piranesi\",\"authors\":[\"Susanna Clarke\"],\"revision\":1,\"editions\":[]}"
+    let model = sanguine_web.model.Model { screen: sanguine_web.model.Screen.WorkDetail, csrf: "csrf-del", works_loaded: true, work_detail_id: "w1" }
+    model.arm_delete()
+    assert model.delete_confirm
+    model.cancel_delete()
+    assert !model.delete_confirm
+    model.confirm_delete()
+    assert model.delete_error == "Confirm deletion first"
+    assert model.outbox.first.is_none()
+    model.delete_error = ""
+    model.arm_delete()
+    model.confirm_delete()
+    assert model.delete_busy && !model.delete_confirm
+    let dreq = unwrap_req(move model.outbox.take())
+    assert dreq.method == "DELETE"
+    assert dreq.path == "/api/v1/works/w1"
+    assert dreq.body == ""
+    assert dreq.csrf == "csrf-del"
+    assert dreq.kind == sanguine_web.model.Await.DeleteWork
+    model.on_response(204u32, "")
+    assert !model.delete_busy
+    assert model.screen == sanguine_web.model.Screen.Catalog
+    assert model.catalog_notice == "Book deleted"
+    assert model.work_detail is .None && model.work_detail_id == "" && model.work_reading is .None
+    assert !model.delete_confirm && model.delete_error == ""
+    let wreq = unwrap_req(move model.outbox.take())
+    assert wreq.path == "/api/v1/works?q="
+    assert wreq.kind == sanguine_web.model.Await.Works
+    // The deleted work is gone once the refreshed catalog list arrives.
+    model.on_response(200u32, "{\"items\":[{\"id\":\"w2\",\"title\":\"The Left Hand of Darkness\",\"authors\":[\"Ursula K. Le Guin\"],\"revision\":1}],\"next_cursor\":null}")
+    assert model.works.len() == 1u64 && model.works[0u64].id == "w2"
+    assert model.catalog_notice == "Book deleted"
+    let oreq = unwrap_req(move model.outbox.take())
+    assert oreq.path == "/api/v1/reading/overview"
+    assert oreq.kind == sanguine_web.model.Await.Overview
+    model.on_response(200u32, "{\"counts\":{\"unread\":1,\"reading\":0,\"finished\":0,\"with_progress\":0},\"entries\":[]}")
+    assert model.overview is .Some(_)
+    // Error keeps the work detail open and allows retry.
+    let err = sanguine_web.model.Model { screen: sanguine_web.model.Screen.WorkDetail, csrf: "c", work_detail_id: "w1" }
+    err.work_detail = sanguine_web.model.parse_work_info(work_body)
+    err.arm_delete()
+    err.confirm_delete()
+    let _ = unwrap_req(move err.outbox.take())
+    err.on_response(409u32, "{\"code\":\"conflict\",\"detail\":\"work was modified\"}")
+    assert !err.delete_busy
+    assert err.screen == sanguine_web.model.Screen.WorkDetail
+    assert err.delete_error == "work was modified"
+    assert err.work_detail is .Some(_)
+    assert err.outbox.first.is_none()
+    err.arm_delete()
+    assert err.delete_confirm && err.delete_error == ""
+    // 401 clears the session and all delete/reading/catalog state.
+    let exp = sanguine_web.model.Model { screen: sanguine_web.model.Screen.WorkDetail, csrf: "c", work_detail_id: "w1", work_reading_loaded: true, delete_confirm: true }
+    exp.arm_delete()
+    exp.confirm_delete()
+    let _ = unwrap_req(move exp.outbox.take())
+    exp.on_response(401u32, "{\"code\":\"unauthenticated\",\"detail\":\"expired\"}")
+    assert exp.screen == sanguine_web.model.Screen.Login
+    assert exp.csrf == ""
+    assert !exp.delete_confirm && !exp.delete_busy && exp.delete_error == ""
+    assert exp.work_detail_id == "" && exp.work_reading is .None && !exp.work_reading_loaded
+    assert exp.catalog_notice == ""
 }

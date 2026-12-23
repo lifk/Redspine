@@ -22,11 +22,21 @@ pub fn reader_layout() -> spike_reader.layout.LayoutConfig {
 pub struct ReaderPage {
     pub flow_index: u64
     pub page_index: u64
+    pub flow_href: str
     pub global_start: u64
     pub global_end: u64
     pub progression_milli: u64
     pub ranges: Vec<spike_reader.ranges.Range>
     pub lines: Vec<str>
+    /// Canonical global [start, end) span for each display line (parallel to lines).
+    pub line_ranges: Vec<ReaderLine>
+}
+
+/// One laid-out display line together with its global canonical [start, end) code-point range.
+pub struct ReaderLine {
+    pub text: str
+    pub start: u64
+    pub end: u64
 }
 
 pub struct ReaderBook {
@@ -64,6 +74,36 @@ pub fn page_lines(l: spike_reader.layout.Layout, page: u64) -> Vec<str> {
     out
 }
 
+/// Display lines for one page together with their global canonical [start, end) offsets.
+/// Text lines use their laid-out glyph code-point spans (global = base + local); image
+/// placeholder lines use the page's canonical range (the synthetic unit for image-only pages).
+pub fn page_line_ranges(l: spike_reader.layout.Layout, page: u64, base: u64) -> Vec<ReaderLine> {
+    let out: Vec<ReaderLine> = []
+    for li in 0..l.lines.len() {
+        let line = l.lines[li]
+        if line.page != page { continue }
+        let text = ""
+        for gi in line.glyph_start..line.glyph_end {
+            std.text.push(mut text, l.glyphs[gi].text)
+        }
+        let s: u64 = base + line.cp_start
+        let e: u64 = base + line.cp_end
+        out.push(ReaderLine { text: text, start: s, end: e })
+    }
+    let local_ranges = spike_reader.layout.page_ranges(l, page)
+    for img in l.images {
+        if img.page == page {
+            let t = "[image: "
+            std.text.push(mut t, img.alt)
+            std.text.push(mut t, "]")
+            let s: u64 = if local_ranges.len() > 0u64 { base + local_ranges[0].start } else { base }
+            let e: u64 = if local_ranges.len() > 0u64 { base + local_ranges[local_ranges.len() - 1u64].end } else { base + 1u64 }
+            out.push(ReaderLine { text: t, start: s, end: e })
+        }
+    }
+    out
+}
+
 pub fn page_progression_milli(global_start: u64, total: u64) -> u64 {
     if total == 0u64 { return 0u64 }
     let v: u64 = global_start * 1000u64 / total
@@ -83,16 +123,19 @@ pub fn build_reader_book(work_id: str, asset_id: str, title: str, authors: str, 
         for p in 0..layout.page_count {
             let ranges = spike_reader.layout.page_ranges_global(layout, p, base)
             let lines = page_lines(layout, p)
+            let line_ranges = page_line_ranges(layout, p, base)
             let gs: u64 = if ranges.len() > 0u64 { ranges[0].start } else { base }
             let ge: u64 = if ranges.len() > 0u64 { ranges[ranges.len() - 1u64].end } else { base + book.spine[i].weight }
             pages.push(ReaderPage {
                 flow_index: i
                 page_index: p
+                flow_href: book.spine[i].href.clone()
                 global_start: gs
                 global_end: ge
                 progression_milli: page_progression_milli(gs, total)
                 ranges
                 lines
+                line_ranges
             })
         }
     }
@@ -284,3 +327,97 @@ pub fn op_ids_contains(ids: [str], id: str) -> bool {
     }
     false
 }
+
+// ---------------------------------------------------------------------------
+// Line selection and annotation ops (highlight/note sync)
+// ---------------------------------------------------------------------------
+
+pub struct LineSelection {
+    pub start_line: u64
+    pub end_line: u64
+    pub start: u64
+    pub end: u64
+    pub quote: str
+}
+
+/// Truncate a UTF-8 string to at most max_bytes without splitting a grapheme cluster.
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len <= max_bytes { return s.clone() }
+    let at: u64 = 0u64
+    while at < s.len {
+        let nb: u64 = std.text.next_grapheme(s, at)
+        if nb > max_bytes || nb <= at { break }
+        at = nb
+    }
+    if at == 0u64 { return "".clone() }
+    s[0..at].clone()
+}
+
+/// Resolve a start/end line selection on one page into sorted line indices, canonical
+/// global [start, end) offsets and a joined, <=1000-byte quote. Single-line selections are
+/// valid; a selection containing no canonical span returns None.
+pub fn select_lines(page: ReaderPage, a: u64, b: u64) -> Option<LineSelection> {
+    let n = page.line_ranges.len()
+    if n == 0u64 { return .None }
+    let mut_a = if a >= n { n - 1u64 } else { a }
+    let mut_b = if b >= n { n - 1u64 } else { b }
+    let lo: u64 = if mut_a <= mut_b { mut_a } else { mut_b }
+    let hi: u64 = if mut_a <= mut_b { mut_b } else { mut_a }
+    let first = page.line_ranges[lo]
+    let last = page.line_ranges[hi]
+    let start: u64 = first.start
+    let end: u64 = last.end
+    if end <= start { return .None }
+    let quote = ""
+    for i in lo..hi + 1u64 {
+        let t = std.text.trim(page.line_ranges[i].text.clone())
+        if t.len == 0u64 { continue }
+        if quote.len > 0u64 { std.text.push(mut quote, " ") }
+        std.text.push(mut quote, t)
+    }
+    .Some {
+        value: LineSelection {
+            start_line: lo
+            end_line: hi
+            start: start
+            end: end
+            quote: truncate_utf8(quote, 1000u64)
+        }
+    }
+}
+
+/// JSON op object for annotation.create (compact, one line). Returns "" when the canonical
+/// range is invalid (start >= end or end > coord_total). Quote is capped at 1000 bytes
+/// (always <= 1000 Unicode scalar values).
+pub fn build_annotation_create_op(
+    op_id: str,
+    hlc: str,
+    annotation_id: str,
+    asset_id: str,
+    line_start: u64,
+    line_end: u64,
+    range_start: u64,
+    range_end: u64,
+    coord_total: u64,
+    quote: str,
+    note: str,
+    chapter_title: str,
+) -> str {
+    if range_start >= range_end || range_end > coord_total { return "".clone() }
+    let q = truncate_utf8(quote, 1000u64)
+    let anchor = "lines:${line_start}-${line_end}"
+    let out = "{\"op_id\":\"${jstr(op_id)}\",\"type\":\"annotation.create\",\"hlc\":\"${jstr(hlc)}\",\"base_seq\":0,\"annotation_id\":\"${jstr(annotation_id)}\",\"asset_id\":\"${jstr(asset_id)}\",\"payload\":{"
+    std.text.push(mut out, "\"annotation_id\":\"${jstr(annotation_id)}\",\"asset_id\":\"${jstr(asset_id)}\",\"kind\":\"highlight\",\"anchor\":\"${jstr(anchor)}\",\"range\":[")
+    std.text.push_u64(mut out, range_start)
+    std.text.push(mut out, ",")
+    std.text.push_u64(mut out, range_end)
+    std.text.push(mut out, "],\"quote\":\"${jstr(q)}\",\"note\":\"${jstr(note)}\",\"style\":\"yellow\",\"chapter_title\":\"${jstr(chapter_title)}\",\"conflict_of\":\"\"}}")
+    out
+}
+
+/// JSON op object for annotation.delete (compact, one line); base_seq 0 for simple delete.
+pub fn build_annotation_delete_op(op_id: str, hlc: str, annotation_id: str) -> str {
+    let out = "{\"op_id\":\"${jstr(op_id)}\",\"type\":\"annotation.delete\",\"hlc\":\"${jstr(hlc)}\",\"base_seq\":0,\"annotation_id\":\"${jstr(annotation_id)}\",\"payload\":{\"annotation_id\":\"${jstr(annotation_id)}\",\"base_seq\":0}}"
+    out
+}
+

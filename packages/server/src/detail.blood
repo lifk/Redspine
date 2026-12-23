@@ -204,3 +204,126 @@ pub fn handle_work_delete(req: http.Request) -> http.Response needs { sql.Db, st
     if !ok { return error_500() }
     http.Response.no_content()
 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct WorkPatchRequest {
+    title: Option<str>,
+    subtitle: Option<str>,
+    description: Option<str>,
+    authors: Option<Vec<str>>,
+}
+
+/// PATCH /api/v1/works/{id} — edit title/subtitle/description/authors, bump revision, rewrite FTS + contributions.
+pub fn handle_work_patch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let _ = user
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let current: WorkDetail = match (try get_work_detail(work_id.clone())) {
+        .Ok(Option.Some(d)) => d,
+        .Ok(Option.None) => return error_404_detail("work not found"),
+        .Err(_) => return error_500(),
+    }
+    let text: str = match read_json_limited(req, WORK_BODY_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 32 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: WorkPatchRequest = try {
+        std.json.decode<WorkPatchRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown work field"),
+    }
+    if input.title is .None && input.subtitle is .None && input.description is .None && input.authors is .None {
+        return error_422("provide at least one of title, subtitle, description, authors")
+    }
+    let new_title: str = current.title.trim().clone()
+    if input.title is .Some(t) {
+        let tt: str = t.trim().clone()
+        if tt.len == 0u64 || tt.len > TITLE_MAX { return error_422("title must be 1..200 characters") }
+        new_title = tt
+    }
+    let current_sub: str = match current.subtitle { .Some(s) => s.clone(), .None => "".clone() }
+    let current_desc: str = match current.description { .Some(s) => s.clone(), .None => "".clone() }
+    let new_subtitle: str = match input.subtitle { .Some(s) => s.trim().clone(), .None => current_sub }
+    let new_description: str = match input.description { .Some(s) => s.trim().clone(), .None => current_desc }
+    if new_subtitle.len > 300u64 { return error_422("subtitle must be at most 300 characters") }
+    if new_description.len > 10_000u64 { return error_422("description must be at most 10000 characters") }
+    let authors_changed: bool = input.authors is .Some(_)
+    let new_authors: Vec<str> = Vec.with_capacity<str>(current.authors.len())
+    if input.authors is .Some(list) {
+        if list.len() == 0u64 || list.len() > AUTHORS_MAX { return error_422("authors must contain 1..50 entries") }
+        for i in 0..list.len() {
+            let a: str = list[i].trim().clone()
+            if a.len == 0u64 || a.len > AUTHOR_MAX { return error_422("each author must be 1..100 characters") }
+            new_authors.push(a)
+        }
+    } else {
+        for i in 0..current.authors.len() { new_authors.push(current.authors[i].clone()) }
+    }
+    let contributor_ids: Vec<str> = Vec.with_capacity<str>(new_authors.len())
+    let contribution_ids: Vec<str> = Vec.with_capacity<str>(new_authors.len())
+    if authors_changed {
+        for _ in 0..new_authors.len() {
+            match new_uuid() { .Some(v) => contributor_ids.push(v), .None => return error_500() }
+        }
+        for _ in 0..new_authors.len() {
+            match new_uuid() { .Some(v) => contribution_ids.push(v), .None => return error_500() }
+        }
+    }
+    let now: i64 = now_ms()
+    let rev: u64 = current.revision + 1u64
+    let sort_title: str = std.text.lower(new_title.clone())
+    let authors_joined: str = ""
+    for i in 0..new_authors.len() {
+        if i > 0u64 { authors_joined.push(", ") }
+        authors_joined.push(new_authors[i].clone())
+    }
+    let sub_val: sql.Val = if new_subtitle.len > 0u64 { sql.text(new_subtitle.clone()) } else { sql.null() }
+    let desc_val: sql.Val = if new_description.len > 0u64 { sql.text(new_description.clone()) } else { sql.null() }
+    let ok: bool = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let _ = tx.exec(spike_store.q(
+                "UPDATE works SET title = ?, sort_title = ?, subtitle = ?, description = ?, revision = ?, updated_at = ? WHERE id = ?",
+                [sql.text(new_title.clone()), sql.text(sort_title.clone()), sub_val.clone(), desc_val.clone(), sql.int(rev.to_i64()), sql.int(now), sql.text(work_id.clone())],
+            ))?
+            let _ = tx.exec(spike_store.q(
+                "UPDATE work_search SET title = ?, subtitle = ?, authors = ?, description = ?, updated_at = ? WHERE work_id = ?",
+                [sql.text(new_title.clone()), sql.text(new_subtitle.clone()), sql.text(authors_joined.clone()), sql.text(new_description.clone()), sql.int(now), sql.text(work_id.clone())],
+            ))?
+            if authors_changed {
+                let _ = tx.exec(spike_store.q("DELETE FROM contributions WHERE work_id = ?", [sql.text(work_id.clone())]))?
+                for i in 0..new_authors.len() {
+                    let name: str = new_authors[i].clone()
+                    let sort_name: str = std.text.lower(name.clone())
+                    let _ = tx.exec(spike_store.q(
+                        "INSERT INTO contributors (id, name, sort_name, kind, created_at, updated_at) VALUES (?, ?, ?, 'person', ?, ?)",
+                        [sql.text(contributor_ids[i].clone()), sql.text(name), sql.text(sort_name), sql.int(now), sql.int(now)],
+                    ))?
+                    let _ = tx.exec(spike_store.q(
+                        "INSERT INTO contributions (id, contributor_id, work_id, role, position, created_at) VALUES (?, ?, ?, 'author', ?, ?)",
+                        [sql.text(contribution_ids[i].clone()), sql.text(contributor_ids[i].clone()), sql.text(work_id.clone()), sql.int(i.to_i64()), sql.int(now)],
+                    ))?
+                }
+            }
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'upsert', ?, ?)",
+                [sql.text(work_id.clone()), sql.int(rev.to_i64()), sql.int(now)],
+            ))?
+            true
+        })?
+    } catch {
+        _ => false,
+    }
+    if !ok { return error_500() }
+    match (try get_work_detail(work_id)) {
+        .Ok(Option.Some(d)) => http.Response.json(200u16, d),
+        .Ok(Option.None) => error_404_detail("work not found"),
+        .Err(_) => error_500(),
+    }
+}

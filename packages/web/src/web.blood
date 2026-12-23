@@ -38,6 +38,10 @@ enum Msg {
     UseCandidate(u64)
     OpenWork(str)
     BackToCatalog
+    DeleteBook
+    ConfirmDelete
+    CancelDelete
+    ContinueWork(str)
 }
 
 priv fn on_setup_user(move value: str) -> Msg { Msg.SetupUser(move value) }
@@ -197,6 +201,30 @@ pub fn draw(s: sanguine_web.model.Model, mut v: ui.View<Msg>) {
                         v.button("search-submit", "Search", Msg.SearchSubmit)
                     })
                     v.scroll("catalog-scroll-${s.view_rev}", ui.Box { h: .Fill, gap: 10.0 }, |mut v| {
+                        if s.catalog_notice.len() > 0 {
+                            v.text("catalog-notice", s.catalog_notice, success_st)
+                        }
+                        if s.overview_loading && s.overview.is_none() {
+                            v.text("overview-loading", "Loading reading overview…", muted_st)
+                        }
+                        if s.overview_error.len() > 0 {
+                            v.text("overview-error", s.overview_error, muted_st)
+                        }
+                        let ov_opt = s.overview.clone()
+                        if ov_opt is .Some(ov) {
+                            v.col("overview-panel", ui.Box { style: panel_st, gap: 2.0 }, |mut v| {
+                                let cand = sanguine_web.model.overview_continue_candidate(ov.clone())
+                                let banner = sanguine_web.model.overview_banner(ov.clone())
+                                if cand is .Some(e) {
+                                    v.button("overview-continue", banner, Msg.ContinueWork(e.work_id.clone()))
+                                    let counts = sanguine_web.model.overview_counts_text(ov.clone())
+                                    v.text("overview-counts", counts, muted_st)
+                                } else {
+                                    let counts = sanguine_web.model.overview_counts_text(ov.clone())
+                                    v.text("overview-banner", counts, info_st)
+                                }
+                            })
+                        }
                         if s.works_loading {
                             v.text("works-loading", "Loading catalog…", muted_st)
                         }
@@ -604,6 +632,107 @@ pub fn draw(s: sanguine_web.model.Model, mut v: ui.View<Msg>) {
                                     })
                                 }
                             }
+                            v.col("work-reading-panel", ui.Box { style: card_st, gap: 3.0 }, |mut v| {
+                                v.text("work-reading-heading", "Reading progress & annotations", strong_st)
+                                if s.work_reading_loading {
+                                    v.text("work-reading-loading", "Loading reading progress…", muted_st)
+                                }
+                                if s.work_reading_error.len() > 0 {
+                                    v.text("work-reading-error", s.work_reading_error, error_st)
+                                }
+                                let rd = s.work_reading.clone()
+                                if rd is .Some(r) {
+                                    if r.assets.len() == 0u64 && r.reading_states.len() == 0u64 && r.annotations.len() == 0u64 {
+                                        v.text("work-reading-empty", "No reading progress or annotations yet.", muted_st)
+                                    }
+                                    let an_assets = r.assets.len()
+                                    for ai in 0..an_assets {
+                                        let a = r.assets[ai].clone()
+                                        let prog = "Asset "
+                                        prog.push(a.asset_id.clone())
+                                        prog.push(" · ")
+                                        prog.push(sanguine_web.model.progress_text(a.covered_units, a.coord_total))
+                                        prog.push(" · ranges: ")
+                                        prog.push(sanguine_web.model.ranges_summary(a.ranges.clone()))
+                                        v.text("reading-asset-${ai}", prog, strong_st)
+                                        let meta = "Frontier "
+                                        meta.push_u64(a.contiguous_frontier_end)
+                                        meta.push(" · furthest ")
+                                        meta.push_u64(a.furthest_read_end)
+                                        meta.push(" · max visited ")
+                                        meta.push_u64(a.max_visited_end)
+                                        if a.suggested_finish { meta.push(" · suggested finish: yes") } else { meta.push(" · suggested finish: no") }
+                                        meta.push(" · ")
+                                        meta.push(a.coord_version.clone())
+                                        meta.push(" · total ")
+                                        meta.push_u64(a.coord_total)
+                                        meta.push(" units")
+                                        v.text("reading-asset-meta-${ai}", meta, muted_st)
+                                        let found = false
+                                        let st_status = ""
+                                        let st_rating = 0u64
+                                        let st_notes = ""
+                                        let sn = r.reading_states.len()
+                                        for si in 0..sn {
+                                            let st = r.reading_states[si].clone()
+                                            if st.asset_id == a.asset_id {
+                                                found = true
+                                                st_status = st.status
+                                                st_rating = st.rating
+                                                st_notes = st.notes
+                                            }
+                                        }
+                                        let stl = "Status: "
+                                        if found {
+                                            stl.push(sanguine_web.model.reading_state_text(st_status, st_rating, st_notes))
+                                        } else {
+                                            stl.push(sanguine_web.model.reading_state_text("", 0u64, ""))
+                                        }
+                                        v.text("reading-state-${ai}", stl, info_st)
+                                        match sanguine_web.model.latest_position(a.clone()) {
+                                            .Some(p) => {
+                                                let pl = "Latest position: "
+                                                pl.push(sanguine_web.model.position_text(p))
+                                                v.text("reading-position-${ai}", pl, muted_st)
+                                            }
+                                            .None => {
+                                                v.text("reading-position-${ai}", "No reading position recorded yet.", muted_st)
+                                            }
+                                        }
+                                    }
+                                    if r.annotations.len() == 0u64 {
+                                        if r.assets.len() > 0u64 || r.reading_states.len() > 0u64 {
+                                            v.text("annotations-empty", "No annotations yet.", muted_st)
+                                        }
+                                    } else {
+                                        let ah = "Annotations: "
+                                        ah.push_u64(r.annotations.len())
+                                        v.text("annotations-heading", ah, strong_st)
+                                        let an_n = r.annotations.len()
+                                        for ni in 0..an_n {
+                                            let an = r.annotations[ni].clone()
+                                            v.text("annotation-line-${ni}", sanguine_web.model.annotation_line(an), muted_st)
+                                        }
+                                    }
+                                } else if s.work_reading_loaded && s.work_reading_error.len() == 0 {
+                                    v.text("work-reading-empty", "No reading progress or annotations yet.", muted_st)
+                                }
+                            })
+                            if s.work_detail.is_some() {
+                                if s.delete_confirm {
+                                    v.text("delete-confirm-text", "Delete this book and its editions, copies and assets?", error_st)
+                                    v.button_styled("delete-confirm", "Confirm delete", accent_st, Msg.ConfirmDelete)
+                                    v.button("delete-cancel", "Cancel delete", Msg.CancelDelete)
+                                } else {
+                                    v.button("delete-book", "Delete book", Msg.DeleteBook)
+                                }
+                                if s.delete_busy {
+                                    v.text("delete-busy", "Deleting book…", muted_st)
+                                }
+                                if s.delete_error.len() > 0 {
+                                    v.text("delete-error", s.delete_error, error_st)
+                                }
+                            }
                             v.button("work-detail-back", "Back to catalog", Msg.BackToCatalog)
                         })
                     })
@@ -695,6 +824,10 @@ pub fn on(mut s: sanguine_web.model.Model, move msg: Msg, move cmds: ui.Cmds<Msg
         Msg.UseCandidate(ix) => s.use_candidate(ix)
         Msg.OpenWork(id) => s.open_work(id)
         Msg.BackToCatalog => s.enter_catalog()
+        Msg.DeleteBook => s.arm_delete()
+        Msg.ConfirmDelete => s.confirm_delete()
+        Msg.CancelDelete => s.cancel_delete()
+        Msg.ContinueWork(id) => s.continue_work(id)
     }
     cmds
 }

@@ -1,6 +1,15 @@
-# Sanguine
+# Redspine
 
-**Working title — provisional.** A self-hosted library of record plus a native Android reader that knows what you have actually read — built as a real-world test of **Blood**.
+<p align="center">
+  <img src="assets/redspine-logo-256.png" alt="Redspine logo: a book with a crimson spine" width="170">
+</p>
+
+> [!WARNING]
+> **Personal test project — no guarantees.** Redspine is a random experiment built to try **Blood**; it is not production software. There is no guarantee of maintenance, compatibility, security or fitness for any purpose, and the project may be changed, paused or abandoned at any time. Use at your own risk.
+
+**Redspine** is a self-hosted library of record plus a native Android reader that knows what you have actually read — built as a real-world test of **Blood**.
+
+> **Naming note:** Redspine is the chosen name (Dec 2026). Many code identifiers, package names, docs and examples still use the earlier placeholder `Sanguine` / `sanguine` until the rename is completed.
 
 > **Status:** design phase, 2026-12-22. These are design documents and research notes; no product code exists yet. **Blood is the first choice for the server, web admin and Android app** (`pkg/http`, `bsqlite`/`sql.sqlite`, `pkg/ui` web + Android, `pkg/zip`, `pkg/image`, …), pinned initially to **Blood v0.0.19** (released 2026-12-22, early pre-alpha). Whatever Blood lacks is **built in Blood or ported** from Rust/other languages; Rust and Rune remain donor code and a gated UI fallback only — not a runtime baseline. See [ADR-005](docs/decisions.md#adr-005--blood-first-reference-implementation-rustrune-are-donorfallback-only), [ADR-014](docs/decisions.md#adr-014--gap-policy-build-in-blood--port--audited-ffi) and [ADR-016](docs/decisions.md#adr-016--blood-pkgui-first-for-web-and-android-ui-rune-only-as-gated-fallback).
 
@@ -84,6 +93,7 @@ Notes 01–06 were written before the Blood-first pivot; they remain evidence fo
 | [05 — Blood readiness](docs/research/05-blood-readiness.md) | Pre-release Blood status and gate framework (historical release status superseded by notes 06/07) |
 | [06 — Rune platform assessment](docs/research/06-rune-platform.md) | Rune targets, Android host/built-ins, Web target/CSP/Wasm, missing pieces — now fallback/donor knowledge only |
 | [07 — Blood v0.0.19 release assessment](docs/research/07-blood-v0.0.19-release.md) | Live release investigation: source/archives/checksums, hands-on compiler/FTS5/HTTP-derive probes, package coverage (bsqlite, http, Argon2, zip/xml/pdf/ui), gap inventory, gate/security findings |
+| [08 — Blood community ecosystem](docs/research/08-blood-community-ecosystem.md) | Overnight GitHub survey (2026-12-23): community Blood projects, upstream post-release fixes/issues, reusable MIT parsers/layout/PDFium donors, isolation/crash-test patterns, naming and tooling lessons |
 
 ---
 
@@ -93,7 +103,7 @@ Blood-first and Blood `pkg/ui` as primary UI are settled by your direction. Thes
 
 | # | Question | Current default |
 |---|---|---|
-| 1 | Final product/repo name and Android application ID | `Sanguine`, `dev.luis.sanguine` (placeholder) |
+| 1 | Final product/repo name and Android application ID | Name: **Redspine** (chosen Dec 2026); Android application ID still placeholder `dev.luis.sanguine` |
 | 2 | Confirm reader v1 scope | Reflowable EPUB 2/3 (documented style subset) + rasterized PDF; fixed-layout EPUB, CBZ/CBR, PDF text annotations/search/TTS and TTS are post-v1 |
 | 3 | Security boundary for v1 | Reverse-proxy TLS; audited native KDF + outbound TLS via FFI; Blood `std.crypto.Argon2` layer for tests/dev (ADR-015) — confirm this is acceptable for a Blood test project |
 | 4 | UI fallback rule | Blood `pkg/ui` web/Android; if S4/S5 is irrecoverable, Rune only for that UI shell after your explicit approval (ADR-016) |
@@ -112,8 +122,8 @@ More detail in [product doc §8](docs/design/01-product.md#8-open-product-questi
 - **M1 result (verified):** `bash spikes/run-all.sh` → **PASS=20, FAIL=0, SKIP=1** (run-all skips Android runtime by default); combined scenario prints `INTEGRATION_OK`. The S4 APK runtime was verified separately on an Android 15 API 35 emulator (see M2 progress). Full evidence: [spikes/REPORT.md](spikes/REPORT.md) and [docs/measurements/M1-spikes.md](docs/measurements/M1-spikes.md).
   - Headlines: N1 HTTP/auth 9 tests + 28 live checks, ~18k req/s sequential at ~7.3 MB RSS; D1 5k works/10k copies seeded in 3.75 s, search p95 22.4 ms (target ≤50 ms); S4 signed 1.02 MB arm64 NativeActivity APK with no DEX (runtime untested); S5 Blood wasm admin ran login→catalog→sign-out in headless Firefox + fallback smoke; S3 PDFium FFI rendered real PDFs (595×842 RGBA, ~0.32 ms warm); S1+S2 31 tests (704-code-point EPUB, jump-to-end zero evidence, reflow/selection goldens); S6 21 tests with 8-seed × 5-device convergence; A1 23 tests + mock IRC/DCC E2E.
 - **Not yet done / blocked:** Android on-device runtime + platform bridges (IME/a11y/Keystore/SAF/share/camera), WebGPU/headed browser + real API wiring for the wasm admin, live TLS proxy/egress FFI, D1+N1+S6 product wiring, reader `pkg/ui` shaping/fonts/NFC/CSS/corpus, PDF on Android, live IRC.
-- **M2–M4 progress (verified 2026-12-23):** file-backed bsqlite server with libsodium Argon2id auth, catalog/FTS5, pairing/devices, upload→EPUB/PDF ingest→staged review→approve→asset pipeline (content-addressed blobs, Range/HEAD asset download), durable `/api/v1/sync/*`, derived reading/annotations/overview APIs, OpenLibrary metadata lookup over OpenSSL TLS egress, and the wired Blood wasm admin (setup/login, catalog add/search, upload, imports review/approve/reject, work detail, metadata lookup fill). Android app pairs with the real server, renders the real catalog, downloads and reads uploaded EPUBs with reflowable pagination, dwell-gated evidence/position sync, resume and offline outbox retry. One-shot checks: `bash scripts/verify-m2.sh` → **M2_CHECKS PASS=20 FAIL=0** (10 sync-store, 14 server, 3 egress, 3 metadata, 21 web VM, 20 Android core tests; 24–26 TLS live, 78 server contract, 57 ingest live, 63 sync live, 11 metadata live checks; real-server browser smoke; Android APK build). Android runtime separately: existing suite **56/56**, reader suite **47/47** on API 35 emulator. Docs: [M2-product.md](docs/measurements/M2-product.md), [M3-ingest.md](docs/measurements/M3-ingest.md), [M4-reader.md](docs/measurements/M4-reader.md).
-- **Still open:** Android PDF viewer (EPUB only), highlights/annotations UI, Android TLS bridge + Keystore token storage + soft IME, ingest job queue/cover extraction/auto-approve and broader metadata, metadata cache/claims/jobs and more providers, acquisition TLS worker, sync compaction, physical-device Android checks.
+- **M2–M4 progress (verified 2026-12-23):** file-backed bsqlite server with libsodium Argon2id auth, catalog/FTS5, pairing/devices, upload→EPUB/PDF ingest→staged review→approve→asset pipeline (content-addressed blobs, Range/HEAD asset download), durable `/api/v1/sync/*`, derived reading/annotations/overview APIs, OpenLibrary metadata lookup over OpenSSL TLS egress, and the wired Blood wasm admin (setup/login, catalog add/search, upload, imports review/approve/reject, work detail, metadata lookup fill). Android app pairs with the real server, renders the real catalog, downloads and reads uploaded EPUBs with reflowable pagination, dwell-gated evidence/position sync, resume and offline outbox retry. One-shot checks: `bash scripts/verify-m2.sh` → **M2_CHECKS PASS=20 FAIL=0** (10 sync-store, 14 server, 3 egress, 3 metadata, 25 web VM, 24 Android core tests; 24–26 TLS live, 78 server contract, 62 ingest live, 63 sync live, 11 metadata live checks; real-server browser smoke; Android APK build). Android runtime separately: existing suite **56/56**, reader/annotations suite **65/65** on API 35 emulator. Docs: [M2-product.md](docs/measurements/M2-product.md), [M3-ingest.md](docs/measurements/M3-ingest.md), [M4-reader.md](docs/measurements/M4-reader.md).
+- **Still open:** Android PDF viewer (EPUB only), cross-page selection/note-edit UI, Android TLS bridge + Keystore token storage + soft IME, ingest job queue/cover extraction/auto-approve and broader metadata, metadata cache/claims/jobs and more providers, acquisition TLS worker, sync compaction, physical-device Android checks.
 
 ### Repository layout (current)
 

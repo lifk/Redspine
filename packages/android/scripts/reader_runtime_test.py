@@ -46,6 +46,12 @@ TAP_REFRESH = (284, 498)
 TAP_PREV = (284, 2305)
 TAP_NEXT = (794, 2305)
 TAP_LIBRARY = (124, 290)
+TAP_HIGHLIGHT = (284, 640)
+TAP_READER_REFRESH = (794, 640)
+TAP_NOTE_FIELD = (540, 705)
+TAP_SAVE_HIGHLIGHT = (284, 808)
+TAP_DELETE_HIGHLIGHT = (540, 2085)
+LINE_TAP_YS = [900, 960, 980, 994, 1000, 1020, 1050, 1080, 1110, 1140, 1170, 1200, 1230, 1260]
 
 log_lines = []
 checks = []
@@ -606,6 +612,213 @@ def main():
         check("offline page 3 position flushed after retry", latest4["page"] == 3 and latest4["global_offset"] == 537,
               f"latest page={latest4['page']} offset={latest4['global_offset']} seq={latest4['seq']}")
         log(f"final server reading: covered={a4['covered_units']} ranges={a4['ranges']} frontier={a4['contiguous_frontier_end']} positions={[(p['page'], p['global_offset'], p['reason'], p['seq']) for p in sorted(a4['positions'], key=lambda p: p['seq'])]}")
+
+        # --- Highlight / note annotations with sync ---------------------------
+        log("--- highlight/note annotation flow ---")
+        log(f"catalog screen before highlight flow: {st.get('screen')}")
+        opened_hl = False
+        for _ in range(4):
+            adb_shell("input", "tap", *TAP_READ_FIRST)
+            try:
+                st, status_txt = wait_status(
+                    lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
+                    and x.get("loading") == "0" and x.get("highlights") == "0",
+                    "reader reopened for highlight flow", timeout=8.0)
+                opened_hl = True
+                break
+            except AssertionError:
+                pass
+        check("reopen reader for highlight flow", opened_hl,
+              f"page={st.get('reader_page')} range={st.get('reader_range_start')}..{st.get('reader_range_end')}")
+        if st.get("reader_page") == "3":
+            adb_shell("input", "tap", *TAP_NEXT)
+            st, status_txt = wait_status(
+                lambda x: x.get("reader_page") == "4" and x.get("loading") == "0",
+                "reader page 4 before highlight")
+            check("Next moves to text page 4 for line highlight", st["reader_page"] == "4",
+                  f"page={st['reader_page']} range={st['reader_range_start']}..{st['reader_range_end']}")
+        (EVIDENCE / "status-reader-before-highlight.txt").write_text(status_txt)
+        screenshot("08-reader-before-highlight.png")
+
+        # Enter highlight mode.
+        mode_on = False
+        for _ in range(3):
+            adb_shell("input", "tap", *TAP_HIGHLIGHT)
+            try:
+                st, status_txt = wait_status(
+                    lambda x: x.get("highlight_mode") == "1" and x.get("loading") == "0",
+                    "highlight mode on", timeout=4.0)
+                mode_on = True
+                break
+            except AssertionError:
+                pass
+        check("Highlight button enters highlight mode", mode_on, f"highlight_mode={st.get('highlight_mode')}")
+        screenshot("09-highlight-mode.png")
+
+        # Tap a text line to select it (single-line selection).
+        selected = False
+        for y in LINE_TAP_YS:
+            adb_shell("input", "tap", 540, y)
+            time.sleep(0.35)
+            st, status_txt = get_status()
+            if st and st.get("highlight_mode") == "1" and st.get("highlight_sel_start", "-1") != "-1" \
+                    and st.get("highlight_sel_end", "-1") != "-1" and len(st.get("highlight_selection_quote", "")) > 0:
+                selected = True
+                break
+        screenshot("10-highlight-selected.png")
+        check("tapping a line selects a canonical line range", selected,
+              f"line={st.get('highlight_sel_start')}..{st.get('highlight_sel_end')} quote={st.get('highlight_selection_quote')!r}")
+        line_start = int(st["highlight_sel_start"])
+        line_end = int(st["highlight_sel_end"])
+        (EVIDENCE / "status-highlight-selected.txt").write_text(status_txt)
+
+        # Focus the note field and type a short note via adb input text.
+        adb_shell("input", "tap", *TAP_NOTE_FIELD)
+        time.sleep(0.3)
+        adb_shell("input", "text", "note42")
+        st, status_txt = wait_status(lambda x: x.get("highlight_note") == "note42", "note field text")
+        check("note field accepts adb input text", st.get("highlight_note") == "note42", st.get("highlight_note"))
+        screenshot("11-highlight-note.png")
+
+        # Save the highlight.
+        sync_before_hl = api.sync_status(token)["personal_seq"]
+        adb_shell("input", "tap", *TAP_SAVE_HIGHLIGHT)
+        st, status_txt = wait_status(
+            lambda x: x.get("highlights") == "1" and x.get("highlight_mode") == "0"
+            and x.get("highlights_on_page") == "1" and x.get("loading") == "0",
+            "highlight saved locally")
+        (EVIDENCE / "status-highlight-saved.txt").write_text(status_txt)
+        log("--- files/status.txt after saving highlight ---\n" + status_txt.strip())
+        check("Save highlight creates one local highlight and exits mode",
+              st["highlights"] == "1" and st["highlight_mode"] == "0" and st["highlights_on_page"] == "1",
+              f"highlights={st['highlights']} on_page={st['highlights_on_page']}")
+        hl_list = st.get("highlight_list", "")
+        check("status.txt highlight list shows quote, line range and note",
+              "note42" in hl_list and "|" in hl_list and len(st.get("highlight_selection_quote", "")) == 0,
+              f"highlight_list={hl_list!r}")
+        parts = hl_list.split("|")
+        check("highlight list has annotation id, canonical range, quote and note", len(parts) >= 4,
+              f"parts={parts}")
+        ann_id = parts[0]
+        range_start, range_end = [int(v) for v in parts[1].split("-")]
+        saved_quote = parts[2]
+        saved_note = parts[3]
+        check("highlight annotation id is UUIDv7 and range is valid canonical offsets",
+              len(ann_id) == 36 and ann_id[14] == "7" and 0 <= range_start < range_end <= 704
+              and saved_note == "note42" and len(saved_quote) > 0,
+              f"id={ann_id} range={range_start}..{range_end} quote={saved_quote!r} note={saved_note!r}")
+        screenshot("12-highlight-saved.png")
+
+        def created_annotation():
+            rd = api.work_reading(token, work_id)
+            for a in rd.get("annotations", []):
+                if a.get("annotation_id") == ann_id and not a.get("deleted"):
+                    return rd if (a.get("asset_id") == asset_id and a.get("kind") == "highlight"
+                                  and a.get("range") == {"start": range_start, "end": range_end}
+                                  and a.get("quote") == saved_quote and a.get("note") == saved_note
+                                  and a.get("style") == "yellow"
+                                  and a.get("anchor") == f"lines:{line_start}-{line_end}"
+                                  and a.get("chapter_title") == "ch3.xhtml"
+                                  and a.get("conflict_of") == "") else None
+            return None
+        rd_hl = wait_server(created_annotation, "annotation.create synced")
+        (EVIDENCE / "reading-after-highlight.json").write_text(json.dumps(rd_hl, indent=2))
+        hl_entry = [a for a in rd_hl["annotations"] if a["annotation_id"] == ann_id][0]
+        check("server reading returns synced highlight with matching range/quote/note/anchor",
+              hl_entry["asset_id"] == asset_id and hl_entry["kind"] == "highlight"
+              and hl_entry["range"] == {"start": range_start, "end": range_end}
+              and hl_entry["quote"] == saved_quote and hl_entry["note"] == "note42"
+              and hl_entry["style"] == "yellow" and hl_entry["anchor"] == f"lines:{line_start}-{line_end}"
+              and hl_entry["chapter_title"] == "ch3.xhtml" and not hl_entry["deleted"],
+              f"entry={hl_entry}")
+        sync_after_create = api.sync_status(token)
+        (EVIDENCE / "sync-status-after-highlight.json").write_text(json.dumps(sync_after_create, indent=2))
+        check("server personal_seq advanced after annotation.create",
+              sync_after_create["personal_seq"] > sync_before_hl,
+              f"{sync_before_hl} -> {sync_after_create['personal_seq']}")
+        outbox_after_create = adb_shell("run-as", PKG, "cat", OUTBOX, check_rc=False)
+        check("annotation.create accepted cleared from outbox",
+              st.get("outbox") == "0" and ann_id not in outbox_after_create,
+              f"outbox={st.get('outbox')} disk={outbox_after_create.strip()!r}")
+
+        # Navigate away/back: reopen reader and verify annotation loaded from /reading.
+        adb_shell("input", "tap", *TAP_LIBRARY)
+        st, status_txt = wait_status(lambda x: x.get("screen") == "catalog" and x.get("loading") == "0",
+                                     "catalog after highlight")
+        reopened = False
+        for _ in range(4):
+            adb_shell("input", "tap", *TAP_READ_FIRST)
+            try:
+                st, status_txt = wait_status(
+                    lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
+                    and x.get("loading") == "0" and x.get("highlights") == "1"
+                    and x.get("highlights_on_page") == "1",
+                    "highlight reloaded from server reading", timeout=8.0)
+                reopened = True
+                break
+            except AssertionError:
+                pass
+        (EVIDENCE / "status-highlight-reloaded.txt").write_text(status_txt)
+        log("--- files/status.txt after Library + reopen (highlight reloaded) ---\n" + status_txt.strip())
+        check("highlight persists across Library + reopen (loaded from /reading)",
+              reopened and st.get("highlights") == "1" and st.get("highlights_on_page") == "1"
+              and ann_id in st.get("highlight_list", "") and "note42" in st.get("highlight_list", ""),
+              f"highlights={st.get('highlights')} on_page={st.get('highlights_on_page')} list={st.get('highlight_list')!r}")
+        screen01 = st.get("reader_page")
+        screenshot("13-highlight-reloaded.png")
+
+        # Refresh reader via GET /reading again.
+        fetch_before = int(st.get("reading_annotations_fetches", "0"))
+        adb_shell("input", "tap", *TAP_READER_REFRESH)
+        st, status_txt = wait_status(
+            lambda x: int(x.get("reading_annotations_fetches", "0")) > fetch_before and x.get("loading") == "0",
+            "reader refresh fetches reading")
+        check("Reader Refresh fetches /reading while keeping highlight visible",
+              st.get("highlights") == "1" and int(st.get("reading_annotations_fetches", "0")) > fetch_before,
+              f"fetches={st.get('reading_annotations_fetches')} highlights={st.get('highlights')}")
+        (EVIDENCE / "status-highlight-refreshed.txt").write_text(status_txt)
+
+        # Delete the highlight; verify local removal, server delete op and seq advance.
+        sync_before_delete = api.sync_status(token)["personal_seq"]
+        adb_shell("input", "tap", *TAP_DELETE_HIGHLIGHT)
+        st, status_txt = wait_status(
+            lambda x: x.get("highlights") == "0" and x.get("highlight_mode") == "0"
+            and x.get("loading") == "0" and x.get("outbox") == "0",
+            "highlight deleted locally and synced")
+        (EVIDENCE / "status-highlight-deleted.txt").write_text(status_txt)
+        log("--- files/status.txt after deleting highlight ---\n" + status_txt.strip())
+        check("Delete highlight removes it locally and syncs delete",
+              st.get("highlights") == "0" and st.get("highlight_list") == "" and st.get("outbox") == "0",
+              f"highlights={st.get('highlights')} outbox={st.get('outbox')} last={st.get('last_sync_result')}")
+        screenshot("14-highlight-deleted.png")
+
+        def deleted_annotation():
+            rd = api.work_reading(token, work_id)
+            active = [a for a in rd.get("annotations", []) if a.get("annotation_id") == ann_id and not a.get("deleted")]
+            if len(active) == 0 and api.sync_status(token)["personal_seq"] > sync_before_delete:
+                return rd
+            return None
+        rd_del = wait_server(deleted_annotation, "annotation.delete synced")
+        (EVIDENCE / "reading-after-delete.json").write_text(json.dumps(rd_del, indent=2))
+        remaining = [a for a in rd_del.get("annotations", []) if a.get("annotation_id") == ann_id]
+        check("server reading no longer returns active deleted highlight (tombstone only)",
+              all(a.get("deleted") for a in remaining),
+              f"remaining={remaining}")
+        sync_after_delete = api.sync_status(token)
+        (EVIDENCE / "sync-status-after-delete.json").write_text(json.dumps(sync_after_delete, indent=2))
+        check("server personal_seq advanced after annotation.delete",
+              sync_after_delete["personal_seq"] > sync_before_delete,
+              f"{sync_before_delete} -> {sync_after_delete['personal_seq']}")
+        # Refresh again after deletion: tombstoned/ deleted server entry must stay hidden.
+        fetch_before2 = int(st.get("reading_annotations_fetches", "0"))
+        adb_shell("input", "tap", *TAP_READER_REFRESH)
+        st, status_txt = wait_status(
+            lambda x: int(x.get("reading_annotations_fetches", "0")) > fetch_before2 and x.get("loading") == "0",
+            "reader refresh after delete")
+        check("deleted highlight stays hidden after reader refresh (tombstone ignored)",
+              st.get("highlights") == "0" and st.get("highlight_list") == "",
+              f"highlights={st.get('highlights')} list={st.get('highlight_list')!r}")
+        (EVIDENCE / "status-highlight-after-delete-refresh.txt").write_text(status_txt)
 
         # --- Crash / log / token / DB checks ----------------------------------
         crash = crash_log()

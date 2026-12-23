@@ -228,6 +228,18 @@ def main():
         blob_file = os.path.join(blobdir, "sha256", sha_epub[:2], sha_epub[2:4], sha_epub)
         uploads_left = os.listdir(os.path.join(blobdir, "uploads")) if os.path.isdir(os.path.join(blobdir, "uploads")) else []
         check("content-addressed blob exists; upload temp files cleaned", os.path.isfile(blob_file) and len(uploads_left) == 0, f"blob={os.path.isfile(blob_file)} uploads_left={uploads_left}")
+        # edit work metadata -> revision bump, FTS search, catalog change
+        st, _, _, text, wed = req(p, "PATCH", f"/api/v1/works/{work_id}", {"title": "The Quiet River Revised", "authors": ["Ursula K. Le Guin", "Second Author"], "subtitle": "A novel"}, headers=web)
+        check("PATCH work updates title/authors/subtitle + revision", st == 200 and wed.get("title") == "The Quiet River Revised" and wed.get("authors") == ["Ursula K. Le Guin", "Second Author"] and wed.get("subtitle") == "A novel" and wed.get("revision") == 3, f"status={st} {text[:220]}")
+        st, _, _, _, searched = req(p, "GET", "/api/v1/works?q=Revised", headers=cookie_h)
+        check("FTS search finds edited title", st == 200 and any(w["id"] == work_id and w["title"] == "The Quiet River Revised" for w in searched.get("items", [])), str(searched)[:200])
+        st, _, _, _, dete = req(p, "GET", f"/api/v1/works/{work_id}", headers=cookie_h)
+        check("edited work detail keeps editions/assets", st == 200 and len(dete.get("editions", [])) == 2 and dete["editions"][0]["copies"][0]["assets"][0]["id"] == asset_id, str(dete)[:200])
+        st, _, _, _, catp = req(p, "GET", "/api/v1/sync/catalog?after=0&limit=500", headers=bearer)
+        check("catalog sync has revision 3 upsert", st == 200 and any(c["id"] == work_id and c["op"] == "upsert" and c["revision"] == 3 and c["data"]["title"] == "The Quiet River Revised" for c in catp.get("changes", [])), str(catp)[:220])
+        st, _, _, _, _ = req(p, "PATCH", f"/api/v1/works/{work_id}", {}, headers=web)
+        check("PATCH work empty body -> 422", st == 422, f"status={st}")
+
         # soft delete work -> hidden, asset 404, catalog delete event
         st, _, _, _, _ = req(p, "DELETE", f"/api/v1/works/{work_id}", headers=web)
         check("delete work -> 204", st == 204, f"status={st}")

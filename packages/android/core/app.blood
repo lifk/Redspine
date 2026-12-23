@@ -43,6 +43,15 @@ pub enum Msg {
     PrevPage
     ReaderLoaded(sanguine_android_core.reader.ReaderBook, u64, bool, u64)
     ReaderFailed(str)
+    ReadingAnnotationsLoaded(Vec<ReadingAnnotation>, u64)
+    ReaderRefreshFailed(str)
+    EnterHighlightMode
+    CancelHighlight
+    TapLine(u64)
+    HighlightNoteChanged(str)
+    SaveHighlight
+    DeleteHighlight(str)
+    RefreshReader
     SyncPushed(PushResponse)
     SyncFailed(str)
     Idle
@@ -185,9 +194,25 @@ pub struct ReadingAssetView {
 }
 
 @derive(std.Json)
+pub struct ReadingAnnotation {
+    pub annotation_id: str
+    pub asset_id: str
+    pub kind: str
+    pub anchor: str
+    pub quote: str
+    pub note: str
+    pub style: str
+    pub chapter_title: str
+    pub range: Option<ReadingRange>
+    pub deleted: bool
+    pub conflict_of: str
+}
+
+@derive(std.Json)
 pub struct ReadingView {
     pub work_id: str
     pub assets: Vec<ReadingAssetView>
+    pub annotations: Vec<ReadingAnnotation> = []
 }
 
 @derive(std.Json)
@@ -263,6 +288,16 @@ pub struct AppState {
     pub now_ns: u64 = 0u64
     pub want_open_book: bool = false
     pub open_work_id: str = ""
+    // --- Highlights / notes (annotations) -----------------------------------
+    pub highlight_mode: bool = false
+    pub highlight_sel_start: i64 = -1i64
+    pub highlight_sel_end: i64 = -1i64
+    pub highlight_note: str = ""
+    pub highlight_error: str = ""
+    pub highlights: Vec<AnnotationItem> = []
+    pub highlight_tombstones: Vec<str> = []
+    pub want_reader_refresh: bool = false
+    pub reading_annotations_fetches: u64 = 0u64
     // --- Outbox / sync state ------------------------------------------------
     pub outbox: Vec<sanguine_android_core.reader.OutboxOp> = []
     pub outbox_dirty: bool = false
@@ -281,6 +316,23 @@ pub struct ResumeInfo {
     pub covered_units: u64 = 0u64
     pub global_offset: u64 = 0u64
     pub seq: u64 = 0u64
+}
+
+/// Locally held highlight/note annotation (from GET /reading or optimistically after save).
+pub struct AnnotationItem {
+    pub annotation_id: str = ""
+    pub asset_id: str = ""
+    pub kind: str = ""
+    pub anchor: str = ""
+    pub quote: str = ""
+    pub note: str = ""
+    pub style: str = ""
+    pub chapter_title: str = ""
+    pub range_start: u64 = 0u64
+    pub range_end: u64 = 0u64
+    pub has_range: bool = false
+    pub deleted: bool = false
+    pub conflict_of: str = ""
 }
 
 // ---------------------------------------------------------------------------
@@ -802,6 +854,151 @@ fn enqueue_position(mut s: AppState, page_idx: u64, reason: str) {
     s.outbox_dirty = true
 }
 
+pub fn annotation_from_dto(a: ReadingAnnotation) -> AnnotationItem {
+    let item = AnnotationItem {
+        annotation_id: a.annotation_id.clone()
+        asset_id: a.asset_id.clone()
+        kind: a.kind.clone()
+        anchor: a.anchor.clone()
+        quote: a.quote.clone()
+        note: a.note.clone()
+        style: a.style.clone()
+        chapter_title: a.chapter_title.clone()
+        deleted: a.deleted
+        conflict_of: a.conflict_of.clone()
+    }
+    match a.range {
+        .Some(r) => {
+            item.has_range = true
+            item.range_start = r.start
+            item.range_end = r.end
+        }
+        .None => {}
+    }
+    item
+}
+
+pub fn annotation_on_page(a: AnnotationItem, page: sanguine_android_core.reader.ReaderPage) -> bool {
+    if !a.has_range { return false }
+    for r in page.ranges {
+        if a.range_start < r.end && a.range_end > r.start { return true }
+    }
+    false
+}
+
+pub fn annotation_on_line(a: AnnotationItem, line: sanguine_android_core.reader.ReaderLine) -> bool {
+    if !a.has_range { return false }
+    line.start < a.range_end && line.end > a.range_start
+}
+
+pub fn highlights_on_page(s: AppState) -> u64 {
+    if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return 0u64 }
+    let page = s.reader_pages[s.reader_page]
+    let n: u64 = 0u64
+    for i in 0..s.highlights.len() {
+        if annotation_on_page(s.highlights[i].clone(), page) { n += 1u64 }
+    }
+    n
+}
+
+fn line_highlighted(s: AppState, line_idx: u64) -> bool {
+    if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return false }
+    let page = s.reader_pages[s.reader_page]
+    if line_idx >= page.line_ranges.len() { return false }
+    let line = page.line_ranges[line_idx]
+    for i in 0..s.highlights.len() {
+        if annotation_on_line(s.highlights[i].clone(), line) { return true }
+    }
+    false
+}
+
+fn line_selected(s: AppState, line_idx: u64) -> bool {
+    if !s.highlight_mode || s.highlight_sel_start < 0i64 || s.highlight_sel_end < 0i64 { return false }
+    let a = s.highlight_sel_start.to_u64()
+    let b = s.highlight_sel_end.to_u64()
+    let lo: u64 = if a <= b { a } else { b }
+    let hi: u64 = if a <= b { b } else { a }
+    line_idx >= lo && line_idx <= hi
+}
+
+fn is_tombstoned(s: AppState, id: str) -> bool {
+    for i in 0..s.highlight_tombstones.len() {
+        if s.highlight_tombstones[i] == id { return true }
+    }
+    for i in 0..s.outbox.len() {
+        let j = s.outbox[i].json.clone()
+        if std.text.contains(j.clone(), "\"type\":\"annotation.delete\"") && std.text.contains(j, "\"annotation_id\":\"${id}\"") {
+            return true
+        }
+    }
+    false
+}
+
+fn has_pending_create(s: AppState, id: str) -> bool {
+    for i in 0..s.outbox.len() {
+        let j = s.outbox[i].json.clone()
+        if std.text.contains(j.clone(), "\"type\":\"annotation.create\"") && std.text.contains(j, "\"annotation_id\":\"${id}\"") {
+            return true
+        }
+    }
+    false
+}
+
+fn highlight_list_contains(items: [AnnotationItem], id: str) -> bool {
+    for i in 0..items.len() {
+        if items[i].annotation_id == id { return true }
+    }
+    false
+}
+
+fn current_selection(s: AppState) -> Option<sanguine_android_core.reader.LineSelection> {
+    if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return .None }
+    if s.highlight_sel_start < 0i64 || s.highlight_sel_end < 0i64 { return .None }
+    let a = s.highlight_sel_start.to_u64()
+    let b = s.highlight_sel_end.to_u64()
+    sanguine_android_core.reader.select_lines(s.reader_pages[s.reader_page], a, b)
+}
+
+pub fn highlight_selection_label(s: AppState) -> str {
+    if !s.highlight_mode { return "".clone() }
+    match current_selection(s) {
+        .Some(sel) => {
+            if sel.start_line == sel.end_line {
+                return "Selected line ${sel.start_line + 1u64} (${sel.start}..${sel.end}) · tap another line to extend or Save"
+            }
+            return "Selected lines ${sel.start_line + 1u64}-${sel.end_line + 1u64} (${sel.start}..${sel.end}) · Save or tap a line to restart"
+        }
+        .None => "Tap a line to select a highlight (single line is allowed)"
+    }
+}
+
+pub fn highlight_info_text(s: AppState) -> str {
+    let total = s.highlights.len()
+    let on_page = highlights_on_page(s)
+    if on_page > 0u64 {
+        return "Highlights: ${total} · on this page: ${on_page} · highlighted"
+    }
+    "Highlights: ${total} · on this page: 0"
+}
+
+pub fn highlight_summary_text(s: AppState) -> str {
+    let out = ""
+    for i in 0..s.highlights.len() {
+        let a = s.highlights[i]
+        if i > 0u64 { out.push(" || ") }
+        out.push(a.annotation_id.clone())
+        out.push("|")
+        std.text.push_u64(mut out, a.range_start)
+        out.push("-")
+        std.text.push_u64(mut out, a.range_end)
+        out.push("|")
+        out.push(one_line(a.quote.clone()))
+        out.push("|")
+        out.push(one_line(a.note.clone()))
+    }
+    out
+}
+
 fn step_reader_page(mut s: AppState, dir: i64) {
     if !s.reader_loaded || s.reader_pages.len() == 0u64 { return }
     let cur = s.reader_page
@@ -818,6 +1015,11 @@ fn step_reader_page(mut s: AppState, dir: i64) {
     }
     s.reader_page = next
     s.page_shown_ns = s.now_ns
+    if s.highlight_mode {
+        s.highlight_sel_start = -1i64
+        s.highlight_sel_end = -1i64
+        s.highlight_error = ""
+    }
     enqueue_position(mut s, next, "page_turn".clone())
     if s.outbox.len() > 0u64 { s.want_sync = true }
 }
@@ -838,6 +1040,13 @@ pub fn clear_reader(mut s: AppState) {
     s.page_shown_ns = 0u64
     s.want_open_book = false
     s.open_work_id = ""
+    s.highlight_mode = false
+    s.highlight_sel_start = -1i64
+    s.highlight_sel_end = -1i64
+    s.highlight_note = ""
+    s.highlight_error = ""
+    s.highlights = []
+    s.want_reader_refresh = false
 }
 
 pub fn update(mut s: AppState, move msg: Msg) {
@@ -891,6 +1100,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.error = ""
             clear_books(mut s)
             clear_reader(mut s)
+            s.highlight_tombstones = []
             s.outbox = []
             s.outbox_dirty = true
             s.want_sync = false
@@ -981,6 +1191,13 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.reader_covered_units = 0u64
             s.reader_resumed = false
             s.page_shown_ns = 0u64
+            s.highlight_mode = false
+            s.highlight_sel_start = -1i64
+            s.highlight_sel_end = -1i64
+            s.highlight_note = ""
+            s.highlight_error = ""
+            s.highlights = []
+            s.want_reader_refresh = false
             s.error = ""
             s.loading = true
             // Show the catalog title while loading; ABI replaces it from work detail.
@@ -1013,6 +1230,13 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.open_work_id = ""
             s.page_shown_ns = 0u64
             s.loading = false
+            s.highlight_mode = false
+            s.highlight_sel_start = -1i64
+            s.highlight_sel_end = -1i64
+            s.highlight_note = ""
+            s.highlight_error = ""
+            s.highlights = []
+            s.want_reader_refresh = false
             if s.outbox.len() > 0u64 { s.want_sync = true }
         }
         Msg.NextPage => { step_reader_page(mut s, 1i64) }
@@ -1035,6 +1259,13 @@ pub fn update(mut s: AppState, move msg: Msg) {
             let page: u64 = if s.reader_pages.len() == 0u64 || start_page >= s.reader_pages.len() { 0u64 } else { start_page }
             s.reader_page = page
             s.page_shown_ns = s.now_ns
+            s.highlight_mode = false
+            s.highlight_sel_start = -1i64
+            s.highlight_sel_end = -1i64
+            s.highlight_note = ""
+            s.highlight_error = ""
+            s.highlights = []
+            s.want_reader_refresh = false
             enqueue_position(mut s, page, if resumed { "jump".clone() } else { "open".clone() })
             if s.outbox.len() > 0u64 { s.want_sync = true }
         }
@@ -1045,6 +1276,168 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.reader_error = message.clone()
             s.error = move message
             s.want_open_book = false
+        }
+        Msg.ReadingAnnotationsLoaded(annotations, covered_units) => {
+            s.reader_covered_units = covered_units
+            s.reading_annotations_fetches += 1u64
+            let list: Vec<AnnotationItem> = []
+            for i in 0..annotations.len() {
+                let a = annotations[i]
+                if a.asset_id != s.reader_asset_id { continue }
+                if a.deleted { continue }
+                if is_tombstoned(s, a.annotation_id.clone()) { continue }
+                let item = annotation_from_dto(a)
+                if !highlight_list_contains(list.view_of(), item.annotation_id.clone()) {
+                    list.push(item)
+                }
+            }
+            // Keep optimistic local highlights whose create op has not synced yet.
+            for i in 0..s.highlights.len() {
+                let old = s.highlights[i].clone()
+                if !old.deleted && has_pending_create(s, old.annotation_id.clone())
+                    && !is_tombstoned(s, old.annotation_id.clone())
+                    && !highlight_list_contains(list.view_of(), old.annotation_id.clone()) {
+                    list.push(old)
+                }
+            }
+            s.highlights = list
+            s.highlight_error = ""
+        }
+        Msg.ReaderRefreshFailed(message) => {
+            s.highlight_error = move message
+        }
+        Msg.EnterHighlightMode => {
+            if s.reader_loaded && s.reader_pages.len() > 0u64 {
+                s.highlight_mode = true
+                s.highlight_sel_start = -1i64
+                s.highlight_sel_end = -1i64
+                s.highlight_note = ""
+                s.highlight_error = ""
+            }
+        }
+        Msg.CancelHighlight => {
+            s.highlight_mode = false
+            s.highlight_sel_start = -1i64
+            s.highlight_sel_end = -1i64
+            s.highlight_note = ""
+            s.highlight_error = ""
+        }
+        Msg.TapLine(line_idx) => {
+            if !s.highlight_mode || !s.reader_loaded { return }
+            if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return }
+            let nlines = s.reader_pages[s.reader_page].line_ranges.len()
+            if line_idx >= nlines { return }
+            let lr = s.reader_pages[s.reader_page].line_ranges[line_idx]
+            if std.text.trim(lr.text.clone()).len == 0u64 { return }
+            if s.highlight_sel_start < 0i64 || s.highlight_sel_end < 0i64 {
+                s.highlight_sel_start = line_idx.to_i64()
+                s.highlight_sel_end = line_idx.to_i64()
+            } else if s.highlight_sel_start == s.highlight_sel_end
+                && line_idx.to_i64() != s.highlight_sel_start {
+                let old = s.highlight_sel_start
+                let cur = line_idx.to_i64()
+                if cur < old {
+                    s.highlight_sel_start = cur
+                    s.highlight_sel_end = old
+                } else {
+                    s.highlight_sel_start = old
+                    s.highlight_sel_end = cur
+                }
+            } else {
+                s.highlight_sel_start = line_idx.to_i64()
+                s.highlight_sel_end = line_idx.to_i64()
+            }
+            s.highlight_error = ""
+        }
+        Msg.HighlightNoteChanged(v) => { s.highlight_note = move v }
+        Msg.SaveHighlight => {
+            if !s.highlight_mode || !s.reader_loaded { return }
+            if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() {
+                s.highlight_error = "No reader page available".clone()
+                return
+            }
+            let sel = match current_selection(s) {
+                .Some(v) => v
+                .None => {
+                    s.highlight_error = "Select a line before saving".clone()
+                    return
+                }
+            }
+            if sel.start >= sel.end || sel.end > s.reader_total {
+                s.highlight_error = "Selected range is outside the book".clone()
+                return
+            }
+            if sel.quote.len == 0u64 {
+                s.highlight_error = "Selected line has no text".clone()
+                return
+            }
+            let note = sanguine_android_core.reader.truncate_utf8(s.highlight_note.clone(), 1000u64)
+            let ms = s.now_ns / 1_000_000u64
+            s.op_seq += 1u64
+            let annotation_id = sanguine_android_core.reader.make_op_id(ms, s.op_seq, s.device_id.clone())
+            s.op_seq += 1u64
+            let op_id = sanguine_android_core.reader.make_op_id(ms, s.op_seq, s.device_id.clone())
+            let hlc = next_hlc(mut s)
+            let chapter = s.reader_pages[s.reader_page].flow_href.clone()
+            let json = sanguine_android_core.reader.build_annotation_create_op(
+                op_id.clone(), hlc, annotation_id.clone(), s.reader_asset_id.clone(),
+                sel.start_line, sel.end_line, sel.start, sel.end, s.reader_total,
+                sel.quote.clone(), note.clone(), chapter.clone())
+            if json.len == 0u64 {
+                s.highlight_error = "Selected range is invalid for this book".clone()
+                return
+            }
+            s.outbox.push(sanguine_android_core.reader.OutboxOp { op_id: op_id, json: json })
+            s.outbox_dirty = true
+            let anchor = "lines:${sel.start_line}-${sel.end_line}"
+            s.highlights.push(AnnotationItem {
+                annotation_id: annotation_id
+                asset_id: s.reader_asset_id.clone()
+                kind: "highlight".clone()
+                anchor: anchor
+                quote: sel.quote.clone()
+                note: note
+                style: "yellow".clone()
+                chapter_title: chapter
+                range_start: sel.start
+                range_end: sel.end
+                has_range: true
+                deleted: false
+                conflict_of: "".clone()
+            })
+            s.highlight_mode = false
+            s.highlight_sel_start = -1i64
+            s.highlight_sel_end = -1i64
+            s.highlight_note = ""
+            s.highlight_error = ""
+            s.want_sync = true
+        }
+        Msg.DeleteHighlight(annotation_id) => {
+            let id = annotation_id.clone()
+            let kept: Vec<AnnotationItem> = []
+            for i in 0..s.highlights.len() {
+                if s.highlights[i].annotation_id != id { kept.push(s.highlights[i].clone()) }
+            }
+            s.highlights = kept
+            let mut_known: bool = false
+            for i in 0..s.highlight_tombstones.len() {
+                if s.highlight_tombstones[i] == id { mut_known = true }
+            }
+            if !mut_known { s.highlight_tombstones.push(id.clone()) }
+            let ms = s.now_ns / 1_000_000u64
+            s.op_seq += 1u64
+            let op_id = sanguine_android_core.reader.make_op_id(ms, s.op_seq, s.device_id.clone())
+            let hlc = next_hlc(mut s)
+            let json = sanguine_android_core.reader.build_annotation_delete_op(op_id.clone(), hlc, id)
+            s.outbox.push(sanguine_android_core.reader.OutboxOp { op_id: op_id, json: json })
+            s.outbox_dirty = true
+            s.want_sync = true
+        }
+        Msg.RefreshReader => {
+            if s.reader_loaded && s.reader_work_id.len > 0u64 {
+                s.highlight_error = ""
+                s.want_reader_refresh = true
+            }
         }
         Msg.SyncPushed(resp) => {
             let removed_ids: Vec<str> = []
@@ -1081,7 +1474,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.want_sync = false
         }
         Msg.Idle => {
-            if !s.want_pair && !s.want_refresh && !s.want_status && !s.want_open_book && !s.want_sync {
+            if !s.want_pair && !s.want_refresh && !s.want_status && !s.want_open_book && !s.want_reader_refresh && !s.want_sync {
                 s.loading = false
             }
         }
@@ -1250,6 +1643,22 @@ pub fn status_summary(s: AppState) -> str {
     }
     out.push("reader_excerpt=${excerpt}\n")
     out.push("reader_error=${one_line(s.reader_error)}\n")
+    out.push("highlights=${s.highlights.len()}\n")
+    out.push("highlights_on_page=${highlights_on_page(s)}\n")
+    out.push("highlight_mode=${if s.highlight_mode { "1" } else { "0" }}\n")
+    out.push("highlight_sel_start=${s.highlight_sel_start}\n")
+    out.push("highlight_sel_end=${s.highlight_sel_end}\n")
+    out.push("reading_annotations_fetches=${s.reading_annotations_fetches}\n")
+    let sel_quote = ""
+    match current_selection(s) {
+        .Some(sel) => { sel_quote = sel.quote.clone() }
+        .None => {}
+    }
+    out.push("highlight_selection_quote=${one_line(sel_quote)}\n")
+    let note_preview = sanguine_android_core.reader.truncate_utf8(s.highlight_note.clone(), 120u64)
+    out.push("highlight_note=${one_line(note_preview)}\n")
+    out.push("highlight_error=${one_line(s.highlight_error)}\n")
+    out.push("highlight_list=${one_line(highlight_summary_text(s))}\n")
     out.push("outbox=${s.outbox.len()}\n")
     out.push("sync_error=${one_line(s.sync_error)}\n")
     out.push("sync_offline=${if s.sync_offline { "1" } else { "0" }}\n")
@@ -1407,6 +1816,13 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
     let note_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
     let reader_line_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(t.text) })
     let reader_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(t.muted) })
+    let reader_hl_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(255u8, 228u8, 132u8, 1.0)), bg: .Some(ui.Color.srgb(64u8, 50u8, 20u8, 1.0)) })
+    let reader_sel_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(180u8, 214u8, 255u8, 1.0)), bg: .Some(ui.Color.srgb(30u8, 48u8, 80u8, 1.0)) })
+    let reader_sel_hl_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(255u8, 228u8, 132u8, 1.0)), bg: .Some(ui.Color.srgb(52u8, 68u8, 66u8, 1.0)) })
+    let hl_title_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(255u8, 228u8, 132u8, 1.0)) })
+    let hl_quote_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(t.text) })
+    let hl_note_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+
 
     v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root_st }) { mut v =>
         v.row("header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
@@ -1501,6 +1917,25 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                 v.text("reader_opening", "Opening book… downloading and paginating EPUB", subtitle_st)
             } else if s.reader_loaded && s.reader_pages.len() > 0u64 {
                 v.text_box("reader_progress", reader_page_progress_text(s), .Fill, .Fixed { pt: 20.0 }, reader_meta_st)
+                v.text_box("reader_highlight_info", highlight_info_text(s), .Fill, .Fixed { pt: 18.0 }, reader_meta_st)
+                if s.highlight_mode {
+                    v.col("highlight_controls", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        v.text_box("highlight_hint", highlight_selection_label(s), .Fill, .Fixed { pt: 18.0 }, reader_meta_st)
+                        v.field("highlight_note", "Note (optional)", s.highlight_note, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st }, |move q| Msg.HighlightNoteChanged(move q))
+                        v.row("highlight_actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                            ui.kit.button(mut v, "save_highlight", "Save highlight", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true, disabled: s.highlight_sel_start < 0i64 }, .Dark, Msg.SaveHighlight)
+                            ui.kit.button(mut v, "cancel_highlight", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true }, .Dark, Msg.CancelHighlight)
+                        }
+                    }
+                } else {
+                    v.row("reader_tools", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                        ui.kit.button(mut v, "highlight_toggle", "Highlight", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.EnterHighlightMode)
+                        ui.kit.button(mut v, "reader_refresh", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true }, .Dark, Msg.RefreshReader)
+                    }
+                }
+                if s.highlight_error.len > 0u64 {
+                    v.text_box("highlight_error_line", one_line(s.highlight_error), .Fill, .Fixed { pt: 17.0 }, err_txt_st)
+                }
                 let page_index = if s.reader_page < s.reader_pages.len() { s.reader_page } else { 0u64 }
                 let lines = s.reader_pages[page_index].lines
                 v.scroll("reader_scroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }, |mut v| {
@@ -1508,9 +1943,54 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                         v.text("no_lines", "(blank page)", subtitle_st)
                     }
                     for li in 0..lines.len() {
-                        v.text_box("line", lines[li], .Fill, .Fixed { pt: 23.0 }, reader_line_st)
+                        let label = lines[li].clone()
+                        let hl = line_highlighted(s, li)
+                        let sel = line_selected(s, li)
+                        let line_style = reader_line_st
+                        if hl && sel {
+                            let marked = "[H][SEL] "
+                            std.text.push(mut marked, label)
+                            label = marked
+                            line_style = reader_sel_hl_st
+                        } else if hl {
+                            let marked = "[H] "
+                            std.text.push(mut marked, label)
+                            label = marked
+                            line_style = reader_hl_st
+                        } else if sel {
+                            let marked = "[SEL] "
+                            std.text.push(mut marked, label)
+                            label = marked
+                            line_style = reader_sel_st
+                        }
+                        v.text_box("line_${li}", label, .Fill, .Fixed { pt: 26.0 }, line_style)
+                        if s.highlight_mode {
+                            v.on_click(Msg.TapLine(li))
+                        }
                     }
                 })
+                if s.highlights.len() > 0u64 {
+                    let panel_st = card_style(mut v, card, ui.Color.srgb(98u8, 78u8, 28u8, 1.0))
+                    v.col("highlights_panel", ui.Box { w: .Fill, h: .Fixed { pt: 150.0 }, gap: 4.0, pad: ui.Insets.all(6.0), style: panel_st }) { mut v =>
+                        v.text_box("highlights_title", "Highlights (${s.highlights.len()})", .Fill, .Fixed { pt: 18.0 }, hl_title_st)
+                        v.scroll("highlights_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, |mut v| {
+                            for hi in 0..s.highlights.len() {
+                                let a = s.highlights[hi]
+                                let q = sanguine_android_core.reader.truncate_utf8(one_line(a.quote.clone()), 180u64)
+                                let note = sanguine_android_core.reader.truncate_utf8(one_line(a.note.clone()), 120u64)
+                                let meta = "${a.anchor} · range ${a.range_start}..${a.range_end}"
+                                v.col_at("highlight_item", hi, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                    v.text_box("hl_quote", "“${q}”", .Fill, .Fixed { pt: 17.0 }, hl_quote_st)
+                                    v.text_box("hl_meta", meta, .Fill, .Fixed { pt: 16.0 }, hl_note_st)
+                                    if note.len > 0u64 {
+                                        v.text_box("hl_note", "Note: ${note}", .Fill, .Fixed { pt: 16.0 }, hl_note_st)
+                                    }
+                                    ui.kit.button(mut v, "delete_highlight", "Delete highlight", ui.kit.ButtonStyle { kind: .Danger, size: .Sm, fill: true }, .Dark, Msg.DeleteHighlight(a.annotation_id.clone()))
+                                }
+                            }
+                        })
+                    }
+                }
                 v.row("reader_nav", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                     ui.kit.button(mut v, "prev", "Prev", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true, disabled: s.reader_page == 0u64 }, .Dark, Msg.PrevPage)
                     ui.kit.button(mut v, "next", "Next", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true, disabled: s.reader_page + 1u64 >= s.reader_pages.len() }, .Dark, Msg.NextPage)

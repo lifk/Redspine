@@ -480,3 +480,164 @@ both scripts.
   ARM64 translation on x86_64 SwiftShader.
 - Status display `covered` refreshes when the book is opened (from server reading); it is not
   re-fetched after each page turn, though `Sync seq` updates from push responses.
+
+---
+
+# v0.4.0 extension — highlight/note annotations with sync (2026-12-23)
+
+**Verdict:** **Implemented and runtime-verified on the Android 15 emulator against the real
+`/tmp/opencode/sanguine-server`.** The EPUB reader now selects canonical line ranges (single
+line or a start/end line range on the current page), saves a highlight with an optional note
+through the existing durable outbox and `POST /api/v1/sync/ops` as `annotation.create`, loads
+server annotations (including deleted tombstones) from `GET /api/v1/works/{id}/reading`, displays
+markers on highlighted lines plus a saved highlights list with Delete, and deletes through
+`annotation.delete`. All **24 core tests**, **65/65 reader runtime checks**, and **56/56 legacy
+runtime checks** pass.
+
+## 1. New / changed files
+
+| Path | Purpose |
+|---|---|
+| `core/reader.blood` | Added `ReaderLine { text, start, end }` and `ReaderPage.line_ranges` (canonical global `[start,end)` code-point spans parallel to display `lines`), plus `flow_href`; added `select_lines(page, a, b) -> Option<LineSelection>` (sorted single/multi-line selection with joined quote), `truncate_utf8` (grapheme-safe <=1000-byte quote cap), `build_annotation_create_op` (validates `start < end && end <= coord_total`), and `build_annotation_delete_op`. |
+| `core/app.blood` | Added `ReadingAnnotation` DTO + `ReadingView.annotations`; `AnnotationItem`, highlight mode/selection/note state, `ReadingAnnotationsLoaded`/`ReaderRefreshFailed`, `EnterHighlightMode`/`CancelHighlight`/`TapLine`/`HighlightNoteChanged`/`SaveHighlight`/`DeleteHighlight`/`RefreshReader` messages; tombstone filtering and pending-create retention; annotation op enqueue; Reader UI Highlight/Refresh tools, line tap selection with `[H]`/`[SEL]` markers and coloured line styles, optional Note field, Save highlight/Cancel, highlights panel (quote, anchor/range, note, Delete highlight); status fields `highlights`, `highlights_on_page`, `highlight_mode`, `highlight_sel_start/end`, `highlight_selection_quote`, `highlight_note`, `highlight_error`, `highlight_list`, `reading_annotations_fetches`. |
+| `core/reader_tests.blood` | 4 new native tests (24 total): line canonical ranges/selection, annotation builder validation/quote truncation, highlight selection + outbox roundtrip + delete tombstone + server refresh filtering + status, and reading JSON annotations parsing + highlight-mode draw. |
+| `abi.blood` | `do_open_book` now loads `view.annotations` from `/reading` and applies `ReadingAnnotationsLoaded`; added `do_refresh_reading`/`want_reader_refresh` to re-fetch `/reading`; pending-loop and event conditions include reader refresh. Uses the same persistent `files/outbox.txt` and sync push/409 retry path. |
+| `scripts/reader_runtime_test.py` | Preserved all 47 prior checks and added 18 highlight/note checks: open page 3 -> Next to text page 4, enter highlight mode, tap a line, type `note42` via `adb shell input text`, save, verify status/server annotation fields and `personal_seq`, navigate Library + reopen and verify loaded from `/reading`, reader Refresh fetch, delete, verify server active annotation gone (tombstone), `personal_seq` advanced, refresh after delete stays hidden. Evidence in `evidence/reader/`. |
+| `evidence/reader/` | Refreshed 65/65 transcript, highlight status files, `reading-after-highlight.json`, `reading-after-delete.json`, `sync-status-after-highlight.json`, `sync-status-after-delete.json`, and screenshots `08..14*.png`. |
+| `artifacts/` | Rebuilt/signed APK + SHA256SUMS + verification logs; `tests.txt` updated to 24 tests. |
+
+## 2. Annotation architecture
+
+- **Canonical lines:** every laid-out text line carries `start = base + line.cp_start` and
+  `end = base + line.cp_end` in `epub_text_v1` code-point units; image placeholder lines use
+  the page's canonical range (the synthetic unit for image-only pages). The layout also emits
+  whitespace-only gap lines; these are exposed in `line_ranges` but are not selectable via taps
+  and Save rejects an empty quote. Selection start/end lines are sorted, single-line selection is
+  allowed, and the quote is the trimmed line texts joined by spaces, truncated at a grapheme
+  boundary to <=1000 bytes (therefore <=1000 scalar values).
+- **Create op:** `annotation.create` includes top-level `op_id`, `type`, `hlc`, `base_seq:0`,
+  `annotation_id` (UUIDv7 generated with `make_op_id`/same scheme as existing ops), `asset_id`,
+  and payload `{annotation_id, asset_id, kind:"highlight", anchor:"lines:<start_line>-<end_line>",
+  range:[global_start,global_end], quote, note, style:"yellow", chapter_title:<flow href or "">,
+  conflict_of:""}`. Range is validated `start < end && end <= coord_total`; HLC uses the same
+  `next_hlc` clock/counter scheme as position/evidence ops. The line range is page-local line
+  indices; canonical global offsets live in `range`. Server-side accepted payload verified in
+  `reading-after-highlight.json`.
+- **Delete op:** `annotation.delete` includes top-level `annotation_id` and payload
+  `{annotation_id, base_seq:0}`. Deleting removes/marks the local highlight, records a tombstone,
+  enqueues the op, and triggers sync.
+- **Pull/display:** opening the reader and the Reader **Refresh** button both fetch
+  `GET /api/v1/works/{id}/reading`. Non-deleted annotations for the current asset (and not
+  tombstoned or pending-delete in the outbox) populate `AppState.highlights`. A highlight appears
+  on a page when its canonical range intersects any page range; highlighted line rows show
+  `[H]` plus yellow styling, and the highlights panel/lists quote, `lines:x-y` anchor, canonical
+  range, note and a Delete highlight button. Optimistic local highlights whose create op is still
+  pending are retained across reads. The server currently returns deleted annotations as tombstone
+  records with `deleted:true`; the client filters them out and refresh keeps them hidden (runtime
+  test asserts no active non-deleted record remains).
+
+## 3. Commands and observed outputs
+
+```sh
+cd /home/luis/Projects/sanguine/packages/android
+export PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH
+./run-tests.sh
+./build-apk.sh
+python3 scripts/reader_runtime_test.py
+python3 scripts/runtime_test.py
+```
+
+`artifacts/tests.txt`:
+
+```text
+ok: check
+ok listed=0 picked=24 executed=11 passed=24 failed=0 skipped=0 refused=0 cached=13
+ok: check
+```
+
+Final build: `artifacts/sanguine-android-debug.apk` **1,937,836 bytes (1.9 MiB)**, SHA-256
+`cb0a9358991a08e224271ef030de68dff95cebbf9ed07e00fd6462b0798d45d6`; v3 signed, 16 KiB aligned,
+arm64-v8a, no `classes.dex`, package `dev.luis.sanguine.app` versionCode 2 / versionName 0.2.0
+(manifest version unchanged).
+
+Reader runtime excerpt (`evidence/reader/reader-runtime-test.txt`):
+
+```text
+[PASS] reopen reader for highlight flow — page=3 range=537..538
+[PASS] Next moves to text page 4 for line highlight — page=4 range=538..704
+[PASS] Highlight button enters highlight mode — highlight_mode=1
+[PASS] tapping a line selects a canonical line range — line=1..1 quote='Chapter Three'
+[PASS] note field accepts adb input text — note42
+[PASS] Save highlight creates one local highlight and exits mode — highlights=1 on_page=1
+[PASS] status.txt highlight list shows quote, line range and note — highlight_list='00000000-...|539-552|Chapter Three|note42'
+[PASS] server reading returns synced highlight with matching range/quote/note/anchor — {'annotation_id': '00000000-...', 'asset_id': '01a2a209-...', 'kind': 'highlight', 'anchor': 'lines:1-1', 'quote': 'Chapter Three', 'note': 'note42', 'style': 'yellow', 'chapter_title': 'ch3.xhtml', 'range': {'start': 539, 'end': 552}, 'deleted': False, 'conflict_of': ''}
+[PASS] server personal_seq advanced after annotation.create — 10 -> 11
+[PASS] annotation.create accepted cleared from outbox — outbox=0 disk=''
+[PASS] highlight persists across Library + reopen (loaded from /reading)
+[PASS] Reader Refresh fetches /reading while keeping highlight visible — fetches=4 highlights=1
+[PASS] Delete highlight removes it locally and syncs delete — highlights=0 outbox=0 last=accepted 1 dup 0 rejected 0
+[PASS] server reading no longer returns active deleted highlight (tombstone only) — remaining=[{... 'deleted': True, 'conflict_of': ''}]
+[PASS] server personal_seq advanced after annotation.delete — 13 -> 14
+[PASS] deleted highlight stays hidden after reader refresh (tombstone ignored) — highlights=0 list=''
+[PASS] logcat crash buffer empty
+...
+SUMMARY: 65/65 checks passed, 0 failed
+```
+
+Legacy runtime: `SUMMARY: 56/56 checks passed, 0 failed` (pairing, catalog, status,
+refresh/relaunch/rotation/search/forget/manual-pair/401/recovery preserved; final paired catalog
+with 3 books; no token in logs/status/evidence/server log; crash buffer empty).
+
+Screenshots visually inspected in `evidence/reader/shots/`:
+
+- `08-reader-before-highlight.png`: Reader page 4 with Highlight/Refresh tools and no highlights.
+- `09-highlight-mode.png`: Highlight mode showing selection hint, Note (optional) field,
+  Save highlight / Cancel, and page lines.
+- `12-highlight-saved.png`: highlighted line marked `[H] Chapter Three` in yellow, header
+  `Highlights: 1 · on this page: 1 · highlighted`, highlights panel with quote, `lines:1-1 ·
+  range 539..552`, `Note: note42`, and full-width Delete highlight button.
+- `13-highlight-reloaded.png`, `14-highlight-deleted.png`: reloaded marker and removed list
+  after delete.
+
+## 4. Verified vs limitations
+
+**Verified**
+
+- 24 native core tests pass (13 existing + 7 v0.3 + 4 new), including line canonical ranges,
+  single/multi-line selection, whitespace-line rejection, create/delete builders, invalid-range
+  refusal, quote cap, UUIDv7/op-id format, outbox roundtrip/push body, tombstone refresh filtering
+  and status/UI draw.
+- Fresh APK builds/signs v3 with 16 KiB alignment, arm64-v8a, no `classes.dex`.
+- Real server + emulator: highlight mode, line tap selection, note typing via `adb input text`,
+  save, status and server annotation match (`range/quote/note/anchor/style/chapter/conflict_of`),
+  `personal_seq` advance, outbox clear, reload from `/reading` after Library + reopen, reader
+  Refresh, delete + tombstone/active removal + `personal_seq` advance, refresh after delete,
+  crash-free logcat, no tokens in status/outbox/logcat/evidence/server log, legacy 56/56 pass.
+
+**Limitations / not verified (honest)**
+
+- **Line-based text selection only**: selection is by layout lines (start/end line), not arbitrary
+  character/glyph offsets. Whitespace-only layout gap lines cannot be selected; a multi-line range
+  includes any whitespace gaps between selected text lines. The quote is line text joined by spaces
+  and truncated to <=1000 bytes; quote is not an exact substring if line breaks/whitespace gaps are
+  involved.
+- **No cross-page selection**: start/end selection is limited to the current page; turning pages
+  clears an in-progress selection. Image-only pages expose the image placeholder line, but the
+  selection flow is intended for text lines.
+- **No note editing/patch UI**: a saved highlight cannot be edited after creation (delete and
+  recreate only); notes are single-line text fields (empty note allowed) and rely on the existing
+  hardware-key/adb printable-key bridge because the stock soft IME is still unimplemented.
+- **No conflict resolution UI**: `conflict_of` is sent as `""` and conflict-copy details from
+  push responses are logged in `last_sync_result`/ignored as before; deleted tombstones from the
+  server are filtered but there is no tombstone history screen. Local tombstones are in-memory for
+  the session (pending delete ops in the persisted outbox are also honored after relaunch).
+- **No local annotation cache**: highlights/notes load from server `/reading`; an offline create
+  is queued in `outbox.txt` but its optimistic highlight is not restored after relaunch until
+  sync + reading refresh. Existing outbox semantics remain: accepted/duplicates/rejected clear,
+  rejections are recorded in `last_sync_result` and dropped, 409 refetches/retries once.
+- **Existing limitations unchanged**: EPUB reflowable only (no PDF), fixed text-box pagination
+  geometry/font metrics, dwell evidence only on page turn/leave, plain HTTP/1.1 only (no TLS),
+  Bearer token plaintext in app-private `sanguine.conf` (no Keystore), debug `debuggable=true`,
+  blocking network on UI thread with 5 s connect timeout/no read timeout, no physical arm64
+  device (emulator ARM64 translation on x86_64 SwiftShader), no accessibility tree/clipboard/share/
+  background bridges, and app-private file paths hardcoded to `dev.luis.sanguine.app`.

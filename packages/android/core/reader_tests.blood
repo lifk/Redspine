@@ -292,3 +292,248 @@ test "reading JSON parsing, work detail EPUB selection and reader draw" {
         assert !std.text.contains(summary, "sng_test")
     }
 }
+
+
+test "reader page lines expose canonical global ranges and line selection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load_reader_book()?
+        let total_lines: u64 = 0u64
+        for pi in 0..book.pages.len() {
+            let p = book.pages[pi]
+            assert p.line_ranges.len() == p.lines.len()
+            assert p.flow_href.len > 0u64
+            for li in 0..p.line_ranges.len() {
+                let lr = p.line_ranges[li]
+                assert lr.text == p.lines[li]
+                assert lr.start < lr.end
+                assert lr.start >= p.global_start
+                assert lr.end <= p.global_end
+                assert lr.end <= book.coord_total
+                total_lines += 1u64
+            }
+        }
+        assert total_lines > 10u64
+        let page = book.pages[0]
+        let first = page.line_ranges[0]
+        assert first.start == 0u64
+        let sel1 = match sanguine_android_core.reader.select_lines(page, 0u64, 0u64) {
+            .Some(v) => v
+            .None => { assert false; sanguine_android_core.reader.LineSelection { start_line: 0u64, end_line: 0u64, start: 0u64, end: 0u64, quote: "".clone() } }
+        }
+        assert sel1.start_line == 0u64 && sel1.end_line == 0u64
+        assert sel1.start == first.start && sel1.end == first.end
+        assert sel1.quote == std.text.trim(first.text.clone())
+        // Unsorted line range selection is normalized (start line 0, end line 2).
+        let sel2 = match sanguine_android_core.reader.select_lines(page, 2u64, 0u64) {
+            .Some(v) => v
+            .None => { assert false; sanguine_android_core.reader.LineSelection { start_line: 0u64, end_line: 0u64, start: 0u64, end: 0u64, quote: "".clone() } }
+        }
+        assert sel2.start_line == 0u64 && sel2.end_line == 2u64
+        assert sel2.start == page.line_ranges[0].start
+        assert sel2.end == page.line_ranges[2].end
+        assert sel2.end > sel2.start && sel2.end <= book.coord_total
+        assert std.text.contains(sel2.quote, "The Quiet River")
+        // Clamped end line stays within the page and produces a valid canonical range.
+        let sel3 = match sanguine_android_core.reader.select_lines(page, 1u64, 999u64) {
+            .Some(v) => v
+            .None => { assert false; sanguine_android_core.reader.LineSelection { start_line: 0u64, end_line: 0u64, start: 0u64, end: 0u64, quote: "".clone() } }
+        }
+        assert sel3.end_line == page.line_ranges.len() - 1u64
+        assert sel3.end == page.line_ranges[page.line_ranges.len() - 1u64].end
+    }
+}
+
+test "annotation create/delete builders validate ranges and truncate quotes" {
+    let big = ""
+    for i in 0..1500u64 { big.push("a") }
+    let op = sanguine_android_core.reader.build_annotation_create_op(
+        "op-1".clone(), "hlc-1".clone(), "ann-1".clone(), "asset-1".clone(),
+        2u64, 3u64, 10u64, 40u64, 704u64, big, "note".clone(), "ch1.xhtml".clone())
+    assert op.len > 0u64
+    assert std.text.contains(op.clone(), "\"type\":\"annotation.create\"")
+    assert std.text.contains(op.clone(), "\"anchor\":\"lines:2-3\"")
+    assert std.text.contains(op.clone(), "\"range\":[10,40]")
+    assert std.text.contains(op.clone(), "\"chapter_title\":\"ch1.xhtml\"")
+    assert std.text.contains(op.clone(), "\"conflict_of\":\"\"")
+    let capped = ""
+    for i in 0..1000u64 { capped.push("a") }
+    assert std.text.contains(op.clone(), "\"quote\":\"${capped}\"")
+    assert !std.text.contains(op.clone(), "\"quote\":\"${capped}a")
+    // Invalid ranges are refused by the builder (start >= end or end > coord_total).
+    let bad1 = sanguine_android_core.reader.build_annotation_create_op("o".clone(), "h".clone(), "a".clone(), "x".clone(), 0u64, 0u64, 20u64, 20u64, 704u64, "q".clone(), "".clone(), "".clone())
+    assert bad1.len == 0u64
+    let bad2 = sanguine_android_core.reader.build_annotation_create_op("o".clone(), "h".clone(), "a".clone(), "x".clone(), 0u64, 0u64, 0u64, 705u64, 704u64, "q".clone(), "".clone(), "".clone())
+    assert bad2.len == 0u64
+    let del = sanguine_android_core.reader.build_annotation_delete_op("op-2".clone(), "hlc-2".clone(), "ann-2".clone())
+    assert std.text.contains(del.clone(), "\"type\":\"annotation.delete\"")
+    assert std.text.contains(del.clone(), "\"annotation_id\":\"ann-2\"")
+    assert std.text.contains(del.clone(), "\"base_seq\":0")
+    assert std.text.contains(del.clone(), "\"payload\":{\"annotation_id\":\"ann-2\",\"base_seq\":0}")
+}
+
+test "highlight selection creates annotation op, persists outbox and delete tombstones" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load_reader_book()?
+        let s = sanguine_android_core.AppState {}
+        s.paired = true
+        s.token = "sng_test".clone()
+        s.device_id = "019b0000-1111-7000-8000-000000000001".clone()
+        let t0: u64 = 1_700_000_000_000_000_000u64
+        s.now_ns = t0
+        s.page_shown_ns = t0
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReaderLoaded(book.clone(), 0u64, false, 0u64))
+        let base_ops = s.outbox.len()
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.EnterHighlightMode)
+        assert s.highlight_mode
+        // Whitespace-only layout lines are not selectable.
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.TapLine(0u64))
+        assert s.highlight_sel_start < 0i64
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.TapLine(2u64))
+        assert s.highlight_sel_start == 2i64 && s.highlight_sel_end == 2i64
+        // A second tap on another line extends to a two-line selection; tap again restarts.
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.TapLine(4u64))
+        assert s.highlight_sel_start == 2i64 && s.highlight_sel_end == 4i64
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.TapLine(2u64))
+        assert s.highlight_sel_start == 2i64 && s.highlight_sel_end == 2i64
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.HighlightNoteChanged("my note".clone()))
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.SaveHighlight)
+        assert !s.highlight_mode
+        assert s.highlights.len() == 1u64
+        assert s.outbox.len() == base_ops + 1u64
+        assert s.want_sync
+        assert s.outbox_dirty
+        let op = s.outbox[base_ops]
+        let item = s.highlights[0].clone()
+        let page = book.pages[0]
+        let sel = match sanguine_android_core.reader.select_lines(page, 2u64, 2u64) {
+            .Some(v) => v
+            .None => { assert false; sanguine_android_core.reader.LineSelection { start_line: 0u64, end_line: 0u64, start: 0u64, end: 0u64, quote: "".clone() } }
+        }
+        assert item.annotation_id.len() == 36u64 && item.annotation_id[14..15] == "7"
+        assert item.annotation_id != op.op_id && op.op_id.len() == 36u64 && op.op_id[14..15] == "7"
+        assert item.range_start == sel.start && item.range_end == sel.end
+        assert item.quote == sel.quote && item.note == "my note"
+        assert std.text.contains(op.json.clone(), "\"type\":\"annotation.create\"")
+        assert std.text.contains(op.json.clone(), "\"annotation_id\":\"${item.annotation_id}\"")
+        assert std.text.contains(op.json.clone(), "\"asset_id\":\"a1\"")
+        assert std.text.contains(op.json.clone(), "\"kind\":\"highlight\"")
+        assert std.text.contains(op.json.clone(), "\"anchor\":\"lines:2-2\"")
+        assert std.text.contains(op.json.clone(), "\"range\":[${sel.start},${sel.end}]")
+        assert std.text.contains(op.json.clone(), "\"quote\":\"${sel.quote}\"")
+        assert std.text.contains(op.json.clone(), "\"note\":\"my note\"")
+        assert std.text.contains(op.json.clone(), "\"style\":\"yellow\"")
+        assert item.chapter_title == "ch1.xhtml"
+        assert std.text.contains(op.json.clone(), "\"chapter_title\":\"ch1.xhtml\"")
+        assert std.text.contains(op.json.clone(), "\"conflict_of\":\"\"")
+        assert std.text.contains(op.json.clone(), "\"hlc\":\"1700000000000-")
+        // Outbox codec roundtrip and push body include the annotation op unchanged.
+        let enc = sanguine_android_core.reader.encode_outbox(s.outbox.view_of())
+        let dec = sanguine_android_core.reader.decode_outbox(enc)
+        assert dec.len() == s.outbox.len()
+        assert dec[base_ops].op_id == op.op_id && dec[base_ops].json == op.json
+        let body = sanguine_android_core.reader.push_body(s.device_id.clone(), "epoch-1".clone(), dec.view_of())
+        assert std.text.contains(body.clone(), "\"type\":\"annotation.create\"")
+        // Cancel clears mode and selection.
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.EnterHighlightMode)
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.TapLine(4u64))
+        assert s.highlight_sel_start == 4i64
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.CancelHighlight)
+        assert !s.highlight_mode && s.highlight_sel_start < 0i64 && s.highlight_sel_end < 0i64
+        // Delete removes locally, enqueues annotation.delete and tombstones the id.
+        let ann_id = item.annotation_id.clone()
+        let ops_before_delete = s.outbox.len()
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.DeleteHighlight(ann_id.clone()))
+        assert s.highlights.len() == 0u64
+        assert s.outbox.len() == ops_before_delete + 1u64
+        let del = s.outbox[ops_before_delete]
+        assert std.text.contains(del.json.clone(), "\"type\":\"annotation.delete\"")
+        assert std.text.contains(del.json.clone(), "\"annotation_id\":\"${ann_id}\"")
+        assert std.text.contains(del.json.clone(), "\"payload\":{\"annotation_id\":\"${ann_id}\",\"base_seq\":0}")
+        // Refresh ignores the tombstoned annotation even if the server still returns it.
+        let stale = sanguine_android_core.ReadingAnnotation {
+            annotation_id: ann_id.clone()
+            asset_id: "a1".clone()
+            kind: "highlight".clone()
+            anchor: "lines:2-2".clone()
+            quote: sel.quote.clone()
+            note: "my note".clone()
+            style: "yellow".clone()
+            chapter_title: "OEBPS/ch1.xhtml".clone()
+            range: .Some(sanguine_android_core.ReadingRange { start: sel.start, end: sel.end })
+            deleted: false
+            conflict_of: "".clone()
+        }
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReadingAnnotationsLoaded([stale], 302u64))
+        assert s.highlights.len() == 0u64
+        // A fresh non-deleted server annotation is accepted and displayed.
+        let fresh = sanguine_android_core.ReadingAnnotation {
+            annotation_id: "019b0000-2222-7000-8000-000000000002".clone()
+            asset_id: "a1".clone()
+            kind: "highlight".clone()
+            anchor: "lines:0-0".clone()
+            quote: "The Quiet River".clone()
+            note: "server note".clone()
+            style: "yellow".clone()
+            chapter_title: "OEBPS/ch1.xhtml".clone()
+            range: .Some(sanguine_android_core.ReadingRange { start: 0u64, end: 15u64 })
+            deleted: false
+            conflict_of: "".clone()
+        }
+        let deleted = sanguine_android_core.ReadingAnnotation {
+            annotation_id: "019b0000-2222-7000-8000-000000000003".clone()
+            asset_id: "a1".clone()
+            kind: "highlight".clone()
+            anchor: "lines:0-0".clone()
+            quote: "Deleted".clone()
+            note: "".clone()
+            style: "yellow".clone()
+            chapter_title: "OEBPS/ch1.xhtml".clone()
+            range: .Some(sanguine_android_core.ReadingRange { start: 0u64, end: 5u64 })
+            deleted: true
+            conflict_of: "".clone()
+        }
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReadingAnnotationsLoaded([fresh, deleted], 302u64))
+        assert s.highlights.len() == 1u64
+        assert s.highlights[0].note == "server note"
+        assert sanguine_android_core.highlights_on_page(s) == 1u64
+        let summary = sanguine_android_core.status_summary(s)
+        assert std.text.contains(summary.clone(), "highlights=1\n")
+        assert std.text.contains(summary.clone(), "highlights_on_page=1\n")
+        assert std.text.contains(summary.clone(), "highlight_list=")
+        assert std.text.contains(summary.clone(), "server note")
+    }
+}
+
+test "reading JSON annotations parse and highlight mode draw" {
+    let reading = "{\"work_id\":\"w1\",\"assets\":[],\"annotations\":[{\"annotation_id\":\"ann-1\",\"asset_id\":\"a1\",\"kind\":\"highlight\",\"anchor\":\"lines:1-2\",\"quote\":\"river\",\"note\":\"n1\",\"style\":\"yellow\",\"chapter_title\":\"ch1.xhtml\",\"range\":{\"start\":10,\"end\":20},\"deleted\":false,\"conflict_of\":\"\"},{\"annotation_id\":\"ann-2\",\"asset_id\":\"a1\",\"kind\":\"highlight\",\"anchor\":\"lines:0-0\",\"quote\":\"x\",\"note\":\"\",\"style\":\"yellow\",\"chapter_title\":\"\",\"range\":null,\"deleted\":true,\"conflict_of\":\"\"}]}"
+    let rb = std.bytes.of_str(reading)
+    let view = match sanguine_android_core.parse_reading(rb.view_of()) { .Some(v) => v, .None => { assert false; sanguine_android_core.ReadingView { work_id: "".clone(), assets: [] } } }
+    assert view.annotations.len() == 2u64
+    assert view.annotations[0].range is .Some
+    assert view.annotations[0].note == "n1"
+    assert view.annotations[1].range is .None && view.annotations[1].deleted
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load_reader_book()?
+        let s = sanguine_android_core.AppState {}
+        s.paired = true
+        s.token = "sng_test".clone()
+        s.screen = sanguine_android_core.Screen.Reader
+        s.reader_loaded = true
+        s.reader_asset_id = "a1".clone()
+        s.reader_title = "The Quiet River".clone()
+        s.reader_authors = "Ursula K. Le Guin".clone()
+        s.reader_total = 704u64
+        s.reader_pages = book.pages.clone()
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.EnterHighlightMode)
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.TapLine(0u64))
+        sanguine_android_core.update(mut s, sanguine_android_core.Msg.ReadingAnnotationsLoaded(view.annotations.clone(), 0u64))
+        let v: ui.View<sanguine_android_core.Msg> = ui.View.new<sanguine_android_core.Msg>(1024u64, 360.0, 720.0)
+        v.begin()
+        sanguine_android_core.app_draw(s, mut v)
+        v.finish_build()
+        assert v.node_count() > 30u64
+    }
+}
+
+
+

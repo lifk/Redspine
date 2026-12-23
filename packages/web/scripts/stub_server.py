@@ -161,6 +161,26 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, {"user": sess["user"], "auth": "web_session", "expires_at": sess["expires_at"]})
             return
+        if path == "/api/v1/reading/overview":
+            _, sess = self._session()
+            if not sess:
+                self._problem(401, "unauthenticated", "Authentication required")
+                return
+            with self.state.lock:
+                entries = []
+                for w in self.state.works:
+                    entries.append({
+                        "work_id": w["id"], "title": w["title"], "authors": list(w["authors"]),
+                        "asset_id": "", "format": "", "coord_total": 0, "coord_version": "",
+                        "status": "unread", "rating": 0, "covered_units": 0, "annotation_count": 0,
+                        "resume_device_id": None, "resume_page": None, "resume_global_offset": None,
+                        "resume_progression_milli": None, "resume_seq": 0,
+                    })
+            self._json(200, {
+                "counts": {"unread": len(entries), "reading": 0, "finished": 0, "with_progress": 0},
+                "entries": entries,
+            })
+            return
         if path == "/api/v1/works":
             _, sess = self._session()
             if not sess:

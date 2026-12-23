@@ -428,3 +428,200 @@ Screenshots added: `evidence/real-imports-empty.png`, `real-import-uploaded.png`
 - **Scroll/keying:** screen navigation/actions reset scroll to top via `view_rev`; preserving
   per-screen scroll across nav is intentionally traded for avoiding stale-offset unreachable
   controls.
+
+---
+
+## Synced reading progress/annotations and work deletion (2026-12-23)
+
+Adds a read-only reading view to Work detail, a two-step `Delete book` action, and a
+Catalog continue-reading overview banner, all against real server endpoints through the same
+cookie + CSRF outbox bridge. Strict CSP, zero-import wasm and the wasm-only CSRF rule are
+unchanged.
+
+### Outcome
+
+- **Work detail reading view (`GET /api/v1/works/{id}/reading`):** opening a work still fetches
+  `GET /api/v1/works/{id}` first; on success the model separately queues the reading request
+  (so work metadata never depends on reading success). The Work detail screen renders a
+  **Reading progress & annotations** card:
+  - Per asset: `Asset <id> · <covered> / <total> units · <pct>%`, ranges summary
+    (e.g. `[0-302]`), frontier/furthest/max-visited/suggested-finish/coord_version metadata,
+    reading state (`status`/`rating`/`notes`, or `unread · rating — · notes: —` when no
+    state exists), and latest position by highest `seq` (`page 2 · offset 302 · progression
+    428/1000 · reason page_turn · device <id> · seq 1`). Multiple assets are shown separately.
+    A work with no reading state/assets shows `No reading progress or annotations yet.`
+    and zero progress gracefully.
+  - Annotations list: `kind · quote: "<quote>" · note: <note|—> · range: <start-end|none>`
+    plus optional chapter; deleted annotations are prefixed `deleted`; conflict copies are
+    labelled `Conflict copy of <annotation_id>`. No annotations shows `No annotations yet.`.
+  - Reading request failures (including malformed payloads/404/500) are isolated in
+    `work_reading_error` and shown inside the card without clearing the loaded work detail;
+    401 clears the session as elsewhere.
+- **Delete book (`DELETE /api/v1/works/{id}`):** Work detail shows `Delete book`. First click
+  arms an in-page confirmation state (`Delete this book...`, `Confirm delete`,
+  `Cancel delete`) with no browser `confirm()`; `Cancel delete` clears it; `Confirm delete`
+  sends `DELETE /api/v1/works/{id}` with the session cookie and `X-CSRF-Token` (empty body).
+  On 204/200 the model clears the work/reading/delete state, returns to Catalog, shows
+  `Book deleted`, and refreshes both `GET /api/v1/works?q=` and
+  `GET /api/v1/reading/overview`. Errors stay on Work detail with a problem message and
+  allow retry; 401 clears the session.
+- **Reading overview / Continue reading (`GET /api/v1/reading/overview`):** Catalog load,
+  Refresh and navigation fetch the overview in parallel with the catalog works request.
+  With progress/position, the banner renders a clickable
+  `Continue reading: The Quiet River · 43%` button plus counts
+  `1 reading · 0 finished · 0 unread`; with no candidate it shows the counts line only.
+  Clicking the button calls `continue_work(id)`, which opens Work detail only if that work
+  is present in the currently loaded catalog list (otherwise no-op). Overview errors load
+  into an isolated error line and never break the catalog/empty state. Empty entries render
+  `0 reading · 0 finished · 0 unread`.
+- **Pure model parsing/display helpers:** added parsers for reading assets/positions/states/
+  annotations and overview counts/entries (server `range` objects `{start,end}` and legacy
+  `[start,end]` pairs both accepted; nullable fields handled; unknown fields ignored), plus
+  VM-testable text helpers `progress_percent`, `progress_text`, `ranges_summary`,
+  `reading_state_text`, `latest_position`, `position_text`, `annotation_line`,
+  `overview_counts_text`, `overview_continue_candidate`, `overview_banner`.
+- **Host/UI:** `web.blood` adds the reading/delete catalog UI and handlers only; no new inline
+  style/script, no CSP change, `host.js`/`window.js`/other stock files unchanged. Network
+  requests use the existing `pumpApi`/outbox bridge (DELETE works with no special host branch).
+- **Stub:** `scripts/stub_server.py` gained authenticated
+  `GET /api/v1/reading/overview` (unread entries for stub works) so the legacy stub smoke
+  still exercises Catalog cleanly; reading/delete flows are verified against the real server.
+
+### Files changed
+
+- `src/model.blood` — `Await.WorkReading/DeleteWork/Overview`; reading/overview structs,
+  JSON helpers (`field_bool`, `field_opt_u64`, `field_opt_str`), parsers, paths
+  (`work_reading_path`, `reading_overview_path`), display helpers; model state for
+  reading/delete/overview/catalog notice; transitions `request_work_reading`, `arm_delete`,
+  `cancel_delete`, `confirm_delete`, `continue_work`, `refresh_overview`, handlers
+  `on_work_reading`, `on_delete_work`, `on_overview`; work-detail/refresh/catalog/login/
+  clear-session integration.
+- `src/model_tests.blood` — existing work-detail VM test extended to consume the separate
+  reading request; 4 new VM tests (25 total): reading response parsing + display strings
+  (object/list ranges, null fields, deleted/conflict annotations), work-detail reading fetch
+  and isolated reading errors, overview parsing/banner/continue-work selection/errors and
+  Catalog load order, delete confirm/cancel/DELETE-with-CSRF/204 refresh/error/401 reset.
+- `src/web.blood` — Catalog overview banner/counts/catalog notice; Work detail reading card
+  and two-step delete controls; new messages `DeleteBook`, `ConfirmDelete`, `CancelDelete`,
+  `ContinueWork(str)`.
+- `scripts/stub_server.py` — overview endpoint only.
+- `scripts/web_real_smoke.py` — real pairing/sync push seeding + browser assertions for
+  reading progress/annotations/overview + two-step delete flow with fetch-status log and
+  SQLite checks.
+- `web/surface.wasm` — rebuilt zero-import artifact.
+- `evidence/` — updated `web-real-smoke.txt`, `web-smoke.txt` and screenshots
+  `real-work-detail-progress.png`, `real-overview-continue.png`,
+  `real-work-delete-confirm.png`, `real-work-deleted.png` (plus regenerated prior shots).
+
+### Commands and outputs
+
+Run from `sanguine/packages/web` with `PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH`:
+
+```sh
+blood check src
+# ok: check
+
+blood test src/model_tests.blood --engine vm
+# ok listed=0 picked=25 executed=25 passed=25 failed=0 skipped=0 refused=0
+
+blood build sanguine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm
+# ok: built sanguine_web.web -> web/surface.wasm
+# web/surface.wasm = 1,106,097 bytes; parsed sections [1,3,4,5,6,7,9,10,11]; imports = 0
+
+python3 scripts/web_smoke.py
+# ... WEB SMOKE OK (unchanged stub flow; overview now returns 0 reading · 0 finished · N unread)
+# evidence/web-smoke.txt
+
+python3 scripts/web_real_smoke.py
+# ... WEB REAL SMOKE OK
+# evidence/web-real-smoke.txt; evidence/real-*.png
+```
+
+`web_real_smoke.py` against `/tmp/opencode/sanguine-server` (fresh temp DB, Firefox 161
+headless/Marionette) extends the prior flows with:
+
+1. After approving `mini.epub` as new work **The Quiet River** (work_id/asset_id from the
+   approval notice), Python logs in over HTTP, creates a pairing code
+   (`POST /api/v1/devices/pairing-codes` with cookie + CSRF), pairs a device
+   (`POST /api/v1/auth/pair`), gets `log_epoch` from `GET /api/v1/sync/status` with Bearer,
+   and pushes 4 ops via `POST /api/v1/sync/ops`: `position.update` (epub_flow, page 2,
+   global_offset 302, progression_milli 428, reason page_turn), `read.evidence`
+   (`[[0,302]]`, source page_view), `annotation.create` (highlight, range `[0,50]`, quote
+   `The river ran quietly`, note `Opening line`, chapter `Chapter One`), and
+   `reading_state.patch` (status `reading`, rating 4, notes `Bookmark at page 2`). All 4
+   accepted; direct `GET /works/{id}/reading` verifies asset coord_total 704, covered_units
+   302, ranges/position/state/annotation; `GET /reading/overview` verifies entry Quiet River
+   302/704, reading, annotation_count 1, resume page 2/progression 428.
+2. Browser Catalog refresh: waits for title+authors, overview button
+   `Continue reading: The Quiet River · 43%` and `1 reading · 0 finished`; screenshot
+   `real-overview-continue.png`; clicks the continue-reading button.
+3. Work detail: waits for asset 704 units/epub_text_v1, 3076 bytes/mini.epub, and reading
+   text `302 / 704 units · 43%`, `[0-302]`, `Status: reading · rating 4 · notes: Bookmark
+   at page 2`, `page 2`, `offset 302`, `progression 428/1000`, annotation
+   `highlight · quote: "The river ran quietly" · note: Opening line · range: 0-50`;
+   screenshots `real-work-detail.png` and `real-work-detail-progress.png`; returns to
+   Catalog and confirms overview persists.
+4. Later, after the existing duplicate/second/third import flows, opens Piranesi Work detail
+   and checks two-step delete: `Delete book` -> confirm state (no DELETE sent), screenshot
+   `real-work-delete-confirm.png`, `Cancel delete` -> back to single button, re-arm,
+   `Confirm delete`. Browser fetch log records exactly one DELETE
+   `/api/v1/works/<piranesi_id>` with status **204** and X-CSRF-Token, followed by GET
+   `/works?q=` 200 and GET `/reading/overview` 200. Catalog shows `Book deleted`, Piranesi
+   gone, Quiet River/Left Hand present, screenshot `real-work-deleted.png`; clicking
+   Refresh keeps Piranesi gone.
+5. SQLite: active works = `['The Left Hand of Darkness', 'The Quiet River']`; all works still
+   contain Piranesi with `deleted_at` set and revision 2; `catalog_log` has
+   `('work', piranesi_id, 'delete', 2)`; Quiet River still has its two ready assets
+   (`mini.epub` 704 units, `second.epub` 96 units), authors unchanged; staged import states
+   `['approved', 'duplicate', 'approved', 'rejected']`; main Quiet River flow intact.
+
+### Artifact sizes and hashes (updated)
+
+| Artifact | Bytes | SHA-256 |
+|---|---:|---|
+| `web/surface.wasm` | 1,106,097 | `d8970c4200b4dbe2ff73a667edef2ff553bf76c2eb7c3d0aaa96b8d23f6f7b56` |
+| `web/index.html` | 1,241 | `f92b9fc16d0190b8e5476ca98718a8bf80cf4263321cd11e2823d89cf80c9128` |
+| `web/host.js` | 59,728 | `b3e9949905f4ece7f8ab758aa3279ebbf643223adc107dd2b24628ac78b282e5` |
+| `web/window.js` | 14,874 | `c12c4f347e3a9b65adf6732daf1067b9027bf0571650c847f2ac710e7c754bcc` |
+| `web/admin.css` | 2,942 | `3833f1e023f0bd9858ed732b1311a8f07c75cb81ce6c9c1070af8a0c28d7f014` |
+| `web/render.js` | 42,721 | `49a528fb335730ca6138e5d201559971ad2c207d2b3d0b02bfd3fbfe9c772f6e` |
+| `web/abi.js` | 4,138 | `ff47e49d6c031cc4cb4e78885b7e9fc6a2dcb57ceb7acba3bfd9a8fffb0c5517` |
+| `web/editor.js` | 7,425 | `4d91aab651ea47ae55c2888cb21154d05db535785e6ea256674937c2bc4b0cd3` |
+| `web/trap.js` | 1,241 | `b15b8615350ac233ab4683d7dc1cffe09e19bb938b9bd2dbac726eed774de260` |
+| `web/ui.wgsl` | 34,210 | `ca6fe22d75da5661a29075faae152e68fc44f506eb202bf587656900af1635c7` |
+| Web bundle total | 1,274,617 | — |
+
+`host.js`, `window.js`, `admin.css`, `index.html`, `render.js`, `abi.js`, `editor.js`,
+`trap.js`, `ui.wgsl` are unchanged in this step; only `surface.wasm` plus Blood/Python
+sources and evidence changed.
+
+### Limitations / gaps
+
+- **Reading view is read-only:** the admin lists reading state/progress/positions and
+  annotations, but there is no web reader, no highlight/note creation/editing/deletion UI
+  and no web-originated sync ops; the real smoke seeds reading state from a Python-paired
+  device using the sync API. Annotations show kind/quote/note/range/chapter/deleted/conflict
+  label as text only (no jump-to-passage, filter, sort, pagination or conflict-resolution UI);
+  multiple device positions are summarised by the highest `seq`, not listed per device.
+  Reading states are shown per matching asset; orphan states are not specially surfaced.
+- **Delete has no undo/restore:** `Delete book` soft-deletes on the server (work/editions/
+  copies/assets + catalog delete event, per server behaviour) and returns to Catalog with a
+  notice; there is no trash view, restore UI, undo toast, or hard-delete; deleting a work
+  with active assets is server-side covered but the real smoke exercises deleting the
+  asset-less second work `Piranesi` while leaving Quiet River assets intact. Pending outbox
+  capacity remains 2 requests; errors keep Work detail open for retry.
+- **Overview/Continue reading scope:** one compact server overview per work (latest ready
+  asset chosen by the server); banner shows the first candidate by `resume_seq`, then
+  covered progress, then `reading` status; clicking only opens a work present in the
+  currently loaded catalog list (does not clear an active search or fetch a missing work).
+  Counts reflect the overview response; loading/error states are isolated lines.
+- **Stub coverage:** `scripts/stub_server.py` now also serves `GET /api/v1/reading/overview`
+  but not `/works/{id}/reading` or `DELETE /works/{id}`; reading/delete flows are verified
+  against the real server via `scripts/web_real_smoke.py`. Running the bundle against the
+  standalone stub shows the Catalog overview only; opening details/delete there would hit
+  stub 404s.
+- **Renderer/a11y/network:** headless Firefox Canvas 2D only; WebGPU/headed platforms not
+  exercised; static text remains mirrored to hidden `#screen-text` for observability, not a
+  full screen-reader audit; screenshots show Canvas 2D. Real smoke still needs external
+  OpenLibrary egress for the metadata lookup step; CSP remains strict with external
+  `admin.css`/`host.js` and zero wasm imports.
