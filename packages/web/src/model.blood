@@ -13,6 +13,7 @@ pub enum Screen {
     WorkDetail
     Devices
     Jobs
+    Options
 }
 
 @derive(Copy, Eq)
@@ -60,6 +61,9 @@ pub enum Await {
     AcqCreate
     AcqCancel
     AcqRetry
+    AcqSelect
+    OptionsGet
+    OptionsSave
 }
 
 pub struct Work {
@@ -415,6 +419,15 @@ pub struct JobItem {
     pub finished_at: i64 = 0i64
 }
 
+pub struct AcqResultOption {
+    pub index: u64 = 0u64
+    pub server: str = ""
+    pub author: str = ""
+    pub title: str = ""
+    pub ext: str = ""
+    pub size: u64 = 0u64
+}
+
 pub struct AcqRequest {
     pub id: str = ""
     pub state: str = ""
@@ -428,6 +441,7 @@ pub struct AcqRequest {
     pub selected_author: str = ""
     pub selected_ext: str = ""
     pub selected_size: u64 = 0u64
+    pub results: Vec<AcqResultOption> = []
     pub filename: str = ""
     pub sha256: str = ""
     pub byte_size: u64 = 0u64
@@ -436,6 +450,22 @@ pub struct AcqRequest {
     pub error: str = ""
     pub created_at: i64 = 0i64
     pub updated_at: i64 = 0i64
+}
+
+pub struct OptionsInfo {
+    pub acquisition_enabled: bool = false
+    pub acquisition_ready: bool = false
+    pub acquisition_source: str = ""
+    pub irc_host: str = ""
+    pub irc_port: u64 = 0u64
+    pub irc_channel: str = ""
+    pub irc_bot: str = ""
+    pub irc_nick: str = ""
+    pub irc_ca_file: str = ""
+    pub irc_timeout_ms: u64 = 0u64
+    pub metadata_openlibrary: bool = true
+    pub metadata_googlebooks_configured: bool = false
+    pub metadata_fixture: bool = false
 }
 
 pub struct Model {
@@ -582,6 +612,24 @@ pub struct Model {
     pub acq_action_error: str = ""
     pub acq_notice: str = ""
     pub acq_busy_id: str = ""
+    pub options_loading: bool = false
+    pub options_loaded: bool = false
+    pub options_error: str = ""
+    pub options_notice: str = ""
+    pub options_busy: bool = false
+    pub opt_acq_enabled: bool = false
+    pub opt_acq_ready: bool = false
+    pub opt_acq_source: str = ""
+    pub opt_irc_host: str = "irc.irchighway.net"
+    pub opt_irc_port: str = "6697"
+    pub opt_irc_channel: str = "#ebooks"
+    pub opt_irc_bot: str = "search"
+    pub opt_irc_nick: str = "Redspine"
+    pub opt_irc_ca_file: str = ""
+    pub opt_irc_timeout_ms: str = "15000"
+    pub opt_meta_openlibrary: bool = true
+    pub opt_meta_googlebooks: bool = false
+    pub opt_meta_fixture: bool = false
     /// Incremented on screen navigation / content-changing actions so scroll containers remount at top.
     pub view_rev: u64 = 0u64
     /// Library browser state: page index, grid/list mode.
@@ -935,6 +983,35 @@ pub fn acquisition_request_path(id: str) -> str {
     let s = "/api/v1/acquisition/requests/"
     s.push(encode_query(id))
     s
+}
+
+pub fn acquisition_select_path(id: str) -> str {
+    let s = acquisition_request_path(id)
+    s.push("/select")
+    s
+}
+
+pub fn acquisition_select_body(index: u64) -> str {
+    let o = std.json.object()
+    o.push("index", std.json.Value.from_u64(index))
+    o.finish().encode()
+}
+
+pub fn options_path() -> str {
+    "/api/v1/options"
+}
+
+pub fn options_body(enabled: bool, host: str, port: u64, channel: str, bot: str, nick: str, ca_file: str, timeout_ms: u64) -> str {
+    let o = std.json.object()
+    o.push("acquisition_enabled", std.json.Value.Bool { value: enabled })
+    o.push("irc_host", json_str(host.trim()))
+    o.push("irc_port", std.json.Value.from_u64(port))
+    o.push("irc_channel", json_str(channel.trim()))
+    o.push("irc_bot", json_str(bot.trim()))
+    o.push("irc_nick", json_str(nick.trim()))
+    o.push("irc_ca_file", json_str(ca_file.trim()))
+    o.push("irc_timeout_ms", std.json.Value.from_u64(timeout_ms))
+    o.finish().encode()
 }
 
 pub fn acquisition_body(query: str, author: str) -> str {
@@ -1538,6 +1615,52 @@ pub fn parse_jobs(body: str) -> Option<Vec<JobItem>> {
     .Some(out)
 }
 
+pub fn parse_acq_results(raw: std.json.Value) -> Vec<AcqResultOption> {
+    let out: Vec<AcqResultOption> = []
+    if raw is .Object {
+        if raw.get_view("results") is .Some(rv) {
+            if rv is .List {
+                let n = rv.len()
+                for i in 0..n {
+                    let item = rv.at(i) ?? std.json.Value.Null
+                    let title = field_str(item, "title")
+                    if title.len() == 0 { continue }
+                    out.push(AcqResultOption {
+                        index: field_u64(item, "index"),
+                        server: field_str(item, "server"),
+                        author: field_str(item, "author"),
+                        title: title,
+                        ext: field_str(item, "ext"),
+                        size: field_u64(item, "size"),
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_options(body: str) -> Option<OptionsInfo> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    if !(v is .Object) { return .None }
+    if v.get_view("acquisition_enabled") is .None { return .None }
+    .Some(OptionsInfo {
+        acquisition_enabled: field_bool(v, "acquisition_enabled"),
+        acquisition_ready: field_bool(v, "acquisition_ready"),
+        acquisition_source: field_str(v, "acquisition_source"),
+        irc_host: field_str(v, "irc_host"),
+        irc_port: field_u64(v, "irc_port"),
+        irc_channel: field_str(v, "irc_channel"),
+        irc_bot: field_str(v, "irc_bot"),
+        irc_nick: field_str(v, "irc_nick"),
+        irc_ca_file: field_str(v, "irc_ca_file"),
+        irc_timeout_ms: field_u64(v, "irc_timeout_ms"),
+        metadata_openlibrary: field_bool(v, "metadata_openlibrary"),
+        metadata_googlebooks_configured: field_bool(v, "metadata_googlebooks_configured"),
+        metadata_fixture: field_bool(v, "metadata_fixture"),
+    })
+}
+
 pub fn parse_acq_request(raw: std.json.Value) -> Option<AcqRequest> {
     if !(raw is .Object) { return .None }
     let id = field_str(raw, "id")
@@ -1555,6 +1678,7 @@ pub fn parse_acq_request(raw: std.json.Value) -> Option<AcqRequest> {
         selected_author: field_str(raw, "selected_author"),
         selected_ext: field_str(raw, "selected_ext"),
         selected_size: field_u64(raw, "selected_size"),
+        results: parse_acq_results(raw),
         filename: field_str(raw, "filename"),
         sha256: field_str(raw, "sha256"),
         byte_size: field_u64(raw, "byte_size"),
@@ -2385,6 +2509,88 @@ pub fn Model.retry_acquisition(mut m: Model, id: str) {
     }
 }
 
+pub fn Model.select_acquisition(mut m: Model, id: str, index: u64) {
+    if id.len() == 0 || m.acq_busy_id.len() > 0 { return }
+    m.acq_busy_id = id.clone()
+    m.acq_action_error = ""
+    m.acq_notice = ""
+    let path = acquisition_select_path(id)
+    let body = acquisition_select_body(index)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .AcqSelect)
+    if req_id == 0u64 {
+        m.acq_busy_id = ""
+        m.acq_action_error = "A request is already in progress".clone()
+    }
+}
+
+pub fn Model.enter_options(mut m: Model) {
+    m.screen = .Options
+    m.view_rev = m.view_rev + 1u64
+    m.options_error = ""
+    m.options_notice = ""
+    m.load_options()
+}
+
+pub fn Model.load_options(mut m: Model) {
+    if m.options_loading { return }
+    m.options_loading = true
+    m.options_error = ""
+    let req_id = m.outbox.enqueue("GET", options_path(), "", "", .OptionsGet)
+    if req_id == 0u64 {
+        m.options_loading = false
+        m.options_error = "A request is already in progress".clone()
+    }
+}
+
+fn options_u64(raw: str, fallback: u64) -> u64 {
+    let t = raw.trim().clone()
+    if t.len() == 0 { return fallback }
+    try { std.num.parse_u64(t)? } catch { _ => fallback }
+}
+
+pub fn Model.save_options(mut m: Model) {
+    if m.options_busy { return }
+    let host = m.opt_irc_host.trim().clone()
+    let channel = m.opt_irc_channel.trim().clone()
+    let bot = m.opt_irc_bot.trim().clone()
+    let nick = m.opt_irc_nick.trim().clone()
+    if host.len() == 0 {
+        m.options_error = "IRC server host is required".clone()
+        return
+    }
+    if !channel.starts_with("#") || channel.len() < 2 {
+        m.options_error = "IRC channel must start with #".clone()
+        return
+    }
+    if bot.len() == 0 || nick.len() == 0 {
+        m.options_error = "Search bot and client nick are required".clone()
+        return
+    }
+    let port_raw = m.opt_irc_port.trim().clone()
+    let port_opt: Option<u64> = try { Option.Some(std.num.parse_u64(port_raw)?) } catch { _ => Option.None }
+    let port: u64 = match port_opt { .Some(v) => v, .None => { m.options_error = "IRC port must be a number between 1 and 65535".clone(); return } }
+    if port == 0u64 || port > 65535u64 {
+        m.options_error = "IRC port must be a number between 1 and 65535".clone()
+        return
+    }
+    let timeout_raw = m.opt_irc_timeout_ms.trim().clone()
+    let timeout_opt: Option<u64> = try { Option.Some(std.num.parse_u64(timeout_raw)?) } catch { _ => Option.None }
+    let timeout: u64 = match timeout_opt { .Some(v) => v, .None => { m.options_error = "Timeout must be between 1000 and 120000 ms".clone(); return } }
+    if timeout < 1000u64 || timeout > 120000u64 {
+        m.options_error = "Timeout must be between 1000 and 120000 ms".clone()
+        return
+    }
+    m.options_busy = true
+    m.options_error = ""
+    m.options_notice = ""
+    let body = options_body(m.opt_acq_enabled, host, port, channel, bot, nick, m.opt_irc_ca_file.clone(), timeout)
+    let req_id = m.outbox.enqueue("PUT", options_path(), body, m.csrf, .OptionsSave)
+    if req_id == 0u64 {
+        m.options_busy = false
+        m.options_error = "A request is already in progress".clone()
+    }
+}
+
 pub fn Model.refresh_jobs(mut m: Model) {
     if m.jobs_loading { return }
     m.jobs_loading = true
@@ -2898,6 +3104,9 @@ pub fn Model.use_candidate(mut m: Model, ix: u64) {
     let c = m.lookup_candidates[ix].clone()
     m.new_title = c.title.clone()
     m.new_authors = join_authors(c.authors)
+    if c.subtitle.len() > 0u64 {
+        m.new_subtitle = c.subtitle.clone()
+    }
     m.add_error = ""
     let notice = "Filled title and authors from "
     if c.source.len() > 0 {
@@ -3205,6 +3414,24 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.acq_action_error = ""
     m.acq_notice = ""
     m.acq_busy_id = ""
+    m.options_loading = false
+    m.options_loaded = false
+    m.options_error = ""
+    m.options_notice = ""
+    m.options_busy = false
+    m.opt_acq_enabled = false
+    m.opt_acq_ready = false
+    m.opt_acq_source = ""
+    m.opt_irc_host = "irc.irchighway.net"
+    m.opt_irc_port = "6697"
+    m.opt_irc_channel = "#ebooks"
+    m.opt_irc_bot = "search"
+    m.opt_irc_nick = "Redspine"
+    m.opt_irc_ca_file = ""
+    m.opt_irc_timeout_ms = "15000"
+    m.opt_meta_openlibrary = true
+    m.opt_meta_googlebooks = false
+    m.opt_meta_fixture = false
 }
 
 pub fn Model.on_response(mut m: Model, status: u32, body: str) {
@@ -3254,6 +3481,9 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .AcqCreate => m.on_acq_create(status, body)
         .AcqCancel => m.on_acq_action(status, body, "Acquisition canceled")
         .AcqRetry => m.on_acq_action(status, body, "Acquisition queued for retry")
+        .AcqSelect => m.on_acq_action(status, body, "Downloading selected result")
+        .OptionsGet => m.on_options_get(status, body)
+        .OptionsSave => m.on_options_save(status, body)
         .None => {}
     }
 }
@@ -4122,6 +4352,71 @@ priv fn Model.on_acq_action(mut m: Model, status: u32, body: str, ok_notice: str
         return
     }
     m.acq_action_error = problem_message(status, body, "Acquisition action failed")
+}
+
+fn model_apply_options(mut m: Model, info: OptionsInfo) {
+    m.opt_acq_enabled = info.acquisition_enabled
+    m.opt_acq_ready = info.acquisition_ready
+    m.opt_acq_source = info.acquisition_source.clone()
+    m.opt_irc_host = info.irc_host.clone()
+    m.opt_irc_port = ""
+    let port = info.irc_port
+    if port == 0u64 { m.opt_irc_port = "6697".clone() } else { m.opt_irc_port.push_u64(port) }
+    m.opt_irc_channel = info.irc_channel.clone()
+    m.opt_irc_bot = info.irc_bot.clone()
+    m.opt_irc_nick = info.irc_nick.clone()
+    m.opt_irc_ca_file = info.irc_ca_file.clone()
+    m.opt_irc_timeout_ms = ""
+    let timeout = info.irc_timeout_ms
+    if timeout == 0u64 { m.opt_irc_timeout_ms = "15000".clone() } else { m.opt_irc_timeout_ms.push_u64(timeout) }
+    m.opt_meta_openlibrary = info.metadata_openlibrary
+    m.opt_meta_googlebooks = info.metadata_googlebooks_configured
+    m.opt_meta_fixture = info.metadata_fixture
+}
+
+priv fn Model.on_options_get(mut m: Model, status: u32, body: str) {
+    m.options_loading = false
+    if status == 200u32 {
+        match parse_options(body) {
+            .Some(info) => {
+                model_apply_options(mut m, info)
+                m.options_loaded = true
+                m.options_error = ""
+            }
+            .None => {
+                m.options_error = "Unexpected options response from server".clone()
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.options_error = problem_message(status, body, "Could not load options")
+}
+
+priv fn Model.on_options_save(mut m: Model, status: u32, body: str) {
+    m.options_busy = false
+    if status == 200u32 {
+        match parse_options(body) {
+            .Some(info) => {
+                model_apply_options(mut m, info)
+                m.options_loaded = true
+                m.options_error = ""
+                m.options_notice = "Options saved".clone()
+            }
+            .None => {
+                m.options_error = "Unexpected options response from server".clone()
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.options_error = problem_message(status, body, "Could not save options")
 }
 
 priv fn Model.on_jobs(mut m: Model, status: u32, body: str) {

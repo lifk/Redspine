@@ -1,0 +1,249 @@
+/// Server options persisted in app_setting: acquisition configuration and metadata status.
+namespace redspine_server
+
+@derive(sql.Row)
+struct AppSettingRow {
+    value: str,
+}
+
+@derive(std.Json)
+pub struct SettingsView {
+    pub acquisition_enabled: bool,
+    pub acquisition_ready: bool,
+    pub acquisition_source: str,
+    pub irc_host: str,
+    pub irc_port: u64,
+    pub irc_channel: str,
+    pub irc_bot: str,
+    pub irc_nick: str,
+    pub irc_ca_file: str,
+    pub irc_timeout_ms: u64,
+    pub metadata_openlibrary: bool,
+    pub metadata_googlebooks_configured: bool,
+    pub metadata_fixture: bool,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SettingsUpdateRequest {
+    acquisition_enabled: bool,
+    irc_host: str,
+    irc_port: u64,
+    irc_channel: str,
+    irc_bot: str,
+    irc_nick: str,
+    irc_ca_file: str,
+    irc_timeout_ms: u64,
+}
+
+fn setting_get(key: str) -> Option<str> needs { sql.Db } {
+    let q: str = "SELECT value AS value FROM app_setting WHERE key = ? LIMIT 1"
+    let row: Option<AppSettingRow> = try {
+        sql.query_opt<AppSettingRow>(q, [sql.text(key)])?
+    } catch { _ => Option.None }
+    match row {
+        .Some(r) => Option.Some(r.value),
+        .None => Option.None,
+    }
+}
+
+fn setting_put(key: str, value: str, now: i64) -> bool needs { sql.Db } {
+    try {
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO app_setting (key, value, updated_at) VALUES (?, ?, ?)",
+            [sql.text(key), sql.text(value), sql.int(now)],
+        )?
+        true
+    } catch { _ => false }
+}
+
+fn setting_env(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() > 0u64 { Option.Some(t) } else { Option.None }
+        }
+        .None => Option.None,
+    }
+}
+
+fn setting_env_flag(name: str) -> bool needs { std.sys.Env } {
+    match setting_env(name) {
+        .Some(v) => v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"),
+        .None => false,
+    }
+}
+
+fn setting_text(db_key: str, env_name: str, fallback: str) -> str needs { sql.Db, std.sys.Env } {
+    match setting_get(db_key) {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() > 0u64 { t } else {
+                match setting_env(env_name) {
+                    .Some(e) => e,
+                    .None => fallback.clone(),
+                }
+            }
+        }
+        .None => match setting_env(env_name) {
+            .Some(e) => e,
+            .None => fallback.clone(),
+        },
+    }
+}
+
+fn setting_u64(db_key: str, env_name: str, fallback: u64) -> u64 needs { sql.Db, std.sys.Env } {
+    let raw: str = setting_text(db_key, env_name, "".clone())
+    if raw.len() == 0u64 { return fallback }
+    try { std.num.parse_u64(raw.trim())? } catch { _ => fallback }
+}
+
+fn setting_u64_text(n: u64) -> str {
+    let out = ""
+    out.push_u64(n)
+    out
+}
+
+fn setting_host_ok(host: str) -> bool {
+    let t: str = host.trim().clone()
+    if t.len() == 0u64 || t.len() > 253u64 { return false }
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b: u8 = t.byte(i)
+        let ok_char: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 46u8 || b == 45u8 || b == 95u8 || b == 58u8
+        if !ok_char { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn setting_token_ok(value: str, max_len: u64) -> bool {
+    let t: str = value.trim().clone()
+    if t.len() == 0u64 || t.len() > max_len { return false }
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b: u8 = t.byte(i)
+        if b < 33u8 || b == 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Resolve effective options: database values saved from the Web Options page take
+/// precedence, falling back to environment variables and then safe defaults.
+pub fn settings_effective() -> SettingsView needs { sql.Db, std.sys.Env } {
+    let enabled_setting: Option<str> = setting_get("irc_enabled")
+    let env_host: Option<str> = setting_env("REDSPINE_IRC_HOST")
+    let enabled: bool = match enabled_setting {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+        }
+        .None => env_host is .Some(_),
+    }
+    let source: str = match enabled_setting {
+        .Some(_) => if enabled { "options".clone() } else { "disabled".clone() },
+        .None => if enabled { "environment".clone() } else { "disabled".clone() },
+    }
+    let host: str = setting_text("irc_host".clone(), "REDSPINE_IRC_HOST".clone(), "irc.irchighway.net".clone())
+    let port: u64 = setting_u64("irc_port".clone(), "REDSPINE_IRC_PORT".clone(), 6697u64)
+    let channel: str = setting_text("irc_channel".clone(), "REDSPINE_IRC_CHANNEL".clone(), "#ebooks".clone())
+    let bot: str = setting_text("irc_bot".clone(), "REDSPINE_IRC_BOT".clone(), "search".clone())
+    let nick: str = setting_text("irc_nick".clone(), "REDSPINE_IRC_NICK".clone(), "Redspine".clone())
+    let ca_file: str = match setting_get("irc_ca_file") {
+        .Some(v) => v.trim().clone(),
+        .None => match setting_env("REDSPINE_IRC_CA_FILE") {
+            .Some(v) => v,
+            .None => "".clone(),
+        },
+    }
+    let timeout_ms: u64 = setting_u64("irc_timeout_ms".clone(), "REDSPINE_IRC_TIMEOUT_MS".clone(), 15_000u64)
+    let ready: bool = enabled && setting_host_ok(host.clone()) && port > 0u64 && port <= 65_535u64 && channel.starts_with("#")
+    let googlebooks: bool = setting_env("GOOGLE_BOOKS_API_KEY") is .Some(_) || setting_env("REDSPINE_GOOGLEBOOKS_KEY") is .Some(_)
+    let fixture: bool = setting_env_flag("REDSPINE_METADATA_FIXTURE".clone()) || setting_env_flag("REDSPINE_GOOGLEBOOKS_FIXTURE".clone())
+    SettingsView {
+        acquisition_enabled: enabled,
+        acquisition_ready: ready,
+        acquisition_source: source,
+        irc_host: host,
+        irc_port: port,
+        irc_channel: channel,
+        irc_bot: bot,
+        irc_nick: nick,
+        irc_ca_file: ca_file,
+        irc_timeout_ms: timeout_ms,
+        metadata_openlibrary: true,
+        metadata_googlebooks_configured: googlebooks,
+        metadata_fixture: fixture,
+    }
+}
+
+/// GET /api/v1/options — effective server options for the Web Options screen.
+pub fn handle_options_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Env, std.sys.Clock } {
+    match authenticate_any(req) {
+        .None => return error_401(),
+        _ => (),
+    }
+    http.Response.json(200u16, settings_effective())
+}
+
+/// PUT /api/v1/options — save acquisition options into app_setting.
+pub fn handle_options_put(req: http.Request) -> http.Response needs { sql.Db, std.sys.Env, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let _ = user
+    let text: str = match read_json_limited(req, 8_192u64) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 8 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: SettingsUpdateRequest = try {
+        std.json.decode<SettingsUpdateRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown options field"),
+    }
+    let host: str = input.irc_host.trim().clone()
+    let channel: str = input.irc_channel.trim().clone()
+    let bot: str = input.irc_bot.trim().clone()
+    let nick: str = input.irc_nick.trim().clone()
+    let ca_file: str = input.irc_ca_file.trim().clone()
+    if !setting_host_ok(host.clone()) {
+        return error_422("IRC server host must be a hostname or IP address")
+    }
+    if input.irc_port == 0u64 || input.irc_port > 65_535u64 {
+        return error_422("IRC port must be between 1 and 65535")
+    }
+    if channel.len() < 2u64 || channel.len() > 100u64 || !channel.starts_with("#") || !setting_token_ok(channel.clone(), 100u64) {
+        return error_422("IRC channel must start with # and contain no spaces")
+    }
+    if !setting_token_ok(bot.clone(), 64u64) {
+        return error_422("search bot must be 1..64 characters without spaces")
+    }
+    if !setting_token_ok(nick.clone(), 32u64) {
+        return error_422("client nick must be 1..32 characters without spaces")
+    }
+    if ca_file.len() > 0u64 {
+        if ca_file.len() > 1024u64 || !setting_token_ok(ca_file.clone(), 1024u64) {
+            return error_422("CA file path is invalid")
+        }
+    }
+    if input.irc_timeout_ms < 1_000u64 || input.irc_timeout_ms > 120_000u64 {
+        return error_422("IRC timeout must be 1000..120000 milliseconds")
+    }
+    let now: i64 = now_ms()
+    let ok: bool = true
+    if !setting_put("irc_enabled".clone(), if input.acquisition_enabled { "1".clone() } else { "0".clone() }, now) { ok = false }
+    if !setting_put("irc_host".clone(), host, now) { ok = false }
+    if !setting_put("irc_port".clone(), setting_u64_text(input.irc_port), now) { ok = false }
+    if !setting_put("irc_channel".clone(), channel, now) { ok = false }
+    if !setting_put("irc_bot".clone(), bot, now) { ok = false }
+    if !setting_put("irc_nick".clone(), nick, now) { ok = false }
+    if !setting_put("irc_ca_file".clone(), ca_file, now) { ok = false }
+    if !setting_put("irc_timeout_ms".clone(), setting_u64_text(input.irc_timeout_ms), now) { ok = false }
+    if !ok { return error_500() }
+    http.Response.json(200u16, settings_effective())
+}

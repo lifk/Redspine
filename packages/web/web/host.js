@@ -195,7 +195,7 @@ export function createAnnouncer(politeEl, assertiveEl) {
   return { announce, destroy }
 }
 
-const AUTHENTICATED_SCREENS = new Set(['home', 'catalog', 'work', 'imports', 'jobs', 'devices', 'shell'])
+const AUTHENTICATED_SCREENS = new Set(['home', 'catalog', 'work', 'imports', 'jobs', 'devices', 'options', 'shell'])
 const SHELL_SCREEN_META = {
   home: { label: 'Home', nav: 'Home' },
   catalog: { label: 'Library', nav: 'Library' },
@@ -203,6 +203,7 @@ const SHELL_SCREEN_META = {
   imports: { label: 'Add books', nav: 'Imports' },
   jobs: { label: 'Activity', nav: 'Activity' },
   devices: { label: 'Devices', nav: 'Devices' },
+  options: { label: 'Options', nav: 'Options' },
   setup: { label: 'Set up', nav: '' },
   login: { label: 'Sign in', nav: '' },
   boot: { label: 'Loading', nav: '' },
@@ -218,6 +219,7 @@ const NAV_LABELS = {
   imports: 'Imports',
   jobs: 'Jobs',
   devices: 'Devices',
+  options: 'Options',
 }
 
 function navLabelForValue(value) {
@@ -252,6 +254,7 @@ export function deriveShellState(frame) {
     else if (key === 'imports') screen = 'imports'
     else if (key === 'jobs') screen = 'jobs'
     else if (key === 'devices') screen = 'devices'
+    else if (key === 'options') screen = 'options'
     else screen = 'shell'
   } else {
     const allText = runs.map(r => (typeof r?.text === 'string' ? r.text : '')).join(' ').replace(/\s+/g, ' ')
@@ -261,10 +264,12 @@ export function deriveShellState(frame) {
     else if (names.has('Search catalog')) screen = 'catalog'
     else if (names.has('Run queued jobs') || names.has('Refresh jobs')) screen = 'jobs'
     else if (names.has('Create pairing code')) screen = 'devices'
+    else if (names.has('Save options') || names.has('Enable IRC acquisition') || names.has('Disable IRC acquisition')) screen = 'options'
     else if (names.has('Upload file') || names.has('Request book')) screen = 'imports'
     else if (names.has('Resume reading') || names.has('Add a book')) screen = 'home'
     else if (allText.includes('Upload files, request a title')) screen = 'imports'
     else if (allText.includes('Pair your reader and keep reading in sync')) screen = 'devices'
+    else if (allText.includes('Book requests and metadata providers')) screen = 'options'
     else if (allText.includes('Background jobs and library activity')) screen = 'jobs'
     else if (allText.includes('Reading progress, your copy and book details')) screen = 'work'
     else if (allText.includes('Every book on your shelves')) screen = 'catalog'

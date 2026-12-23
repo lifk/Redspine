@@ -128,6 +128,20 @@ def main():
         st, _, _, _, listed = req(a.port, "GET", "/api/v1/acquisition/requests", headers=cookie_h)
         check("acquisition list includes request", st == 200 and any(it.get("id") == rid for it in (listed or {}).get("items", [])), str(listed)[:220])
 
+        selectable = None
+        for _ in range(200):
+            st, _, _, _, cur = req(a.port, "GET", f"/api/v1/acquisition/requests/{rid}", headers=cookie_h)
+            if cur and cur.get("state") in ("awaiting_selection", "import_queued", "failed", "canceled"):
+                selectable = cur; break
+            time.sleep(0.1)
+        check("acquisition search reaches awaiting_selection", selectable is not None and selectable.get("state") == "awaiting_selection" and len(selectable.get("results", [])) == 2, str(selectable)[:500])
+        check("acquisition exposes parsed result picker rows", selectable is not None and selectable["results"][0].get("title") == "The Quiet River" and selectable["results"][0].get("author") == "Test Author" and selectable["results"][0].get("ext") == "epub" and selectable["results"][1].get("title") == "Another Book", str((selectable or {}).get("results"))[:500])
+        st, _, _, text, _ = req(a.port, "POST", f"/api/v1/acquisition/requests/{rid}/select", {"index": 9}, headers=web)
+        check("acquisition select out-of-range index -> 422", st == 422, f"status={st} {text[:160]}")
+        st, _, _, text, picked = req(a.port, "POST", f"/api/v1/acquisition/requests/{rid}/select", {"index": 0}, headers=web)
+        check("acquisition select queues download job", st == 200 and picked.get("state") == "queued" and picked.get("selected_title") == "The Quiet River" and picked.get("job_id"), f"status={st} {text[:240]}")
+        st, _, _, text, again = req(a.port, "POST", f"/api/v1/acquisition/requests/{rid}/select", {"index": 0}, headers=web)
+        check("acquisition second select while downloading -> 409", st == 409, f"status={st} {text[:160]}")
         final = None
         for _ in range(200):
             st, _, _, _, cur = req(a.port, "GET", f"/api/v1/acquisition/requests/{rid}", headers=cookie_h)
@@ -167,6 +181,14 @@ def main():
         st, _, _, _, nr = req(a.port, "POST", f"/api/v1/acquisition/requests/{rid}/retry", b"", headers=web)
         check("retry completed acquisition -> 409", st == 409, f"status={st}")
 
+        st, _, _, text, opts = req(a.port, "GET", "/api/v1/options", headers=cookie_h)
+        check("options GET reports env-enabled IRC acquisition", st == 200 and opts.get("acquisition_enabled") is True and opts.get("acquisition_source") == "environment" and opts.get("irc_host") == "127.0.0.1" and opts.get("irc_port") == mock_port and opts.get("metadata_openlibrary") is True, f"status={st} {text[:260]}")
+        st, _, _, text, _ = req(a.port, "PUT", "/api/v1/options", {"acquisition_enabled": True, "irc_host": "irc.example", "irc_port": 6697, "irc_channel": "#ebooks", "irc_bot": "search", "irc_nick": "Redspine", "irc_ca_file": "", "irc_timeout_ms": 15000}, headers=cookie_h)
+        check("options PUT without CSRF -> 403", st == 403, f"status={st} {text[:160]}")
+        st, _, _, text, _ = req(a.port, "PUT", "/api/v1/options", {"acquisition_enabled": True, "irc_host": "irc.example", "irc_port": 0, "irc_channel": "#ebooks", "irc_bot": "search", "irc_nick": "Redspine", "irc_ca_file": "", "irc_timeout_ms": 15000}, headers=web)
+        check("options PUT invalid port -> 422", st == 422, f"status={st} {text[:160]}")
+        st, _, _, text, saved = req(a.port, "PUT", "/api/v1/options", {"acquisition_enabled": True, "irc_host": "irc.example", "irc_port": 6697, "irc_channel": "#ebooks", "irc_bot": "search", "irc_nick": "Redspine", "irc_ca_file": "", "irc_timeout_ms": 15000}, headers=web)
+        check("options PUT persists settings from Options page", st == 200 and saved.get("acquisition_enabled") is True and saved.get("acquisition_source") == "options" and saved.get("irc_host") == "irc.example" and saved.get("irc_port") == 6697 and saved.get("metadata_googlebooks_configured") is False, f"status={st} {text[:260]}")
         mock.wait(timeout=10)
         mock_out = (tmp / "mock.log").read_text(errors="replace")
         check("mock TLS IRC/DCC server verified protocol and DCC transfer", mock.returncode == 0 and "MOCK_OK" in mock_out, mock_out[-500:])

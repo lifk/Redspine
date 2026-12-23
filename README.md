@@ -22,6 +22,9 @@ Screenshots show the built-in preview/demo library (The Quiet River fixture plus
 | ![Home in the Redspine Web library](docs/screenshots/web-home.png) | ![Library cover grid](docs/screenshots/web-library.png) |
 | **Book detail** | **Mobile library** |
 | ![Book detail with reading progress and highlights](docs/screenshots/web-book-detail.png) | ![Mobile library layout](docs/screenshots/web-mobile-library.png) |
+| **Options** | **Mobile home** |
+|---|---|
+| ![Options for IRC book requests and metadata providers](docs/screenshots/web-options.png) | ![Mobile home dashboard](docs/screenshots/web-mobile-home.png) |
 
 ---
 
@@ -94,15 +97,16 @@ Open <http://127.0.0.1:8080/admin/>. The first visit creates the owner account a
 
 **Web admin**
 
-- Modern warm-dark Blood Web admin (inspired by Grimmory, BookOrbit and classic reading rooms): brand header, responsive sidebar/nav, home dashboard with stat cards and Continue reading, cover-forward library grid with search, work detail hero/edition/copy/reading panels, polished Imports, Jobs, Devices and sync-log views.
-- Add books manually or via Open Library + Google Books metadata lookup; edit title, subtitle and authors on the work detail page.
+- Modern near-black Blood Web library (inspired by Runefin, Grimmory and BookOrbit): ambient gradient surfaces, line icons, responsive sidebar/nav, home dashboard with Continue reading, cover-forward library grid with search, work detail hero/edition/copy/reading panels, polished Imports, Activity, Devices, sync-log and Options views.
+- Add books manually or via Open Library + Google Books metadata lookup by title, author or ISBN, with covers and field suggestions; edit title, subtitle and authors on the work detail page.
+- Options page to enable/configure IRC book requests in the browser (host, port, channel, search bot, nick, optional CA file and timeout) and inspect metadata-provider status. Settings are stored in the database, with environment variables still supported as defaults/fallback.
 - Upload EPUB/PDF files through a chunked browser upload; background analysis extracts metadata, contents, text coordinates and embedded covers.
 - Staged Imports inbox with review/edit/approve/reject, duplicate detection, and an opt-in auto-approve toggle for complete EPUBs.
 - Rich work detail: editions, copies, assets, synced reading progress and annotations, metadata provenance claims with locks/accept/re-enrich, and interactive cover management.
 - Cover pipeline: provider fetch, embedded EPUB/PDF covers, allowlisted URL replace, local PNG/JPEG/WebP upload, authenticated content-addressed serving with ETag/304, and server-generated `thumb` (180×270 max) and `large` (720×1080 max) JPEG variants used by the Web cards and work detail.
 - Physical copy tracking: add physical copies and edit ownership, condition, location, notes and borrower (`lent_to`), with automatic borrower clearing when returned.
 - Jobs screen for durable background jobs (metadata enrichment, cover fetch retries, ingest analysis, IRC acquisition) with run/cancel/retry controls.
-- IRC acquisition: request a book from the Imports screen; the background worker connects over verified TLS, runs the search, downloads the first allowed EPUB/PDF/CBZ result via DCC with sender/address/size policy, extracts it safely and stages it in Imports for review.
+- IRC acquisition: request a book from the Imports screen; the background worker connects over verified TLS, runs the search, shows matching EPUB/PDF/CBZ results in a picker, downloads your selected result via DCC with sender/address/size policy, extracts it safely and stages it in Imports for review. Enable and configure it from the Options page (off by default).
 - Devices screen to create pairing codes, revoke paired Android readers, and inspect/compact the reading sync log (archived ops + snapshot baseline; older cursors resync from a fresh snapshot).
 
 **Android reader**
@@ -142,7 +146,7 @@ For HTTPS, use a certificate trusted by Android or supply a CA file in the app. 
 | `REDSPINE_SECURE_COOKIE=1` | off | Mark session cookies Secure when behind HTTPS |
 | `REDSPINE_INGEST_AUTO_APPROVE=1` | off | Default auto-approve for complete EPUB uploads |
 | `REDSPINE_METADATA_FIXTURE=1` | off | Offline deterministic metadata/cover fixture (testing only) |
-| `REDSPINE_IRC_HOST` | unset | IRC server hostname; acquisition is disabled until set |
+| `REDSPINE_IRC_HOST` | unset | Optional IRC server hostname fallback until acquisition is saved in Options |
 | `REDSPINE_IRC_PORT` | `6697` | IRC-over-TLS port |
 | `REDSPINE_IRC_CHANNEL` | `#ebooks` | Search channel (must start with `#`) |
 | `REDSPINE_IRC_BOT` | `search` | Search bot nick |
@@ -198,7 +202,7 @@ python3 scripts/calibre_import.py \
 - **PDF reader:** fixed-page reading with outline contents, in-book text search and button/preset zoom-pan (100–400%); PDF rotation, pinch/drag gestures and PDF highlights/notes are not implemented yet.
 - **EPUB reader:** reflowable works; fixed-layout EPUB and comic archives (CBZ/CBR) are not supported.
 - **Metadata providers:** Open Library + Google Books (optional `GOOGLE_BOOKS_API_KEY`; falls back to Open Library when Google rate-limits), plus offline test fixtures. Hardcover and other providers are not built yet.
-- **Acquisition:** IRC search/DCC acquisition is implemented and stages results in Imports for manual review; it selects the first allowed result (no result picker yet), has no IRC SASL/auth options, and is tested against a local mock TLS server rather than public IRC networks.
+- **Acquisition:** IRC search/DCC acquisition is implemented and stages results in Imports for manual review; searches now return a multi-result picker for EPUB/PDF/CBZ matches before downloading the chosen item, and Options saves the server settings in the database (off by default). It still has no IRC SASL/auth options and is tested against a local mock TLS server rather than public IRC networks.
 - **Covers:** server generates thumbnail and large JPEG variants on demand; no client-side crop, additional sizes, or WebP/AVIF output yet.
 - **Android:** emulator-verified; no physical-device test suite yet, and soft-keyboard/IME polish is open.
 - **Calibre import:** read-only migration covers EPUB/PDF assets, catalog-only records for other formats, covers and core metadata; Calibre custom columns, tags/series/ratings and full identifier mapping are not migrated.

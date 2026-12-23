@@ -1520,6 +1520,71 @@ test "web acquisition requests queue, list, cancel and retry via Imports API" {
     assert model.acq_requests.len() == 0u64 && model.acq_query == "" && !model.acq_list_loaded
 }
 
+test "web acquisition result picker parses results and selects one" {
+    let parsed = redspine_web.model.parse_single_acq("{\"id\":\"a4\",\"state\":\"awaiting_selection\",\"query\":\"river\",\"results\":[{\"index\":0,\"server\":\"bookserver\",\"author\":\"Test Author\",\"title\":\"The Quiet River\",\"ext\":\"epub\",\"size\":3076},{\"index\":1,\"server\":\"other\",\"author\":\"Other\",\"title\":\"Second Book\",\"ext\":\"pdf\",\"size\":9999}]}")
+    assert parsed is .Some(_)
+    let acq = match parsed { .Some(v) => v, .None => { assert false; redspine_web.model.AcqRequest {} } }
+    assert acq.state == "awaiting_selection" && acq.results.len() == 2u64
+    assert acq.results[0u64].index == 0u64 && acq.results[0u64].title == "The Quiet River" && acq.results[0u64].ext == "epub"
+    assert acq.results[1u64].title == "Second Book" && acq.results[1u64].author == "Other"
+
+    let model = redspine_web.model.Model { screen: redspine_web.model.Screen.Imports, user_name: "luis", csrf: "csrf-acq" }
+    model.select_acquisition("a4", 1u64)
+    assert model.acq_busy_id == "a4"
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "POST" && req.path == "/api/v1/acquisition/requests/a4/select" && req.csrf == "csrf-acq" && req.kind == redspine_web.model.Await.AcqSelect
+    assert redspine_web.model.field_u64(parse_val(req.body), "index") == 1u64
+    model.on_response(200u32, "{\"id\":\"a4\",\"state\":\"queued\",\"query\":\"river\",\"selected_title\":\"Second Book\",\"selected_ext\":\"pdf\",\"job_id\":\"j4\",\"results\":[]}")
+    assert model.acq_busy_id == "" && model.acq_notice == "Downloading selected result"
+    let list_req = unwrap_req(move model.outbox.take())
+    assert list_req.method == "GET" && list_req.path == "/api/v1/acquisition/requests" && list_req.kind == redspine_web.model.Await.AcqList
+}
+
+test "web options load, validate and save IRC and metadata settings" {
+    let model = redspine_web.model.Model { screen: redspine_web.model.Screen.Options, user_name: "luis", csrf: "csrf-opt" }
+    model.load_options()
+    assert model.options_loading
+    let greq = unwrap_req(move model.outbox.take())
+    assert greq.method == "GET" && greq.path == "/api/v1/options" && greq.kind == redspine_web.model.Await.OptionsGet
+    model.on_response(200u32, "{\"acquisition_enabled\":true,\"acquisition_ready\":true,\"acquisition_source\":\"options\",\"irc_host\":\"irc.example\",\"irc_port\":6697,\"irc_channel\":\"#ebooks\",\"irc_bot\":\"search\",\"irc_nick\":\"Redspine\",\"irc_ca_file\":\"\",\"irc_timeout_ms\":15000,\"metadata_openlibrary\":true,\"metadata_googlebooks_configured\":false,\"metadata_fixture\":false}")
+    assert !model.options_loading && model.options_loaded && model.options_error == ""
+    assert model.opt_acq_enabled && model.opt_irc_host == "irc.example" && model.opt_irc_port == "6697" && model.opt_irc_channel == "#ebooks"
+    assert model.opt_meta_openlibrary && !model.opt_meta_googlebooks && !model.opt_meta_fixture
+
+    model.opt_irc_port = "not-a-port"
+    model.save_options()
+    assert model.options_error.contains("port") && !model.options_busy
+    assert model.outbox.first is .None
+
+    model.opt_irc_port = "6697"
+    model.opt_irc_timeout_ms = "500"
+    model.save_options()
+    assert model.options_error.contains("Timeout") && !model.options_busy
+    assert model.outbox.first is .None
+
+    model.opt_irc_timeout_ms = "20000"
+    model.opt_acq_enabled = false
+    model.opt_irc_host = " irc.other "
+    model.save_options()
+    assert model.options_busy
+    let sreq = unwrap_req(move model.outbox.take())
+    assert sreq.method == "PUT" && sreq.path == "/api/v1/options" && sreq.csrf == "csrf-opt" && sreq.kind == redspine_web.model.Await.OptionsSave
+    let sb = parse_val(sreq.body)
+    assert redspine_web.model.field_bool(sb, "acquisition_enabled") == false
+    assert redspine_web.model.field_str(sb, "irc_host") == "irc.other"
+    assert redspine_web.model.field_u64(sb, "irc_port") == 6697u64
+    assert redspine_web.model.field_u64(sb, "irc_timeout_ms") == 20000u64
+    model.on_response(200u32, "{\"acquisition_enabled\":false,\"acquisition_ready\":false,\"acquisition_source\":\"disabled\",\"irc_host\":\"irc.other\",\"irc_port\":6697,\"irc_channel\":\"#ebooks\",\"irc_bot\":\"search\",\"irc_nick\":\"Redspine\",\"irc_ca_file\":\"\",\"irc_timeout_ms\":20000,\"metadata_openlibrary\":true,\"metadata_googlebooks_configured\":true,\"metadata_fixture\":false}")
+    assert !model.options_busy && model.options_error == "" && model.options_notice == "Options saved"
+    assert !model.opt_acq_enabled && model.opt_irc_host == "irc.other" && model.opt_irc_timeout_ms == "20000" && model.opt_meta_googlebooks
+
+    model.load_options()
+    let greq2 = unwrap_req(move model.outbox.take())
+    assert greq2.path == "/api/v1/options"
+    model.on_response(422u32, "{\"code\":\"validation_failed\",\"detail\":\"IRC port must be between 1 and 65535\"}")
+    assert model.options_error.contains("IRC port") && model.options_loaded
+}
+
 test "web metadata lookup parses Google Books provider candidates" {
     let parsed = redspine_web.model.parse_lookup("{\"candidates\":[{\"source\":\"googlebooks\",\"source_ref\":\"gb:vol-1\",\"title\":\"Dune\",\"subtitle\":\"Deluxe Edition\",\"authors\":[\"Frank Herbert\"],\"publish_year\":1965,\"publishers\":[\"Chilton Books\"],\"isbn13\":\"9780441013593\",\"cover_url\":\"https://books.google.com/books/content?id=vol-1\"}]}")
     assert parsed is .Some(_)

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Loopback mock IRC-over-TLS server + plain loopback DCC senders for acquisition tests.
 
-Binds 127.0.0.1 only. Wraps the IRC connection in TLS using the supplied test certificate/key
+Binds 127.0.0.1 only. Wraps IRC connections in TLS using the supplied test certificate/key
 (generated on demand by packages/egress/scripts/gen_fixtures.sh). Speaks minimal IRC:
-NICK/USER -> 001, JOIN -> 353/366 NAMES, PING, CTCP VERSION, one @search, results DCC SEND,
-exact result echo check, and one book DCC SEND. Never contacts a real network.
+NICK/USER -> 001, JOIN -> 353/366 NAMES, PING, CTCP VERSION and one @search with results DCC;
+a second session accepts the selected result echo and offers one book DCC.
+Never contacts a real network.
 """
 import argparse
 import os
@@ -81,7 +82,7 @@ def main():
     lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     lsock.bind(("127.0.0.1", 0))
-    lsock.listen(1)
+    lsock.listen(4)
     lsock.settimeout(30.0)
     port = lsock.getsockname()[1]
     tmp = args.port_file + ".tmp"
@@ -93,82 +94,87 @@ def main():
     failures = []
     results_sender = None
     book_sender = None
+    seen_pong = seen_version = search_sent = echo_seen = sent_book_offer = False
     try:
-        raw, peer = lsock.accept()
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(certfile=args.cert, keyfile=args.key)
-        conn = ctx.wrap_socket(raw, server_side=True)
-        conn.settimeout(20.0)
-        log(f"ACCEPTED_TLS {peer[0]}:{peer[1]} {conn.version()}")
-        rfile = conn.makefile("rb")
-
-        seen_nick = seen_user = False
-        while not (seen_nick and seen_user):
-            raw_line = rfile.readline()
-            if not raw_line:
-                raise RuntimeError("EOF before registration")
-            upper = raw_line.upper()
-            if upper.startswith(b"NICK "):
-                seen_nick = True
-            if upper.startswith(b"USER "):
-                seen_user = True
-        send_line(conn, ":mock.irc 001 Redspine :Welcome to mock\r\n")
-
-        joined = False
-        while not joined:
-            raw_line = rfile.readline()
-            if not raw_line:
-                raise RuntimeError("EOF before JOIN")
-            if raw_line.upper().startswith(b"JOIN "):
-                joined = True
-        send_line(conn, ":mock.irc 353 Redspine = #ebooks :Redspine @bookserver +helper regularuser %mod\r\n")
-        send_line(conn, ":mock.irc 366 Redspine #ebooks :End of /NAMES list.\r\n")
-        send_line(conn, ":mock.irc PING :mock-ping-1\r\n")
-        send_line(conn, ":helper!h@mock PRIVMSG Redspine :\x01VERSION\x01\r\n")
-
-        seen_pong = seen_version = search_sent = echo_seen = sent_book_offer = False
-        while True:
-            raw_line = rfile.readline()
-            if not raw_line:
-                break
-            text = raw_line.decode("utf-8", "replace").rstrip("\r\n")
-            if text.startswith(":mock"):
-                continue
-            if text.upper().startswith("PONG"):
-                if "mock-ping-1" in text:
-                    seen_pong = True
-                continue
-            if text.startswith("NOTICE"):
-                if "\x01VERSION Redspine " in text and text.endswith("\x01"):
-                    seen_version = True
-                else:
-                    failures.append(f"malformed VERSION reply: {text!r}")
-                continue
-            if text.startswith("PRIVMSG #ebooks :@"):
-                payload = text.split("PRIVMSG #ebooks :", 1)[1]
-                expected_search = f"@search {args.query}"
-                if payload != expected_search:
-                    failures.append(f"search payload {payload!r} != {expected_search!r}")
-                search_sent = True
-                results_sender = DccSender(results, "results")
-                results_sender.start()
-                offer = (f':bookserver!srv@mock PRIVMSG Redspine :\x01DCC SEND '
-                         f'"Redspine_results_for_search.txt" 2130706433 {results_sender.port} {len(results)}\x01\r\n')
-                send_line(conn, offer)
-                continue
-            if text.startswith("PRIVMSG #ebooks :!"):
-                echoed = text.split("PRIVMSG #ebooks :", 1)[1]
-                if echoed != expected_echo:
-                    failures.append(f"echoed result {echoed!r} != expected {expected_echo!r}")
-                else:
-                    echo_seen = True
-                    book_sender = DccSender(book, "book")
-                    book_sender.start()
+        for session in range(2):
+            raw, peer = lsock.accept()
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=args.cert, keyfile=args.key)
+            conn = ctx.wrap_socket(raw, server_side=True)
+            conn.settimeout(20.0)
+            log(f"ACCEPTED_TLS session={session + 1} {peer[0]}:{peer[1]} {conn.version()}")
+            rfile = conn.makefile("rb")
+            seen_nick = seen_user = False
+            while not (seen_nick and seen_user):
+                raw_line = rfile.readline()
+                if not raw_line:
+                    raise RuntimeError("EOF before registration")
+                upper = raw_line.upper()
+                if upper.startswith(b"NICK "):
+                    seen_nick = True
+                if upper.startswith(b"USER "):
+                    seen_user = True
+            send_line(conn, ":mock.irc 001 Redspine :Welcome to mock\r\n")
+            joined = False
+            while not joined:
+                raw_line = rfile.readline()
+                if not raw_line:
+                    raise RuntimeError("EOF before JOIN")
+                if raw_line.upper().startswith(b"JOIN "):
+                    joined = True
+            send_line(conn, ":mock.irc 353 Redspine = #ebooks :Redspine @bookserver +helper regularuser %mod\r\n")
+            send_line(conn, ":mock.irc 366 Redspine #ebooks :End of /NAMES list.\r\n")
+            send_line(conn, ":mock.irc PING :mock-ping-1\r\n")
+            send_line(conn, ":helper!h@mock PRIVMSG Redspine :\x01VERSION\x01\r\n")
+            while True:
+                raw_line = rfile.readline()
+                if not raw_line:
+                    break
+                text = raw_line.decode("utf-8", "replace").rstrip("\r\n")
+                if text.startswith(":mock"):
+                    continue
+                if text.upper().startswith("PONG"):
+                    if "mock-ping-1" in text:
+                        seen_pong = True
+                    continue
+                if text.startswith("NOTICE"):
+                    if "\x01VERSION Redspine " in text and text.endswith("\x01"):
+                        seen_version = True
+                    else:
+                        failures.append(f"malformed VERSION reply: {text!r}")
+                    continue
+                if text.startswith("PRIVMSG #ebooks :@"):
+                    payload = text.split("PRIVMSG #ebooks :", 1)[1]
+                    expected_search = f"@search {args.query}"
+                    if payload != expected_search:
+                        failures.append(f"search payload {payload!r} != {expected_search!r}")
+                    search_sent = True
+                    results_sender = DccSender(results, "results")
+                    results_sender.start()
                     offer = (f':bookserver!srv@mock PRIVMSG Redspine :\x01DCC SEND '
-                             f'"{offer_name}" 2130706433 {book_sender.port} {len(book)}\x01\r\n')
+                             f'"Redspine_results_for_search.txt" 2130706433 {results_sender.port} {len(results)}\x01\r\n')
                     send_line(conn, offer)
-                    sent_book_offer = True
-                continue
+                    continue
+                if text.startswith("PRIVMSG #ebooks :!"):
+                    echoed = text.split("PRIVMSG #ebooks :", 1)[1]
+                    if echoed != expected_echo:
+                        failures.append(f"echoed result {echoed!r} != expected {expected_echo!r}")
+                    else:
+                        echo_seen = True
+                        book_sender = DccSender(book, "book")
+                        book_sender.start()
+                        offer = (f':bookserver!srv@mock PRIVMSG Redspine :\x01DCC SEND '
+                                 f'"{offer_name}" 2130706433 {book_sender.port} {len(book)}\x01\r\n')
+                        send_line(conn, offer)
+                        sent_book_offer = True
+                    continue
+            try:
+                conn.close()
+            except OSError:
+                pass
+            # The search connection closes after results; the download connection is next.
+            if echo_seen:
+                break
         for sender in (results_sender, book_sender):
             if sender is not None:
                 sender.join(timeout=5.0)

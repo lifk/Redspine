@@ -367,7 +367,7 @@ def main():
     acq_book_path = Path(tmp) / "acq-book.epub"
     acq_book_path.write_bytes(acq_book)
     acq_echo = f"!bookserver %hash42% Test Author - The Quiet River.epub ::INFO:: {len(acq_book)}"
-    acq_results.write_text("!helper Someone - Skip.exe ::INFO:: 1\n" + acq_echo + "\n")
+    acq_results.write_text("!helper Someone - Skip.exe ::INFO:: 1\n" + acq_echo + "\n" + "!bookserver Other Author - Another Book.pdf ::INFO:: 9999\n")
     acq_port_file = Path(tmp) / "acq.port"
     acq_log_path = Path(tmp) / "acq-mock.log"
     acq_log = open(acq_log_path, "wb")
@@ -961,8 +961,22 @@ return 'installed';""")
         ws.wait_for(m, lambda s: any(c == "input:Search query=the quiet river" for c in s["controls"]), "acquisition query typed")
         click_label(m, "Request book", direction=1)
         st = wait_text(m, "Acquisition queued", direction=1, timeout=20.0)
+        acq_results = False
+        for _ in range(50):
+            click_label(m, "Refresh requests", direction=1)
+            time.sleep(0.25)
+            wheel_delta(m, 180)
+            time.sleep(0.12)
+            st = m.state()
+            if "2 results found" in st["screenText"] and "The Quiet River" in st["screenText"] and "Another Book" in st["screenText"] and "Download result 2" in st["screenText"]:
+                acq_results = True
+                break
+        assert acq_results, st["screenText"]
+        m.shot(str(EVIDENCE / "real-acquisition-results.png"))
+        click_label(m, "Download result 1", direction=1)
+        time.sleep(0.3)
         acq_ready = False
-        for _ in range(40):
+        for _ in range(60):
             click_label(m, "Refresh requests", direction=1)
             time.sleep(0.25)
             wheel_delta(m, 180)
@@ -978,11 +992,18 @@ return 'installed';""")
         st = wait_text(m, "Import review", direction=1, timeout=20.0)
         st = wait_text(m, "The Quiet River.epub", direction=1, timeout=20.0)
         st = wait_text(m, "Approve as new work", direction=1, timeout=20.0)
-        log.append("IRC acquisition UI: queued request, refreshed to import_queued with selected result, opened staged import The Quiet River.epub (needs_review)")
+        log.append("IRC acquisition UI: queued request, refreshed to awaiting_selection with 2 result picker entries, selected result, refreshed to import_queued and opened staged import The Quiet River.epub (needs_review)")
         m.click("button[aria-label='Activity']")
         st = ws.wait_for(m, lambda s: "Background jobs" in s["screenText"] and "IRC acquisition" in s["screenText"] and "Completed" in s["screenText"] and "Loading jobs" not in s["screenText"], "jobs screen with acquire.irc", timeout=25.0)
         m.shot(str(EVIDENCE / "real-jobs-acquire.png"))
         log.append("Jobs screen shows succeeded acquire.irc job")
+        m.click("button[aria-label='Options']")
+        st = ws.wait_for(m, lambda s: "Book requests" in s["screenText"] and "IRC server host" in s["screenText"] and any(c.startswith("button:Save options=") for c in s["controls"]) and any(c.startswith("button:Enable IRC acquisition=") or c.startswith("button:Disable IRC acquisition=") for c in s["controls"]), "options screen", timeout=20.0)
+        time.sleep(0.45)
+        m.shot(str(EVIDENCE / "real-options.png"))
+        wheel_delta(m, 700)
+        st = ws.wait_for(m, lambda s: "Metadata providers" in s["screenText"] and "Open Library" in s["screenText"] and "Google Books" in s["screenText"], "options metadata providers", timeout=15.0)
+        log.append("Options screen shows IRC acquisition controls and metadata provider status")
         acq_mock.wait(timeout=10)
         acq_log.close()
         acq_out = acq_log_path.read_text(errors="replace")
