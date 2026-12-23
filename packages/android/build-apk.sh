@@ -17,7 +17,12 @@ BT="${ANDROID_BUILD_TOOLS:-$SDK/build-tools/35.0.0}"
 JAVA_HOME="${JAVA_HOME:-$SDK/jdk/21}"
 export JAVA_HOME
 export PATH="$JAVA_HOME/bin:$BT:$SDK/platform-tools:$PATH"
-unset BLOOD_CC
+# Always compile with the NDK clang when present so the LLVM IR matches the target linker.
+if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+  export BLOOD_CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+else
+  unset BLOOD_CC
+fi
 
 cd "$ROOT"
 mkdir -p build artifacts build/apk/staging/lib/arm64-v8a

@@ -33,6 +33,7 @@ pub enum Await {
     Upload
     Metadata
     WorkDetail
+    SaveWork
     WorkReading
     DeleteWork
     Overview
@@ -445,6 +446,12 @@ pub struct Model {
     pub work_detail_loading: bool = false
     pub work_detail_loaded: bool = false
     pub work_detail_error: str = ""
+    pub work_edit_title: str = ""
+    pub work_edit_subtitle: str = ""
+    pub work_edit_authors: str = ""
+    pub work_edit_busy: bool = false
+    pub work_edit_error: str = ""
+    pub work_edit_notice: str = ""
     pub work_reading: Option<WorkReading> = .None
     pub work_reading_loading: bool = false
     pub work_reading_loaded: bool = false
@@ -602,6 +609,19 @@ pub fn work_body(title: str, authors_raw: str, subtitle: str) -> str {
     if sub.len() > 0 {
         o.push("subtitle", json_str(sub))
     }
+    o.finish().encode()
+}
+
+pub fn work_patch_body(title: str, authors_raw: str, subtitle: str) -> str {
+    let o = std.json.object()
+    o.push("title", json_str(title.trim()))
+    let authors = split_authors(authors_raw)
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for a in authors {
+        std.buf.push(mut list, json_str(a))
+    }
+    o.push("authors", std.json.Value.List { items: move list })
+    o.push("subtitle", json_str(subtitle.trim()))
     o.finish().encode()
 }
 
@@ -2076,6 +2096,12 @@ pub fn Model.enter_dashboard(mut m: Model) {
     m.work_metadata_notice = ""
     m.metadata_action_busy = false
     m.metadata_isbn = ""
+    m.work_edit_title = ""
+    m.work_edit_subtitle = ""
+    m.work_edit_authors = ""
+    m.work_edit_busy = false
+    m.work_edit_error = ""
+    m.work_edit_notice = ""
     m.work_cover_url = ""
     m.cover_action_busy = false
     m.cover_error = ""
@@ -2461,6 +2487,25 @@ pub fn Model.reload_work_detail(mut m: Model) {
     }
 }
 
+pub fn Model.save_work_edit(mut m: Model) {
+    if m.work_edit_busy || m.work_detail_id.len() == 0 { return }
+    let err = validate_add(m.work_edit_title, m.work_edit_authors)
+    if err.len() > 0 {
+        m.work_edit_error = err
+        return
+    }
+    m.work_edit_busy = true
+    m.work_edit_error = ""
+    m.work_edit_notice = ""
+    let body = work_patch_body(m.work_edit_title, m.work_edit_authors, m.work_edit_subtitle)
+    let path = work_detail_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("PATCH", path, body, m.csrf, .SaveWork)
+    if req_id == 0u64 {
+        m.work_edit_busy = false
+        m.work_edit_error = "A request is already in progress"
+    }
+}
+
 pub fn Model.request_work_reading(mut m: Model) {
     if m.work_detail_id.len() == 0 { return }
     m.work_reading_loading = true
@@ -2646,6 +2691,7 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .Upload => m.on_upload(status, body)
         .Metadata => m.on_metadata(status, body)
         .WorkDetail => m.on_work_detail(status, body)
+        .SaveWork => m.on_save_work(status, body)
         .WorkReading => m.on_work_reading(status, body)
         .DeleteWork => m.on_delete_work(status, body)
         .Overview => m.on_overview(status, body)
@@ -3067,6 +3113,9 @@ priv fn Model.on_work_detail(mut m: Model, status: u32, body: str) {
     if status == 200u32 {
         match parse_work_info(body) {
             .Some(d) => {
+                m.work_edit_title = d.title.clone()
+                m.work_edit_subtitle = d.subtitle.clone()
+                m.work_edit_authors = join_authors(d.authors.clone())
                 m.work_detail = .Some(move d)
                 m.work_detail_loaded = true
                 m.work_detail_error = ""
@@ -3086,6 +3135,34 @@ priv fn Model.on_work_detail(mut m: Model, status: u32, body: str) {
     }
     m.work_detail_loaded = true
     m.work_detail_error = problem_message(status, body, "Could not load work details")
+}
+
+priv fn Model.on_save_work(mut m: Model, status: u32, body: str) {
+    m.work_edit_busy = false
+    if status == 200u32 {
+        match parse_work_info(body) {
+            .Some(d) => {
+                m.work_edit_title = d.title.clone()
+                m.work_edit_subtitle = d.subtitle.clone()
+                m.work_edit_authors = join_authors(d.authors.clone())
+                m.work_detail = .Some(move d)
+                m.work_detail_loaded = true
+                m.work_detail_error = ""
+                m.work_edit_error = ""
+                m.work_edit_notice = "Work metadata saved"
+                m.request_work_metadata()
+            }
+            .None => {
+                m.work_edit_error = "Unexpected work response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.work_edit_error = problem_message(status, body, "Could not save work metadata")
 }
 
 priv fn Model.on_work_reading(mut m: Model, status: u32, body: str) {

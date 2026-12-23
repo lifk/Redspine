@@ -1281,3 +1281,46 @@ test "web background ingest UI state, auto-approve toggle and import job fields"
     auto_model.on_response(201u32, "{\"staged_import_id\":\"imp-a\",\"state\":\"approved\",\"work_id\":\"w1\",\"duplicate_asset\":null,\"job_id\":\"j2\"}")
     assert auto_model.upload_notice.contains("auto-approved")
 }
+
+test "web work detail manual metadata edit patches work and refreshes metadata" {
+    let model = redspine_web.model.Model { screen: redspine_web.model.Screen.Catalog, user_name: "luis", csrf: "csrf-we", work_detail_id: "" }
+    model.open_work("w1")
+    let dreq = unwrap_req(move model.outbox.take())
+    assert dreq.method == "GET" && dreq.path == "/api/v1/works/w1" && dreq.kind == redspine_web.model.Await.WorkDetail
+    model.on_response(200u32, "{\"id\":\"w1\",\"title\":\"The Quiet River\",\"authors\":[\"Ursula K. Le Guin\"],\"subtitle\":\"Old Sub\",\"revision\":2,\"cover_image_id\":\"\",\"cover_url\":\"\",\"editions\":[]}")
+    assert model.work_edit_title == "The Quiet River"
+    assert model.work_edit_subtitle == "Old Sub"
+    assert model.work_edit_authors == "Ursula K. Le Guin"
+    let _ = unwrap_req(move model.outbox.take())
+    let _ = unwrap_req(move model.outbox.take())
+    model.work_reading_loading = false
+    model.work_metadata_loading = false
+    model.work_edit_title = " "
+    model.save_work_edit()
+    assert model.work_edit_error == "Title is required"
+    assert model.outbox.first is .None
+    model.work_edit_title = "The Quiet River"
+    model.work_edit_authors = "Ursula K. Le Guin, Neil Gaiman"
+    model.work_edit_subtitle = "River Edition"
+    model.save_work_edit()
+    assert model.work_edit_busy
+    let sreq = unwrap_req(move model.outbox.take())
+    assert sreq.method == "PATCH" && sreq.path == "/api/v1/works/w1" && sreq.csrf == "csrf-we"
+    assert sreq.kind == redspine_web.model.Await.SaveWork
+    let sv = parse_val(sreq.body)
+    assert redspine_web.model.field_str(sv, "title") == "The Quiet River"
+    assert redspine_web.model.field_str(sv, "subtitle") == "River Edition"
+    assert redspine_web.model.field_list(sv, "authors")[1] == "Neil Gaiman"
+    model.on_response(200u32, "{\"id\":\"w1\",\"title\":\"The Quiet River\",\"authors\":[\"Ursula K. Le Guin\",\"Neil Gaiman\"],\"subtitle\":\"River Edition\",\"revision\":3,\"cover_image_id\":\"\",\"cover_url\":\"\",\"editions\":[]}")
+    assert !model.work_edit_busy && model.work_edit_error == "" && model.work_edit_notice == "Work metadata saved"
+    assert model.work_edit_subtitle == "River Edition"
+    let wd = match model.work_detail { .Some(w) => w, .None => { assert false; redspine_web.model.WorkInfo {} } }
+    assert wd.subtitle == "River Edition" && wd.revision == 3u64 && wd.authors.len() == 2u64
+    let mreq = unwrap_req(move model.outbox.take())
+    assert mreq.path == "/api/v1/works/w1/metadata" && mreq.kind == redspine_web.model.Await.WorkMetadata
+    model.save_work_edit()
+    let sreq2 = unwrap_req(move model.outbox.take())
+    assert sreq2.kind == redspine_web.model.Await.SaveWork
+    model.on_response(422u32, "{\"code\":\"validation_failed\",\"detail\":\"title must be 1..200 characters\"}")
+    assert !model.work_edit_busy && model.work_edit_error.contains("title must be")
+}

@@ -199,7 +199,8 @@ def bring_control(m, label, direction=1, max_steps=24):
         else:
             wheel_delta(m, direction * 180)
         time.sleep(0.16)
-    raise AssertionError(f"control {label!r} not visible; rect={control_rect(m, label)}")
+    st = m.state()
+    raise AssertionError(f"control {label!r} not visible; rect={control_rect(m, label)}; controls={st['controls'][-12:]}; screen={st['screenText'][-260:]!r}")
 
 
 def wait_control(m, label, direction=1, timeout=25.0):
@@ -549,6 +550,16 @@ def main():
         st = m.state()
         m.shot(str(EVIDENCE / "real-work-detail-progress.png"))
         log.append(f"continue-reading click opened work detail: asset {approved_asset_id} 302 / 704 units 43%, status reading rating 4 notes 'Bookmark at page 2', position page 2 offset 302 progression 428, annotation highlight range 0-50 quote/note")
+        # 9a. Manual work metadata edit: PATCH work with title/authors/subtitle and refresh detail.
+        type_label(m, "Work subtitle", "River Edition", direction=-1)
+        ws.wait_for(m, lambda s: any(c == "input:Work subtitle=River Edition" for c in s["controls"]), "work subtitle typed")
+        click_label(m, "Save work metadata", direction=-1)
+        st = wait_text(m, "Work metadata saved", direction=-1, timeout=20.0)
+        assert "River Edition" in st["screenText"], st["screenText"]
+        assert any(c == "input:Work title=The Quiet River" for c in st["controls"]), st["controls"]
+        assert any(c == "input:Work authors=Ursula K. Le Guin" for c in st["controls"]), st["controls"]
+        m.shot(str(EVIDENCE / "real-work-metadata-edit.png"))
+        log.append("work detail manual metadata edit saved subtitle 'River Edition' via PATCH /api/v1/works/{id}")
         # 9b. Metadata sources panel: lock/unlock a field and (offline fixture) re-enrich work.
         click_label(m, "Lock current value", direction=1)
         st = wait_text(m, "Metadata lock updated", direction=1, timeout=20.0)

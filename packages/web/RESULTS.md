@@ -696,3 +696,11 @@ sources and evidence changed.
 - **Tests:** VM cover management test extended with upload request fields, success notice/detail refresh and invalid-image error (**32/32** total VM tests). Real-browser smoke picks a 1×1 PNG via `#cover-file`, uploads it, waits for `Cover uploaded`, verifies the preview image src changes to the new stored cover and saves `evidence/real-work-cover-uploaded.png`; `WEB REAL SMOKE OK`.
 - **Artifact:** `web/surface.wasm` **1,406,659 B**, SHA-256 `4163df92174e8186f074b3448b2331ca57fb13348cb8269cf7614905c52164ce`.
 - **Limits:** no client-side resize/crop or size variants; separate top-bar picker instead of a native picker from the panel button; old image rows/blobs remain after replacement.
+
+## Extension — manual work metadata edit (2026-12-23)
+
+- **Work edit form:** work detail now includes an **Edit work metadata** card after Reading progress with **Work title**, **Work subtitle** and **Work authors** fields and **Save work metadata**. Fields are populated from the loaded `WorkDetail`; saving sends `PATCH /api/v1/works/{id}` with CSRF, validates non-empty title/authors, shows inline errors, updates the detail from the response, shows `Work metadata saved` and refreshes the Metadata sources panel.
+- **Model/tests:** `work_patch_body`, `Model.save_work_edit`, `Await.SaveWork`, `Msg.EditWorkTitle/Subtitle/Authors`, `Msg.SaveWorkEdit`, edit field state + reset on open; VM test covers field population, validation, PATCH body/CSRF/kind, response/notice/detail update, metadata refresh and 422 error (**33/33** VM tests).
+- **Real browser smoke:** edits `Work subtitle` to `River Edition`, saves, waits for `Work metadata saved`, verifies the detail/fields and saves `evidence/real-work-metadata-edit.png`; the existing reading progress/annotation assertions, cover management, metadata lock/enrich, imports, devices and delete checks still pass; `WEB REAL SMOKE OK`.
+- **Artifact:** `web/surface.wasm` **1,415,523 B**, SHA-256 `db1c9669c63049911d4a515add657c83b002aed11b714ca722719cde0cd0c1ff`.
+- **Limits:** description is not editable here; editions/copies/assets remain read-only; no per-field dirty tracking or revision conflict check.

@@ -8,6 +8,7 @@ import hashlib
 import http.cookies
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -70,6 +71,17 @@ class Api:
         if s != 201:
             raise RuntimeError(f"upload complete failed ({s}): {b!r}")
         sid = json.loads(b)["staged_import_id"]
+        # Upload completion is asynchronous: poll until background analysis leaves awaiting_analysis.
+        detail = None
+        for _ in range(120):
+            s, _, b = self.req("GET", f"/api/v1/imports/{sid}")
+            if s == 200:
+                detail = json.loads(b)
+                if detail.get("state") != "awaiting_analysis":
+                    break
+            time.sleep(0.1)
+        if not detail or detail.get("state") != "needs_review":
+            raise RuntimeError(f"import analysis did not reach needs_review: {detail!r}")
         s, _, b = self.req("PATCH", f"/api/v1/imports/{sid}", {"authors": authors})
         if s != 200:
             raise RuntimeError(f"import patch failed ({s}): {b!r}")
