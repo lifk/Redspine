@@ -1,9 +1,9 @@
 # S5 — Blood Web admin host spike (Blood v0.0.19)
 
 Date: 2026-12-22  
-Directory: `sanguine/spikes/s5-web/`  
-Compiler: `/tmp/opencode/blood-bin/v0.0.19/blood` (Blood v0.0.19, commit `2d107f137191b2c89b36998034017627a48fbf34`)  
-Reference source: `/tmp/opencode/blood-src` (tag v0.0.19)
+Directory: `redspine/spikes/s5-web/`  
+Compiler: `<blood-bin>/blood` (Blood v0.0.19, commit `2d107f137191b2c89b36998034017627a48fbf34`)  
+Reference source: `<tmp>/blood-src` (tag v0.0.19)
 
 ## Outcome
 
@@ -44,7 +44,7 @@ spikes/s5-web/
 │   ├── package.blood / package.lock
 │   ├── main.blood                # pkg/http Exchange server + HTML/CSS/JS + session/CSRF logic
 │   ├── fallback_tests.blood      # pure-logic tests (5)
-│   └── sanguine-admin-fallback   # native binary
+│   └── redspine-admin-fallback   # native binary
 ├── scripts/web_smoke.py          # python3 + headless Firefox (Marionette) browser smoke
 ├── scripts/fallback_smoke.py     # python3 HTTP smoke
 ├── evidence/web-login.png, web-catalog.png, web-smoke.txt, fallback-smoke.txt
@@ -56,8 +56,8 @@ host; see Limitations for the native `pkg/ui` C/asm issue.
 
 ## Commands, outputs and timings
 
-All commands were run from `/home/luis/Projects/sanguine/spikes/s5-web` with
-`PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH`.
+All commands were run from `<repo>/spikes/s5-web` with
+`PATH=<blood-bin>:$PATH`.
 
 ### Primary: wasm app build and checks
 
@@ -114,7 +114,7 @@ What this verifies:
   `ui.wgsl` was not requested in this run).
 - Accessibility mirror contains real `<input aria-label="Username">`,
   `<input aria-label="Password">`, `<button aria-label="Sign in">`; typing through the DOM editor
-  bridge updated Blood's model (`admin` / `sanguine`), and a real pointer click on the `#surface`
+  bridge updated Blood's model (`admin` / `redspine`), and a real pointer click on the `#surface`
   coordinates activated Sign in.
 - Sign in swapped the view to the signed-in catalog with a `Sign out` button; Sign out returned to
   the login view with Username preserved.
@@ -128,8 +128,8 @@ What this verifies:
 cd fallback
 rm -rf .blood
 blood pkg lock          # pkg: 4 verified dependencies (http, schedule, tls, tls.io)
-blood build spike_web_fallback.main -o sanguine-admin-fallback
-# ok: built spike_web_fallback.main -> sanguine-admin-fallback
+blood build spike_web_fallback.main -o redspine-admin-fallback
+# ok: built spike_web_fallback.main -> redspine-admin-fallback
 # fallback_build_exit=0 fallback_ms=2824  (cold store; includes pkg lock + build)
 
 blood check
@@ -148,14 +148,14 @@ python3 scripts/fallback_smoke.py
 Output (`evidence/fallback-smoke.txt`):
 
 ```text
-GET /admin -> 200 | Set-Cookie: sanguine_admin_sid=...; Path=/admin; Max-Age=43200; SameSite=Strict; HttpOnly
+GET /admin -> 200 | Set-Cookie: redspine_admin_sid=...; Path=/admin; Max-Age=43200; SameSite=Strict; HttpOnly
 POST login bad CSRF -> 403
 POST login wrong password -> 401
-POST login ok (https) -> 303 | Set-Cookie: sanguine_admin_sid=...; Path=/admin; Max-Age=43200; SameSite=Strict; Secure; HttpOnly
+POST login ok (https) -> 303 | Set-Cookie: redspine_admin_sid=...; Path=/admin; Max-Age=43200; SameSite=Strict; Secure; HttpOnly
 GET catalog no cookie -> 303
 GET catalog with session -> 200
 POST logout bad CSRF -> 403
-POST logout ok -> 303 | Set-Cookie: sanguine_admin_sid=; Path=/admin; Max-Age=0; SameSite=Strict; HttpOnly
+POST logout ok -> 303 | Set-Cookie: redspine_admin_sid=; Path=/admin; Max-Age=0; SameSite=Strict; HttpOnly
 GET catalog after logout -> 303
 GET /admin/admin.css -> 200 | text/css; charset=utf-8
 GET /admin/admin.js -> 200 | application/javascript; charset=utf-8
@@ -188,13 +188,13 @@ Security behavior checked by the smoke output:
 | `web/index.html` | 1,501 |
 | JS host (6 files) total | 121,839 |
 | Web bundle total (wasm+JS+wgsl+html) | 900,660 |
-| `fallback/sanguine-admin-fallback` | 905,104 |
+| `fallback/redspine-admin-fallback` | 905,104 |
 
 SHA-256:
 
 ```text
 3b5bc7598083e372a5039172f4875add85b1fdae218674e9a58815b10579fd6f  web/surface.wasm
-9e126c1555ec398976960546338815a2d4f5b5b8b23dc5f40925c32834f3e3da  fallback/sanguine-admin-fallback
+9e126c1555ec398976960546338815a2d4f5b5b8b23dc5f40925c32834f3e3da  fallback/redspine-admin-fallback
 d40ded63c329fcd4892c87d4a9b043a313f4c6616b68a8f9a5ea73017533777f  web/index.html
 ```
 
@@ -230,7 +230,7 @@ Lock files: root `package.lock` pins 8 deps (`abi`, `ui`, `ui.authority`, `ui.do
   aria-labels, but static text lives in canvas pixels in this spike; `#access.innerText` was empty
   and no ARIA text/focus-order audit was done. Keyboard Tab/Enter/Space activation and IME were not
   automated in this smoke (focus ring appeared in the exploratory wrong-password screenshot).
-- **No API/auth wiring yet**: the wasm app uses a hardcoded demo login (`admin` / `sanguine`) in
+- **No API/auth wiring yet**: the wasm app uses a hardcoded demo login (`admin` / `redspine`) in
   Blood; no cookie/CSRF/API client yet. The fallback does implement cookie+CSRF/session, but:
   passwords are a plaintext demo constant (no Argon2/KDF), sessions are an in-memory
   `std.hot`-boxed `Map` with no TTL eviction/pruning and are lost on restart, CSRF is accepted only

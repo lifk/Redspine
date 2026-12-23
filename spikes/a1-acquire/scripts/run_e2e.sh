@@ -3,8 +3,8 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BLOOD=${BLOOD:-/tmp/opencode/blood-bin/v0.0.19/blood}
-WORK=$(mktemp -d /tmp/opencode/a1-e2e.XXXXXX)
+if [ -z "${BLOOD:-}" ]; then BLOOD="$(command -v blood || echo "$HOME/.blood/bin/blood")"; fi
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/redspine-a1-e2e.XXXXXX")
 MOCK_PIDS=()
 cleanup() {
   for pid in "${MOCK_PIDS[@]:-}"; do kill "$pid" 2>/dev/null || true; done
@@ -36,7 +36,7 @@ wait_port "$WORK/port"
 PORT=$(cat "$WORK/port")
 echo "mock_port=$PORT"
 if ! "$BLOOD" run spike_acquire.main -- \
-  127.0.0.1 "$PORT" '#ebooks' Sanguine search dune "$WORK/out" --test-loopback \
+  127.0.0.1 "$PORT" '#ebooks' Redspine search dune "$WORK/out" --test-loopback \
   > "$WORK/client.log" 2>&1; then
   echo "CLIENT_FAILED"
   cat "$WORK/client.log"
@@ -70,7 +70,7 @@ MOCK_PIDS+=("$MOCK2_PID")
 wait_port "$WORK/port2"
 PORT2=$(cat "$WORK/port2")
 if "$BLOOD" run spike_acquire.main -- \
-  127.0.0.1 "$PORT2" '#ebooks' Sanguine search dune "$WORK/out-default" \
+  127.0.0.1 "$PORT2" '#ebooks' Redspine search dune "$WORK/out-default" \
   > "$WORK/client-default.log" 2>&1; then
   echo "DEFAULT_POLICY_UNEXPECTEDLY_ACCEPTED"
   exit 1

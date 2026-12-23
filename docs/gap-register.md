@@ -1,4 +1,4 @@
-# Gap register — what Blood lacks and how Sanguine fills it
+# Gap register — what Blood lacks and how Redspine fills it
 
 **Status:** living document · created 2026-12-22  
 **Rule:** Blood first. For every gap: **build in Blood → port from Rust/other permissive source → wrap an audited/necessary native library via FFI** (ADR-014). Every entry names the owner package, validation, and removal trigger. FFI entries also need an ADR line.
@@ -23,7 +23,7 @@
 
 ## M2 progress (2026-12-23)
 
-- **G-TLS-EGRESS / G-ACQ-TLS transport:** `packages/egress` (`sanguine_egress`) implements OpenSSL FFI HTTPS + raw TLS stream on Linux x86-64 with system trust store, SNI, chain + hostname verification, no skip-verify, no plaintext fallback. Verified by 3 Blood tests + 26 live checks (local mock CA/expired/self-signed/hostname-mismatch/no-plaintext plus public `example.com`, `api.github.com`, badssl) — see `packages/egress/RESULTS.md`. Android ABIs and wiring into the acquire worker loop remain open.
+- **G-TLS-EGRESS / G-ACQ-TLS transport:** `packages/egress` (`redspine_egress`) implements OpenSSL FFI HTTPS + raw TLS stream on Linux x86-64 with system trust store, SNI, chain + hostname verification, no skip-verify, no plaintext fallback. Verified by 3 Blood tests + 26 live checks (local mock CA/expired/self-signed/hostname-mismatch/no-plaintext plus public `example.com`, `api.github.com`, badssl) — see `packages/egress/RESULTS.md`. Android ABIs and wiring into the acquire worker loop remain open.
 - **G-ANDROID-HOST runtime:** S4 APK launch/render/touch/scroll/offline toggle/rotation PASS on an Android 15 API 35 emulator (x86_64 Play Store image + ARM64 translation); IME text entry and Back handling remain stock-host gaps; no physical arm64 device yet — see `spikes/s4-android/artifacts/runtime/SUMMARY.txt`.
 - **G-TLS-EGRESS consumer:** `packages/metadata` (OpenLibrary search/ISBN over egress, ISBN validation, covers) wired to `GET /api/v1/metadata/lookup`; 11/11 live checks (see `packages/metadata/RESULTS.md`). Provider cache/claims/jobs and other providers remain open.
 - **G-ANDROID-HOST app wiring:** `packages/android` app pairs via real device pairing code, reuses saved Bearer token, renders real `/api/v1/works` catalog + `/api/v1/sync/status`; 13/13 core tests and 56/56 emulator runtime checks (`packages/android/RESULTS.md`). Still open: Android TLS/Keystore, soft IME, reader/sync-ops, physical devices.
@@ -35,4 +35,4 @@
 - **Reading + clients:** server work detail/reading/annotations/overview/delete + asset Range/HEAD/304; Android EPUB reader with dwell-gated sync/resume/offline outbox (`47/47` reader runtime, `56/56` base); Web admin upload/import review/work detail/metadata lookup (`21` VM tests, real-server smoke OK) — see `docs/measurements/M4-reader.md`. PDF viewer, highlights/annotations UI, TLS/Keystore/IME remain open.
 - **M2 summary:** `docs/measurements/M2-product.md` (`bash scripts/verify-m2.sh` → PASS=20 FAIL=0).
 
-**Out of scope for this register:** Blood compiler/stdlib bugs we report upstream but do not work around in Sanguine; temporary spike code under `/tmp` or unmerged branches.
+**Out of scope for this register:** Blood compiler/stdlib bugs we report upstream but do not work around in Redspine; temporary spike code under `/tmp` or unmerged branches.

@@ -1,19 +1,19 @@
 # A1 — Optional Blood acquisition helper skeleton (spike results)
 
-**Date:** 2026-12-22 · **Toolchain:** Blood v0.0.19 (`/tmp/opencode/blood-bin/v0.0.19/blood`, commit `#5e13f0cd`) · **Scope:** `/home/luis/Projects/sanguine/spikes/a1-acquire/` only. No git commands, no live IRC/network connections; all E2E traffic is loopback `127.0.0.1`.
+**Date:** 2026-12-22 · **Toolchain:** Blood v0.0.19 (`<blood-bin>/blood`, commit `#5e13f0cd`) · **Scope:** `<repo>/spikes/a1-acquire/` only. No git commands, no live IRC/network connections; all E2E traffic is loopback `127.0.0.1`.
 
 ## Question
 
 Can the optional IRC/DCC acquisition-helper logic be written in Blood v0.0.19, pass a local mock-server suite with strict DCC policy and safe archive extraction, and produce a staged quarantine artifact without using unaudited `pkg/tls`?
 
-**Answer: yes for the plaintext helper logic and mock E2E.** IRC line/CTCP/NAMES/result/DCC parsing, honest `Sanguine 0.0.19` CTCP VERSION, search/echo pacer, DCC rejection policy with strict defaults, safe `pkg/zip` extraction, and a real Blood client against a Python loopback mock IRC server + DCC sender all pass. TLS (`G-ACQ-TLS`, OpenSSL FFI) is intentionally not implemented here.
+**Answer: yes for the plaintext helper logic and mock E2E.** IRC line/CTCP/NAMES/result/DCC parsing, honest `Redspine 0.0.19` CTCP VERSION, search/echo pacer, DCC rejection policy with strict defaults, safe `pkg/zip` extraction, and a real Blood client against a Python loopback mock IRC server + DCC sender all pass. TLS (`G-ACQ-TLS`, OpenSSL FFI) is intentionally not implemented here.
 
 ## Files
 
 | Path | Purpose |
 |---|---|
 | `package.blood`, `package.lock` | Blood package `spike_acquire`, entry `spike_acquire.main`, pinned `zip 0.1.0` (ref `v0.0.19`, commit `2d107f137191…`) |
-| `protocol.blood` | Pure IRC line parser, CTCP VERSION reply (`Sanguine <version>`), PING/PONG, NAMES 353/366 tracker (elevated `~ & @ % +` vs regular), result-line parser (`!Server [ - ] [%hash%] Author - Title.ext ::INFO:: size`), DCC SEND parser, search/echo formatting, `Pacer` (search minimum 10 s), offered-name sanitizer |
+| `protocol.blood` | Pure IRC line parser, CTCP VERSION reply (`Redspine <version>`), PING/PONG, NAMES 353/366 tracker (elevated `~ & @ % +` vs regular), result-line parser (`!Server [ - ] [%hash%] Author - Title.ext ::INFO:: size`), DCC SEND parser, search/echo formatting, `Pacer` (search minimum 10 s), offered-name sanitizer |
 | `policy.blood` | IPv4 classifier/rejection matrix, IPv4 integer/text parsing, `DccPolicy` (default strict; explicit `DccPolicy.loopback_test()`), nick/port/size/IP checks, deadlines and throughput-capped total timeout |
 | `extract.blood` | `pkg/zip`-based safe extraction: single allowed ebook extracted as generated `book.<ext>`; multi-file archive kept as `archive.zip`; traversal/absolute/backslash/dot/dir/symlink/empty/unsupported/bomb/oversize limits; SHA-256 helper |
 | `client.blood` | Blood helper entry: NICK/USER/JOIN, 001/NAMES/PING/CTCP handling, `@search`, results DCC download, allowed-format selection, exact result echo, book DCC download (exact size, hash while reading, deadlines), raw save + safe extraction output events |
@@ -25,8 +25,8 @@ Can the optional IRC/DCC acquisition-helper logic be written in Blood v0.0.19, p
 ## Commands and outputs
 
 ```sh
-export PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH
-cd /home/luis/Projects/sanguine/spikes/a1-acquire
+export PATH=<blood-bin>:$PATH
+cd <repo>/spikes/a1-acquire
 
 blood check
 # ok: check
@@ -34,8 +34,8 @@ blood check
 blood test
 # ok listed=0 picked=23 executed=8 passed=23 failed=0 skipped=0 refused=0 cached=15
 
-blood build -o /tmp/opencode/a1-spike_acquire
-# ok: built spike_acquire.main -> /tmp/opencode/a1-spike_acquire
+blood build -o <tmp>/a1-spike_acquire
+# ok: built spike_acquire.main -> <tmp>/a1-spike_acquire
 
 python3 mock/make_fixtures.py
 # fixtures written to .../fixtures
@@ -80,46 +80,46 @@ Default `DccPolicy`: ports `1024–65535`, max bytes `67,108,864`, connect timeo
 
 ## Mock E2E evidence
 
-`./scripts/run_e2e.sh` starts `mock/mock_server.py` on `127.0.0.1:0` (port written to a file) and runs `blood run spike_acquire.main -- 127.0.0.1 <port> '#ebooks' Sanguine search dune <out> --test-loopback`.
+`./scripts/run_e2e.sh` starts `mock/mock_server.py` on `127.0.0.1:0` (port written to a file) and runs `blood run spike_acquire.main -- 127.0.0.1 <port> '#ebooks' Redspine search dune <out> --test-loopback`.
 
-Positive run client output (work directory `/tmp/opencode/a1-e2e.h1kwU2`):
+Positive run client output (work directory `<tmp>/a1-e2e.h1kwU2`):
 
 ```text
 EVENT names_complete channel=#ebooks elevated=3 regular=2 users=5
 EVENT search_sent query=dune
 EVENT pong token=mock-ping-1
-EVENT version_reply to=helper version=Sanguine 0.0.19
-EVENT results_offer sender=bookserver name=Sanguine_results_for_dune.txt size=176 ip=127.0.0.1 port=33419
+EVENT version_reply to=helper version=Redspine 0.0.19
+EVENT results_offer sender=bookserver name=Redspine_results_for_dune.txt size=176 ip=127.0.0.1 port=33419
 EVENT results_downloaded bytes=176 sha256=db8a7824909372e8eec6ea88c1aac0c17e96c2420177d3b4f898d3b24ae49999
 EVENT results_parsed ok=2 bad=1
 EVENT selected server=bookserver author=Author One title=Dune ext=epub size=12345
 EVENT echo_sent raw=!bookserver Author One - Dune.epub ::INFO:: 12345
 EVENT book_offer sender=bookserver name=Dune.epub size=201 ip=127.0.0.1 port=39209
 EVENT book_downloaded bytes=201 sha256=17f903d47c6531ec270b6eeb97f3a0de7801b6d1e7c5e7535f19fef4a857124a
-EVENT raw_saved path=/tmp/opencode/a1-e2e.h1kwU2/out/request-001/download.bin size=201 sha256=17f903d47c6531ec270b6eeb97f3a0de7801b6d1e7c5e7535f19fef4a857124a
-EVENT extracted kind=single path=/tmp/opencode/a1-e2e.h1kwU2/out/request-001/extracted/book.epub entry=Dune.epub ext=epub size=89 sha256=0e7d50a4fe645e24336298d5f1b0ae1463e39a3c96bea5759f7a5ba6848f211d
+EVENT raw_saved path=<tmp>/a1-e2e.h1kwU2/out/request-001/download.bin size=201 sha256=17f903d47c6531ec270b6eeb97f3a0de7801b6d1e7c5e7535f19fef4a857124a
+EVENT extracted kind=single path=<tmp>/a1-e2e.h1kwU2/out/request-001/extracted/book.epub entry=Dune.epub ext=epub size=89 sha256=0e7d50a4fe645e24336298d5f1b0ae1463e39a3c96bea5759f7a5ba6848f211d
 E2E_OK
 ```
 
 Mock server log confirms the wire exchange:
 
 ```text
-MOCK <- NICK Sanguine\r\n
-MOCK <- USER Sanguine 0 * :Sanguine 0.0.19\r\n
-MOCK -> :mock.irc 001 Sanguine :Welcome to mock\r\n
+MOCK <- NICK Redspine\r\n
+MOCK <- USER Redspine 0 * :Redspine 0.0.19\r\n
+MOCK -> :mock.irc 001 Redspine :Welcome to mock\r\n
 MOCK <- JOIN #ebooks\r\n
-MOCK -> :mock.irc 353 Sanguine = #ebooks :Sanguine @bookserver +helper regularuser %mod\r\n
-MOCK -> :mock.irc 366 Sanguine #ebooks :End of /NAMES list.\r\n
+MOCK -> :mock.irc 353 Redspine = #ebooks :Redspine @bookserver +helper regularuser %mod\r\n
+MOCK -> :mock.irc 366 Redspine #ebooks :End of /NAMES list.\r\n
 MOCK -> :mock.irc PING :mock-ping-1\r\n
-MOCK -> :helper!h@mock PRIVMSG Sanguine :<CTCP>VERSION<CTCP>\r\n
+MOCK -> :helper!h@mock PRIVMSG Redspine :<CTCP>VERSION<CTCP>\r\n
 MOCK <- PRIVMSG #ebooks :@search dune\r\n
 MOCK SEARCH_OK payload=@search dune
-MOCK -> :bookserver!srv@mock PRIVMSG Sanguine :<CTCP>DCC SEND "Sanguine_results_for_dune.txt" 2130706433 33419 176<CTCP>\r\n
+MOCK -> :bookserver!srv@mock PRIVMSG Redspine :<CTCP>DCC SEND "Redspine_results_for_dune.txt" 2130706433 33419 176<CTCP>\r\n
 MOCK <- PONG :mock-ping-1\r\n
-MOCK <- NOTICE helper :<CTCP>VERSION Sanguine 0.0.19<CTCP>\r\n
+MOCK <- NOTICE helper :<CTCP>VERSION Redspine 0.0.19<CTCP>\r\n
 MOCK <- PRIVMSG #ebooks :!bookserver Author One - Dune.epub ::INFO:: 12345\r\n
 MOCK ECHO_OK
-MOCK -> :bookserver!srv@mock PRIVMSG Sanguine :<CTCP>DCC SEND "Dune.epub" 2130706433 39209 201<CTCP>\r\n
+MOCK -> :bookserver!srv@mock PRIVMSG Redspine :<CTCP>DCC SEND "Dune.epub" 2130706433 39209 201<CTCP>\r\n
 MOCK DCC_SENT label=results bytes=176 peer=127.0.0.1:54302
 MOCK DCC_SENT label=book bytes=201 peer=127.0.0.1:59512
 MOCK MOCK_OK
@@ -130,7 +130,7 @@ Extracted quarantine file: `request-001/extracted/book.epub`, 89 bytes, SHA-256 
 Negative E2E (same mock, **without** `--test-loopback`) exits nonzero before connecting to DCC:
 
 ```text
-EVENT results_offer sender=bookserver name=Sanguine_results_for_dune.txt size=176 ip=127.0.0.1 port=34465
+EVENT results_offer sender=bookserver name=Redspine_results_for_dune.txt size=176 ip=127.0.0.1 port=34465
 spike_acquire: DCC policy rejected offer: DccReject.IpNotPublic { class: IpClass.Loopback, ip: 127.0.0.1 }
 DENY_OK default policy rejected loopback DCC offer
 ```

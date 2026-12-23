@@ -9,18 +9,18 @@
 
 **Redspine** is a self-hosted library of record plus a native Android reader that knows what you have actually read — built as a real-world test of **Blood**.
 
-> **Naming note:** Redspine is the chosen name (Dec 2026). Many code identifiers, package names, docs and examples still use the earlier placeholder `Sanguine` / `sanguine` until the rename is completed.
+> **Naming note:** Redspine is the chosen name (Dec 2026). Code, package names, binaries, scripts, environment variables, docs and examples use Redspine / redspine; `docs/research/08-blood-community-ecosystem.md` is kept as the historical research note that led to the name change.
 
-> **Status:** design phase, 2026-12-22. These are design documents and research notes; no product code exists yet. **Blood is the first choice for the server, web admin and Android app** (`pkg/http`, `bsqlite`/`sql.sqlite`, `pkg/ui` web + Android, `pkg/zip`, `pkg/image`, …), pinned initially to **Blood v0.0.19** (released 2026-12-22, early pre-alpha). Whatever Blood lacks is **built in Blood or ported** from Rust/other languages; Rust and Rune remain donor code and a gated UI fallback only — not a runtime baseline. See [ADR-005](docs/decisions.md#adr-005--blood-first-reference-implementation-rustrune-are-donorfallback-only), [ADR-014](docs/decisions.md#adr-014--gap-policy-build-in-blood--port--audited-ffi) and [ADR-016](docs/decisions.md#adr-016--blood-pkgui-first-for-web-and-android-ui-rune-only-as-gated-fallback).
+> **Status:** working prototype, 2026-12-23. Design docs 01–08, research notes 01–08, ADRs and the gap register are in place. The Blood server (auth, catalog/FTS5, upload/ingest-to-asset, durable sync, reading/annotations views, OpenLibrary lookup, web admin hosting), Blood wasm admin, OpenSSL TLS egress, Android EPUB reader with progress/highlight sync, and the M1 spike suite are implemented and verified on synthetic/small fixtures — see [docs/measurements](docs/measurements/README.md) and `scripts/verify-m2.sh`. **Blood is pinned to v0.0.19** (`.blood-version`, early pre-alpha; see [docs/research/07-blood-v0.0.19-release.md](docs/research/07-blood-v0.0.19-release.md)). Missing pieces are built in Blood or ported; Rust/Rune remain donor/fallback only (ADR-005/014/016). This is still a personal test project, not production software.
 
 ---
 
 ## What it is
 
-Sanguine is two programs and one library, all in Blood:
+Redspine is two programs and one library, all in Blood:
 
-- **Sanguine server** — a small, efficient, self-hosted Blood server: `pkg/http` for the JSON API, `bsqlite`/`sql.sqlite` (pure-Blood SQLite 3 with WAL, transactions and external-content FTS5) for storage, content-addressed blobs, durable in-process jobs, and an embedded **Blood Web** admin built with `pkg/ui`/`ui.web`. It runs behind Caddy/nginx for TLS.
-- **Sanguine Reader (Android)** — a Blood app using Blood's own retained GPU UI (`pkg/ui` + `ui.android` + C23/Vulkan/JNI NDK host): offline library, ISBN scanning for physical books, share-to-import for ebooks, and a Blood-native reader for reflowable EPUB 2/3 and rasterized PDF.
+- **Redspine server** — a small, efficient, self-hosted Blood server: `pkg/http` for the JSON API, `bsqlite`/`sql.sqlite` (pure-Blood SQLite 3 with WAL, transactions and external-content FTS5) for storage, content-addressed blobs, durable in-process jobs, and an embedded **Blood Web** admin built with `pkg/ui`/`ui.web`. It runs behind Caddy/nginx for TLS.
+- **Redspine Reader (Android)** — a Blood app using Blood's own retained GPU UI (`pkg/ui` + `ui.android` + C23/Vulkan/JNI NDK host): offline library, ISBN scanning for physical books, share-to-import for ebooks, and a Blood-native reader for reflowable EPUB 2/3 and rasterized PDF.
 - A shared Blood workspace (`core`, `text`, `xhtml`, `api`, `store`, `reader`, `ui`, `web`, `android`, `server`, `acquire`, `ffi`) keeps server, web and app on one type system, one text model and one test suite.
 
 ### The three promises v1 must keep
@@ -39,13 +39,13 @@ Sanguine is two programs and one library, all in Blood:
 └──────────────────────────────────┬────────────────────────────────────┘
                                    │ HTTPS /api/v1
 ┌──────────────────────────────────▼────────────────────────────────────┐
-│ Sanguine server (Blood: pkg/http · bsqlite WAL+FTS5 · content blobs)   │
+│ Redspine server (Blood: pkg/http · bsqlite WAL+FTS5 · content blobs)   │
 │ Catalog · Metadata · Ingest · Search · Reading & Sync · Jobs · Auth    │
 │ /admin: Blood Web admin (pkg/ui web wasm; Server-HTML fallback)        │
 └───────┬────────────────────────────────────┬──────────────────────────┘
         │ HTTPS via native TLS FFI           │ local RPC, off by default
   metadata providers                   ┌─────▼─────────────────────────┐
-  (Open Library, Google Books,         │ sanguine acquire-worker       │
+  (Open Library, Google Books,         │ redspine acquire-worker       │
    Hardcover, …)                       │ (Blood) IRC + DCC + extraction│
                                        └───────────────────────────────┘
         reverse proxy (Caddy/nginx) terminates TLS in front of the server
@@ -58,7 +58,7 @@ Sanguine is two programs and one library, all in Blood:
 - **Sync:** per-user append-only ops log with monotonic `seq`, idempotent batched push, cursor pull, snapshots/compaction, HLC ordering and a `log_epoch` that survives backup restores. Shared catalog changes use a separate `catalog_seq` log.
 - **Web admin + Android UI in Blood:** `pkg/ui` web (wasm + JS host) at `/admin`; Android via `ui.android` + the C23/Vulkan/JNI `NativeActivity` host. Both are spikes first (S5/S4): Android host packaging, platform services and accessibility, and Web host maturity are the main unknowns. If S4/S5 proves irrecoverable, Rune may be used **only for that UI shell** after explicit owner approval ([ADR-016](docs/decisions.md#adr-016--blood-pkgui-first-for-web-and-android-ui-rune-only-as-gated-fallback)); server, core, sync and reader stay Blood.
 - **v1 reader scope (Rune-free, Blood-native trade-off):** reflowable EPUB 2/3 with a documented text-centric style subset (paragraphs, headings, emphasis, lists, blockquotes, basic tables, images, links/footnotes; paginated/scroll; themes/typography; TOC; in-book search; bookmarks; highlights/notes) and page-faithful rasterized PDF (fit/zoom/pan, TOC, bookmarks, page-exact progress; no PDF text search/annotations/TTS). Fixed-layout EPUB, CBZ/CBR comics, PDF annotations/search/TTS and TTS/dictionaries are post-v1. No Readium/Kotlin reader.
-- **Acquisition:** OpenBooks’ workflow (IRC search bot → DCC result list → chosen file via DCC) is rebuilt as an optional separate Blood helper process with explicit user configuration, verified TLS via native FFI, DCC address policy, rate limits, quarantine and staged import. Off by default; Sanguine hosts no content.
+- **Acquisition:** OpenBooks’ workflow (IRC search bot → DCC result list → chosen file via DCC) is rebuilt as an optional separate Blood helper process with explicit user configuration, verified TLS via native FFI, DCC address policy, rate limits, quarantine and staged import. Off by default; Redspine hosts no content.
 - **Rust/Rune roles:** donor/port source for missing pieces (HTML parsing, text-layout/selection ideas, test oracles) and a gated UI fallback. No Rust/Rune dependency in the baseline build or runtime.
 
 ---
@@ -103,7 +103,7 @@ Blood-first and Blood `pkg/ui` as primary UI are settled by your direction. Thes
 
 | # | Question | Current default |
 |---|---|---|
-| 1 | Final product/repo name and Android application ID | Name: **Redspine** (chosen Dec 2026); Android application ID still placeholder `dev.luis.sanguine` |
+| 1 | Final product/repo name and Android application ID | Name: **Redspine** (chosen Dec 2026); Android application ID still placeholder `dev.luis.redspine` |
 | 2 | Confirm reader v1 scope | Reflowable EPUB 2/3 (documented style subset) + rasterized PDF; fixed-layout EPUB, CBZ/CBR, PDF text annotations/search/TTS and TTS are post-v1 |
 | 3 | Security boundary for v1 | Reverse-proxy TLS; audited native KDF + outbound TLS via FFI; Blood `std.crypto.Argon2` layer for tests/dev (ADR-015) — confirm this is acceptable for a Blood test project |
 | 4 | UI fallback rule | Blood `pkg/ui` web/Android; if S4/S5 is irrecoverable, Rune only for that UI shell after your explicit approval (ADR-016) |
@@ -118,26 +118,40 @@ More detail in [product doc §8](docs/design/01-product.md#8-open-product-questi
 
 ## Status and next steps
 
-- **Done:** design docs 01–08, research notes 01–07, ADR log, gap register v0; **all eight M1 spikes implemented in parallel and combined** in a root Blood workspace (`workspace.blood`, 18 pinned deps) with a headless integration package.
-- **M1 result (verified):** `bash spikes/run-all.sh` → **PASS=20, FAIL=0, SKIP=1** (run-all skips Android runtime by default); combined scenario prints `INTEGRATION_OK`. The S4 APK runtime was verified separately on an Android 15 API 35 emulator (see M2 progress). Full evidence: [spikes/REPORT.md](spikes/REPORT.md) and [docs/measurements/M1-spikes.md](docs/measurements/M1-spikes.md).
-  - Headlines: N1 HTTP/auth 9 tests + 28 live checks, ~18k req/s sequential at ~7.3 MB RSS; D1 5k works/10k copies seeded in 3.75 s, search p95 22.4 ms (target ≤50 ms); S4 signed 1.02 MB arm64 NativeActivity APK with no DEX (runtime untested); S5 Blood wasm admin ran login→catalog→sign-out in headless Firefox + fallback smoke; S3 PDFium FFI rendered real PDFs (595×842 RGBA, ~0.32 ms warm); S1+S2 31 tests (704-code-point EPUB, jump-to-end zero evidence, reflow/selection goldens); S6 21 tests with 8-seed × 5-device convergence; A1 23 tests + mock IRC/DCC E2E.
-- **Not yet done / blocked:** Android on-device runtime + platform bridges (IME/a11y/Keystore/SAF/share/camera), WebGPU/headed browser + real API wiring for the wasm admin, live TLS proxy/egress FFI, D1+N1+S6 product wiring, reader `pkg/ui` shaping/fonts/NFC/CSS/corpus, PDF on Android, live IRC.
-- **M2–M4 progress (verified 2026-12-23):** file-backed bsqlite server with libsodium Argon2id auth, catalog/FTS5, pairing/devices, upload→EPUB/PDF ingest→staged review→approve→asset pipeline (content-addressed blobs, Range/HEAD asset download), durable `/api/v1/sync/*`, derived reading/annotations/overview APIs, OpenLibrary metadata lookup over OpenSSL TLS egress, and the wired Blood wasm admin (setup/login, catalog add/search, upload, imports review/approve/reject, work detail, metadata lookup fill). Android app pairs with the real server, renders the real catalog, downloads and reads uploaded EPUBs with reflowable pagination, dwell-gated evidence/position sync, resume and offline outbox retry. One-shot checks: `bash scripts/verify-m2.sh` → **M2_CHECKS PASS=20 FAIL=0** (10 sync-store, 14 server, 3 egress, 3 metadata, 25 web VM, 24 Android core tests; 24–26 TLS live, 78 server contract, 62 ingest live, 63 sync live, 11 metadata live checks; real-server browser smoke; Android APK build). Android runtime separately: existing suite **56/56**, reader/annotations suite **65/65** on API 35 emulator. Docs: [M2-product.md](docs/measurements/M2-product.md), [M3-ingest.md](docs/measurements/M3-ingest.md), [M4-reader.md](docs/measurements/M4-reader.md).
-- **Still open:** Android PDF viewer (EPUB only), cross-page selection/note-edit UI, Android TLS bridge + Keystore token storage + soft IME, ingest job queue/cover extraction/auto-approve and broader metadata, metadata cache/claims/jobs and more providers, acquisition TLS worker, sync compaction, physical-device Android checks.
+- **Design and research:** design docs 01–08, research notes 01–08, ADR log and gap register are written. The chosen product name is **Redspine** (research note 08 explains the rename).
+- **M1 spikes (verified):** `bash spikes/run-all.sh` → **PASS=20, FAIL=0, SKIP=1** (S4 runtime skipped by default; separately verified on an Android 15 emulator); combined integration scenario prints `INTEGRATION_OK`. Evidence: [spikes/REPORT.md](spikes/REPORT.md), [docs/measurements/M1-spikes.md](docs/measurements/M1-spikes.md).
+- **M2–M4 product slice (verified 2026-12-23):**
+  - `packages/server`: file-backed bsqlite server with libsodium Argon2id auth, sessions/CSRF, pairing/Bearer devices, catalog + FTS5 search, work edit/delete, resumable uploads → EPUB/PDF analysis → staged import review/approve/reject → content-addressed asset blobs, asset HEAD/Range/ETag download, durable `/api/v1/sync/*` (push/pull/snapshot/catalog/status), derived work reading/annotations/overview APIs, work detail with editions/copies/assets, `/admin` hosting, OpenLibrary metadata lookup.
+  - `packages/web`: Blood wasm admin (zero imports, strict CSP) wired to the real API — setup/login, catalog search/add, upload with chunked bridge, imports review/edit/approve/reject, work detail with synced reading progress/annotations, continue-reading overview, two-step delete, metadata lookup filling the Add form.
+  - `packages/sync-store`: strict codec for all 11 sync ops, transactional persistence, replay/conflict copies, pull paging/410, epoch 409, snapshot personal JSON.
+  - `packages/egress`: OpenSSL FFI HTTPS + raw TLS stream with chain/hostname verification and no plaintext fallback (Linux x86-64).
+  - `packages/metadata`: ISBN-10/13 validation + OpenLibrary search/ISBN parsing + covers, wired to `GET /api/v1/metadata/lookup`.
+  - `packages/android`: product app pairs via code, stores/reuses Bearer token, renders real catalog, downloads and reads EPUBs with reflowable pagination, dwell-gated evidence/position sync + resume + persistent outbox, and line-based highlight/note annotations; APK builds arm64-v8a signed, no DEX.
+- **Verification:** offline CI gate (`REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 REDSPINE_SKIP_ANDROID=1 bash scripts/verify-m2.sh`) passes **17/17**; full local run passes **20/20**; Android runtime suites pass **56/56** (pairing/catalog) and **65/65** (reader/annotations) on an API 35 emulator. Benchmark: ~118.8 EPUB ingests/s, p50 7.64 ms/book ([docs/measurements/M3-ingest.md](docs/measurements/M3-ingest.md)).
+- **CI:** `.github/workflows/ci.yml` runs workspace check/tests, web build/tests, server live tests (offline gate), Android core tests + APK build, plus a non-blocking public-network smoke job, using pinned Blood v0.0.19 (`.blood-version`).
+- **Still open / not production-ready:** Android PDF viewer (EPUB text reader only), cross-page selection/note-edit UI, Android TLS/Keystore/soft IME, ingest job queue/covers/auto-approve and broader metadata claims/cache/providers, acquisition IRC worker, sync compaction/archive, physical-device Android checks. See [docs/measurements](docs/measurements/README.md) and the gap register.
 
 ### Repository layout (current)
 
 ```text
-sanguine/
-├── README.md
-├── workspace.blood / package.lock     root Blood workspace (7 product spikes + integration, 18 pinned deps)
-├── spikes/                           S1+S2, S3, S4, S5, D1, N1, A1, S6 + integration + run-all.sh + REPORT.md
+redspine/
+├── README.md, THIRD_PARTY_NOTICES.md, .blood-version, workspace.blood, package.lock
+├── .github/workflows/ci.yml         pinned Blood v0.0.19 CI (core/server/web, Android, public smoke)
+├── assets/                          redspine-logo.png / -256.png / .svg
+├── packages/
+│   ├── server/                      redspine_server (pkg/http, bsqlite, auth, ingest, sync, reading APIs, /admin)
+│   ├── web/                         redspine_web (pkg/ui + ui.web wasm admin)
+│   ├── sync-store/                  redspine_sync_store (codec, persistence, replay, snapshot JSON)
+│   ├── egress/                      redspine_egress (OpenSSL FFI HTTPS + TLS stream)
+│   ├── metadata/                    redspine_metadata (OpenLibrary adapter)
+│   └── android/                     Redspine Reader Android app + core model + copied C23/Vulkan host
+├── scripts/verify-m2.sh             one-shot local verification
+├── spikes/                          M1 feasibility spikes (S1+S2, S3, S4, S5, D1, N1, A1, S6) + integration + run-all.sh + REPORT.md
 └── docs/
-    ├── decisions.md
-    ├── gap-register.md
-    ├── measurements/                  M1-spikes.md, per-spike links
-    ├── design/      01-product … 08-roadmap
-    └── research/    01-library-managers … 07-blood-v0.0.19-release
+    ├── decisions.md, gap-register.md
+    ├── measurements/                M1-spikes.md, M2-product.md, M3-ingest.md, M4-reader.md
+    ├── design/                      01-product … 08-roadmap
+    └── research/                    01-library-managers … 08-blood-community-ecosystem
 ```
 
-No license has been chosen yet. The working title and package names are placeholders until confirmed.
+No project license has been chosen yet. Third-party components and tooling are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

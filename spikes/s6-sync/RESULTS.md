@@ -26,7 +26,7 @@ encoding. Everything is deterministic and runs from `blood test` / `blood run`.
 ## Commands and output
 
 All commands run from `spikes/s6-sync/` with
-`PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH`.
+`PATH=<blood-bin>:$PATH`.
 
 ```text
 $ blood check

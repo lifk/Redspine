@@ -7,7 +7,7 @@
 
 ## 1. Environment and versions
 
-- Compiler: `/tmp/opencode/blood-bin/v0.0.19/blood` — `blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)`
+- Compiler: `<blood-bin>/blood` — `blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)`
 - Host: Linux x86-64, Clang 23.1.5, glibc 2.44
 - `pkg/pdf` dependency: locked from `https://github.com/anomalyco/blood.git` tag `v0.0.19`, commit `2d107f137191b2c89b36998034017627a48fbf34`, path `pkg/pdf`, hash `blake3:ed32babf7bb72b1c714c8b66d61e59a2675117ad2ae3aa9251f5fce1826861ee` (see `package.lock`)
 - PDFium prebuilt: `bblanchon/pdfium-binaries` release **chromium/8218** (published 2026-12-20T16:00:46Z), PDFium **161.0.8218.0**
@@ -35,7 +35,7 @@ s3-pdf/
   RESULTS.md             this file
 ```
 
-Only regular files inside this directory are used by the package. `libpdfium.so` stays under `/tmp/opencode/pdfium-test/` as instructed (not shipped in the spike tree).
+Only regular files inside this directory are used by the package. `libpdfium.so` stays under `<tmp>/pdfium-test/` as instructed (not shipped in the spike tree).
 
 ---
 
@@ -52,7 +52,7 @@ Only regular files inside this directory are used by the package. `libpdfium.so`
 | Fixture | Parse/check | Pages (quick / collected) | Structure | Text |
 |---|---|---|---|---|
 | `real_dummy.pdf` (13,264 B) | ok, v1.4, ~117 µs | 1 / 1 | 15 objects, 3 streams, 0 compressed | `text_len=21`, 1 form-feed; **not readable** — raw control/single-byte codes, `"Dummy PDF file"` is NOT recovered |
-| `simple_1page.pdf` (1,412 B) | ok, v1.4, ~7.7 µs | 1 / 1 | 20 objects, 1 stream | 53 bytes, readable, text "Sanguine S3 - page one" + "Blood pkg/pdf + PDFium spike", 1 form-feed |
+| `simple_1page.pdf` (1,412 B) | ok, v1.4, ~7.7 µs | 1 / 1 | 20 objects, 1 stream | 53 bytes, readable, text "Redspine S3 - page one" + "Blood pkg/pdf + PDFium spike", 1 form-feed |
 | `simple_2page.pdf` (1,771 B) | ok, v1.4, ~6.1 µs | 2 / 2 | 20 objects, 2 streams | 94 bytes, both pages readable, 2 form-feeds |
 | `encrypted_rc4.pdf` (1,725 B) | `Error.Unsupported { what: "encrypted PDF" }` | — | — | — |
 | `corrupt.pdf` (39 B) | `Error.MissingStartXref` (classified `MissingXrefOrTrailer`) | — | — | — |
@@ -71,7 +71,7 @@ Tests assert page count agreement (`quick_page_count == collect_pages.len`), str
 - **No TOC/outline extraction API** in the published surface inspected (reader PDF TOC is not covered by `pkg/pdf`).
 - Built-in safety limits are generous: 512 MiB file, 128 MiB stream decode, 256 MiB cumulative text decode/output, 1,000,000 pages, depth 64, xref chain 128.
 
-So for Sanguine: `pkg/pdf` is sufficient for fast page count / structural validation / simple ASCII raw text (and future split/merge), but the reader needs a native rasterizer, and server text extraction of arbitrary PDFs must not rely on its text output.
+So for Redspine: `pkg/pdf` is sufficient for fast page count / structural validation / simple ASCII raw text (and future split/merge), but the reader needs a native rasterizer, and server text extraction of arbitrary PDFs must not rely on its text output.
 
 ---
 
@@ -114,7 +114,7 @@ Test `fake rasterizer is deterministic, RGBA, non-blank and readable through the
 ```sh
 curl -fsSL -o pdfium-linux-x64.tgz \
   https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8218/pdfium-linux-x64.tgz
-# tar xzf into /tmp/opencode/pdfium-test/linux-x64
+# tar xzf into <tmp>/pdfium-test/linux-x64
 ```
 
 | Artifact | Size | SHA-256 |
@@ -140,28 +140,28 @@ int32_t s3_pdfium_render_page(void *doc, int32_t page_index, double scale, int32
 const char *s3_pdfium_build_info(void);
 ```
 
-- Blood binding: `pub shareable extern service PdfiumLib { ... } = "s3_pdfium_..."` in `pdfium_ffi.blood`. `package.blood` declares `ffi: Ffi { symbols: [...], linux: Link { c_sources: ["pdfium_shim.c"], include_dirs: ["include"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", ...] } }`. Blood compiles the shim with Clang. (A downstream Sanguine package consuming `spike_pdf` would add `Dep { name: "spike_pdf", allow_ffi: true }`; this root package declares the `Ffi` block directly.)
+- Blood binding: `pub shareable extern service PdfiumLib { ... } = "s3_pdfium_..."` in `pdfium_ffi.blood`. `package.blood` declares `ffi: Ffi { symbols: [...], linux: Link { c_sources: ["pdfium_shim.c"], include_dirs: ["include"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", ...] } }`. Blood compiles the shim with Clang. (A downstream Redspine package consuming `spike_pdf` would add `Dep { name: "spike_pdf", allow_ffi: true }`; this root package declares the `Ffi` block directly.)
 - Rendering details: `FPDFBitmap_CreateEx(w, h, FPDFBitmap_BGRA, out_rgba, w*4)` uses the caller's RGBA buffer as an external BGRA scan buffer, fills white `0xFFFFFFFF`, calls `FPDF_RenderPageBitmap(bitmap, page, 0, 0, w, h, rotate_steps, 0)`, then swaps B↔R in place and forces A=255. Output is opaque RGBA, row-major, top-left origin.
 - Rotation uses the `rotate` argument of `FPDF_RenderPageBitmap` (0–3), **not** `FPDFPage_SetRotation`; the latter mutates the loaded page and leaked rotation into later renders during development.
 - The shim **copies the input PDF bytes** into its handle: `FPDF_LoadMemDocument64` requires the buffer to remain valid for the document's lifetime, while a Blood slice passed to `open` cannot be retained across calls. Without the copy, lazy parsing at render time read freed/reused memory and produced an all-white page (observed and fixed).
-- The shim loads `libpdfium.so` via `dlopen` at runtime (path order: `$SPIKE_PDFIUM_LIB`, `/tmp/opencode/pdfium-test/linux-x64/lib/libpdfium.so`, `lib/libpdfium.so`, `libpdfium.so`). Reasons:
+- The shim loads `libpdfium.so` via `dlopen` at runtime (path order: `$SPIKE_PDFIUM_LIB`, `<pdfium-lib>`, `lib/libpdfium.so`, `libpdfium.so`). Reasons:
   1. Blood v0.0.19 rejects `include_dirs`/`lib_dirs` outside the package, rejects `-L`/`-Wl,-rpath` path flags, and rejects symbolic links inside the package (`lib/libpdfium.so: is a symbolic link`). Vendoring `fpdfview.h` in `include/` and loading the .so at runtime keeps the package self-contained without copying an 8 MiB binary into the spike tree.
   2. A direct-link build with a copied `lib/libpdfium.so` and `ld_flags: ["-Wl,-rpath,lib"]` did run the benchmark from the package directory, but Blood's test runner clears `LD_LIBRARY_PATH` for pure tests (they got `error while loading shared libraries: libpdfium.so`). `dlopen` removes the load-time dependency, so fake tests stay pure and `blood test` needs no environment variables.
 - `s3_ensure_lib` uses an atomic flag + one-time `FPDF_InitLibrary()`; each document handle is an allocated wrapper { doc, copied bytes }. Maximum render target is 16,384 px per side / 64M pixels; scale allowed 0 < s <= 64.
 
 ### 5.3 Render verification (Linux x86-64)
 
-Command: `blood build spike_pdf.main -o /tmp/opencode/pdfium-test/spike_bench && /tmp/opencode/pdfium-test/spike_bench`
+Command: `blood build spike_pdf.main -o <tmp>/pdfium-test/spike_bench && <tmp>/pdfium-test/spike_bench`
 
 | Fixture / request | Result | RGBA bytes | Non-blank pixels | SHA-256 of RGBA |
 |---|---|---:|---:|---|
 | `real_dummy.pdf` page 0, scale 1.0, rot 0 | **595×842**, well-formed, alpha 255, top-left white | 2,003,960 | 1,055 | `ea27272796d13a02896b3a9470d61eb24ef40462d8cff471c7c7a94ce154005f` |
-| `simple_2page.pdf` page 0, scale 1.0, rot 0 | 400×300 | 480,000 | 29,977 | `31e00b8e792cac2f1ef8f1b6d5b754c381a617d709095ae018d348530b1b644c` |
-| `simple_2page.pdf` page 1, scale 1.0, rot 0 | 400×300 | 480,000 | 50,252 | `7b2464dde4768bec1a272391034b15431325e7d423428fa1804ddaa637ca0fef` |
-| `simple_2page.pdf` page 0, scale 1.0, rot 90° | **300×400** (axes swapped) | 480,000 | 29,855 | `76c8f4ff1185811dfde6beea638cf10eea6f1ffb6bbe8ca371cb07fc423fca1a` |
+| `simple_2page.pdf` page 0, scale 1.0, rot 0 | 400×300 | 480,000 | 29,977 | `8b75cc3ab722623fa78e6b99fc43d30bcbb721f8193d89d6bce9134c5808eee2` |
+| `simple_2page.pdf` page 1, scale 1.0, rot 0 | 400×300 | 480,000 | 50,252 | `c548e20e8f9c2efa7802beae8642985e119dd49b3412b48bf80987ccabe5aafe` |
+| `simple_2page.pdf` page 0, scale 1.0, rot 90° | **300×400** (axes swapped) | 480,000 | 29,855 | `da2a83d5a5afbe81fdfe8d1231fa5408d5182476907c042ad32604077aec9018` |
 
 - FNV-1a of real_dummy RGBA: `4137918309218393204`.
-- The raw RGBA was written to `/tmp/opencode/pdfium-test/real_dummy_595x842.rgba` and `simple_2page_p0_400x300.rgba`. Independent `sha256sum` matches the Blood-computed hash for both files.
+- The raw RGBA was written to `<tmp>/pdfium-test/real_dummy_595x842.rgba` and `simple_2page_p0_400x300.rgba`. Independent `sha256sum` matches the Blood-computed hash for both files.
 - Tests also assert: second render equals first; page 0 ≠ page 1; rotated ≠ unrotated; scale 0.5 → 200×150; invalid page 2 → `InvalidPage`; scale 0 → `InvalidScale`; scale 40 → `BitmapTooLarge`; encrypted → `DocumentEncrypted`; corrupt/truncated/junk → `CorruptDocument` (or `DocumentOpenFailed`).
 - `page_count`: real_dummy 1, simple_2page 2, encrypted/corrupt/truncated fail at open. Encrypted fails at `FPDF_LoadMemDocument64` with PDFium error 4 mapped to `RasterError.DocumentEncrypted`; corrupt/truncated map PDFium error 3 to `RasterError.CorruptDocument` — no password prompt support yet, by design (v1 rejects encrypted PDFs gracefully).
 
@@ -227,7 +227,7 @@ Downloaded SHA-256: arm64 `a6c7d074a41e049d61b6ca748fa87baed9da92db2e70f66e84cfd
 - Small corpus (3 valid PDFs + 3 negative fixtures): no 100 MB+/500-page document, scanned/image-only PDF, CJK/RTL, or memory-pressure/OOM testing.
 - `pkg/pdf` text extraction is ASCII-only; real PDF with non-embedded font gave raw bytes. Full text/ToUnicode/CID is a known gap (not needed for v1 PDF display).
 - PDFium shim has no password entry (encrypted PDFs are rejected), no TOC/outline extraction, no annotations rendering flag (`FPDF_ANNOT`) tested, and no concurrent-render thread-safety test. The shim copies the whole PDF per `open`; a production reader should keep one open document and cache it, with explicit linear/closed-handle enforcement instead of a `Copy` handle wrapper.
-- `FPDF_RenderPageBitmap` runs on the caller's thread; Sanguine must still render off the UI thread and add the bounded page cache (current ±1 + thumbnails).
+- `FPDF_RenderPageBitmap` runs on the caller's thread; Redspine must still render off the UI thread and add the bounded page cache (current ±1 + thumbnails).
 - License/notices: PDFium is BSD-3-Clause with third-party licenses (see extracted `licenses/` and `include/PDFIUM_LICENSE.txt`); ship notices with the app and pin the release/commit.
 - Lint is advisory-only here: `blood check` is clean; `blood test` 9/9; `blood lint` reports benchmark catch-all warnings/unwired test-only exports, not failures.
 
@@ -236,8 +236,8 @@ Downloaded SHA-256: arm64 `a6c7d074a41e049d61b6ca748fa87baed9da92db2e70f66e84cfd
 ## 9. Commands and output (final state)
 
 ```sh
-cd /home/luis/Projects/sanguine/spikes/s3-pdf
-export PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH
+cd <repo>/spikes/s3-pdf
+export PATH=<blood-bin>:$PATH
 
 blood pkg lock
 # pkg: 1 verified dependencies
@@ -249,19 +249,19 @@ blood test
 # ok listed=0 picked=9 executed=9 passed=9 failed=0 skipped=0 refused=0
 #   (3 rasterizer, 3 pkg/pdf probe, 3 PDFium FFI tests)
 
-blood build spike_pdf.main -o /tmp/opencode/pdfium-test/spike_bench
-# ok: built spike_pdf.main -> /tmp/opencode/pdfium-test/spike_bench
+blood build spike_pdf.main -o <tmp>/pdfium-test/spike_bench
+# ok: built spike_pdf.main -> <tmp>/pdfium-test/spike_bench
 
-/tmp/opencode/pdfium-test/spike_bench
+<tmp>/pdfium-test/spike_bench
 ```
 
-Benchmark output (final run; `spike_bench` output saved at `/tmp/opencode/pdfium-test/bench.txt`):
+Benchmark output (final run; `spike_bench` output saved at `<tmp>/pdfium-test/bench.txt`):
 
 ```text
 == pkg/pdf probe (blood v0.0.19) ==
 pkg/pdf fixture=real_dummy.pdf bytes=13264 pages=1 quick=1 agree=true v=1.4 objects=15 streams=3 compressed=0 text_len=21 ff=1 text="<raw control bytes>" probe_ns=116719
-pkg/pdf fixture=simple_1page.pdf bytes=1412 pages=1 quick=1 agree=true v=1.4 objects=20 streams=1 compressed=0 text_len=53 ff=1 text="Sanguine S3 - page one|Blood pkg/pdf + PDFium spike|" probe_ns=7685
-pkg/pdf fixture=simple_2page.pdf bytes=1771 pages=2 quick=2 agree=true v=1.4 objects=20 streams=2 compressed=0 text_len=94 ff=2 text="Sanguine S3 - page one|Blood pkg/pdf + PDFium spike|Sanguine S3 - page two|second page text|" probe_ns=6091
+pkg/pdf fixture=simple_1page.pdf bytes=1412 pages=1 quick=1 agree=true v=1.4 objects=20 streams=1 compressed=0 text_len=53 ff=1 text="Redspine S3 - page one|Blood pkg/pdf + PDFium spike|" probe_ns=7685
+pkg/pdf fixture=simple_2page.pdf bytes=1771 pages=2 quick=2 agree=true v=1.4 objects=20 streams=2 compressed=0 text_len=94 ff=2 text="Redspine S3 - page one|Blood pkg/pdf + PDFium spike|Redspine S3 - page two|second page text|" probe_ns=6091
 encrypted_rc4.pdf kind=PdfFailureKind.EncryptedOrUnsupported detail=unsupported PDF feature: encrypted PDF probe_ns=3136
 corrupt.pdf kind=PdfFailureKind.MissingXrefOrTrailer detail=missing or invalid startxref/EOF marker probe_ns=721
 truncated.pdf kind=PdfFailureKind.MissingXrefOrTrailer detail=missing or invalid startxref/EOF marker probe_ns=231
@@ -276,21 +276,21 @@ pdfium real_dummy pages=1 page=0 scale=1.0 dims=595x842 bytes=2003960 nonblank=1
 pdfium real_dummy corner_pixels tl=Option.Some { value: (255, 255, 255, 255) } center=Option.Some { value: (255, 255, 255, 255) }
 latency real_dummy iters=20 open_ms_min=0 open_ms_p50=0 count_ns_min=20 count_ns_p50=20 render_ms_min=0 render_ms_p50=0 render_ms_max=0
 latency_ns open_min=6513 open_p50=7494 count_min=20 render_min=301106 render_p50=324791
-pdfium simple_2page pages=2 p0=400x300 nonblank=29977 sha256=31e00b8e792cac2f1ef8f1b6d5b754c381a617d709095ae018d348530b1b644c
-pdfium simple_2page p1=400x300 nonblank=50252 sha256=7b2464dde4768bec1a272391034b15431325e7d423428fa1804ddaa637ca0fef
-pdfium simple_2page p0_rot90=300x400 nonblank=29855 sha256=76c8f4ff1185811dfde6beea638cf10eea6f1ffb6bbe8ca371cb07fc423fca1a
+pdfium simple_2page pages=2 p0=400x300 nonblank=29977 sha256=8b75cc3ab722623fa78e6b99fc43d30bcbb721f8193d89d6bce9134c5808eee2
+pdfium simple_2page p1=400x300 nonblank=50252 sha256=c548e20e8f9c2efa7802beae8642985e119dd49b3412b48bf80987ccabe5aafe
+pdfium simple_2page p0_rot90=300x400 nonblank=29855 sha256=da2a83d5a5afbe81fdfe8d1231fa5408d5182476907c042ad32604077aec9018
 pdfium simple_2page p0_vs_p1_equal=false p0_vs_rot_equal=false
 ```
 
 (The bench escapes `\x0c` page terminators as raw terminal control chars; the real_dummy text line above is represented as `<raw control bytes>` because it is not valid readable text.)
 
-Note for reproducing: `libpdfium.so` is expected at `/tmp/opencode/pdfium-test/linux-x64/lib/libpdfium.so` or set `SPIKE_PDFIUM_LIB=/path/to/libpdfium.so`. Fake and `pkg/pdf` tests run without PDFium loaded; `blood build`/tests need the PDFium tarball extracted at that path.
+Note for reproducing: `libpdfium.so` is expected at `<pdfium-lib>` or set `SPIKE_PDFIUM_LIB=/path/to/libpdfium.so`. Fake and `pkg/pdf` tests run without PDFium loaded; `blood build`/tests need the PDFium tarball extracted at that path.
 
 ---
 
-## 10. Next steps toward Sanguine v1
+## 10. Next steps toward Redspine v1
 
-1. Move the shim + `PdfiumLib` extern service into Sanguine's `packages/ffi` (only FFI package), with root `allow_ffi` grants; keep `PageRasterizer` in `reader` and add the bounded page cache + worker rendering.
+1. Move the shim + `PdfiumLib` extern service into Redspine's `packages/ffi` (only FFI package), with root `allow_ffi` grants; keep `PageRasterizer` in `reader` and add the bounded page cache + worker rendering.
 2. Cross-compile/package PDFium Android arm64-v8a and x86_64 `.so` into split APKs with 16 KB alignment, license notices, and verify `dlopen` path / `System.loadLibrary` strategy on device (confirm JNI/NDK host linkage in S4).
 3. Expand the PDF corpus (20+ real PDFs incl. scanned, CJK/RTL, 100 MB+/500+ pages), test OOM/memory ceiling, render off UI thread, and validate page count against `coord_total`.
 4. Decide password policy (likely reject encrypted PDFs in v1, wire `FPDF_LoadMemDocument64` password if later allowed) and optionally add PDFium outline/TOC extraction.

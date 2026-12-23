@@ -21,12 +21,12 @@ All eight spikes are complete and combined: see [M1-spikes.md](M1-spikes.md) for
 
 | Package | Record | Status |
 |---|---|---|
-| `packages/server` (`sanguine_server`) | [packages/server/RESULTS.md](../../packages/server/RESULTS.md) | **done (core + sync + ingest + reading APIs)** — 14 tests; 78 contract + 62 ingest + 63 sync live checks; restart persisted |
-| `packages/sync-store` (`sanguine_sync_store`) | [packages/sync-store/RESULTS.md](../../packages/sync-store/RESULTS.md) | **done** — 10 tests incl. snapshot JSON; replay hash parity; file-backed |
-| `packages/web` (`sanguine_web`) | [packages/web/RESULTS.md](../../packages/web/RESULTS.md) | **done** — wasm 1,106,097 B; 25 VM tests; real-server Firefox smoke OK (upload/imports/approve/reject/detail/metadata) |
-| `packages/egress` (`sanguine_egress`) | [packages/egress/RESULTS.md](../../packages/egress/RESULTS.md) | **done (Linux x86-64)** — 3/3 tests + 26/26 live TLS checks (local mock + public); Android ABI pending |
-| `packages/metadata` (`sanguine_metadata`) | [packages/metadata/RESULTS.md](../../packages/metadata/RESULTS.md) | **done (OpenLibrary)** — 3/3 tests + 11/11 live lookup checks via `/api/v1/metadata/lookup` |
-| `packages/android` (`sanguine_android`) | [packages/android/RESULTS.md](../../packages/android/RESULTS.md) | **wired + emulator-verified** — 24 core tests; APK 1,937,836 B; 56/56 base + 65/65 reader/annotations runtime checks (pairing, catalog, EPUB reader, dwell-gated sync, resume, outbox; plain HTTP dev, no TLS/Keystore/IME yet) |
+| `packages/server` (`redspine_server`) | [packages/server/RESULTS.md](../../packages/server/RESULTS.md) | **done (core + sync + ingest + reading APIs)** — 14 tests; 78 contract + 62 ingest + 63 sync live checks; restart persisted |
+| `packages/sync-store` (`redspine_sync_store`) | [packages/sync-store/RESULTS.md](../../packages/sync-store/RESULTS.md) | **done** — 10 tests incl. snapshot JSON; replay hash parity; file-backed |
+| `packages/web` (`redspine_web`) | [packages/web/RESULTS.md](../../packages/web/RESULTS.md) | **done** — wasm 1,106,097 B; 25 VM tests; real-server Firefox smoke OK (upload/imports/approve/reject/detail/metadata) |
+| `packages/egress` (`redspine_egress`) | [packages/egress/RESULTS.md](../../packages/egress/RESULTS.md) | **done (Linux x86-64)** — 3/3 tests + 26/26 live TLS checks (local mock + public); Android ABI pending |
+| `packages/metadata` (`redspine_metadata`) | [packages/metadata/RESULTS.md](../../packages/metadata/RESULTS.md) | **done (OpenLibrary)** — 3/3 tests + 11/11 live lookup checks via `/api/v1/metadata/lookup` |
+| `packages/android` (`redspine_android`) | [packages/android/RESULTS.md](../../packages/android/RESULTS.md) | **wired + emulator-verified** — 24 core tests; APK 1,933,740 B; 56/56 base + 65/65 reader/annotations runtime checks (pairing, catalog, EPUB reader, dwell-gated sync, resume, outbox; plain HTTP dev, no TLS/Keystore/IME yet) |
 
 Full M2 summary and verified numbers: [M2-product.md](M2-product.md); one-shot check script: `bash scripts/verify-m2.sh` (PASS=20 FAIL=0).
 

@@ -1,4 +1,4 @@
-/* Sanguine M2 audited-native TLS egress shim (OpenSSL libssl/libcrypto).
+/* Redspine M2 audited-native TLS egress shim (OpenSSL libssl/libcrypto).
  *
  * Trust boundary: OpenSSL executes as trusted native code. Blood owns URLs, HTTP framing,
  * policy and limits; this shim owns DNS/TCP connect, SNI, certificate-chain and hostname
@@ -44,7 +44,7 @@ typedef struct {
     SSL *ssl;
     int timed_out;
     uint32_t timeout_ms;
-} sanguine_tls_conn;
+} redspine_tls_conn;
 
 static void set_err(char *buf, size_t cap, size_t *len, const char *msg) {
     if (!buf || cap == 0) return;
@@ -153,7 +153,7 @@ static int connect_with_timeout(const char *host, uint32_t port, uint32_t timeou
 }
 
 /* Performs TLS handshake on non-blocking fd with deadline. */
-static int tls_handshake(sanguine_tls_conn *c, uint32_t timeout_ms, char *err_buf, size_t err_cap, size_t *err_len) {
+static int tls_handshake(redspine_tls_conn *c, uint32_t timeout_ms, char *err_buf, size_t err_cap, size_t *err_len) {
     int64_t deadline = now_ms() + (int64_t)timeout_ms;
     for (;;) {
         ERR_clear_error();
@@ -197,7 +197,7 @@ static int tls_handshake(sanguine_tls_conn *c, uint32_t timeout_ms, char *err_bu
 
 /* host: UTF-8 bytes, port 1..65535, timeout_ms > 0, ca_file optional (empty = system trust store).
  * Returns opaque handle or NULL with err_code/err_buf set. */
-void *sanguine_tls_connect(
+void *redspine_tls_connect(
     const uint8_t *host_ptr,
     size_t host_len,
     uint32_t port,
@@ -315,7 +315,7 @@ void *sanguine_tls_connect(
         set_openssl_err(err_buf, err_cap, err_len, "TLS session setup failed");
         return NULL;
     }
-    sanguine_tls_conn tmp;
+    redspine_tls_conn tmp;
     tmp.fd = fd;
     tmp.ctx = ctx;
     tmp.ssl = ssl;
@@ -329,7 +329,7 @@ void *sanguine_tls_connect(
         *out_err_code = hrc;
         return NULL;
     }
-    sanguine_tls_conn *conn = (sanguine_tls_conn *)malloc(sizeof(*conn));
+    redspine_tls_conn *conn = (redspine_tls_conn *)malloc(sizeof(*conn));
     if (!conn) {
         SSL_shutdown(ssl);
         SSL_free(ssl);
@@ -348,8 +348,8 @@ void *sanguine_tls_connect(
 }
 
 /* Writes all bytes (blocking with poll); returns bytes written >0 or negative error. */
-int64_t sanguine_tls_write(void *handle, const uint8_t *data, size_t len) {
-    sanguine_tls_conn *c = (sanguine_tls_conn *)handle;
+int64_t redspine_tls_write(void *handle, const uint8_t *data, size_t len) {
+    redspine_tls_conn *c = (redspine_tls_conn *)handle;
     if (!c || !c->ssl || (!data && len > 0)) return TLSE_INVALID_ARG;
     if (len == 0) return 0;
     size_t off = 0;
@@ -370,8 +370,8 @@ int64_t sanguine_tls_write(void *handle, const uint8_t *data, size_t len) {
 }
 
 /* Reads up to cap bytes; returns >0 bytes, 0 clean TLS close, or negative error. */
-int64_t sanguine_tls_read(void *handle, uint8_t *buf, size_t cap) {
-    sanguine_tls_conn *c = (sanguine_tls_conn *)handle;
+int64_t redspine_tls_read(void *handle, uint8_t *buf, size_t cap) {
+    redspine_tls_conn *c = (redspine_tls_conn *)handle;
     if (!c || !c->ssl || !buf || cap == 0) return TLSE_INVALID_ARG;
     size_t n = cap > 65536u ? 65536u : cap;
     for (;;) {
@@ -389,8 +389,8 @@ int64_t sanguine_tls_read(void *handle, uint8_t *buf, size_t cap) {
     }
 }
 
-void sanguine_tls_close(void *handle) {
-    sanguine_tls_conn *c = (sanguine_tls_conn *)handle;
+void redspine_tls_close(void *handle) {
+    redspine_tls_conn *c = (redspine_tls_conn *)handle;
     if (!c) return;
     if (c->ssl) {
         SSL_shutdown(c->ssl);
@@ -402,8 +402,8 @@ void sanguine_tls_close(void *handle) {
 }
 
 /* Copies a summary like "TLSv1.3 TLS_AES_256_GCM_SHA384 verify=0" into out_buf; returns length. */
-int64_t sanguine_tls_peer_summary(void *handle, uint8_t *out_buf, size_t cap) {
-    sanguine_tls_conn *c = (sanguine_tls_conn *)handle;
+int64_t redspine_tls_peer_summary(void *handle, uint8_t *out_buf, size_t cap) {
+    redspine_tls_conn *c = (redspine_tls_conn *)handle;
     if (!c || !c->ssl || !out_buf || cap == 0) return TLSE_INVALID_ARG;
     const char *ver = SSL_get_version(c->ssl);
     const char *cipher = SSL_get_cipher_name(c->ssl);

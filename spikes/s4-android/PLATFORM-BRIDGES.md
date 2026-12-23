@@ -1,6 +1,6 @@
 # S4 platform bridge scope (Android)
 
-This is a source-inspection-backed gap list for the Sanguine Android app after building
+This is a source-inspection-backed gap list for the Redspine Android app after building
 the S4 spike. It deliberately does **not** claim any runtime behaviour that was not
 observed on a device or emulator.
 

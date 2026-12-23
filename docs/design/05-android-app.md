@@ -1,4 +1,4 @@
-# 05 — Android app (Sanguine Reader: Blood + Blood UI)
+# 05 — Android app (Redspine Reader: Blood + Blood UI)
 
 **Status:** working draft · 2026-12-22  
 **Depends on:** [01-product](01-product.md), [04-reading-sync](04-reading-sync.md), [07-api-contract](07-api-contract.md), [03-server-architecture](03-server-architecture.md).  
@@ -8,14 +8,14 @@
 
 ## 1. Role and shape
 
-Sanguine Reader is a **Blood-written Android app** using Blood's own UI stack (`pkg/ui` + `pkg/ui.android` + the C23/Vulkan/JNI NDK host). The server, shared core, reader, sync and app UI are all Blood. Rust/Rune are donor code for missing pieces and a gated fallback UI option only (ADR-006/014/016), not part of the baseline.
+Redspine Reader is a **Blood-written Android app** using Blood's own UI stack (`pkg/ui` + `pkg/ui.android` + the C23/Vulkan/JNI NDK host). The server, shared core, reader, sync and app UI are all Blood. Rust/Rune are donor code for missing pieces and a gated fallback UI option only (ADR-006/014/016), not part of the baseline.
 
 | Choice | Decision | Why / caveat |
 |---|---|---|
 | Language / UI | **Blood v0.0.19** (pinned) + **`pkg/ui`** retained GPU UI + **`ui.android`** surface driver + C23/Vulkan/JNI `NativeActivity` host | Project purpose is testing Blood; Blood's own UI now targets Android (research 07). Host is manually compiled with the NDK and packaging is a spike (S4). |
 | Android host | `pkg/ui/android/host/*.c` (native_activity, Vulkan renderer, JNI text, text atlas, bootstrap) + Blood `cdylib` entry | Zero-Java `NativeActivity`/`hasCode=false` path exists; Android target/NDK discovery exists in the compiler. Build/sign/install is not turnkey yet. |
-| Reader engine | **`sanguine-reader`** Blood package: reflowable EPUB 2/3 subset + rasterized PDF pages | No Readium/WebView; Blood has no book engine. Owning layout gives exact canonical ranges for truthful progress (doc 04 §2.2). |
-| EPUB parsing | `pkg/zip` + `pkg/xml` (tokens) + **`sanguine-xhtml`** parser/CSS subset (Blood; port/build) | XHTML tree building/CSS is a registered gap (G-XHTML); spike S1. |
+| Reader engine | **`redspine-reader`** Blood package: reflowable EPUB 2/3 subset + rasterized PDF pages | No Readium/WebView; Blood has no book engine. Owning layout gives exact canonical ranges for truthful progress (doc 04 §2.2). |
+| EPUB parsing | `pkg/zip` + `pkg/xml` (tokens) + **`redspine-xhtml`** parser/CSS subset (Blood; port/build) | XHTML tree building/CSS is a registered gap (G-XHTML); spike S1. |
 | PDF | `pkg/pdf` for page count/structure + **`PageRasterizer`** (PDFium via FFI, or platform `PdfRenderer` via JNI) | No Blood PDF rasterizer; S3 chooses the backend. |
 | Local data | **`bsqlite` + `sql` + `sql.sqlite`** file DB in app-private storage; `std.SecureMap` where needed | Same pure-Blood SQL engine as server; SQL subset limits; `synchronous=FULL`, FK ON, explicit clock. |
 | Networking | `pkg/http` client + **native TLS egress layer via FFI** (BoringSSL/OpenSSL; Android system/user CA store) | `pkg/http/tls` is unaudited Blood TLS; production uses native TLS. Resumable downloads/uploads; no Rust/reqwest. |
@@ -25,7 +25,7 @@ Sanguine Reader is a **Blood-written Android app** using Blood's own UI stack (`
 | Blood UI text | `pkg/ui` text shaping/measurement/rendering; extend/port Rune/other text-layout ideas into `packages/reader` if public UI text primitives are insufficient | S1/S2 validate long-form text layout, pagination, selection and highlights. |
 | Fallback | If S4 (or S1) proves Blood's Android/web UI cannot meet the bar, an explicit owner decision may keep Blood for server/core/reader and use **Rune** only for the UI shell (ADR-016) | No silent fallback; donor/fallback only. |
 
-**Placeholders:** package `dev.luis.sanguine`, pinned Blood version, Android target SDK/NDK versions are fixed in M0/M1 and recorded in `docs/versions.md`.
+**Placeholders:** package `dev.luis.redspine`, pinned Blood version, Android target SDK/NDK versions are fixed in M0/M1 and recorded in `docs/versions.md`.
 
 ---
 
@@ -51,7 +51,7 @@ Sanguine Reader is a **Blood-written Android app** using Blood's own UI stack (`
 
 ### 3.1 Local bsqlite mirror
 
-- Local SQLite file (`app files/sanguine.db`) via `sql.sqlite.Open` with WAL, **`synchronous=FULL`** on the writer, `foreign_keys=ON`, `busy_ms=5000`, `readers=0` or 1 (phone is single-writer/single-reader mostly), `scratch` in app cache, explicit wall clock.
+- Local SQLite file (`app files/redspine.db`) via `sql.sqlite.Open` with WAL, **`synchronous=FULL`** on the writer, `foreign_keys=ON`, `busy_ms=5000`, `readers=0` or 1 (phone is single-writer/single-reader mostly), `scratch` in app cache, explicit wall clock.
 - Tables mirror server shapes where practical: `works`, `editions`, `copies`, `assets` (coord fields + manifest), `contributors`/credits, `series`, `identifiers`, `genres`/`work_genres`, `tags`/`work_tags`, `collections`/`collection_items`, image refs, `work_card` projections; personal: `reading_state`, `reading_position` (all known devices), `asset_progress`, `read_interval`, `annotations` (+ conflict copies), `reading_sessions`; sync: `pending_ops`, `sync_meta` (`device_id`, `ops_cursor`, `catalog_cursor`, `min_retained_seq`, `genres_revision`, `log_epoch`, timestamps, `needs_snapshot`), `pending_scans`, `local_uploads`; local-only: UI state, reader prefs, layout cache (bounded), download queue.
 - **Apply rules:** snapshot/ops/catalog page each apply in one bsqlite transaction, cursor advances in the same transaction. Snapshot install replaces server-mirror tables then reapplies pending outbox ops to the local view (outbox never cleared by snapshot). Pulled ops apply merge semantics locally (evidence union, HLC mask comparison, per-field LWW, session UUID dedupe, collection registers); catalog upserts replace by `revision`, deletes remove rows. Local derived read state must equal the server's computation after a completed sync; otherwise a bug with redacted diagnostic export.
 - **Migrations:** numbered SQL migrations embedded in `store`/`android` packages, applied in a transaction; fixture DB migration tests + bsqlite ACID harness on desktop; never discard pending ops/scans without exporting first.
@@ -105,7 +105,7 @@ All file, DB, and network work runs on worker tasks (not the UI frame); results 
 
 ---
 
-## 6. Blood-native reader (`sanguine-reader`)
+## 6. Blood-native reader (`redspine-reader`)
 
 ### 6.1 Why Blood-native
 
@@ -115,7 +115,7 @@ All file, DB, and network work runs on worker tasks (not the UI frame); results 
 ### 6.2 Supported formats and EPUB style subset (v1)
 
 **Reflowable EPUB 2/3**:
-- Container/OPF/spine/manifest (`pkg/zip` + `sanguine-xhtml`), NCX + EPUB 3 nav TOC, metadata extraction, cover, `linear="no"` parsed but not linear; DRM-protected EPUB rejected at ingest/app open with a clear message.
+- Container/OPF/spine/manifest (`pkg/zip` + `redspine-xhtml`), NCX + EPUB 3 nav TOC, metadata extraction, cover, `linear="no"` parsed but not linear; DRM-protected EPUB rejected at ingest/app open with a clear message.
 - XHTML structure: `body`, `section`/`div`/`article` blocks, `p`–`h1`–`h6`, `em`/`i`, `strong`/`b`, `u`/`s`, `sub`/`sup`, `span`, `br`, `hr`, `blockquote`, `ul`/`ol`/`li`, `pre`/`code`, `a` (internal/external/footnote), local `img`, simple `table`/`tr`/`td`/`th`, `ruby` fallback. Unknown inline elements flatten; unknown blocks become generic blocks.
 - CSS subset: font family/size/weight/style, colour, limited background, text alignment, line-height, margins/padding, text-indent, list style/indent, basic borders, image width/max-width/height, `page-break-*`/`break-*`, `display:none` (hidden elements stay in canonical model but aren't laid out visible). Ignored with documented fallback: floats, absolute/fixed positioning, transforms, animations, multi-column, grid/flex page layout, generated content, remote fonts. User theme/typography overrides win where appropriate.
 - **No scripts, no remote resources, no iframes/forms/audio/video** in v1; remote images blocked with placeholder; unsupported items ignored safely, never executed.
@@ -124,7 +124,7 @@ All file, DB, and network work runs on worker tasks (not the UI frame); results 
 
 ### 6.3 Layout and rendering pipeline
 
-1. **Open (worker task):** parse EPUB via `pkg/zip` + `sanguine-xhtml`; verify per-spine weights/hashes against the server manifest with shared `text` package; parse first spine item(s) + CSS subset into style/flow trees; land `OpenBook` state via the UI inbox.
+1. **Open (worker task):** parse EPUB via `pkg/zip` + `redspine-xhtml`; verify per-spine weights/hashes against the server manifest with shared `text` package; parse first spine item(s) + CSS subset into style/flow trees; land `OpenBook` state via the UI inbox.
 2. **Flow tree:** blocks + inline runs with resolved style, link targets, image refs, canonical global ranges; image-only spine items get the synthetic unit.
 3. **Layout:** use `pkg/ui` text shaping/metrics/line-breaking primitives (or extend `packages/reader` with ported Rune-text/Parley-style logic if UI's public text API is too widget-oriented) at current width/style; measure images (`pkg/image` decode off-thread, cached); split flow into pages (paginated) or rows (scroll). Page/row index stores per-run canonical `[start,end)` + geometry; simple heading/keep and forced-break rules.
 4. **Paint:** draw current page/visible rows via `pkg/ui` elements/canvas with theme colours, highlights, selection, link hit areas; page turns swap page index; reduced-motion respected.
@@ -226,7 +226,7 @@ Each spike writes `docs/measurements/M1-<id>.md` with numbers and go/no-go.
 | # | Spike | Pass criterion | If it fails |
 |---|---|---|---|
 | S4 (run first) | **Blood Android host + platform bridges**: compile `pkg/ui/android` C23/Vulkan/JNI host with NDK + Blood cdylib; package/sign/install minimal NativeActivity APK; lifecycle/rotation/insets/Back, IME/text field, touch scroll, text rendering, clipboard, perf, a11y inspection; minimal C/JNI or Java shim for Keystore/SAF/share/scanner hooks | APK installs and runs on reference Android device/emulator; 60 fps basic scroll [target]; text input/IME and lifecycle works; touch targets usable; native host size/perf recorded; gaps list with concrete build/port plans; no app screens in Java/Kotlin. | Build/fix the missing host pieces in `android/` + Blood (preferred; file upstream issues). If Blood UI Android is irrecoverable within the timebox, present measured options to owner; Rune UI fallback only by explicit decision (ADR-016), with Blood server/core/reader retained. |
-| S1 | **Blood-native EPUB flow renderer + canonical tracking** on a 10-book reflowable corpus (jump/TOC/search/link/backward, font/rotation/scroll changes, process death, large chapter, images/table) using `sanguine-xhtml` + `pkg/ui` text | Golden invariants pass (jump to 90% adds zero evidence until dwell; reflow adds none; same passage under ≥6 layouts gives identical covered code points; sequential reading has no holes); no visual corruption on corpus's supported styles; first page ≤300 ms [target] after open; page turn ≤16 ms [target]; memory bounded. | Narrow supported-style contract (defer tables/ruby/advanced CSS), optimize/port text layout from Rune-text/Parley ideas, or revisit format scope with owner. No Kotlin/Rust WebView reader. |
+| S1 | **Blood-native EPUB flow renderer + canonical tracking** on a 10-book reflowable corpus (jump/TOC/search/link/backward, font/rotation/scroll changes, process death, large chapter, images/table) using `redspine-xhtml` + `pkg/ui` text | Golden invariants pass (jump to 90% adds zero evidence until dwell; reflow adds none; same passage under ≥6 layouts gives identical covered code points; sequential reading has no holes); no visual corruption on corpus's supported styles; first page ≤300 ms [target] after open; page turn ≤16 ms [target]; memory bounded. | Narrow supported-style contract (defer tables/ruby/advanced CSS), optimize/port text layout from Rune-text/Parley ideas, or revisit format scope with owner. No Kotlin/Rust WebView reader. |
 | S2 | **Selection, highlights and notes** over Blood-laid-out text | Exact canonical ranges for word/line/cross-page/cross-paragraph/CJK/emoji selections; no off-by-one; smooth drag/selection handles; highlights stay on same text across font/theme/rotation/pagination; conflict-copy UI; 60 fps drag [target]. | Simplify v1 selection (word/sentence/paragraph-level) or improve hit-testing; highlights don't ship until exact mapping passes. |
 | S3 | **PDF rasterization**: PDFium via FFI vs platform `PdfRenderer` JNI bridge on 20+ real PDFs (textbook, scanned, two-column, CJK/RTL, 100 MB+, 500+ pages) | One backend chosen; agreed max PDF opens without OOM; acceptable open/page-turn latency; zoom/pan/rotation/scroll/cutouts correct; page count matches server `coord_total`; encrypted PDFs rejected gracefully; APK size impact measured. | Lower documented PDF limits, use the other backend, or defer PDF to v1.1; EPUB work continues. |
 | S5 | **Blood Web admin** (`pkg/ui` web): build wasm + JS host, serve at `/admin`; login cookie + CSRF; browser matrix; startup/size; keyboard focus/ARIA; static CSP (`wasm-unsafe-eval`) | Admin loads and logs in in supported desktop browsers; CSP passes; first interactive ≤2.5 s LAN warm [target]; bundle sizes recorded; keyboard navigation and labels usable. | Fallback to Blood `pkg/http` server-rendered HTML + minimal JS (still Blood-first); keep Blood Web as experimental admin path. |

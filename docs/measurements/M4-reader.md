@@ -1,6 +1,6 @@
 # M4 — Reading views, book detail and Android EPUB reader (Blood v0.0.19)
 
-**Date:** 2026-12-23 · **Android package:** `packages/android` (`sanguine_android_core` + `sanguine_android`) · **Server:** `packages/server`.
+**Date:** 2026-12-23 · **Android package:** `packages/android` (`redspine_android_core` + `redspine_android`) · **Server:** `packages/server`.
 
 ## Server additions
 
@@ -29,7 +29,7 @@ packages/android/run-tests.sh:
   ok listed=0 picked=20 executed=8 passed=20 failed=0 skipped=0 refused=0 cached=12
   ok: check
 packages/android/build-apk.sh:
-  artifacts/sanguine-android-debug.apk = 1,864,108 bytes
+  artifacts/redspine-android-debug.apk = 1,864,108 bytes
   SHA-256 1e17a8d6421a7405b82c9bca7b7fe2806586b5bde9e7df7572a59e0861ab34e8
   v3 signed, 16 KiB aligned, arm64-v8a, no classes.dex
 python3 packages/android/scripts/reader_runtime_test.py   (independently re-run by parent)
@@ -52,6 +52,6 @@ Server live checks after additions: `live_ingest_test.py` **57/57**, `live_sync_
 ## Addendum — annotations, synced web progress, work editing (2026-12-23)
 
 - **Server:** `PATCH /api/v1/works/{id}` edits title/subtitle/description/authors, rewrites FTS/work_search + contributions, bumps revision and catalog log; `GET /api/v1/works/{id}/reading`, `/annotations`, `/reading/overview` (above) wired; ingest live suite **62/62**, sync **63/63**.
-- **Android:** line-based canonical selection in the reader (`ReaderLine` ranges), highlight mode with optional note field, highlight markers + list, `annotation.create`/`annotation.delete` in the persistent outbox, pull/display from `/works/{id}/reading`, tombstone filtering; 4 new core tests (**24/24**), **65/65** reader runtime checks (highlight range `539..552` "Chapter Three" with note, reload persists, delete tombstone synced, no token leaks), base runtime **56/56**; APK **1,937,836 B** SHA-256 `cb0a9358…d45d6`.
+- **Android:** line-based canonical selection in the reader (`ReaderLine` ranges), highlight mode with optional note field, highlight markers + list, `annotation.create`/`annotation.delete` in the persistent outbox, pull/display from `/works/{id}/reading`, tombstone filtering; 4 new core tests (**24/24**), **65/65** reader runtime checks (highlight range `539..552` "Chapter Three" with note, reload persists, delete tombstone synced, no token leaks), base runtime **56/56**; APK **1,933,740 B** SHA-256 `909f383d…e0137`.
 - **Web:** Work detail fetches `/works/{id}/reading` and shows progress (`302 / 704 units · 43%`), ranges, state/rating/notes, latest position, annotations (incl. conflict labels); Catalog shows Continue-reading overview; two-step Delete book (`DELETE` + CSRF) returns to catalog with notice. VM tests **25/25**, wasm **1,106,097 B** zero imports, stub + real-server Firefox smoke OK (browser fetch log + SQLite soft-delete/catalog assertions).
 - Remaining gaps unchanged: Android PDF viewer, cross-page selection/note edit UI, TLS/Keystore/soft IME on Android, metadata claims/cache/jobs, acquisition worker, sync compaction, physical device testing.

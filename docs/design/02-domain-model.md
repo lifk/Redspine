@@ -11,7 +11,7 @@ This document defines the nouns. If two docs disagree about what a copy, an asse
 
 Most book apps collapse everything into one `book` row with a file attached. That breaks the moment you own a paperback, an EPUB and a revised edition of the same title, or want to know which file you actually read.
 
-Sanguine separates four layers:
+Redspine separates four layers:
 
 ```text
 Work      "The Left Hand of Darkness" (the book as an idea)
@@ -231,7 +231,7 @@ These are deliberately four different things.
 
 ## 4. Metadata evidence and resolution
 
-Three things are kept apart: **what a source said**, **what Sanguine currently shows**, and **what the user locked**.
+Three things are kept apart: **what a source said**, **what Redspine currently shows**, and **what the user locked**.
 
 ### 4.1 Tables
 
@@ -274,7 +274,7 @@ The table stores **no position and no coverage**. Statuses and finished are expl
 
 | Field | Notes |
 |---|---|
-| `locator` | JSON Sanguine `ReaderLocator` (doc 04 §4.4), schema-versioned; used for resume and display only, never the union key |
+| `locator` | JSON Redspine `ReaderLocator` (doc 04 §4.4), schema-versioned; used for resume and display only, never the union key |
 | `reason` | `open`, `page_turn`, `jump`, `manual`, `import` |
 | `hlc`, `updated_at`, `seq` | Ordering; latest per device |
 

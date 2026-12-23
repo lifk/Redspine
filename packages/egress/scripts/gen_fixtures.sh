@@ -8,7 +8,7 @@ mkdir -p tls
 cd tls
 rm -f *.key *.csr *.crt *.srl *.ext
 openssl ecparam -name prime256v1 -genkey -noout -out ca.key
-openssl req -x509 -new -key ca.key -subj "/CN=Sanguine Test CA" -days 3650 \
+openssl req -x509 -new -key ca.key -subj "/CN=Redspine Test CA" -days 3650 \
   -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
   -out ca.crt 2>/dev/null
 cat > san.ext <<'EXT'

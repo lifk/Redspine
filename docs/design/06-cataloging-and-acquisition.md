@@ -15,7 +15,7 @@ This document defines how books get into the library, how metadata is fetched an
 3. **Stage before commit.** No incoming file — upload, inbox drop or IRC download — becomes a readable asset without analysis. Untrusted files go to quarantine, then a staged import; approval creates the digital copy/asset in one transaction.
 4. **Dedupe at the right level.** Bytes dedupe by SHA-256; bibliographic identity by identifier; fuzzy duplicates are candidates for review, never auto-merges. Re-scanned owned books offer "add another copy".
 5. **Providers are adapters with quotas and exit paths.** No core flow depends on one provider. Open Library is the free backbone; Google Books and Hardcover are optional configured providers; paid sources are opt-in.
-6. **Acquisition is optional and user-configured.** The IRC module runs in a separate helper process, off by default, with no hardcoded network, channel, bot or nick. Sanguine hosts no content, does not impersonate OpenBooks, and does not remove DRM.
+6. **Acquisition is optional and user-configured.** The IRC module runs in a separate helper process, off by default, with no hardcoded network, channel, bot or nick. Redspine hosts no content, does not impersonate OpenBooks, and does not remove DRM.
 
 ---
 
@@ -36,7 +36,7 @@ This document defines how books get into the library, how metadata is fetched an
 4. **Reconnect.** Pending scans are sent in batches of up to 50 (`scan_id` is idempotent for 24 h+); results are applied in order. Unambiguous new books are saved automatically; anything needing a decision goes to Review scans with a badge. The server never silently creates a copy for a scan that resolves to an owned edition.
 5. **Optional details** after save: location, condition, acquired date, price/currency, ownership status (`owned`, `lent`, `borrowed`, `sold`, `lost`), notes, lending. One tap, never required.
 
-**Why scan-first beats a form.** Prior art (StoryGraph's Owned Books scanner, CLZ Scanner + Add queue, Libib, BookLore/Grimmory bulk ISBN) converges on scan → queue → immediate ownership feedback. Sanguine keeps that rhythm while adding an offline-safe queue and true "add another copy" semantics.
+**Why scan-first beats a form.** Prior art (StoryGraph's Owned Books scanner, CLZ Scanner + Add queue, Libib, BookLore/Grimmory bulk ISBN) converges on scan → queue → immediate ownership feedback. Redspine keeps that rhythm while adding an offline-safe queue and true "add another copy" semantics.
 
 **Other physical-entry paths:**
 - **Manual ISBN entry** (same resolve endpoint) and **Add manually** (title + author(s) required; ISBN optional).
@@ -51,7 +51,7 @@ This document defines how books get into the library, how metadata is fetched an
 
 **Upload path:** client computes SHA-256 + size (optional but enables early duplicate detection), creates an upload session, sends contiguous chunks (`Content-Range`), completes it; server re-hashes while streaming and verifies. Unfinished uploads expire after 24 h. Unsupported/over-limit types are rejected before storage; duplicates return the existing asset and create no copy.
 
-**Inbox path:** the server watches `$SANGUINE_HOME/inbox/` (debounced + periodic sweep); a file is considered only after its size and mtime are stable for one poll interval and it has no `.part`/`.tmp` suffix. Files are moved (same filesystem) or copied into ingestion, never deleted from inbox until analysis has durably stored the blob + staged import. Network shares/NFS are not recommended for the inbox; the docs warn (SQLite itself must live on local disk).
+**Inbox path:** the server watches `$REDSPINE_HOME/inbox/` (debounced + periodic sweep); a file is considered only after its size and mtime are stable for one poll interval and it has no `.part`/`.tmp` suffix. Files are moved (same filesystem) or copied into ingestion, never deleted from inbox until analysis has durably stored the blob + staged import. Network shares/NFS are not recommended for the inbox; the docs warn (SQLite itself must live on local disk).
 
 **Analysis and staging pipeline:** all parsing lives in Blood (`ingest` + `text` + `xhtml` packages, `pkg/zip`, `pkg/pdf`); the same `text` package is used by `reader` on Android, so ingest and app layout share one `epub_text_v1` implementation.
 
@@ -81,7 +81,7 @@ receive bytes
 - **EPUB 3.3 OPF:** `dc:identifier`, `dc:title`, `dc:language`, `dc:creator`/`dc:contributor` (with roles), `dc:publisher`, `dc:date`, `dc:subject`, `dc:description`; `belongs-to-collection` + `group-position` for series; Calibre extension meta (`calibre:series`, `calibre:series_index`) if present. The package document is in the ZIP container; spine items are hashed/normalized for the text model.
 - **PDF:** XMP and DocInfo (`dc:title`, `dc:creator`, `dc:description`, `dc:subject`, `pdf:Keywords`) are often missing or stale; treat as low-confidence hints. Page count is required. No page rendering during ingest; embedded JavaScript/attachments are never executed.
 - **Fixed-layout EPUB / CBZ / CBR:** not supported in v1; rejected at ingest with `unsupported_fixed_layout` or `unsupported_format`, and never listed as readable. They are post-v1 formats.
-- **DRM:** Adobe ADEPT (EPUB encryption.xml/rights), Kindle/AZW, Readium LCP markers (`META-INF/license.lcpl`) are detected and rejected with `drm_protected`; Sanguine never strips DRM. MOBI/AZW3 are rejected as `unsupported_format` in v1 (listed as "not supported/not in v1" in the UI, not silently ignored).
+- **DRM:** Adobe ADEPT (EPUB encryption.xml/rights), Kindle/AZW, Readium LCP markers (`META-INF/license.lcpl`) are detected and rejected with `drm_protected`; Redspine never strips DRM. MOBI/AZW3 are rejected as `unsupported_format` in v1 (listed as "not supported/not in v1" in the UI, not silently ignored).
 
 **Archive hardening:** entry count, uncompressed-size and compression-ratio caps; no absolute/traversal paths; no symlinks/hardlinks; extraction only of allowlisted files to a fresh temp directory; normalized filenames; the original blob is never modified.
 
@@ -109,7 +109,7 @@ Limits are as documented on 2026-12-22 and must be re-verified before release; a
 | Provider | Role in v1 | Identifiers accepted | Auth / quota (checked 2026-12-22) | Strengths / caveats |
 |---|---|---|---|---|
 | **File-embedded** (OPF, XMP, DocInfo, ComicInfo) | Always first, always free | Internal | None | Exact for this file's edition identifiers/title/language; often incomplete; PDF metadata low-confidence. |
-| **Open Library** | Primary free backbone | ISBN-10/13, OCLC, LCCN, OLID; `search.json` exposes many IDs | No auth. 1 req/s default, **3 req/s** with a descriptive `User-Agent` naming Sanguine + contact email. API not intended as a bulk backend: cache, no crawling. | Broad editions/identifiers/subjects/covers; trade metadata uneven; subjects are uncontrolled and multilingual — never auto-promote to genres. |
+| **Open Library** | Primary free backbone | ISBN-10/13, OCLC, LCCN, OLID; `search.json` exposes many IDs | No auth. 1 req/s default, **3 req/s** with a descriptive `User-Agent` naming Redspine + contact email. API not intended as a bulk backend: cache, no crawling. | Broad editions/identifiers/subjects/covers; trade metadata uneven; subjects are uncontrolled and multilingual — never auto-promote to genres. |
 | **Google Books** | Secondary for in-print descriptions, categories, covers | Volume ID, ISBN via `q=isbn:`, other industry identifiers | **API key required in practice** (keyless probe returned 429 quota exceeded). Per-project quota read in Cloud console; configure key in secrets; attribution/link terms; no charging users without agreement. | Huge catalogue, good descriptions/categories/cover links; no reliable series field; ghost/duplicate records; categories inconsistent. |
 | **Hardcover** | Optional strong source for series, editions (ISBN/ASIN), reader genres/moods, covers | HC book/edition IDs, ISBN-10/13, ASIN | Bearer PAT or OAuth. Beta. Free tier **5,000 requests/day, burst 10, 60/min**; Supporter 50k/day. Each top-level GraphQL field counts; honor `Retry-After`/rate headers; 30 s query timeout. | Best free series/genre/cover data; community-maintained, API may change; commercial/public use restrictions (personal self-hosted app is the v1 target; use OAuth for a wider release). |
 | **Internet Archive** | Metadata + public-domain scans; never lending files | IA identifier, ISBN, OCLC, LCCN | No auth for metadata; descriptive UA, backoff, prefer bulk; honor 429. | Useful identifiers/dates/subjects; quality varies by scan; access-restricted items must be skipped (no ACS/LCP fetching). |
@@ -201,10 +201,10 @@ Every provider/embedded value is stored as a `metadata_claim` (entity, field, JS
 **Calibre import (v1 requirement SVR-15):**
 - Source is read-only: open `metadata.db` read-only or copy the DB + library files to a temp staging directory; never write to the Calibre library or `.opf` files. `calibredb` is not required.
 - Map Calibre books → Work + Edition + Copy + Assets: title/authors/publisher/date/language/ISBN/series/tags/comments/cover; formats become assets on a digital copy (or physical copy if no files); custom columns mapped to tags/notes/extra where straightforward, otherwise reported as unmapped.
-- Dry-run first: report counts, unmapped fields, duplicates, missing files, unsupported formats (MOBI/AZW3 etc. listed, not silently dropped); then import as a resumable job with a manifest of source → Sanguine IDs. Re-running is idempotent by Calibre UUID stored as an identifier. Reading progress from Calibre is not imported as evidence (positions/status could be mapped explicitly by the user as manual marks).
-- Never call Calibre or write its DB in normal operation; Sanguine does not run Calibre conversions in v1.
+- Dry-run first: report counts, unmapped fields, duplicates, missing files, unsupported formats (MOBI/AZW3 etc. listed, not silently dropped); then import as a resumable job with a manifest of source → Redspine IDs. Re-running is idempotent by Calibre UUID stored as an identifier. Reading progress from Calibre is not imported as evidence (positions/status could be mapped explicitly by the user as manual marks).
+- Never call Calibre or write its DB in normal operation; Redspine does not run Calibre conversions in v1.
 
-**CSV/JSON import/export:** CSV for catalogue fields/copies; JSONL for full-fidelity export; blobs exported by original filename in a manifest. Admin export includes all shared catalog + personal state (versioned JSON schema) so leaving Sanguine is always possible.
+**CSV/JSON import/export:** CSV for catalogue fields/copies; JSONL for full-fidelity export; blobs exported by original filename in a manifest. Admin export includes all shared catalog + personal state (versioned JSON schema) so leaving Redspine is always possible.
 
 ---
 
@@ -219,20 +219,20 @@ OpenBooks (evan-buss/openbooks, MIT; v4.5.0 release 2023-01-08, last commit 2025
 3. Downloading means echoing the selected result line back to the channel; a bot/server then offers the file via another `DCC SEND "<filename>" <ipv4-as-int> <port> <size>`. OpenBooks opens a plain TCP connection to that IP:port, reads exactly `size` bytes, and if the file is a single-file archive extracts the inner file, otherwise keeps the archive.
 4. The server mode is stateless: one IRC connection per WebSocket browser client, one client at a time, no database, no job queue, no search/download timeouts, no reconnect/retry, a global search spacing of 10 s by default (CLI 15 s), and optional file persistence (`--persist`). Server-mode downloads are pushed to the browser or served from `/library`.
 
-**Always reuse (with attribution):** result-line grammar, single-file archive rule, channel/event vocabulary, the insight that DCC result parsing is substring-fragile and needs fixtures. **Never reuse as-is:** disabled TLS verification, arbitrary DCC IP/port connections, unsanitized archive paths, no deadlines/retries, no state, no auth, single-browser-client coupling, or impersonating an allow-listed client version. Sanguine's module is a clean design using the protocol lessons, not a copy of the code.
+**Always reuse (with attribution):** result-line grammar, single-file archive rule, channel/event vocabulary, the insight that DCC result parsing is substring-fragile and needs fixtures. **Never reuse as-is:** disabled TLS verification, arbitrary DCC IP/port connections, unsanitized archive paths, no deadlines/retries, no state, no auth, single-browser-client coupling, or impersonating an allow-listed client version. Redspine's module is a clean design using the protocol lessons, not a copy of the code.
 
-### 7.2 Sanguine acquisition module
+### 7.2 Redspine acquisition module
 
 **Configuration.** Disabled by default. The owner enters: IRC host, port, TLS on/off, channel, search bot nick, client nick (non-anonymous, per upstream rules), optional fallback search bot, allowed formats, max result count, search spacing (minimum 10 s enforced), max concurrent downloads (1 in v1), max file bytes, DCC port policy, quarantine retention. There is no default network/channel/bot/nick in code. The admin page shows upstream rules/etiquette and a legal notice: the operator is responsible for what they download and for following the network's rules.
 
-**Process boundary.** `sanguine acquire-worker` is a separate process with no database or API-token access. It is spawned on demand by the server when the module is enabled and configured, and communicates over stdin/stdout JSON lines (or a private Unix socket) authenticated with a per-spawn random token. Commands: `search`, `download`, `cancel`, `status`, `shutdown`. Events: state changes, results, bytes progress, completion with the quarantined file path/size/sha256, errors. The worker works only inside `quarantine/<request_id>/` and may read no other data directory. It exits when idle if the server requests it; the server restarts it with backoff on crash.
+**Process boundary.** `redspine acquire-worker` is a separate process with no database or API-token access. It is spawned on demand by the server when the module is enabled and configured, and communicates over stdin/stdout JSON lines (or a private Unix socket) authenticated with a per-spawn random token. Commands: `search`, `download`, `cancel`, `status`, `shutdown`. Events: state changes, results, bytes progress, completion with the quarantined file path/size/sha256, errors. The worker works only inside `quarantine/<request_id>/` and may read no other data directory. It exits when idle if the server requests it; the server restarts it with backoff on crash.
 
 **Server-side job flow:**
 
 | Stage | Owner | Behaviour |
 |---|---|---|
 | Search requested | Server | `POST /acquisition/searches` only on explicit user query; one active search per server by default; no background suggestions. |
-| Connect / send query | Worker | Lazy IRC session; honest client identity (CTCP VERSION = "Sanguine <version>"); send query once; never re-send automatically. |
+| Connect / send query | Worker | Lazy IRC session; honest client identity (CTCP VERSION = "Redspine <version>"); send query once; never re-send automatically. |
 | Wait for results | Worker → server | Results offered by DCC (small file/result list) are received with the same DCC policy as books and parsed; search job state `waiting_remote` with a bounded timeout (e.g. 90 s [target]); no automatic re-send or polling — after a timeout the user may retry manually. |
 | Results stored | Server | `acquisition_search.results` with opaque `result_id`s; TTL 1 h [target]; Android polls the search endpoint. |
 | Download requested | Server | `POST /acquisition/requests` validates result ID/TTL; queue depth cap; one download at a time in v1; spacing between commands. |
@@ -260,7 +260,7 @@ OpenBooks (evan-buss/openbooks, MIT; v4.5.0 release 2023-01-08, last commit 2025
 - Minimum 10 s between searches (OpenBooks default/minimum), one active search, one download at a time, bounded queue, bounded result count. Do not auto-retry a query just because results are poor.
 - Honest client version; a non-anonymous nick; follow channel topic/operator instructions and upstream bot lists. If the network does not accept a non-OpenBooks client, the module documents that and remains unavailable — no impersonation of OpenBooks' allow-listed version string.
 - No bundled upstream defaults in UI beyond placeholder help text; no hosted service, no sharing of search results between installations; credentials/nicks stay local.
-- Sanguine does not operate, host, index or curate a catalogue of copyrighted downloads. The module is a generic IRC/DCC client configured by the operator, who is responsible for copyright and network rules. This design was prepared without connecting to or testing the live channel; upstream acceptance and format stability are open questions (§9).
+- Redspine does not operate, host, index or curate a catalogue of copyrighted downloads. The module is a generic IRC/DCC client configured by the operator, who is responsible for copyright and network rules. This design was prepared without connecting to or testing the live channel; upstream acceptance and format stability are open questions (§9).
 
 ### 7.3 Public-domain and standards-based alternatives (later, preferred where available)
 

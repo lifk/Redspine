@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live HTTP contract checks for the Sanguine N1 spike server (stdlib only)."""
+"""Live HTTP contract checks for the Redspine N1 spike server (stdlib only)."""
 import http.client, json, sys
 
 HOST, PORT = "127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 18080
@@ -47,7 +47,7 @@ check("healthz 200 + json ok", status == 200 and j(raw).get("status") == "ok", f
 check("healthz security headers", header(hdrs, "X-Content-Type-Options") == "nosniff"
       and header(hdrs, "Cache-Control") == "no-store"
       and header(hdrs, "X-Frame-Options") == "DENY"
-      and header(hdrs, "X-Sanguine-Api") == "v1", str(hdrs))
+      and header(hdrs, "X-Redspine-Api") == "v1", str(hdrs))
 
 status, hdrs, raw = call("GET", "/api/v1/healthz")
 check("api healthz 200", status == 200, str(status))
@@ -129,13 +129,13 @@ status, hdrs, raw = call("GET", "/api/v1/auth/me", {"Cookie": cookie})
 check("me after logout 401", status == 401 and j(raw).get("code") == "unauthenticated", f"{status} {raw}")
 
 # invalid cookie
-status, hdrs, raw = call("GET", "/api/v1/auth/me", {"Cookie": "sanguine_admin=" + "a" * 64})
+status, hdrs, raw = call("GET", "/api/v1/auth/me", {"Cookie": "redspine_admin=" + "a" * 64})
 check("me forged cookie 401", status == 401, f"{status} {raw}")
 
 # web-login alias works too
 status, hdrs, raw = call("POST", "/api/v1/auth/web-login", body=json.dumps({"username": "luis", "password": "correct-horse-battery-staple"}))
 body = j(raw) or {}
-check("web-login alias 200 + cookie", status == 200 and "sanguine_admin=" in (header(hdrs, "Set-Cookie") or ""), f"{status} {raw}")
+check("web-login alias 200 + cookie", status == 200 and "redspine_admin=" in (header(hdrs, "Set-Cookie") or ""), f"{status} {raw}")
 
 print(f"\nSUMMARY: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

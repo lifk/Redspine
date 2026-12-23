@@ -1,10 +1,10 @@
-# Sanguine Web admin — Blood Web (`sanguine_web`) M2 wiring
+# Redspine Web admin — Blood Web (`redspine_web`) M2 wiring
 
 Date: 2026-12-22  
-Package: `sanguine/packages/web/` (`Package { name: "sanguine_web" }`)  
-Compiler: `/tmp/opencode/blood-bin/v0.0.19/blood` (Blood v0.0.19)  
+Package: `redspine/packages/web/` (`Package { name: "redspine_web" }`)  
+Compiler: `<blood-bin>/blood` (Blood v0.0.19)  
 Host: Firefox 161.0 headless via Marionette (no Node/npm, no external JS deps)  
-UI entry: `sanguine_web.web` → `web/surface.wasm`, served same-origin at `/admin`
+UI entry: `redspine_web.web` → `web/surface.wasm`, served same-origin at `/admin`
 
 ## Outcome
 
@@ -34,11 +34,11 @@ UI entry: `sanguine_web.web` → `web/surface.wasm`, served same-origin at `/adm
     for bodies, `X-CSRF-Token` when the envelope carries one), delivers the response body back
     into wasm memory, and triggers the next send. Network failures become status `0`
     problem-shaped bodies rendered as UI errors.
-  - `sanguine_web` wasm remains **zero-import** and builds with the stock command.
+  - `redspine_web` wasm remains **zero-import** and builds with the stock command.
 - **CSP-safe static bundle:** `index.html` has only external `/admin/admin.css` and
   `/admin/host.js` (plus `/admin/surface.wasm` load), no inline styles/scripts. Host mirror
   rules are pre-served in `admin.css`, and the copied host skips its inline `<style>` injection
-  when `#sanguine-admin-css` is present. Meta CSP and stub-served CSP header are both:
+  when `#redspine-admin-css` is present. Meta CSP and stub-served CSP header are both:
   `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; ...`.
   Asset URLs are absolute `/admin/...` so `/admin` without a trailing slash also works.
 - **Server-rendered fallback not needed** for this package; the wasm path is the deliverable.
@@ -46,14 +46,14 @@ UI entry: `sanguine_web.web` → `web/surface.wasm`, served same-origin at `/adm
 
 ## Commands and outputs
 
-Run from `/home/luis/Projects/sanguine/packages/web` with
-`PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH`.
+Run from `<repo>/packages/web` with
+`PATH=<blood-bin>:$PATH`.
 
 ### Build, check, tests
 
 ```sh
-blood build sanguine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm
-# ok: built sanguine_web.web -> web/surface.wasm
+blood build redspine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm
+# ok: built redspine_web.web -> web/surface.wasm
 # web/surface.wasm = 887,632 bytes
 
 blood check src
@@ -67,7 +67,7 @@ Notes:
 - `blood check src` scopes checking to `packages/web/src` (12 pure Blood tests pass in the
   VM engine). A workspace-wide `blood check` also loads the other workspace members; during this
   run it was blocked by unrelated in-progress edits in `packages/sync-store` /
-  `packages/server`, not by `sanguine_web`.
+  `packages/server`, not by `redspine_web`.
 - Earlier iteration ran the same 12 tests via an isolated temp copy; the final run above is from
   the real package directory.
 
@@ -84,10 +84,10 @@ path (typing into the host's HTML inputs, real pointer clicks on `#surface` coor
 1. Stub starts with `initialized:false`; page/`web/surface.wasm` boots, calls
    `GET /api/v1/setup/status`, renders **Setup** (Username, Password, Library name,
    Create library).
-2. Typing `luis` / `sanguine-pass-123` / `Luis Library` and clicking **Create library**
+2. Typing `luis` / `redspine-pass-123` / `Luis Library` and clicking **Create library**
    sends `POST /api/v1/setup` (201), then automatically `POST /api/v1/auth/web-login` (200),
    and shows the catalog with seeded books **The Left Hand of Darkness** and **Piranesi**,
-   header `Luis Library · Sanguine server` + `Signed in as luis (owner)`, Refresh, Sign out,
+   header `Luis Library · Redspine server` + `Signed in as luis (owner)`, Refresh, Sign out,
    Search, and Add book form.
 3. Search: typed `Piranesi`, clicked **Search** → `GET /api/v1/works?q=Piranesi` (200); only
    Piranesi remains in the list (screenshot `evidence/web-search.png`).
@@ -102,10 +102,10 @@ path (typing into the host's HTML inputs, real pointer clicks on `#surface` coor
    `Invalid username or password` and stays on Login (screenshot `evidence/web-login-error.png`).
 8. Reloaded the page with `initialized:true` → boot calls `setup/status` and shows **Login**
    directly (no Setup).
-9. Signed in again `luis` / `sanguine-pass-123` → catalog shows all three books including
-   the previously added one; `document.cookie` never contained `sanguine_admin`;
+9. Signed in again `luis` / `redspine-pass-123` → catalog shows all three books including
+   the previously added one; `document.cookie` never contained `redspine_admin`;
    `localStorage` and `sessionStorage` are both empty; authenticated GETs carried the
-   `sanguine_admin` cookie; all login cookies had `HttpOnly; SameSite=Strict; Path=/;
+   `redspine_admin` cookie; all login cookies had `HttpOnly; SameSite=Strict; Path=/;
    Max-Age=43200`; no 403 `csrf_failed` occurred.
 
 Screenshots: `evidence/web-setup.png`, `web-catalog.png`, `web-search.png`,
@@ -129,7 +129,7 @@ with production CSP headers. The parent worker can point the same bundle at the 
 
 ```
 packages/web/
-├── package.blood                 # sanguine_web; ui + ui.web; ffi symbols incl. api_poll/api_deliver
+├── package.blood                 # redspine_web; ui + ui.web; ffi symbols incl. api_poll/api_deliver
 ├── src/
 │   ├── model.blood               # pure state machine, request builders/parsers, validation
 │   ├── model_tests.blood         # 12 pure Blood tests (VM engine)
@@ -186,7 +186,7 @@ c12c4f347e3a9b65adf6732daf1067b9027bf0571650c847f2ac710e7c754bcc  web/window.js
   - `paint()` also mirrors canvas text runs into hidden `<pre id="screen-text" hidden>` for
     observable/test assertions (static canvas text is not in the a11y mirror otherwise).
   - `load('/admin/surface.wasm')` instead of relative path.
-  - `ensureHostStyle()` returns early when `#sanguine-admin-css` is present (rules are in
+  - `ensureHostStyle()` returns early when `#redspine-admin-css` is present (rules are in
     external `admin.css` for strict CSP).
 - No npm dependencies, no external network fetches, same-origin only.
 
@@ -197,7 +197,7 @@ c12c4f347e3a9b65adf6732daf1067b9027bf0571650c847f2ac710e7c754bcc  web/window.js
   (assumed to serve `packages/web/web` at `/admin` and APIs at `/api/v1/*`).
 - **Library/server header name after reload:** the contract has no endpoint returning
   `library_name`/`server_name`; after setup the header uses the entered library name, but after
-  a fresh page load it falls back to `Sanguine Library · Sanguine server`.
+  a fresh page load it falls back to `Redspine Library · Redspine server`.
 - **Static text accessibility:** interactive controls are real DOM inputs/buttons; static canvas
   text is mirrored into hidden `#screen-text` only for observability, not a full screen-reader
   surface. Keyboard Enter is bound on Setup/Login; full Tab/IME/screen-reader matrix not audited.
@@ -214,13 +214,13 @@ c12c4f347e3a9b65adf6732daf1067b9027bf0571650c847f2ac710e7c754bcc  web/window.js
 
 ## Real-server browser smoke (2026-12-23)
 
-Added `scripts/web_real_smoke.py`: starts `/tmp/opencode/sanguine-server` on a fresh temp DB with `SANGUINE_WEB_DIR=packages/web/web`, then drives headless Firefox through the real served `/admin` bundle:
+Added `scripts/web_real_smoke.py`: starts `<tmp>/redspine-server` on a fresh temp DB with `REDSPINE_WEB_DIR=packages/web/web`, then drives headless Firefox through the real served `/admin` bundle:
 
 1. `/admin` loads Setup (fresh DB).
-2. Setup `luis` / `sanguine-pass-123` / `Luis Library` → automatic web login → empty catalog (no stub data).
+2. Setup `luis` / `redspine-pass-123` / `Luis Library` → automatic web login → empty catalog (no stub data).
 3. Add `The Left Hand of Darkness` (Ursula K. Le Guin, subtitle) → appears; add `Piranesi` (Susanna Clarke) → both appear.
 4. Search `Piranesi` → only Piranesi; keyboard-backspace clear search → both; Refresh keeps both.
-5. Sign out → wrong password error → reload → Sign in → both books + `Signed in as luis`; `document.cookie` lacks `sanguine_admin`; web storage empty.
+5. Sign out → wrong password error → reload → Sign in → both books + `Signed in as luis`; `document.cookie` lacks `redspine_admin`; web storage empty.
 6. Direct SQLite check: `works = ['Piranesi', 'The Left Hand of Darkness']`.
 
 ```sh
@@ -313,11 +313,11 @@ flows, strict CSP, zero-import wasm bundle, or CSRF-in-wasm-only rule.
 
 ### Commands and outputs
 
-Run from `sanguine/packages/web` with `PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH`:
+Run from `redspine/packages/web` with `PATH=<blood-bin>:$PATH`:
 
 ```sh
-blood build sanguine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm
-# ok: built sanguine_web.web -> web/surface.wasm
+blood build redspine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm
+# ok: built redspine_web.web -> web/surface.wasm
 # surface.wasm 1,044,006 bytes; wasm imports = 0 (parsed sections: [1,3,4,5,6,7,9,10,11])
 
 blood test src/model_tests.blood --engine vm
@@ -335,7 +335,7 @@ python3 scripts/web_real_smoke.py
 # evidence/web-real-smoke.txt; screenshots evidence/real-*.png
 ```
 
-`web_real_smoke.py` against `/tmp/opencode/sanguine-server` (fresh temp DB, Firefox 161
+`web_real_smoke.py` against `<tmp>/redspine-server` (fresh temp DB, Firefox 161
 headless/Marionette, loopback + real OpenLibrary egress) verified, in addition to the prior
 setup/login/add/search/reload flows:
 
@@ -365,7 +365,7 @@ setup/login/add/search/reload flows:
    "Import rejected" / read-only rejected note; no work/asset created.
 8. Final SQLite checks: works = `['Piranesi', 'The Left Hand of Darkness', 'The Quiet River']`;
    Quiet River authors = `['Ursula K. Le Guin']`; staged states = `['approved', 'duplicate',
-   'approved', 'rejected']`; `web_session` rows 2; `document.cookie` lacks `sanguine_admin`;
+   'approved', 'rejected']`; `web_session` rows 2; `document.cookie` lacks `redspine_admin`;
    localStorage/sessionStorage empty; no 403 csrf_failed.
 
 Screenshots added: `evidence/real-imports-empty.png`, `real-import-uploaded.png`,
@@ -515,7 +515,7 @@ unchanged.
 
 ### Commands and outputs
 
-Run from `sanguine/packages/web` with `PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH`:
+Run from `redspine/packages/web` with `PATH=<blood-bin>:$PATH`:
 
 ```sh
 blood check src
@@ -524,8 +524,8 @@ blood check src
 blood test src/model_tests.blood --engine vm
 # ok listed=0 picked=25 executed=25 passed=25 failed=0 skipped=0 refused=0
 
-blood build sanguine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm
-# ok: built sanguine_web.web -> web/surface.wasm
+blood build redspine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm
+# ok: built redspine_web.web -> web/surface.wasm
 # web/surface.wasm = 1,106,097 bytes; parsed sections [1,3,4,5,6,7,9,10,11]; imports = 0
 
 python3 scripts/web_smoke.py
@@ -537,7 +537,7 @@ python3 scripts/web_real_smoke.py
 # evidence/web-real-smoke.txt; evidence/real-*.png
 ```
 
-`web_real_smoke.py` against `/tmp/opencode/sanguine-server` (fresh temp DB, Firefox 161
+`web_real_smoke.py` against `<tmp>/redspine-server` (fresh temp DB, Firefox 161
 headless/Marionette) extends the prior flows with:
 
 1. After approving `mini.epub` as new work **The Quiet River** (work_id/asset_id from the

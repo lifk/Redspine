@@ -5,10 +5,10 @@
 # Evidence is written to artifacts/runtime/.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/tmp/opencode/android-sdk}}"
+SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 ADB="${ADB:-$SDK/platform-tools/adb}"
-APK="$ROOT/artifacts/sanguine-spike-debug.apk"
-PKG="dev.luis.sanguine.spike"
+APK="$ROOT/artifacts/redspine-spike-debug.apk"
+PKG="dev.luis.redspine.spike"
 ACT="$PKG/android.app.NativeActivity"
 OUT="$ROOT/artifacts/runtime"
 mkdir -p "$OUT"

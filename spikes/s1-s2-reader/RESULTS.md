@@ -1,7 +1,7 @@
 # S1 + S2 spike results — Blood-native EPUB reader and selection/highlights
 
 Package: `spike_reader` (Blood v0.0.19, Linux x86-64, headless). Directory:
-`/home/luis/Projects/sanguine/spikes/s1-s2-reader/`.
+`<repo>/spikes/s1-s2-reader/`.
 
 ## Deliverables
 
@@ -26,8 +26,8 @@ No extra local helper packages were needed. No `pkg/ui` code was used.
 ## Exact commands and outputs
 
 ```sh
-export PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH
-cd /home/luis/Projects/sanguine/spikes/s1-s2-reader
+export PATH=<blood-bin>:$PATH
+cd <repo>/spikes/s1-s2-reader
 
 blood check
 # ok: check
@@ -40,10 +40,10 @@ blood test
 # ok listed=0 picked=31 executed=22 passed=31 failed=0 skipped=0 refused=0 cached=9
 # real 0m0.232s
 
-blood build spike_reader.main -o /tmp/opencode/spike_reader
-# ok: built spike_reader.main -> /tmp/opencode/spike_reader (488,968 bytes)
+blood build spike_reader.main -o <tmp>/spike_reader
+# ok: built spike_reader.main -> <tmp>/spike_reader (488,968 bytes)
 
-/tmp/opencode/spike_reader fixtures/mini.epub
+<tmp>/spike_reader fixtures/mini.epub
 # real 0m0.001s; 74 lines output
 ```
 

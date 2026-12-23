@@ -4,7 +4,7 @@
 
 ## What was added
 
-Server migration 8 (`upload_session`, `staged_import`) and `packages/server/src/uploads.blood` implement the upload → analysis → review → approval → asset flow with content-addressed blobs under `<SANGUINE_BLOB_DIR or db-dir>/blobs/sha256/<ab>/<cd>/<sha256>`.
+Server migration 8 (`upload_session`, `staged_import`) and `packages/server/src/uploads.blood` implement the upload → analysis → review → approval → asset flow with content-addressed blobs under `<REDSPINE_BLOB_DIR or db-dir>/blobs/sha256/<ab>/<cd>/<sha256>`.
 
 | Endpoint | Auth | Behavior |
 |---|---|---|
@@ -27,7 +27,7 @@ Server migration 8 (`upload_session`, `staged_import`) and `packages/server/src/
 
 ## Verification
 
-`python3 packages/server/live_ingest_test.py --binary /tmp/opencode/sanguine-server --port 18089` → **INGEST_LIVE_TESTS passed=47 failed=0** (transcript `packages/server/evidence/ingest-live.log`).
+`python3 packages/server/live_ingest_test.py --binary <tmp>/redspine-server --port 18089` → **INGEST_LIVE_TESTS passed=47 failed=0** (transcript `packages/server/evidence/ingest-live.log`).
 
 Covered: unauthenticated 401 / missing CSRF 403; Bearer-authorized upload creation; 3-chunk EPUB upload with wrong-offset 409 (`next_offset`); complete → `needs_review`; analysis detail (mini.epub title "The Quiet River", 704 code points, 4 spine, `epub_text_v1`, text-model hash, language `en`, identifier); import list; PATCH authors (+ empty-author 422, after-approval 409); approve new → work/edition/copy/asset; catalog work visible; asset file download matches bytes via cookie and Bearer with ETag; catalog sync includes the work; duplicate upload (existing_asset + duplicate state); second generated EPUB approved into an existing work (revision bumped to 2); PDF 1-page analysis + reject + reject-again-409; cancel upload + closed PUT; PDF 2-page analysis + PATCH title/author + approve new + PDF asset download; encrypted/corrupt/unsupported failure states; checksum mismatch 422 + cancel cleanup; full server restart preserving asset bytes and approved staged import; disk checks (content-addressed blob present, upload temp files cleaned); server log secret scan.
 
@@ -42,7 +42,7 @@ Sync test `packages/server/live_sync_test.py` now uploads `mini.epub`, patches t
 - Asset download is full-body only (no Range/HEAD/If-Range yet); Android reader/app does not yet consume asset files or upload.
 ## Quick ingest benchmark (2026-12-23)
 
-Run: `python3 packages/server/bench_ingest.py --binary /tmp/opencode/sanguine-server --port 18095 --books 100` (release binary, temp bsqlite DB, persistent HTTP connection, Bearer auth, 3 warmup books excluded, 100 unique generated 2,734 B EPUBs with one chapter; transcript `packages/server/evidence/bench-ingest.txt`).
+Run: `python3 packages/server/bench_ingest.py --binary <tmp>/redspine-server --port 18095 --books 100` (release binary, temp bsqlite DB, persistent HTTP connection, Bearer auth, 3 warmup books excluded, 100 unique generated 2,734 B EPUBs with one chapter; transcript `packages/server/evidence/bench-ingest.txt`).
 
 ```text
 ingest benchmark: 100 unique EPUBs (mean 2734 B, max 2734 B), persistent connection, Bearer auth

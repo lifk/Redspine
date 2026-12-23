@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Live ingest pipeline test: resumable upload -> analysis (EPUB/PDF) -> staged import -> approve -> asset -> sync."""
 import argparse, hashlib, http.client, io, json, os, shutil, subprocess, sys, tempfile, time, zipfile
+import tempfile
 
 def req(port, method, path, body=None, headers=None, timeout=20):
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
@@ -38,10 +39,10 @@ def build_epub(title="Second Book", author="Second Author"):
     return buf.getvalue()
 
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("--binary", default="/tmp/opencode/sanguine-server"); ap.add_argument("--port", type=int, default=18089)
+    ap = argparse.ArgumentParser(); ap.add_argument("--binary", default=os.path.join(tempfile.gettempdir(), "redspine-server")); ap.add_argument("--port", type=int, default=18089)
     a = ap.parse_args(); root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-    tmp = tempfile.mkdtemp(prefix="sanguine-ingest-live-"); db = os.path.join(tmp, "sanguine.db"); p = a.port
-    env = dict(os.environ, SANGUINE_DB=db, SANGUINE_WEB_DIR=os.path.join(root, "packages", "web", "web"))
+    tmp = tempfile.mkdtemp(prefix="redspine-ingest-live-"); db = os.path.join(tmp, "redspine.db"); p = a.port
+    env = dict(os.environ, REDSPINE_DB=db, REDSPINE_WEB_DIR=os.path.join(root, "packages", "web", "web"))
     lf = open(db + ".log", "wb"); srv = subprocess.Popen([a.binary, "--port", str(p)], env=env, stdout=lf, stderr=subprocess.STDOUT)
     passed = 0; failed = 0; lines = []
     def check(name, cond, detail=""):
@@ -61,8 +62,8 @@ def main():
         # auth
         st, _, _, _, _ = req(p, "POST", "/api/v1/uploads", {"filename": "x.epub"}, headers={"Content-Type": "application/json"})
         check("upload create unauthenticated 401", st == 401)
-        st, _, _, _, _ = req(p, "POST", "/api/v1/setup", {"username": "luis", "password": "sanguine-pass-123"}); check("setup", st == 201)
-        st, hd, _, _, js = req(p, "POST", "/api/v1/auth/web-login", {"username": "luis", "password": "sanguine-pass-123"})
+        st, _, _, _, _ = req(p, "POST", "/api/v1/setup", {"username": "luis", "password": "redspine-pass-123"}); check("setup", st == 201)
+        st, hd, _, _, js = req(p, "POST", "/api/v1/auth/web-login", {"username": "luis", "password": "redspine-pass-123"})
         cookie = hd.get("set-cookie", "").split(";", 1)[0]; csrf = js["csrf_token"]
         web = {"Cookie": cookie, "X-CSRF-Token": csrf}; cookie_h = {"Cookie": cookie}
         st, _, _, _, _ = req(p, "POST", "/api/v1/uploads", {"filename": "x.epub"}, headers={"Cookie": cookie, "Content-Type": "application/json"})
@@ -250,7 +251,7 @@ def main():
         st, _, _, _, catd = req(p, "GET", "/api/v1/sync/catalog?after=0&limit=500", headers=bearer)
         check("catalog sync emits delete for deleted work", st == 200 and any(c["id"] == work_id and c["op"] == "delete" and c["data"] is None for c in catd.get("changes", [])), str(catd)[:200])
         log = open(db + ".log", "rb").read().decode("utf-8", "replace")
-        check("server log has no secrets", "sanguine-pass-123" not in log and tok not in log)
+        check("server log has no secrets", "redspine-pass-123" not in log and tok not in log)
     finally:
         srv.terminate()
         try: srv.wait(timeout=5)

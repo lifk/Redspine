@@ -8,14 +8,14 @@
 
 ## 1. Shape
 
-Sanguine is a **Blood-first** workspace. The server, shared domain/text/store packages, web admin, Android app, reader and acquisition helper are written in **Blood** (pinned v0.0.19 toolchain or a later explicitly pinned release). Rust/Rune are not part of the runtime baseline; they are donor code for ports and a gated fallback UI option only (ADR-014/016).
+Redspine is a **Blood-first** workspace. The server, shared domain/text/store packages, web admin, Android app, reader and acquisition helper are written in **Blood** (pinned v0.0.19 toolchain or a later explicitly pinned release). Rust/Rune are not part of the runtime baseline; they are donor code for ports and a gated fallback UI option only (ADR-014/016).
 
 ```text
  Blood Android app (pkg/ui android + Blood reader) ──HTTPS──┐
  Blood Web admin (pkg/ui web wasm + JS host, at /admin) ────┤  reverse proxy (Caddy/nginx: TLS, compression, limits)
                                                             ▼
                                      ┌──────────────────────────────────────────────┐
-                                     │ sanguine server (Blood, pkg/http)            │
+                                     │ redspine server (Blood, pkg/http)            │
                                      │  /api/v1 · /admin static bundle              │
                                      │  Catalog · Metadata · Ingest · Search        │
                                      │  Reading & Sync · Jobs · Assets · Auth       │
@@ -23,7 +23,7 @@ Sanguine is a **Blood-first** workspace. The server, shared domain/text/store pa
                                      └───────┬───────────────────────┬──────────────┘
                                              │ outbound HTTPS        │ local RPC, off by default
                                       metadata providers       ┌────▼──────────────────────────────┐
-                                      (native TLS FFI)         │ sanguine acquire-worker (Blood)   │
+                                      (native TLS FFI)         │ redspine acquire-worker (Blood)   │
                                                                │ IRC + DCC + safe extraction       │
                                                                │ no DB/token access                │
                                                                └───────────────────────────────────┘
@@ -42,7 +42,7 @@ Sanguine is a **Blood-first** workspace. The server, shared domain/text/store pa
 ## 2. Blood workspace layout
 
 ```text
-sanguine/
+redspine/
 ├── workspace.blood                members: core, text, api, store, server, web, reader, android, acquire, cli, ...
 ├── package.lock                   pinned fetched packages (http, bsqlite, sql.sqlite, zip, image, pdf, ui, ui.web, ui.android, …)
 ├── packages/
@@ -57,9 +57,9 @@ sanguine/
 │   ├── reader/                    Blood-native EPUB flow tree/layout/pagination, selection/highlight geometry, PDF rasterizer trait, page cache
 │   ├── ui/                        shared Blood UI theme/components/formatting for web admin + Android app
 │   ├── web/                       pkg/ui web entry (wasm + JS host) for the admin console
-│   ├── android/                   pkg/ui android entry (cdylib) for Sanguine Reader
+│   ├── android/                   pkg/ui android entry (cdylib) for Redspine Reader
 │   ├── server/                    pkg/http API, services, jobs, auth, admin static hosting, CLI commands
-│   ├── cli/                       sanguine binary entry: serve, acquire-worker, backup, restore, check, admin
+│   ├── cli/                       redspine binary entry: serve, acquire-worker, backup, restore, check, admin
 │   └── ffi/                       native boundaries: audited KDF, native TLS egress, PDFium wrapper, Android services bridge
 ├── android/                       APK packaging for pkg/ui android host (C23/Vulkan/JNI NDK host + Blood cdylib)
 ├── web/                           generated wasm/JS bundle and fallback page served at /admin
@@ -86,14 +86,14 @@ sanguine/
 | Auth/crypto | Session/device tokens via OS RNG (`std.sys.Random`); **Argon2id + HMAC/constant-time helpers via audited native FFI (libsodium/argon2)**; `std.crypto.Argon2` layer for tests/Bleeding-edge mode | Blood's `std.crypto` is unaudited; `std.SecureMap` for untrusted keys; no Blood TLS in production. |
 | IDs/time | `std.uuid`, `std.time`; integers in DB | UUIDv7 generator built/ported in `core` if `std.uuid` lacks v7; set `bsqlite` wall clock explicitly. |
 | ZIP | **`pkg/zip`** (stored + deflate, ZIP64, CRC, bounded: default 16,384 entries / 256 MiB archive / 64 MiB entry / 128 MiB total) | Configure limits for EPUB uploads; rejected features (encrypted/split/other methods) handled with clear errors. |
-| XML / XHTML / CSS | `pkg/xml` XML 1.0 token scanner + **`sanguine-xhtml`** parser/CSS-subset package (to build/port) | `pkg/xml` is not a tree builder or HTML5 parser; v1 needs a tolerant XHTML parser producing the `epub_text_v1` model and a style/flow tree. Port a permissive Rust parser (e.g. html5ever-style logic) or build a focused XHTML + CSS-subset parser in Blood (gap G-XHTML). |
+| XML / XHTML / CSS | `pkg/xml` XML 1.0 token scanner + **`redspine-xhtml`** parser/CSS-subset package (to build/port) | `pkg/xml` is not a tree builder or HTML5 parser; v1 needs a tolerant XHTML parser producing the `epub_text_v1` model and a style/flow tree. Port a permissive Rust parser (e.g. html5ever-style logic) or build a focused XHTML + CSS-subset parser in Blood (gap G-XHTML). |
 | PDF | **`pkg/pdf`** for page count/text/metadata-ish parsing; PDF rasterization through FFI PDFium or Android bridge | No Blood PDF renderer; reader's `PageRasterizer` gap G-PDF-RENDER; server ingest only needs page count/structure. |
 | Images | **`pkg/image`** (PNG/JPEG/GIF/WebP/BMP/QOI/PPM decoders, resizing, encoders) | Covers/EPUB images; bound pixel counts and memory. |
 | UI web | **`pkg/ui` + `ui.web`** wasm host (JS window/render/input host) | Primary web admin path; spike S5 (build pipeline, browser matrix, CSP, text input, a11y). Fallback: Blood `pkg/http` server-rendered HTML + minimal JS, still Blood-first. |
 | UI Android | **`pkg/ui` + `ui.android`** surface driver + C23/Vulkan/JNI NDK host (NativeActivity, `hasCode=false`) | Android target/NDK code paths exist in compiler; host compiled manually with NDK. Spike S4 (APK build/sign/install, lifecycle, IME, text, a11y, touch, performance). |
 | Jobs/concurrency/limits | `std.tasks`, channels, `pkg/schedule`, `pkg/ratelimit`, `pkg/cache` | Our durable job table/leases/queue built in Blood on top. |
 | Compression | `std.compress` (deflate/gzip/zstd) + `pkg/brotli`/`pkg/lz4`/`pkg/xz`/`pkg/snappy` as needed | Response compression at reverse proxy; archive extraction in worker. |
-| CLI | Blood package entries (`sanguine` binary with verbs) | Use Blood `cli`/`std.os.args` parsing; or `@derive(cli.Command)`. |
+| CLI | Blood package entries (`redspine` binary with verbs) | Use Blood `cli`/`std.os.args` parsing; or `@derive(cli.Command)`. |
 
 ### 3.2 Gap policy: build → port → FFI (ADR-014)
 
@@ -126,10 +126,10 @@ What is still true and shapes this design: early pre-alpha, no backward compatib
 ### 4.1 Directory layout
 
 ```text
-$SANGUINE_HOME/                     (default: /var/lib/sanguine or ./data)
+$REDSPINE_HOME/                     (default: /var/lib/redspine or ./data)
 ├── config.toml                     (optional; env/flags override)
 ├── secrets.toml                    (0600; provider keys, IRC credentials, KDF params; excluded from backups)
-├── sanguine.db                     SQLite database (WAL + SHM beside it)
+├── redspine.db                     SQLite database (WAL + SHM beside it)
 ├── blobs/
 │   └── sha256/ab/cd/abcdef...      original ebook files, cover masters, thumbnails
 ├── inbox/                          watched ebook drop folder → staged import
@@ -162,7 +162,7 @@ Schema rules: use only bsqlite-supported SQL (no recursive CTE, RIGHT/FULL/NATUR
 - **Admission:** on open, `bsqlite` validates B-trees and schema; do not bypass with trusted paths for untrusted files. After a failed publish, close and reopen.
 - **Hash keys:** use `Database.*_with_key` with a key from `std.sys.Random` (or `std.SecureMap` where applicable) when querying data influenced by untrusted input.
 - **Migrations:** numbered `.sql`/Blood migrations embedded in `store`; `PRAGMA user_version` or a `schema_migrations` table; apply in a transaction on startup; backup before major upgrades. `sql.migrate` can be used if it fits; migrations are tested on fixture databases and with the ACID oracle.
-- **Backup/restore:** quiesce writes, checkpoint WAL, copy `sanguine.db` + blobs (or `VACUUM MAIN`/export via `bsqlite` CLI), write `manifest.json` with schema version, row counts, blob hashes/sizes and checksum; restore verifies the manifest and every referenced blob. Tested in CI. (No dependency on external `sqlite3` in production; the oracle harness may use it in tests.)
+- **Backup/restore:** quiesce writes, checkpoint WAL, copy `redspine.db` + blobs (or `VACUUM MAIN`/export via `bsqlite` CLI), write `manifest.json` with schema version, row counts, blob hashes/sizes and checksum; restore verifies the manifest and every referenced blob. Tested in CI. (No dependency on external `sqlite3` in production; the oracle harness may use it in tests.)
 - **Full-text ranking:** bsqlite FTS5 handles matching (`MATCH`, phrases, prefixes, column scoping, unicode61; Porter fold tables exist in the package). No `bm25()` SQL function surfaced in v0.0.19 docs/tests: implement BM25/weighted title-author-series ranking in `search` (Blood) over the candidate rowids from FTS5, or port SQLite's rank algorithm; measure D1 p95. This is gap G-FTS-RANK.
 - **SQL verification:** `pkg/bsqlite/oracle` ACID harness + our schema/recovery tests run on dev machines; CI runs in-memory/FTS tests and a smaller file-backed test; periodic full oracle runs.
 
@@ -219,12 +219,12 @@ Schema rules: use only bsqlite-supported SQL (no recursive CTE, RIGHT/FULL/NATUR
 
 ## 7. Operations and observability
 
-- **Binary:** `sanguine` multi-call: `serve`, `acquire-worker`, `backup`, `restore`, `check`, `admin create`. Built from Blood `cli`/server packages with `blood build --release`.
+- **Binary:** `redspine` multi-call: `serve`, `acquire-worker`, `backup`, `restore`, `check`, `admin create`. Built from Blood `cli`/server packages with `blood build --release`.
 - **Web admin:** built from `packages/web` via Blood wasm target + `pkg/ui/web` JS host; output (index.html, JS, wasm) is content-hashed and either embedded in the server binary (preferred) or served from a configured directory. Build id shown in admin status.
 - **Health:** `/api/v1/healthz` liveness; `/api/v1/admin/status` readiness: DB integrity (`PRAGMA integrity_check` via bsqlite), disk free, missing blobs, queue lag, last backup, helper/provider status, web build id.
 - **Logs:** structured JSON via `std.Log`/`pkg/log` to stdout, level configurable; job failures include id/kind/attempt with secrets redacted; rotation to systemd/journald/Docker.
 - **Metrics:** not v1; `pkg/metrics` (Prometheus) optional later.
-- **Deployment:** systemd unit or Docker image; Caddy/nginx reverse proxy example with TLS + security headers + compression; data volume `/var/lib/sanguine`; `sanguine check` for DB/blob/FTS consistency; migrations at startup in a transaction; backup before major upgrades; no auto-update.
+- **Deployment:** systemd unit or Docker image; Caddy/nginx reverse proxy example with TLS + security headers + compression; data volume `/var/lib/redspine`; `redspine check` for DB/blob/FTS consistency; migrations at startup in a transaction; backup before major upgrades; no auto-update.
 - **Resource targets:** idle RSS ≤ 64 MB, ready ≤ 500 ms, D1 budgets (doc 01 §6.2); measure on the Blood server — research 07 only measured a hello build, not server throughput.
 
 ---
@@ -262,7 +262,7 @@ Schema rules: use only bsqlite-supported SQL (no recursive CTE, RIGHT/FULL/NATUR
 | FFI/native libraries expand (libsodium, OpenSSL, PDFium, Android host, camera) | Medium | Medium | Gap register + ADR per FFI; pinned versions, minimal ABI, wrappers tested/fuzzed; prefer pure Blood/port when feasible; track removal triggers. |
 | Outbound HTTPS via Blood `pkg/tls` or IPv4-only client blocks providers | Medium | Medium | Native TLS egress layer behind `http.Tls`/transport gap; accept IPv4-only initially or port dialer IPv6; tests with loopback/stub providers. |
 | Reproducibility/provenance of Blood compiler archives | Medium | Medium | Pin version + verify SHA-256; self-build compiler from tagged source in release pipeline where required; keep artifacts/checksums. |
-| Scope expands to a language/UI project | High | High | Separate `sanguine-*` packages from upstream Blood; file Blood issues/patches upstream rather than forking the compiler; timebox UI/reader spikes; non-goals in doc 01. |
+| Scope expands to a language/UI project | High | High | Separate `redspine-*` packages from upstream Blood; file Blood issues/patches upstream rather than forking the compiler; timebox UI/reader spikes; non-goals in doc 01. |
 | IRC upstream refuses non-OpenBooks client/format drift | Medium | Acquisition unavailable | Establish acceptance before shipping; honest client id; module optional; manual/OPDS/public-domain sources remain; no impersonation. |
 
 ---

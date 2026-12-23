@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Quick ingest benchmark: 100 unique generated EPUBs through create -> PUT -> complete/analyze -> approve."""
 import argparse, hashlib, http.client, io, json, os, shutil, statistics, subprocess, tempfile, time, zipfile
+import tempfile
 
 def build_epub(i):
     title = f"Bench Book {i:03d}"
@@ -42,9 +43,9 @@ def fmt(name, st):
     return f"{name:14s} n={st['n']:4d} min={st['min']:7.2f}ms p50={st['p50']:7.2f}ms p95={st['p95']:7.2f}ms p99={st['p99']:7.2f}ms max={st['max']:7.2f}ms mean={st['mean']:7.2f}ms"
 
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("--binary", default="/tmp/opencode/sanguine-server"); ap.add_argument("--port", type=int, default=18095); ap.add_argument("--books", type=int, default=100)
-    a = ap.parse_args(); n = a.books; tmp = tempfile.mkdtemp(prefix="sanguine-bench-"); db = os.path.join(tmp, "bench.db")
-    env = dict(os.environ, SANGUINE_DB=db, SANGUINE_WEB_DIR="/missing-web")
+    ap = argparse.ArgumentParser(); ap.add_argument("--binary", default=os.path.join(tempfile.gettempdir(), "redspine-server")); ap.add_argument("--port", type=int, default=18095); ap.add_argument("--books", type=int, default=100)
+    a = ap.parse_args(); n = a.books; tmp = tempfile.mkdtemp(prefix="redspine-bench-"); db = os.path.join(tmp, "bench.db")
+    env = dict(os.environ, REDSPINE_DB=db, REDSPINE_WEB_DIR="/missing-web")
     log = open(db + ".log", "wb"); srv = subprocess.Popen([a.binary, "--port", str(a.port)], env=env, stdout=log, stderr=subprocess.STDOUT)
     lines = []
     try:

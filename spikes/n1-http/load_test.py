@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Load test for the Sanguine N1 loopback server (stdlib only, keep-alive per worker)."""
+"""Load test for the Redspine N1 loopback server (stdlib only, keep-alive per worker)."""
 import concurrent.futures, http.client, json, statistics, sys, threading, time
 
 HOST, PORT = "127.0.0.1", int(sys.argv[1]) if len(sys.argv) > 1 else 18080

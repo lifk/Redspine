@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless Firefox (Marionette) end-to-end smoke for the Sanguine Blood Web admin.
+"""Headless Firefox (Marionette) end-to-end smoke for the Redspine Blood Web admin.
 Runs against an in-process loopback stub server (scripts/stub_server.py) serving web/ at /admin/
 and the real contract API on the same origin.
 
@@ -16,6 +16,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -159,7 +160,7 @@ def main():
     port = httpd.server_address[1]
     base = f"http://127.0.0.1:{port}"
 
-    profile = "/tmp/opencode/sanguine-web-ff-profile-smoke"
+    profile = os.path.join(tempfile.gettempdir(), "redspine-web-ff-profile-smoke")
     shutil.rmtree(profile, ignore_errors=True)
     os.makedirs(profile, exist_ok=True)
     marionette_port = free_port()
@@ -184,7 +185,7 @@ def main():
         log.append(f"setup controls: {st['controls']}")
         m.shot(os.path.join(EVIDENCE, "web-setup.png"))
         m.type_into("input[aria-label='Username']", "luis")
-        m.type_into("input[aria-label='Password']", "sanguine-pass-123")
+        m.type_into("input[aria-label='Password']", "redspine-pass-123")
         m.type_into("input[aria-label='Library name']", "Luis Library")
         st = wait_for(m, lambda s: any(c == "input:Username=luis" for c in s["controls"]), "setup username typed")
         m.click("button[aria-label='Create library']")
@@ -195,7 +196,7 @@ def main():
                       and "Piranesi" in s["screenText"], "catalog with seeded books", timeout=25.0)
         assert "Signed in as luis" in st["screenText"], st["screenText"]
         assert "Luis Library" in st["screenText"], st["screenText"]
-        assert "sanguine_admin" not in st["cookie"], st["cookie"]
+        assert "redspine_admin" not in st["cookie"], st["cookie"]
         assert control(st, "input:Search catalog") is not None, st["controls"]
         assert control(st, "input:Title") is not None, st["controls"]
         assert control(st, "input:Authors") is not None, st["controls"]
@@ -257,13 +258,13 @@ def main():
                       and not control(s, "button:Create library"), "login screen after initialized boot")
         log.append(f"initialized boot controls: {st['controls']}")
         m.type_into("input[aria-label='Username']", "luis")
-        m.type_into("input[aria-label='Password']", "sanguine-pass-123")
+        m.type_into("input[aria-label='Password']", "redspine-pass-123")
         st = wait_for(m, lambda s: any(c == "input:Username=luis" for c in s["controls"]), "login typed")
         m.click("button[aria-label='Sign in']")
         st = wait_for(m, lambda s: "The Dispossessed" in s["screenText"]
                       and "The Left Hand of Darkness" in s["screenText"]
                       and "Signed in as luis" in s["screenText"], "catalog after re-login", timeout=25.0)
-        assert "sanguine_admin" not in st["cookie"], st["cookie"]
+        assert "redspine_admin" not in st["cookie"], st["cookie"]
         storage = m.val(m.cmd("WebDriver:ExecuteScript", {
             "script": "return JSON.stringify({local: {...localStorage}, session: {...sessionStorage}})",
             "args": []}))
@@ -289,7 +290,7 @@ def main():
         works_gets = find_req("GET", "/api/v1/works", 200)
         assert len(works_gets) >= 3, works_gets
         assert any(r["path"] == "/api/v1/works?q=Piranesi" for r in works_gets), [r["path"] for r in works_gets]
-        assert all("sanguine_admin=" in r["cookie"] for r in works_gets), "authenticated GETs sent session cookie"
+        assert all("redspine_admin=" in r["cookie"] for r in works_gets), "authenticated GETs sent session cookie"
         create_posts = find_req("POST", "/api/v1/works", 201)
         assert len(create_posts) == 1, create_posts
         assert create_posts[0]["csrf"], "POST /works carried X-CSRF-Token"
@@ -302,7 +303,7 @@ def main():
 
         set_cookies = state.set_cookies
         assert len(set_cookies) >= 3, set_cookies
-        login_cookies = [c for c in set_cookies if c.startswith("sanguine_admin=") and "Max-Age=43200" in c]
+        login_cookies = [c for c in set_cookies if c.startswith("redspine_admin=") and "Max-Age=43200" in c]
         assert len(login_cookies) == 2, set_cookies
         for c in login_cookies:
             assert "HttpOnly" in c and "SameSite=Strict" in c and "Path=/" in c, c
@@ -314,7 +315,7 @@ def main():
 
         log.append("CSRF headers: works=present, logout=present; no 403 csrf_failed")
         log.append(f"Set-Cookie headers: {set_cookies}")
-        log.append("document.cookie never exposed sanguine_admin (HttpOnly verified)")
+        log.append("document.cookie never exposed redspine_admin (HttpOnly verified)")
         log.append("WEB SMOKE OK")
         report = "\n".join(log) + "\n"
         print(report)

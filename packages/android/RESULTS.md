@@ -1,9 +1,9 @@
-# Sanguine Reader Android — v0.2.0 product wiring + v0.3 EPUB reader results
+# Redspine Reader Android — v0.2.0 product wiring + v0.3 EPUB reader results
 
 **Date:** 2026-12-23  
 **Package:** `packages/android` (nested workspace; excluded from the repository root workspace)  
-**Compiler:** Blood v0.0.19 (`/tmp/opencode/blood-bin/v0.0.19/blood`)  
-**Server:** `/tmp/opencode/sanguine-server` built from `packages/server`  
+**Compiler:** Blood v0.0.19 (`<blood-bin>/blood`)  
+**Server:** `<tmp>/redspine-server` built from `packages/server`  
 **Verdict:** **Wired and verified on an Android 15 emulator (API 35).** A real Blood
 `ui.android` app pairs with the real Blood server using a single-use pairing code, saves and
 reuses the Bearer token in app-private storage, fetches the real `/api/v1/works` catalog and
@@ -23,14 +23,14 @@ passes **47/47 checks** against the real server + emulator, and the legacy
 
 | Path | Purpose |
 |---|---|
-| `package.blood`, `workspace.blood`, `package.lock` | Root `sanguine_android` cdylib package + nested workspace (`.`, `core`). Links copied C23 host sources; `sanguine-android` is not a root-workspace member. |
-| `core/` (`sanguine_android_core`) | Pure Blood UI/model package: screen states, `want_pair`/`want_refresh`/`want_status`/`want_forget` command state, URL validation, pairing-code normalization, JSON DTOs/parsers, HTTP response parser, config/status codecs, snapshot codec, `ui.App<Msg>` screens, and 13 native tests. No network or filesystem I/O. |
+| `package.blood`, `workspace.blood`, `package.lock` | Root `redspine_android` cdylib package + nested workspace (`.`, `core`). Links copied C23 host sources; `redspine-android` is not a root-workspace member. |
+| `core/` (`redspine_android_core`) | Pure Blood UI/model package: screen states, `want_pair`/`want_refresh`/`want_status`/`want_forget` command state, URL validation, pairing-code normalization, JSON DTOs/parsers, HTTP response parser, config/status codecs, snapshot codec, `ui.App<Msg>` screens, and 13 native tests. No network or filesystem I/O. |
 | `abi.blood` | `AndroidApp.h` ABI exports (`ANativeActivity_onCreate`, `blood_android_open/close/event/snapshot`), app-private config/status file I/O via `std.sys.Fs`, plain HTTP/1.1 client over `std.sys.Net` TCP, and execution of the core's `want_*` commands. |
-| `host/` | Verbatim v0.0.19 Android host C23/Vulkan/JNI sources (same as S4) plus a minimal in-package change: `bridge.c` entry rename to `blood_sanguine_activity_entry` / `blood_sanguine_native_activity_on_create`, and a printable-key helper in `native_activity.c` mapping US-layout printable Android key codes (A–Z, 0–9, space, punctuation, shifted pairs) to `BLOOD_ANDROID_EV_TEXT`. No files outside `packages/android` were changed. |
-| `android/AndroidManifest.xml`, `android/res/values/strings.xml` | `dev.luis.sanguine.app`, label `Sanguine Reader`, versionCode 2 / versionName 0.2.0, `hasCode=false`, `debuggable=true` (debug build), `INTERNET`, `usesCleartextTraffic=true` (dev-only), `extractNativeLibs=true`, NativeActivity launch. |
+| `host/` | Verbatim v0.0.19 Android host C23/Vulkan/JNI sources (same as S4) plus a minimal in-package change: `bridge.c` entry rename to `blood_redspine_activity_entry` / `blood_redspine_native_activity_on_create`, and a printable-key helper in `native_activity.c` mapping US-layout printable Android key codes (A–Z, 0–9, space, punctuation, shifted pairs) to `BLOOD_ANDROID_EV_TEXT`. No files outside `packages/android` were changed. |
+| `android/AndroidManifest.xml`, `android/res/values/strings.xml` | `dev.luis.redspine.app`, label `Redspine Reader`, versionCode 2 / versionName 0.2.0, `hasCode=false`, `debuggable=true` (debug build), `INTERNET`, `usesCleartextTraffic=true` (dev-only), `extractNativeLibs=true`, NativeActivity launch. |
 | `build-apk.sh`, `run-tests.sh`, `tools/clang-gnu` | Reproducible cdylib/APK build+sign+verify, pure core checks/tests, and host-test clang wrapper (same as S4). |
 | `scripts/runtime_test.py` | Automated real-server + emulator end-to-end test: setup, fixtures, install, config/auto-pair, screenshots, DB/token-hash assertions, refresh/relaunch/landscape/search/forget/manual-pair/401/recovery, memory/logcat; tears down server and stops the emulator. |
-| `artifacts/` | `sanguine-android-debug.apk`, `apk-verify.txt`, `apk-badging.txt`, `apk-contents.txt`, `SHA256SUMS`, `build.log`, `tests.txt`, `core-check.txt`. |
+| `artifacts/` | `redspine-android-debug.apk`, `apk-verify.txt`, `apk-badging.txt`, `apk-contents.txt`, `SHA256SUMS`, `build.log`, `tests.txt`, `core-check.txt`. |
 | `evidence/` | `runtime-test.txt`, `screenshots/01..10*.png`, `status-*.txt`, `crash.log`, `app-logcat.txt`, `meminfo.txt`, `server.log`. |
 
 ---
@@ -69,7 +69,7 @@ passes **47/47 checks** against the real server + emulator, and the legacy
   std.sys.Clock.Live, std.sys.SystemFs }`: parses `http://IP:port` or `localhost`, connects with a
   5 s connect deadline, sends `Connection: close` + optional `Authorization: Bearer <token>` and
   JSON body, reads to EOF, and parses with the core HTTP response parser. Plain HTTP only.
-- **Startup/first event** (`bootstrap`): creates files dir, loads `files/sanguine.conf`, and
+- **Startup/first event** (`bootstrap`): creates files dir, loads `files/redspine.conf`, and
   applies it. If a token exists it skips pairing and queues catalog + status refresh. If there is
   no token but a valid URL + code, it auto-pairs once. If neither, Pairing is shown with defaults.
 - **Command execution** (`process_pending`): `want_pair` POSTs `/api/v1/auth/pair` with
@@ -79,9 +79,9 @@ passes **47/47 checks** against the real server + emulator, and the legacy
   auth and returns to Pairing without retrying the dead token. Results are applied outside
   `App.on`, so the scene is explicitly invalidated before the post-network frame so the new
   screen is presented (first frame shows the loading state).
-- **Files:** `/data/user/0/dev.luis.sanguine.app/files/sanguine.conf` (key=value:
+- **Files:** `/data/user/0/dev.luis.redspine.app/files/redspine.conf` (key=value:
   `server_url`, `pair_code`, `device_name`, `token`, `device_id`) and
-  `/data/user/0/dev.luis.sanguine.app/files/status.txt` (assertion summary:
+  `/data/user/0/dev.luis.redspine.app/files/status.txt` (assertion summary:
   `state`, `screen`, `loading`, `books`, `visible`, `sync_valid`, `sync_seq`,
   `catalog_seq`, `epoch`, `server_time`, `server_hlc`, `device_id`, `server_url`,
   `query`, `error`, `titles`). The token is never written to `status.txt` or logs.
@@ -91,8 +91,8 @@ passes **47/47 checks** against the real server + emulator, and the legacy
 Stock v0.0.19 C23/Vulkan/JNI host copied from `spikes/s4-android/host/pkg/ui`. Only package-local
 changes:
 
-1. `host/bridge.c` exposes `blood_sanguine_activity_entry`, paired with
-   `-DANativeActivity_onCreate=blood_sanguine_native_activity_on_create` in `package.blood`.
+1. `host/bridge.c` exposes `blood_redspine_activity_entry`, paired with
+   `-DANativeActivity_onCreate=blood_redspine_native_activity_on_create` in `package.blood`.
 2. `native_activity.c` adds `blood_android_printable_char()` and dispatches printable key events
    as `BLOOD_ANDROID_EV_TEXT` in `blood_android_handle_key`. This makes hardware keyboards and
    `adb shell input text` edit fields (proven by typing the server URL incl. `:` and `/`, the
@@ -106,7 +106,7 @@ changes:
   server or on a trusted local network. Do not send real credentials or tokens over untrusted
   networks; an Android platform TLS / OpenSSL bridge is required before network exposure.
 - **Token at rest:** the Bearer token is stored **in plaintext** in the app-private
-  `files/sanguine.conf` (mode 0600 via `write_text`/umask, inside the app's private data dir).
+  `files/redspine.conf` (mode 0600 via `write_text`/umask, inside the app's private data dir).
   Android Keystore encryption is not wired yet. The app never logs the token; the server stores
   only SHA-256 `token_hash` (verified by runtime test). Debug builds set `android:debuggable="true"`
   so `run-as` can read/write config/status during automated testing; remove for release.
@@ -131,8 +131,8 @@ No reader/content, sync-ops, device-list or revocation calls are implemented in 
 ## 4. Build and pure verification
 
 ```sh
-cd /home/luis/Projects/sanguine/packages/android
-export PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH
+cd <repo>/packages/android
+export PATH=<blood-bin>:$PATH
 ./run-tests.sh        # core check+test, then root package check
 ./build-apk.sh        # cdylib + aapt2 + zipalign + apksigner + evidence
 ```
@@ -150,16 +150,16 @@ at `packages/android/workspace.blood`).
 
 Build output:
 
-- `artifacts/sanguine-android-debug.apk`: **1,397,164 bytes (1.4 MiB)**, SHA-256
+- `artifacts/redspine-android-debug.apk`: **1,397,164 bytes (1.4 MiB)**, SHA-256
   `af89bb90c2cba5ad6b28a91e0c14fa10d3dc4464a5539bd3cb67968bdacb4bad`
 - `apksigner verify`: **Verifies**, APK Signature Scheme **v3** true (v1/v2/v4 false), 1 signer,
-  RSA 2048, DN `CN=Sanguine Reader, O=Sanguine, C=US`.
-- `aapt2 dump badging`: package `dev.luis.sanguine.app`, versionCode 2, versionName 0.2.0,
-  minSdk 28, targetSdk 35, label `Sanguine Reader`, launchable-activity
+  RSA 2048, DN `CN=Redspine Reader, O=Redspine, C=US`.
+- `aapt2 dump badging`: package `dev.luis.redspine.app`, versionCode 2, versionName 0.2.0,
+  minSdk 28, targetSdk 35, label `Redspine Reader`, launchable-activity
   `android.app.NativeActivity`, native-code `arm64-v8a`, INTERNET permission, debuggable.
 - APK contents: `AndroidManifest.xml`, `resources.arsc`,
-  `lib/arm64-v8a/libsanguine_android.so` (1,373,616 B, stored at 16,384 alignment),
-  `META-INF/SANGUINE.{SF,RSA}`, `META-INF/MANIFEST.MF`. **No `classes.dex`** (zero Java code).
+  `lib/arm64-v8a/libredspine_android.so` (1,373,616 B, stored at 16,384 alignment),
+  `META-INF/REDSPINE.{SF,RSA}`, `META-INF/MANIFEST.MF`. **No `classes.dex`** (zero Java code).
 - `zipalign -c -P 16 -v 4`: **Verification successful** (16 KiB page alignment).
 - Host C is compiled by `blood build` with `-std=c23 -Wall -Wextra -Werror` via NDK 29.0.14206865.
 
@@ -167,14 +167,14 @@ Build output:
 
 ## 5. Runtime verification on Android 15 emulator
 
-Environment: AVD `sanguine35x` (system-images;android-35;google_apis_playstore;x86_64), Android
+Environment: AVD `redspine35x` (system-images;android-35;google_apis_playstore;x86_64), Android
 15, `abi-list=x86_64,arm64-v8a`, 1080x2400 @ 420dpi, emulator headless with SwiftShader and KVM;
-arm64-v8a APK runs under ARM64 translation. Server: real `/tmp/opencode/sanguine-server` on
-`127.0.0.1:18090` with temp DB `/tmp/opencode/sanguine-android-rt/sanguine.db`, paired with
+arm64-v8a APK runs under ARM64 translation. Server: real `<tmp>/redspine-server` on
+`127.0.0.1:18090` with temp DB `<tmp>/redspine-android-rt/redspine.db`, paired with
 `adb reverse tcp:18090 tcp:18090`.
 
 ```sh
-cd /home/luis/Projects/sanguine/packages/android
+cd <repo>/packages/android
 python3 scripts/runtime_test.py
 ```
 
@@ -202,7 +202,7 @@ the end). Key evidence:
 - **Rotation:** landscape screenshot 2400x1080 reflows layout, state retained, process alive.
 - **Search:** typed `kindred` via printable-key bridge; `1 of 3 books match "kindred"`; clearing
   restored 3 visible books.
-- **Forget device:** removed `files/sanguine.conf`, cleared books/state, returned to Pairing.
+- **Forget device:** removed `files/redspine.conf`, cleared books/state, returned to Pairing.
 - **Manual Pair button:** cleared/retyped the server URL (including `:` and `/`) and pairing
   code (entered lowercase, normalized uppercase) through the UI fields, tapped Pair; app paired
   (new device row, hash matches new token) and loaded 3 books.
@@ -245,7 +245,7 @@ the end). Key evidence:
   printable-key bridge (including `adb shell input text`), but a touch-only user without a
   hardware keyboard cannot type yet. Keys outside the mapped US printable set and non-ASCII IME
   composition are not delivered.
-- **Token at rest is plaintext** in app-private `files/sanguine.conf`; Keystore encryption is not
+- **Token at rest is plaintext** in app-private `files/redspine.conf`; Keystore encryption is not
   built. Debug build is `debuggable=true` for `run-as` automation.
 - **No reader/content view, no sync-ops push/pull, no device revocation** from the app; Forget
   only clears local state (server device row remains). Catalog uses `limit=200` and ignores
@@ -256,20 +256,20 @@ the end). Key evidence:
 - **Host limitations inherited from S4:** no accessibility tree/TalkBack, Back key goes to
   launcher, no insets injection (layout uses fixed top padding), no clipboard/share/camera/SAF/
   background bridges, no Android frame-time profile.
-- Config/status file paths are hardcoded to `dev.luis.sanguine.app`; changing applicationId
+- Config/status file paths are hardcoded to `dev.luis.redspine.app`; changing applicationId
   requires updating `FILES_DIR`/`CONFIG_PATH`/`STATUS_PATH` in `core/app.blood`.
 
 ---
 
 ## Independent parent re-run (2026-12-23)
 
-Re-ran `python3 packages/android/scripts/runtime_test.py` against the freshly built `/tmp/opencode/sanguine-server` (which includes the new sync + metadata routes): exit 0, `SUMMARY: 56/56 checks passed, 0 failed`; evidence refreshed under `evidence/`. Also re-ran `./run-tests.sh`: 13/13 tests pass.
+Re-ran `python3 packages/android/scripts/runtime_test.py` against the freshly built `<tmp>/redspine-server` (which includes the new sync + metadata routes): exit 0, `SUMMARY: 56/56 checks passed, 0 failed`; evidence refreshed under `evidence/`. Also re-ran `./run-tests.sh`: 13/13 tests pass.
 ---
 
 # v0.3.0 extension — EPUB reader and reading-progress sync (2026-12-23)
 
 **Verdict:** **Implemented and runtime-verified on the Android 15 emulator against the real
-`/tmp/opencode/sanguine-server`.** A real EPUB uploaded through the server's upload/import/approve
+`<tmp>/redspine-server`.** A real EPUB uploaded through the server's upload/import/approve
 pipeline downloads to app-private cache, is parsed and paginated purely in Blood, renders page
 text, syncs dwell-gated `read.evidence` + `position.update`, resumes at the server's highest-seq
 position, persists an offline outbox, and retries/clears it on Refresh. All 20 core tests, 47/47
@@ -280,8 +280,8 @@ reader runtime checks and 56/56 existing runtime checks pass.
 | Path | Purpose |
 |---|---|
 | `core/epub.blood`, `core/dom.blood`, `core/text.blood`, `core/flow.blood`, `core/layout.blood`, `core/ranges.blood` | Copied verbatim from `spikes/s1-s2-reader/src` (namespaces `spike_reader.*`): ZIP/OPF/spine/XHTML parser, `epub_text_v1` text model, flow tree, grapheme layout/pagination and range algebra. |
-| `core/package.blood`, root `package.lock` | `sanguine_android_core` now also depends on Blood `xml` and `zip`; `blood pkg lock` locked both (plus existing ui deps) in the nested workspace root lock. |
-| `core/reader.blood` | Pure reader model (`sanguine_android_core.reader`): flat `ReaderBook`/`ReaderPage` list (flow index, page index, canonical ranges via `layout.page_ranges_global`, page lines from glyphs + image placeholder, progression), `page_for_offset`, `best_position`, HLC/UUIDv7 builders, compact `position.update`/`read.evidence` JSON op builders, outbox line codec and push-body builder. |
+| `core/package.blood`, root `package.lock` | `redspine_android_core` now also depends on Blood `xml` and `zip`; `blood pkg lock` locked both (plus existing ui deps) in the nested workspace root lock. |
+| `core/reader.blood` | Pure reader model (`redspine_android_core.reader`): flat `ReaderBook`/`ReaderPage` list (flow index, page index, canonical ranges via `layout.page_ranges_global`, page lines from glyphs + image placeholder, progression), `page_for_offset`, `best_position`, HLC/UUIDv7 builders, compact `position.update`/`read.evidence` JSON op builders, outbox line codec and push-body builder. |
 | `core/fixtures/mini.epub`, `core/fixtures/medium.epub` | `mini.epub` copied from the spike (The Quiet River, 704 code points, 4 spine items); `medium.epub` is a generated 2-flow EPUB (~4.5k code points) used to prove multi-page flow flattening. |
 | `core/app.blood` | Added `Screen.Reader`, `Msg.OpenBook/BackToCatalog/NextPage/PrevPage/ReaderLoaded/ReaderFailed/SyncPushed/SyncFailed`, work-detail/reading/push DTOs + parsers, EPUB selection, resume resolver, dwell/evidence + position enqueue, outbox pruning, Reader screen UI (Library, title/authors, Sync line, Page N of M + %, covered, line text boxes, Prev/Next), catalog **Read** button and extended assertion fields in `files/status.txt`. |
 | `core/reader_tests.blood` | 7 new native tests: mini.epub pagination/ranges/lines, resume highest-seq page selection, dwell rule (short vs ≥2 s), leave-reader evidence, outbox codec/push body/response clearing+rejection, JSON DTO parsing/work-detail selection/reader draw, and generated medium.epub multi-page coverage. |
@@ -348,8 +348,8 @@ reader runtime checks and 56/56 existing runtime checks pass.
 ## 4. Exact commands and observed outputs
 
 ```sh
-cd /home/luis/Projects/sanguine/packages/android
-export PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH
+cd <repo>/packages/android
+export PATH=<blood-bin>:$PATH
 ./run-tests.sh
 ```
 
@@ -367,10 +367,10 @@ python3 scripts/reader_runtime_test.py
 python3 scripts/runtime_test.py
 ```
 
-Observed build: `ok: built sanguine_android -> build/libsanguine_android.so`; APK
-`artifacts/sanguine-android-debug.apk` **1,864,108 bytes (1.8 MiB)**, SHA-256
+Observed build: `ok: built redspine_android -> build/libredspine_android.so`; APK
+`artifacts/redspine-android-debug.apk` **1,864,108 bytes (1.8 MiB)**, SHA-256
 `1e17a8d6421a7405b82c9bca7b7fe2806586b5bde9e7df7572a59e0861ab34e8`, v3 signed, 16 KiB aligned,
-arm64-v8a, **no classes.dex**, package `dev.luis.sanguine.app` versionCode 2 / versionName 0.2.0.
+arm64-v8a, **no classes.dex**, package `dev.luis.redspine.app` versionCode 2 / versionName 0.2.0.
 
 `evidence/reader/reader-runtime-test.txt` excerpt:
 
@@ -475,7 +475,7 @@ both scripts.
 - **No highlights/annotations UI** yet; no notes/bookmarks/selection interactions beyond the
   reader pages. No local reading-state patch UI.
 - **No TLS/Keystore still:** plain HTTP/1.1 only (dev cleartext), Bearer token plaintext in
-  app-private `sanguine.conf`, debug build `debuggable=true`, blocking network on UI thread with
+  app-private `redspine.conf`, debug build `debuggable=true`, blocking network on UI thread with
   the existing 5 s connect timeout/no read timeout. No physical arm64 device; emulator uses
   ARM64 translation on x86_64 SwiftShader.
 - Status display `covered` refreshes when the book is opened (from server reading); it is not
@@ -486,7 +486,7 @@ both scripts.
 # v0.4.0 extension — highlight/note annotations with sync (2026-12-23)
 
 **Verdict:** **Implemented and runtime-verified on the Android 15 emulator against the real
-`/tmp/opencode/sanguine-server`.** The EPUB reader now selects canonical line ranges (single
+`<tmp>/redspine-server`.** The EPUB reader now selects canonical line ranges (single
 line or a start/end line range on the current page), saves a highlight with an optional note
 through the existing durable outbox and `POST /api/v1/sync/ops` as `annotation.create`, loads
 server annotations (including deleted tombstones) from `GET /api/v1/works/{id}/reading`, displays
@@ -539,8 +539,8 @@ runtime checks** pass.
 ## 3. Commands and observed outputs
 
 ```sh
-cd /home/luis/Projects/sanguine/packages/android
-export PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH
+cd <repo>/packages/android
+export PATH=<blood-bin>:$PATH
 ./run-tests.sh
 ./build-apk.sh
 python3 scripts/reader_runtime_test.py
@@ -555,9 +555,9 @@ ok listed=0 picked=24 executed=11 passed=24 failed=0 skipped=0 refused=0 cached=
 ok: check
 ```
 
-Final build: `artifacts/sanguine-android-debug.apk` **1,937,836 bytes (1.9 MiB)**, SHA-256
-`cb0a9358991a08e224271ef030de68dff95cebbf9ed07e00fd6462b0798d45d6`; v3 signed, 16 KiB aligned,
-arm64-v8a, no `classes.dex`, package `dev.luis.sanguine.app` versionCode 2 / versionName 0.2.0
+Final build: `artifacts/redspine-android-debug.apk` **1,933,740 bytes (1.9 MiB)**, SHA-256
+`909f383d6ef0dcb0204053f1707cdf6ccd13d915012a5f59f3849e9c7ebe0137`; v3 signed, 16 KiB aligned,
+arm64-v8a, no `classes.dex`, package `dev.luis.redspine.app` versionCode 2 / versionName 0.2.0
 (manifest version unchanged).
 
 Reader runtime excerpt (`evidence/reader/reader-runtime-test.txt`):
@@ -637,7 +637,7 @@ Screenshots visually inspected in `evidence/reader/shots/`:
   rejections are recorded in `last_sync_result` and dropped, 409 refetches/retries once.
 - **Existing limitations unchanged**: EPUB reflowable only (no PDF), fixed text-box pagination
   geometry/font metrics, dwell evidence only on page turn/leave, plain HTTP/1.1 only (no TLS),
-  Bearer token plaintext in app-private `sanguine.conf` (no Keystore), debug `debuggable=true`,
+  Bearer token plaintext in app-private `redspine.conf` (no Keystore), debug `debuggable=true`,
   blocking network on UI thread with 5 s connect timeout/no read timeout, no physical arm64
   device (emulator ARM64 translation on x86_64 SwiftShader), no accessibility tree/clipboard/share/
-  background bridges, and app-private file paths hardcoded to `dev.luis.sanguine.app`.
+  background bridges, and app-private file paths hardcoded to `dev.luis.redspine.app`.

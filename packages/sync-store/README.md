@@ -1,6 +1,6 @@
-# sanguine_sync_store
+# redspine_sync_store
 
-Durable sync persistence and JSON wire codec for Sanguine M2, built on the S6 sync engine
+Durable sync persistence and JSON wire codec for Redspine M2, built on the S6 sync engine
 (`spike_sync`) and the `spike_store` SQLite schema (`sync_op`, `processed_op`,
 `user_sync_counter`, `sync_snapshot`). Units are milliseconds since the Unix epoch.
 

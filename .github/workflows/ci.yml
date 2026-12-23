@@ -1,0 +1,218 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION_FILE: .blood-version
+
+jobs:
+  core:
+    name: Workspace check, tests, web build, server live tests
+    runs-on: ubuntu-24.04
+    env:
+      M2_LOG_DIR: ${{ runner.temp }}/redspine-m2-logs
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libsodium-dev libssl-dev libfreetype-dev libharfbuzz-dev \
+            pkg-config openssl ca-certificates curl git xz-utils unzip zip
+
+      - name: Cache Blood package store
+        uses: actions/cache@v4
+        with:
+          path: |
+            .blood
+            packages/server/.blood
+            packages/web/.blood
+            packages/sync-store/.blood
+            packages/egress/.blood
+            packages/metadata/.blood
+            packages/android/.blood
+            packages/android/core/.blood
+            spikes/n1-http/.blood
+            spikes/s5-web/.blood
+            spikes/a1-acquire/.blood
+            spikes/s6-sync/.blood
+            spikes/s3-pdf/.blood
+            spikes/d1-store/.blood
+            spikes/s1-s2-reader/.blood
+            spikes/integration/.blood
+            spikes/s4-android/.blood
+            spikes/s4-android/core/.blood
+          key: blood-store-${{ runner.os }}-${{ hashFiles('package.lock', '**/package.lock') }}
+          restore-keys: blood-store-${{ runner.os }}-
+
+      - name: Install pinned Blood toolchain
+        run: |
+          BLOOD_VERSION="$(cat "$BLOOD_VERSION_FILE")"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION" --root "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/bin/blood" --version
+
+      - uses: browser-actions/setup-firefox@v1
+        with:
+          firefox-version: latest-esr
+
+      - name: Offline-gated verification (public network checks skipped)
+        env:
+          REDSPINE_SKIP_PUBLIC: "1"
+          TLS_LOCAL_ONLY: "1"
+          REDSPINE_SKIP_ANDROID: "1"
+        run: bash scripts/verify-m2.sh
+
+      - name: Upload verification logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-verification-logs
+          path: ${{ runner.temp }}/redspine-m2-logs
+          if-no-files-found: ignore
+
+  android:
+    name: Android core tests and APK build
+    runs-on: ubuntu-24.04
+    env:
+      ANDROID_API: "35"
+      ANDROID_BUILD_TOOLS: "35.0.0"
+      ANDROID_NDK_VERSION: "29.0.14206865"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libfreetype-dev libharfbuzz-dev \
+            pkg-config ca-certificates curl git xz-utils unzip zip
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platform-tools" "platforms;android-${ANDROID_API}" "build-tools;${ANDROID_BUILD_TOOLS}" "ndk;${ANDROID_NDK_VERSION}"
+
+      - name: Cache Blood package store
+        uses: actions/cache@v4
+        with:
+          path: |
+            .blood
+            packages/android/.blood
+            packages/android/core/.blood
+          key: blood-android-${{ runner.os }}-${{ hashFiles('package.lock', 'packages/android/package.lock', 'packages/android/core/package.lock') }}
+          restore-keys: blood-android-${{ runner.os }}-
+
+      - name: Install pinned Blood toolchain
+        run: |
+          BLOOD_VERSION="$(cat .blood-version)"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION" --root "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/bin/blood" --version
+
+      - name: Android core tests
+        run: |
+          cd packages/android
+          ./run-tests.sh
+
+      - name: Build signed Android APK
+        run: |
+          cd packages/android
+          ./build-apk.sh
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: redspine-android-debug-apk
+          path: |
+            packages/android/artifacts/redspine-android-debug.apk
+            packages/android/artifacts/SHA256SUMS
+            packages/android/artifacts/apk-verify.txt
+            packages/android/artifacts/apk-badging.txt
+
+  public-smoke:
+    name: Public-network smoke (non-blocking)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libsodium-dev libssl-dev pkg-config openssl \
+            ca-certificates curl git xz-utils unzip zip
+
+      - name: Cache Blood package store
+        uses: actions/cache@v4
+        with:
+          path: |
+            .blood
+            packages/server/.blood
+            packages/egress/.blood
+            packages/metadata/.blood
+            packages/web/.blood
+          key: blood-public-${{ runner.os }}-${{ hashFiles('package.lock', '**/package.lock') }}
+          restore-keys: blood-public-${{ runner.os }}-
+
+      - name: Install pinned Blood toolchain
+        run: |
+          BLOOD_VERSION="$(cat .blood-version)"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION" --root "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/bin/blood" --version
+
+      - uses: browser-actions/setup-firefox@v1
+        with:
+          firefox-version: latest-esr
+
+      - name: Build server and egress CLI
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          blood build --release redspine_server.main -o "$RUNNER_TEMP/bin/redspine-server"
+          blood build redspine_egress.main -o "$RUNNER_TEMP/bin/redspine-egress"
+
+      - name: Public TLS endpoints (transport/rate-limit soft skips)
+        env:
+          EGRESS_BIN: ${{ runner.temp }}/bin/redspine-egress
+        run: |
+          cd packages/egress
+          python3 scripts/tls_live_test.py
+
+      - name: OpenLibrary metadata live lookup
+        run: python3 packages/server/live_metadata_test.py --binary "$RUNNER_TEMP/bin/redspine-server" --port 18084
+
+      - name: Real-server browser smoke with metadata lookup
+        env:
+          REDSPINE_SERVER_BIN: ${{ runner.temp }}/bin/redspine-server
+        run: python3 packages/web/scripts/web_real_smoke.py

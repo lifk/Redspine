@@ -44,13 +44,13 @@ def wait_health(port, timeout=15):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--binary", default="/tmp/opencode/sanguine-server")
+    ap.add_argument("--binary", default=os.path.join(tempfile.gettempdir(), "redspine-server"))
     ap.add_argument("--port", type=int, default=18084)
     a = ap.parse_args()
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-    tmp = tempfile.mkdtemp(prefix="sanguine-meta-live-")
-    db = os.path.join(tmp, "sanguine.db")
-    env = dict(os.environ, SANGUINE_DB=db, SANGUINE_WEB_DIR=os.path.join(repo, "packages", "web", "web"))
+    tmp = tempfile.mkdtemp(prefix="redspine-meta-live-")
+    db = os.path.join(tmp, "redspine.db")
+    env = dict(os.environ, REDSPINE_DB=db, REDSPINE_WEB_DIR=os.path.join(repo, "packages", "web", "web"))
     lf = open(db + ".log", "wb")
     srv = subprocess.Popen([a.binary, "--port", str(a.port)], env=env, stdout=lf, stderr=subprocess.STDOUT)
     passed = 0
@@ -72,9 +72,9 @@ def main():
         p = a.port
         st, _, _, _ = req(p, "GET", "/api/v1/metadata/lookup?q=Dune")
         check("metadata lookup unauthenticated 401", st == 401)
-        st, _, _, js = req(p, "POST", "/api/v1/setup", {"username": "luis", "password": "sanguine-pass-123"})
+        st, _, _, js = req(p, "POST", "/api/v1/setup", {"username": "luis", "password": "redspine-pass-123"})
         check("setup", st == 201)
-        st, hdrs, _, js = req(p, "POST", "/api/v1/auth/web-login", {"username": "luis", "password": "sanguine-pass-123"})
+        st, hdrs, _, js = req(p, "POST", "/api/v1/auth/web-login", {"username": "luis", "password": "redspine-pass-123"})
         cookie = hdrs.get("set-cookie", "").split(";", 1)[0]
         csrf = js["csrf_token"]
         web = {"Cookie": cookie, "X-CSRF-Token": csrf}
@@ -105,7 +105,7 @@ def main():
         st, _, _, js = req(p, "GET", "/api/v1/works", headers={"Cookie": cookie})
         check("lookup creates no catalog works", st == 200 and js["items"] == [], f"{js}")
         log = open(db + ".log", "rb").read().decode("utf-8", "replace")
-        check("server log has no secrets", "sanguine-pass-123" not in log and token not in log)
+        check("server log has no secrets", "redspine-pass-123" not in log and token not in log)
     finally:
         srv.terminate()
         try:

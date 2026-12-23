@@ -1,10 +1,10 @@
 # 03 — Acquisition & Metadata Sources
 
-**Sanguine (working title) · research brief · evidence cut-off 2026-12-22**
+**Redspine (working title) · research brief · evidence cut-off 2026-12-22**
 
 ## 1. Scope, date and method
 
-Scope: (a) how OpenBooks actually works today, (b) alternative book-acquisition channels, (c) metadata providers and how their data can be resolved. This is prior-art research only; it specifies no Sanguine schema, API or code.
+Scope: (a) how OpenBooks actually works today, (b) alternative book-acquisition channels, (c) metadata providers and how their data can be resolved. This is prior-art research only; it specifies no Redspine schema, API or code.
 
 **Evidence tags used throughout:** `[verified]` = read in official docs or source, or observed in a live probe on 2026-12-22 · `[vendor claim]` = provider's own marketing/plan page, not independently measured · `[inference]` = our conclusion, not stated by the source.
 
@@ -39,17 +39,17 @@ Repo status: MIT licence (Evan Buss, 2021), Go 1.19, ~2.4k stars, 43 open issues
 
 ### 2.3 Reuse and risk assessment
 
-| Component | Reusable? | Risks / what must change for Sanguine |
+| Component | Reusable? | Risks / what must change for Redspine |
 |---|---|---|
 | MIT licence | Yes, with attribution `[verified]` | Code is small and readable; porting/rewriting in another runtime is realistic. |
 | IRC event classifier + CTCP VERSION + PING/PONG | Concept reusable | Substring matching is brittle; no real IRC line parser; TLS verification is disabled (MITM). Honest client identification is required by upstream; impersonating an allow-listed OpenBooks version is not acceptable `[inference]`. |
-| DCC SEND receiver | Concept reusable | Connects to any IP:port advertised by an IRC peer (SSRF into private/loopback networks if Sanguine runs on a LAN server); unauthenticated/plaintext; declared size trusted; no hash; no timeout `[inference]`. Needs IP/port policy, size cap, deadlines, quarantine. |
+| DCC SEND receiver | Concept reusable | Connects to any IP:port advertised by an IRC peer (SSRF into private/loopback networks if Redspine runs on a LAN server); unauthenticated/plaintext; declared size trusted; no hash; no timeout `[inference]`. Needs IP/port policy, size cap, deadlines, quarantine. |
 | Archive extraction | Policy reusable (single file else archive) | Filename from DCC string and archive entries is attacker-controlled and joined into paths (traversal risk); archive bombs; no content-type checks `[inference]`. Needs basename sanitisation, sandboxed extractor, CPU/disk limits, extension allow-list. |
 | Search-result parser | Reusable format knowledge | Only recognises a fixed extension list and `::INFO::`; real-world parse errors are logged and tolerated. |
-| Server/UI layer | Low | Single-client, cookie-only, no progress, no persistence; Sanguine needs its own API/auth/job model. |
+| Server/UI layer | Low | Single-client, cookie-only, no progress, no persistence; Redspine needs its own API/auth/job model. |
 | Legal / channel | Do not depend on it | `#ebooks` distributes copyrighted ebooks without publisher authorisation; OpenBooks itself says it "does not host any content... single-purpose IRC client". Running the module shifts responsibility to the operator; keep it opt-in, user-configured and off by default `[inference]`. |
 
-**Etiquette and abuse constraints:** rate limits and VERSION allow-listing exist because IRC Highway will block clients; volunteers' download servers go offline and requests then never complete; searches can sit in a queue; searches without intent to download were explicitly called out as abuse `[verified]` (OpenBooks `irc-notes`). Any Sanguine adapter should therefore serialise searches per instance, persist a visible "waiting for bot" state, cancel stale waits, and never poll or auto-retry searches `[inference]`.
+**Etiquette and abuse constraints:** rate limits and VERSION allow-listing exist because IRC Highway will block clients; volunteers' download servers go offline and requests then never complete; searches can sit in a queue; searches without intent to download were explicitly called out as abuse `[verified]` (OpenBooks `irc-notes`). Any Redspine adapter should therefore serialise searches per instance, persist a visible "waiting for bot" state, cancel stale waits, and never poll or auto-retry searches `[inference]`.
 
 ### 2.4 Gaps and failure modes worth knowing
 
@@ -61,16 +61,16 @@ Repo status: MIT licence (Evan Buss, 2021), Go 1.19, ~2.4k stars, 43 open issues
 
 ## 3. Acquisition sources
 
-| Source | What it offers | Access / protocol | Legality and terms | Sanguine timing |
+| Source | What it offers | Access / protocol | Legality and terms | Redspine timing |
 |---|---|---|---|---|
 | **Project Gutenberg** | ~public-domain ebooks, EPUB/Kindle/HTML/text, daily-updated catalog | OPDS 1.x feed `/ebooks/search.opds/` (200, Atom XML); JSON OPDS2 "currently available for testing... contact us"; `pg_catalog.csv`, RDF and MARC dumps in `/cache/epub/feeds/`; `robots.txt` disallows `/ebooks/search`; terms: site is "intended for human users only", automated access may be blocked; bulk users must use mirrors | Public domain in the US; non-US users must check local law; Project Gutenberg trademark/licence terms apply | **v1** (public-domain catalog + OPDS; use dumps/mirrors, not scraping) `[verified]` |
 | **Standard Ebooks** | Carefully produced public-domain ebooks | New-releases Atom feed `/feeds/atom/new-releases` is open (200); OPDS feed `/feeds/opds` returned **401** for anonymous fetch; docs state feeds other than new releases and bulk downloads require Patrons Circle membership | Content produced by Standard Ebooks is CC0; third-party site content may be copyrighted | **v1**: new-releases Atom/manual import; full OPDS only with user's own membership access `[verified]` |
 | **Open Library / Internet Archive** | Metadata plus scanned books | Public-domain scans downloadable; lending items return `access-restricted-item: true`, private page/EPUB/PDF files and only ACS-encrypted PDF / LCP-encrypted EPUB are exposed; borrowing needs an IA/OL account and a DRM reader; metadata/search via IA APIs | Hachette v. Internet Archive: Second Circuit rejected the CDL fair-use defence on 2024-09-04 (Copyright Alliance summary); do not download restricted files or strip DRM | **v1**: public-domain scans and read-only links to borrow pages; **never** DRM bypass `[verified]` |
 | **OPDS catalogs** | Browse/search/download from OPDS servers (Calibre Content Server, Calibre-Web, Gutenberg, member feeds, others) | OPDS 1.2 (Atom + Dublin Core, 2018) and OPDS 2.0 (Readium Web Publication Manifest, JSON-LD, living standard); some servers negotiate via `Accept: application/opds+json` | Depends on catalog; client must respect auth and catalogue terms | **v1**: user-added OPDS catalogs with optional basic/auth credentials `[verified]` |
-| **Calibre / Calibre-Web** | Local library import and server | Calibre Content Server has OPDS; Calibre library = `metadata.db` (SQLite) plus OPF sidecars; `calibredb` supports `--as-opf`, `set_metadata`, `backup_metadata`, `embed_metadata`. Calibre-Web (GPLv3) serves `/opds` and uses a Calibre DB | User's own library; GPL applies only if Sanguine links its code (do not) | **v1**: read-only import (OPDS or DB/OPF files); not a metadata authority `[inference]` `[verified]` |
+| **Calibre / Calibre-Web** | Local library import and server | Calibre Content Server has OPDS; Calibre library = `metadata.db` (SQLite) plus OPF sidecars; `calibredb` supports `--as-opf`, `set_metadata`, `backup_metadata`, `embed_metadata`. Calibre-Web (GPLv3) serves `/opds` and uses a Calibre DB | User's own library; GPL applies only if Redspine links its code (do not) | **v1**: read-only import (OPDS or DB/OPF files); not a metadata authority `[inference]` `[verified]` |
 | **Readarr-style indexers** | Automated "want a book → grab a file" | Readarr was **retired** (Servarr wiki, 2025-06-27 announcement) because its metadata "has become unusable" and the Open Library migration stalled; community proxy `rreading-glasses` fronts other metadata; Prowlarr/Usenet/Torrent indexer ecosystem (Books category 7000/7020) draws heavily on unlicensed sources | Unlicensed redistribution; legal and malware risk | **Excluded**; no torrent/usenet indexer integration by default `[verified]` (projects/categories) / `[inference]` (assessment) |
 | **DRM-free stores / publishers** | Purchased ebooks | No common catalog API found; Leanpub's API manages an author's own books, not store browsing; Baen Ebooks sells DRM-free files; bought files are imported manually (EPUB/PDF) | User's purchased copies; store terms vary | **v1**: manual file upload + embedded-metadata extraction; no store integration `[verified]` |
-| **Shadow libraries** (Library Genesis, Z-Library, Anna's Archive, IRC Highway `#ebooks`) | Unauthorised copies | N/A | Copyright infringement; Sanguine must not host, index, bundle or auto-enable these | **Excluded from core**; optional user-configured IRC module is the only tie to such a channel `[inference]` |
+| **Shadow libraries** (Library Genesis, Z-Library, Anna's Archive, IRC Highway `#ebooks`) | Unauthorised copies | N/A | Copyright infringement; Redspine must not host, index, bundle or auto-enable these | **Excluded from core**; optional user-configured IRC module is the only tie to such a channel `[inference]` |
 
 **Recommendation.** v1 should be metadata-first: ISBN/manual entry, file-embedded metadata, Open Library + Google Books/Hardcover (with keys), plus *legal* ebook sources (Gutenberg catalog/OPDS, Standard Ebooks new-releases, user OPDS, manual DRM-free imports, public-domain IA items). The IRC acquisition module belongs in a separately deployed, disabled-by-default plug-in added after the catalog and reader are solid; its server/channel/bot/nick are user-entered configuration, never bundled content.
 
@@ -94,9 +94,9 @@ Repo status: MIT licence (Evan Buss, 2021), Go 1.19, ~2.4k stars, 43 open issues
 - **Calibre:** library root holds `metadata.db` (SQLite); Calibre can write OPF sidecars and embed metadata into files (`calibredb --as-opf`, `set_metadata`, `embed_metadata` documented) `[verified]`. A Calibre/OPF importer is therefore a high-value migration path for self-hosters `[inference]`.
 - **CBZ/CBR comics:** metadata is usually filename/pages only (ComicInfo.xml is a community convention, not verified here) `[inference]`; rely on Comic Vine + filename parsing.
 
-### 4.2 Quick verdicts for Sanguine
+### 4.2 Quick verdicts for Redspine
 
-| Provider | Verdict for Sanguine | Main caveat |
+| Provider | Verdict for Redspine | Main caveat |
 |---|---|---|
 | File-embedded (EPUB OPF, XMP/PDF, Calibre OPF) | Always run first on uploaded files | Incomplete/inconsistent; low trust for descriptive fields |
 | Open Library | Primary free backbone: identifiers, editions, subjects, covers, dumps | Rate limits and "not a backend" guideline; noisy subjects; cache + UA |
@@ -152,7 +152,7 @@ Order: user-uploaded scan/photo → cover extracted from the ebook/PDF/CBZ → c
 | **Hardcover genres / moods** | Curated reader-facing labels (top 5 in search results) | Good UX suggestions for fiction; not a library/trade standard `[verified]` (fields) / `[inference]` (quality) |
 | **Comic Vine** | Issue/volume/character/story-arc taxonomy | Use for comics instead of book subject schemes `[verified]` |
 
-**Design input:** keep a Sanguine/user-owned canonical genre taxonomy separate from raw provider subjects. Store raw terms with `scheme` (`bisac`, `bic`, `thema`, `lcsh`, `ol`, `google`, `hardcover`, `user`), code/label, provenance and confidence; map to canonical genres via explicit rules, and never auto-map noisy OL subjects into user-facing genres without review `[inference]`.
+**Design input:** keep a Redspine/user-owned canonical genre taxonomy separate from raw provider subjects. Store raw terms with `scheme` (`bisac`, `bic`, `thema`, `lcsh`, `ol`, `google`, `hardcover`, `user`), code/label, provenance and confidence; map to canonical genres via explicit rules, and never auto-map noisy OL subjects into user-facing genres without review `[inference]`.
 
 ### 5.7 Pitfalls checklist
 
@@ -165,7 +165,7 @@ Order: user-uploaded scan/photo → cover extracted from the ebook/PDF/CBZ → c
 - **Ratings/reviews are not portable:** they belong to each provider's community and should be shown with source attribution, not merged `[inference]`.
 - **Bulk vs API:** OL dumps are 9–30 GB; Gutenberg catalog and OPDS are the lightweight public-domain bulk path `[verified]`.
 
-## 6. Implications for Sanguine
+## 6. Implications for Redspine
 
 ### 6.1 Module boundaries
 
@@ -189,7 +189,7 @@ Order: user-uploaded scan/photo → cover extracted from the ebook/PDF/CBZ → c
 
 ### 6.4 Policy
 
-Sanguine does not host or redistribute copyrighted files, does not bundle or auto-enable IRC acquisition, and does not integrate shadow libraries, torrent/usenet indexers or DRM circumvention. The IRC module is user-configured, off by default, and documented with a clear notice that users are responsible for the legality of what they download and for upstream etiquette; IA lending items are linked, never fetched via their encrypted files. Provider terms apply per adapter (OL User-Agent/limits, Google key/attribution/no-charging, Hardcover OAuth for user-facing use, Comic Vine non-commercial + link-back, IA User-Agent/backoff) `[inference]` (terms `[verified]`).
+Redspine does not host or redistribute copyrighted files, does not bundle or auto-enable IRC acquisition, and does not integrate shadow libraries, torrent/usenet indexers or DRM circumvention. The IRC module is user-configured, off by default, and documented with a clear notice that users are responsible for the legality of what they download and for upstream etiquette; IA lending items are linked, never fetched via their encrypted files. Provider terms apply per adapter (OL User-Agent/limits, Google key/attribution/no-charging, Hardcover OAuth for user-facing use, Comic Vine non-commercial + link-back, IA User-Agent/backoff) `[inference]` (terms `[verified]`).
 
 ### 6.5 Open questions to verify before building
 

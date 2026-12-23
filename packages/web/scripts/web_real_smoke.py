@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end browser smoke: Blood Web admin wasm bundle served by the real Blood server.
 
-Starts /tmp/opencode/sanguine-server on a fresh temp DB and drives headless Firefox via
+Starts the Redspine server binary on a fresh temp DB and drives headless Firefox via
 Marionette through setup -> automatic login -> empty catalog -> add two books -> search ->
 refresh -> sign out -> wrong password -> reload/login -> re-login persistence.
 """
@@ -30,7 +30,9 @@ REPO = ROOT.parent.parent
 sys.path.insert(0, str(HERE))
 import web_smoke as ws
 
-SERVER = os.environ.get("SANGUINE_SERVER_BIN", "/tmp/opencode/sanguine-server")
+TMP_ROOT = os.environ.get("TMPDIR", tempfile.gettempdir())
+SERVER = os.environ.get("REDSPINE_SERVER_BIN", os.path.join(TMP_ROOT, "redspine-server"))
+SKIP_PUBLIC = os.environ.get("REDSPINE_SKIP_PUBLIC") == "1"
 EVIDENCE = ROOT / "evidence"
 
 
@@ -77,7 +79,7 @@ def http_req(port, method, path, obj=None, headers=None):
 def seed_reading_state(port, work_id, asset_id):
     """Seed reading state through the real pairing + sync ops HTTP API."""
     st, login, cookies, raw = http_req(port, "POST", "/api/v1/auth/web-login",
-                                       {"username": "luis", "password": "sanguine-pass-123"})
+                                       {"username": "luis", "password": "redspine-pass-123"})
     assert st == 200, (st, raw)
     cookie = cookies[0].split(";", 1)[0]
     csrf = login["csrf_token"]
@@ -284,17 +286,17 @@ def scroll_home(m, steps=8):
 
 def main():
     EVIDENCE.mkdir(parents=True, exist_ok=True)
-    tmp = tempfile.mkdtemp(prefix="sanguine-web-real-")
-    db = os.path.join(tmp, "sanguine.db")
+    tmp = tempfile.mkdtemp(prefix="redspine-web-real-")
+    db = os.path.join(tmp, "redspine.db")
     port = free_port()
     base = f"http://127.0.0.1:{port}"
     env = dict(os.environ)
-    env["SANGUINE_DB"] = db
-    env["SANGUINE_WEB_DIR"] = str(ROOT / "web")
+    env["REDSPINE_DB"] = db
+    env["REDSPINE_WEB_DIR"] = str(ROOT / "web")
     srv_log = open(os.path.join(tmp, "server.log"), "wb")
     srv = subprocess.Popen([SERVER, "--port", str(port)], env=env, stdout=srv_log, stderr=subprocess.STDOUT)
     log = []
-    profile = "/tmp/opencode/sanguine-web-ff-profile-real"
+    profile = os.path.join(TMP_ROOT, "redspine-web-ff-profile-real")
     shutil.rmtree(profile, ignore_errors=True)
     os.makedirs(profile, exist_ok=True)
     marionette_port = free_port()
@@ -321,7 +323,7 @@ def main():
 
         # 2. Setup + automatic login -> empty catalog.
         m.type_into("input[aria-label='Username']", "luis")
-        m.type_into("input[aria-label='Password']", "sanguine-pass-123")
+        m.type_into("input[aria-label='Password']", "redspine-pass-123")
         m.type_into("input[aria-label='Library name']", "Luis Library")
         ws.wait_for(m, lambda s: any(c == "input:Username=luis" for c in s["controls"]), "setup typed")
         m.click("button[aria-label='Create library']")
@@ -329,7 +331,7 @@ def main():
                          and "Signed in as luis" in s["screenText"]
                          and "Loading catalog" not in s["screenText"], "empty catalog after setup", timeout=25.0)
         assert "Luis Library" in st["screenText"], st["screenText"]
-        assert "sanguine_admin" not in st["cookie"], st["cookie"]
+        assert "redspine_admin" not in st["cookie"], st["cookie"]
         log.append(f"setup+auto-login OK; empty catalog text={st['screenText']!r}")
         m.shot(str(EVIDENCE / "real-empty-catalog.png"))
 
@@ -394,13 +396,13 @@ def main():
         st = ws.wait_for(m, lambda s: ws.control(s, "input:Username") and ws.control(s, "button:Sign in")
                          and not ws.control(s, "button:Create library"), "login after reload")
         m.type_into("input[aria-label='Username']", "luis")
-        m.type_into("input[aria-label='Password']", "sanguine-pass-123")
+        m.type_into("input[aria-label='Password']", "redspine-pass-123")
         ws.wait_for(m, lambda s: any(c == "input:Username=luis" for c in s["controls"]), "re-login typed")
         m.click("button[aria-label='Sign in']")
         st = ws.wait_for(m, lambda s: "Piranesi" in s["screenText"]
                          and "The Left Hand of Darkness" in s["screenText"]
                          and "Signed in as luis" in s["screenText"], "catalog after re-login", timeout=25.0)
-        assert "sanguine_admin" not in st["cookie"], st["cookie"]
+        assert "redspine_admin" not in st["cookie"], st["cookie"]
         storage = m.val(m.cmd("WebDriver:ExecuteScript", {
             "script": "return JSON.stringify({local: {...localStorage}, session: {...sessionStorage}})", "args": []}))
         assert storage == '{"local":{},"session":{}}', storage
@@ -497,28 +499,31 @@ def main():
                          and "Loading reading overview" not in s["screenText"], "catalog overview after reading view", timeout=25.0)
         log.append("returned to catalog; continue-reading overview banner still shown")
 
-        # 10. Metadata lookup in Catalog Add book; candidate click fills Title/Authors.
-        m.click("button[aria-label='Catalog']")
-        ws.wait_for(m, lambda s: "Search catalog" in s["screenText"] and "Loading catalog" not in s["screenText"], "catalog ready for lookup")
-        type_label(m, "Lookup title", "The Quiet River", direction=1)
-        click_label(m, "Lookup metadata", direction=1)
-        wait_control(m, "Use result 1", direction=1, timeout=35.0)
-        st = m.state()
-        assert "openlibrary" in st["screenText"], st["screenText"]
-        assert "Use result 1" in st["screenText"], st["screenText"]
-        assert "ISBN" in st["screenText"], st["screenText"]
-        m.shot(str(EVIDENCE / "real-metadata-lookup.png"))
-        log.append(f"metadata lookup returned OpenLibrary candidates: {[r for r in st['screenText'].split(' | ') if 'openlibrary' in r][:3]!r}")
-        click_label(m, "Use result 1", direction=1)
-        time.sleep(0.25)
-        bring_control(m, "Title", direction=-1)
-        vals = json.loads(exec_js(m, """const t = document.querySelector("input[aria-label='Title']");
-const a = document.querySelector("input[aria-label='Authors']");
-return JSON.stringify({title: t ? t.value : null, authors: a ? a.value : null});"""))
-        assert vals["title"] and vals["title"].lower() == "the quiet river", vals
-        assert vals["authors"] and ("Hubbard" in vals["authors"] or "Le Guin" in vals["authors"]), vals
-        m.shot(str(EVIDENCE / "real-metadata-filled.png"))
-        log.append(f"clicking Use result 1 filled Add book form: {vals!r}")
+        if SKIP_PUBLIC:
+            log.append("SKIP OpenLibrary metadata lookup (REDSPINE_SKIP_PUBLIC=1)")
+        else:
+            # 10. Metadata lookup in Catalog Add book; candidate click fills Title/Authors.
+            m.click("button[aria-label='Catalog']")
+            ws.wait_for(m, lambda s: "Search catalog" in s["screenText"] and "Loading catalog" not in s["screenText"], "catalog ready for lookup")
+            type_label(m, "Lookup title", "The Quiet River", direction=1)
+            click_label(m, "Lookup metadata", direction=1)
+            wait_control(m, "Use result 1", direction=1, timeout=35.0)
+            st = m.state()
+            assert "openlibrary" in st["screenText"], st["screenText"]
+            assert "Use result 1" in st["screenText"], st["screenText"]
+            assert "ISBN" in st["screenText"], st["screenText"]
+            m.shot(str(EVIDENCE / "real-metadata-lookup.png"))
+            log.append(f"metadata lookup returned OpenLibrary candidates: {[r for r in st['screenText'].split(' | ') if 'openlibrary' in r][:3]!r}")
+            click_label(m, "Use result 1", direction=1)
+            time.sleep(0.25)
+            bring_control(m, "Title", direction=-1)
+            vals = json.loads(exec_js(m, """const t = document.querySelector("input[aria-label='Title']");
+    const a = document.querySelector("input[aria-label='Authors']");
+    return JSON.stringify({title: t ? t.value : null, authors: a ? a.value : null});"""))
+            assert vals["title"] and vals["title"].lower() == "the quiet river", vals
+            assert vals["authors"] and ("Hubbard" in vals["authors"] or "Le Guin" in vals["authors"]), vals
+            m.shot(str(EVIDENCE / "real-metadata-filled.png"))
+            log.append(f"clicking Use result 1 filled Add book form: {vals!r}")
 
         # 11. Duplicate upload: same file bytes -> upload bridge completes as duplicate.
         m.click("button[aria-label='Imports']")
@@ -534,7 +539,7 @@ return JSON.stringify({title: t ? t.value : null, authors: a ? a.value : null});
         # 12. Second distinct EPUB -> approve into existing work "The Quiet River".
         second = make_epub("Second River",
                            "A second small river runs past the mill with enough distinct words for a text model.",
-                           str(uuid.uuid5(uuid.NAMESPACE_URL, "sanguine-second-river")))
+                           str(uuid.uuid5(uuid.NAMESPACE_URL, "redspine-second-river")))
         scroll_home(m)
         label = set_file(m, "second.epub", second, "application/epub+zip")
         assert "second.epub" in label, label
@@ -556,7 +561,7 @@ return JSON.stringify({title: t ? t.value : null, authors: a ? a.value : null});
         # 13. Third EPUB -> reject, leaving existing work untouched.
         third = make_epub("Third River",
                           "A third river text used only to exercise the reject action, never added to the catalog.",
-                          str(uuid.uuid5(uuid.NAMESPACE_URL, "sanguine-third-river")))
+                          str(uuid.uuid5(uuid.NAMESPACE_URL, "redspine-third-river")))
         scroll_home(m)
         label = set_file(m, "third.epub", third, "application/epub+zip")
         assert "third.epub" in label, label
@@ -581,13 +586,13 @@ return JSON.stringify({title: t ? t.value : null, authors: a ? a.value : null});
         st = ws.wait_for(m, lambda s: "Work details" in s["screenText"]
                          and "Piranesi" in s["screenText"]
                          and ws.control(s, "button:Delete book"), "Piranesi work detail", timeout=25.0)
-        exec_js(m, """window.__sanguineFetchLog = [];
+        exec_js(m, """window.__redspineFetchLog = [];
 const orig = window.fetch.bind(window);
 window.fetch = async function(input, init) {
   const res = await orig(input, init);
   try {
     const h = (init && init.headers) || {};
-    window.__sanguineFetchLog.push({method: String((init && init.method) || 'GET'), url: String(input), status: res.status, csrf: !!h['X-CSRF-Token']});
+    window.__redspineFetchLog.push({method: String((init && init.method) || 'GET'), url: String(input), status: res.status, csrf: !!h['X-CSRF-Token']});
   } catch (e) {}
   return res;
 };
@@ -597,7 +602,7 @@ return 'installed';""")
                          and ws.control(s, "button:Cancel delete")
                          and "Delete this book and its editions, copies and assets?" in s["screenText"]
                          and "Work details" in s["screenText"], "delete confirm state", timeout=15.0)
-        pre = json.loads(exec_js(m, "return JSON.stringify(window.__sanguineFetchLog || [])"))
+        pre = json.loads(exec_js(m, "return JSON.stringify(window.__redspineFetchLog || [])"))
         assert not any(e["method"] == "DELETE" for e in pre), pre
         m.shot(str(EVIDENCE / "real-work-delete-confirm.png"))
         click_label(m, "Cancel delete", direction=1)
@@ -620,7 +625,7 @@ return 'installed';""")
                          and "Loading catalog" not in s["screenText"]
                          and "Loading reading overview" not in s["screenText"],
                          "catalog stays deleted after refresh", timeout=25.0)
-        flog = json.loads(exec_js(m, "return JSON.stringify(window.__sanguineFetchLog || [])"))
+        flog = json.loads(exec_js(m, "return JSON.stringify(window.__redspineFetchLog || [])"))
         dels = [e for e in flog if e["method"] == "DELETE"]
         assert len(dels) == 1, dels
         assert dels[0]["url"] == f"/api/v1/works/{piranesi_id}", dels[0]

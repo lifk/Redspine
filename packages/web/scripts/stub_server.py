@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback stub of the Sanguine server API + static /admin host for browser smoke tests.
+"""Loopback stub of the Redspine server API + static /admin host for browser smoke tests.
 Implements the contract endpoints used by packages/web (setup, web-login, me, logout,
 works list/create) with an in-memory catalog and HttpOnly session cookie + CSRF header checks.
 Usage: python3 scripts/stub_server.py [PORT]
@@ -70,7 +70,7 @@ class State:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "SanguineStub/0.2"
+    server_version = "RedspineStub/0.2"
 
     def log_message(self, fmt, *args):
         pass
@@ -97,7 +97,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _problem(self, status, code, detail, title=None, fields=None):
         obj = {
-            "type": f"https://sanguine.dev/problems/{code.replace('_', '-')}",
+            "type": f"https://redspine.dev/problems/{code.replace('_', '-')}",
             "title": title or code.replace("_", " ").title(),
             "status": status,
             "code": code,
@@ -108,13 +108,13 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(obj)
         self.state.record(self.command, self.path, self.headers, status)
         self._send(status, body, "application/problem+json; charset=utf-8",
-                   [("X-Sanguine-Api", "v1")])
+                   [("X-Redspine-Api", "v1")])
 
     def _json(self, status, obj, extra=None):
         body = json.dumps(obj)
         self.state.record(self.command, self.path, self.headers, status)
         self._send(status, body, "application/json; charset=utf-8",
-                   [("X-Sanguine-Api", "v1")] + list(extra or []))
+                   [("X-Redspine-Api", "v1")] + list(extra or []))
 
     def _read_json(self):
         try:
@@ -134,7 +134,7 @@ class Handler(BaseHTTPRequestHandler):
         token = None
         for part in cookie.split(";"):
             k, _, v = part.strip().partition("=")
-            if k == "sanguine_admin":
+            if k == "redspine_admin":
                 token = v
                 break
         if not token:
@@ -147,7 +147,7 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         if path == "/healthz":
-            self._json(200, {"status": "ok", "service": "sanguine", "version": "0.2.0"})
+            self._json(200, {"status": "ok", "service": "redspine", "version": "0.2.0"})
             return
         if path == "/api/v1/setup/status":
             with self.state.lock:
@@ -256,7 +256,7 @@ class Handler(BaseHTTPRequestHandler):
                 exp = iso_expiry()
                 sess = {"user": owner["user"], "csrf": csrf, "expires_at": exp}
                 self.state.sessions[token] = sess
-                cookie = f"sanguine_admin={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200"
+                cookie = f"redspine_admin={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200"
                 self.state.set_cookies.append(cookie)
             self._json(200, {"user": owner["user"], "csrf_token": csrf, "expires_at": exp},
                        [("Set-Cookie", cookie)])
@@ -272,10 +272,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with self.state.lock:
                 self.state.sessions.pop(token, None)
-            clear = "sanguine_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+            clear = "redspine_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
             self.state.set_cookies.append(clear)
             self.state.record(self.command, self.path, self.headers, 204)
-            self._send(204, b"", extra=[("Set-Cookie", clear), ("X-Sanguine-Api", "v1")])
+            self._send(204, b"", extra=[("Set-Cookie", clear), ("X-Redspine-Api", "v1")])
             return
         if path == "/api/v1/works":
             _, sess = self._session()

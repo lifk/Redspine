@@ -1,8 +1,8 @@
 # D1 — data layer on bsqlite / sql.sqlite
 
-**Spike:** Sanguine M1 spike D1 in Blood v0.0.19  
-**Package:** `spike_store` (`/home/luis/Projects/sanguine/spikes/d1-store`)  
-**Runtime data:** `/tmp/opencode/d1-store/`  
+**Spike:** Redspine M1 spike D1 in Blood v0.0.19  
+**Package:** `spike_store` (`<repo>/spikes/d1-store`)  
+**Runtime data:** `<tmp>/d1-store/`  
 **Status:** complete for the D1 data-layer questions; one optional external oracle check was blocked by the installed SQLite version (see §7).
 
 ---
@@ -39,7 +39,7 @@
 
 ## 2. Tests and checks (exact results)
 
-Run from `/home/luis/Projects/sanguine/spikes/d1-store` with `PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH`:
+Run from `<repo>/spikes/d1-store` with `PATH=<blood-bin>:$PATH`:
 
 ```text
 $ blood test
@@ -99,7 +99,7 @@ ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
 
 ### Dataset size (verified against the benchmark DB)
 
-`sqlite3 /tmp/opencode/d1-store/run/sanguine.db "SELECT … count(*) …"`:
+`sqlite3 <tmp>/d1-store/run/redspine.db "SELECT … count(*) …"`:
 
 | Table | Rows |
 |---|---:|
@@ -127,7 +127,7 @@ ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
 - **Reader snapshot:** while the writer held an open `BEGIN IMMEDIATE` transaction containing a new work + `work_search` row, two concurrent tasks read through the WAL reader pool and saw **5,000** works / **5,000** search rows (committed snapshot); the writer saw **5,001/5,001**; after rollback readers/writer saw **5,000** again. This exercises the key WAL property on file-backed `sql.sqlite.Open(readers: 4)`.
 - **Checkpoint:** with `PRAGMA wal_autocheckpoint = 0` before seeding, `wal_checkpoint_mode(.Truncate)` returned `busy=0 log=0 checkpointed=0` after WAL reached 32,012,432 bytes; file sizes prove effect: main 4,096 → 16,199,680 bytes, WAL 32,012,432 → 0 bytes. Note: bsqlite reports `log/checkpointed = 0/0` here even with a nonempty WAL (see §6); backup code only treats `busy != 0` as failure.
 - **Backup/restore:** quiesce (no active tx) → `.Truncate` checkpoint → copy main DB → `manifest.json` with schema version, byte size, file SHA-256, logical row checksum, checkpoint status and 26 table row counts; **234 ms**. Manifest loaded back equal; fresh restore open passed `PRAGMA integrity_check = ok`, matched every table count and logical checksum; appending one byte to a copy of the backup DB changed `db_sha256` and was detected (`backup_tamper_detected=true`).
-- Manifest sample: `/tmp/opencode/d1-store/run/backup/manifest.json`; restored DB: `/tmp/opencode/d1-store/run/restored.db`.
+- Manifest sample: `<tmp>/d1-store/run/backup/manifest.json`; restored DB: `<tmp>/d1-store/run/restored.db`.
 
 ---
 
@@ -161,7 +161,7 @@ Implemented in `src/search.blood`; no SQL `bm25()` is required.
 ## 5. Backup / restore findings (G-BACKUP)
 
 - **Works for DB:** quiesce + `PRAGMA wal_checkpoint(TRUNCATE)` + main-file copy + manifest (schema version, row counts, logical checksum, file SHA-256, checkpoint status) + restore verification (`integrity_check`, row counts, logical checksum) + tamper detection. Tested in unit test and benchmark.
-- **Caveats:** single-writer contract means `backup_database` must be called with no active write transaction; no online backup API is used. Only the main DB file is copied (after checkpoint truncates WAL); `-wal`/`-shm` are not copied. The manifest covers only DB tables; Sanguine blobs/covers still need blob hashes/sizes and a blob restore check in production (the schema has asset metadata only in this spike).
+- **Caveats:** single-writer contract means `backup_database` must be called with no active write transaction; no online backup API is used. Only the main DB file is copied (after checkpoint truncates WAL); `-wal`/`-shm` are not copied. The manifest covers only DB tables; Redspine blobs/covers still need blob hashes/sizes and a blob restore check in production (the schema has asset metadata only in this spike).
 - Logical checksum hashes ordered text projections of all 26 tables; it is intentionally logical (layout-independent) but not a replacement for file hash + SQLite integrity check.
 
 ---
@@ -174,24 +174,24 @@ Implemented in `src/search.blood`; no SQL `bm25()` is required.
 4. **Checkpoint status quirk.** `wal_checkpoint_mode(.Truncate)` returned `busy=0, log=0, checkpointed=0` even though the WAL held 32 MB; file sizes showed checkpoint completion. Treat `busy == 0` as success and verify files/sizes; consider reporting upstream or investigating whether bsqlite reports post-truncate counters.
 5. **FTS5 restrictions confirmed:** only quoted terms/phrases/prefix terms (no OR/NOT/NEAR), no `bm25()` auxiliary function surfaced, external-content FTS5 with `unicode61` works, triggers (`INSERT INTO works_fts(works_fts, rowid, ...) VALUES('delete', ...)`) work including FK cascade deletes. Ranking must stay in Blood.
 6. **Supported SQL relied on:** JSON1 (`json_valid`, `json_extract`), partial unique indexes (`WHERE`), CHECK constraints, `NULLIF`, composite PK/UNIQUE/FKs with CASCADE/RESTRICT/SET NULL, `ALTER` not used. No unsupported SQL constructs are present. MySQL/other backends are out of scope.
-7. **Test isolation:** benchmark writes under `/tmp/opencode/d1-store/`; tests use MemFs except file-backed tests under `/tmp/opencode/d1-store/test-*`. Do not run two benchmark instances concurrently against the same `/tmp/opencode/d1-store/run` directory.
+7. **Test isolation:** benchmark writes under `<tmp>/d1-store/`; tests use MemFs except file-backed tests under `<tmp>/d1-store/test-*`. Do not run two benchmark instances concurrently against the same `<tmp>/d1-store/run` directory.
 
 ---
 
 ## 7. Oracle harness result
 
-Built the bsqlite CLI into `/tmp/opencode/d1-store/bsqlite` (`blood --db /tmp/opencode/d1-store/oracle-build build --dev bsqlitecli.main`, ~7 s) and invoked:
+Built the bsqlite CLI into `<tmp>/d1-store/bsqlite` (`blood --db <tmp>/d1-store/oracle-build build --dev bsqlitecli.main`, ~7 s) and invoked:
 
 ```sh
-BLOOD=/tmp/opencode/blood-bin/v0.0.19/blood OUT=/tmp/opencode/d1-store/bsqlite-acid \
-  sh /tmp/opencode/blood-src/pkg/bsqlite/oracle/acid.sh \
-  /tmp/opencode/d1-store/bsqlite /usr/bin/sqlite3
+BLOOD=<blood-bin>/blood OUT=<tmp>/d1-store/bsqlite-acid \
+  sh <tmp>/blood-src/pkg/bsqlite/oracle/acid.sh \
+  <tmp>/d1-store/bsqlite /usr/bin/sqlite3
 ```
 
 Result: `rc=1`; acid.sh refused the environment after building the oracle binary:
 
 ```text
-ok: built bsqlite.acid.main -> /tmp/opencode/d1-store/bsqlite-acid
+ok: built bsqlite.acid.main -> <tmp>/d1-store/bsqlite-acid
 acid: unexpected linux sqlite3 version: 3.54.1 2026-10-16 14:45:20 ... (64-bit)
 ```
 
@@ -201,7 +201,7 @@ The harness requires its pinned Linux SQLite 3.54.0; the host has 3.54.1. The AC
 
 ## 8. Recommendation and remaining gaps
 
-**Recommendation:** proceed with `sql.sqlite` + `bsqlite` for Sanguine's store, with these production choices proven here:
+**Recommendation:** proceed with `sql.sqlite` + `bsqlite` for Redspine's store, with these production choices proven here:
 
 - Keep the schema inside this subset; use partial indexes and JSON1 checks; keep `work_search` service-maintained and let the three triggers own FTS5 sync.
 - Use a transactional migration runner that supports triggers (or wait for `sql.migrate` trigger support); verify checksums and fail migrations atomically.

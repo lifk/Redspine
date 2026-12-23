@@ -1,4 +1,4 @@
-/* Sanguine S3 PDFium C shim.
+/* Redspine S3 PDFium C shim.
  *
  * Exposes an open-document handle, page count, page size and RGBA page rendering over
  * a narrow C ABI for Blood FFI. libpdfium.so is loaded at runtime with dlopen because
@@ -72,7 +72,6 @@ static int s3_ensure_lib(void) {
         const char *candidates[4];
         int n = 0;
         if (env && env[0]) candidates[n++] = env;
-        candidates[n++] = "/tmp/opencode/pdfium-test/linux-x64/lib/libpdfium.so";
         candidates[n++] = "lib/libpdfium.so";
         candidates[n++] = "libpdfium.so";
         for (int i = 0; i < n && !s3_lib; i++) {

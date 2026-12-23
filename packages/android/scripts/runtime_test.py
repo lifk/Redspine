@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""End-to-end runtime verification for Sanguine Reader Android (v0.2.0).
+"""End-to-end runtime verification for Redspine Reader Android (v0.2.0).
 
 Starts the real Blood server on a temp SQLite DB (port 18090 by default), boots the
-sanguine35x Android 15 emulator headless if needed, installs artifacts/sanguine-android-debug.apk,
+redspine35x Android 15 emulator headless if needed, installs artifacts/redspine-android-debug.apk,
 and drives the app through: config auto-pair, real catalog/sync fetch, token hash DB checks,
 refresh after a server-side work add, relaunch token reuse, landscape rotation, search filter,
 Forget device, manual Pair-button pairing via typed fields (printable-key bridge), a 401
 re-pair failure, and recovery with a fresh code. Evidence lands in packages/android/evidence/.
 
-Assumes the official 1080x2400 @ 420dpi AVD 'sanguine35x' (x86_64 image with ARM64
+Assumes the official 1080x2400 @ 420dpi AVD 'redspine35x' (x86_64 image with ARM64
 translation). Tap coordinates below are for that screen.
 """
 import hashlib
@@ -21,26 +21,28 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SDK = Path(os.environ.get("ANDROID_HOME", os.environ.get("ANDROID_SDK_ROOT", "/tmp/opencode/android-sdk")))
+TMP_ROOT = Path(os.environ.get("TMPDIR", tempfile.gettempdir()))
+SDK = Path(os.environ.get("ANDROID_HOME", os.environ.get("ANDROID_SDK_ROOT", str(Path.home() / "Android" / "Sdk"))))
 ADB = Path(os.environ.get("ADB", str(SDK / "platform-tools" / "adb")))
 EMULATOR = SDK / "emulator" / "emulator"
 JAVA_HOME = SDK / "jdk" / "21"
-AVD = os.environ.get("AVD", "sanguine35x")
-SERVER_BIN = Path(os.environ.get("SANGUINE_SERVER", "/tmp/opencode/sanguine-server"))
-APK = ROOT / "artifacts" / "sanguine-android-debug.apk"
-PKG = "dev.luis.sanguine.app"
+AVD = os.environ.get("AVD", "redspine35x")
+SERVER_BIN = Path(os.environ.get("REDSPINE_SERVER", str(TMP_ROOT / "redspine-server")))
+APK = ROOT / "artifacts" / "redspine-android-debug.apk"
+PKG = "dev.luis.redspine.app"
 ACT = PKG + "/android.app.NativeActivity"
-FILES = "/data/user/0/dev.luis.sanguine.app/files"
-CONF = FILES + "/sanguine.conf"
+FILES = "/data/user/0/dev.luis.redspine.app/files"
+CONF = FILES + "/redspine.conf"
 STATUS = FILES + "/status.txt"
 PORT = int(os.environ.get("RUNTIME_PORT", "18090"))
-RUN_DIR = Path(os.environ.get("RUNTIME_DIR", "/tmp/opencode/sanguine-android-rt"))
+RUN_DIR = Path(os.environ.get("RUNTIME_DIR", str(TMP_ROOT / "redspine-android-rt")))
 EVIDENCE = ROOT / "evidence"
 SHOTS = EVIDENCE / "screenshots"
 
@@ -194,7 +196,7 @@ def ensure_emulator():
         env["ANDROID_SDK_ROOT"] = str(SDK)
         env["JAVA_HOME"] = str(JAVA_HOME)
         env["PATH"] = f"{JAVA_HOME}/bin:{SDK}/cmdline-tools/latest/bin:{SDK}/emulator:{SDK}/platform-tools:{env.get('PATH','')}"
-        emu_log = open("/tmp/opencode/emulator-product.log", "wb")
+        emu_log = open(str(TMP_ROOT / "redspine-emulator-product.log"), "wb")
         subprocess.Popen(
             [str(EMULATOR), "-avd", AVD, "-no-window", "-no-audio", "-no-boot-anim",
              "-no-snapshot", "-gpu", "swiftshader_indirect", "-memory", "3072", "-cores", "4"],
@@ -245,8 +247,8 @@ def start_server():
         shutil.rmtree(RUN_DIR)
     RUN_DIR.mkdir(parents=True)
     env = os.environ.copy()
-    env["SANGUINE_DB"] = str(RUN_DIR / "sanguine.db")
-    env["SANGUINE_WEB_DIR"] = str(RUN_DIR / "no-web-assets")
+    env["REDSPINE_DB"] = str(RUN_DIR / "redspine.db")
+    env["REDSPINE_WEB_DIR"] = str(RUN_DIR / "no-web-assets")
     logf = open(RUN_DIR / "server.log", "wb")
     proc = subprocess.Popen([str(SERVER_BIN), "--port", str(PORT)], stdout=logf, stderr=subprocess.STDOUT,
                             env=env, start_new_session=True)
@@ -254,7 +256,7 @@ def start_server():
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/healthz", timeout=1) as r:
                 if r.status == 200:
-                    log(f"server ready on 127.0.0.1:{PORT} (pid {proc.pid}, db {RUN_DIR / 'sanguine.db'})")
+                    log(f"server ready on 127.0.0.1:{PORT} (pid {proc.pid}, db {RUN_DIR / 'redspine.db'})")
                     return proc
         except Exception:
             time.sleep(0.1)
@@ -292,7 +294,7 @@ class Api:
         sc = h.get("Set-Cookie")
         c = http.cookies.SimpleCookie()
         c.load(sc)
-        self.cookie = "sanguine_admin=" + c["sanguine_admin"].value
+        self.cookie = "redspine_admin=" + c["redspine_admin"].value
         self.csrf = json.loads(b)["csrf_token"]
 
     def pairing_code(self):
@@ -332,9 +334,9 @@ def main():
         p = EVIDENCE / f
         if p.exists():
             p.unlink()
-    log(f"Sanguine Reader Android runtime test — {time.strftime('%Y-%m-%d %H:%M:%S %z')}")
-    log(f"APK: {APK} ({APK.stat().st_size} bytes, sha256 {hashlib.sha256(APK.read_bytes()).hexdigest()})")
-    check("APK exists", APK.exists(), str(APK))
+    log(f"Redspine Reader Android runtime test — {time.strftime('%Y-%m-%d %H:%M:%S %z')}")
+    log(f"APK: {APK.relative_to(ROOT)} ({APK.stat().st_size} bytes, sha256 {hashlib.sha256(APK.read_bytes()).hexdigest()})")
+    check("APK exists", APK.exists(), str(APK.relative_to(ROOT)))
     check("server binary exists", SERVER_BIN.exists(), str(SERVER_BIN))
 
     server = None
@@ -342,7 +344,7 @@ def main():
     try:
         started_emu = ensure_emulator()
         server = start_server()
-        db_path = RUN_DIR / "sanguine.db"
+        db_path = RUN_DIR / "redspine.db"
         api = Api(PORT)
 
         # --- Real server fixtures ------------------------------------------------
@@ -363,7 +365,7 @@ def main():
         adb_shell("run-as", PKG, "mkdir", "-p", FILES)
         adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}")
         write_config(f"http://127.0.0.1:{PORT}", code1, "Android Reader")
-        log("wrote files/sanguine.conf with server_url + pair_code (no token); adb reverse active")
+        log("wrote files/redspine.conf with server_url + pair_code (no token); adb reverse active")
         stop_app()
         ms, _ = launch_app()
         st, status_txt = wait_status(

@@ -5,7 +5,7 @@ Covers: device pairing, Bearer sync push/pull, durable dedupe/rejections, confli
 pagination + 410 cursor, status, snapshot + ETag/304, catalog sync, epoch mismatch,
 validation/limits, revoked device, and state persistence across a real process restart.
 
-Usage: python3 packages/server/live_sync_test.py --binary /tmp/opencode/sanguine-server --port 18083
+Usage: python3 packages/server/live_sync_test.py --binary /tmp/redspine-server --port 18083
 """
 import argparse
 import http.client
@@ -72,8 +72,8 @@ def wait_health(port, timeout=20.0):
 
 def start_server(binary, port, db, web_dir):
     env = dict(os.environ)
-    env["SANGUINE_DB"] = db
-    env["SANGUINE_WEB_DIR"] = web_dir
+    env["REDSPINE_DB"] = db
+    env["REDSPINE_WEB_DIR"] = web_dir
     logf = open(db + ".server.log", "ab")
     p = subprocess.Popen([binary, "--port", str(port)], env=env, stdout=logf, stderr=subprocess.STDOUT)
     if not wait_health(port):
@@ -102,14 +102,14 @@ def hlc(ms, dev, counter=0):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--binary", default="/tmp/opencode/sanguine-server")
+    ap.add_argument("--binary", default=os.path.join(tempfile.gettempdir(), "redspine-server"))
     ap.add_argument("--port", type=int, default=18083)
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     web_dir = os.path.join(repo, "packages", "web", "web")
-    tmp = tempfile.mkdtemp(prefix="sanguine-sync-live-")
-    db = os.path.join(tmp, "sanguine.db")
+    tmp = tempfile.mkdtemp(prefix="redspine-sync-live-")
+    db = os.path.join(tmp, "redspine.db")
     port = args.port
     srv, logf = start_server(args.binary, port, db, web_dir)
     try:
@@ -117,9 +117,9 @@ def main():
         # ---- setup + login + work + pairing ----
         st, _, _, _, js = req(port, "GET", "/api/v1/setup/status")
         check("setup status uninitialized", st == 200 and js.get("initialized") is False)
-        st, _, _, _, js = req(port, "POST", "/api/v1/setup", {"username": "luis", "password": "sanguine-pass-123", "library_name": "Luis Library"})
+        st, _, _, _, js = req(port, "POST", "/api/v1/setup", {"username": "luis", "password": "redspine-pass-123", "library_name": "Luis Library"})
         check("setup creates owner", st == 201 and js["user"]["role"] == "owner", f"status={st}")
-        st, hdrs, _, _, js = req(port, "POST", "/api/v1/auth/web-login", {"username": "luis", "password": "sanguine-pass-123"})
+        st, hdrs, _, _, js = req(port, "POST", "/api/v1/auth/web-login", {"username": "luis", "password": "redspine-pass-123"})
         check("web login", st == 200 and js.get("csrf_token"), f"status={st}")
         cookie = cookie_from(hdrs)
         csrf = js["csrf_token"]
@@ -368,7 +368,7 @@ def main():
 
         # Server log must not contain passwords/tokens.
         log_text = open(db + ".server.log", "rb").read().decode("utf-8", "replace")
-        check("server log has no secrets", "sanguine-pass-123" not in log_text and tok1 not in log_text and "first note" not in log_text)
+        check("server log has no secrets", "redspine-pass-123" not in log_text and tok1 not in log_text and "first note" not in log_text)
 
     finally:
         stop_server(srv, logf)

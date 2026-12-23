@@ -1,7 +1,7 @@
 # 01 — Product definition
 
 **Status:** working draft · 2026-12-22  
-**Working title:** Sanguine (provisional; server + Android reader)  
+**Working title:** Redspine (provisional; server + Android reader)  
 **Depends on:** nothing. **Feeds:** every other design doc.
 
 ---
@@ -12,12 +12,12 @@ A personal, self-hosted **library of record** for every book you own or read —
 
 Two programs, one product:
 
-- **Sanguine server** — the authority for the catalog, files, metadata, reading history and acquisition jobs. Small, fast, runs on a home server, no cloud dependency.
-- **Sanguine Reader (Android)** — a first-class offline reader and the fastest way to add a physical book (scan its ISBN) or an ebook (share/upload). It can browse, read, annotate and sync the whole library without a connection.
+- **Redspine server** — the authority for the catalog, files, metadata, reading history and acquisition jobs. Small, fast, runs on a home server, no cloud dependency.
+- **Redspine Reader (Android)** — a first-class offline reader and the fastest way to add a physical book (scan its ISBN) or an ebook (share/upload). It can browse, read, annotate and sync the whole library without a connection.
 
 The server also ships a **minimal web admin** for bulk work that is miserable on a phone (merging duplicates, fixing metadata, reviewing imports, configuring acquisition). It is an admin console, not a second reader.
 
-**Reference implementation: Blood-first.** Sanguine exists to test Blood, so the server, web admin, Android app, reader and shared packages are written in **Blood** (pinned initially to v0.0.19): `pkg/http` + `bsqlite`/`sql.sqlite` on the server, `pkg/ui` web for the admin, `pkg/ui`/`ui.android` + C23/Vulkan/JNI NDK host for Android, and a Blood-native reader. Whatever Blood lacks is **built in Blood or ported** from Rust/other languages; audited native libraries are wrapped via FFI only where necessary. Rust and Rune are donor/fallback only, not a runtime baseline (ADR-005/014/016). v1 reads reflowable EPUB 2/3 (documented style subset) and rasterized PDF pages; fixed-layout EPUB and comics follow later.
+**Reference implementation: Blood-first.** Redspine exists to test Blood, so the server, web admin, Android app, reader and shared packages are written in **Blood** (pinned initially to v0.0.19): `pkg/http` + `bsqlite`/`sql.sqlite` on the server, `pkg/ui` web for the admin, `pkg/ui`/`ui.android` + C23/Vulkan/JNI NDK host for Android, and a Blood-native reader. Whatever Blood lacks is **built in Blood or ported** from Rust/other languages; audited native libraries are wrapped via FFI only where necessary. Rust and Rune are donor/fallback only, not a runtime baseline (ADR-005/014/016). v1 reads reflowable EPUB 2/3 (documented style subset) and rasterized PDF pages; fixed-layout EPUB and comics follow later.
 
 ### The three claims v1 must make true
 
@@ -35,7 +35,7 @@ Book collectors and readers spread their library across Calibre-style folders, a
 - Readers are good at *displaying one file* and weak at *library ownership, sync semantics and truthful page-level reading history*.
 - Download tools like OpenBooks make IRC ebook search usable, but stop at "a file landed on disk"; they do not catalog, classify, enrich or read it.
 
-Sanguine closes the loop: **catalog → acquire or import → read → remember**, on a server the owner controls and a reader that works offline.
+Redspine closes the loop: **catalog → acquire or import → read → remember**, on a server the owner controls and a reader that works offline.
 
 ### Primary user
 
@@ -63,7 +63,7 @@ The owner: a technical, self-hosting reader with hundreds to low thousands of bo
 3. **The server is the hub; the phone is not a thin client.** Everything needed to read a downloaded book works offline, including progress capture and annotations.
 4. **Reading truth is evidence-based.** Positions are per device and may jump anywhere; evidence grows only from actual visibility and is hidden only by an explicit unread/reset mask. Skipping never fills gaps.
 5. **One writer, durable jobs, boring storage.** SQLite in WAL mode, content-addressed files, an in-process durable job queue. No message broker, no Redis, no Elasticsearch, no Kubernetes.
-6. **Acquisition is a module, not the product.** IRC search/download is off by default, user-configured, rate-limited and legally the owner's responsibility. Sanguine hosts no catalog of downloadable copyrighted works.
+6. **Acquisition is a module, not the product.** IRC search/download is off by default, user-configured, rate-limited and legally the owner's responsibility. Redspine hosts no catalog of downloadable copyrighted works.
 7. **Blood first; gaps get built or ported.** Application logic, HTTP handling, storage, sync, reader, UI and acquisition are Blood. Missing pieces follow build in Blood → port from Rust/other → audited FFI only when necessary ([ADR-014](../decisions.md), [gap register](../gap-register.md)). Blood's pre-alpha crypto/TLS and ownership-checker gaps are handled with an explicit security boundary: reverse-proxy TLS, audited native KDF/egress TLS via FFI, no Blood TLS in production ([ADR-015](../decisions.md)). Contracts, schemas and golden fixtures keep every component comparable.
 
 ---
@@ -124,7 +124,7 @@ Fixed-layout EPUB, CBZ/CBR comics and other image-page formats; PDF text search/
 
 ### F2 — Add an ebook without typing metadata
 
-1. Share a file from any app to **Sanguine**, or drop it in the server inbox.
+1. Share a file from any app to **Redspine**, or drop it in the server inbox.
 2. Server sniffs the real type, computes SHA-256, rejects duplicates with a link to the existing asset, rejects DRM and unsupported types with a plain reason.
 3. Embedded OPF/XMP metadata seeds the edition; the enrichment job queries providers and proposes improvements. The book is readable immediately; metadata can settle in the background.
 4. Android downloads the asset on demand (or when "keep offline" is on) and it appears in Continue Reading / library.
@@ -190,7 +190,7 @@ Normative details, merge rules and worked examples are in [doc 04](04-reading-sy
 | AND-02 | Library browse/search/filter/sort and book detail work from an on-device bsqlite mirror (Blood, same schema ideas as the server); downloaded assets are readable with no network. |
 | AND-03 | Open reflowable EPUB 2/3 (supported style subset) and PDF; fixed-layout EPUB/CBZ/CBR are post-v1 and fail with a clear "not supported yet" state. PDF v1 is page-faithful page rendering with fit/zoom/pan, TOC, bookmarks and page-exact progress; in-PDF search/highlights/notes/TTS are explicitly out. |
 | AND-04 | Reader (Blood UI): TOC, scrubber with read-coverage overlay, typography/theme/margins/brightness, paginated and scroll modes, bookmarks, highlights and notes (EPUB; PDF later), EPUB in-book search, notes list. |
-| AND-05 | Progress capture takes visible canonical ranges directly from the Blood-native reader layout (EPUB text offsets from `sanguine-reader`; PDF pages from the page viewport), qualifies units after dwell, emits zero evidence for jumps/reflow, keeps positions per device, and flushes to a durable outbox; no loss across process death beyond the last flush window. |
+| AND-05 | Progress capture takes visible canonical ranges directly from the Blood-native reader layout (EPUB text offsets from `redspine-reader`; PDF pages from the page viewport), qualifies units after dwell, emits zero evidence for jumps/reflow, keeps positions per device, and flushes to a durable outbox; no loss across process death beyond the last flush window. |
 | AND-06 | Quick add: continuous barcode scan via a minimal Android platform bridge (C/JNI or vetted native decoder, Java only if an API has no NDK path), lookup, add copy/new, offline queue, manual ISBN. |
 | AND-07 | Import: share/open-with and SAF picker, chunked/resumable upload, visible progress, retry/cancel. |
 | AND-08 | Acquire screen: search, request, queue status, staged import approval. |
@@ -243,7 +243,7 @@ These do not block design; defaults are given so implementation can proceed, and
 
 | # | Question | Default until answered |
 |---|---|---|
-| Q1 | Final product/repo name and app ID | `Sanguine`, `dev.luis.sanguine` (placeholder; rename before release) |
+| Q1 | Final product/repo name and app ID | `Redspine`, `dev.luis.redspine` (placeholder; rename before release) |
 | Q2 | Single owner or household accounts in v1? | Data model supports many users; UI ships single-owner setup, additional users via admin later. |
 | Q3 | Web admin stack | Blood Web (`pkg/ui` web wasm) served same-origin by the Blood server; fallback Blood server-rendered HTML + minimal JS; no Rune/Node baseline, no web reader. |
 | Q4 | Reference implementation language | **Blood-first, owner-directed 2026-12-22**: Blood server, web admin, Android app and reader; gaps built/ported, audited FFI only where necessary; Rust/Rune donor/fallback only. |

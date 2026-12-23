@@ -1,30 +1,30 @@
 # Metadata — OpenLibrary enrichment over TLS egress (M2/M3 start)
 
-**Date:** 2026-12-23 · **Package:** `sanguine_metadata` (`packages/metadata`) · **Compiler:** Blood v0.0.19 (`#5e13f0cd`).
+**Date:** 2026-12-23 · **Package:** `redspine_metadata` (`packages/metadata`) · **Compiler:** Blood v0.0.19 (`#5e13f0cd`).
 
 ## What this provides
 
-A provider-neutral metadata adapter on top of `sanguine_egress` (OpenSSL FFI, no skip-verify/plaintext fallback):
+A provider-neutral metadata adapter on top of `redspine_egress` (OpenSSL FFI, no skip-verify/plaintext fallback):
 
 - `normalize_isbn(raw) -> Option<str>`: strips hyphens/spaces, validates ISBN-10 (X allowed) and ISBN-13 (978/979) check digits, converts ISBN-10 to ISBN-13; never repairs invalid input.
 - `parse_openlibrary(body) -> Result<Vec<ProviderCandidate>, MetadataError>`: strict typed decode of OpenLibrary `search.json` docs into `{source, source_ref, title, subtitle, authors, publish_year, publishers (max 8), isbn13, cover_id, cover_url}`; skips docs without a title; rejects malformed JSON.
 - `ol_isbn_path`, `ol_search_path` (RFC 3986 query encoding), `cover_url`.
-- `lookup_isbn(isbn, timeout_ms)` and `lookup_search(title, author, limit, timeout_ms)` using `sanguine_egress.https_request` against `https://openlibrary.org/search.json` (requires `sanguine_egress.TlsNative` + `std.mem.Arena` at the call root).
-- CLI `sanguine_metadata.main`: `isbn <isbn>` / `search <title> <author> [limit]`.
+- `lookup_isbn(isbn, timeout_ms)` and `lookup_search(title, author, limit, timeout_ms)` using `redspine_egress.https_request` against `https://openlibrary.org/search.json` (requires `redspine_egress.TlsNative` + `std.mem.Arena` at the call root).
+- CLI `redspine_metadata.main`: `isbn <isbn>` / `search <title> <author> [limit]`.
 
 Server wiring: `GET /api/v1/metadata/lookup?q=&author=&isbn=&limit=` (web cookie or device Bearer auth) returns `{candidates:[...]}`; never creates catalog rows. Invalid ISBN/query → `422 invalid_isbn`/`validation_failed`; provider failures → `502 provider_unavailable`/`provider_error`.
 
 ## Verification
 
 ```sh
-export PATH=/tmp/opencode/blood-bin/v0.0.19:$PATH
+export PATH=<blood-bin>:$PATH
 cd packages/metadata
 blood check .                 # ok: check
 blood test .                  # listed=0 picked=3 executed=3 passed=3 failed=0 refused=0
-blood build sanguine_metadata.main -o /tmp/opencode/sanguine-metadata
-/tmp/opencode/sanguine-metadata isbn 9780441013593
-/tmp/opencode/sanguine-metadata search 'The Left Hand of Darkness' 'Le Guin' 2
-python3 ../server/live_metadata_test.py --binary /tmp/opencode/sanguine-server --port 18084
+blood build redspine_metadata.main -o <tmp>/redspine-metadata
+<tmp>/redspine-metadata isbn 9780441013593
+<tmp>/redspine-metadata search 'The Left Hand of Darkness' 'Le Guin' 2
+python3 ../server/live_metadata_test.py --binary <tmp>/redspine-server --port 18084
 # METADATA_LIVE_TESTS passed=11 failed=0
 ```
 

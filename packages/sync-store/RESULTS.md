@@ -1,6 +1,6 @@
-# sanguine_sync_store — implementation results
+# redspine_sync_store — implementation results
 
-**Status:** complete (Blood v0.0.19, package `sanguine_sync_store` 0.2.0).
+**Status:** complete (Blood v0.0.19, package `redspine_sync_store` 0.2.0).
 
 ## Files
 
@@ -18,7 +18,7 @@
 
 ## Commands and output
 
-Run from `/home/luis/Projects/sanguine` with `/tmp/opencode/blood-bin/v0.0.19/blood`:
+Run from `<repo>` with `<blood-bin>/blood`:
 
 ```text
 $ blood check packages/sync-store
@@ -113,7 +113,7 @@ re-persisting the same response is idempotent (1 sync_op row, 1 processed_op row
 writes nothing (live seq 4, DB seq 3), then `persist_push_from_server` persists both rows
 to seq 5 and reload matches the live state hash.
 
-File-backed bsqlite test: schema created in a file under `/tmp/opencode/sync-store-test/`,
+File-backed bsqlite test: schema created in a file under `<tmp>/sync-store-test/`,
 5 ops persisted with a conflict copy, database closed, reopened with a new
 `sql.sqlite.Open`, then `load_server` matched the stored seq 5 and state hash and replayed
 a duplicate at original seq 1.

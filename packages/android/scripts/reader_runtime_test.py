@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end runtime verification for Sanguine Reader Android EPUB reader + progress sync.
+"""End-to-end runtime verification for Redspine Reader Android EPUB reader + progress sync.
 
 Starts the real Blood server on a temp SQLite DB, uploads fixtures/mini.epub through the real
 upload/import/approve pipeline, sets authors via PATCH, pairs the Android app, opens the book,
@@ -15,28 +15,30 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SDK = Path(os.environ.get("ANDROID_HOME", os.environ.get("ANDROID_SDK_ROOT", "/tmp/opencode/android-sdk")))
+TMP_ROOT = Path(os.environ.get("TMPDIR", tempfile.gettempdir()))
+SDK = Path(os.environ.get("ANDROID_HOME", os.environ.get("ANDROID_SDK_ROOT", str(Path.home() / "Android" / "Sdk"))))
 ADB = Path(os.environ.get("ADB", str(SDK / "platform-tools" / "adb")))
 EMULATOR = SDK / "emulator" / "emulator"
 JAVA_HOME = SDK / "jdk" / "21"
-AVD = os.environ.get("AVD", "sanguine35x")
-SERVER_BIN = Path(os.environ.get("SANGUINE_SERVER", "/tmp/opencode/sanguine-server"))
-APK = ROOT / "artifacts" / "sanguine-android-debug.apk"
+AVD = os.environ.get("AVD", "redspine35x")
+SERVER_BIN = Path(os.environ.get("REDSPINE_SERVER", str(TMP_ROOT / "redspine-server")))
+APK = ROOT / "artifacts" / "redspine-android-debug.apk"
 MINI_EPUB = ROOT.parent.parent / "spikes" / "s1-s2-reader" / "fixtures" / "mini.epub"
-PKG = "dev.luis.sanguine.app"
+PKG = "dev.luis.redspine.app"
 ACT = PKG + "/android.app.NativeActivity"
-FILES = "/data/user/0/dev.luis.sanguine.app/files"
-CONF = FILES + "/sanguine.conf"
+FILES = "/data/user/0/dev.luis.redspine.app/files"
+CONF = FILES + "/redspine.conf"
 STATUS = FILES + "/status.txt"
 OUTBOX = FILES + "/outbox.txt"
 PORT = int(os.environ.get("READER_RUNTIME_PORT", "18091"))
-RUN_DIR = Path(os.environ.get("READER_RUNTIME_DIR", "/tmp/opencode/sanguine-android-reader-rt"))
+RUN_DIR = Path(os.environ.get("READER_RUNTIME_DIR", str(TMP_ROOT / "redspine-android-reader-rt")))
 EVIDENCE = ROOT / "evidence" / "reader"
 SHOTS = EVIDENCE / "shots"
 
@@ -163,7 +165,7 @@ def ensure_emulator():
         env["ANDROID_SDK_ROOT"] = str(SDK)
         env["JAVA_HOME"] = str(JAVA_HOME)
         env["PATH"] = f"{JAVA_HOME}/bin:{SDK}/cmdline-tools/latest/bin:{SDK}/emulator:{SDK}/platform-tools:{env.get('PATH','')}"
-        emu_log = open("/tmp/opencode/emulator-reader.log", "wb")
+        emu_log = open(str(TMP_ROOT / "redspine-emulator-reader.log"), "wb")
         subprocess.Popen(
             [str(EMULATOR), "-avd", AVD, "-no-window", "-no-audio", "-no-boot-anim",
              "-no-snapshot", "-gpu", "swiftshader_indirect", "-memory", "3072", "-cores", "4"],
@@ -205,8 +207,8 @@ def start_server():
         shutil.rmtree(RUN_DIR)
     RUN_DIR.mkdir(parents=True)
     env = os.environ.copy()
-    env["SANGUINE_DB"] = str(RUN_DIR / "sanguine.db")
-    env["SANGUINE_WEB_DIR"] = str(RUN_DIR / "no-web-assets")
+    env["REDSPINE_DB"] = str(RUN_DIR / "redspine.db")
+    env["REDSPINE_WEB_DIR"] = str(RUN_DIR / "no-web-assets")
     logf = open(RUN_DIR / "server.log", "wb")
     proc = subprocess.Popen([str(SERVER_BIN), "--port", str(PORT)], stdout=logf, stderr=subprocess.STDOUT,
                             env=env, start_new_session=True)
@@ -214,7 +216,7 @@ def start_server():
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/healthz", timeout=1) as r:
                 if r.status == 200:
-                    log(f"server ready on 127.0.0.1:{PORT} (pid {proc.pid}, db {RUN_DIR / 'sanguine.db'})")
+                    log(f"server ready on 127.0.0.1:{PORT} (pid {proc.pid}, db {RUN_DIR / 'redspine.db'})")
                     return proc
         except Exception:
             time.sleep(0.1)
@@ -255,7 +257,7 @@ class Api:
             raise RuntimeError(f"login failed {s}: {b!r}")
         c = http.cookies.SimpleCookie()
         c.load(h.get("Set-Cookie"))
-        self.cookie = "sanguine_admin=" + c["sanguine_admin"].value
+        self.cookie = "redspine_admin=" + c["redspine_admin"].value
         self.csrf = json.loads(b)["csrf_token"]
 
     def pairing_code(self):
@@ -326,17 +328,17 @@ def main():
         shutil.rmtree(SHOTS)
     SHOTS.mkdir(parents=True)
     (EVIDENCE / "reader-runtime-test.txt").write_text("")
-    log(f"Sanguine Reader Android READING runtime test — {time.strftime('%Y-%m-%d %H:%M:%S %z')}")
-    log(f"APK: {APK} ({APK.stat().st_size} bytes, sha256 {hashlib.sha256(APK.read_bytes()).hexdigest()})")
-    check("APK exists", APK.exists(), str(APK))
+    log(f"Redspine Reader Android READING runtime test — {time.strftime('%Y-%m-%d %H:%M:%S %z')}")
+    log(f"APK: {APK.relative_to(ROOT)} ({APK.stat().st_size} bytes, sha256 {hashlib.sha256(APK.read_bytes()).hexdigest()})")
+    check("APK exists", APK.exists(), str(APK.relative_to(ROOT)))
     check("server binary exists", SERVER_BIN.exists(), str(SERVER_BIN))
-    check("mini.epub fixture exists", MINI_EPUB.exists(), str(MINI_EPUB))
+    check("mini.epub fixture exists", MINI_EPUB.exists(), str(MINI_EPUB.relative_to(ROOT.parent.parent)))
 
     server = None
     try:
         ensure_emulator()
         server = start_server()
-        db_path = RUN_DIR / "sanguine.db"
+        db_path = RUN_DIR / "redspine.db"
         api = Api(PORT)
 
         s, _, b = api.req("POST", "/api/v1/setup", {"username": "owner", "password": "correct-horse-battery",
@@ -358,7 +360,7 @@ def main():
         adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}")
         conf_text = f"server_url=http://127.0.0.1:{PORT}\npair_code={code}\ndevice_name=Android Reader\ntoken=\ndevice_id=\n"
         adb_shell(f"run-as {PKG} sh -c 'cat > {CONF}'", input_bytes=conf_text.encode())
-        log("wrote files/sanguine.conf with server_url + pair_code (no token); adb reverse active")
+        log("wrote files/redspine.conf with server_url + pair_code (no token); adb reverse active")
         stop_app()
         launch_app()
         st, status_txt = wait_status(

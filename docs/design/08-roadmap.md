@@ -24,7 +24,7 @@ M1 Platform & feasibility spikes (timeboxed, parallel)
 M2 Blood server foundation ─► M3 Core client + sync + Blood Web admin + reader ─► M4 Catalog, metadata & capture ─► M5 IRC helper ─► M6 Polish & v1
 ```
 
-- **M1 is spike-heavy on purpose.** Blood v0.0.19 has the pieces, but Android/web UI hosts, the reader, bsqlite fit and native security boundaries are unproven for Sanguine.
+- **M1 is spike-heavy on purpose.** Blood v0.0.19 has the pieces, but Android/web UI hosts, the reader, bsqlite fit and native security boundaries are unproven for Redspine.
 - **M2** can start on the pure core/store while M1 UI/reader spikes finish; **M3** starts only after S4/S5/S1/S3 have go/no-go decisions.
 - **M4/M5/M6** follow the same order as before, implemented in Blood.
 - Rust/Rune appear only in donor/adapter roles or as an explicit owner-approved fallback UI after a failed spike (ADR-016).
@@ -51,7 +51,7 @@ M2 Blood server foundation ─► M3 Core client + sync + Blood Web admin + read
 
 **Decisions to record**
 - Pin Blood **v0.0.19** now (or a later tag if M0 happens later) in `docs/versions.md`; installation via checksum-verified archive or self-build; no auto-update.
-- Product scope: Q1 name/IDs (`Sanguine`, `dev.luis.sanguine` placeholder); reader v1 = reflowable EPUB 2/3 (documented style subset) + rasterized PDF; fixed-layout EPUB, CBZ/CBR, PDF text annotations/search/TTS and TTS/dictionaries post-v1; manual staged import from IRC default; Calibre importer in v1; provider keys (Google Books key, optional Hardcover token).
+- Product scope: Q1 name/IDs (`Redspine`, `dev.luis.redspine` placeholder); reader v1 = reflowable EPUB 2/3 (documented style subset) + rasterized PDF; fixed-layout EPUB, CBZ/CBR, PDF text annotations/search/TTS and TTS/dictionaries post-v1; manual staged import from IRC default; Calibre importer in v1; provider keys (Google Books key, optional Hardcover token).
 - Security boundary: reverse-proxy TLS (Caddy/nginx); inbound/outbound TLS and KDF via audited native libraries through FFI (`std.crypto.Argon2` layer for tests); no Blood TLS in production paths; per-FFI ADR.
 - UI fallback policy (ADR-016): Blood `pkg/ui` web/Android first; Rune fallback only after a failed spike and explicit owner approval, and only for the UI shell while server/core/reader stay Blood.
 - Create [`docs/gap-register.md`](../gap-register.md) v0 with the initial gaps: XHTML/CSS parser, FTS5 BM25 ranking, native TLS egress, audited KDF FFI, PDFium rasterizer, Blood Web host, Blood Android platform services (camera/SAF/share/Keystore/background), Android a11y, HTTP edge features (range/compression/multipart/CSRF), IPv6 dialer if needed.
@@ -78,7 +78,7 @@ Build a minimal `pkg/ui` web app (wasm + `pkg/ui/web` JS host), serve it same-or
 **If it fails:** fall back to Blood `pkg/http` server-rendered HTML + small progressive JS, still Blood-first; keep Blood Web as an experimental path.
 
 ### S1 — Blood-native EPUB flow renderer + tracking
-Build `sanguine-xhtml` (XHTML + CSS subset → flow tree with canonical ranges), `sanguine-reader` layout/pagination using `pkg/ui` text primitives (port Rune-text/Parley-style layout ideas into Blood if the public UI API is insufficient), headless `pkg/ui` tests, and the tracking controller. Run a 10-book reflowable EPUB corpus with jumps/TOC/search/links/backward, font/rotation/scroll changes, process kill, large chapter, images/table.
+Build `redspine-xhtml` (XHTML + CSS subset → flow tree with canonical ranges), `redspine-reader` layout/pagination using `pkg/ui` text primitives (port Rune-text/Parley-style layout ideas into Blood if the public UI API is insufficient), headless `pkg/ui` tests, and the tracking controller. Run a 10-book reflowable EPUB corpus with jumps/TOC/search/links/backward, font/rotation/scroll changes, process kill, large chapter, images/table.
 
 **Pass:** golden invariants (jump to 90% adds zero evidence until dwell; reflow adds none; same passage under ≥6 layouts gives identical covered code points; no sequential holes), corpus pages render correctly within supported styles, first page ≤300 ms [target], page turn ≤16 ms [target], bounded memory.
 **If it fails:** narrow the supported-style contract, optimize/port text layout, or revisit format scope with the owner; no Kotlin/Rust WebView reader.
@@ -92,7 +92,7 @@ Bake off PDFium via Blood FFI vs platform `PdfRenderer` via JNI on 20+ real PDFs
 **If it fails:** lower documented limits, use the other backend, or defer PDF to v1.1.
 
 ### D1 — Data layer on bsqlite
-Prototype Sanguine's schema subset (works/editions/copies, identifiers, FTS5 external-content + triggers, sync ops/read sets, jobs) on bsqlite/sql.sqlite; run file-backed WAL writer + reader pool, `synchronous=FULL`, FK ON, migrations, backup/checkpoint/restore, crash/kill loops and the `pkg/bsqlite/oracle` ACID harness; confirm needed queries fit the supported SQL subset; build/port BM25 ranking in Blood; benchmark D1 targets (5k works/10k assets; search/list; op apply).
+Prototype Redspine's schema subset (works/editions/copies, identifiers, FTS5 external-content + triggers, sync ops/read sets, jobs) on bsqlite/sql.sqlite; run file-backed WAL writer + reader pool, `synchronous=FULL`, FK ON, migrations, backup/checkpoint/restore, crash/kill loops and the `pkg/bsqlite/oracle` ACID harness; confirm needed queries fit the supported SQL subset; build/port BM25 ranking in Blood; benchmark D1 targets (5k works/10k assets; search/list; op apply).
 
 **Pass:** schema/query/migration/ACID/backup tests green; D1-relevant operations meet doc 01 §6.2 budgets or have written cause/plan; no unsupported SQL needed.
 **If it fails:** adjust schema/queries within the supported subset, contribute fixes upstream, or (explicit ADR) wrap native SQLite for the missing piece; bsqlite stays first choice.
@@ -119,7 +119,7 @@ Mock IRC + DCC servers; Blood IRC parser/search/results/DCC logic; OpenSSL FFI f
 - Blood workspace/packages (`core`, `api`, `store`, `text`, `xhtml`, `metadata` skeleton, `server`, `cli`, `ffi`), pinned Blood + `package.lock`; build scripts for server/web/Android.
 - `store`: bsqlite/sql.sqlite schema + migrations (user, device, pairing, web_session, catalog, identifiers, claims/locks, images, jobs, idempotency, server_meta), `synchronous=FULL`, FK ON, clock set, reader pool, FTS5 + triggers; backup/restore/check commands; ACID/WAL tests.
 - `pkg/http` API: setup/login/pairing/web-login/logout, auth middleware (Bearer + cookie/CSRF), catalog CRUD (works/editions/copies/contributors/series/identifiers/genres/tags), images/blob endpoints with Range/ETag, cursor pagination, idempotency keys, problem+json errors; `/admin` static hosting; `/healthz` + admin status.
-- Durable jobs queue (dispatcher, workers, leases, retries, dedupe, cancel) built on Blood tasks/channels/schedule; `sanguine serve|acquire-worker|backup|restore|check|admin`.
+- Durable jobs queue (dispatcher, workers, leases, retries, dedupe, cancel) built on Blood tasks/channels/schedule; `redspine serve|acquire-worker|backup|restore|check|admin`.
 - Search: FTS5 query builder + Blood BM25/weighted ranking + filters (genre/tag/collection/status/format/ownership) within bsqlite SQL subset.
 - Minimal Blood Web admin shell (login + catalog list/edit) if S5 passed; otherwise Blood server-rendered admin fallback.
 - Contract fixture harness + generated OpenAPI; D1 dataset + benchmarks; first `docs/measurements/M2-foundation.md`; Blood-native tests (`blood test`, property tests, deterministic layers); CI (`blood check/lint/test`, builds, benchmark).
@@ -133,7 +133,7 @@ Mock IRC + DCC servers; Blood IRC parser/search/results/DCC logic; OpenSSL FFI f
 - Auth (device + web cookie/CSRF), catalog, images, search, merge contract tests pass on Blood.
 - Work + edition + copies + genres/tags/collections round-trip with FTS filters and cursor pagination correct.
 - D1 budgets that apply (cold start, search/list p50/p95, idle RSS, op apply, backup/restore) measured on Blood and recorded; misses have cause/plan.
-- Backup → wipe → restore reproduces DB + blobs; `sanguine check` catches missing/corrupt blob and FTS drift in fault tests.
+- Backup → wipe → restore reproduces DB + blobs; `redspine check` catches missing/corrupt blob and FTS drift in fault tests.
 - Release binary builds from pinned Blood toolchain and `package.lock`; no Rust/Rune runtime dependency.
 
 **Stop/go:** if bsqlite or pkg/http shows a blocking defect for core flows, fix/patch upstream or implement the missing piece in Blood; only an explicit ADR may wrap native SQLite/HTTP for that gap.
@@ -166,7 +166,7 @@ Mock IRC + DCC servers; Blood IRC parser/search/results/DCC logic; OpenSSL FFI f
 **Goal:** deliver fast add and enrichment: scan a stack of books, share ebooks, get good metadata, import Calibre — all in Blood.
 
 **Scope**
-- **Ingest:** upload sessions (Blood HTTP handlers streaming to temp/blob), inbox watcher (`pkg/watch`/polling), staged imports, sniffing/hardening, analysis job (EPUB `sanguine-text` model via `pkg/zip` + `sanguine-xhtml`; PDF via `pkg/pdf`; DRM/fixed-layout/CBZ rejection), approval/rejection, blob GC; auto-approve eligibility/states.
+- **Ingest:** upload sessions (Blood HTTP handlers streaming to temp/blob), inbox watcher (`pkg/watch`/polling), staged imports, sniffing/hardening, analysis job (EPUB `redspine-text` model via `pkg/zip` + `redspine-xhtml`; PDF via `pkg/pdf`; DRM/fixed-layout/CBZ rejection), approval/rejection, blob GC; auto-approve eligibility/states.
 - **Metadata:** Blood provider adapters over `pkg/http` + native TLS egress (Open Library, Google Books with key, Hardcover optional, Internet Archive public-domain metadata later/optional); embedded extractors; normalization, candidates, ranking/merge, claims/locks, needs_review; cover pipeline via `pkg/image` + native TLS fetch; token buckets/cache/backoff using `pkg/ratelimit`/`pkg/schedule`; batch enrichment.
 - **Android capture:** native scanner bridge + Blood scan queue/Review scans/manual entry/details; share/open-with + SAF bridges, resumable upload, Imports list/review; book detail metadata edit/conflicts, genre/tag/collection actions (ops), local bsqlite ISBN index and pending scans.
 - **Web admin:** bulk ISBN paste/resolve, import review, duplicate center, metadata sources/conflicts, genre tree/tag management, Calibre import dry-run/report/run, jobs page, backup status.
@@ -189,7 +189,7 @@ Mock IRC + DCC servers; Blood IRC parser/search/results/DCC logic; OpenSSL FFI f
 **Precondition:** establish upstream acceptance/format with the target IRC network using a non-OpenBooks client identity. If not accepted, M5 doesn't ship as working; output is the finding plus the module disabled.
 
 **Scope**
-- `sanguine acquire-worker` (Blood package/binary, separate process): JSON-line/local RPC with per-spawn token, no DB access, quarantine-only workspace; IRC TLS via OpenSSL FFI, honest CTCP VERSION, NAMES tracking, PING/PONG, search send/receive, result DCC receive/parse, download request, DCC policy (nick/IP/port/size/deadline), safe single-file archive extraction (`pkg/zip` + `std.compress`), hashing, cleanup on cancel.
+- `redspine acquire-worker` (Blood package/binary, separate process): JSON-line/local RPC with per-spawn token, no DB access, quarantine-only workspace; IRC TLS via OpenSSL FFI, honest CTCP VERSION, NAMES tracking, PING/PONG, search send/receive, result DCC receive/parse, download request, DCC policy (nick/IP/port/size/deadline), safe single-file archive extraction (`pkg/zip` + `std.compress`), hashing, cleanup on cancel.
 - Server orchestration: config (write-only secrets), enable/disable, search/request tables + TTL, jobs with waiting-remote sub-state, queue/spacing limits, helper supervision/restart, quarantine hand-off to staged import (unverified-external marker, manual review default).
 - Web admin: acquisition config/status/queue + legal/etiquette notice. Android Acquire screen: search, results, request, queue/status, staged import link, disabled/error states.
 - Tests: mock IRC + mock DCC servers covering happy path, malformed results, timeouts, private/wrong IP, disallowed port/nick, oversized files, archive traversal/bomb, multi-file archive kept, cancel, helper crash/restart, upstream refusal; no live-channel test in CI; optional manual live smoke behind a flag.
@@ -226,7 +226,7 @@ Mock IRC + DCC servers; Blood IRC parser/search/results/DCC logic; OpenSSL FFI f
 
 ### 9.1 Blood toolchain tracking
 - Pin the compiler version; upgrade only in dedicated commits with `blood check`/`test`/`lint`, server/web/Android builds, golden vectors, benchmarks, and `UPGRADE.md` review. Since 0.x has no backward compatibility, budget upgrade work each release.
-- Report compiler/stdlib/UI bugs upstream through GitHub issues; keep Sanguine workarounds in `gap-register` with removal triggers rather than forking Blood. Keep an eye on `std.crypto`/TLS audits, ownership-checker soundness, bsqlite FTS5/SQL coverage, `pkg/ui` Android/web maturity.
+- Report compiler/stdlib/UI bugs upstream through GitHub issues; keep Redspine workarounds in `gap-register` with removal triggers rather than forking Blood. Keep an eye on `std.crypto`/TLS audits, ownership-checker soundness, bsqlite FTS5/SQL coverage, `pkg/ui` Android/web maturity.
 - Releases are checksum-verified archives; for reproducible release builds, self-build the pinned compiler from tagged source if needed.
 
 ### 9.2 Gap and FFI register

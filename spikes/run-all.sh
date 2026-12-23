@@ -1,27 +1,31 @@
 #!/usr/bin/env bash
-# Sanguine M1 all-spikes verification run.
+# Redspine M1 all-spikes verification run.
 # Runs each spike's evidence in sequence, prints a PASS/FAIL/SKIP table and exits nonzero on any FAIL.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SPIKES="$ROOT/spikes"
-BLOOD="${BLOOD:-/tmp/opencode/blood-bin/v0.0.19/blood}"
+if [ -z "${BLOOD:-}" ]; then
+  if command -v blood >/dev/null 2>&1; then BLOOD="$(command -v blood)"; elif [ -x "$HOME/.blood/bin/blood" ]; then BLOOD="$HOME/.blood/bin/blood"; else echo "Blood v0.0.19 not found; put blood on PATH or set BLOOD" >&2; exit 2; fi
+fi
 export PATH="$(dirname "$BLOOD"):$PATH"
 export BLOOD_BIN="$BLOOD"
 export ROOT SPIKES BLOOD
 
-PDFIUM_LIB="${SPIKE_PDFIUM_LIB:-/tmp/opencode/pdfium-test/linux-x64/lib/libpdfium.so}"
+TMP_ROOT="${TMPDIR:-/tmp}"
+PDFIUM_LIB="${SPIKE_PDFIUM_LIB:-$TMP_ROOT/redspine-pdfium-test/linux-x64/lib/libpdfium.so}"
 if [ -f "$PDFIUM_LIB" ]; then
   export SPIKE_PDFIUM_LIB="$PDFIUM_LIB"
 fi
 export PDFIUM_LIB
-ANDROID_BT="${ANDROID_BUILD_TOOLS_DIR:-/tmp/opencode/android-sdk/build-tools/35.0.0}"
+ANDROID_SDK_ROOT_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+ANDROID_BT="${ANDROID_BUILD_TOOLS_DIR:-$ANDROID_SDK_ROOT_DIR/build-tools/35.0.0}"
 export ANDROID_BT
-LOG_DIR="${RUN_ALL_LOG_DIR:-/tmp/opencode/sanguine-run-all/$(date +%Y%m%d-%H%M%S)-$$}"
+LOG_DIR="${RUN_ALL_LOG_DIR:-$TMP_ROOT/redspine-run-all/$(date +%Y%m%d-%H%M%S)-$$}"
 mkdir -p "$LOG_DIR"
 export LOG_DIR
 
-echo "Sanguine M1 run-all: root=$ROOT"
+echo "Redspine M1 run-all: root=$ROOT"
 echo "compiler: $("$BLOOD" --version 2>&1 | head -1) ($BLOOD)"
 if [ -f "$PDFIUM_LIB" ]; then echo "pdfium: $PDFIUM_LIB"; else echo "pdfium: NOT FOUND at $PDFIUM_LIB (S3 PDFium checks will be skipped)"; fi
 echo "logs: $LOG_DIR"
@@ -88,15 +92,15 @@ check_s3_tests() {
 
 check_s3_bench() {
   cd "$SPIKES/s3-pdf"
-  mkdir -p /tmp/opencode/pdfium-test
-  "$BLOOD" build spike_pdf.main -o /tmp/opencode/pdfium-test/spike_bench
-  /tmp/opencode/pdfium-test/spike_bench > "$LOG_DIR/s3_bench.out"
+  mkdir -p "$TMP_ROOT/redspine-pdfium-test"
+  "$BLOOD" build spike_pdf.main -o "$TMP_ROOT/redspine-pdfium-test/spike_bench"
+  "$TMP_ROOT/redspine-pdfium-test/spike_bench" > "$LOG_DIR/s3_bench.out"
   grep -q 'pdfium_build=chromium/8218' "$LOG_DIR/s3_bench.out"
   grep -q 'pdfium real_dummy pages=1' "$LOG_DIR/s3_bench.out"
   grep -q 'sha256=ea27272796d13a02896b3a9470d61eb24ef40462d8cff471c7c7a94ce154005f' "$LOG_DIR/s3_bench.out"
   grep -q 'pdfium simple_2page pages=2 p0=400x300' "$LOG_DIR/s3_bench.out"
-  grep -q 'sha256=31e00b8e792cac2f1ef8f1b6d5b754c381a617d709095ae018d348530b1b644c' "$LOG_DIR/s3_bench.out"
-  grep -q 'sha256=7b2464dde4768bec1a272391034b15431325e7d423428fa1804ddaa637ca0fef' "$LOG_DIR/s3_bench.out"
+  grep -q 'sha256=8b75cc3ab722623fa78e6b99fc43d30bcbb721f8193d89d6bce9134c5808eee2' "$LOG_DIR/s3_bench.out"
+  grep -q 'sha256=c548e20e8f9c2efa7802beae8642985e119dd49b3412b48bf80987ccabe5aafe' "$LOG_DIR/s3_bench.out"
   grep -q 'pdfium encrypted_rc4.pdf open=error error=RasterError.DocumentEncrypted' "$LOG_DIR/s3_bench.out"
   grep -E 'pdfium_build=|pdfium real_dummy pages=|pdfium simple_2page pages=|sha256=31e0|pdfium encrypted_rc4' "$LOG_DIR/s3_bench.out" | head -8
   echo "pdfium_lib=$PDFIUM_LIB"
@@ -109,27 +113,27 @@ check_s4_tests() {
 
 check_s4_apk() {
   cd "$SPIKES/s4-android"
-  test -s artifacts/sanguine-spike-debug.apk
-  echo "95eae125fe169b9293ac8e5a7b813f6c3932be4cae71f1678ef920f43d8d096d  artifacts/sanguine-spike-debug.apk" | sha256sum -c -
+  test -s artifacts/redspine-spike-debug.apk
+  echo "3c73fd97aa64536b0b2e81cffc21e898b727e731c6acd20511d47e4c788441e2  artifacts/redspine-spike-debug.apk" | sha256sum -c -
   ( cd artifacts && sha256sum -c SHA256SUMS )
-  stat -c 'size=%s bytes' artifacts/sanguine-spike-debug.apk
+  stat -c 'size=%s bytes' artifacts/redspine-spike-debug.apk
 }
 
 check_s4_apk_verify() {
   cd "$SPIKES/s4-android"
   local out zout badging
-  out=$("$ANDROID_BT/apksigner" verify --verbose --print-certs artifacts/sanguine-spike-debug.apk)
+  out=$("$ANDROID_BT/apksigner" verify --verbose --print-certs artifacts/redspine-spike-debug.apk)
   printf '%s\n' "$out" | head -6
   printf '%s\n' "$out" | grep -q '^Verifies$'
-  printf '%s\n' "$out" | grep -q 'Signer #1 certificate DN: CN=Sanguine Spike, O=Sanguine, C=US'
-  zout=$("$ANDROID_BT/zipalign" -c -P 16 -v 4 artifacts/sanguine-spike-debug.apk)
+  printf '%s\n' "$out" | grep -q 'Signer #1 certificate DN: CN=Redspine Spike, O=Redspine, C=US'
+  zout=$("$ANDROID_BT/zipalign" -c -P 16 -v 4 artifacts/redspine-spike-debug.apk)
   printf '%s\n' "$zout" | tail -2
-  badging=$("$ANDROID_BT/aapt2" dump badging artifacts/sanguine-spike-debug.apk)
+  badging=$("$ANDROID_BT/aapt2" dump badging artifacts/redspine-spike-debug.apk)
   printf '%s\n' "$badging" | head -3
-  printf '%s\n' "$badging" | grep -q "package: name='dev.luis.sanguine.spike'"
+  printf '%s\n' "$badging" | grep -q "package: name='dev.luis.redspine.spike'"
   printf '%s\n' "$badging" | grep -q "native-code: 'arm64-v8a'"
   printf '%s\n' "$badging" | grep -q "launchable-activity: name='android.app.NativeActivity'"
-  if unzip -l artifacts/sanguine-spike-debug.apk | grep -q 'classes.dex'; then
+  if unzip -l artifacts/redspine-spike-debug.apk | grep -q 'classes.dex'; then
     echo "unexpected classes.dex in APK"
     return 1
   fi
@@ -140,11 +144,11 @@ check_s5_artifacts() {
   cd "$SPIKES/s5-web"
   test -s web/surface.wasm
   test -s web/index.html
-  test -s fallback/sanguine-admin-fallback
-  test -x fallback/sanguine-admin-fallback
-  echo "3b5bc7598083e372a5039172f4875add85b1fdae218674e9a58815b10579fd6f  web/surface.wasm" | sha256sum -c -
-  echo "d40ded63c329fcd4892c87d4a9b043a313f4c6616b68a8f9a5ea73017533777f  web/index.html" | sha256sum -c -
-  echo "9e126c1555ec398976960546338815a2d4f5b5b8b23dc5f40925c32834f3e3da  fallback/sanguine-admin-fallback" | sha256sum -c -
+  test -s fallback/redspine-admin-fallback
+  test -x fallback/redspine-admin-fallback
+  echo "a16bbdef6b561c647b33f86521fbf723c90c7a3297ea4811cb55d9208cec9218  web/surface.wasm" | sha256sum -c -
+  echo "6e02b94d2d28e017538af557a91992c945215b723c2cebcf43885e0dc2717824  web/index.html" | sha256sum -c -
+  echo "9c2013cc500aebc5ca313775540636779c94de1d504cd7ae91299b81cd51709b  fallback/redspine-admin-fallback" | sha256sum -c -
   head -c 4 web/surface.wasm | od -An -tx1 | tr -d ' \n' | grep -q '^0061736d$'
   grep -q 'wasm-unsafe-eval' web/index.html
   local f
@@ -194,7 +198,7 @@ PY
 
 _start_n1() {
   local port="$1" log="$2"
-  /tmp/opencode/n1-http/spike_http_server --port "$port" >"$log" 2>&1 &
+  "$TMP_ROOT/redspine-n1/spike_http_server" --port "$port" >"$log" 2>&1 &
   local pid=$!
   local ready=0
   for _ in $(seq 1 100); do
@@ -224,9 +228,9 @@ _stop_n1() {
 
 check_n1_build() {
   cd "$SPIKES/n1-http"
-  mkdir -p /tmp/opencode/n1-http
-  "$BLOOD" build --release spike_http.main -o /tmp/opencode/n1-http/spike_http_server
-  stat -c 'size=%s bytes' /tmp/opencode/n1-http/spike_http_server
+  mkdir -p "$TMP_ROOT/redspine-n1"
+  "$BLOOD" build --release spike_http.main -o "$TMP_ROOT/redspine-n1/spike_http_server"
+  stat -c 'size=%s bytes' "$TMP_ROOT/redspine-n1/spike_http_server"
 }
 
 check_n1_live() {
@@ -261,12 +265,12 @@ check_n1_load() {
 
 check_integration_binary() {
   cd "$SPIKES/integration"
-  "$BLOOD" build spike_integration.main -o /tmp/opencode/spike_integration
+  "$BLOOD" build spike_integration.main -o "$TMP_ROOT/redspine-integration-bin"
   local out_root out_pkg
-  out_root=$( cd "$ROOT" && /tmp/opencode/spike_integration )
+  out_root=$( cd "$ROOT" && "$TMP_ROOT/redspine-integration-bin" )
   printf '%s\n' "$out_root"
   printf '%s\n' "$out_root" | grep -q '^INTEGRATION_OK '
-  out_pkg=$( cd "$SPIKES/integration" && /tmp/opencode/spike_integration )
+  out_pkg=$( cd "$SPIKES/integration" && "$TMP_ROOT/redspine-integration-bin" )
   if [ "$out_root" != "$out_pkg" ]; then
     echo "integration output differs between repo root and package cwd"
     return 1
@@ -299,8 +303,8 @@ if [ -x "$ANDROID_BT/apksigner" ] && [ -x "$ANDROID_BT/zipalign" ] && [ -x "$AND
 else
   record SKIP "S4 APK apksigner/zipalign/aapt2 verify" "SDK build-tools tools not found at $ANDROID_BT"
 fi
-if [ -x "/tmp/opencode/android-sdk/platform-tools/adb" ]; then
-  ADB_DEVICES=$(/tmp/opencode/android-sdk/platform-tools/adb devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}' || true)
+if [ -x "$ANDROID_SDK_ROOT_DIR/platform-tools/adb" ]; then
+  ADB_DEVICES=$("$ANDROID_SDK_ROOT_DIR/platform-tools/adb" devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}' || true)
 else
   ADB_DEVICES=""
 fi
@@ -327,7 +331,7 @@ run_shell "integration binary end-to-end run" 1 check_integration_binary
 
 # ---------- summary table ----------
 echo
-echo "================ SANGUINE M1 RUN-ALL SUMMARY ================"
+echo "================ REDSPINE M1 RUN-ALL SUMMARY ================"
 printf '%-6s | %-46s | %s\n' "STATUS" "CHECK" "DETAIL"
 printf '%-6s-+-%-46s-+-%s\n' "------" "----------------------------------------------" "------------------------------------------------------------"
 for row in "${ROWS[@]}"; do

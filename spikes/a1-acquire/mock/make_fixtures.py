@@ -15,7 +15,7 @@ results = (
 with open(os.path.join(FIX, "result_list.txt"), "w", encoding="utf-8", newline="\n") as f:
     f.write(results)
 
-epub = (b"SANGUINE MOCK EPUB CONTENT\n"
+epub = (b"REDSPINE MOCK EPUB CONTENT\n"
         b"This is a deterministic fixture for the A1 acquisition spike.\n")
 zpath = os.path.join(FIX, "book.zip")
 with open(zpath, "wb") as raw:

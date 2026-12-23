@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local HTTPS mock server for Sanguine egress TLS tests.
+"""Local HTTPS mock server for Redspine egress TLS tests.
 
 Usage: mock_tls_server.py --cert CERT --key KEY [--http] [--port N]
 Binds 127.0.0.1 (port 0 = ephemeral), prints "LISTENING <port>" and serves
@@ -16,7 +16,7 @@ import time
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "SanguineMock/1.0"
+    server_version = "RedspineMock/1.0"
 
     def log_message(self, fmt, *args):
         pass
@@ -35,7 +35,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/ok":
-            self._send(200, b'{"ok":true,"service":"sanguine"}')
+            self._send(200, b'{"ok":true,"service":"redspine"}')
         elif self.path == "/notfound":
             self._send(404, b'{"code":"not_found"}')
         elif self.path == "/empty":

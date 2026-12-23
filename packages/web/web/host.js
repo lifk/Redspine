@@ -72,8 +72,8 @@ const hostStyleState = new WeakMap()
 // to duplicate mirror positioning/hiding rules; both later host @layers and unlayered CSS win.
 export function ensureHostStyle() {
   if (typeof document === 'undefined' || !document.head) return () => {}
-  // Sanguine admin pre-serves these rules in admin.css so CSP style-src 'self' needs no inline style.
-  if (document.getElementById('sanguine-admin-css')) return () => {}
+  // Redspine admin pre-serves these rules in admin.css so CSP style-src 'self' needs no inline style.
+  if (document.getElementById('redspine-admin-css')) return () => {}
   const doc = document
   const head = doc.head
   let state = hostStyleState.get(doc)

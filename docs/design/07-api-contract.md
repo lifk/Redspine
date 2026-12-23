@@ -14,16 +14,16 @@
 | Format | JSON (`application/json; charset=utf-8`) except binary uploads/downloads. Field names `snake_case`. Unknown response fields must be ignored by clients; unknown request fields are rejected with `422`. |
 | IDs | UUIDv7 strings. Server-generated unless stated (annotations, scan IDs and operation IDs are client-generated). |
 | Timestamps | UTC RFC 3339 with milliseconds (`2026-12-22T09:30:00.000Z`). Partial **dates** are strings `YYYY`, `YYYY-MM` or `YYYY-MM-DD`. |
-| Auth | Android: `Authorization: Bearer <device-token>` (256-bit random, shown once, hash stored server-side). Blood Web admin: HttpOnly `sanguine_admin` session cookie + in-memory CSRF token (`X-CSRF-Token` on unsafe methods). Unauthenticated: `/healthz`, `/auth/login`, `/auth/pair`, `/auth/web-login`, `/setup` (only while uninitialized), and static `/admin` assets. No device token is ever accepted from browser storage. |
+| Auth | Android: `Authorization: Bearer <device-token>` (256-bit random, shown once, hash stored server-side). Blood Web admin: HttpOnly `redspine_admin` session cookie + in-memory CSRF token (`X-CSRF-Token` on unsafe methods). Unauthenticated: `/healthz`, `/auth/login`, `/auth/pair`, `/auth/web-login`, `/setup` (only while uninitialized), and static `/admin` assets. No device token is ever accepted from browser storage. |
 | Transport | HTTPS recommended via reverse proxy. Plain HTTP is allowed only with explicit `allow_insecure_http` server config; pairing payload marks it. No HSTS/CORS assumptions. |
 | Compression | Server compresses JSON and text with gzip or br when `Accept-Encoding` allows. Sync pull responses over 16 KiB must be compressed. |
 | Concurrency | Catalog REST edits use `If-Match: "<revision>"` (or `base_revision` in the body for scan convenience). Mismatch → `409 conflict` with current representation. Missing header on an update → `428 precondition_required`. Personal reading data is **not** edited with If-Match: all its writes go through `/sync/ops` and merge by the rules in doc 04. |
 | Idempotency | Every POST that creates something accepts `Idempotency-Key: <uuid>`; replay with the same key and same body returns the original response. Scan resolution is additionally idempotent per `scan_id`; sync operations per `op_id`. |
 | Pagination | List endpoints take `limit` (default 50, max 200) and an opaque `cursor`; responses carry `next_cursor` (null at end). No numeric offset pagination. |
-| Errors | RFC 9457 `application/problem+json`: `{ "type": "https://sanguine.dev/problems/validation", "title": "...", "status": 422, "code": "validation_failed", "detail": "...", "fields": {"isbn": "invalid check digit"} }`. `code` is the stable machine-readable part. |
+| Errors | RFC 9457 `application/problem+json`: `{ "type": "https://redspine.dev/problems/validation", "title": "...", "status": 422, "code": "validation_failed", "detail": "...", "fields": {"isbn": "invalid check digit"} }`. `code` is the stable machine-readable part. |
 | Rate limits | `429` with `Retry-After`; login/pair endpoints are strictly limited per IP and username. |
 | Size limits | JSON request bodies ≤ 1 MiB except sync push (≤ 4 MiB) and batch operations (≤ 2 MiB). Uploads declared by client and capped by server config (default 2 GiB). |
-| Version negotiation | Response header `X-Sanguine-Api: v1`. A client below the server's `min_client_version` gets `426` with `code: client_upgrade_required`. |
+| Version negotiation | Response header `X-Redspine-Api: v1`. A client below the server's `min_client_version` gets `426` with `code: client_upgrade_required`. |
 | Time | Server clock is authoritative for `server_seq` and receive time; clients send HLC and wall-clock hints, never trust for auth. |
 
 ### Common error codes
@@ -77,7 +77,7 @@ The token is returned exactly once. Login failure is uniform (`invalid_credentia
 
 ### 2.3 Pairing code (owner already signed in on web/another device)
 
-1. `POST /api/v1/devices/pairing-codes` (owner) body `{ "ttl_seconds": 300 }` → `{ "code": "K7QM-4PXA", "expires_at": "...", "qr_payload": "sanguine://pair?url=https%3A%2F%2Flibrary.example&code=K7QM-4PXA&fp=sha256%3A..." }`. One active code per user by default; codes are single-use, 10-minute max TTL, hashed at rest.
+1. `POST /api/v1/devices/pairing-codes` (owner) body `{ "ttl_seconds": 300 }` → `{ "code": "K7QM-4PXA", "expires_at": "...", "qr_payload": "redspine://pair?url=https%3A%2F%2Flibrary.example&code=K7QM-4PXA&fp=sha256%3A..." }`. One active code per user by default; codes are single-use, 10-minute max TTL, hashed at rest.
 2. Android scans the QR or receives code+URL manually, then `POST /api/v1/auth/pair` with `{ "code": "K7QM-4PXA", "device": { ... } }` → same response shape as login. No password crosses the QR flow.
 3. `GET /api/v1/auth/me` → `{ "user": ..., "device": { "id", "name", "created_at", "last_seen_at" } }`.
 4. `POST /api/v1/auth/logout` revokes the calling device token (`204`).
@@ -90,7 +90,7 @@ Pairing QR carries the certificate fingerprint when TLS is used; the app shows i
 `POST /api/v1/auth/web-login`
 
 Request: `{ "username": "luis", "password": "..." }`  
-Response `200` with `Set-Cookie: sanguine_admin=<opaque>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200` and body `{ "user": { "id", "username", "role" }, "csrf_token": "...", "expires_at": "..." }`.
+Response `200` with `Set-Cookie: redspine_admin=<opaque>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200` and body `{ "user": { "id", "username", "role" }, "csrf_token": "...", "expires_at": "..." }`.
 
 - The session ID is a 256-bit random value stored hashed server-side; the cookie is HttpOnly (unreadable by wasm), Secure when served over HTTPS, SameSite=Strict. The CSRF token is returned in the body to the Blood Web app and kept only in wasm/app memory.
 - Every unsafe request (`POST`/`PATCH`/`PUT`/`DELETE`) authenticated by the cookie must include `X-CSRF-Token: <csrf_token>`; missing/mismatched token → `403 csrf_failed`. Requests with `Authorization: Bearer` are device requests and ignore cookies.

@@ -1,9 +1,9 @@
 # N1 — `pkg/http` + Blood auth slice behind a reverse proxy (Blood v0.0.19)
 
 **Date:** 2026-12-22  
-**Package:** `spike_http` (`/home/luis/Projects/sanguine/spikes/n1-http`)  
-**Compiler:** `/tmp/opencode/blood-bin/v0.0.19/blood`  
-**Runtime data / logs:** `/tmp/opencode/n1-http/`  
+**Package:** `spike_http` (`<repo>/spikes/n1-http`)  
+**Compiler:** `<blood-bin>/blood`  
+**Runtime data / logs:** `<tmp>/n1-http/`  
 **Verdict:** Feasible for M1/M2. A real `pkg/http` server on loopback with cookie sessions, hashed session IDs, CSRF, problem+json errors, bounded bodies, security headers and an Argon2id login works end to end and is fast. Production still needs the audited native KDF and TLS egress wired through `packages/ffi` (ADR-015).
 
 ---
@@ -28,7 +28,7 @@
 | Method & path | Auth | Behavior |
 |---|---|---|
 | `GET /healthz`, `GET /api/v1/healthz` | none | `200` JSON `{status:"ok",service,version}`; no body buffered (`BodyPlan.Discard`). |
-| `POST /api/v1/auth/login` | none | JSON `{username,password}` (unknown fields rejected). Verifies Argon2id. Sets `sanguine_admin` cookie (`HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`, `Secure` when configured) and returns `200` `{user,csrf_token,expires_at}`. Bad credentials: uniform `401 invalid_credentials`. |
+| `POST /api/v1/auth/login` | none | JSON `{username,password}` (unknown fields rejected). Verifies Argon2id. Sets `redspine_admin` cookie (`HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`, `Secure` when configured) and returns `200` `{user,csrf_token,expires_at}`. Bad credentials: uniform `401 invalid_credentials`. |
 | `POST /api/v1/auth/web-login` | none | Alias with the same web-session semantics (API contract name). |
 | `GET /api/v1/auth/me` | session cookie | `200` `{user,auth:"web_session",expires_at}`; `401 unauthenticated` when missing/invalid/expired/revoked. |
 | `GET /api/v1/works` | session cookie | `200` `{items:[WorkView...],next_cursor:null}`; `401` without session. |
@@ -38,7 +38,7 @@
 
 **Request caps:** `Config { max_body: 1 MiB, max_chunked_wire: 2 MiB, idle_ms: 15 s, read_progress_ms: 5 s, write_ms: 10 s, linger_ms: 1 s }`, `max_conns: 256`; per-route `BodyPlan.Buffer` caps: login/web-login 4 KiB, logout 1 KiB, works POST 32 KiB; GET/health use `BodyPlan.Discard`.
 
-**Security headers on exchange responses (`on_send`):** `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `X-Sanguine-Api: v1`.
+**Security headers on exchange responses (`on_send`):** `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, `X-Redspine-Api: v1`.
 
 **Session details:** 256-bit OS-random cookie token (64 hex chars), stored server-side only as SHA-256 hex; 128-bit OS-random CSRF token returned in login body, compared with `std.crypto.ct_eq`; 12 h TTL; new login creates a new session; logout revokes it server-side.
 
@@ -46,12 +46,12 @@
 
 ## 2. Commands and outputs
 
-All compiler invocations used `BLOOD_DB=/tmp/opencode/n1-http/blood-db`; no git commands were run.
+All compiler invocations used `BLOOD_DB=<tmp>/n1-http/blood-db`; no git commands were run.
 
 ```sh
-cd /home/luis/Projects/sanguine/spikes/n1-http
-export BLOOD_DB=/tmp/opencode/n1-http/blood-db
-B=/tmp/opencode/blood-bin/v0.0.19/blood
+cd <repo>/spikes/n1-http
+export BLOOD_DB=<tmp>/n1-http/blood-db
+B=<blood-bin>/blood
 
 $B pkg lock
 # pkg: 4 verified dependencies
@@ -62,8 +62,8 @@ $B check
 $B test
 # ok listed=0 picked=9 executed=7 passed=9 failed=0 skipped=0 refused=0 cached=2
 
-$B build --release spike_http.main -o /tmp/opencode/n1-http/spike_http_server
-# ok: built spike_http.main -> /tmp/opencode/n1-http/spike_http_server   (987,808 bytes)
+$B build --release spike_http.main -o <tmp>/n1-http/spike_http_server
+# ok: built spike_http.main -> <tmp>/n1-http/spike_http_server   (987,808 bytes)
 ```
 
 `blood lint` completes with no errors; it reports advice/warnings in spike code (`needless_clone`, `silent_catch` in fallible random/port/Argon wrappers, `unwired_export` for the two native KDF helpers) plus upstream `pkg/http`/`pkg/tls` advice.
@@ -71,11 +71,11 @@ $B build --release spike_http.main -o /tmp/opencode/n1-http/spike_http_server
 ### Run the server
 
 ```sh
-/tmp/opencode/n1-http/spike_http_server --port 18080
+<tmp>/n1-http/spike_http_server --port 18080
 # spike_http: listening on http://127.0.0.1:18080 (owner=luis, secure_cookie=false)
 
 # Behind HTTPS reverse proxy (sets Secure on the cookie):
-SPIKE_SECURE_COOKIE=1 /tmp/opencode/n1-http/spike_http_server --port 18080
+SPIKE_SECURE_COOKIE=1 <tmp>/n1-http/spike_http_server --port 18080
 ```
 
 Seeded owner for the spike: username `luis`, password `correct-horse-battery-staple`. (Spike fixture only; there is no setup endpoint yet.)
@@ -83,7 +83,7 @@ Seeded owner for the spike: username `luis`, password `correct-horse-battery-sta
 ### Live contract test
 
 ```sh
-python3 /home/luis/Projects/sanguine/spikes/n1-http/live_test.py 18080
+python3 <repo>/spikes/n1-http/live_test.py 18080
 ```
 
 ```text
@@ -131,10 +131,10 @@ Cache-Control: no-store
 Referrer-Policy: no-referrer
 X-Frame-Options: DENY
 Content-Security-Policy: default-src 'none'; frame-ancestors 'none'
-X-Sanguine-Api: v1
+X-Redspine-Api: v1
 Content-Length: 65
 
-{"status":"ok","service":"sanguine-spike-http","version":"0.1.0"}
+{"status":"ok","service":"redspine-spike-http","version":"0.1.0"}
 ```
 
 Login success (plain loopback):
@@ -142,7 +142,7 @@ Login success (plain loopback):
 ```http
 HTTP/1.1 200 OK
 Content-Type: application/json
-Set-Cookie: sanguine_admin=<64 hex>; Path=/; Max-Age=43200; SameSite=Strict; HttpOnly
+Set-Cookie: redspine_admin=<64 hex>; Path=/; Max-Age=43200; SameSite=Strict; HttpOnly
 ...
 {"user":{"id":"019b0000-0000-7000-8000-000000000001","username":"luis","role":"owner"},"csrf_token":"<32 hex>","expires_at":"2026-12-23T09:37:44.000Z"}
 ```
@@ -150,23 +150,23 @@ Set-Cookie: sanguine_admin=<64 hex>; Path=/; Max-Age=43200; SameSite=Strict; Htt
 Same login with `SPIKE_SECURE_COOKIE=1` (HTTPS-proxy mode, observed live on port 18082):
 
 ```http
-Set-Cookie: sanguine_admin=<64 hex>; Path=/; Max-Age=43200; SameSite=Strict; Secure; HttpOnly
+Set-Cookie: redspine_admin=<64 hex>; Path=/; Max-Age=43200; SameSite=Strict; Secure; HttpOnly
 ```
 
 Wrong password / missing session problem+json:
 
 ```json
-{"type":"https://sanguine.dev/problems/invalid_credentials","title":"Unauthorized","status":401,"code":"invalid_credentials","detail":"invalid username or password"}
+{"type":"https://redspine.dev/problems/invalid_credentials","title":"Unauthorized","status":401,"code":"invalid_credentials","detail":"invalid username or password"}
 ```
 
 ```json
-{"type":"https://sanguine.dev/problems/unauthenticated","title":"Unauthorized","status":401,"code":"unauthenticated","detail":"missing, invalid or expired session"}
+{"type":"https://redspine.dev/problems/unauthenticated","title":"Unauthorized","status":401,"code":"unauthenticated","detail":"missing, invalid or expired session"}
 ```
 
 CSRF failure (missing or wrong `X-CSRF-Token` on `POST /api/v1/works` or `/auth/web-logout`):
 
 ```json
-{"type":"https://sanguine.dev/problems/csrf_failed","title":"Forbidden","status":403,"code":"csrf_failed","detail":"missing or invalid X-CSRF-Token"}
+{"type":"https://redspine.dev/problems/csrf_failed","title":"Forbidden","status":403,"code":"csrf_failed","detail":"missing or invalid X-CSRF-Token"}
 ```
 
 Created work (`201`):
@@ -180,7 +180,7 @@ Created work (`201`):
 ## 3. Load test
 
 ```sh
-python3 /home/luis/Projects/sanguine/spikes/n1-http/load_test.py 18080 1000 1000 32
+python3 <repo>/spikes/n1-http/load_test.py 18080 1000 1000 32
 ```
 
 Final run (release binary, loopback, single-threaded server; mixed ops: `GET /healthz`, `GET /api/v1/auth/me`, `GET /api/v1/works`, `POST /api/v1/works` with valid CSRF — 25% each; Python stdlib client with keep-alive):
@@ -248,7 +248,7 @@ Caddy/nginx/haproxy are not installed, so no live proxy TLS test was run. `Caddy
 
 Next steps, in order:
 
-1. Extract `model.blood`/`api.blood` helpers into Sanguine's `server/http` middleware (cookie parser, session lookup, CSRF guard, problem+json helper, body limits, security headers, request ID) and add contract fixtures for all error codes; make parser-level 413/431 responses part of the contract or wrap them at the proxy.
+1. Extract `model.blood`/`api.blood` helpers into Redspine's `server/http` middleware (cookie parser, session lookup, CSRF guard, problem+json helper, body limits, security headers, request ID) and add contract fixtures for all error codes; make parser-level 413/431 responses part of the contract or wrap them at the proxy.
 2. Implement `packages/ffi` KDF wrapper with pinned libsodium (the host already has `libsodium.so.26`; the FFI call shape is proven), RFC 9106/PHC tests, parameter tuning, and constant-time token HMAC/SHA-256; switch auth behind a KDF seam so tests can use Blood Argon2 and production uses native FFI (ADR-015, G-KDF).
 3. Move owner/session/catalog state to `bsqlite`/`sql.sqlite` with hashed session rows, expiry sweeps, rotation and transactional writes; add setup endpoint and device-login/pairing semantics per doc 07 §2.1–2.4.
 4. Add the reverse-proxy integration test with a real Caddy/nginx in CI (TLS, HSTS, body cap, Secure cookie, CSRF flow through proxy) and add the native TLS egress layer for provider/IRC (G-TLS-EGRESS) using the available OpenSSL.

@@ -3,13 +3,13 @@
 # and record verification logs under artifacts/.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BLOOD_BIN="${BLOOD_BIN:-/tmp/opencode/blood-bin/v0.0.19/blood}"
-SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/tmp/opencode/android-sdk}}"
+if [ -z "${BLOOD_BIN:-}" ]; then
+  if command -v blood >/dev/null 2>&1; then BLOOD_BIN="$(command -v blood)"; else BLOOD_BIN="$HOME/.blood/bin/blood"; fi
+fi
+SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 if [ -z "${ANDROID_NDK_HOME:-}" ]; then
   NDK_DIR="$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1 || true)"
-  if [ -n "$NDK_DIR" ]; then export ANDROID_NDK_HOME="$NDK_DIR"; else export ANDROID_NDK_HOME="$SDK/ndk/29.0.14206865"; fi
-else
-  export ANDROID_NDK_HOME
+  if [ -n "$NDK_DIR" ]; then export ANDROID_NDK_HOME="$NDK_DIR"; fi
 fi
 export ANDROID_HOME="$SDK"
 export ANDROID_SDK_ROOT="$SDK"
@@ -52,7 +52,7 @@ echo "[4/6] debug keystore"
 if [ ! -f "$SDK/debug.keystore" ]; then
   keytool -genkeypair -keystore "$SDK/debug.keystore" -storepass android -keypass android \
     -alias spike -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=Sanguine Spike,O=Sanguine,C=US" >/dev/null 2>&1
+    -dname "CN=Redspine Spike,O=Redspine,C=US" >/dev/null 2>&1
 fi
 
 echo "[5/6] apksigner sign"
@@ -60,18 +60,18 @@ apksigner sign --ks "$SDK/debug.keystore" --ks-pass pass:android --key-pass pass
   --ks-key-alias spike --min-sdk-version 28 \
   --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
   --v4-signing-enabled false \
-  --out artifacts/sanguine-spike-debug.apk build/apk/aligned.apk
-rm -f artifacts/sanguine-spike-debug.apk.idsig
+  --out artifacts/redspine-spike-debug.apk build/apk/aligned.apk
+rm -f artifacts/redspine-spike-debug.apk.idsig
 
 echo "[6/6] verify + record"
-apksigner verify --verbose --print-certs artifacts/sanguine-spike-debug.apk > artifacts/apk-verify.txt
-aapt2 dump badging artifacts/sanguine-spike-debug.apk > artifacts/apk-badging.txt
+apksigner verify --verbose --print-certs artifacts/redspine-spike-debug.apk > artifacts/apk-verify.txt
+aapt2 dump badging artifacts/redspine-spike-debug.apk > artifacts/apk-badging.txt
 {
   echo "== files =="
-  unzip -l artifacts/sanguine-spike-debug.apk
+  unzip -l artifacts/redspine-spike-debug.apk
   echo
   echo "== zipalign -c -P 16 -v 4 =="
-  zipalign -c -P 16 -v 4 artifacts/sanguine-spike-debug.apk
+  zipalign -c -P 16 -v 4 artifacts/redspine-spike-debug.apk
   echo
   echo "== ELF exports =="
   "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only build/libspike_android.so
@@ -79,6 +79,6 @@ aapt2 dump badging artifacts/sanguine-spike-debug.apk > artifacts/apk-badging.tx
   echo "== ELF needed =="
   "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d build/libspike_android.so | grep -E 'NEEDED|SONAME'
 } > artifacts/apk-contents.txt
-( cd artifacts && sha256sum sanguine-spike-debug.apk > SHA256SUMS )
-ls -lh artifacts/sanguine-spike-debug.apk build/libspike_android.so
+( cd artifacts && sha256sum redspine-spike-debug.apk > SHA256SUMS )
+ls -lh artifacts/redspine-spike-debug.apk build/libspike_android.so
 cat artifacts/SHA256SUMS

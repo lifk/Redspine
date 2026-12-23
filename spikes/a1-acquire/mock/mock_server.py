@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback mock IRC server + DCC sender for the Sanguine A1 acquisition spike.
+"""Loopback mock IRC server + DCC sender for the Redspine A1 acquisition spike.
 
 Never touches a real network: binds 127.0.0.1:0 only. Speaks just enough IRC for the
 Blood client: NICK/USER/001, JOIN, 353/366 NAMES, PING, CTCP VERSION, one @search,
@@ -132,7 +132,7 @@ def main():
                 seen_nick = True
             if upper.startswith(b"USER "):
                 seen_user = True
-        send_line(conn, ":mock.irc 001 Sanguine :Welcome to mock\r\n")
+        send_line(conn, ":mock.irc 001 Redspine :Welcome to mock\r\n")
 
         joined = False
         while not joined:
@@ -142,10 +142,10 @@ def main():
             log(f"<- {readable_wire(raw)}")
             if raw.upper().startswith(b"JOIN "):
                 joined = True
-        send_line(conn, ":mock.irc 353 Sanguine = #ebooks :Sanguine @bookserver +helper regularuser %mod\r\n")
-        send_line(conn, ":mock.irc 366 Sanguine #ebooks :End of /NAMES list.\r\n")
+        send_line(conn, ":mock.irc 353 Redspine = #ebooks :Redspine @bookserver +helper regularuser %mod\r\n")
+        send_line(conn, ":mock.irc 366 Redspine #ebooks :End of /NAMES list.\r\n")
         send_line(conn, ":mock.irc PING :mock-ping-1\r\n")
-        send_line(conn, ":helper!h@mock PRIVMSG Sanguine :\x01VERSION\x01\r\n")
+        send_line(conn, ":helper!h@mock PRIVMSG Redspine :\x01VERSION\x01\r\n")
 
         seen_pong = False
         seen_version = False
@@ -168,7 +168,7 @@ def main():
                     seen_pong = True
                 continue
             if text.startswith("NOTICE"):
-                if "\x01VERSION Sanguine " in text and text.endswith("\x01"):
+                if "\x01VERSION Redspine " in text and text.endswith("\x01"):
                     seen_version = True
                     continue
                 failures.append(f"dishonest or malformed VERSION reply: {text!r}")
@@ -182,8 +182,8 @@ def main():
                 log(f"SEARCH_OK payload={payload}")
                 results_sender = DccSender(results, "results")
                 results_sender.start()
-                offer = (f':bookserver!srv@mock PRIVMSG Sanguine :\x01DCC SEND '
-                         f'"Sanguine_results_for_{slug}.txt" 2130706433 {results_sender.port} {len(results)}\x01\r\n')
+                offer = (f':bookserver!srv@mock PRIVMSG Redspine :\x01DCC SEND '
+                         f'"Redspine_results_for_{slug}.txt" 2130706433 {results_sender.port} {len(results)}\x01\r\n')
                 send_line(conn, offer)
                 continue
             if text.startswith("PRIVMSG #ebooks :!"):
@@ -195,7 +195,7 @@ def main():
                     log("ECHO_OK")
                     book_sender = DccSender(book_zip, "book")
                     book_sender.start()
-                    offer = (f':bookserver!srv@mock PRIVMSG Sanguine :\x01DCC SEND '
+                    offer = (f':bookserver!srv@mock PRIVMSG Redspine :\x01DCC SEND '
                              f'"Dune.epub" 2130706433 {book_sender.port} {len(book_zip)}\x01\r\n')
                     send_line(conn, offer)
                     sent_book_offer = True

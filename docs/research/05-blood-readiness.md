@@ -1,10 +1,10 @@
-# 05 — Blood readiness for Sanguine
+# 05 — Blood readiness for Redspine
 
 > **Post-decision note (2026-12-22):** the owner chose **Rust + Rune** for the reference implementation (server, web admin, Android app), superseding this note's "Go or Rust" phrasing. **Later on 2026-12-22 Blood v0.0.19 was publicly released**: the "no public compiler" status below is historical. See [07-blood-v0.0.19-release](07-blood-v0.0.19-release.md) for the live release assessment and updated gate status; the gates, risks and port plan below remain the baseline.
 
 **As of:** 2026-12-22 (UTC). **Tags:** `[P]` verified from primary source · `[C]` vendor/author claim, not independently verified · `[I]` inference/recommendation.
 
-**Bottom line:** Blood is real and is dogfooded inside Anomaly — the Crypt mail client was rebuilt in it and released 2026-12-20 — but it is **not yet a publicly usable language**: no compiler or stdlib source, no official release or tags, no public language reference, and no public package registry. Do not gate Sanguine on it. Build the server now in a conventional host against a clean HTTP/JSON + SQLite contract; treat Blood as an optional later port or sidecar behind explicit gates.
+**Bottom line:** Blood is real and is dogfooded inside Anomaly — the Crypt mail client was rebuilt in it and released 2026-12-20 — but it is **not yet a publicly usable language**: no compiler or stdlib source, no official release or tags, no public language reference, and no public package registry. Do not gate Redspine on it. Build the server now in a conventional host against a clean HTTP/JSON + SQLite contract; treat Blood as an optional later port or sidecar behind explicit gates.
 
 ## 1. Status board (2026-12-22)
 
@@ -30,7 +30,7 @@
 - **2026-12-20** — Crypt 0.2.0 "rebuilt in Blood" released; SDK tarball uploaded `[P]`.
 - **2026-12-21/22** — Psychoscript moves to Blood 0.0.18; Crypt 0.3.1 ships; `anomalyco/blood` still has no new push, no release, no docs `[P]`.
 
-## 2. Language and stdlib capabilities relevant to Sanguine
+## 2. Language and stdlib capabilities relevant to Redspine
 
 - **Public specification:** none. The whole public corpus is the landing page, five tool pages and changelog; there is no language reference `[P]`.
   - Marketing claims: native and WASM output, zero `unsafe`, refinement types that remove proven bounds checks, typed effects (`needs` / `fails`), no GC, value semantics, self-hosting compiler, and a typed definition-addressed store with "32 ms" one-file rechecks `[C]`.
@@ -59,9 +59,9 @@
   - Native backend is LLVM IR — Crypt builds on macOS arm64 and cross-emits IR linked for `x86_64-apple-darwin`, `aarch64/x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` `[P]`.
   - WASM is a site claim plus one internal comment; no public WASM demo or docs found `[P/C]`. No Android target is documented.
 
-## 3. Gap analysis for Sanguine server needs
+## 3. Gap analysis for Redspine server needs
 
-| Sanguine need | Blood evidence (2026-12-22) | Interim workaround |
+| Redspine need | Blood evidence (2026-12-22) | Interim workaround |
 |---|---|---|
 | TCP/HTTP server | Crypt's embedded HTTP/WebSocket server (`libs/depot`, ~3,000 lines) runs on `std.sys.Net`/`Poll` plus internal `pkg/http`; loopback-only product, no public HTTP docs `[P]` | Host HTTP server; Blood only after a public HTTP package |
 | TLS | Crypt links OpenSSL (`-lssl -lcrypto`) and uses native C/ObjC mail TLS/STARTTLS (`MailWire`); `pkg/tls`/`tlsio` come from SDK; no public TLS API or audit `[P]` | Host `crypto/tls` or rustls, or reverse proxy; never hand-roll TLS |
@@ -86,7 +86,7 @@
 **Staged plan**
 
 - **Stage 0 — now.**
-  - Build the Sanguine server in the interim host; keep the Android reader in Kotlin. Freeze the JSON API + SQLite schema as the contract and put contract tests around it.
+  - Build the Redspine server in the interim host; keep the Android reader in Kotlin. Freeze the JSON API + SQLite schema as the contract and put contract tests around it.
   - No Blood in the runtime path. Optional: try the official CLI tools as developer tools, not as architecture.
 - **Stage 1 — after G1 + G2 (timeboxed spike, ≤ 2 engineer-weeks).**
   - In a branch, port one pure offline helper to Blood: e.g. ISBN-10/13 validation and normalisation, CSV/JSON catalogue import/export, or static OPDS catalogue export.

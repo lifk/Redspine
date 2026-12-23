@@ -9,7 +9,7 @@
 ## 1. Scope
 
 In scope: Android reader engines we could build on or study (Readium Kotlin, Foliate-js, platform PDF, full OSS app codebases); open-source Android readers as UX/implementation references (Anx Reader, Book's Story, Librera, KOReader, Readest, Readium Test App); commercial UX benchmarks (ReadEra, Moon+ Reader, Kindle for Android, Google Play Books, PocketBook Reader); Android platform constraints for PDF, file access and large libraries.
-Out of scope: iOS/desktop clients, DRM/LCP storefronts, acquisition, AI features, and a Sanguine architecture (see other research notes).
+Out of scope: iOS/desktop clients, DRM/LCP storefronts, acquisition, AI features, and a Redspine architecture (see other research notes).
 
 ## 2. Reader engine options
 

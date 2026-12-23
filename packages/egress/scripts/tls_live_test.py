@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Live TLS egress verification for packages/egress.
 
-Starts local mock HTTPS/HTTP servers with the committed test-only fixtures, runs the
-compiled Blood egress CLI against them and against public endpoints (system trust store),
+Starts local mock HTTPS/HTTP servers with generated test-only fixtures (regenerated with
+scripts/gen_fixtures.sh if absent; private keys are never committed), runs the compiled Blood
+egress CLI against them and (unless TLS_LOCAL_ONLY=1) public endpoints,
 and asserts certificate/hostname/expiry/limit/timeout/no-plaintext behaviour.
 """
 import os
 import socket
 import subprocess
+import tempfile
 import sys
 import time
 from pathlib import Path
@@ -15,7 +17,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PKG = HERE.parent
 FIX = PKG / "fixtures" / "tls"
-BIN = os.environ.get("EGRESS_BIN", "/tmp/opencode/sanguine-egress")
+TMP = os.environ.get("TMPDIR", tempfile.gettempdir())
+BIN = os.environ.get("EGRESS_BIN", os.path.join(TMP, "redspine-egress"))
+LOCAL_ONLY = os.environ.get("TLS_LOCAL_ONLY") == "1"
 PY = sys.executable
 
 passed = 0
@@ -155,6 +159,9 @@ def cleanup(procs):
             p.kill()
 
 
+if not (FIX / "ca.crt").exists():
+    subprocess.run(["bash", str(HERE / "gen_fixtures.sh")], check=True, stdout=subprocess.DEVNULL)
+
 procs = []
 try:
     valid, p_valid = start_server(FIX / "server.crt", FIX / "server.key")
@@ -171,9 +178,9 @@ try:
 
     out("== local mock HTTPS with test CA ==")
     expect("valid-ca-127.0.0.1", ["https", "GET", "127.0.0.1", str(p_valid), "/ok", ca, "5000", "1048576"],
-           checks=lambda rc, kv, h, b, raw: kv.get("status") == "200" and b == '{"ok":true,"service":"sanguine"}' and "TLSv1." in kv.get("peer", ""))
+           checks=lambda rc, kv, h, b, raw: kv.get("status") == "200" and b == '{"ok":true,"service":"redspine"}' and "TLSv1." in kv.get("peer", ""))
     expect("valid-ca-localhost-sni", ["https", "GET", "localhost", str(p_valid), "/ok", ca, "5000", "1048576"],
-           checks=lambda rc, kv, h, b, raw: kv.get("status") == "200" and b == '{"ok":true,"service":"sanguine"}')
+           checks=lambda rc, kv, h, b, raw: kv.get("status") == "200" and b == '{"ok":true,"service":"redspine"}')
     expect("post-json-echo", ["https", "POST", "localhost", str(p_valid), "/echo", ca, "5000", "1048576", '{"x":1}'],
            checks=lambda rc, kv, h, b, raw: kv.get("status") == "200" and "POST" in b and "len\\\\\": 7" in b.replace('"', '\\"').replace('\\\\', '\\') or (kv.get("status") == "200" and 'len": 7' in b))
     expect("chunked-response", ["https", "GET", "localhost", str(p_valid), "/chunked", ca, "5000", "1048576"],
@@ -195,7 +202,7 @@ try:
     expect("slow-timeout", ["https", "GET", "localhost", str(p_valid), "/slow", ca, "800", "1048576"], code=2,
            checks=lambda rc, kv, h, b, raw: err_is("Timeout")(rc, kv, h, b, raw) or err_is("Io")(rc, kv, h, b, raw))
     expect("raw-tls-stream", ["stream", "localhost", str(p_valid), ca, "5000", "GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"],
-           checks=lambda rc, kv, h, b, raw: "HTTP/1.1 200 OK" in b and "sanguine" in b)
+           checks=lambda rc, kv, h, b, raw: "HTTP/1.1 200 OK" in b and "redspine" in b)
 
     out("== certificate and hostname verification failures ==")
     expect("untrusted-local-ca-with-system-roots", ["https", "GET", "localhost", str(p_valid), "/ok", "-", "5000", "1048576"], code=2,
@@ -215,14 +222,15 @@ try:
     expect("dns-failure", ["https", "GET", "nonexistent.invalid", "443", "/", "-", "3000", "1048576"], code=2,
            checks=err_is("Resolve"))
 
-    out("== public HTTPS with system trust store ==")
-    expect_public_success("public-example-com", ["https", "GET", "example.com", "443", "/", "-", "10000", "1048576"])
-    expect_public_success("public-github-api", ["https", "GET", "api.github.com", "443", "/zen", "-", "10000", "1048576"])
-    # badssl.com occasionally resets a handshake under request bursts; treat transport resets as
-    # SKIP (deterministic local mock checks above still gate this run) and fail only on wrong results.
-    expect_public_failure("public-wrong-host", ["https", "GET", "wrong.host.badssl.com", "443", "/", "-", "10000", "1048576"], "Hostname")
-    expect_public_failure("public-expired", ["https", "GET", "expired.badssl.com", "443", "/", "-", "10000", "1048576"], "Certificate")
-    expect_public_failure("public-self-signed", ["https", "GET", "self-signed.badssl.com", "443", "/", "-", "10000", "1048576"], "Certificate")
+    if not LOCAL_ONLY:
+        out("== public HTTPS with system trust store ==")
+        expect_public_success("public-example-com", ["https", "GET", "example.com", "443", "/", "-", "10000", "1048576"])
+        expect_public_success("public-github-api", ["https", "GET", "api.github.com", "443", "/zen", "-", "10000", "1048576"])
+        # badssl.com occasionally resets a handshake under request bursts; treat transport resets as
+        # SKIP (deterministic local mock checks above still gate this run) and fail only on wrong results.
+        expect_public_failure("public-wrong-host", ["https", "GET", "wrong.host.badssl.com", "443", "/", "-", "10000", "1048576"], "Hostname")
+        expect_public_failure("public-expired", ["https", "GET", "expired.badssl.com", "443", "/", "-", "10000", "1048576"], "Certificate")
+        expect_public_failure("public-self-signed", ["https", "GET", "self-signed.badssl.com", "443", "/", "-", "10000", "1048576"], "Certificate")
 finally:
     cleanup(procs)
 

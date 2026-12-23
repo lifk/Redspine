@@ -74,7 +74,7 @@ class Marionette:
 
 def main():
     os.makedirs(EVIDENCE, exist_ok=True)
-    profile = "/tmp/opencode/s5-ff-profile-smoke"
+    profile = os.path.join(tempfile.gettempdir(), "redspine-s5-ff-profile-smoke")
     shutil.rmtree(profile, ignore_errors=True)
     os.makedirs(profile, exist_ok=True)
     http = subprocess.Popen([sys.executable, "-m", "http.server", str(PORT), "--bind", "127.0.0.1"], cwd=WEB, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -91,7 +91,7 @@ def main():
         assert st["labelsBytes"] > 5000, st
         m.shot(os.path.join(EVIDENCE, "web-login.png"))
         m.type_into("input[aria-label='Username']", "admin")
-        m.type_into("input[aria-label='Password']", "sanguine")
+        m.type_into("input[aria-label='Password']", "redspine")
         time.sleep(0.3)
         r = m.rect("button[aria-label='Sign in']")
         m.pointer_click(r["x"], r["y"])

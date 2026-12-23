@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Live HTTP contract test for the Sanguine M2 server core.
+"""Live HTTP contract test for the Redspine M2 server core.
 
 Starts the server binary on a real loopback port with a temporary file-backed database,
 exercises setup/auth/CSRF/catalog/FTS5 search/pairing/Bearer/auth-devices/logout/static
 admin fallback, then restarts the process on the same DB to prove persistence.
 
 Usage:
-  python3 live_test.py [--binary /tmp/opencode/sanguine-server] [--port 18082]
+  python3 live_test.py [--binary /tmp/redspine-server] [--port 18082]
   python3 live_test.py --base-url http://127.0.0.1:18082   # existing server, no restart tests
 """
 import argparse
@@ -106,12 +106,12 @@ def wait_ready(client, timeout=10.0):
 
 def start_server(binary, port, db_path, web_dir, secure_cookie=False):
     env = os.environ.copy()
-    env["SANGUINE_DB"] = db_path
-    env["SANGUINE_WEB_DIR"] = web_dir
+    env["REDSPINE_DB"] = db_path
+    env["REDSPINE_WEB_DIR"] = web_dir
     if secure_cookie:
-        env["SANGUINE_SECURE_COOKIE"] = "1"
+        env["REDSPINE_SECURE_COOKIE"] = "1"
     else:
-        env.pop("SANGUINE_SECURE_COOKIE", None)
+        env.pop("REDSPINE_SECURE_COOKIE", None)
     proc = subprocess.Popen(
         [binary, "--port", str(port)],
         env=env,
@@ -144,7 +144,7 @@ def run_flow(client, state, start_owned, restart=None):
     # --- health + security headers ---
     st, h, raw = client.get("/healthz")
     obj = jbody(raw)
-    check("healthz 200 json", st == 200 and obj == {"status": "ok", "service": "sanguine", "version": "0.2.0"}, f"{st} {raw!r}")
+    check("healthz 200 json", st == 200 and obj == {"status": "ok", "service": "redspine", "version": "0.2.0"}, f"{st} {raw!r}")
     check("healthz security headers", header(h, "x-content-type-options") == "nosniff"
           and header(h, "x-frame-options") == "DENY"
           and header(h, "referrer-policy") == "no-referrer"
@@ -152,7 +152,7 @@ def run_flow(client, state, start_owned, restart=None):
           and header(h, "content-security-policy") == "default-src 'none'; frame-ancestors 'none'",
           str({k: h.get(k) for k in ("x-content-type-options", "cache-control", "content-security-policy")}))
     st2, _, raw2 = client.get("/api/v1/healthz")
-    check("api healthz 200", st2 == 200 and jbody(raw2) == {"status": "ok", "service": "sanguine", "version": "0.2.0"}, f"{st2} {raw2!r}")
+    check("api healthz 200", st2 == 200 and jbody(raw2) == {"status": "ok", "service": "redspine", "version": "0.2.0"}, f"{st2} {raw2!r}")
 
     # --- setup status / setup ---
     st, h, raw = client.get("/api/v1/setup/status")
@@ -203,7 +203,7 @@ def run_flow(client, state, start_owned, restart=None):
           and obj.get("user", {}).get("role") == "owner"
           and len(obj.get("csrf_token", "")) == 32
           and obj.get("expires_at", "").endswith("Z"), f"{st} {raw!r}")
-    check("login Set-Cookie flags", "sanguine_admin=" in set_cookie and "HttpOnly" in set_cookie
+    check("login Set-Cookie flags", "redspine_admin=" in set_cookie and "HttpOnly" in set_cookie
           and "SameSite=Strict" in set_cookie and "Path=/" in set_cookie
           and "Max-Age=43200" in set_cookie and "Secure" not in set_cookie, set_cookie)
     cookie = set_cookie.split(";", 1)[0]
@@ -220,7 +220,7 @@ def run_flow(client, state, start_owned, restart=None):
     # --- me / auth ---
     st, h, raw = client.get("/api/v1/auth/me")
     check("me without cookie 401", st == 401 and problem_code(raw) == "unauthenticated", f"{st} {raw!r}")
-    st, h, raw = client.get("/api/v1/auth/me", {"Cookie": "sanguine_admin=" + "a" * 64})
+    st, h, raw = client.get("/api/v1/auth/me", {"Cookie": "redspine_admin=" + "a" * 64})
     check("me forged cookie 401", st == 401 and problem_code(raw) == "unauthenticated", f"{st}")
     st, h, raw = client.get("/api/v1/auth/me", {"Cookie": cookie})
     obj = jbody(raw)
@@ -313,7 +313,7 @@ def run_flow(client, state, start_owned, restart=None):
     code = obj.get("code", "") if isinstance(obj, dict) else ""
     check("pairing code created", st == 200 and len(code) == 8 and all(c in "ABCDEFGHJKLMNPQRSTUVWXYZ23456789" for c in code)
           and obj.get("expires_at", "").endswith("Z")
-          and obj.get("qr_payload") == "sanguine://pair?url=http%3A%2F%2F127.0.0.1%3A" + str(client.port) + "&code=" + code,
+          and obj.get("qr_payload") == "redspine://pair?url=http%3A%2F%2F127.0.0.1%3A" + str(client.port) + "&code=" + code,
           f"{st} {raw!r}")
     state["pair_code_old"] = code
 
@@ -429,7 +429,7 @@ def run_flow(client, state, start_owned, restart=None):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--binary", default=os.environ.get("SANGUINE_BIN", "/tmp/opencode/sanguine-server"))
+    ap.add_argument("--binary", default=os.environ.get("REDSPINE_BIN", os.path.join(tempfile.gettempdir(), "redspine-server")))
     ap.add_argument("--port", type=int, default=18082)
     ap.add_argument("--base-url", default="")
     args = ap.parse_args()
@@ -445,10 +445,10 @@ def main():
         run_flow(client, {}, False, None)
     else:
         if not os.path.exists(args.binary):
-            print(f"missing binary {args.binary}; build with: blood build --release sanguine_server.main -o {args.binary}")
+            print(f"missing binary {args.binary}; build with: blood build --release redspine_server.main -o {args.binary}")
             return 2
-        root = tempfile.mkdtemp(prefix="sanguine-live-", dir="/tmp/opencode")
-        db_path = os.path.join(root, "data", "sanguine.db")
+        root = tempfile.mkdtemp(prefix="redspine-live-")
+        db_path = os.path.join(root, "data", "redspine.db")
         web_dir = os.path.join(root, "missing-web")
         proc = None
         try:

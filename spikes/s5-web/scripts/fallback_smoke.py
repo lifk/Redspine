@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """HTTP smoke test for the Blood pkg/http server-rendered fallback admin.
 Run from spikes/s5-web: python3 scripts/fallback_smoke.py
-Requires only python3 stdlib; launches fallback/sanguine-admin-fallback on a loopback port."""
+Requires only python3 stdlib; launches fallback/redspine-admin-fallback on a loopback port."""
 import http.client, os, re, signal, subprocess, sys, time, urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.path.join(ROOT, "fallback", "sanguine-admin-fallback")
+BIN = os.path.join(ROOT, "fallback", "redspine-admin-fallback")
 PORT = 8791
 
 def main():
@@ -29,13 +29,13 @@ def main():
         assert "HttpOnly" in sc and "SameSite=Strict" in sc and "Path=/admin" in sc
         cookie = sc.split(";")[0]
         csrf = re.search(r'name="_csrf" value="([^"]+)"', body).group(1)
-        form = urllib.parse.urlencode({"_csrf": "bad", "user": "admin", "pass": "sanguine"})
+        form = urllib.parse.urlencode({"_csrf": "bad", "user": "admin", "pass": "redspine"})
         st, h, body = req("POST", "/admin/login", form, {"Cookie": cookie})
         print("POST login bad CSRF ->", st); assert st == 403
         form = urllib.parse.urlencode({"_csrf": csrf, "user": "admin", "pass": "wrong"})
         st, h, body = req("POST", "/admin/login", form, {"Cookie": cookie})
         print("POST login wrong password ->", st); assert st == 401 and "Invalid username or password" in body
-        form = urllib.parse.urlencode({"_csrf": csrf, "user": "admin", "pass": "sanguine"})
+        form = urllib.parse.urlencode({"_csrf": csrf, "user": "admin", "pass": "redspine"})
         st, h, body = req("POST", "/admin/login", form, {"Cookie": cookie, "X-Forwarded-Proto": "https"})
         print("POST login ok (https) ->", st, "| Set-Cookie:", h.get("Set-Cookie"))
         assert st == 303 and h.get("Location") == "/admin/catalog"
