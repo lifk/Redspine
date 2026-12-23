@@ -33,6 +33,9 @@ if [ -x "$ROOT/redspine-server" ] && [ -f "$ROOT/web/index.html" ]; then
   WEB_DIR="$ROOT/web"
   EPUB_FIXTURE="$ROOT/fixtures/mini.epub"
   PDF_FIXTURE="$ROOT/fixtures/simple_2page.pdf"
+  if [ -d "$ROOT/lib" ]; then
+    export LD_LIBRARY_PATH="$ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
 else
   SERVER_BIN="${REDSPINE_PREVIEW_SERVER_BIN:-$ROOT/build/preview/redspine-server}"
   WEB_DIR="${REDSPINE_WEB_DIR:-$ROOT/packages/web/web}"
@@ -61,6 +64,39 @@ fi
 [ -f "$EPUB_FIXTURE" ] || { echo "EPUB fixture missing: $EPUB_FIXTURE" >&2; exit 1; }
 [ -f "$PDF_FIXTURE" ] || { echo "PDF fixture missing: $PDF_FIXTURE" >&2; exit 1; }
 
+port_busy() {
+  python3 - "$1" <<'PY'
+import socket, sys
+s = socket.socket()
+s.settimeout(0.3)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+    sys.exit(0)
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+if port_busy "$PORT"; then
+  if [ -z "${REDSPINE_PREVIEW_PORT:-}" ]; then
+    NEW_PORT="$(python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+)"
+    echo "Port $PORT is already in use; using free port $NEW_PORT instead (set REDSPINE_PREVIEW_PORT to choose a port)." >&2
+    PORT="$NEW_PORT"
+  else
+    echo "Port $PORT is already in use. Stop the other process or choose another REDSPINE_PREVIEW_PORT." >&2
+    exit 1
+  fi
+fi
+
 if [ "$RESET" = "1" ]; then rm -rf "$STATE_DIR"; fi
 mkdir -p "$DATA_DIR"
 FRESH=0
@@ -78,12 +114,12 @@ trap cleanup EXIT INT TERM
 
 READY=0
 for _ in $(seq 1 100); do
-  if curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then READY=1; break; fi
   if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     echo "Preview server exited during startup; log:" >&2
     tail -30 "$LOG_FILE" >&2 || true
     exit 1
   fi
+  if curl -fsS "http://127.0.0.1:$PORT/api/v1/healthz" 2>/dev/null | grep -q '"service":"redspine"'; then READY=1; break; fi
   sleep 0.1
 done
 if [ "$READY" != "1" ]; then

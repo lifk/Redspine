@@ -26,7 +26,7 @@ Prebuilt Linux and Android artifacts are published on the **[Releases page](http
 
 The **`edge`** release is updated from `main` on every push; tagged releases (`v*`) are snapshots. Each asset also appears under the run's Actions artifacts.
 
-**Requirements for the Linux bundles:** Linux x86-64 with glibc, `libsodium`, and OpenSSL (`libssl`/`libcrypto`). Python 3 is only needed for the backup helper. No compiler, Blood toolchain, Node or Docker is required.
+**Requirements for the Linux bundles:** Linux x86-64 with glibc 2.39+ (Ubuntu 24.04 or newer) and Python 3 (only for the backup helper). Runtime libraries (libsodium, OpenSSL and their non-glibc dependencies) are bundled in `lib/`. No compiler, Blood toolchain, Node or Docker is required.
 
 ### Try the seeded preview bundle
 

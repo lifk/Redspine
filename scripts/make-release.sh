@@ -20,6 +20,14 @@ SERVER_STAGE="$WORK/redspine-server"
 mkdir -p "$SERVER_STAGE/web" "$SERVER_STAGE/scripts"
 echo "Building redspine-server (release)…" >&2
 ( cd "$ROOT" && "$BLOOD" build --release redspine_server.main -o "$SERVER_STAGE/redspine-server" ) >&2
+mkdir -p "$SERVER_STAGE/lib"
+ldd "$SERVER_STAGE/redspine-server" 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i ~ /^\//) print $i}' | while read -r lib; do
+  base="$(basename "$lib")"
+  case "$base" in
+    libc.so*|libm.so*|ld-linux*|libpthread.so*|libdl.so*|librt.so*|linux-vdso*) continue ;;
+  esac
+  cp -L "$lib" "$SERVER_STAGE/lib/$base"
+done
 cp -a "$ROOT/packages/web/web/." "$SERVER_STAGE/web/"
 cp "$ROOT/scripts/backup.py" "$SERVER_STAGE/scripts/"
 cat > "$SERVER_STAGE/scripts/run-server.sh" <<'EOF'
@@ -32,6 +40,9 @@ PORT="${REDSPINE_PORT:-8080}"
 export REDSPINE_DB="${REDSPINE_DB:-$HERE/data/redspine.db}"
 export REDSPINE_BLOB_DIR="${REDSPINE_BLOB_DIR:-$HERE/data/blobs}"
 export REDSPINE_WEB_DIR="${REDSPINE_WEB_DIR:-$HERE/web}"
+if [ -d "$HERE/lib" ]; then
+  export LD_LIBRARY_PATH="$HERE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
 mkdir -p "$(dirname "$REDSPINE_DB")" "$REDSPINE_BLOB_DIR"
 exec "$HERE/redspine-server" --port "$PORT"
 EOF
@@ -42,8 +53,9 @@ Redspine server (Linux x86-64)
 This bundle contains the real Redspine self-hosted library server, the Web admin assets,
 a launcher and the backup/restore helper. No Blood toolchain is needed to run it.
 
-Requirements: Linux x86-64 with glibc, libsodium (runtime), OpenSSL/libssl (runtime);
-Python 3 is only needed for the backup helper.
+Requirements: Linux x86-64 with glibc 2.39+ (Ubuntu 24.04 or newer) and Python 3
+(only for the backup helper). Runtime libraries (libsodium, OpenSSL and their non-glibc
+dependencies) are bundled in lib/ and loaded by scripts/run-server.sh.
 
 Quick start:
   tar xzf redspine-server-linux-x86_64.tar.gz

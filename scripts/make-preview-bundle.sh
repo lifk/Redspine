@@ -17,6 +17,14 @@ rm -rf "$OUT"
 mkdir -p "$OUT/web" "$OUT/scripts" "$OUT/fixtures"
 echo "Building redspine-server…" >&2
 ( cd "$ROOT" && "$BLOOD" build --release redspine_server.main -o "$OUT/redspine-server" ) >&2
+mkdir -p "$OUT/lib"
+ldd "$OUT/redspine-server" 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i ~ /^\//) print $i}' | while read -r lib; do
+  base="$(basename "$lib")"
+  case "$base" in
+    libc.so*|libm.so*|ld-linux*|libpthread.so*|libdl.so*|librt.so*|linux-vdso*) continue ;;
+  esac
+  cp -L "$lib" "$OUT/lib/$base"
+done
 cp -a "$ROOT/packages/web/web/." "$OUT/web/"
 cp "$ROOT/spikes/s1-s2-reader/fixtures/mini.epub" "$OUT/fixtures/mini.epub"
 cp "$ROOT/spikes/s3-pdf/fixtures/simple_2page.pdf" "$OUT/fixtures/simple_2page.pdf"
@@ -28,10 +36,11 @@ Redspine preview bundle
 This bundle runs the real Blood Redspine server with the real Web admin, seeded with
 demo books (EPUB + PDF) so you can give feedback quickly.
 
-Requirements: Linux x86-64, python3, curl, libsodium (runtime library used by the server).
+Requirements: Linux x86-64 with glibc 2.39+ (Ubuntu 24.04 or newer), python3 and curl.
+Runtime libraries (libsodium, OpenSSL and their non-glibc dependencies) are bundled in lib/.
 
 Quick start:
-  tar xzf redspine-preview.tar.gz
+  tar xzf redspine-preview-linux-x86_64.tar.gz
   cd redspine-preview
   ./scripts/preview.sh
 
