@@ -162,10 +162,28 @@ A backup contains `redspine.db`, `blobs/`, and a `manifest.json` with SHA-256 ch
 
 ---
 
+## Import from Calibre
+
+`scripts/calibre_import.py` migrates an existing Calibre library through the public Redspine API without writing to the Calibre folder (Python 3 standard library only):
+
+```bash
+python3 scripts/calibre_import.py \
+  --library "/path/to/Calibre Library" \
+  --base-url http://127.0.0.1:8080 \
+  --username owner --password 'your-password'
+```
+
+- Imports EPUB/PDF files through the upload → analysis → staged-import pipeline, preserving Calibre titles, authors, publisher/language hints, sanitized descriptions and `cover.jpg` covers (uploaded as work covers).
+- Multiple supported formats for one Calibre book become multiple digital assets under one work.
+- Records with only unsupported formats (for example MOBI/AZW3) are imported as catalog-only works so your catalogue is complete; skipped formats are reported in the JSON summary.
+- The source library is opened read-only (`sqlite3` `mode=ro`) and journal writes are refused inside the library folder. A journal (`--journal`, default `~/.local/state/redspine/calibre-import.json`) keeps reruns idempotent. Use `--dry-run` to preview, `--limit`/`--book-id` for partial imports, and `--skip-covers`/`--no-catalog-only`/`--no-description` to tune behavior.
+
+---
+
 ## Current limits
 
 - **Personal prototype:** single-owner first, no production hardening or multi-user permissions yet. Do not expose it directly to the internet.
-- **PDF reader is MVP:** fixed-page reading is implemented; zoom/pan, PDF TOC and PDF text search are not.
+- **PDF reader:** fixed-page reading with outline contents, in-book text search and button/preset zoom-pan (100–400%); PDF rotation, pinch/drag gestures and PDF highlights/notes are not implemented yet.
 - **EPUB reader:** reflowable works; fixed-layout EPUB and comic archives (CBZ/CBR) are not supported.
 - **Metadata providers:** Open Library + Google Books (optional `GOOGLE_BOOKS_API_KEY`; falls back to Open Library when Google rate-limits), plus offline test fixtures. Hardcover and other providers are not built yet.
 - **Acquisition:** IRC search/DCC acquisition is implemented and stages results in Imports for manual review; it selects the first allowed result (no result picker yet), has no IRC SASL/auth options, and is tested against a local mock TLS server rather than public IRC networks.

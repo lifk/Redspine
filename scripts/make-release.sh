@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build simple no-Blood release bundles:
-#   redspine-server-linux-x86_64.tar.gz  (real server + Web admin + backup helper + launcher)
+#   redspine-server-linux-x86_64.tar.gz  (real server + Web admin + backup/Calibre helpers + launcher)
 #   redspine-preview-linux-x86_64.tar.gz (seeded demo bundle from scripts/make-preview-bundle.sh)
 # Both are written to dist/release/ with .sha256 files.
 set -euo pipefail
@@ -30,6 +30,7 @@ ldd "$SERVER_STAGE/redspine-server" 2>/dev/null | awk '{for (i=1; i<=NF; i++) if
 done
 cp -a "$ROOT/packages/web/web/." "$SERVER_STAGE/web/"
 cp "$ROOT/scripts/backup.py" "$SERVER_STAGE/scripts/"
+cp "$ROOT/scripts/calibre_import.py" "$SERVER_STAGE/scripts/"
 cat > "$SERVER_STAGE/scripts/run-server.sh" <<'EOF'
 #!/usr/bin/env bash
 # Start Redspine using files relative to this bundle. Nothing needs to be installed except
@@ -47,12 +48,12 @@ fi
 mkdir -p "$(dirname "$REDSPINE_DB")" "$REDSPINE_BLOB_DIR"
 exec "$HERE/redspine-server" --port "$PORT"
 EOF
-chmod +x "$SERVER_STAGE/redspine-server" "$SERVER_STAGE/scripts/run-server.sh" "$SERVER_STAGE/scripts/backup.py"
+chmod +x "$SERVER_STAGE/redspine-server" "$SERVER_STAGE/scripts/run-server.sh" "$SERVER_STAGE/scripts/backup.py" "$SERVER_STAGE/scripts/calibre_import.py"
 cat > "$SERVER_STAGE/README.txt" <<'EOF'
 Redspine server (Linux x86-64)
 ==============================
 This bundle contains the real Redspine self-hosted library server, the Web admin assets,
-a launcher and the backup/restore helper. No Blood toolchain is needed to run it.
+a launcher plus the backup/restore and read-only Calibre import helpers. No Blood toolchain is needed to run it.
 
 Requirements: Linux x86-64 with glibc 2.39+ (Ubuntu 24.04 or newer) and Python 3
 (only for the backup helper). Runtime libraries (libsodium, OpenSSL and their non-glibc
@@ -86,6 +87,10 @@ Backup and restore (run from this bundle directory):
   python3 scripts/backup.py verify  --backup ./backups/latest
   # stop the server before restoring:
   python3 scripts/backup.py restore --backup ./backups/latest --data-dir ./data-restored
+
+Calibre migration (read-only source; server must be running):
+  python3 scripts/calibre_import.py --library "/path/to/Calibre Library" \
+    --base-url http://127.0.0.1:8080 --username owner --password 'your-password'
 
 See the project README and docs/ for the Web admin features, Android reader and limits.
 EOF

@@ -29,6 +29,7 @@ RUN mkdir -p /app/scripts
 COPY --from=build /out/redspine-server /app/redspine-server
 COPY packages/web/web /app/web
 COPY scripts/backup.py /app/scripts/backup.py
+COPY scripts/calibre_import.py /app/scripts/calibre_import.py
 RUN mkdir -p /data /backups && chown -R redspine:redspine /app /data /backups
 USER redspine
 ENV REDSPINE_DB=/data/redspine.db \
