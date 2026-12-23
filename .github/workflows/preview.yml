@@ -1,0 +1,80 @@
+name: Preview bundle
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  preview:
+    name: Build runnable server + web preview bundle
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libsodium-dev libssl-dev pkg-config openssl \
+            ca-certificates curl git xz-utils unzip zip python3
+
+      - name: Cache Blood package store
+        uses: actions/cache@v4
+        with:
+          path: |
+            .blood
+            packages/server/.blood
+            packages/web/.blood
+          key: blood-preview-${{ runner.os }}-${{ hashFiles('package.lock', '**/package.lock') }}
+          restore-keys: blood-preview-${{ runner.os }}-
+
+      - name: Install pinned Blood toolchain
+        run: |
+          BLOOD_VERSION="$(cat .blood-version)"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION" --root "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/bin/blood" --version
+
+      - name: Build preview bundle (server + web + demo fixtures)
+        run: bash scripts/make-preview-bundle.sh
+
+      - name: Smoke-test extracted preview bundle
+        run: |
+          rm -rf "$RUNNER_TEMP/preview-smoke"
+          mkdir -p "$RUNNER_TEMP/preview-smoke"
+          tar xzf dist/redspine-preview.tar.gz -C "$RUNNER_TEMP/preview-smoke"
+          bash "$RUNNER_TEMP/preview-smoke/redspine-preview/scripts/preview.sh" --smoke
+
+      - name: Upload preview bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: redspine-preview-bundle
+          path: |
+            dist/redspine-preview.tar.gz
+            dist/redspine-preview.tar.gz.sha256
+          retention-days: 14
+
+      - name: Write usage summary
+        if: always()
+        run: |
+          {
+            echo "### Redspine preview bundle";
+            if [ -f dist/redspine-preview.tar.gz.sha256 ]; then
+              echo "Download the **redspine-preview-bundle** artifact, then:";
+              echo '```bash';
+              echo "tar xzf redspine-preview.tar.gz";
+              echo "cd redspine-preview";
+              echo "./scripts/preview.sh";
+              echo '```';
+              echo "Open http://127.0.0.1:8090/admin/ — login demo / redspine-demo.";
+              echo "The launcher prints an Android pairing code and seeds an EPUB, a PDF and a catalog-only work.";
+              cat dist/redspine-preview.tar.gz.sha256;
+            else
+              echo "Preview bundle was not produced (see logs).";
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

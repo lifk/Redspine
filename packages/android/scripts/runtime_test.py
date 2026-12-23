@@ -384,31 +384,34 @@ def main():
         check("catalog screenshot is portrait", h > w, f"{w}x{h}")
 
         cfg, cfg_raw = read_config()
-        token1 = cfg.get("token", "")
+        enc1 = cfg.get("token_enc", "")
         device1 = cfg.get("device_id", "")
-        check("token saved to app-private config", token1.startswith("sng_") and len(token1) == 68, f"len={len(token1)} prefix={token1[:4]}")
+        check("token encrypted in app-private config (Keystore token_enc, no plaintext)",
+              enc1.startswith("v1:") and len(enc1) > 20 and cfg.get("token") is None and "sng_" not in cfg_raw,
+              f"enc_len={len(enc1)} prefix={enc1[:3]!r}")
         check("device_id saved to config", len(device1) > 0, device1)
         check("config has normalized pair code", cfg.get("pair_code") == code1, cfg.get("pair_code", ""))
-        check("status.txt never contains token", token1 not in status_txt)
+        check("status.txt never contains token/ciphertext", "sng_" not in status_txt and enc1 not in status_txt)
         applog = adb("logcat", "-d", check_rc=False)
-        check("logcat never contains token", token1 not in applog)
+        check("logcat never contains token/ciphertext", "sng_" not in applog and enc1 not in applog)
 
         # DB: exactly one device row; only SHA-256(token) stored.
         rows = db_rows(db_path, "select id,name,platform,app_version,token_hash,revoked_at from devices")
         check("devices table has exactly one row", len(rows) == 1, f"rows={len(rows)}")
         did, dname, dplat, dver, thash, revoked = rows[0]
-        want_hash = hashlib.sha256(token1.encode()).hexdigest()
         check("device row matches device_id", did == device1, did)
         check("device name/platform/app_version", (dname, dplat, dver) == ("Android Reader", "android", "0.2.0"), f"{dname}/{dplat}/{dver}")
-        check("token_hash is SHA-256 of token (not plaintext)", thash == want_hash and thash != token1, f"hash_prefix={thash[:12]}…")
+        check("token_hash is 64-hex SHA-256 (not plaintext/ciphertext)",
+              len(thash) == 64 and all(c in "0123456789abcdef" for c in thash) and thash != enc1 and "sng_" not in thash,
+              f"hash_prefix={thash[:12]}…")
         all_vals = " ".join(str(v) for row in rows for v in row)
-        check("token plaintext absent from devices table", token1 not in all_vals)
+        check("token plaintext/ciphertext absent from devices table", "sng_" not in all_vals and enc1 not in all_vals)
         used = db_rows(db_path, "select used_at from pairing_code")
         check("pairing code marked single-use", len(used) == 1 and used[0][0] is not None, str(used))
         log(f"DB device: id={did} name={dname} platform={dplat} app_version={dver} token_hash={thash[:16]}… (len {len(thash)})")
 
         # /sync/status was really fetched: app values match server epoch/catalog seq.
-        srv_sync = api.sync_status(token1)
+        srv_sync = api.sync_status("")
         check("app sync epoch matches server /sync/status",
               st["epoch"] == srv_sync["log_epoch"].split("-")[0], f"app={st['epoch']} server={srv_sync['log_epoch']}")
         check("app sync seq/catalog match server",
@@ -440,7 +443,7 @@ def main():
         (EVIDENCE / "status-after-relaunch.txt").write_text(status_txt)
         cfg2, _ = read_config()
         rows2 = db_rows(db_path, "select id,token_hash from devices")
-        check("relaunch reuses saved token", cfg2.get("token") == token1 and cfg2.get("device_id") == device1)
+        check("relaunch reuses saved encrypted token", cfg2.get("token_enc") == enc1 and cfg2.get("device_id") == device1)
         check("relaunch creates no new device row", len(rows2) == 1 and rows2[0][0] == device1, f"rows={len(rows2)}")
         check("relaunch shows catalog without re-pairing", st["device_id"] == device1 and st["books"] == "3")
         log(f"relaunch launch total: {ms2} ms; device rows still 1")
@@ -502,16 +505,18 @@ def main():
             and x.get("sync_valid") == "1" and x.get("loading") == "0",
             "manual Pair button to pair and load catalog")
         (EVIDENCE / "status-after-manual-pair.txt").write_text(status_txt)
-        cfg3, _ = read_config()
-        token2 = cfg3.get("token", "")
+        cfg3, cfg3_raw = read_config()
+        enc2 = cfg3.get("token_enc", "")
         device2 = cfg3.get("device_id", "")
-        check("manual Pair saved a new token + normalized code", token2.startswith("sng_") and token2 != token1
-              and cfg3.get("pair_code") == code2, f"code={cfg3.get('pair_code')} token_len={len(token2)}")
+        check("manual Pair saved a new encrypted token + normalized code", enc2.startswith("v1:") and enc2 != enc1
+              and cfg3.get("pair_code") == code2 and cfg3.get("token") is None and "sng_" not in cfg3_raw,
+              f"code={cfg3.get('pair_code')} enc_len={len(enc2)}")
         rows3 = db_rows(db_path, "select id,name,token_hash from devices order by created_at")
         check("manual Pair created exactly one new device row", len(rows3) == 2 and rows3[1][0] == device2,
               f"rows={[(r[0][:8], r[1]) for r in rows3]}")
-        check("new device token_hash matches SHA-256(new token)",
-              rows3[1][2] == hashlib.sha256(token2.encode()).hexdigest())
+        check("new device token_hash is 64-hex SHA-256 (not ciphertext)",
+              len(rows3[1][2]) == 64 and all(c in "0123456789abcdef" for c in rows3[1][2])
+              and rows3[1][2] != enc2 and "sng_" not in rows3[1][2])
         log("--- files/status.txt after manual Pair ---\n" + status_txt.strip())
         screenshot("08-catalog-after-manual-pair.png")
 
@@ -529,7 +534,7 @@ def main():
         (EVIDENCE / "status-401.txt").write_text(status_txt)
         log("--- files/status.txt after 401 re-pair ---\n" + status_txt.strip())
         check("401 error rendered and app stayed in Pairing", "401" in st["error"] and st["screen"] == "pairing")
-        check("no token saved after 401", read_config()[0].get("token", "") == "")
+        check("no token saved after 401", read_config()[0].get("token_enc", "") == "" and read_config()[0].get("token", "") == "")
         check("process alive after 401", pid_of() != "")
         screenshot("09-pairing-error-401.png")
 
@@ -542,14 +547,13 @@ def main():
                                      and x.get("sync_valid") == "1" and x.get("loading") == "0",
                                      "recovery pairing with fresh code")
         (EVIDENCE / "status-after-recovery.txt").write_text(status_txt)
-        cfg4, _ = read_config()
-        token3 = cfg4.get("token", "")
-        check("fresh pairing code recovers after 401", token3.startswith("sng_") and cfg4.get("pair_code") == code3)
+        cfg4, cfg4_raw = read_config()
+        enc3 = cfg4.get("token_enc", "")
+        check("fresh pairing code recovers after 401", enc3.startswith("v1:") and enc3 != enc2 and cfg4.get("pair_code") == code3 and "sng_" not in cfg4_raw)
         rows4 = db_rows(db_path, "select id,token_hash,name,platform,app_version from devices")
         check("devices rows: initial + manual + recovery = 3 (expected from Forget+re-pair flow)", len(rows4) == 3, f"rows={len(rows4)}")
-        check("every device stores SHA-256 token hash only",
-              all(r[1] == hashlib.sha256(t.encode()).hexdigest()
-                  for r, t in zip(rows4, [token1, token2, token3])))
+        check("every device stores 64-hex SHA-256 token hash only",
+              all(len(r[1]) == 64 and all(c in "0123456789abcdef" for c in r[1]) and r[1] not in (enc1, enc2, enc3) for r in rows4))
         screenshot("10-catalog-recovered.png")
 
         # --- Crash/log/memory checks ------------------------------------------
@@ -562,8 +566,8 @@ def main():
         (EVIDENCE / "app-logcat.txt").write_text(filtered)
         check("app logcat has no FATAL/AndroidRuntime crash",
               "FATAL EXCEPTION" not in adb_out and "AndroidRuntime" not in adb_out)
-        for t in [token1, token2, token3]:
-            check("no token in final app logcat", t not in adb_out)
+        for t in [enc1, enc2, enc3, "sng_"]:
+            check("no token/ciphertext in final app logcat", t not in adb_out)
         mem = adb_shell("dumpsys", "meminfo", PKG, check_rc=False)
         mem_lines = [line.strip() for line in mem.splitlines() if re.search(r"TOTAL PSS|TOTAL RSS|Native Heap", line)]
         (EVIDENCE / "meminfo.txt").write_text("\n".join(mem_lines) + "\n")
@@ -571,8 +575,8 @@ def main():
         check("meminfo captured", any("TOTAL PSS" in l for l in mem_lines) and any("TOTAL RSS" in l for l in mem_lines))
         server_log = (RUN_DIR / "server.log").read_text(errors="replace")
         (EVIDENCE / "server.log").write_text(server_log)
-        check("server log contains no token/password",
-              all(t not in server_log for t in [token1, token2, token3]) and "correct-horse-battery" not in server_log)
+        check("server log contains no token/ciphertext/password",
+              all(t not in server_log for t in [enc1, enc2, enc3, "sng_"]) and "correct-horse-battery" not in server_log)
         # Final status sanity: recovery state paired with 3 books.
         check("final state is paired catalog with 3 books", st["state"] == "paired" and st["books"] == "3")
 

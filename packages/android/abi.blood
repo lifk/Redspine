@@ -34,6 +34,24 @@ pub shareable extern service Pdfium {
     priv fn close(doc: std.ffi.MutPtr<u8>) = "redspine_pdfium_close";
 }
 
+/// Android platform HTTPS via HttpsURLConnection (system trust + optional explicit CA file).
+pub shareable extern service AndroidHttps {
+    priv fn request(method: [u8], url: [u8], bearer: [u8], body: [u8], timeout_ms: u32, ca_file: [u8]) -> Option<std.ffi.MutPtr<u8>> = "redspine_android_https_request";
+    priv fn status(handle: std.ffi.MutPtr<u8>) -> i64 = "redspine_android_https_status";
+    priv fn error(handle: std.ffi.MutPtr<u8>, mut out: [u8]) -> i64 = "redspine_android_https_error";
+    priv fn body_len(handle: std.ffi.MutPtr<u8>) -> u64 = "redspine_android_https_body_len";
+    priv fn body_copy(handle: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "redspine_android_https_body_copy";
+    priv fn release(handle: std.ffi.MutPtr<u8>) = "redspine_android_https_free";
+}
+
+/// Android Keystore AES-256-GCM token encryption (key alias redspine_token_v1).
+pub shareable extern service AndroidKeystore {
+    priv fn encrypt(plain: [u8], mut out: [u8]) -> u64 = "redspine_android_keystore_encrypt";
+    priv fn decrypt(enc: [u8], mut out: [u8]) -> u64 = "redspine_android_keystore_decrypt";
+    priv fn delete_key() -> u64 = "redspine_android_keystore_delete";
+    priv fn available() -> u64 = "redspine_android_keystore_available";
+}
+
 /// Public NativeActivity symbol; the Blood cdylib version script keeps only
 /// @export symbols and the Blood runtime hooks global.
 @export("ANativeActivity_onCreate")
@@ -97,23 +115,50 @@ priv fn write_status(s: redspine_android_core.AppState) needs { std.sys.Fs } {
     let _ = write_file(redspine_android_core.STATUS_PATH, redspine_android_core.status_summary(s))
 }
 
-priv fn config_from_state(s: redspine_android_core.AppState) -> redspine_android_core.AppConfig {
-    redspine_android_core.AppConfig {
+priv fn keystore_encrypt_token(token: str) -> str needs { AndroidKeystore } {
+    if token.len == 0u64 { return "".clone() }
+    let out = std.bytes.Bytes.zeroed(1024u64)
+    let token_bytes: [u8] = token
+    let n = AndroidKeystore.encrypt(token_bytes, mut out.slice_mut(0u64, 1024u64))
+    if n == 0u64 || n > 1024u64 { return "".clone() }
+    let enc = std.bytes.to_str(out.view_of()[0..n]) ?? "".clone()
+    enc
+}
+
+priv fn keystore_decrypt_token(enc: str) -> Option<str> needs { AndroidKeystore } {
+    if enc.len == 0u64 { return Option.None }
+    let out = std.bytes.Bytes.zeroed(512u64)
+    let enc_bytes: [u8] = enc
+    let n = AndroidKeystore.decrypt(enc_bytes, mut out.slice_mut(0u64, 512u64))
+    if n == 0u64 || n > 512u64 { return Option.None }
+    Option.Some(std.bytes.to_str(out.view_of()[0..n]) ?? "".clone())
+}
+
+/// Persists config with the bearer token encrypted by Android Keystore (never plaintext).
+priv fn save_config(s: redspine_android_core.AppState) needs { std.sys.Fs, AndroidKeystore } {
+    let enc = ""
+    if s.token.len > 0u64 {
+        enc = keystore_encrypt_token(s.token.clone())
+        if enc.len == 0u64 { return }
+    } else {
+        let _ = AndroidKeystore.delete_key()
+    }
+    let cfg = redspine_android_core.AppConfig {
         server_url: s.server_url.clone()
         pair_code: s.pair_code.clone()
         device_name: s.device_name.clone()
-        token: s.token.clone()
+        token: "".clone()
         device_id: s.device_id.clone()
+        token_enc: enc
+        ca_file: s.ca_file.clone()
     }
-}
-
-priv fn save_config(s: redspine_android_core.AppState) needs { std.sys.Fs } {
-    let text = redspine_android_core.format_config(config_from_state(s))
+    let text = redspine_android_core.format_config(cfg)
     let _ = write_file(redspine_android_core.CONFIG_PATH, text)
 }
 
-priv fn remove_config() needs { std.sys.Fs } {
+priv fn remove_config() needs { std.sys.Fs, AndroidKeystore } {
     let _: bool = try { std.sys.Fs.remove(redspine_android_core.CONFIG_PATH)?; true } catch { _ => false }
+    let _ = AndroidKeystore.delete_key()
 }
 
 priv fn read_text_path(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -145,14 +190,22 @@ priv fn remove_outbox_file() needs { std.sys.Fs } {
     let _: bool = try { std.sys.Fs.remove(redspine_android_core.OUTBOX_PATH)?; true } catch { _ => false }
 }
 
-priv fn bootstrap(mut s: redspine_android_core.AppState) needs { std.sys.Fs } {
+priv fn bootstrap(mut s: redspine_android_core.AppState) needs { std.sys.Fs, AndroidKeystore } {
     if s.bootstrapped { return }
     s.bootstrapped = true
     ensure_files_dir()
     match read_config_text() {
         .Some(text) => {
             let cfg = redspine_android_core.parse_config(text)
+            let had_plaintext = cfg.token.len > 0u64 && cfg.token_enc.len == 0u64
+            if cfg.token.len == 0u64 && cfg.token_enc.len > 0u64 {
+                match keystore_decrypt_token(cfg.token_enc.clone()) {
+                    .Some(t) => { cfg.token = t }
+                    .None => { cfg.token = "".clone() }
+                }
+            }
             redspine_android_core.apply_config(mut s, cfg)
+            if had_plaintext { save_config(s) }
         }
         .None => {}
     }
@@ -164,10 +217,49 @@ priv fn bootstrap(mut s: redspine_android_core.AppState) needs { std.sys.Fs } {
 // HTTP/1.1 client over std.sys.Net TCP (plain HTTP only; no TLS on Android yet)
 // ---------------------------------------------------------------------------
 
-priv fn http_request(method: str, url: str, path: str, bearer: str, body: str) -> HttpReply needs { std.sys.Net, std.sys.Clock } {
+priv fn https_request(method: str, url: str, path: str, bearer: str, body: str, ca_file: str) -> HttpReply needs { AndroidHttps } {
+    let full_url = "${url}${path}"
+    let method_b: [u8] = method
+    let url_b: [u8] = full_url
+    let bearer_b: [u8] = bearer
+    let body_b: [u8] = body
+    let ca_b: [u8] = ca_file
+    let handle = match AndroidHttps.request(method_b, url_b, bearer_b, body_b, 15000u32, ca_b) {
+        .Some(h) => h
+        .None => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "HTTPS request failed: TLS unavailable".clone() }
+    }
+    let status_i = AndroidHttps.status(handle)
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let err_n = AndroidHttps.error(handle, mut err_buf.slice_mut(0u64, 512u64))
+    let blen = AndroidHttps.body_len(handle)
+    let body_buf = std.bytes.Bytes.zeroed(if blen > 0u64 { blen } else { 1u64 })
+    if blen > 0u64 {
+        let _ = AndroidHttps.body_copy(handle, mut body_buf.slice_mut(0u64, blen))
+    }
+    AndroidHttps.release(handle)
+    if status_i < 100i64 || status_i > 599i64 {
+        let err_len: u64 = if err_n > 0i64 { err_n.to_u64() } else { 0u64 }
+        let err_view = err_buf.view_of()
+        let detail = if err_len > 0u64 && err_len <= 512u64 {
+            std.bytes.to_str(err_view[0..err_len]) ?? "HTTPS request failed".clone()
+        } else {
+            "HTTPS request failed".clone()
+        }
+        return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: detail }
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(blen)
+    let body_view = body_buf.view_of()
+    for k in 0..blen { out.push(body_view[k]) }
+    HttpReply { connected: true, status: status_i.to_u16(), body: out, error: "".clone() }
+}
+
+priv fn http_request(method: str, url: str, path: str, bearer: str, body: str, ca_file: str) -> HttpReply needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
     let parsed = match redspine_android_core.parse_server_url(url) {
         .Some(a) => a
         .None => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Invalid server URL".clone() }
+    }
+    if parsed.tls {
+        return https_request(method, url, path, bearer, body, ca_file)
     }
     let host_header = "${parsed.host}:${parsed.port}"
     let addr: std.sys.SocketAddr = if parsed.host == "localhost" {
@@ -233,12 +325,12 @@ priv fn http_request(method: str, url: str, path: str, bearer: str, body: str) -
 // Network command execution
 // ---------------------------------------------------------------------------
 
-priv fn do_pair(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock } {
+priv fn do_pair(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
     let code = redspine_android_core.normalize_pair_code(s.pair_code)
     let name = if s.device_name.len == 0u64 { redspine_android_core.DEFAULT_DEVICE_NAME.clone() } else { s.device_name.clone() }
     s.pair_code = code.clone()
     let body = redspine_android_core.build_pair_request(code, name)
-    let reply = http_request("POST", s.server_url, "/api/v1/auth/pair", "", body)
+    let reply = http_request("POST", s.server_url, "/api/v1/auth/pair", "", body, s.ca_file.clone())
     if !reply.connected {
         redspine_android_core.update(mut s, redspine_android_core.Msg.PairFailed("Pairing failed: ${reply.error}"))
         return
@@ -258,9 +350,9 @@ priv fn do_pair(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.
     }
 }
 
-priv fn do_refresh_catalog(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock } {
+priv fn do_refresh_catalog(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
     if s.token.len == 0u64 || !s.paired { return }
-    let reply = http_request("GET", s.server_url, "/api/v1/works?q=&limit=200", s.token, "")
+    let reply = http_request("GET", s.server_url, "/api/v1/works?q=&limit=200", s.token, "", s.ca_file.clone())
     if !reply.connected {
         let msg = "Catalog refresh failed: ${reply.error}"
         redspine_android_core.update(mut s, redspine_android_core.Msg.CatalogFailed(move msg))
@@ -286,9 +378,9 @@ priv fn do_refresh_catalog(mut s: redspine_android_core.AppState) needs { std.sy
     }
 }
 
-priv fn do_fetch_status(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock } {
+priv fn do_fetch_status(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
     if s.token.len == 0u64 || !s.paired { return }
-    let reply = http_request("GET", s.server_url, "/api/v1/sync/status", s.token, "")
+    let reply = http_request("GET", s.server_url, "/api/v1/sync/status", s.token, "", s.ca_file.clone())
     if !reply.connected {
         let msg = "Sync status failed: ${reply.error}"
         redspine_android_core.update(mut s, redspine_android_core.Msg.StatusFailed(move msg))
@@ -314,9 +406,9 @@ priv fn do_fetch_status(mut s: redspine_android_core.AppState) needs { std.sys.N
     }
 }
 
-priv fn fetch_status_for_sync(mut s: redspine_android_core.AppState) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn fetch_status_for_sync(mut s: redspine_android_core.AppState) -> bool needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
     if s.token.len == 0u64 || !s.paired { return false }
-    let reply = http_request("GET", s.server_url, "/api/v1/sync/status", s.token, "")
+    let reply = http_request("GET", s.server_url, "/api/v1/sync/status", s.token, "", s.ca_file.clone())
     if !reply.connected {
         let msg = "Sync offline: ${reply.error}"
         redspine_android_core.update(mut s, redspine_android_core.Msg.SyncFailed(move msg))
@@ -346,7 +438,7 @@ priv fn fetch_status_for_sync(mut s: redspine_android_core.AppState) -> bool nee
     }
 }
 
-priv fn do_sync_ops(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock } {
+priv fn do_sync_ops(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
     if s.token.len == 0u64 || !s.paired { s.want_sync = false; return }
     if s.outbox.len() == 0u64 { s.want_sync = false; return }
     if !fetch_status_for_sync(mut s) {
@@ -360,12 +452,12 @@ priv fn do_sync_ops(mut s: redspine_android_core.AppState) needs { std.sys.Net, 
         batch.push(redspine_android_core.reader.OutboxOp { op_id: op.op_id.clone(), json: op.json.clone() })
     }
     let body = redspine_android_core.reader.push_body(s.device_id.clone(), s.log_epoch.clone(), batch.view_of())
-    let reply = http_request("POST", s.server_url, "/api/v1/sync/ops", s.token, body)
+    let reply = http_request("POST", s.server_url, "/api/v1/sync/ops", s.token, body, s.ca_file.clone())
     if reply.connected && reply.status == 409u16 {
         // Epoch mismatch: refetch /sync/status and retry once with the fresh epoch.
         if fetch_status_for_sync(mut s) && s.paired {
             let body2 = redspine_android_core.reader.push_body(s.device_id.clone(), s.log_epoch.clone(), batch.view_of())
-            let retry = http_request("POST", s.server_url, "/api/v1/sync/ops", s.token, body2)
+            let retry = http_request("POST", s.server_url, "/api/v1/sync/ops", s.token, body2, s.ca_file.clone())
             if !retry.connected {
                 let msg = "Sync offline: ${retry.error}"
                 redspine_android_core.update(mut s, redspine_android_core.Msg.SyncFailed(move msg))
@@ -413,11 +505,11 @@ priv fn do_sync_ops(mut s: redspine_android_core.AppState) needs { std.sys.Net, 
     }
 }
 
-priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps } {
     let work_id = s.open_work_id.clone()
     if work_id.len == 0u64 { return }
     let detail_path = "/api/v1/works/${work_id}"
-    let reply = http_request("GET", s.server_url, detail_path, s.token, "")
+    let reply = http_request("GET", s.server_url, detail_path, s.token, "", s.ca_file.clone())
     if !reply.connected {
         let msg = "Open book failed: ${reply.error}"
         redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
@@ -481,7 +573,7 @@ priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net,
     }
     if !have_bytes {
         let get_path = "/api/v1/assets/${asset_id}/file"
-        let dl = http_request("GET", s.server_url, get_path, s.token, "")
+        let dl = http_request("GET", s.server_url, get_path, s.token, "", s.ca_file.clone())
         if !dl.connected {
             let msg = "Download failed: ${dl.error}"
             redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
@@ -545,7 +637,7 @@ priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net,
     let resume = redspine_android_core.ResumeInfo {}
     let annotations: Vec<redspine_android_core.ReadingAnnotation> = []
     let reading_path = "/api/v1/works/${work_id}/reading"
-    let rd = http_request("GET", s.server_url, reading_path, s.token, "")
+    let rd = http_request("GET", s.server_url, reading_path, s.token, "", s.ca_file.clone())
     if rd.connected && rd.status == 200u16 {
         match redspine_android_core.parse_reading(rd.body.view_of()) {
             .Some(view) => {
@@ -566,11 +658,11 @@ priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net,
     redspine_android_core.update(mut s, redspine_android_core.Msg.ReadingAnnotationsLoaded(annotations, covered))
 }
 
-priv fn do_refresh_reading(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock } {
+priv fn do_refresh_reading(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
     let work_id = s.reader_work_id.clone()
     if work_id.len == 0u64 { return }
     let reading_path = "/api/v1/works/${work_id}/reading"
-    let rd = http_request("GET", s.server_url, reading_path, s.token, "")
+    let rd = http_request("GET", s.server_url, reading_path, s.token, "", s.ca_file.clone())
     if !rd.connected {
         let msg = "Reading refresh failed: ${rd.error}"
         redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderRefreshFailed(move msg))
@@ -719,7 +811,7 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
     changed
 }
 
-priv fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+priv fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore } {
     let guard: u64 = 0u64
     while (s.want_pair || s.want_refresh || s.want_status || s.want_forget || s.want_open_book || s.want_reader_refresh || s.want_sync) && guard < 16u64 {
         guard += 1u64
@@ -817,7 +909,7 @@ pub fn android_event(
 ) -> u32 {
     let scalar = if kind == ui.engine.EV_TEXT && b <= 0 && text.len > 0u64 { first_scalar(text) } else { b }
     let ev = ui.engine.HostEvent { kind, mods, a, b: scalar, t_ns: now_ns }
-    provide { ui.WindowHost, Pdfium, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } {
+    provide { ui.WindowHost, Pdfium, AndroidHttps, AndroidKeystore, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } {
         match std.hot.try_with_box_mut<AppHost, u32>(
             handle,
             |mut h: AppHost| -> u32 {

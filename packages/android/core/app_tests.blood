@@ -27,7 +27,7 @@ priv fn sample_page() -> redspine_android_core.CatalogPage {
     }
 }
 
-test "URL validation accepts only http://host:port" {
+test "URL validation accepts http and https hosts" {
     let a = match redspine_android_core.parse_server_url("http://127.0.0.1:8080") {
         .Some(v) => v
         .None => { assert false; redspine_android_core.ServerAddr { host: "".clone(), port: 0u16 } }
@@ -40,11 +40,28 @@ test "URL validation accepts only http://host:port" {
     assert b.host == "localhost" && b.port == 18090u16
     assert url_ok("http://10.0.2.2:9")
     assert url_ok("http://0.0.0.0:65535")
+    assert url_ok("http://example.com:8080")
+    assert url_ok("https://127.0.0.1:8443")
+    assert url_ok("https://library.example.com")
+    assert url_ok("https://library.example.com:9443")
+    let tls_addr = match redspine_android_core.parse_server_url("https://library.example.com") {
+        .Some(v) => v
+        .None => { assert false; redspine_android_core.ServerAddr { host: "".clone(), port: 0u16 } }
+    }
+    assert tls_addr.host == "library.example.com" && tls_addr.port == 443u16 && tls_addr.tls
+    let http_addr = match redspine_android_core.parse_server_url("http://127.0.0.1:8080") {
+        .Some(v) => v
+        .None => { assert false; redspine_android_core.ServerAddr { host: "".clone(), port: 0u16 } }
+    }
+    assert !http_addr.tls && http_addr.port == 8080u16
 
     assert !url_ok("")
     assert !url_ok("http://")
-    assert !url_ok("https://127.0.0.1:8080")
+    assert !url_ok("https://")
+    assert !url_ok("https://127.0.0.1:0")
+    assert !url_ok("https://127.0.0.1:65536")
     assert !url_ok("http://127.0.0.1")
+    assert !url_ok("http://example.com")
     assert !url_ok("http://127.0.0.1:0")
     assert !url_ok("http://127.0.0.1:65536")
     assert !url_ok("http://127.0.0.1:08080")
@@ -60,8 +77,10 @@ test "URL validation accepts only http://host:port" {
     assert !url_ok("http://256.0.0.1:8080")
     assert !url_ok("http://01.0.0.1:8080")
     assert !url_ok("http://127.0.0:8080")
-    assert !url_ok("http://example.com:8080")
     assert !url_ok("http://LOCALHOST:8080")
+    assert !url_ok("https://bad..example.com")
+    assert !url_ok("https://-bad.example.com")
+    assert !url_ok("http://example.com.")
 }
 
 test "pairing-code normalization and validation" {
@@ -283,16 +302,27 @@ test "config parsing/formatting and startup application" {
 
     // Roundtrip through format/parse (sanitizes newlines).
     let cfg3 = redspine_android_core.AppConfig {
-        server_url: "http://127.0.0.1:18090".clone()
+        server_url: "https://library.example.com".clone()
         pair_code: "K7QM4PXA".clone()
         device_name: "Line\nBreak".clone()
-        token: "sng_tok".clone()
+        token_enc: "v1:0a0b:deadbeef".clone()
         device_id: "dev-9".clone()
+        ca_file: "/data/user/0/dev.luis.redspine.app/files/test_ca.pem".clone()
     }
     let formatted = redspine_android_core.format_config(cfg3)
     let back = redspine_android_core.parse_config(formatted)
-    assert back.server_url == "http://127.0.0.1:18090" && back.pair_code == "K7QM4PXA"
-    assert back.device_name == "Line Break" && back.token == "sng_tok" && back.device_id == "dev-9"
+    assert back.server_url == "https://library.example.com" && back.pair_code == "K7QM4PXA"
+    assert back.device_name == "Line Break" && back.token_enc == "v1:0a0b:deadbeef" && back.device_id == "dev-9"
+    assert back.ca_file == "/data/user/0/dev.luis.redspine.app/files/test_ca.pem"
+    assert std.text.contains(formatted.clone(), "token_enc=v1:0a0b:deadbeef") && !std.text.contains(formatted, "token=sng_")
+    // Plaintext tokens are never emitted even if an in-memory AppConfig has token set.
+    let cfg_plain = redspine_android_core.AppConfig {
+        server_url: "https://library.example.com".clone()
+        token: "sng_secret_token".clone()
+    }
+    assert !std.text.contains(redspine_android_core.format_config(cfg_plain), "sng_secret_token")
+    // Legacy plaintext token lines still parse for migration by the ABI layer.
+    assert redspine_android_core.parse_config("token=sng_legacy\n").token == "sng_legacy"
 
     // Empty config leaves Pairing with defaults and no network commands.
     let s3 = redspine_android_core.AppState {}

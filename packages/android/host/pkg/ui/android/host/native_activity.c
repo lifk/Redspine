@@ -2112,9 +2112,12 @@ static void blood_android_on_low_memory(ANativeActivity *activity) {
     (void)activity;
 }
 
+extern void redspine_android_platform_set_vm(JavaVM *vm);
+
 BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
     ANativeActivity *activity, void *saved_state, size_t saved_state_size) {
     if (activity == NULL || activity->callbacks == NULL) return;
+    if (activity->vm != NULL) redspine_android_platform_set_vm(activity->vm);
 
     BloodAndroidHost *host = (BloodAndroidHost *)calloc(1, sizeof(*host));
     if (host == NULL) {

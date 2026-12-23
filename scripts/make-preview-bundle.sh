@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Build a self-contained runnable preview bundle (real Blood server + web admin + demo fixtures).
+# Usage: bash scripts/make-preview-bundle.sh [output-dir]
+# Produces dist/redspine-preview.tar.gz (+ .sha256) by default.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT="${1:-$ROOT/dist/redspine-preview}"
+DIST_DIR="$(dirname "$OUT")"
+TARBALL="$DIST_DIR/$(basename "$OUT").tar.gz"
+if [ -n "${BLOOD_BIN:-}" ]; then BLOOD="$BLOOD_BIN"
+elif command -v blood >/dev/null 2>&1; then BLOOD="$(command -v blood)"
+elif [ -x "$HOME/.blood/bin/blood" ]; then BLOOD="$HOME/.blood/bin/blood"
+else echo "Blood v0.0.19 not found (set BLOOD_BIN)" >&2; exit 1
+fi
+mkdir -p "$DIST_DIR"
+rm -rf "$OUT"
+mkdir -p "$OUT/web" "$OUT/scripts" "$OUT/fixtures"
+echo "Building redspine-server…" >&2
+( cd "$ROOT" && "$BLOOD" build --release redspine_server.main -o "$OUT/redspine-server" ) >&2
+cp -a "$ROOT/packages/web/web/." "$OUT/web/"
+cp "$ROOT/spikes/s1-s2-reader/fixtures/mini.epub" "$OUT/fixtures/mini.epub"
+cp "$ROOT/spikes/s3-pdf/fixtures/simple_2page.pdf" "$OUT/fixtures/simple_2page.pdf"
+cp "$ROOT/scripts/preview.sh" "$ROOT/scripts/preview_seed.py" "$OUT/scripts/"
+chmod +x "$OUT/scripts/preview.sh" "$OUT/scripts/preview_seed.py" "$OUT/redspine-server"
+cat > "$OUT/README.txt" <<'EOF'
+Redspine preview bundle
+========================
+This bundle runs the real Blood Redspine server with the real Web admin, seeded with
+demo books (EPUB + PDF) so you can give feedback quickly.
+
+Requirements: Linux x86-64, python3, curl, libsodium (runtime library used by the server).
+
+Quick start:
+  tar xzf redspine-preview.tar.gz
+  cd redspine-preview
+  ./scripts/preview.sh
+
+Then open http://127.0.0.1:8090/admin/ and log in with:
+  username: demo
+  password: redspine-demo
+
+The launcher prints a single-use pairing code for the Android reader and keeps the demo
+library in ./.preview between runs. Pass --reset for a fresh seed, --smoke for a CI check.
+Set REDSPINE_PREVIEW_PORT to change the default port 8090.
+EOF
+tar -C "$DIST_DIR" -czf "$TARBALL" "$(basename "$OUT")"
+( cd "$DIST_DIR" && sha256sum "$(basename "$TARBALL")" > "$(basename "$TARBALL").sha256" )
+echo "Bundle: $TARBALL"
+echo "SHA256: $TARBALL.sha256"

@@ -370,12 +370,13 @@ def main():
         (EVIDENCE / "status-after-pair.txt").write_text(status_txt)
         cfg_txt = adb_shell("run-as", PKG, "cat", CONF)
         cfg = parse_kv(cfg_txt)
-        token = cfg.get("token", "")
+        enc = cfg.get("token_enc", "")
+        token = ""  # server API checks use the web-session cookie; token stays Keystore-encrypted
         device_id = cfg.get("device_id", "")
-        check("app paired and saved token/device_id", token.startswith("sng_") and len(token) == 68 and len(device_id) > 0,
-              f"token_len={len(token)} device={device_id[:13]}…")
+        check("app paired and saved encrypted token/device_id", enc.startswith("v1:") and cfg.get("token") is None and "sng_" not in cfg_txt and len(device_id) > 0,
+              f"enc_len={len(enc)} device={device_id[:13]}…")
         check("catalog shows uploaded work The Quiet River", "The Quiet River" in st["titles"], st["titles"])
-        check("status.txt never contains token", token not in status_txt)
+        check("status.txt never contains token/ciphertext", enc not in status_txt and "sng_" not in status_txt)
         screenshot("01-catalog-quiet-river.png")
 
         # --- Open book -> download/paginate -> reader screen -------------------
@@ -401,7 +402,7 @@ def main():
               f"page={st['reader_page']} range={st['reader_range_start']}..{st['reader_range_end']}")
         check("reader status exposes excerpt and progress", len(st["reader_excerpt"]) > 0 and st["reader_progression"] == "0",
               f"excerpt={st['reader_excerpt']!r}")
-        check("status still never contains token", token not in status_txt)
+        check("status still never contains token/ciphertext", enc not in status_txt and "sng_" not in status_txt)
         cached = adb_shell("run-as", PKG, "ls", "-l", FILES + "/books", check_rc=False)
         check("EPUB cached app-privately under files/books/<asset>.epub", f"{asset_id}.epub" in cached, cached.strip())
         w, h = screenshot("02-reader-page1.png")
@@ -833,10 +834,10 @@ def main():
         (EVIDENCE / "app-logcat.txt").write_text(filtered)
         check("app logcat has no FATAL/AndroidRuntime crash",
               "FATAL EXCEPTION" not in adb_out and "AndroidRuntime" not in adb_out)
-        check("no token in app logcat", token not in adb_out)
-        check("no token in status.txt at end", token not in status_txt)
+        check("no token/ciphertext in app logcat", enc not in adb_out and "sng_" not in adb_out)
+        check("no token/ciphertext in status.txt at end", enc not in status_txt and "sng_" not in status_txt)
         all_reading_txt = "".join(p.read_text() for p in EVIDENCE.glob("*.txt"))
-        check("no token in any evidence text file", token not in all_reading_txt)
+        check("no token/ciphertext in any evidence text file", enc not in all_reading_txt and "sng_" not in all_reading_txt)
         # DB: two devices (one from auto-pair; relaunch reused token), only token hash stored.
         import sqlite3
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -844,10 +845,11 @@ def main():
         con.close()
         check("relaunch reused device token (no duplicate device row)", len(rows) == 1 and rows[0][0] == device_id,
               f"rows={len(rows)}")
-        check("server stores token hash only", rows and rows[0][1] == hashlib.sha256(token.encode()).hexdigest() and rows[0][1] != token)
+        check("server stores 64-hex token hash only (not ciphertext)", rows and len(rows[0][1]) == 64
+              and all(c in "0123456789abcdef" for c in rows[0][1]) and rows[0][1] != enc and "sng_" not in rows[0][1])
         server_log = (RUN_DIR / "server.log").read_text(errors="replace")
         (EVIDENCE / "server.log").write_text(server_log)
-        check("server log contains no bearer token", token not in server_log)
+        check("server log contains no bearer token/ciphertext", enc not in server_log and "sng_" not in server_log)
 
         passed = sum(1 for _, ok, _ in checks if ok)
         log("")

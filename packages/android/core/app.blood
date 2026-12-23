@@ -255,6 +255,7 @@ pub struct PushResponse {
 pub struct AppState {
     pub screen: Screen = Screen.Pairing
     pub server_url: str = DEFAULT_SERVER_URL
+    pub ca_file: str = ""
     pub pair_code: str = ""
     pub device_name: str = DEFAULT_DEVICE_NAME
     pub token: str = ""
@@ -427,12 +428,32 @@ fn valid_ipv4(host: str) -> bool {
 pub struct ServerAddr {
     pub host: str
     pub port: u16
+    pub tls: bool = false
 }
 
-/// Parses only http://host:port (IPv4 dotted quad or lowercase localhost), with no path,
-/// query, fragment, userinfo, whitespace or default port omission.
+fn valid_hostname(host: str) -> bool {
+    if host.len == 0u64 || host.len > 253u64 { return false }
+    let labels = std.text.split(host, ".")
+    if labels.len() == 0u64 { return false }
+    for li in 0..labels.len() {
+        let label = labels[li]
+        if label.len == 0u64 || label.len > 63u64 { return false }
+        for i in 0..label.len {
+            let b = label.byte(i)
+            let alnum = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            if !alnum && b != '-' { return false }
+            if (i == 0u64 || i + 1u64 == label.len) && b == '-' { return false }
+        }
+    }
+    true
+}
+
+/// Parses http://host:port or https://host[:port] (IPv4, lowercase localhost or lowercase
+/// DNS hostname), with no path, query, fragment, userinfo or whitespace. https defaults to
+/// port 443; http requires an explicit port.
 pub fn parse_server_url(url: str) -> Option<ServerAddr> {
-    let prefix = "http://"
+    let tls = std.text.starts_with(url, "https://")
+    let prefix = if tls { "https://" } else { "http://" }
     if url.len <= prefix.len || !std.text.starts_with(url, prefix) { return .None }
     let i: u64 = prefix.len
     while i < url.len {
@@ -450,15 +471,23 @@ pub fn parse_server_url(url: str) -> Option<ServerAddr> {
         }
         j += 1u64
     }
-    if colon <= 0i64 { return .None }
-    let at = colon.to_u64()
-    let host = rest[0..at].clone()
-    let port_bytes = rest[at + 1u64..rest.len]
-    if !valid_ipv4(host) && host != "localhost" { return .None }
-    match parse_port(port_bytes) {
-        .Some(port) => .Some { value: ServerAddr { host, port } }
-        .None => .None
+    let host: str = if colon > 0i64 { rest[0..colon.to_u64()].clone() } else { rest.clone() }
+    if colon <= 0i64 && !tls { return .None }
+    let has_alpha = false
+    for i in 0..host.len {
+        let b = host.byte(i)
+        if b >= 'a' && b <= 'z' { has_alpha = true }
     }
+    if !valid_ipv4(host) && host != "localhost" && !(has_alpha && valid_hostname(host)) { return .None }
+    let port: u16 = if colon > 0i64 {
+        match parse_port(rest[colon.to_u64() + 1u64..rest.len]) {
+            .Some(v) => v
+            .None => return .None
+        }
+    } else {
+        443u16
+    }
+    .Some { value: ServerAddr { host, port, tls } }
 }
 
 pub fn server_url_valid(url: str) -> bool {
@@ -758,6 +787,8 @@ pub struct AppConfig {
     pub device_name: str = ""
     pub token: str = ""
     pub device_id: str = ""
+    pub token_enc: str = ""
+    pub ca_file: str = ""
 }
 
 fn clean_value(value: str) -> str {
@@ -788,17 +819,24 @@ pub fn parse_config(text: str) -> AppConfig {
         else if key == "device_name" { cfg.device_name = value }
         else if key == "token" { cfg.token = value }
         else if key == "device_id" { cfg.device_id = value }
+        else if key == "token_enc" { cfg.token_enc = value }
+        else if key == "ca_file" { cfg.ca_file = value }
     }
     cfg
 }
 
+/// Formats config for disk. Plaintext tokens are never written; `token_enc` is the
+/// Android Keystore ciphertext produced by the ABI layer.
 pub fn format_config(cfg: AppConfig) -> str {
     let out = ""
     out.push("server_url=${clean_value(cfg.server_url)}\n")
     out.push("pair_code=${clean_value(cfg.pair_code)}\n")
     out.push("device_name=${clean_value(cfg.device_name)}\n")
-    out.push("token=${clean_value(cfg.token)}\n")
+    out.push("token_enc=${clean_value(cfg.token_enc)}\n")
     out.push("device_id=${clean_value(cfg.device_id)}\n")
+    if cfg.ca_file.len > 0u64 {
+        out.push("ca_file=${clean_value(cfg.ca_file)}\n")
+    }
     out
 }
 
@@ -808,6 +846,7 @@ pub fn format_config(cfg: AppConfig) -> str {
 
 pub fn apply_config(mut s: AppState, cfg: AppConfig) {
     s.server_url = if cfg.server_url.len > 0u64 { cfg.server_url } else { DEFAULT_SERVER_URL.clone() }
+    s.ca_file = cfg.ca_file.clone()
     s.device_name = if cfg.device_name.len > 0u64 { cfg.device_name } else { DEFAULT_DEVICE_NAME.clone() }
     s.pair_code = normalize_pair_code(cfg.pair_code)
     s.error = ""
@@ -1136,7 +1175,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.device_name = if raw_name.len == 0u64 { DEFAULT_DEVICE_NAME.clone() } else { raw_name }
             s.error = ""
             if !server_url_valid(s.server_url) {
-                s.error = "Invalid server URL: use http://host:port (for example http://127.0.0.1:8080)".clone()
+                s.error = "Invalid server URL: use http://host:port or https://host[:port] (for example https://library.example.com)".clone()
                 s.loading = false
                 return
             }
@@ -1166,6 +1205,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
         Msg.Forget => {
             s.screen = Screen.Pairing
             s.server_url = DEFAULT_SERVER_URL.clone()
+            s.ca_file = ""
             s.pair_code = ""
             s.device_name = DEFAULT_DEVICE_NAME.clone()
             s.token = ""
@@ -1771,6 +1811,7 @@ pub fn status_summary(s: AppState) -> str {
     out.push("server_hlc=${one_line(s.server_hlc)}\n")
     out.push("device_id=${s.device_id}\n")
     out.push("server_url=${one_line(s.server_url)}\n")
+    out.push("ca_file=${one_line(s.ca_file)}\n")
     out.push("query=${one_line(s.query)}\n")
     out.push("error=${one_line(s.error)}\n")
     out.push("titles=${one_line(titles)}\n")
@@ -2024,7 +2065,7 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                     let pair_label = if s.loading { "Pairing…" } else { "Pair the device" }
                     ui.kit.button(mut v, "pair", pair_label, ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.Pair)
                 }
-                let note_lines = wrap_text("Enter the server URL and a single-use pairing code from the Redspine admin page. If files/redspine.conf already contains server_url and pair_code, the app pairs automatically on launch. Development build: plain HTTP only (no TLS on Android yet). Use adb reverse tcp:PORT tcp:PORT or a trusted local network.", 48u64)
+                let note_lines = wrap_text("Enter the server URL and a single-use pairing code from the Redspine admin page. If files/redspine.conf already contains server_url and pair_code, the app pairs automatically on launch. Use https://library.example.com for TLS (platform certificate verification) or http://127.0.0.1:8080 with adb reverse for local development.", 48u64)
                 v.col("notes", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                     for i in 0..note_lines.len() {
                         v.text_box("note_${i}", note_lines[i], .Fill, .Fixed { pt: 17.0 }, note_st)

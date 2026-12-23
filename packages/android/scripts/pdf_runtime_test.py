@@ -364,11 +364,13 @@ def main():
             and x.get("sync_valid") == "1" and x.get("loading") == "0",
             "paired catalog with uploaded PDF")
         (EVIDENCE / "status-after-pair.txt").write_text(status_txt)
-        cfg = parse_kv(adb_shell("run-as", PKG, "cat", CONF))
-        token = cfg.get("token", "")
+        cfg_txt = adb_shell("run-as", PKG, "cat", CONF)
+        cfg = parse_kv(cfg_txt)
+        enc = cfg.get("token_enc", "")
+        token = ""  # server API checks use the web-session cookie; token stays Keystore-encrypted
         device_id = cfg.get("device_id", "")
-        check("app paired and saved token/device_id", token.startswith("sng_") and len(token) == 68 and len(device_id) > 0,
-              f"token_len={len(token)} device={device_id[:13]}…")
+        check("app paired and saved encrypted token/device_id", enc.startswith("v1:") and cfg.get("token") is None and "sng_" not in cfg_txt and len(device_id) > 0,
+              f"enc_len={len(enc)} device={device_id[:13]}…")
         check("catalog shows the uploaded PDF work", st.get("titles", "").strip() != "", st.get("titles"))
         screenshot("01-catalog.png")
 
@@ -577,16 +579,17 @@ def main():
         (EVIDENCE / "app-logcat.txt").write_text(adb_out)
         check("app logcat has no FATAL/AndroidRuntime crash",
               "FATAL EXCEPTION" not in adb_out and "AndroidRuntime" not in adb_out)
-        check("no token in app logcat", token not in adb_out)
-        check("no token in status.txt", token not in status_txt)
+        check("no token/ciphertext in app logcat", enc not in adb_out and "sng_" not in adb_out)
+        check("no token/ciphertext in status.txt", enc not in status_txt and "sng_" not in status_txt)
         server_log = (RUN_DIR / "server.log").read_text(errors="replace")
         (EVIDENCE / "server.log").write_text(server_log)
-        check("server log contains no bearer token", token not in server_log)
+        check("server log contains no bearer token/ciphertext", enc not in server_log and "sng_" not in server_log)
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         rows = con.execute("select id, token_hash from devices").fetchall()
         con.close()
-        check("relaunch reused device token (one device row, hash only)",
-              len(rows) == 1 and rows[0][0] == device_id and rows[0][1] == hashlib.sha256(token.encode()).hexdigest(),
+        check("relaunch reused device token (one device row, 64-hex hash only)",
+              len(rows) == 1 and rows[0][0] == device_id and len(rows[0][1]) == 64
+              and all(c in "0123456789abcdef" for c in rows[0][1]) and rows[0][1] != enc and "sng_" not in rows[0][1],
               f"rows={len(rows)}")
 
         passed = sum(1 for _, ok, _ in checks if ok)

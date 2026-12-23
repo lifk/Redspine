@@ -706,3 +706,64 @@ SUMMARY: 37/37 checks passed, 0 failed
   PDF pages per v1), PDF TOC/bookmarks UI; Android TLS/Keystore/soft IME; host emulator
   runtime in hosted CI; physical-device runtime.
 
+
+# Extension — Android HTTPS/TLS + Keystore-encrypted token storage (2026-12-23)
+
+## 1. Implemented
+
+- **HTTPS/TLS egress (`android_platform_shim.c`, JNI):** URL parsing now accepts
+  `http://host:port` and `https://host[:port]` (default port 443; IPv4, lowercase
+  localhost or DNS hostname). HTTPS requests run on a native worker thread and use Android's
+  platform `HttpsURLConnection` with certificate-chain + hostname verification from the
+  platform TLS stack. An explicit CA file (`ca_file=` in config, app-private PEM) adds
+  private/test trust anchors like `packages/egress`; verification is never disabled and
+  there is no plaintext fallback for `https://`.
+- **Keystore token storage (`android_platform_shim.c`, JNI):** bearer tokens are encrypted
+  with AndroidKeyStore AES-256-GCM (non-exportable key alias `redspine_token_v1`, random
+  12-byte IV) and persisted as `token_enc=v1:<ivhex>:<cthex>`. Config/format code never
+  writes plaintext `token=`; legacy plaintext config is migrated on bootstrap; Forget and
+  401 save paths delete the key. Bootstrap decrypts the token before applying config.
+- **Native host:** captures `ANativeActivity->vm` and passes it to the platform shim
+  (`redspine_android_platform_set_vm`); `blood_ui_capabilities/adopt/set_theme/set_min_size`
+  shims remain from the PDF work.
+- **Runtime tests adapted:** base/reader/PDF suites now verify server state through the
+  owner Web session instead of reading a plaintext token from config, and assert config has
+  `token_enc=v1:…`, no `token=`/no `sng_` plaintext, and no ciphertext/token in
+  status/logcat/evidence/server logs.
+- **New `scripts/tls_runtime_test.py`:** runs the real server behind a local TLS proxy with
+  a generated test CA and verifies HTTPS pair/catalog/status, EPUB binary download and
+  reading GET, sync-ops POST over TLS, TLS 1.2+, Keystore decrypt on relaunch, Forget
+  deleting config+key, rogue-CA and hostname-mismatch rejection before any HTTP request,
+  fresh Keystore key on recovery, and old ciphertext failing after key deletion.
+
+## 2. Verified results
+
+| Suite | Result |
+|---|---|
+| `packages/android/run-tests.sh` (core) | **26/26** |
+| `scripts/tls_runtime_test.py` | **41/41** |
+| `scripts/runtime_test.py` (base) | **57/57** |
+| `scripts/reader_runtime_test.py` (EPUB/highlights) | **65/65** |
+| `scripts/pdf_runtime_test.py` (PDF fixed_pages) | **37/37** |
+
+APK: `artifacts/redspine-android-debug.apk` **5,546,484 bytes**, SHA-256
+`8f31f1e80758403b287aab69ed75dcff0e87317216eb42997e90f0ddbc3af404` (arm64-v8a, contains
+`libredspine_android.so` + pinned `libpdfium.so`).
+
+TLS runtime evidence excerpt (`evidence/tls/tls-runtime-test.txt`):
+- HTTPS auto-pair/catalog/status over `https://127.0.0.1:18443` with `ca_file`; TLS 1.2+.
+- EPUB download + `/reading` GET + `POST /api/v1/sync/ops` went over HTTPS; server read
+  `covered=302 ranges=[0,302]`.
+- Token persisted as `v1:…` ciphertext; relaunch decrypted via Keystore with same device row.
+- Rogue CA: `SSLHandshakeException: Trust anchor for certification path not found`, zero
+  HTTP requests/device rows.
+- Wrong hostname: `SSLPeerUnverifiedException: Hostname 127.0.0.1 not verified`, zero HTTP
+  requests/device rows.
+- Forget removed config + key; old ciphertext left app in Pairing; recovery pairing created
+  new ciphertext/key; logs/status/server log contain no token/ciphertext.
+
+## 3. Not yet
+
+Android soft-keyboard IME polish, PDF zoom/pan/TOC/search, cross-page selection/note edit UI,
+metadata cache/claims/jobs, IRC acquisition worker, sync compaction/archive, hosted emulator
+runtime in CI (preview bundle CI now added for server+web), physical-device testing.

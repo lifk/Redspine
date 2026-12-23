@@ -1,0 +1,919 @@
+/* Redspine Android platform shims: HTTPS transport + Keystore token encryption.
+ *
+ * HTTPS: JNI calls into the Android platform HttpsURLConnection so certificate-chain,
+ * hostname and system trust verification come from the platform TLS stack. When a CA
+ * file is configured, its certificates are added as an explicit trust anchor (same
+ * semantics as packages/egress ca_file: private/test CAs are supported, verification is
+ * never disabled). There is no plaintext fallback for https URLs.
+ *
+ * Keystore: JNI calls into AndroidKeyStore AES-256-GCM. Tokens are persisted as
+ * "v1:<iv-hex>:<ciphertext-hex>" and never written in plaintext; the key alias is
+ * non-exportable and generated on first use.
+ */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <jni.h>
+#include <android/log.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define RP_LOG_TAG "RedspinePlatform"
+#define RP_HTTP_MAX_BODY (256u * 1024u * 1024u)
+#define RP_CA_MAX_BYTES  (1024u * 1024u)
+#define RP_KEY_ALIAS     "redspine_token_v1"
+
+/* ------------------------------------------------------------------------- */
+/* JavaVM capture + JNI helpers                                              */
+/* ------------------------------------------------------------------------- */
+
+static pthread_mutex_t g_vm_mu = PTHREAD_MUTEX_INITIALIZER;
+static JavaVM *g_vm = NULL;
+
+void redspine_android_platform_set_vm(JavaVM *vm) {
+    pthread_mutex_lock(&g_vm_mu);
+    g_vm = vm;
+    pthread_mutex_unlock(&g_vm_mu);
+}
+
+static JavaVM *rp_get_vm(void) {
+    pthread_mutex_lock(&g_vm_mu);
+    JavaVM *vm = g_vm;
+    pthread_mutex_unlock(&g_vm_mu);
+    return vm;
+}
+
+static bool rp_attach_env(JNIEnv **out_env, bool *out_attached) {
+    *out_env = NULL;
+    *out_attached = false;
+    JavaVM *vm = rp_get_vm();
+    if (vm == NULL) return false;
+    void *raw = NULL;
+    jint rc = (*vm)->GetEnv(vm, &raw, JNI_VERSION_1_6);
+    if (rc == JNI_OK) {
+        if (raw == NULL) return false;
+        *out_env = (JNIEnv *)raw;
+        return true;
+    }
+    if (rc == JNI_EDETACHED) {
+        JNIEnv *env = NULL;
+        if ((*vm)->AttachCurrentThread(vm, &env, NULL) == JNI_OK) {
+            if (env == NULL) {
+                (void)(*vm)->DetachCurrentThread(vm);
+                return false;
+            }
+            *out_env = env;
+            *out_attached = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void rp_detach_env(bool attached) {
+    if (!attached) return;
+    JavaVM *vm = rp_get_vm();
+    if (vm != NULL) (void)(*vm)->DetachCurrentThread(vm);
+}
+
+static void rp_clear_exc(JNIEnv *env) {
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
+static bool rp_exc_text(JNIEnv *env, char *err, size_t cap, const char *fallback) {
+    if (!(*env)->ExceptionCheck(env)) return false;
+    jthrowable t = (*env)->ExceptionOccurred(env);
+    (*env)->ExceptionClear(env);
+    if (err != NULL && cap > 0u) snprintf(err, cap, "%s", fallback != NULL ? fallback : "Java exception");
+    if (t == NULL) return true;
+    jclass tc = (*env)->FindClass(env, "java/lang/Throwable");
+    if (tc != NULL && !(*env)->ExceptionCheck(env)) {
+        jmethodID ts = (*env)->GetMethodID(env, tc, "toString", "()Ljava/lang/String;");
+        if (ts != NULL && !(*env)->ExceptionCheck(env)) {
+            jstring js = (jstring)(*env)->CallObjectMethod(env, t, ts);
+            if (!(*env)->ExceptionCheck(env) && js != NULL) {
+                const char *u = (*env)->GetStringUTFChars(env, js, NULL);
+                if (u != NULL) {
+                    if (err != NULL && cap > 0u) snprintf(err, cap, "%s: %s", fallback != NULL ? fallback : "Java error", u);
+                    (*env)->ReleaseStringUTFChars(env, js, u);
+                }
+                (*env)->DeleteLocalRef(env, js);
+            }
+        }
+        (*env)->DeleteLocalRef(env, tc);
+    }
+    rp_clear_exc(env);
+    (*env)->DeleteLocalRef(env, t);
+    return true;
+}
+
+static jclass rp_class(JNIEnv *env, const char *name) {
+    jclass c = (*env)->FindClass(env, name);
+    bool exc = (*env)->ExceptionCheck(env);
+    if (exc) rp_exc_text(env, NULL, 0u, NULL);
+    if (exc || c == NULL) {
+        __android_log_print(ANDROID_LOG_WARN, RP_LOG_TAG, "FindClass(%s) failed (exception=%d)", name, exc ? 1 : 0);
+        if (c != NULL) (*env)->DeleteLocalRef(env, c);
+        return NULL;
+    }
+    return c;
+}
+
+static jmethodID rp_mid(JNIEnv *env, jclass cls, const char *name, const char *sig) {
+    if (cls == NULL) return NULL;
+    jmethodID m = (*env)->GetMethodID(env, cls, name, sig);
+    bool exc = (*env)->ExceptionCheck(env);
+    if (exc) rp_exc_text(env, NULL, 0u, NULL);
+    if (exc || m == NULL) {
+        __android_log_print(ANDROID_LOG_WARN, RP_LOG_TAG, "GetMethodID(%s%s) failed (exception=%d)", name, sig, exc ? 1 : 0);
+        return NULL;
+    }
+    return m;
+}
+
+static jmethodID rp_smid(JNIEnv *env, jclass cls, const char *name, const char *sig) {
+    if (cls == NULL) return NULL;
+    jmethodID m = (*env)->GetStaticMethodID(env, cls, name, sig);
+    bool exc = (*env)->ExceptionCheck(env);
+    if (exc) rp_exc_text(env, NULL, 0u, NULL);
+    if (exc || m == NULL) {
+        __android_log_print(ANDROID_LOG_WARN, RP_LOG_TAG, "GetStaticMethodID(%s%s) failed (exception=%d)", name, sig, exc ? 1 : 0);
+        return NULL;
+    }
+    return m;
+}
+
+static jstring rp_new_jstring(JNIEnv *env, const uint8_t *ptr, size_t len) {
+    if (len > (size_t)INT_MAX) return NULL;
+    char *tmp = malloc(len + 1u);
+    if (tmp == NULL) return NULL;
+    if (len > 0u && ptr != NULL) memcpy(tmp, ptr, len);
+    for (size_t i = 0u; i < len; i++) {
+        if (tmp[i] == '\0') { free(tmp); return NULL; }
+    }
+    tmp[len] = '\0';
+    jstring s = (*env)->NewStringUTF(env, tmp);
+    free(tmp);
+    if (rp_exc_text(env, NULL, 0u, NULL)) return NULL;
+    return s;
+}
+
+static jbyteArray rp_new_jbytes(JNIEnv *env, const uint8_t *data, size_t len) {
+    if (len > (size_t)INT_MAX) return NULL;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+    if (arr == NULL || rp_exc_text(env, NULL, 0u, NULL)) return NULL;
+    if (len > 0u && data != NULL) {
+        (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)data);
+        if (rp_exc_text(env, NULL, 0u, NULL)) {
+            (*env)->DeleteLocalRef(env, arr);
+            return NULL;
+        }
+    }
+    return arr;
+}
+
+/* ------------------------------------------------------------------------- */
+/* HTTPS request via HttpsURLConnection                                      */
+/* ------------------------------------------------------------------------- */
+
+typedef struct RpHttpResult {
+    int64_t status;
+    char error[512];
+    uint8_t *body;
+    size_t body_len;
+} RpHttpResult;
+
+static void rp_http_set_err(RpHttpResult *r, const char *msg) {
+    if (r == NULL) return;
+    snprintf(r->error, sizeof(r->error), "%s", msg != NULL ? msg : "HTTPS request failed");
+    r->status = -1;
+}
+
+static uint8_t *rp_read_file(const char *path, size_t *out_len) {
+    if (path == NULL || path[0] == '\0' || out_len == NULL) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz <= 0 || (size_t)sz > RP_CA_MAX_BYTES) { fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    uint8_t *buf = malloc((size_t)sz);
+    if (buf == NULL) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1u, (size_t)sz, f);
+    fclose(f);
+    if (got != (size_t)sz) { free(buf); return NULL; }
+    *out_len = got;
+    return buf;
+}
+
+/* Builds an SSLSocketFactory trusting the platform store plus certificates from
+ * ca_path. Returns a local ref or NULL (error text in err). */
+static jobject rp_build_socket_factory(JNIEnv *env, const char *ca_path, char *err, size_t err_cap) {
+    size_t ca_len = 0u;
+    uint8_t *ca_pem = rp_read_file(ca_path, &ca_len);
+    if (ca_pem == NULL) {
+        snprintf(err, err_cap, "Could not read CA file");
+        return NULL;
+    }
+    jobject factory = NULL;
+    jbyteArray ca_arr = NULL;
+    jobject bais = NULL;
+    jobject cf = NULL;
+    jobject certs = NULL;
+    jobject it = NULL;
+    jobject ks = NULL;
+    jobject tmf = NULL;
+    jobject tms = NULL;
+    jobject ctx = NULL;
+
+    jclass cf_cls = rp_class(env, "java/security/cert/CertificateFactory");
+    jmethodID cf_get = rp_smid(env, cf_cls, "getInstance", "(Ljava/lang/String;)Ljava/security/cert/CertificateFactory;");
+    jmethodID cf_gen = rp_mid(env, cf_cls, "generateCertificates", "(Ljava/io/InputStream;)Ljava/util/Collection;");
+    jclass bais_cls = rp_class(env, "java/io/ByteArrayInputStream");
+    jmethodID bais_ctor = rp_mid(env, bais_cls, "<init>", "([B)V");
+    jclass coll_cls = rp_class(env, "java/util/Collection");
+    jmethodID coll_iter = rp_mid(env, coll_cls, "iterator", "()Ljava/util/Iterator;");
+    jclass iter_cls = rp_class(env, "java/util/Iterator");
+    jmethodID iter_has = rp_mid(env, iter_cls, "hasNext", "()Z");
+    jmethodID iter_next = rp_mid(env, iter_cls, "next", "()Ljava/lang/Object;");
+    jclass ks_cls = rp_class(env, "java/security/KeyStore");
+    jmethodID ks_get_type = rp_smid(env, ks_cls, "getDefaultType", "()Ljava/lang/String;");
+    jmethodID ks_get = rp_smid(env, ks_cls, "getInstance", "(Ljava/lang/String;)Ljava/security/KeyStore;");
+    jmethodID ks_load = rp_mid(env, ks_cls, "load", "(Ljava/io/InputStream;[C)V");
+    jmethodID ks_set_cert = rp_mid(env, ks_cls, "setCertificateEntry", "(Ljava/lang/String;Ljava/security/cert/Certificate;)V");
+    jclass tmf_cls = rp_class(env, "javax/net/ssl/TrustManagerFactory");
+    jmethodID tmf_get_alg = rp_smid(env, tmf_cls, "getDefaultAlgorithm", "()Ljava/lang/String;");
+    jmethodID tmf_get = rp_smid(env, tmf_cls, "getInstance", "(Ljava/lang/String;)Ljavax/net/ssl/TrustManagerFactory;");
+    jmethodID tmf_init = rp_mid(env, tmf_cls, "init", "(Ljava/security/KeyStore;)V");
+    jmethodID tmf_get_tms = rp_mid(env, tmf_cls, "getTrustManagers", "()[Ljavax/net/ssl/TrustManager;");
+    jclass ctx_cls = rp_class(env, "javax/net/ssl/SSLContext");
+    jmethodID ctx_get = rp_smid(env, ctx_cls, "getInstance", "(Ljava/lang/String;)Ljavax/net/ssl/SSLContext;");
+    jmethodID ctx_init = rp_mid(env, ctx_cls, "init", "([Ljavax/net/ssl/KeyManager;[Ljavax/net/ssl/TrustManager;Ljava/security/SecureRandom;)V");
+    jmethodID ctx_get_sf = rp_mid(env, ctx_cls, "getSocketFactory", "()Ljavax/net/ssl/SSLSocketFactory;");
+    if (cf_get == NULL || cf_gen == NULL || bais_ctor == NULL || coll_iter == NULL ||
+        iter_has == NULL || iter_next == NULL || ks_get_type == NULL || ks_get == NULL ||
+        ks_load == NULL || ks_set_cert == NULL || tmf_get_alg == NULL || tmf_get == NULL ||
+        tmf_init == NULL || tmf_get_tms == NULL || ctx_get == NULL || ctx_init == NULL ||
+        ctx_get_sf == NULL) {
+        snprintf(err, err_cap, "TLS platform classes unavailable");
+        goto done;
+    }
+
+    jstring x509 = (*env)->NewStringUTF(env, "X.509");
+    cf = (*env)->CallStaticObjectMethod(env, cf_cls, cf_get, x509);
+    if (rp_exc_text(env, err, err_cap, "CertificateFactory failed") || cf == NULL) goto done;
+    ca_arr = rp_new_jbytes(env, ca_pem, ca_len);
+    if (ca_arr == NULL) { snprintf(err, err_cap, "CA data conversion failed"); goto done; }
+    bais = (*env)->NewObject(env, bais_cls, bais_ctor, ca_arr);
+    if (rp_exc_text(env, err, err_cap, "CA stream failed") || bais == NULL) goto done;
+    certs = (*env)->CallObjectMethod(env, cf, cf_gen, bais);
+    if (rp_exc_text(env, err, err_cap, "CA certificate parse failed") || certs == NULL) goto done;
+
+    jstring ks_type = (jstring)(*env)->CallStaticObjectMethod(env, ks_cls, ks_get_type);
+    if (rp_exc_text(env, err, err_cap, "KeyStore type failed") || ks_type == NULL) goto done;
+    ks = (*env)->CallStaticObjectMethod(env, ks_cls, ks_get, ks_type);
+    if (rp_exc_text(env, err, err_cap, "KeyStore init failed") || ks == NULL) goto done;
+    (*env)->CallVoidMethod(env, ks, ks_load, NULL, NULL);
+    if (rp_exc_text(env, err, err_cap, "KeyStore load failed")) goto done;
+
+    it = (*env)->CallObjectMethod(env, certs, coll_iter);
+    if (rp_exc_text(env, err, err_cap, "CA iterator failed") || it == NULL) goto done;
+    int idx = 0;
+    for (;;) {
+        jboolean has = (*env)->CallBooleanMethod(env, it, iter_has);
+        if (rp_exc_text(env, err, err_cap, "CA iterator failed")) goto done;
+        if (has == JNI_FALSE) break;
+        jobject cert = (*env)->CallObjectMethod(env, it, iter_next);
+        if (rp_exc_text(env, err, err_cap, "CA entry failed") || cert == NULL) goto done;
+        char alias_buf[32];
+        snprintf(alias_buf, sizeof(alias_buf), "redspine-ca-%d", idx++);
+        jstring alias = (*env)->NewStringUTF(env, alias_buf);
+        (*env)->CallVoidMethod(env, ks, ks_set_cert, alias, cert);
+        if (rp_exc_text(env, err, err_cap, "CA trust anchor failed")) goto done;
+        (*env)->DeleteLocalRef(env, cert);
+    }
+    if (idx == 0) { snprintf(err, err_cap, "CA file contained no certificates"); goto done; }
+
+    jstring alg = (jstring)(*env)->CallStaticObjectMethod(env, tmf_cls, tmf_get_alg);
+    if (rp_exc_text(env, err, err_cap, "TrustManager algorithm failed") || alg == NULL) goto done;
+    tmf = (*env)->CallStaticObjectMethod(env, tmf_cls, tmf_get, alg);
+    if (rp_exc_text(env, err, err_cap, "TrustManager init failed") || tmf == NULL) goto done;
+    (*env)->CallVoidMethod(env, tmf, tmf_init, ks);
+    if (rp_exc_text(env, err, err_cap, "TrustManager load failed")) goto done;
+    tms = (*env)->CallObjectMethod(env, tmf, tmf_get_tms);
+    if (rp_exc_text(env, err, err_cap, "TrustManager list failed") || tms == NULL) goto done;
+
+    jstring tls = (*env)->NewStringUTF(env, "TLS");
+    ctx = (*env)->CallStaticObjectMethod(env, ctx_cls, ctx_get, tls);
+    if (rp_exc_text(env, err, err_cap, "SSLContext init failed") || ctx == NULL) goto done;
+    (*env)->CallVoidMethod(env, ctx, ctx_init, NULL, tms, NULL);
+    if (rp_exc_text(env, err, err_cap, "SSLContext load failed")) goto done;
+    factory = (*env)->CallObjectMethod(env, ctx, ctx_get_sf);
+    if (rp_exc_text(env, err, err_cap, "SSLSocketFactory failed") || factory == NULL) goto done;
+
+done:
+    free(ca_pem);
+    return factory;
+}
+
+static void *rp_https_request_do(
+    const uint8_t *method_ptr, size_t method_len,
+    const uint8_t *url_ptr, size_t url_len,
+    const uint8_t *bearer_ptr, size_t bearer_len,
+    const uint8_t *body_ptr, size_t body_len,
+    uint32_t timeout_ms,
+    const uint8_t *ca_file_ptr, size_t ca_file_len) {
+    RpHttpResult *res = calloc(1u, sizeof(*res));
+    if (res == NULL) return NULL;
+    res->status = -1;
+    snprintf(res->error, sizeof(res->error), "HTTPS request failed");
+    if (method_ptr == NULL || method_len == 0u || url_ptr == NULL || url_len == 0u ||
+        (bearer_len > 0u && bearer_ptr == NULL) || (body_len > 0u && body_ptr == NULL) ||
+        url_len < 8u || memcmp(url_ptr, "https://", 8u) != 0 || body_len > RP_HTTP_MAX_BODY) {
+        rp_http_set_err(res, "Invalid HTTPS request arguments");
+        return res;
+    }
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) {
+        rp_http_set_err(res, "Android JVM unavailable for HTTPS");
+        return res;
+    }
+    if ((*env)->PushLocalFrame(env, 256) != 0) {
+        rp_detach_env(attached);
+        rp_http_set_err(res, "Out of JNI local references");
+        return res;
+    }
+
+    jclass url_cls = NULL, http_cls = NULL, https_cls = NULL;
+    jclass os_cls = NULL, is_cls = NULL;
+    jobject url_obj = NULL, conn = NULL, socket_factory = NULL, out_stream = NULL, in_stream = NULL;
+    jbyteArray body_arr = NULL, chunk = NULL;
+    uint8_t *buf = NULL;
+    size_t buf_cap = 0u, buf_len = 0u;
+    bool ok = false;
+    char errbuf[512];
+    errbuf[0] = '\0';
+
+    url_cls = rp_class(env, "java/net/URL");
+    http_cls = rp_class(env, "java/net/HttpURLConnection");
+    https_cls = rp_class(env, "javax/net/ssl/HttpsURLConnection");
+    os_cls = rp_class(env, "java/io/OutputStream");
+    is_cls = rp_class(env, "java/io/InputStream");
+    if (url_cls == NULL || http_cls == NULL || https_cls == NULL || os_cls == NULL || is_cls == NULL) {
+        rp_http_set_err(res, "HTTPS platform classes unavailable");
+        goto done;
+    }
+    jmethodID url_ctor = NULL, open_conn = NULL, set_method = NULL, set_cto = NULL, set_rto = NULL;
+    jmethodID set_redirects = NULL, set_prop = NULL, set_do_out = NULL, get_os = NULL;
+    jmethodID get_is = NULL, get_es = NULL, get_code = NULL, disconnect = NULL;
+    jmethodID os_write = NULL, os_flush = NULL, os_close = NULL, is_read = NULL, is_close = NULL;
+    jmethodID set_sf = NULL, set_hv = NULL, get_hv = NULL;
+    url_ctor = rp_mid(env, url_cls, "<init>", "(Ljava/lang/String;)V");
+    open_conn = rp_mid(env, url_cls, "openConnection", "()Ljava/net/URLConnection;");
+    set_method = rp_mid(env, http_cls, "setRequestMethod", "(Ljava/lang/String;)V");
+    set_cto = rp_mid(env, http_cls, "setConnectTimeout", "(I)V");
+    set_rto = rp_mid(env, http_cls, "setReadTimeout", "(I)V");
+    set_redirects = rp_mid(env, http_cls, "setInstanceFollowRedirects", "(Z)V");
+    set_prop = rp_mid(env, http_cls, "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V");
+    set_do_out = rp_mid(env, http_cls, "setDoOutput", "(Z)V");
+    get_os = rp_mid(env, http_cls, "getOutputStream", "()Ljava/io/OutputStream;");
+    get_is = rp_mid(env, http_cls, "getInputStream", "()Ljava/io/InputStream;");
+    get_es = rp_mid(env, http_cls, "getErrorStream", "()Ljava/io/InputStream;");
+    get_code = rp_mid(env, http_cls, "getResponseCode", "()I");
+    disconnect = rp_mid(env, http_cls, "disconnect", "()V");
+    os_write = rp_mid(env, os_cls, "write", "([B)V");
+    os_flush = rp_mid(env, os_cls, "flush", "()V");
+    os_close = rp_mid(env, os_cls, "close", "()V");
+    is_read = rp_mid(env, is_cls, "read", "([B)I");
+    is_close = rp_mid(env, is_cls, "close", "()V");
+    set_sf = rp_mid(env, https_cls, "setSSLSocketFactory", "(Ljavax/net/ssl/SSLSocketFactory;)V");
+    set_hv = rp_mid(env, https_cls, "setHostnameVerifier", "(Ljavax/net/ssl/HostnameVerifier;)V");
+    get_hv = rp_smid(env, https_cls, "getDefaultHostnameVerifier", "()Ljavax/net/ssl/HostnameVerifier;");
+    if (url_ctor == NULL || open_conn == NULL || set_method == NULL || set_cto == NULL ||
+        set_rto == NULL || set_redirects == NULL || set_prop == NULL || set_do_out == NULL ||
+        get_os == NULL || get_is == NULL || get_es == NULL || get_code == NULL ||
+        disconnect == NULL || os_write == NULL || os_flush == NULL || os_close == NULL ||
+        is_read == NULL || is_close == NULL || set_sf == NULL || set_hv == NULL || get_hv == NULL) {
+        rp_http_set_err(res, "HTTPS platform methods unavailable");
+        goto done;
+    }
+
+    jstring jurl = rp_new_jstring(env, url_ptr, url_len);
+    if (jurl == NULL) { rp_http_set_err(res, "Invalid HTTPS URL"); goto done; }
+    url_obj = (*env)->NewObject(env, url_cls, url_ctor, jurl);
+    if (rp_exc_text(env, errbuf, sizeof(errbuf), "HTTPS URL failed") || url_obj == NULL) {
+        snprintf(res->error, sizeof(res->error), "%s", errbuf[0] ? errbuf : "HTTPS URL failed");
+        goto done;
+    }
+    conn = (*env)->CallObjectMethod(env, url_obj, open_conn);
+    if (rp_exc_text(env, errbuf, sizeof(errbuf), "HTTPS connection failed") || conn == NULL) {
+        snprintf(res->error, sizeof(res->error), "%s", errbuf[0] ? errbuf : "HTTPS connection failed");
+        goto done;
+    }
+    int32_t tmo = timeout_ms == 0u ? 10000 : (int32_t)(timeout_ms > 300000u ? 300000u : timeout_ms);
+    (*env)->CallVoidMethod(env, conn, set_cto, (jint)tmo);
+    (*env)->CallVoidMethod(env, conn, set_rto, (jint)tmo);
+    (*env)->CallVoidMethod(env, conn, set_redirects, JNI_FALSE);
+    if (rp_exc_text(env, errbuf, sizeof(errbuf), "HTTPS setup failed")) {
+        snprintf(res->error, sizeof(res->error), "%s", errbuf);
+        goto done;
+    }
+    jstring jmethod = rp_new_jstring(env, method_ptr, method_len);
+    if (jmethod == NULL) { rp_http_set_err(res, "Invalid HTTPS method"); goto done; }
+    (*env)->CallVoidMethod(env, conn, set_method, jmethod);
+    if (rp_exc_text(env, errbuf, sizeof(errbuf), "HTTPS method failed")) {
+        snprintf(res->error, sizeof(res->error), "%s", errbuf);
+        goto done;
+    }
+
+    if (ca_file_ptr != NULL && ca_file_len > 0u) {
+        char *ca_path = malloc(ca_file_len + 1u);
+        if (ca_path == NULL) { rp_http_set_err(res, "Out of memory"); goto done; }
+        memcpy(ca_path, ca_file_ptr, ca_file_len);
+        ca_path[ca_file_len] = '\0';
+        char ca_err[256];
+        ca_err[0] = '\0';
+        socket_factory = rp_build_socket_factory(env, ca_path, ca_err, sizeof(ca_err));
+        free(ca_path);
+        if (socket_factory == NULL) {
+            snprintf(res->error, sizeof(res->error), "%s", ca_err[0] ? ca_err : "CA trust setup failed");
+            goto done;
+        }
+        (*env)->CallVoidMethod(env, conn, set_sf, socket_factory);
+        if (rp_exc_text(env, errbuf, sizeof(errbuf), "TLS socket factory failed")) {
+            snprintf(res->error, sizeof(res->error), "%s", errbuf);
+            goto done;
+        }
+    }
+    jobject hv = (*env)->CallStaticObjectMethod(env, https_cls, get_hv);
+    if (!rp_exc_text(env, errbuf, sizeof(errbuf), "Hostname verifier unavailable") && hv != NULL) {
+        (*env)->CallVoidMethod(env, conn, set_hv, hv);
+        if (rp_exc_text(env, errbuf, sizeof(errbuf), "Hostname verifier setup failed")) {
+            snprintf(res->error, sizeof(res->error), "%s", errbuf);
+            goto done;
+        }
+    }
+
+    jstring accept = (*env)->NewStringUTF(env, "application/json");
+    (*env)->CallVoidMethod(env, conn, set_prop, (*env)->NewStringUTF(env, "Accept"), accept);
+    if (body_len > 0u) {
+        (*env)->CallVoidMethod(env, conn, set_prop, (*env)->NewStringUTF(env, "Content-Type"),
+            (*env)->NewStringUTF(env, "application/json"));
+    }
+    if (bearer_len > 0u) {
+        const char *prefix = "Bearer ";
+        size_t plen = strlen(prefix);
+        uint8_t *ab = malloc(plen + bearer_len);
+        if (ab == NULL) { rp_http_set_err(res, "Out of memory"); goto done; }
+        memcpy(ab, prefix, plen);
+        memcpy(ab + plen, bearer_ptr, bearer_len);
+        jstring jauth = rp_new_jstring(env, ab, plen + bearer_len);
+        free(ab);
+        if (jauth == NULL) { rp_http_set_err(res, "Invalid bearer header"); goto done; }
+        (*env)->CallVoidMethod(env, conn, set_prop, (*env)->NewStringUTF(env, "Authorization"), jauth);
+    }
+    if (rp_exc_text(env, errbuf, sizeof(errbuf), "HTTPS headers failed")) {
+        snprintf(res->error, sizeof(res->error), "%s", errbuf);
+        goto done;
+    }
+
+    if (body_len > 0u) {
+        body_arr = rp_new_jbytes(env, body_ptr, body_len);
+        if (body_arr == NULL) { rp_http_set_err(res, "HTTPS request body conversion failed"); goto done; }
+        (*env)->CallVoidMethod(env, conn, set_do_out, JNI_TRUE);
+        out_stream = (*env)->CallObjectMethod(env, conn, get_os);
+        if (rp_exc_text(env, errbuf, sizeof(errbuf), "HTTPS connect failed") || out_stream == NULL) {
+            snprintf(res->error, sizeof(res->error), "%s", errbuf[0] ? errbuf : "HTTPS connect failed");
+            goto done;
+        }
+        (*env)->CallVoidMethod(env, out_stream, os_write, body_arr);
+        if (rp_exc_text(env, errbuf, sizeof(errbuf), "HTTPS send failed")) {
+            snprintf(res->error, sizeof(res->error), "%s", errbuf);
+            goto done;
+        }
+        (*env)->CallVoidMethod(env, out_stream, os_flush);
+        (*env)->CallVoidMethod(env, out_stream, os_close);
+        if (rp_exc_text(env, errbuf, sizeof(errbuf), "HTTPS send failed")) {
+            snprintf(res->error, sizeof(res->error), "%s", errbuf);
+            goto done;
+        }
+        out_stream = NULL;
+    }
+
+    jint code = (*env)->CallIntMethod(env, conn, get_code);
+    if (rp_exc_text(env, errbuf, sizeof(errbuf), "HTTPS request failed") || code < 100 || code > 599) {
+        snprintf(res->error, sizeof(res->error), "%s", errbuf[0] ? errbuf : "HTTPS request failed");
+        goto done;
+    }
+    if (code >= 400) {
+        in_stream = (*env)->CallObjectMethod(env, conn, get_es);
+    } else {
+        in_stream = (*env)->CallObjectMethod(env, conn, get_is);
+    }
+    if (rp_exc_text(env, errbuf, sizeof(errbuf), "HTTPS response failed")) {
+        snprintf(res->error, sizeof(res->error), "%s", errbuf);
+        goto done;
+    }
+    if (in_stream != NULL) {
+        chunk = (*env)->NewByteArray(env, 8192);
+        if (chunk == NULL || rp_exc_text(env, NULL, 0u, NULL)) {
+            rp_http_set_err(res, "HTTPS read buffer failed");
+            goto done;
+        }
+        for (;;) {
+            jint n = (*env)->CallIntMethod(env, in_stream, is_read, chunk);
+            if (rp_exc_text(env, errbuf, sizeof(errbuf), "HTTPS read failed")) {
+                snprintf(res->error, sizeof(res->error), "%s", errbuf);
+                goto done;
+            }
+            if (n < 0) break;
+            if (n == 0) continue;
+            if ((size_t)n > RP_HTTP_MAX_BODY - buf_len) {
+                rp_http_set_err(res, "HTTPS response body too large");
+                goto done;
+            }
+            size_t need = buf_len + (size_t)n;
+            if (need > buf_cap) {
+                size_t ncap = buf_cap == 0u ? 4096u : buf_cap;
+                while (ncap < need) {
+                    ncap = ncap > RP_HTTP_MAX_BODY / 2u ? RP_HTTP_MAX_BODY : ncap * 2u;
+                }
+                uint8_t *nb = realloc(buf, ncap);
+                if (nb == NULL) { rp_http_set_err(res, "Out of memory reading HTTPS response"); goto done; }
+                buf = nb;
+                buf_cap = ncap;
+            }
+            (*env)->GetByteArrayRegion(env, chunk, 0, n, (jbyte *)(buf + buf_len));
+            if (rp_exc_text(env, errbuf, sizeof(errbuf), "HTTPS body copy failed")) {
+                snprintf(res->error, sizeof(res->error), "%s", errbuf);
+                goto done;
+            }
+            buf_len = need;
+        }
+        (*env)->CallVoidMethod(env, in_stream, is_close);
+        rp_clear_exc(env);
+    }
+    res->status = (int64_t)code;
+    res->body = buf;
+    res->body_len = buf_len;
+    buf = NULL;
+    res->error[0] = '\0';
+    ok = true;
+
+done:
+    if (!ok && res->status >= 0) res->status = -1;
+    if (conn != NULL) {
+        if (disconnect != NULL && !(*env)->ExceptionCheck(env)) {
+            (*env)->CallVoidMethod(env, conn, disconnect);
+            rp_clear_exc(env);
+        }
+    }
+    free(buf);
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return res;
+}
+
+typedef struct RpHttpsJob {
+    const uint8_t *method_ptr; size_t method_len;
+    const uint8_t *url_ptr; size_t url_len;
+    const uint8_t *bearer_ptr; size_t bearer_len;
+    const uint8_t *body_ptr; size_t body_len;
+    uint32_t timeout_ms;
+    const uint8_t *ca_file_ptr; size_t ca_file_len;
+    void *res;
+} RpHttpsJob;
+
+static void *rp_https_job_main(void *arg) {
+    RpHttpsJob *j = (RpHttpsJob *)arg;
+    j->res = rp_https_request_do(
+        j->method_ptr, j->method_len, j->url_ptr, j->url_len,
+        j->bearer_ptr, j->bearer_len, j->body_ptr, j->body_len,
+        j->timeout_ms, j->ca_file_ptr, j->ca_file_len);
+    return NULL;
+}
+
+void *redspine_android_https_request(
+    const uint8_t *method_ptr, size_t method_len,
+    const uint8_t *url_ptr, size_t url_len,
+    const uint8_t *bearer_ptr, size_t bearer_len,
+    const uint8_t *body_ptr, size_t body_len,
+    uint32_t timeout_ms,
+    const uint8_t *ca_file_ptr, size_t ca_file_len) {
+    RpHttpsJob job = {
+        .method_ptr = method_ptr, .method_len = method_len,
+        .url_ptr = url_ptr, .url_len = url_len,
+        .bearer_ptr = bearer_ptr, .bearer_len = bearer_len,
+        .body_ptr = body_ptr, .body_len = body_len,
+        .timeout_ms = timeout_ms,
+        .ca_file_ptr = ca_file_ptr, .ca_file_len = ca_file_len,
+        .res = NULL,
+    };
+    pthread_t th;
+    if (pthread_create(&th, NULL, rp_https_job_main, &job) != 0) {
+        RpHttpResult *res = calloc(1u, sizeof(*res));
+        if (res == NULL) return NULL;
+        res->status = -1;
+        snprintf(res->error, sizeof(res->error), "Could not start HTTPS worker thread");
+        return res;
+    }
+    (void)pthread_join(th, NULL);
+    return job.res;
+}
+
+int64_t redspine_android_https_status(void *handle) {
+    RpHttpResult *r = (RpHttpResult *)handle;
+    return r != NULL ? r->status : -1;
+}
+
+int64_t redspine_android_https_error(void *handle, uint8_t *out, size_t out_cap) {
+    RpHttpResult *r = (RpHttpResult *)handle;
+    if (r == NULL) return 0;
+    size_t n = strlen(r->error);
+    if (out != NULL && out_cap > 0u) {
+        size_t copy = n < out_cap ? n : out_cap;
+        memcpy(out, r->error, copy);
+        return (int64_t)copy;
+    }
+    return (int64_t)n;
+}
+
+uint64_t redspine_android_https_body_len(void *handle) {
+    RpHttpResult *r = (RpHttpResult *)handle;
+    return r != NULL ? (uint64_t)r->body_len : 0u;
+}
+
+uint64_t redspine_android_https_body_copy(void *handle, uint8_t *out, size_t out_cap) {
+    RpHttpResult *r = (RpHttpResult *)handle;
+    if (r == NULL || out == NULL || r->body == NULL || out_cap == 0u) return 0u;
+    size_t copy = r->body_len < out_cap ? r->body_len : out_cap;
+    memcpy(out, r->body, copy);
+    return (uint64_t)copy;
+}
+
+void redspine_android_https_free(void *handle) {
+    RpHttpResult *r = (RpHttpResult *)handle;
+    if (r == NULL) return;
+    free(r->body);
+    free(r);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Android Keystore AES-256-GCM token encryption                             */
+/* ------------------------------------------------------------------------- */
+
+static const char k_hex[] = "0123456789abcdef";
+
+static size_t rp_hex_encode(const uint8_t *src, size_t len, char *out, size_t cap) {
+    if (cap < len * 2u) return 0u;
+    for (size_t i = 0u; i < len; i++) {
+        out[i * 2u] = k_hex[(src[i] >> 4u) & 0x0Fu];
+        out[i * 2u + 1u] = k_hex[src[i] & 0x0Fu];
+    }
+    return len * 2u;
+}
+
+static int rp_hex_value(char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+static size_t rp_hex_decode(const char *src, size_t len, uint8_t *out, size_t cap) {
+    if ((len & 1u) != 0u || cap < len / 2u) return 0u;
+    for (size_t i = 0u; i < len / 2u; i++) {
+        int hi = rp_hex_value(src[i * 2u]);
+        int lo = rp_hex_value(src[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) return 0u;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return len / 2u;
+}
+
+static jmethodID rp_req_mid(JNIEnv *env, jclass cls, const char *name, const char *sig) {
+    jmethodID m = rp_mid(env, cls, name, sig);
+    if (m == NULL) __android_log_print(ANDROID_LOG_WARN, RP_LOG_TAG, "missing method %s%s", name, sig);
+    return m;
+}
+
+/* Returns a local ref to the non-exportable AES key, generating it on first use. */
+static jobject rp_keystore_key(JNIEnv *env, const char *alias_c) {
+    jclass ks_cls = rp_class(env, "java/security/KeyStore");
+    jmethodID ks_get = rp_smid(env, ks_cls, "getInstance", "(Ljava/lang/String;)Ljava/security/KeyStore;");
+    jmethodID ks_load = rp_mid(env, ks_cls, "load", "(Ljava/io/InputStream;[C)V");
+    jmethodID ks_has = rp_mid(env, ks_cls, "containsAlias", "(Ljava/lang/String;)Z");
+    jmethodID ks_get_key = rp_mid(env, ks_cls, "getKey", "(Ljava/lang/String;[C)Ljava/security/Key;");
+    if (ks_get == NULL || ks_load == NULL || ks_has == NULL || ks_get_key == NULL) return NULL;
+    jstring provider = (*env)->NewStringUTF(env, "AndroidKeyStore");
+    jobject ks = (*env)->CallStaticObjectMethod(env, ks_cls, ks_get, provider);
+    if (rp_exc_text(env, NULL, 0u, NULL) || ks == NULL) return NULL;
+    (*env)->CallVoidMethod(env, ks, ks_load, NULL, NULL);
+    if (rp_exc_text(env, NULL, 0u, NULL)) return NULL;
+    jstring alias = (*env)->NewStringUTF(env, alias_c);
+    jboolean has = (*env)->CallBooleanMethod(env, ks, ks_has, alias);
+    if (rp_exc_text(env, NULL, 0u, NULL)) return NULL;
+    if (has == JNI_FALSE) {
+        jclass kg_cls = rp_class(env, "javax/crypto/KeyGenerator");
+        jmethodID kg_get = rp_smid(env, kg_cls, "getInstance", "(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;");
+        jmethodID kg_init = rp_mid(env, kg_cls, "init", "(Ljava/security/spec/AlgorithmParameterSpec;)V");
+        jmethodID kg_gen = rp_mid(env, kg_cls, "generateKey", "()Ljavax/crypto/SecretKey;");
+        jclass b_cls = rp_class(env, "android/security/keystore/KeyGenParameterSpec$Builder");
+        jmethodID b_ctor = rp_mid(env, b_cls, "<init>", "(Ljava/lang/String;I)V");
+        jmethodID b_modes = rp_mid(env, b_cls, "setBlockModes", "([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;");
+        jmethodID b_pad = rp_mid(env, b_cls, "setEncryptionPaddings", "([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;");
+        jmethodID b_size = rp_mid(env, b_cls, "setKeySize", "(I)Landroid/security/keystore/KeyGenParameterSpec$Builder;");
+        jmethodID b_build = rp_mid(env, b_cls, "build", "()Landroid/security/keystore/KeyGenParameterSpec;");
+        jclass str_cls = rp_class(env, "java/lang/String");
+        if (kg_get == NULL || kg_init == NULL || kg_gen == NULL || b_ctor == NULL ||
+            b_modes == NULL || b_pad == NULL || b_size == NULL || b_build == NULL || str_cls == NULL) {
+            return NULL;
+        }
+        jstring aes = (*env)->NewStringUTF(env, "AES");
+        jstring prov = (*env)->NewStringUTF(env, "AndroidKeyStore");
+        jobject kg = (*env)->CallStaticObjectMethod(env, kg_cls, kg_get, aes, prov);
+        if (rp_exc_text(env, NULL, 0u, NULL) || kg == NULL) return NULL;
+        jobject builder = (*env)->NewObject(env, b_cls, b_ctor, alias, (jint)(1 | 2));
+        if (rp_exc_text(env, NULL, 0u, NULL) || builder == NULL) return NULL;
+        jobjectArray modes = (*env)->NewObjectArray(env, 1, str_cls, (*env)->NewStringUTF(env, "GCM"));
+        jobjectArray pads = (*env)->NewObjectArray(env, 1, str_cls, (*env)->NewStringUTF(env, "NoPadding"));
+        if (rp_exc_text(env, NULL, 0u, NULL) || modes == NULL || pads == NULL) return NULL;
+        (*env)->CallObjectMethod(env, builder, b_modes, modes);
+        (*env)->CallObjectMethod(env, builder, b_pad, pads);
+        (*env)->CallObjectMethod(env, builder, b_size, (jint)256);
+        jobject spec = (*env)->CallObjectMethod(env, builder, b_build);
+        if (rp_exc_text(env, NULL, 0u, NULL) || spec == NULL) return NULL;
+        (*env)->CallVoidMethod(env, kg, kg_init, spec);
+        if (rp_exc_text(env, NULL, 0u, NULL)) return NULL;
+        jobject generated = (*env)->CallObjectMethod(env, kg, kg_gen);
+        if (rp_exc_text(env, NULL, 0u, NULL) || generated == NULL) return NULL;
+    }
+    jobject key = (*env)->CallObjectMethod(env, ks, ks_get_key, alias, NULL);
+    if (rp_exc_text(env, NULL, 0u, NULL) || key == NULL) return NULL;
+    return key;
+}
+
+uint64_t redspine_android_keystore_available(void) {
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
+    uint64_t ok = 0u;
+    jclass ks_cls = rp_class(env, "java/security/KeyStore");
+    jmethodID ks_get = rp_smid(env, ks_cls, "getInstance", "(Ljava/lang/String;)Ljava/security/KeyStore;");
+    jmethodID ks_load = rp_mid(env, ks_cls, "load", "(Ljava/io/InputStream;[C)V");
+    if (ks_get != NULL && ks_load != NULL) {
+        jobject ks = (*env)->CallStaticObjectMethod(env, ks_cls, ks_get, (*env)->NewStringUTF(env, "AndroidKeyStore"));
+        if (!rp_exc_text(env, NULL, 0u, NULL) && ks != NULL) {
+            (*env)->CallVoidMethod(env, ks, ks_load, NULL, NULL);
+            if (!rp_exc_text(env, NULL, 0u, NULL)) ok = 1u;
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ok;
+}
+
+uint64_t redspine_android_keystore_delete(void) {
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
+    uint64_t ok = 0u;
+    jclass ks_cls = rp_class(env, "java/security/KeyStore");
+    jmethodID ks_get = rp_smid(env, ks_cls, "getInstance", "(Ljava/lang/String;)Ljava/security/KeyStore;");
+    jmethodID ks_load = rp_mid(env, ks_cls, "load", "(Ljava/io/InputStream;[C)V");
+    jmethodID ks_has = rp_mid(env, ks_cls, "containsAlias", "(Ljava/lang/String;)Z");
+    jmethodID ks_del = rp_mid(env, ks_cls, "deleteEntry", "(Ljava/lang/String;)V");
+    if (ks_get != NULL && ks_load != NULL && ks_has != NULL && ks_del != NULL) {
+        jobject ks = (*env)->CallStaticObjectMethod(env, ks_cls, ks_get, (*env)->NewStringUTF(env, "AndroidKeyStore"));
+        if (!rp_exc_text(env, NULL, 0u, NULL) && ks != NULL) {
+            (*env)->CallVoidMethod(env, ks, ks_load, NULL, NULL);
+            if (!rp_exc_text(env, NULL, 0u, NULL)) {
+                jstring alias = (*env)->NewStringUTF(env, RP_KEY_ALIAS);
+                jboolean has = (*env)->CallBooleanMethod(env, ks, ks_has, alias);
+                if (!rp_exc_text(env, NULL, 0u, NULL)) {
+                    if (has != JNI_FALSE) {
+                        (*env)->CallVoidMethod(env, ks, ks_del, alias);
+                        if (!rp_exc_text(env, NULL, 0u, NULL)) ok = 1u;
+                    } else {
+                        ok = 1u;
+                    }
+                }
+            }
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ok;
+}
+
+uint64_t redspine_android_keystore_encrypt(
+    const uint8_t *plain_ptr, size_t plain_len, uint8_t *out_ptr, size_t out_cap) {
+    if (plain_ptr == NULL || plain_len == 0u || plain_len > 4096u || out_ptr == NULL || out_cap < 16u) return 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 64) != 0) { rp_detach_env(attached); return 0u; }
+    uint64_t written = 0u;
+    jobject key = rp_keystore_key(env, RP_KEY_ALIAS);
+    if (key == NULL) goto done;
+    jclass cipher_cls = rp_class(env, "javax/crypto/Cipher");
+    jmethodID c_get = rp_smid(env, cipher_cls, "getInstance", "(Ljava/lang/String;)Ljavax/crypto/Cipher;");
+    jmethodID c_init = rp_req_mid(env, cipher_cls, "init", "(ILjava/security/Key;)V");
+    jmethodID c_iv = rp_mid(env, cipher_cls, "getIV", "()[B");
+    jmethodID c_final = rp_mid(env, cipher_cls, "doFinal", "([B)[B");
+    if (c_get == NULL || c_init == NULL || c_iv == NULL || c_final == NULL) goto done;
+    jobject cipher = (*env)->CallStaticObjectMethod(env, cipher_cls, c_get, (*env)->NewStringUTF(env, "AES/GCM/NoPadding"));
+    if (rp_exc_text(env, NULL, 0u, NULL) || cipher == NULL) goto done;
+    (*env)->CallVoidMethod(env, cipher, c_init, (jint)1, key);
+    if (rp_exc_text(env, NULL, 0u, NULL)) goto done;
+    jbyteArray iv = (jbyteArray)(*env)->CallObjectMethod(env, cipher, c_iv);
+    if (rp_exc_text(env, NULL, 0u, NULL) || iv == NULL) goto done;
+    jbyteArray plain_arr = rp_new_jbytes(env, plain_ptr, plain_len);
+    if (plain_arr == NULL) goto done;
+    jbyteArray ct = (jbyteArray)(*env)->CallObjectMethod(env, cipher, c_final, plain_arr);
+    if (rp_exc_text(env, NULL, 0u, NULL) || ct == NULL) goto done;
+    jsize iv_len = (*env)->GetArrayLength(env, iv);
+    jsize ct_len = (*env)->GetArrayLength(env, ct);
+    if (iv_len <= 0 || iv_len > 64 || ct_len <= 0 || ct_len > 4096) goto done;
+    uint8_t iv_bytes[64];
+    uint8_t ct_bytes[4096];
+    (*env)->GetByteArrayRegion(env, iv, 0, iv_len, (jbyte *)iv_bytes);
+    (*env)->GetByteArrayRegion(env, ct, 0, ct_len, (jbyte *)ct_bytes);
+    if (rp_exc_text(env, NULL, 0u, NULL)) goto done;
+    size_t needed = 3u + (size_t)iv_len * 2u + 1u + (size_t)ct_len * 2u;
+    if (needed > out_cap) goto done;
+    memcpy(out_ptr, "v1:", 3u);
+    size_t off = 3u;
+    off += rp_hex_encode(iv_bytes, (size_t)iv_len, (char *)(out_ptr + off), out_cap - off);
+    out_ptr[off++] = ':';
+    off += rp_hex_encode(ct_bytes, (size_t)ct_len, (char *)(out_ptr + off), out_cap - off);
+    written = (uint64_t)off;
+
+done:
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return written;
+}
+
+uint64_t redspine_android_keystore_decrypt(
+    const uint8_t *enc_ptr, size_t enc_len, uint8_t *out_ptr, size_t out_cap) {
+    if (enc_ptr == NULL || out_ptr == NULL || out_cap == 0u || enc_len < 6u || enc_len > 16384u) return 0u;
+    if (memcmp(enc_ptr, "v1:", 3u) != 0) return 0u;
+    size_t colon = 0u;
+    for (size_t i = 3u; i < enc_len; i++) {
+        if (enc_ptr[i] == ':') { colon = i; break; }
+    }
+    if (colon == 0u || colon <= 3u || colon + 1u >= enc_len) return 0u;
+    size_t iv_hex = colon - 3u;
+    size_t ct_hex = enc_len - colon - 1u;
+    if ((iv_hex & 1u) != 0u || (ct_hex & 1u) != 0u || iv_hex / 2u > 64u || ct_hex / 2u > 4096u) return 0u;
+    uint8_t iv_bytes[64];
+    uint8_t ct_bytes[4096];
+    if (rp_hex_decode((const char *)(enc_ptr + 3u), iv_hex, iv_bytes, sizeof(iv_bytes)) != iv_hex / 2u) return 0u;
+    if (rp_hex_decode((const char *)(enc_ptr + colon + 1u), ct_hex, ct_bytes, sizeof(ct_bytes)) != ct_hex / 2u) return 0u;
+
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 64) != 0) { rp_detach_env(attached); return 0u; }
+    uint64_t written = 0u;
+    jobject key = rp_keystore_key(env, RP_KEY_ALIAS);
+    if (key == NULL) goto done;
+    jclass cipher_cls = rp_class(env, "javax/crypto/Cipher");
+    jmethodID c_get = rp_smid(env, cipher_cls, "getInstance", "(Ljava/lang/String;)Ljavax/crypto/Cipher;");
+    jmethodID c_init = rp_req_mid(env, cipher_cls, "init", "(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V");
+    jmethodID c_final = rp_mid(env, cipher_cls, "doFinal", "([B)[B");
+    jclass gcm_cls = rp_class(env, "javax/crypto/spec/GCMParameterSpec");
+    jmethodID gcm_ctor = rp_mid(env, gcm_cls, "<init>", "(I[B)V");
+    if (c_get == NULL || c_init == NULL || c_final == NULL || gcm_ctor == NULL) goto done;
+    jobject cipher = (*env)->CallStaticObjectMethod(env, cipher_cls, c_get, (*env)->NewStringUTF(env, "AES/GCM/NoPadding"));
+    if (rp_exc_text(env, NULL, 0u, NULL) || cipher == NULL) goto done;
+    jbyteArray iv_arr = rp_new_jbytes(env, iv_bytes, iv_hex / 2u);
+    if (iv_arr == NULL) goto done;
+    jobject spec = (*env)->NewObject(env, gcm_cls, gcm_ctor, (jint)128, iv_arr);
+    if (rp_exc_text(env, NULL, 0u, NULL) || spec == NULL) goto done;
+    (*env)->CallVoidMethod(env, cipher, c_init, (jint)2, key, spec);
+    if (rp_exc_text(env, NULL, 0u, NULL)) goto done;
+    jbyteArray ct_arr = rp_new_jbytes(env, ct_bytes, ct_hex / 2u);
+    if (ct_arr == NULL) goto done;
+    jbyteArray plain_arr = (jbyteArray)(*env)->CallObjectMethod(env, cipher, c_final, ct_arr);
+    if (rp_exc_text(env, NULL, 0u, NULL) || plain_arr == NULL) goto done;
+    jsize plain_len = (*env)->GetArrayLength(env, plain_arr);
+    if (plain_len <= 0 || (size_t)plain_len > out_cap) goto done;
+    (*env)->GetByteArrayRegion(env, plain_arr, 0, plain_len, (jbyte *)out_ptr);
+    if (rp_exc_text(env, NULL, 0u, NULL)) goto done;
+    written = (uint64_t)plain_len;
+
+done:
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return written;
+}

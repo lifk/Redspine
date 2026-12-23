@@ -126,12 +126,22 @@ More detail in [product doc §8](docs/design/01-product.md#8-open-product-questi
   - `packages/sync-store`: strict codec for all 11 sync ops, transactional persistence, replay/conflict copies, pull paging/410, epoch 409, snapshot personal JSON.
   - `packages/egress`: OpenSSL FFI HTTPS + raw TLS stream with chain/hostname verification and no plaintext fallback (Linux x86-64).
   - `packages/metadata`: ISBN-10/13 validation + OpenLibrary search/ISBN parsing + covers, wired to `GET /api/v1/metadata/lookup`.
-  - `packages/android`: product app pairs via code, stores/reuses Bearer token, renders real catalog, downloads and reads EPUBs with reflowable pagination and PDFs with on-device PDFium rasterization + a Vulkan image pass, followed by dwell-gated evidence/position sync + resume + persistent outbox; EPUB pages support line-based highlight/note annotations. APK builds arm64-v8a signed, no DEX, with pinned `libpdfium.so`.
-- **Verification:** offline CI gate (`REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 REDSPINE_SKIP_ANDROID=1 bash scripts/verify-m2.sh`) passes **17/17**; full local run passes **20/20**; Android runtime suites pass **56/56** (pairing/catalog), **65/65** (EPUB reader/annotations) and **37/37** (PDF fixed-pages reader) on an API 35 emulator, with **26/26** Android core tests. Benchmark: ~118.8 EPUB ingests/s, p50 7.64 ms/book ([docs/measurements/M3-ingest.md](docs/measurements/M3-ingest.md)).
-- **CI:** `.github/workflows/ci.yml` runs workspace check/tests, web build/tests, server live tests (offline gate), Android core tests + APK build, plus a non-blocking public-network smoke job, using pinned Blood v0.0.19 (`.blood-version`).
-- **Still open / not production-ready:** PDF zoom/pan/rotation, TOC/bookmarks and text search, cross-page selection/note-edit UI, Android TLS/Keystore/soft IME, ingest job queue/covers/auto-approve and broader metadata claims/cache/providers, acquisition IRC worker, sync compaction/archive, physical-device Android checks. See [docs/measurements](docs/measurements/README.md) and the gap register.
+  - `packages/android`: product app pairs via code, stores/reuses a Keystore-encrypted Bearer token, connects over HTTPS (platform certificate + hostname verification, optional explicit CA file), renders real catalog, downloads and reads EPUBs with reflowable pagination and PDFs with on-device PDFium rasterization + a Vulkan image pass, followed by dwell-gated evidence/position sync + resume + persistent outbox; EPUB pages support line-based highlight/note annotations. APK builds arm64-v8a signed, no DEX, with pinned `libpdfium.so`.
+- **Verification:** offline CI gate (`REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 REDSPINE_SKIP_ANDROID=1 bash scripts/verify-m2.sh`) passes **17/17**; full local run passes **20/20**; Android runtime suites pass **57/57** (pairing/catalog), **65/65** (EPUB reader/annotations), **37/37** (PDF fixed-pages reader) and **41/41** (HTTPS/TLS + Keystore) on an API 35 emulator, with **26/26** Android core tests. Benchmark: ~118.8 EPUB ingests/s, p50 7.64 ms/book ([docs/measurements/M3-ingest.md](docs/measurements/M3-ingest.md)).
+- **CI:** `.github/workflows/ci.yml` runs workspace check/tests, web build/tests, server live tests (offline gate), Android core tests + APK build, plus a non-blocking public-network smoke job, using pinned Blood v0.0.19 (`.blood-version`). `.github/workflows/preview.yml` builds, smoke-tests and uploads the downloadable `redspine-preview-bundle` (real server + Web admin + demo fixtures) for feedback.
+- **Still open / not production-ready:** PDF zoom/pan/rotation, TOC/bookmarks and text search, cross-page selection/note-edit UI, Android soft-keyboard IME polish, ingest job queue/covers/auto-approve and broader metadata claims/cache/providers, acquisition IRC worker, sync compaction/archive, physical-device Android checks. See [docs/measurements](docs/measurements/README.md) and the gap register.
 
-### Repository layout (current)
+### Quick preview (server + web admin)
+
+For fast feedback on the real server and Web admin, run:
+
+```bash
+bash scripts/preview.sh
+```
+
+It builds the Blood server if needed, serves the real Web admin at `http://127.0.0.1:8090/admin/`, seeds an EPUB, a PDF and a catalog-only work, and prints the demo login (`demo` / `redspine-demo`) and a single-use Android pairing code. Use `--reset` for a fresh library or `--smoke` for a CI-style health/admin check. The **Preview bundle** GitHub Actions workflow builds the same thing as a downloadable `redspine-preview-bundle` artifact (self-contained `redspine-server` + `web/` + fixtures + `./scripts/preview.sh`), smoke-tests it, and uploads it on every push/PR or manual dispatch; extract it and run `./scripts/preview.sh` with no Blood toolchain required. See `.github/workflows/preview.yml` and `scripts/preview.sh`.
+
+## Repository layout (current)
 
 ```text
 redspine/
