@@ -3,7 +3,7 @@ FROM ubuntu:24.04 AS build
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential clang lld libsodium-dev libssl-dev libfreetype-dev libharfbuzz-dev \
-      pkg-config openssl ca-certificates curl git xz-utils unzip zip python3 lsb-release gnupg \
+      pkg-config openssl ca-certificates curl git xz-utils unzip zip python3 lsb-release gnupg software-properties-common \
     && curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh \
     && bash /tmp/llvm.sh 22 \
     && if [ -x /usr/bin/ld.lld-22 ]; then ln -sf /usr/bin/ld.lld-22 /usr/local/bin/ld.lld; fi \
