@@ -513,6 +513,10 @@ test "metadata cache, claims, locks, enrichment and durable job queue" {
             assert works_page.items[0].cover_url == detail.cover_url
             let blocked_cover: CoverFetchOutcome = cover_fetch_and_store(work_id.clone(), "https://evil.example/cover.jpg".clone(), now_ms(), true)
             assert blocked_cover is .Invalid
+            let blocked_gb: CoverFetchBytes = cover_fetch_bytes("https://books.google.com/books/content?x=1&evil=yes".clone())
+            assert blocked_gb is .Invalid
+            let blocked_gb2: CoverFetchBytes = cover_fetch_bytes("https://books.google.com/books/content?id=abc&x=<script>".clone())
+            assert blocked_gb2 is .Invalid
 
             let accept_missing: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/accept").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"field\":\"title\",\"source_kind\":\"provider\",\"source_name\":\"nope\"}"))
             assert accept_missing.status == 404u16
@@ -916,4 +920,92 @@ test "acquisition protocol parses IRC lines, results, DCC offers and enforces po
         false
     } catch { _ => true }
     assert size_rejected
+}
+
+test "metadata Google Books fixture flows through lookup cache, claims and accept" {
+    let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("REDSPINE_METADATA_FIXTURE", "1"), ("REDSPINE_GOOGLEBOOKS_FIXTURE", "1")])?
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Fixed(env_map), SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 12u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            let created: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Google Target".clone(),
+                authors: ["Unknown Author".clone()],
+                subtitle: Option.None,
+                description: Option.None,
+            }))
+            assert created.status == 201u16
+            let work_id: str = created.json<WorkView>()?.id.clone()
+
+            let lookup_miss: http.TestRes = srv.call(http.TestReq.get("/api/v1/metadata/lookup?isbn=9780441013593").header("Cookie", cookie.clone()))
+            assert lookup_miss.status == 200u16
+            assert header_clone(lookup_miss, "X-Redspine-Metadata-Cache") == "miss"
+            assert header_clone(lookup_miss, "X-Redspine-Metadata-Outcome") == "ok"
+            let body1: MetadataLookupResponse = lookup_miss.json<MetadataLookupResponse>()?
+            assert body1.candidates.len() == 2u64
+            assert body1.candidates[0].source == "fixture"
+            let gb = body1.candidates[1].clone()
+            assert gb.source == "googlebooks" && gb.source_ref == "gb:fixture:9780441013593"
+            assert gb.title == "Dune" && gb.subtitle == "Deluxe Edition"
+            assert gb.authors.len() == 1u64 && gb.authors[0] == "Frank Herbert"
+            assert gb.publishers.len() == 1u64 && gb.publishers[0] == "Chilton Books"
+            assert gb.publish_year == Option.Some(1965u64) && gb.isbn13 == Option.Some("9780441013593".clone())
+            assert gb.cover_url == ""
+            let lookup_hit: http.TestRes = srv.call(http.TestReq.get("/api/v1/metadata/lookup?isbn=9780441013593").header("Cookie", cookie.clone()))
+            assert lookup_hit.status == 200u16
+            assert header_clone(lookup_hit, "X-Redspine-Metadata-Cache") == "hit"
+            let body2: MetadataLookupResponse = lookup_hit.json<MetadataLookupResponse>()?
+            assert body2.candidates.len() == 2u64 && body2.candidates[1].source == "googlebooks"
+
+            let enrich_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/enrich").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"isbn\":\"9780441013593\"}"))
+            assert enrich_res.status == 200u16
+            let enrich: MetadataEnrichResponse = enrich_res.json<MetadataEnrichResponse>()?
+            assert enrich.job.kind == "metadata.enrich" && enrich.job.state == "succeeded"
+            let jr: MetadataEnrichJobResult = std.json.decode<MetadataEnrichJobResult>(enrich.job.result_json.clone())?
+            assert jr.cache_hit == true && jr.outcome == "ok"
+            assert jr.candidates == 2u64
+            assert jr.claims_recorded == 7u64
+            assert jr.applied_fields.len() == 2u64
+            assert jr.applied_fields[0] == "subtitle" && jr.applied_fields[1] == "first_published"
+            assert enrich.metadata.fields[0].field == "title" && enrich.metadata.fields[0].current_value == "Google Target"
+            assert enrich.metadata.fields[1].current_value == "Deluxe Edition"
+            assert enrich.metadata.fields[0].claims.len() >= 3u64
+            let mut_gb_title_claim: bool = false
+            let mut_gb_subtitle_claim: bool = false
+            let mut_gb_author_claim: bool = false
+            for i in 0..enrich.metadata.fields[0].claims.len() {
+                let c = enrich.metadata.fields[0].claims[i].clone()
+                if c.source_kind == "provider" && c.source_name == "googlebooks" && c.source_ref == "gb:fixture:9780441013593" {
+                    mut_gb_title_claim = true
+                }
+            }
+            assert mut_gb_title_claim
+            for i in 0..enrich.metadata.fields[1].claims.len() {
+                let c = enrich.metadata.fields[1].claims[i].clone()
+                if c.source_kind == "provider" && c.source_name == "googlebooks" { mut_gb_subtitle_claim = true }
+            }
+            assert mut_gb_subtitle_claim
+            for i in 0..enrich.metadata.fields[2].claims.len() {
+                let c = enrich.metadata.fields[2].claims[i].clone()
+                if c.source_kind == "provider" && c.source_name == "googlebooks" { mut_gb_author_claim = true }
+            }
+            assert mut_gb_author_claim
+            assert enrich.metadata.fields[4].field == "first_published" && enrich.metadata.fields[4].current_value == "1965"
+
+            let accept_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/accept").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"field\":\"title\",\"source_kind\":\"provider\",\"source_name\":\"googlebooks\"}"))
+            assert accept_res.status == 200u16
+            let accepted: MetadataReviewResponse = accept_res.json<MetadataReviewResponse>()?
+            assert accepted.fields[0].current_value == "Dune" && accepted.fields[0].locked == true
+            let detail_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}").header("Cookie", cookie.clone()))
+            let detail: WorkDetail = detail_res.json<WorkDetail>()?
+            assert detail.title == "Dune"
+        }
+    }
 }

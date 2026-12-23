@@ -329,6 +329,7 @@ def main():
     env["REDSPINE_WEB_DIR"] = str(ROOT / "web")
     if os.environ.get("REDSPINE_SKIP_PUBLIC"):
         env["REDSPINE_METADATA_FIXTURE"] = "1"
+        env["REDSPINE_GOOGLEBOOKS_FIXTURE"] = "1"
     # Loopback mock IRC-over-TLS server for the acquisition UI flow.
     certs = REPO / "packages" / "egress" / "fixtures" / "tls"
     if not (certs / "server.crt").exists() or not (certs / "server.key").exists() or not (certs / "ca.crt").exists():
@@ -629,8 +630,11 @@ def main():
             st = wait_text(m, "Metadata enriched — review suggestions below", direction=1, timeout=30.0)
             st = wait_text(m, "provider:fixture", direction=1, timeout=20.0)
             assert "Dune" in st["screenText"], st["screenText"]
+            st = wait_text(m, "provider:googlebooks", direction=1, timeout=20.0)
+            assert "Deluxe Edition" in st["screenText"], st["screenText"]
             assert any(c.startswith("button:Accept claim") for c in st["controls"]), st["controls"]
             m.shot(str(EVIDENCE / "real-metadata-sources.png"))
+            log.append("metadata sources panel shows Google Books provider claims alongside fixture claims (Deluxe Edition subtitle claim)")
             # Interactive cover management on work detail: remove -> replace from URL -> provider fetch.
             bring_control(m, "Remove cover", direction=-1)
             wait_cover_image(m, "work detail cover preview")

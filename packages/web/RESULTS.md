@@ -727,3 +727,10 @@ sources and evidence changed.
 - **Tests:** VM test covers paths/body, list/parse, validation, POST/CSRF/kind, 201 notice, cancel/retry POSTs and refresh requests, 503 error and 401 reset (**35/35**). Real-browser smoke starts `mock_irc_tls.py`, sets the server IRC env, queues a request from the Imports UI, refreshes to `import_queued`, verifies `Selected: The Quiet River — Test Author · epub`, opens the staged import (`The Quiet River.epub`) and checks Jobs shows succeeded `acquire.irc`; mock ends `MOCK_OK`; `WEB REAL SMOKE OK`.
 - **Artifact:** `web/surface.wasm` **1,463,274 B**, SHA-256 `33928ab58e860ebfea6c4f477e53fd2ed0211bbf18c2eb50c66a4061dc7eb999`.
 - **Limits:** UI list has no pagination/result picker; acquisition panel is separate from Jobs; no auto-refresh polling (Refresh acquisition requests button); no IRC credential configuration UI (env-only).
+
+## Extension — Google Books provider evidence in Web metadata UI (2026-12-23)
+
+- **Lookup/claims UI:** existing candidate meta renders `source` (now shows `googlebooks`) and metadata sources render provider claims with `provider:googlebooks` alongside `provider:fixture`/`provider:openlibrary`.
+- **Tests:** VM metadata parser test covers Google Books candidate fields (`source`, `source_ref`, subtitle, publisher, ISBN, cover URL) → **36/36** VM tests. Real-browser smoke (offline mode sets `REDSPINE_GOOGLEBOOKS_FIXTURE=1`) re-enriches a work, waits for `provider:googlebooks`, verifies the Google `Deluxe Edition` subtitle claim alongside fixture claims, saves `evidence/real-metadata-sources.png`, and logs the Google Books panel check; `WEB REAL SMOKE OK`.
+- **Artifact:** `web/surface.wasm` unchanged **1,463,274 B**, SHA-256 `33928ab58e860ebfea6c4f477e53fd2ed0211bbf18c2eb50c66a4061dc7eb999`.
+- **Limits:** provider choice is automatic (both queried, OpenLibrary first); no per-provider toggle or priority UI yet; Google cover thumbnails are fetched only for allowlisted `books.google.com/books/content` URLs.

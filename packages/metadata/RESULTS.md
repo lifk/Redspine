@@ -51,3 +51,12 @@ candidate source=openlibrary title=The Left Hand of Darkness authors=Ursula K. L
 - No server persistence of metadata claims, no admin review/accept endpoint, no enrichment job/queue, no cover image download/proxy. `/api/v1/metadata/lookup` is read-only lookup.
 - Only `search.json` fields `key,title,author_name,first_publish_year,publisher,isbn,cover_i`; no editions/edition-specific ISBN selection; ISBN lookup stamps the requested canonical ISBN on returned records.
 - Live tests require network access; CI should use the recorded fixtures (`parse_openlibrary`)
+
+---
+
+## Google Books provider + combined lookup (2026-12-23)
+
+- **Adapter:** `gb_isbn_path`, `gb_search_path`, `parse_googlebooks`, `gb_year`, `gb_cover_url`, `lookup_googlebooks_isbn`, `lookup_googlebooks_search`; optional `GOOGLE_BOOKS_API_KEY`/`REDSPINE_GOOGLEBOOKS_KEY` appended to requests; covers normalized to `https://books.google.com/books/content?...`; `lookup_isbn_all`/`lookup_search_all` combine OpenLibrary then Google Books and fall back to whichever provider succeeds if the other errors (e.g. HTTP 429 quota). CLI `isbn`/`search` now use the combined lookups.
+- **Fixtures:** `fixtures/googlebooks_search_dune.json`, `fixtures/googlebooks_isbn_left_hand.json`.
+- **Tests:** `blood test packages/metadata` → **4/4** (new path/encoding/year/cover URL/fixture parse/empty/malformed checks); live metadata via combined lookup still **11/11** (OpenLibrary fallback keeps online lookup working when Google Books rate-limits).
+- **Limits:** Google Books unauthenticated quota can return 429; set `GOOGLE_BOOKS_API_KEY` for reliability. No Hardcover/Internet Archive/ISBNdb adapters yet; no provider-specific priority weighting beyond existing confidence.

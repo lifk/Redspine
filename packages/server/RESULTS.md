@@ -360,3 +360,13 @@ python3 packages/server/live_sync_test.py --binary <tmp>/redspine-server --port 
 - **Config:** `REDSPINE_IRC_HOST`, `PORT`, `CHANNEL`, `BOT`, `NICK`, `CA_FILE`, `TIMEOUT_MS`, `ALLOW_LOOPBACK` (test only).
 - **Verification:** `blood test packages/server` → **18/18** (new protocol/policy test + API config/auth checks); `live_acquire_test.py` → **22/22** with `mock_irc_tls.py` TLS IRC + DCC loopback server (MOCK_OK, search/echo/DCC, import needs_review with 704 units, approved asset byte-exact, jobs listed); offline gate includes `server_live_acquire` → **PASS=19 FAIL=0**.
 - **Limits:** first allowed result only; no IRC auth/SASL/IPv6/proxy; single ticker worker; no result picker or auto-approve; tested against mock TLS local server only.
+
+---
+
+## Google Books metadata provider in cached lookup/claims (2026-12-23)
+
+- **Pipeline:** `metadata_lookup_cached` now calls `lookup_isbn_all`/`lookup_search_all` (OpenLibrary + Google Books, per-provider fallback). Offline `REDSPINE_GOOGLEBOOKS_FIXTURE=1` (alone or combined with `REDSPINE_METADATA_FIXTURE=1`) supplies deterministic Google Books candidates; `REDSPINE_GOOGLEBOOKS_FIXTURE` and `GOOGLE_BOOKS_API_KEY` pass through Docker Compose.
+- **Claims/accept:** enrichment records claims for up to 6 combined candidates; new server test confirms Google Books title/subtitle/authors/first_published claims, cache hit headers, automatic empty-field apply and accepting `provider:googlebooks` updates the work title to `Dune`.
+- **Covers:** `covers.blood` now allowlists `https://books.google.com/books/content?` URLs with strict `id=` + character validation and stores covers with source `googlebooks`; invalid Google cover URLs are rejected without network.
+- **Verification:** `blood test packages/server` → **19/19** (new Google Books fixture pipeline test; cover test adds invalid Google cover URL rejection); `live_metadata_test.py` → **11/11**; offline gate **PASS=19 FAIL=0**.
+- **Limits:** Google Books unauthenticated quota can return HTTP 429 (falls back to OpenLibrary); no Google volume editions/TOC; no Hardcover provider yet.

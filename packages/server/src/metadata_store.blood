@@ -4,6 +4,7 @@ namespace redspine_server
 pub const METADATA_CACHE_TTL_S: u64 = 86_400u64
 pub const METADATA_EMPTY_TTL_S: u64 = 300u64
 pub const METADATA_FIXTURE_ENV: str = "REDSPINE_METADATA_FIXTURE"
+pub const METADATA_GOOGLEBOOKS_FIXTURE_ENV: str = "REDSPINE_GOOGLEBOOKS_FIXTURE"
 
 @derive(sql.Row)
 struct MetadataCacheRow {
@@ -78,14 +79,22 @@ pub fn metadata_cache_key(isbn: str, q: str, author: str, limit: u64) -> str {
     "search:${std.text.lower(q.trim())}|${std.text.lower(author.trim())}|${limit}"
 }
 
-pub fn metadata_fixture_enabled() -> bool needs { std.sys.Env } {
-    match std.sys.Env.var(METADATA_FIXTURE_ENV) {
+pub fn metadata_env_flag(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
         .Some(v) => {
             let t: str = v.trim().clone()
             t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
         }
         .None => false,
     }
+}
+
+fn metadata_fixture_enabled() -> bool needs { std.sys.Env } {
+    metadata_env_flag(METADATA_FIXTURE_ENV.clone())
+}
+
+fn metadata_googlebooks_fixture_enabled() -> bool needs { std.sys.Env } {
+    metadata_env_flag(METADATA_GOOGLEBOOKS_FIXTURE_ENV.clone())
 }
 
 fn metadata_cache_get(key: str, now_ms: i64) -> Option<MetadataCacheRow> needs { sql.Db } fails { sql.Error } {
@@ -214,6 +223,64 @@ pub fn metadata_fixture_candidates(isbn: str, q: str, author: str, limit: u64) -
     out
 }
 
+/// Deterministic offline Google Books provider fixture (tests/dev only).
+pub fn metadata_googlebooks_fixture_candidates(isbn: str, q: str, author: str, limit: u64) -> Vec<redspine_metadata.ProviderCandidate> {
+    let out: Vec<redspine_metadata.ProviderCandidate> = []
+    if isbn == "9780000000002" || std.text.lower(q.trim()) == "zzzz-no-match" {
+        return out
+    }
+    if isbn == "9780441013593" {
+        out.push(redspine_metadata.ProviderCandidate {
+            source: "googlebooks".clone()
+            source_ref: "gb:fixture:9780441013593".clone()
+            title: "Dune".clone()
+            subtitle: "Deluxe Edition".clone()
+            authors: ["Frank Herbert".clone()]
+            publish_year: Option.Some(1965u64)
+            publishers: ["Chilton Books".clone()]
+            isbn13: Option.Some("9780441013593".clone())
+            cover_id: Option.None
+            cover_url: "".clone()
+        })
+        return out
+    }
+    if isbn.len() > 0u64 {
+        let a = if author.trim().len > 0u64 { author.trim().clone() } else { "Google Books Author".clone() }
+        out.push(redspine_metadata.ProviderCandidate {
+            source: "googlebooks".clone()
+            source_ref: "gb:fixture:isbn:${isbn}".clone()
+            title: "Google ISBN ${isbn}".clone()
+            subtitle: "".clone()
+            authors: [a]
+            publish_year: Option.Some(2001u64)
+            publishers: ["Google Books".clone()]
+            isbn13: Option.Some(isbn.clone())
+            cover_id: Option.None
+            cover_url: "".clone()
+        })
+        return out
+    }
+    let title = if q.trim().len > 0u64 { q.trim().clone() } else { "Fixture Book".clone() }
+    let a = if author.trim().len > 0u64 { author.trim().clone() } else { "Google Books Author".clone() }
+    let n: u64 = if limit == 0u64 { 1u64 } else if limit > 2u64 { 2u64 } else { limit }
+    for i in 0..n {
+        let t: str = if i == 0u64 { title.clone() } else { "${title} (Google Books edition)".clone() }
+        out.push(redspine_metadata.ProviderCandidate {
+            source: "googlebooks".clone()
+            source_ref: "gb:fixture:search:${i + 1u64}".clone()
+            title: t
+            subtitle: "".clone()
+            authors: [a.clone()]
+            publish_year: Option.Some(1970u64 + i)
+            publishers: ["Google Books".clone()]
+            isbn13: Option.None
+            cover_id: Option.None
+            cover_url: "".clone()
+        })
+    }
+    out
+}
+
 pub fn metadata_lookup_cached(
     isbn: str, q: str, author: str, limit: u64, now_ms: i64,
 ) -> Result<LookupOutcome, redspine_metadata.MetadataError>
@@ -242,12 +309,22 @@ pub fn metadata_lookup_cached(
         .None => {}
     }
     let fixture: bool = metadata_fixture_enabled()
-    let result: Result<Vec<redspine_metadata.ProviderCandidate>, redspine_metadata.MetadataError> = if fixture {
-        .Ok(metadata_fixture_candidates(isbn.clone(), q.clone(), author.clone(), limit))
+    let gb_fixture: bool = metadata_googlebooks_fixture_enabled()
+    let result: Result<Vec<redspine_metadata.ProviderCandidate>, redspine_metadata.MetadataError> = if fixture || gb_fixture {
+        let combined: Vec<redspine_metadata.ProviderCandidate> = Vec.new<redspine_metadata.ProviderCandidate>()
+        if fixture {
+            let primary = metadata_fixture_candidates(isbn.clone(), q.clone(), author.clone(), limit)
+            for i in 0..primary.len() { combined.push(primary[i].clone()) }
+        }
+        if gb_fixture {
+            let secondary = metadata_googlebooks_fixture_candidates(isbn.clone(), q.clone(), author.clone(), limit)
+            for i in 0..secondary.len() { combined.push(secondary[i].clone()) }
+        }
+        Result.Ok(combined)
     } else if isbn.len() > 0u64 {
-        redspine_metadata.lookup_isbn(isbn.clone(), 10_000u32)
+        redspine_metadata.lookup_isbn_all(isbn.clone(), 10_000u32)
     } else {
-        redspine_metadata.lookup_search(q.clone(), author.clone(), limit, 10_000u32)
+        redspine_metadata.lookup_search_all(q.clone(), author.clone(), limit, 10_000u32)
     }
     let cands: Vec<redspine_metadata.ProviderCandidate> = match result {
         .Ok(v) => v,
@@ -673,7 +750,7 @@ pub fn metadata_enrich_work(
     }
     let claims_recorded: u64 = 0u64
     let confidence: f64 = if isbn.len() > 0u64 { 0.9 } else { 0.7 }
-    let n: u64 = if lookup.candidates.len() > 3u64 { 3u64 } else { lookup.candidates.len() }
+    let n: u64 = if lookup.candidates.len() > 6u64 { 6u64 } else { lookup.candidates.len() }
     for i in 0..n {
         let c = lookup.candidates[i]
         if c.title.trim().len > 0u64 {

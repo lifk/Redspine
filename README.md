@@ -83,7 +83,7 @@ Open <http://127.0.0.1:8080/admin/>. The first visit creates the owner account a
 **Web admin**
 
 - Grimmory/BookOrbit-inspired home dashboard (stat cards, Continue reading, Recently added covers, quick actions) and a cover-card library with search.
-- Add books manually or via Open Library metadata lookup; edit title, subtitle and authors on the work detail page.
+- Add books manually or via Open Library + Google Books metadata lookup; edit title, subtitle and authors on the work detail page.
 - Upload EPUB/PDF files through a chunked browser upload; background analysis extracts metadata, contents, text coordinates and embedded covers.
 - Staged Imports inbox with review/edit/approve/reject, duplicate detection, and an opt-in auto-approve toggle for complete EPUBs.
 - Rich work detail: editions, copies, assets, synced reading progress and annotations, metadata provenance claims with locks/accept/re-enrich, and interactive cover management.
@@ -138,6 +138,8 @@ For HTTPS, use a certificate trusted by Android or supply a CA file in the app. 
 | `REDSPINE_IRC_CA_FILE` | system trust | Optional explicit CA bundle for private/test CAs |
 | `REDSPINE_IRC_TIMEOUT_MS` | `15000` | Connect/offer timeout in milliseconds |
 | `REDSPINE_IRC_ALLOW_LOOPBACK=1` | off | Allow loopback DCC peers for local mock testing only |
+| `GOOGLE_BOOKS_API_KEY` | unset | Optional Google Books API key (without it lookups fall back to Open Library when Google rate-limits) |
+| `REDSPINE_GOOGLEBOOKS_FIXTURE=1` | off | Offline deterministic Google Books fixture (testing only) |
 
 Data layout: one SQLite database (`redspine.db`) plus content-addressed blobs for uploads and covers. Keep both together when backing up or moving the library. The server binds loopback only; terminate TLS with a reverse proxy for remote access.
 
@@ -165,7 +167,7 @@ A backup contains `redspine.db`, `blobs/`, and a `manifest.json` with SHA-256 ch
 - **Personal prototype:** single-owner first, no production hardening or multi-user permissions yet. Do not expose it directly to the internet.
 - **PDF reader is MVP:** fixed-page reading is implemented; zoom/pan, PDF TOC and PDF text search are not.
 - **EPUB reader:** reflowable works; fixed-layout EPUB and comic archives (CBZ/CBR) are not supported.
-- **Metadata providers:** Open Library only (plus an offline test fixture); Google Books/Hardcover adapters are not built yet.
+- **Metadata providers:** Open Library + Google Books (optional `GOOGLE_BOOKS_API_KEY`; falls back to Open Library when Google rate-limits), plus offline test fixtures. Hardcover and other providers are not built yet.
 - **Acquisition:** IRC search/DCC acquisition is implemented and stages results in Imports for manual review; it selects the first allowed result (no result picker yet), has no IRC SASL/auth options, and is tested against a local mock TLS server rather than public IRC networks.
 - **Covers:** no resized variants or client-side crop/resize yet.
 - **Android:** emulator-verified; no physical-device test suite yet, and soft-keyboard/IME polish is open.

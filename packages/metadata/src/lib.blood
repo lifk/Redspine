@@ -1,9 +1,11 @@
-/// OpenLibrary provider adapter: ISBN normalization, deterministic search-URL builders,
-/// fixture-friendly JSON parsing, cover URLs and TLS-backed lookups via redspine_egress.
+/// Metadata provider adapters (OpenLibrary + Google Books): ISBN normalization, deterministic
+/// search-URL builders, fixture-friendly JSON parsing, cover URLs and TLS-backed lookups.
 namespace redspine_metadata
 
 pub const SOURCE_OPENLIBRARY: str = "openlibrary"
+pub const SOURCE_GOOGLEBOOKS: str = "googlebooks"
 pub const OL_HOST: str = "openlibrary.org"
+pub const GB_HOST: str = "www.googleapis.com"
 pub const OL_FIELDS: str = "key,title,author_name,first_publish_year,publisher,isbn,cover_i"
 pub const DEFAULT_TIMEOUT_MS: u32 = 12_000u32
 pub const DEFAULT_MAX_RESPONSE: u64 = 4_194_304u64
@@ -247,6 +249,310 @@ pub fn parse_openlibrary(body: str) -> Result<Vec<ProviderCandidate>, MetadataEr
         })
     }
     Result.Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Google Books provider
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+struct GbIdentifier {
+    @std.Json(rename: "type") id_type: Option<str>,
+    identifier: Option<str>,
+}
+
+@derive(std.Json)
+struct GbImageLinks {
+    thumbnail: Option<str>,
+    @std.Json(rename: "smallThumbnail") small_thumbnail: Option<str>,
+}
+
+@derive(std.Json)
+struct GbVolumeInfo {
+    title: Option<str>,
+    subtitle: Option<str>,
+    authors: Option<Vec<str>>,
+    publisher: Option<str>,
+    @std.Json(rename: "publishedDate") published_date: Option<str>,
+    @std.Json(rename: "industryIdentifiers") industry_identifiers: Option<Vec<GbIdentifier>>,
+    @std.Json(rename: "imageLinks") image_links: Option<GbImageLinks>,
+}
+
+@derive(std.Json)
+struct GbItem {
+    id: Option<str>,
+    @std.Json(rename: "volumeInfo") volume_info: Option<GbVolumeInfo>,
+}
+
+@derive(std.Json)
+struct GbResponse {
+    items: Option<Vec<GbItem>>,
+}
+
+pub fn gb_isbn_path(isbn13: str) -> str {
+    "/books/v1/volumes?q=isbn%3A${isbn13}&maxResults=5"
+}
+
+pub fn gb_search_path(title: str, author: str, limit: u64) -> str fails { MetadataError } {
+    let t: str = title.trim()
+    let a: str = author.trim()
+    if t.len() == 0u64 && a.len() == 0u64 {
+        fail MetadataError.InvalidQuery { detail: "title or author is required" }
+    }
+    let lim: u64 = if limit == 0u64 { 5u64 } else if limit > MAX_LIMIT { MAX_LIMIT } else { limit }
+    let b: std.text.Builder = std.text.Builder.with_capacity(256u64)
+    b.push_str("/books/v1/volumes?q=")
+    if t.len() > 0u64 && a.len() > 0u64 {
+        b.push_str("intitle:")
+        b.push_str(url_encode(t))
+        b.push_str("+inauthor:")
+        b.push_str(url_encode(a))
+    } else if t.len() > 0u64 {
+        b.push_str("intitle:")
+        b.push_str(url_encode(t))
+    } else {
+        b.push_str("inauthor:")
+        b.push_str(url_encode(a))
+    }
+    b.push_str("&maxResults=")
+    b.push_u64(lim)
+    b.finish()
+}
+
+/// Normalizes Google Books thumbnail URLs to the allowlisted HTTPS content prefix.
+pub fn gb_cover_url(raw: str) -> str {
+    let t: str = raw.trim()
+    if std.text.starts_with(t.clone(), "https://books.google.com/books/content?") {
+        return t
+    }
+    if std.text.starts_with(t.clone(), "http://books.google.com/books/content?") {
+        let rest = t[7..].clone()
+        return "https://${rest}"
+    }
+    "".clone()
+}
+
+pub fn gb_year(raw: str) -> Option<u64> {
+    let t: str = raw.trim()
+    if t.len() < 4u64 { return Option.None }
+    for i in 0..4u64 {
+        let c = t.byte(i)
+        if c < 48u8 || c > 57u8 { return Option.None }
+    }
+    let y = std.num.parse_u64(t[0..4u64].clone()) catch { _ => return Option.None }
+    if y < 1000u64 || y > 2999u64 { return Option.None }
+    Option.Some(y)
+}
+
+fn gb_isbn_from_identifiers(ids: Option<Vec<GbIdentifier>>) -> Option<str> {
+    let list = match ids { .Some(v) => v, .None => Vec.new<GbIdentifier>() }
+    let isbn13: Option<str> = Option.None
+    let isbn10: Option<str> = Option.None
+    for i in 0..list.len() {
+        let ent = list[i].clone()
+        let raw = match ent.identifier { .Some(v) => v.trim().clone(), .None => "".clone() }
+        if raw.len() == 0u64 { continue }
+        let norm = match normalize_isbn(raw) { .Some(n) => n, .None => continue }
+        let kind = match ent.id_type { .Some(v) => v.trim().clone(), .None => "".clone() }
+        if kind == "ISBN_13" && isbn13 is .None {
+            isbn13 = Option.Some(norm)
+        } else if kind == "ISBN_10" && isbn10 is .None {
+            isbn10 = Option.Some(norm)
+        } else if isbn13 is .None && isbn10 is .None {
+            isbn10 = Option.Some(norm)
+        }
+    }
+    if isbn13 is .Some(v) { return Option.Some(v) }
+    isbn10
+}
+
+/// Parses a Google Books volumes JSON response into provider-neutral candidates.
+pub fn parse_googlebooks(body: str) -> Result<Vec<ProviderCandidate>, MetadataError> {
+    let resp: GbResponse = try {
+        std.json.decode<GbResponse>(body)?
+    } catch {
+        _ => return Result.Err(MetadataError.Parse { detail: "invalid Google Books volumes JSON" }),
+    }
+    let items: Vec<GbItem> = match resp.items {
+        .Some(v) => v,
+        .None => return Result.Ok(Vec.new<ProviderCandidate>()),
+    }
+    let out: Vec<ProviderCandidate> = Vec.with_capacity<ProviderCandidate>(items.len())
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        let vi: GbVolumeInfo = match item.volume_info { .Some(v) => v, .None => continue }
+        let title: str = match vi.title { .Some(t) => t.trim().clone(), .None => "".clone() }
+        if title.len() == 0u64 { continue }
+        let authors: Vec<str> = Vec.with_capacity<str>(8u64)
+        match vi.authors {
+            .Some(list) => {
+                let take: u64 = if list.len() > 8u64 { 8u64 } else { list.len() }
+                for j in 0..take {
+                    let a: str = list[j].trim().clone()
+                    if a.len() > 0u64 { authors.push(a) }
+                }
+            },
+            .None => {}
+        }
+        let publishers: Vec<str> = Vec.with_capacity<str>(1u64)
+        match vi.publisher {
+            .Some(p) => {
+                let pt: str = p.trim().clone()
+                if pt.len() > 0u64 { publishers.push(pt) }
+            },
+            .None => {}
+        }
+        let year: Option<u64> = match vi.published_date {
+            .Some(d) => gb_year(d),
+            .None => Option.None,
+        }
+        let isbn13: Option<str> = gb_isbn_from_identifiers(vi.industry_identifiers)
+        let cover_url: str = match vi.image_links {
+            .Some(links) => match links.thumbnail {
+                .Some(u) => {
+                    let cu = gb_cover_url(u)
+                    if cu.len() > 0u64 { cu } else { match links.small_thumbnail { .Some(u2) => gb_cover_url(u2), .None => "".clone() } }
+                },
+                .None => match links.small_thumbnail { .Some(u2) => gb_cover_url(u2), .None => "".clone() },
+            },
+            .None => "".clone(),
+        }
+        let source_ref: str = match item.id {
+            .Some(id) => {
+                let t: str = id.trim().clone()
+                if t.len() > 0u64 { "gb:${t}".clone() } else { "".clone() }
+            },
+            .None => "".clone(),
+        }
+        out.push(ProviderCandidate {
+            source: SOURCE_GOOGLEBOOKS.clone(),
+            source_ref: source_ref,
+            title: title,
+            subtitle: match vi.subtitle { .Some(st) => st.trim().clone(), .None => "".clone() },
+            authors: move authors,
+            publish_year: year,
+            publishers: move publishers,
+            isbn13: isbn13,
+            cover_id: Option.None,
+            cover_url: cover_url,
+        })
+    }
+    Result.Ok(out)
+}
+
+fn gb_append_api_key(path: str) -> str needs { std.sys.Env } {
+    let key: str = ""
+    match std.sys.Env.var("GOOGLE_BOOKS_API_KEY") {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() > 0u64 { key = t }
+        },
+        .None => {}
+    }
+    if key.len() == 0u64 {
+        match std.sys.Env.var("REDSPINE_GOOGLEBOOKS_KEY") {
+            .Some(v) => {
+                let t: str = v.trim().clone()
+                if t.len() > 0u64 { key = t }
+            },
+            .None => {}
+        }
+    }
+    if key.len() == 0u64 { return path.clone() }
+    "${path}&key=${url_encode(key)}"
+}
+
+fn request_googlebooks(path: str, timeout_ms: u32, max_bytes: u64) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
+    let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
+    headers.push(redspine_egress.HttpHeader { name: "Accept".clone(), value: "application/json".clone() })
+    let opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
+        timeout_ms: if timeout_ms == 0u32 { DEFAULT_TIMEOUT_MS } else { timeout_ms },
+        ca_file: "".clone(),
+        max_response_bytes: if max_bytes == 0u64 { DEFAULT_MAX_RESPONSE } else { max_bytes },
+    }
+    let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
+    let full_path: str = gb_append_api_key(path)
+    let resp: redspine_egress.HttpsResponse = try {
+        redspine_egress.https_request("GET", GB_HOST.clone(), 443u32, full_path, headers.view_of(), empty.view_of(), opts)?
+    } catch {
+        e => return Result.Err(MetadataError.Network { detail: egress_error_text(e) }),
+    }
+    if resp.status != 200u16 {
+        return Result.Err(MetadataError.Http { status: resp.status, detail: "Google Books returned HTTP ${resp.status}" })
+    }
+    let body: str = try {
+        std.bytes.to_str(resp.body.view_of())?
+    } catch {
+        _ => return Result.Err(MetadataError.Parse { detail: "Google Books response is not UTF-8" }),
+    }
+    parse_googlebooks(body)
+}
+
+pub fn lookup_googlebooks_isbn(raw_isbn: str, timeout_ms: u32) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
+    let isbn: str = match normalize_isbn(raw_isbn) {
+        .Some(n) => n,
+        .None => return Result.Err(MetadataError.InvalidIsbn { input: raw_isbn.clone() }),
+    }
+    let path: str = gb_isbn_path(isbn.clone())
+    match request_googlebooks(path, timeout_ms, DEFAULT_MAX_RESPONSE) {
+        .Err(e) => Result.Err(e),
+        .Ok(list) => {
+            for i in 0..list.len() {
+                list[i].isbn13 = Option.Some(isbn.clone())
+            }
+            Result.Ok(list)
+        },
+    }
+}
+
+pub fn lookup_googlebooks_search(title: str, author: str, limit: u64, timeout_ms: u32) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
+    let path: str = try {
+        gb_search_path(title, author, limit)?
+    } catch {
+        e => return Result.Err(e),
+    }
+    request_googlebooks(path, timeout_ms, DEFAULT_MAX_RESPONSE)
+}
+
+fn merge_provider_results(
+    primary: Result<Vec<ProviderCandidate>, MetadataError>,
+    secondary: Result<Vec<ProviderCandidate>, MetadataError>,
+) -> Result<Vec<ProviderCandidate>, MetadataError> {
+    match primary {
+        .Ok(a) => {
+            let out: Vec<ProviderCandidate> = a.clone()
+            match secondary {
+                .Ok(b) => {
+                    for i in 0..b.len() { out.push(b[i].clone()) }
+                },
+                .Err(_) => {}
+            }
+            Result.Ok(out)
+        },
+        .Err(e1) => match secondary {
+            .Ok(b) => Result.Ok(b.clone()),
+            .Err(_) => Result.Err(e1.clone()),
+        },
+    }
+}
+
+/// Looks up an ISBN across OpenLibrary and Google Books; a single provider failure falls back to the other.
+pub fn lookup_isbn_all(raw_isbn: str, timeout_ms: u32) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
+    let ol = lookup_isbn(raw_isbn.clone(), timeout_ms)
+    let gb = lookup_googlebooks_isbn(raw_isbn, timeout_ms)
+    merge_provider_results(ol, gb)
+}
+
+/// Searches OpenLibrary and Google Books by title/author; partial provider failures are tolerated.
+pub fn lookup_search_all(title: str, author: str, limit: u64, timeout_ms: u32) -> Result<Vec<ProviderCandidate>, MetadataError>
+    needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
+    let ol = lookup_search(title.clone(), author.clone(), limit, timeout_ms)
+    let gb = lookup_googlebooks_search(title, author, limit, timeout_ms)
+    merge_provider_results(ol, gb)
 }
 
 fn egress_error_text(e: redspine_egress.EgressError) -> str {
