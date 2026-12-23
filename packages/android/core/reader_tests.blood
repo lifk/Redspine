@@ -751,3 +751,92 @@ test "EPUB table of contents and in-book search jump pages with jump positions" 
         assert s.reader_toc.len() == 0u64 && s.epub_search_hits.len() == 0u64 && !s.epub_search_ran
     }
 }
+
+test "bookmark builder emits page-anchored bookmark annotation and rejects invalid ranges" {
+    let op = redspine_android_core.reader.build_bookmark_create_op(
+        "op-b1".clone(), "hlc-b1".clone(), "ann-b1".clone(), "asset-1".clone(),
+        2u64, 10u64, 11u64, 704u64, "Chapter opening".clone(), "ch2.xhtml".clone())
+    assert op.len > 0u64
+    assert std.text.contains(op.clone(), "\"type\":\"annotation.create\"")
+    assert std.text.contains(op.clone(), "\"kind\":\"bookmark\"")
+    assert std.text.contains(op.clone(), "\"anchor\":\"page:3\"")
+    assert std.text.contains(op.clone(), "\"range\":[10,11]")
+    assert std.text.contains(op.clone(), "\"quote\":\"Chapter opening\"")
+    assert std.text.contains(op.clone(), "\"note\":\"\"")
+    assert std.text.contains(op.clone(), "\"style\":\"\"")
+    assert std.text.contains(op.clone(), "\"chapter_title\":\"ch2.xhtml\"")
+    let bad1 = redspine_android_core.reader.build_bookmark_create_op("o".clone(), "h".clone(), "a".clone(), "x".clone(), 0u64, 5u64, 5u64, 704u64, "q".clone(), "".clone())
+    assert bad1.len == 0u64
+    let bad2 = redspine_android_core.reader.build_bookmark_create_op("o".clone(), "h".clone(), "a".clone(), "x".clone(), 0u64, 10u64, 705u64, 704u64, "q".clone(), "".clone())
+    assert bad2.len == 0u64
+}
+
+test "reader bookmarks add/list/jump/delete and stay distinct from highlights" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let book = load_reader_book()?
+        let s = redspine_android_core.AppState {}
+        s.paired = true
+        s.token = "sng_test".clone()
+        s.device_id = "019b0000-1111-7000-8000-000000000001".clone()
+        let t0: u64 = 1_700_000_000_000_000_000u64
+        s.now_ns = t0
+        s.page_shown_ns = t0
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderLoaded(book.clone(), 0u64, false, 0u64))
+        let reading = "{\"work_id\":\"w1\",\"assets\":[],\"annotations\":[{\"annotation_id\":\"bm-srv\",\"asset_id\":\"a1\",\"kind\":\"bookmark\",\"anchor\":\"page:2\",\"quote\":\"Server bookmark\",\"note\":\"\",\"style\":\"\",\"chapter_title\":\"ch2.xhtml\",\"range\":{\"start\":302,\"end\":303},\"deleted\":false,\"conflict_of\":\"\"},{\"annotation_id\":\"hl-srv\",\"asset_id\":\"a1\",\"kind\":\"highlight\",\"anchor\":\"lines:2-2\",\"quote\":\"river\",\"note\":\"n1\",\"style\":\"yellow\",\"chapter_title\":\"ch1.xhtml\",\"range\":{\"start\":10,\"end\":20},\"deleted\":false,\"conflict_of\":\"\"}]}"
+        let rb = std.bytes.of_str(reading)
+        let view = match redspine_android_core.parse_reading(rb.view_of()) { .Some(v) => v, .None => { assert false; redspine_android_core.ReadingView { work_id: "".clone(), assets: [] } } }
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReadingAnnotationsLoaded(view.annotations.clone(), 0u64))
+        assert s.highlights.len() == 1u64 && s.highlights[0u64].annotation_id == "hl-srv"
+        assert s.bookmarks.len() == 1u64 && s.bookmarks[0u64].annotation_id == "bm-srv"
+        assert redspine_android_core.highlights_on_page(s) == 1u64
+        assert redspine_android_core.bookmarks_on_page(s) == 0u64
+        let base_ops = s.outbox.len()
+        redspine_android_core.update(mut s, redspine_android_core.Msg.AddBookmark)
+        assert s.bookmarks.len() == 2u64
+        assert s.outbox.len() == base_ops + 1u64
+        assert s.want_sync && s.outbox_dirty
+        let local = s.bookmarks[1u64].clone()
+        assert local.kind == "bookmark"
+        assert local.anchor == "page:1"
+        assert local.range_start == 0u64 && local.range_end == 1u64
+        assert local.quote.len > 0u64
+        assert s.bookmark_panel_open
+        let op = s.outbox[base_ops]
+        assert std.text.contains(op.json.clone(), "\"kind\":\"bookmark\"")
+        assert std.text.contains(op.json.clone(), "\"anchor\":\"page:1\"")
+        assert std.text.contains(op.json.clone(), "\"annotation_id\":\"")
+        assert std.text.contains(op.json.clone(), local.annotation_id.clone())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.AddBookmark)
+        assert s.bookmarks.len() == 2u64 && s.outbox.len() == base_ops + 1u64
+        assert s.bookmark_error.contains("already has a bookmark")
+        redspine_android_core.update(mut s, redspine_android_core.Msg.NextPage)
+        redspine_android_core.update(mut s, redspine_android_core.Msg.AddBookmark)
+        assert s.bookmarks.len() == 2u64
+        assert s.bookmark_error.contains("already has a bookmark")
+        redspine_android_core.update(mut s, redspine_android_core.Msg.JumpBookmark("bm-srv".clone()))
+        assert s.reader_page == 1u64
+        assert !s.bookmark_panel_open
+        assert s.bookmark_error == ""
+        let ops_before_delete = s.outbox.len()
+        redspine_android_core.update(mut s, redspine_android_core.Msg.DeleteBookmark(local.annotation_id.clone()))
+        assert s.bookmarks.len() == 1u64
+        assert s.outbox.len() == ops_before_delete + 1u64
+        assert std.text.contains(s.outbox[ops_before_delete].json.clone(), "\"type\":\"annotation.delete\"")
+        let has_tomb = false
+        for i in 0..s.highlight_tombstones.len() {
+            if s.highlight_tombstones[i] == local.annotation_id { has_tomb = true }
+        }
+        assert has_tomb
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReadingAnnotationsLoaded(view.annotations.clone(), 0u64))
+        assert s.bookmarks.len() == 1u64 && s.bookmarks[0u64].annotation_id == "bm-srv"
+        let summary = redspine_android_core.bookmark_summary_text(s)
+        assert std.text.contains(summary.clone(), "bm-srv|302-303|page:2|Server bookmark")
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ToggleBookmarks)
+        assert s.bookmark_panel_open
+        let v: ui.View<redspine_android_core.Msg> = ui.View.new<redspine_android_core.Msg>(1024u64, 360.0, 720.0)
+        v.begin()
+        redspine_android_core.app_draw(s, mut v)
+        v.finish_build()
+        assert v.node_count() > 10u64
+    }
+}

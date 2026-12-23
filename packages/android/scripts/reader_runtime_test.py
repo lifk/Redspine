@@ -59,6 +59,10 @@ TAP_SEARCH_NEXT = (794, 1045)
 TAP_NOTE_FIELD = (540, 705)
 TAP_SAVE_HIGHLIGHT = (284, 808)
 TAP_DELETE_HIGHLIGHT = (540, 2085)
+TAP_MARKS = (776, 292)
+TAP_BOOKMARK_ADD = (949, 292)
+TAP_BOOKMARK_JUMP = (290, 2110)
+TAP_BOOKMARK_DELETE = (790, 2110)
 LINE_TAP_YS = [900, 960, 980, 994, 1000, 1020, 1050, 1080, 1110, 1140, 1170, 1200, 1230, 1260]
 
 log_lines = []
@@ -907,6 +911,123 @@ def main():
         adb_shell("input", "tap", *TAP_SEARCH)
         st, status_txt = wait_status(lambda x: x.get("epub_search_open") == "0", "EPUB search panel closed")
         check("Search toggle closes the search panel", st.get("epub_search_open") == "0")
+
+        # --- EPUB bookmarks ---------------------------------------------------
+        sync_before_bm = api.sync_status(token)["personal_seq"]
+        adb_shell("input", "tap", *TAP_BOOKMARK_ADD)
+        st, status_txt = wait_status(
+            lambda x: x.get("bookmarks") == "1" and x.get("bookmarks_on_page") == "1"
+            and x.get("bookmark_panel_open") == "1" and x.get("outbox") == "0"
+            and x.get("loading") == "0" and x.get("bookmark_error") == "",
+            "bookmark added and synced")
+        (EVIDENCE / "status-bookmark-saved.txt").write_text(status_txt)
+        bm_parts = st.get("bookmark_list", "").split("|")
+        bm_id = bm_parts[0] if bm_parts else ""
+        check("Bookmark creates one page bookmark and opens panel",
+              st.get("bookmarks") == "1" and st.get("bookmarks_on_page") == "1"
+              and st.get("bookmark_panel_open") == "1" and len(bm_parts) >= 4
+              and bm_parts[1] == "302-303" and bm_parts[2] == "page:2"
+              and bm_parts[3] == "Maps and Marks",
+              f"bookmarks={st.get('bookmarks')} list={st.get('bookmark_list')!r}")
+        check("bookmark annotation id is UUIDv7", len(bm_id) == 36 and bm_id[14] == "7", bm_id)
+        screenshot("20-epub-bookmark-saved.png")
+
+        def created_bookmark():
+            rd = api.work_reading(token, work_id)
+            for a in rd.get("annotations", []):
+                if a.get("annotation_id") == bm_id and not a.get("deleted"):
+                    return rd if (a.get("asset_id") == asset_id and a.get("kind") == "bookmark"
+                                  and a.get("anchor") == "page:2" and a.get("range") == {"start": 302, "end": 303}
+                                  and a.get("quote") == "Maps and Marks" and a.get("chapter_title") == "ch2.xhtml") else None
+            return None
+        rd_bm = wait_server(created_bookmark, "bookmark.create synced")
+        (EVIDENCE / "reading-after-bookmark.json").write_text(json.dumps(rd_bm, indent=2))
+        sync_after_bm = api.sync_status(token)
+        check("server reading returns synced page bookmark with page anchor and single-unit range",
+              sync_after_bm["personal_seq"] > sync_before_bm,
+              f"seq {sync_before_bm} -> {sync_after_bm['personal_seq']}")
+        outbox_after_bm = adb_shell("run-as", PKG, "cat", OUTBOX, check_rc=False)
+        check("bookmark op accepted cleared from outbox", st.get("outbox") == "0" and bm_id not in outbox_after_bm)
+
+        # Reopen the reader: bookmark is loaded from /reading and stays distinct from highlights.
+        adb_shell("input", "tap", *TAP_LIBRARY)
+        st, status_txt = wait_status(lambda x: x.get("screen") == "catalog" and x.get("loading") == "0",
+                                     "catalog after bookmark")
+        reopened = False
+        for _ in range(4):
+            adb_shell("input", "tap", *TAP_READ_FIRST)
+            try:
+                st, status_txt = wait_status(
+                    lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
+                    and x.get("loading") == "0" and x.get("bookmarks") == "1"
+                    and bm_id in x.get("bookmark_list", "") and x.get("highlights") == "0",
+                    "bookmark reloaded from server reading", timeout=8.0)
+                reopened = True
+                break
+            except AssertionError:
+                pass
+        (EVIDENCE / "status-bookmark-reloaded.txt").write_text(status_txt)
+        check("bookmark persists across Library + reopen and is not counted as a highlight",
+              reopened and st.get("bookmarks") == "1" and st.get("highlights") == "0"
+              and "page:2" in st.get("bookmark_list", ""),
+              f"bookmarks={st.get('bookmarks')} highlights={st.get('highlights')} list={st.get('bookmark_list')!r}")
+        adb_shell("input", "tap", *TAP_MARKS)
+        st, status_txt = wait_status(lambda x: x.get("bookmark_panel_open") == "1",
+                                     "bookmarks panel opened")
+        screenshot("21-epub-bookmarks-panel.png")
+        check("Marks button opens the bookmarks panel", st.get("bookmark_panel_open") == "1")
+        # Jump from another page: Prev to page 1, then tap Jump in the panel.
+        adb_shell("input", "tap", *TAP_PREV)
+        st, status_txt = wait_status(
+            lambda x: x.get("reader_page") == "1" and x.get("bookmark_panel_open") == "1"
+            and x.get("loading") == "0", "moved to page 1 with bookmarks panel open")
+        adb_shell("input", "tap", *TAP_BOOKMARK_JUMP)
+        st, status_txt = wait_status(
+            lambda x: x.get("reader_page") == "2" and x.get("bookmark_panel_open") == "0"
+            and x.get("loading") == "0", "bookmark jump to page 2")
+        check("Jump bookmark goes to page 2 and closes the panel",
+              st.get("reader_page") == "2" and st.get("bookmark_panel_open") == "0"
+              and st.get("reader_range_start") == "302", st.get("reader_page"))
+
+        def bookmark_jump_pos():
+            rd = api.work_reading(token, work_id)
+            a = [x for x in rd["assets"] if x["asset_id"] == asset_id][0]
+            latest = sorted(a["positions"], key=lambda p: p["seq"])[-1]
+            if latest["page"] == 2 and latest["global_offset"] == 302 and latest["reason"] == "jump":
+                return rd
+            return None
+        rd_bm_jump = wait_server(bookmark_jump_pos, "bookmark jump position synced")
+        (EVIDENCE / "reading-after-bookmark-jump.json").write_text(json.dumps(rd_bm_jump, indent=2))
+        check("Bookmark jump syncs position.update reason jump page 2 offset 302", True)
+
+        # Delete the bookmark from the panel and verify server tombstone.
+        sync_before_bm_del = api.sync_status(token)["personal_seq"]
+        adb_shell("input", "tap", *TAP_MARKS)
+        st, status_txt = wait_status(lambda x: x.get("bookmark_panel_open") == "1",
+                                     "bookmarks panel reopened for delete")
+        adb_shell("input", "tap", *TAP_BOOKMARK_DELETE)
+        st, status_txt = wait_status(
+            lambda x: x.get("bookmarks") == "0" and x.get("bookmark_list") == ""
+            and x.get("outbox") == "0" and x.get("loading") == "0",
+            "bookmark deleted locally and synced")
+        (EVIDENCE / "status-bookmark-deleted.txt").write_text(status_txt)
+        check("Delete bookmark removes it locally and syncs delete",
+              st.get("bookmarks") == "0" and st.get("bookmark_list") == ""
+              and st.get("bookmarks_on_page") == "0" and st.get("outbox") == "0",
+              f"bookmarks={st.get('bookmarks')} outbox={st.get('outbox')}")
+        screenshot("22-epub-bookmark-deleted.png")
+
+        def deleted_bookmark():
+            rd = api.work_reading(token, work_id)
+            active = [a for a in rd.get("annotations", []) if a.get("annotation_id") == bm_id and not a.get("deleted")]
+            if len(active) == 0 and api.sync_status(token)["personal_seq"] > sync_before_bm_del:
+                return rd
+            return None
+        rd_bm_del = wait_server(deleted_bookmark, "bookmark.delete synced")
+        (EVIDENCE / "reading-after-bookmark-delete.json").write_text(json.dumps(rd_bm_del, indent=2))
+        bm_remaining = [a for a in rd_bm_del.get("annotations", []) if a.get("annotation_id") == bm_id]
+        check("server reading no longer returns active bookmark (tombstone only)",
+              all(a.get("deleted") for a in bm_remaining), f"remaining={bm_remaining}")
 
         # --- Crash / log / token / DB checks ----------------------------------
         crash = crash_log()

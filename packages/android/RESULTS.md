@@ -787,3 +787,29 @@ runtime in CI (preview bundle CI now added for server+web), physical-device test
   Evidence: `evidence/reader/reader-runtime-test.txt`, screenshots `15-epub-contents.png`,
   `16-epub-toc-jump.png`, `17-epub-search-open.png`, `18-epub-search-results.png`,
   `19-epub-search-next-hit.png`.
+
+# Extension — EPUB/PDF page bookmarks (2026-12-23)
+
+- **Reader bookmarks:** the Reader header now has **Bookmark** and **Marks (N)** buttons for
+  both EPUB and PDF books. Bookmark adds a page-anchored annotation (`kind=bookmark`,
+  anchor `page:<1-based>`, single-unit canonical range at page start, first line/PDF page
+  label) and opens a bookmarks panel listing page/label/anchor with **Jump** and **Delete
+  bookmark**. Jump navigates with `position.update reason=jump` and closes the panel; delete
+  emits `annotation.delete` and tombstones it. Server annotations are split into
+  `bookmarks` vs `highlights` by kind; page marks are not counted as highlights.
+- **Core:** `reader.build_bookmark_create_op` validates/truncates range and label;
+  `AppState.bookmarks/bookmark_panel_open/bookmark_error`, `AddBookmark/DeleteBookmark/
+  JumpBookmark/ToggleBookmarks`, bookmark helpers and status fields
+  (`bookmarks/bookmarks_on_page/bookmark_panel_open/bookmark_error/bookmark_list`).
+- **Tests:** `packages/android/run-tests.sh` → **29/29** core tests (bookmark builder,
+  add/list/jump/delete, server annotation split, tombstone filtering, draw). EPUB runtime
+  `scripts/reader_runtime_test.py` → **82/82** checks (add on page 2, server
+  annotation kind/anchor/range/quote/chapter, outbox clear, reload across Library + reopen,
+  Marks panel open, Prev then Jump back to page 2 + server jump position, Delete + server
+  tombstone). PDF runtime `scripts/pdf_runtime_test.py` remains **37/37**.
+- **Artifact:** APK **5,595,636 bytes**, SHA-256
+  `161e39a92c7bccefceefc3b0e68e6b1c957002ba4a4fc005af5774a0e512bf2d`. Evidence screenshots
+  `evidence/reader/shots/20-epub-bookmark-saved.png`,
+  `21-epub-bookmarks-panel.png`, `22-epub-bookmark-deleted.png` and JSON/status files.
+- **Limits:** bookmarks are page-level (no custom label editing); page-turn selection is not
+  cross-page; PDF TOC/zoom/search remain out of scope for the PDF MVP.

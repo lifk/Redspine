@@ -55,6 +55,10 @@ pub enum Msg {
     HighlightNoteChanged(str)
     SaveHighlight
     DeleteHighlight(str)
+    AddBookmark
+    DeleteBookmark(str)
+    JumpBookmark(str)
+    ToggleBookmarks
     RefreshReader
     EpubTocToggle
     EpubSearchToggle
@@ -328,6 +332,9 @@ pub struct AppState {
     pub highlight_note: str = ""
     pub highlight_error: str = ""
     pub highlights: Vec<AnnotationItem> = []
+    pub bookmarks: Vec<AnnotationItem> = []
+    pub bookmark_panel_open: bool = false
+    pub bookmark_error: str = ""
     pub highlight_tombstones: Vec<str> = []
     pub want_reader_refresh: bool = false
     pub reading_annotations_fetches: u64 = 0u64
@@ -1106,6 +1113,81 @@ pub fn highlight_summary_text(s: AppState) -> str {
     out
 }
 
+pub fn bookmarks_on_page(s: AppState) -> u64 {
+    if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return 0u64 }
+    let page = s.reader_pages[s.reader_page]
+    let n: u64 = 0u64
+    for i in 0..s.bookmarks.len() {
+        if annotation_on_page(s.bookmarks[i].clone(), page) { n += 1u64 }
+    }
+    n
+}
+
+pub fn bookmark_summary_text(s: AppState) -> str {
+    let out = ""
+    for i in 0..s.bookmarks.len() {
+        let a = s.bookmarks[i]
+        if i > 0u64 { out.push(" || ") }
+        out.push(a.annotation_id.clone())
+        out.push("|")
+        std.text.push_u64(mut out, a.range_start)
+        out.push("-")
+        std.text.push_u64(mut out, a.range_end)
+        out.push("|")
+        out.push(one_line(a.anchor.clone()))
+        out.push("|")
+        out.push(one_line(a.quote.clone()))
+    }
+    out
+}
+
+fn bookmark_page_for(s: AppState, a: AnnotationItem) -> Option<u64> {
+    for i in 0..s.reader_pages.len() {
+        let p = s.reader_pages[i]
+        for r in p.ranges {
+            if a.range_start >= r.start && a.range_start < r.end { return .Some(i) }
+        }
+    }
+    if s.reader_pages.len() == 0u64 { return .None }
+    let best: u64 = 0u64
+    let best_dist: u64 = redspine_android_core.reader.u64_max()
+    for i in 0..s.reader_pages.len() {
+        let gs = s.reader_pages[i].global_start
+        let dist: u64 = if a.range_start >= gs { a.range_start - gs } else { gs - a.range_start }
+        if dist < best_dist {
+            best_dist = dist
+            best = i
+        }
+    }
+    .Some(best)
+}
+
+fn bookmark_range_for_page(s: AppState, page_idx: u64) -> Option<(u64, u64)> {
+    if page_idx >= s.reader_pages.len() || s.reader_total == 0u64 { return .None }
+    let page = s.reader_pages[page_idx]
+    let start: u64 = if page.ranges.len() > 0u64 { page.ranges[0].start } else { page.global_start }
+    if start >= s.reader_total { return .None }
+    .Some { value: (start, start + 1u64) }
+}
+
+fn bookmark_label_for_page(s: AppState, page_idx: u64) -> str {
+    if page_idx < s.reader_pages.len() {
+        let lines = s.reader_pages[page_idx].lines
+        for li in 0..lines.len() {
+            let t = std.text.trim(lines[li].clone())
+            if t.len > 0u64 { return redspine_android_core.reader.truncate_utf8(t, 200u64) }
+        }
+    }
+    if s.reader_kind == "pdf" { return "PDF page ${page_idx + 1u64}" }
+    "Page ${page_idx + 1u64}"
+}
+
+fn bookmark_chapter_for_page(s: AppState, page_idx: u64) -> str {
+    if s.reader_kind == "pdf" { return "Page ${page_idx + 1u64}" }
+    if page_idx < s.reader_pages.len() { return s.reader_pages[page_idx].flow_href.clone() }
+    "".clone()
+}
+
 fn jump_reader_page(mut s: AppState, page_idx: u64, reason: str) {
     if !s.reader_loaded || page_idx >= s.reader_pages.len() { return }
     if page_idx == s.reader_page { return }
@@ -1193,6 +1275,9 @@ pub fn clear_reader(mut s: AppState) {
     s.highlight_note = ""
     s.highlight_error = ""
     s.highlights = []
+    s.bookmarks = []
+    s.bookmark_panel_open = false
+    s.bookmark_error = ""
     s.want_reader_refresh = false
     s.reader_kind = "epub".clone()
     s.reader_toc = []
@@ -1364,6 +1449,9 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.highlight_note = ""
             s.highlight_error = ""
             s.highlights = []
+    s.bookmarks = []
+    s.bookmark_panel_open = false
+    s.bookmark_error = ""
             s.want_reader_refresh = false
             s.reader_kind = "epub".clone()
             s.reader_toc = []
@@ -1422,6 +1510,9 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.highlight_note = ""
             s.highlight_error = ""
             s.highlights = []
+    s.bookmarks = []
+    s.bookmark_panel_open = false
+    s.bookmark_error = ""
             s.want_reader_refresh = false
             s.reader_kind = "epub".clone()
             s.reader_toc = []
@@ -1490,6 +1581,9 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.highlight_note = ""
             s.highlight_error = ""
             s.highlights = []
+    s.bookmarks = []
+    s.bookmark_panel_open = false
+    s.bookmark_error = ""
             s.want_reader_refresh = false
             if s.reader_kind != "pdf" {
                 enqueue_position(mut s, page, if resumed { "jump".clone() } else { "open".clone() })
@@ -1551,17 +1645,25 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.reader_covered_units = covered_units
             s.reading_annotations_fetches += 1u64
             let list: Vec<AnnotationItem> = []
+            let bm_list: Vec<AnnotationItem> = []
             for i in 0..annotations.len() {
                 let a = annotations[i]
                 if a.asset_id != s.reader_asset_id { continue }
                 if a.deleted { continue }
                 if is_tombstoned(s, a.annotation_id.clone()) { continue }
+                let is_bm = a.kind == "bookmark"
                 let item = annotation_from_dto(a)
-                if !highlight_list_contains(list.view_of(), item.annotation_id.clone()) {
-                    list.push(item)
+                if is_bm {
+                    if !highlight_list_contains(bm_list.view_of(), item.annotation_id.clone()) {
+                        bm_list.push(item)
+                    }
+                } else {
+                    if !highlight_list_contains(list.view_of(), item.annotation_id.clone()) {
+                        list.push(item)
+                    }
                 }
             }
-            // Keep optimistic local highlights whose create op has not synced yet.
+            // Keep optimistic local highlights/bookmarks whose create op has not synced yet.
             for i in 0..s.highlights.len() {
                 let old = s.highlights[i].clone()
                 if !old.deleted && has_pending_create(s, old.annotation_id.clone())
@@ -1570,8 +1672,18 @@ pub fn update(mut s: AppState, move msg: Msg) {
                     list.push(old)
                 }
             }
+            for i in 0..s.bookmarks.len() {
+                let old = s.bookmarks[i].clone()
+                if !old.deleted && has_pending_create(s, old.annotation_id.clone())
+                    && !is_tombstoned(s, old.annotation_id.clone())
+                    && !highlight_list_contains(bm_list.view_of(), old.annotation_id.clone()) {
+                    bm_list.push(old)
+                }
+            }
             s.highlights = list
+            s.bookmarks = bm_list
             s.highlight_error = ""
+            s.bookmark_error = ""
         }
         Msg.ReaderRefreshFailed(message) => {
             s.highlight_error = move message
@@ -1748,6 +1860,109 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.outbox.push(redspine_android_core.reader.OutboxOp { op_id: op_id, json: json })
             s.outbox_dirty = true
             s.want_sync = true
+        }
+        Msg.AddBookmark => {
+            if !s.reader_loaded || s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return }
+            if bookmarks_on_page(s) > 0u64 {
+                s.bookmark_error = "This page already has a bookmark".clone()
+                return
+            }
+            let page_idx = s.reader_page
+            let range = match bookmark_range_for_page(s, page_idx) {
+                .Some(v) => v,
+                .None => {
+                    s.bookmark_error = "No bookmark range available for this page".clone()
+                    return
+                }
+            }
+            let start: u64 = range.0
+            let end: u64 = range.1
+            if start >= end || end > s.reader_total {
+                s.bookmark_error = "Bookmark range is outside the book".clone()
+                return
+            }
+            let label = bookmark_label_for_page(s, page_idx)
+            let chapter = bookmark_chapter_for_page(s, page_idx)
+            let ms = s.now_ns / 1_000_000u64
+            s.op_seq += 1u64
+            let annotation_id = redspine_android_core.reader.make_op_id(ms, s.op_seq, s.device_id.clone())
+            s.op_seq += 1u64
+            let op_id = redspine_android_core.reader.make_op_id(ms, s.op_seq, s.device_id.clone())
+            let hlc = next_hlc(mut s)
+            let json = redspine_android_core.reader.build_bookmark_create_op(
+                op_id.clone(), hlc, annotation_id.clone(), s.reader_asset_id.clone(),
+                page_idx, start, end, s.reader_total, label.clone(), chapter.clone())
+            if json.len == 0u64 {
+                s.bookmark_error = "Bookmark range is invalid for this book".clone()
+                return
+            }
+            s.outbox.push(redspine_android_core.reader.OutboxOp { op_id: op_id, json: json })
+            s.outbox_dirty = true
+            s.bookmarks.push(AnnotationItem {
+                annotation_id: annotation_id
+                asset_id: s.reader_asset_id.clone()
+                kind: "bookmark".clone()
+                anchor: "page:${page_idx + 1u64}"
+                quote: label
+                note: "".clone()
+                style: "".clone()
+                chapter_title: chapter
+                range_start: start
+                range_end: end
+                has_range: true
+                deleted: false
+                conflict_of: "".clone()
+            })
+            s.bookmark_error = ""
+            s.bookmark_panel_open = true
+            s.want_sync = true
+        }
+        Msg.DeleteBookmark(annotation_id) => {
+            let id = annotation_id.clone()
+            let kept: Vec<AnnotationItem> = []
+            for i in 0..s.bookmarks.len() {
+                if s.bookmarks[i].annotation_id != id { kept.push(s.bookmarks[i].clone()) }
+            }
+            s.bookmarks = kept
+            let mut_known: bool = false
+            for i in 0..s.highlight_tombstones.len() {
+                if s.highlight_tombstones[i] == id { mut_known = true }
+            }
+            if !mut_known { s.highlight_tombstones.push(id.clone()) }
+            let ms = s.now_ns / 1_000_000u64
+            s.op_seq += 1u64
+            let op_id = redspine_android_core.reader.make_op_id(ms, s.op_seq, s.device_id.clone())
+            let hlc = next_hlc(mut s)
+            let json = redspine_android_core.reader.build_annotation_delete_op(op_id.clone(), hlc, id)
+            s.outbox.push(redspine_android_core.reader.OutboxOp { op_id: op_id, json: json })
+            s.outbox_dirty = true
+            s.bookmark_error = ""
+            s.want_sync = true
+        }
+        Msg.JumpBookmark(annotation_id) => {
+            if !s.reader_loaded { return }
+            let id = annotation_id.clone()
+            for i in 0..s.bookmarks.len() {
+                if s.bookmarks[i].annotation_id == id {
+                    let a = s.bookmarks[i].clone()
+                    match bookmark_page_for(s, a) {
+                        .Some(page_idx) => {
+                            jump_reader_page(mut s, page_idx, "jump".clone())
+                            s.bookmark_panel_open = false
+                            s.bookmark_error = ""
+                        }
+                        .None => { s.bookmark_error = "Bookmark page is no longer available".clone() }
+                    }
+                    return
+                }
+            }
+            s.bookmark_error = "Bookmark not found".clone()
+        }
+        Msg.ToggleBookmarks => {
+            if s.reader_loaded {
+                s.bookmark_panel_open = !s.bookmark_panel_open
+                s.bookmark_error = ""
+            }
         }
         Msg.RefreshReader => {
             if s.reader_loaded && s.reader_work_id.len > 0u64 {
@@ -2006,8 +2221,20 @@ pub fn status_summary(s: AppState) -> str {
     let note_preview = redspine_android_core.reader.truncate_utf8(s.highlight_note.clone(), 120u64)
     out.push("highlight_note=${one_line(note_preview)}\n")
     out.push("highlight_error=${one_line(s.highlight_error)}\n")
-    out.push("highlight_list=${one_line(highlight_summary_text(s))}\n")
-    out.push("outbox=${s.outbox.len()}\n")
+    out.push("highlight_list=${one_line(highlight_summary_text(s))}
+")
+    out.push("bookmarks=${s.bookmarks.len()}
+")
+    out.push("bookmarks_on_page=${bookmarks_on_page(s)}
+")
+    out.push("bookmark_panel_open=${if s.bookmark_panel_open { "1" } else { "0" }}
+")
+    out.push("bookmark_error=${one_line(s.bookmark_error)}
+")
+    out.push("bookmark_list=${one_line(bookmark_summary_text(s))}
+")
+    out.push("outbox=${s.outbox.len()}
+")
     out.push("sync_error=${one_line(s.sync_error)}\n")
     out.push("sync_offline=${if s.sync_offline { "1" } else { "0" }}\n")
     out.push("last_sync_result=${one_line(s.last_sync_result)}\n")
@@ -2259,6 +2486,13 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                         v.text_box("reader_authors", s.reader_authors, .Fill, .Fixed { pt: 16.0 }, row_meta_st)
                     }
                 }
+                if s.reader_loaded && s.reader_pages.len() > 0u64 {
+                    v.row("bookmark_header_actions", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        let bm_label = if s.bookmark_panel_open { "Marks (close)" } else { "Marks ${s.bookmarks.len()}" }
+                        ui.kit.button(mut v, "bookmark_toggle", bm_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: false }, .Dark, Msg.ToggleBookmarks)
+                        ui.kit.button(mut v, "bookmark_add", "Bookmark", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: false }, .Dark, Msg.AddBookmark)
+                    }
+                }
             }
             v.text_box("reader_sync", sync_line(s), .Fill, .Fixed { pt: 18.0 }, subtitle_st)
             if s.reader_loading {
@@ -2413,6 +2647,39 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                         })
                     }
                 }
+                }
+                if !s.highlight_mode {
+                    if s.bookmark_error.len > 0u64 {
+                        v.text_box("bookmark_error_line", one_line(s.bookmark_error.clone()), .Fill, .Fixed { pt: 16.0 }, err_txt_st)
+                    }
+                    if s.bookmark_panel_open {
+                        let bm_panel_st = card_style(mut v, card, ui.Color.srgb(58u8, 92u8, 128u8, 1.0))
+                        v.col("bookmarks_panel", ui.Box { w: .Fill, h: .Fixed { pt: 130.0 }, gap: 4.0, pad: ui.Insets.all(6.0), style: bm_panel_st }) { mut v =>
+                            v.text_box("bookmarks_title", "Bookmarks (${s.bookmarks.len()})", .Fill, .Fixed { pt: 18.0 }, hl_title_st)
+                            if s.bookmarks.len() == 0u64 {
+                                v.text("bookmarks_empty", "No bookmarks yet. Turn to a page and tap Bookmark page.", subtitle_st)
+                            } else {
+                                v.scroll("bookmarks_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, |mut v| {
+                                    for bi in 0..s.bookmarks.len() {
+                                        let bm = s.bookmarks[bi]
+                                        let q = redspine_android_core.reader.truncate_utf8(one_line(bm.quote.clone()), 120u64)
+                                        let bm_page = match bookmark_page_for(s, bm) {
+                                            .Some(p) => p + 1u64,
+                                            .None => 0u64,
+                                        }
+                                        v.col_at("bookmark_item", bi, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                            v.text_box("bm_quote", "p.${bm_page} · ${q}", .Fill, .Fixed { pt: 17.0 }, hl_quote_st)
+                                            v.text_box("bm_meta", bm.anchor.clone(), .Fill, .Fixed { pt: 16.0 }, hl_note_st)
+                                            v.row("bm_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                                ui.kit.button(mut v, "bookmark_jump", "Jump", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.JumpBookmark(bm.annotation_id.clone()))
+                                                ui.kit.button(mut v, "bookmark_delete", "Delete bookmark", ui.kit.ButtonStyle { kind: .Danger, size: .Sm, fill: true }, .Dark, Msg.DeleteBookmark(bm.annotation_id.clone()))
+                                            }
+                                        }
+                                    }
+                                })
+                            }
+                        }
+                    }
                 }
                 v.row("reader_nav", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                     ui.kit.button(mut v, "prev", "Prev", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true, disabled: s.reader_page == 0u64 }, .Dark, Msg.PrevPage)
