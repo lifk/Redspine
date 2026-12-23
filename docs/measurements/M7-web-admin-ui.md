@@ -34,7 +34,7 @@ REDSPINE_SERVER_BIN=/tmp/opencode/redspine-gate/redspine-server REDSPINE_SKIP_PU
 
 ## Limits
 
-- Cover placeholders only; no cover image fetch/render pipeline yet.
+- Cover placeholders only at M7 time; superseded by [M8-covers.md](M8-covers.md).
 - Desktop-first fixed sidebar; no responsive collapse.
 - No dashboard widget/shelf customization, grid/table toggle, or cover-size control yet.
 - Dashboard does not yet surface pending import/job counts.

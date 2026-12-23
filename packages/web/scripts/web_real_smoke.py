@@ -277,6 +277,24 @@ def make_epub(title, body, ident):
     return buf.getvalue()
 
 
+def cover_images(m):
+    js = """return JSON.stringify([...document.querySelectorAll('#covers img')].map(i => ({src: i.getAttribute('src') || '', complete: !!i.complete, w: i.naturalWidth || 0, h: i.naturalHeight || 0, display: i.style.display || ''})))"""
+    raw = exec_js(m, js)
+    return json.loads(raw) if raw else []
+
+
+def wait_cover_image(m, desc, timeout=15.0):
+    deadline = time.time() + timeout
+    last = []
+    while time.time() < deadline:
+        last = cover_images(m)
+        if any(c["src"].startswith("/api/v1/images/") and c["src"].endswith("/cover") and c["complete"]
+               and c["w"] > 0 and c["h"] > 0 and c["display"] != "none" for c in last):
+            return last
+        time.sleep(0.2)
+    raise AssertionError(f"timeout waiting for {desc}; covers={last}")
+
+
 def scroll_home(m, steps=8):
     for _ in range(steps):
         if not wheel_delta(m, -420):
@@ -356,7 +374,10 @@ def main():
         assert "Ursula K. Le Guin" in st["screenText"], st["screenText"]
         log.append(f"first book added; catalog={st['screenText']!r}")
 
-        # 4. Add second book and search for it.
+        # 4. Add second book and search for it. The add panel closed after the first add.
+        assert not any(c == "input:Title=" for c in st["controls"]), st["controls"]
+        m.click("button[aria-label='Add a book']")
+        ws.wait_for(m, lambda s: ws.control(s, "input:Title") is not None, "add panel reopened")
         m.type_into("input[aria-label='Title']", "Piranesi")
         m.type_into("input[aria-label='Authors']", "Susanna Clarke")
         ws.wait_for(m, lambda s: any(c == "input:Title=Piranesi" for c in s["controls"]), "second book typed")
@@ -528,6 +549,18 @@ def main():
             m.click("button[aria-label='Library']")
             ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
                          and "Loading catalog" not in s["screenText"], "catalog after metadata/jobs", timeout=25.0)
+            covers_lib = wait_cover_image(m, "library cover image")
+            m.shot(str(EVIDENCE / "real-library-cover.png"))
+            log.append(f"library card rendered real cover via /api/v1/images/<id>/cover: {[c for c in covers_lib if c['src'].startswith('/api/v1/images/')][:2]!r}")
+            m.click("button[aria-label='Home']")
+            ws.wait_for(m, lambda s: "Welcome back, luis" in s["screenText"] and "Recently added" in s["screenText"]
+                         and "Loading library" not in s["screenText"], "dashboard after metadata/jobs", timeout=25.0)
+            covers_dash = wait_cover_image(m, "dashboard cover image")
+            m.shot(str(EVIDENCE / "real-dashboard.png"))
+            log.append(f"dashboard recently-added card rendered real cover: {[c for c in covers_dash if c['src'].startswith('/api/v1/images/')][:2]!r}")
+            m.click("button[aria-label='Library']")
+            ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
+                         and "Loading catalog" not in s["screenText"], "catalog after dashboard", timeout=25.0)
             click_label(m, "Continue reading: The Quiet River · 43%", direction=-1)
             ws.wait_for(m, lambda s: "Work details" in s["screenText"] and "The Quiet River" in s["screenText"], "work detail after metadata/jobs", timeout=25.0)
         else:

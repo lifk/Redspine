@@ -191,6 +191,22 @@ export async function openWindow(bytes, width, height, reduced) {
     return out
   }
 
+  function readImages(buffer, count) {
+    const out = []
+    for (let i = 0; i < count; i++) {
+      const p = planes.images.ptr + i * STRIDE.image
+      const d = new DataView(buffer, p, STRIDE.image)
+      out.push({
+        rect: [d.getFloat32(0, true), d.getFloat32(4, true), d.getFloat32(8, true), d.getFloat32(12, true)],
+        clip: [d.getFloat32(16, true), d.getFloat32(20, true), d.getFloat32(24, true), d.getFloat32(28, true)],
+        uv: [d.getFloat32(32, true), d.getFloat32(36, true), d.getFloat32(40, true), d.getFloat32(44, true)],
+        image: d.getUint32(56, true),
+        flags: d.getUint32(60, true),
+      })
+    }
+    return out
+  }
+
   return {
     get dead() { return dead },
     edit(now, id, command, anchor, caret, data = '', basis = undefined) {
@@ -274,6 +290,7 @@ export async function openWindow(bytes, width, height, reduced) {
         const clips = viewBytes(planes.clips, nc)
         const controls = readControls(buffer, nctrl, nnames)
         const surfaces = readSurfaces(buffer, nsurf)
+        const images = readImages(buffer, nim)
         const runs = readRuns(buffer, planes.runs.ptr, nr, planes.text.ptr, ntext, clips, nc)
         let focusValue = null
         if (hasFocusValue) {
@@ -304,7 +321,7 @@ export async function openWindow(bytes, width, height, reduced) {
           icons: viewBytes(planes.icons, ni), iconCount: ni,
           glyphs: viewBytes(planes.glyphs, ng), glyphCount: ng,
           strokes: viewBytes(planes.strokes, ns), strokeCount: ns,
-          images: viewBytes(planes.images, nim), imageCount: nim,
+          images: viewBytes(planes.images, nim), imageCount: nim, imageInstances: images,
           clips, clipCount: nc,
           text: viewBytes(planes.text, ntext), textBytes: ntext,
           names: viewBytes(planes.names, nnames), nameBytes: nnames,
@@ -325,6 +342,20 @@ export async function openWindow(bytes, width, height, reduced) {
           n = e.api_poll(handle, planes.input.ptr, planes.input.cap) >>> 0
         }
         if (!n || n > planes.input.cap) return null
+        return decoder.decode(new Uint8Array(e.memory.buffer, planes.input.ptr, n))
+      })
+    },
+    covers() {
+      if (dead) return ''
+      if (typeof e.api_covers !== 'function') return ''
+      return guard(() => {
+        ensurePlane(planes.input, 16384)
+        let n = e.api_covers(handle, planes.input.ptr, planes.input.cap) >>> 0
+        if (n > planes.input.cap) {
+          ensurePlane(planes.input, n)
+          n = e.api_covers(handle, planes.input.ptr, planes.input.cap) >>> 0
+        }
+        if (!n || n > planes.input.cap) return ''
         return decoder.decode(new Uint8Array(e.memory.buffer, planes.input.ptr, n))
       })
     },

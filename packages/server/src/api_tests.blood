@@ -37,7 +37,7 @@ priv fn work_body(title: str, authors: Vec<str>) -> WorkCreate {
 test "HTTP flow: setup, login/me, cookie/CSRF, works FTS5, errors and logout" {
     provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
         let applied: u64 = prepare_database()?
-        assert applied == 9u64
+        assert applied == 10u64
         provide { ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
             let srv: http.TestServer = http.TestServer.new()?
             let health: http.TestRes = srv.get("/healthz")
@@ -376,7 +376,7 @@ test "static admin serves fallback page and safe web bundle assets with CSP" {
 test "metadata cache, claims, locks, enrichment and durable job queue" {
     let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("REDSPINE_METADATA_FIXTURE", "1")])?
     provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Fixed(env_map), SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
-        assert prepare_database()? == 9u64
+        assert prepare_database()? == 10u64
         provide { ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
             let srv: http.TestServer = http.TestServer.new()?
             let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
@@ -472,8 +472,35 @@ test "metadata cache, claims, locks, enrichment and durable job queue" {
             assert detail_res.status == 200u16
             let detail: WorkDetail = detail_res.json<WorkDetail>()?
             assert detail.title == "Dune"
-            assert detail.revision == 3u64
+            assert detail.revision == 4u64
             assert detail.authors[0] == "Fixture Author"
+            let cover_id: str = detail.cover_image_id.clone()
+            assert cover_id.len() == 36u64
+            assert detail.cover_url == "/api/v1/images/${cover_id}/cover"
+            let cover_res: http.TestRes = srv.call(http.TestReq.get(detail.cover_url.clone()).header("Cookie", cookie.clone()))
+            assert cover_res.status == 200u16
+            assert header_clone(cover_res, "Content-Type") == "image/png"
+            assert header_clone(cover_res, "X-Redspine-Image-Size") == "886"
+            assert cover_res.body.len() == 886u64
+            assert cover_res.body[0] == 137u8 && cover_res.body[1] == 80u8 && cover_res.body[2] == 78u8 && cover_res.body[3] == 71u8
+            let cover_etag: str = header_clone(cover_res, "ETag")
+            assert cover_etag.len() > 10u64
+            assert header_clone(cover_res, "Cache-Control") == "private, max-age=86400"
+            let cover_304: http.TestRes = srv.call(http.TestReq.get(detail.cover_url.clone()).header("Cookie", cookie.clone()).header("If-None-Match", cover_etag.clone()))
+            assert cover_304.status == 304u16
+            assert cover_304.body.len() == 0u64
+            assert header_clone(cover_304, "ETag") == cover_etag
+            let cover_unauth: http.TestRes = srv.get(detail.cover_url.clone())
+            assert cover_unauth.status == 401u16
+            let cover_missing: http.TestRes = srv.call(http.TestReq.get("/api/v1/images/019b0000-0000-7000-8000-000000000000/cover").header("Cookie", cookie.clone()))
+            assert cover_missing.status == 404u16
+            let works_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone()))
+            assert works_res.status == 200u16
+            let works_page: CatalogPage = works_res.json<CatalogPage>()?
+            assert works_page.items[0].cover_image_id == cover_id
+            assert works_page.items[0].cover_url == detail.cover_url
+            let blocked_cover: Option<str> = cover_store_from_url(work_id.clone(), "https://evil.example/cover.jpg".clone(), now_ms())
+            assert blocked_cover is .None
 
             let accept_missing: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/accept").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"field\":\"title\",\"source_kind\":\"provider\",\"source_name\":\"nope\"}"))
             assert accept_missing.status == 404u16
@@ -547,7 +574,7 @@ test "file-backed DB persists setup, session cookie, works, FTS5 and device toke
         let device_token: str = ""
 
         provide { sql.sqlite.Open(db_path.clone(), readers: 2u64, busy_ms: 5000u64) } {
-            assert prepare_database()? == 9u64
+            assert prepare_database()? == 10u64
             let p: spike_store.StorePragmas = spike_store.read_pragmas()?
             assert p.journal_mode == "wal"
             assert p.synchronous == 2i64

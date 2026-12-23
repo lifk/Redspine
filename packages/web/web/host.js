@@ -830,6 +830,17 @@ export async function start(opts = {}) {
   if (fixedHeight > 0) surface.style.height = `${fixedHeight}px`
   const ink = labelsEl.getContext('2d')
   const { overlayBack, overlayLabels, accessOverlay, createdIds: createdOverlayIds } = ensureOverlayCanvases(surface, access)
+  let coverLayer = document.getElementById('covers')
+  if (!coverLayer) {
+    coverLayer = document.createElement('div')
+    coverLayer.id = 'covers'
+    coverLayer.setAttribute('aria-hidden', 'true')
+    surface.insertBefore(coverLayer, access)
+    createdOverlayIds.push('covers')
+  }
+  const coverImgs = new Map()
+  let coverMap = new Map()
+  let coverMapRaw = null
   const overlayInk = overlayLabels.getContext('2d')
   let releaseHostStyle = () => {}
   let createdLiveIds = []
@@ -925,9 +936,74 @@ export async function start(opts = {}) {
     node.textContent = runs.map(r => r.text).join(' | ')
   }
 
+  function refreshCoverMap() {
+    if (!ui || typeof ui.covers !== 'function') return
+    let raw = ''
+    try { raw = ui.covers() || '' } catch { raw = '' }
+    if (raw === coverMapRaw) return
+    coverMapRaw = raw
+    const next = new Map()
+    for (const part of raw.split(';')) {
+      const bar = part.indexOf('|')
+      if (bar <= 0) continue
+      const slot = Number(part.slice(0, bar))
+      const url = part.slice(bar + 1)
+      if (Number.isInteger(slot) && slot > 0 && url.startsWith('/')) next.set(slot, url)
+    }
+    coverMap = next
+  }
+
+  function syncCovers(frame) {
+    if (!coverLayer) return
+    const live = new Set()
+    const insts = Array.isArray(frame?.imageInstances) ? frame.imageInstances : []
+    for (const im of insts) {
+      const raw = im.image >>> 0
+      if ((raw & 0x80000000) === 0) continue
+      const slot = raw & 0x7fffffff
+      const url = coverMap.get(slot)
+      if (!url) continue
+      const [x, y, w, h] = im.rect
+      if (!(w > 0 && h > 0)) continue
+      let clipPath = 'none'
+      const clip = im.clip
+      if (clip && (clip[2] > 0 || clip[3] > 0)) {
+        const left = Math.max(0, clip[0] - x)
+        const top = Math.max(0, clip[1] - y)
+        const right = Math.max(0, (x + w) - (clip[0] + clip[2]))
+        const bottom = Math.max(0, (y + h) - (clip[1] + clip[3]))
+        if (left + right >= w || top + bottom >= h) continue
+        clipPath = 'inset(' + top + 'px ' + right + 'px ' + bottom + 'px ' + left + 'px)'
+      }
+      let img = coverImgs.get(slot)
+      if (!img) {
+        img = document.createElement('img')
+        img.alt = ''
+        img.decoding = 'async'
+        img.draggable = false
+        coverLayer.appendChild(img)
+        coverImgs.set(slot, img)
+      }
+      if (img.getAttribute('src') !== url) img.setAttribute('src', url)
+      img.style.display = 'block'
+      img.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0)'
+      img.style.width = w + 'px'
+      img.style.height = h + 'px'
+      img.style.clipPath = clipPath
+      live.add(slot)
+    }
+    for (const [slot, img] of coverImgs) {
+      if (live.has(slot)) continue
+      img.remove()
+      coverImgs.delete(slot)
+    }
+  }
+
   function paint(frame) {
     lastInterleaved = !!draw(frame, width, height, scale, { baseInk: ink, overlayInk, showShapes, showLabels })
     mirrorScreenText(frame)
+    refreshCoverMap()
+    syncCovers(frame)
   }
 
   function releasePointer() {
@@ -958,6 +1034,8 @@ export async function start(opts = {}) {
     observer?.disconnect()
     clearSchedule()
     sync?.destroy()
+    for (const img of coverImgs.values()) img.remove()
+    coverImgs.clear()
     while (cleanups.length) cleanups.pop()()
     destroyRenderer()
     while (access.firstChild) access.firstChild.remove()

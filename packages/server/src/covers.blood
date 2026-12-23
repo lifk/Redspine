@@ -1,0 +1,211 @@
+/// Cover image fetch, content-addressed storage, selection and authenticated serving.
+namespace redspine_server
+
+pub const COVER_MAX_BYTES: u64 = 2_000_000u64
+pub const COVER_TIMEOUT_MS: u32 = 8_000u32
+pub const OPENLIBRARY_COVER_HOST: str = "covers.openlibrary.org"
+pub const OPENLIBRARY_COVER_PREFIX: str = "https://covers.openlibrary.org/"
+pub const FIXTURE_COVER_URL: str = "fixture://dune-cover"
+pub const FIXTURE_COVER_B64: str = "iVBORw0KGgoAAAANSUhEUgAAALQAAAEECAIAAAAOEomkAAADPUlEQVR42u3dMU7CcBjG4c+mB2DzDO4mHsWFgxAPYDwIi97ExBnO4OYRHEgaUypQUon0fZ5JTXFof/mA9l+42bwtC4a0VbVebe0IepYvd233k91BZzcv2t7v0E2KdvCvhM+MgTjMDzOj/4L08BYEzoxf4zA/zIxDcZgf4TPjSBzmR/LM2GnsHcSBOBAH4kAciANxUPNZ7HOij6/PwxvcL27tUJMDcSAOEAfiQByIA3EgDsSBOBAH4gBxIA7EgTgQB+JAHIgDcSAOEAfiQByIA3EgDsSBOBAH4kAcIA7EgTgQB+JAHIgDcSAOxAHiQByIA3EgDsSBOKiQ73ib1tP7q73/d54fHk0OPK0gDsSBOBAH4kAcIA7EgTgQB+JAHIiDsp6j/uWihPm52FIYkwNxIA7EgTgQB+JAHIgDcVBOn1fyeWJMDsSBOBAH4kAciANxIA7EAeJAHIgDcSAOynoOtzqaHIgDcSAOEAfiQByIA3EgDsSBOBAH4kAcIA7EgTgQB+JAHIiDcmvCdVu+3J2y2Xq1NTlAHIgDcSAOxIE4EAfiQByIA8SBOBAH4qjLXq8ftWVZz5GTRe8haQs7GmVc5rHimHMZgX00ytBHehy9I7pebU9/AbG/cUgfTWYZZ/yTwD4aZegjNI4JywjsI+gF6VRnKXLOdjTennjzUjlnSH87WmcfxaMP7DaY2VBx4Q1xIA7EgTgQB+JAHIgDcSAOEAeVfOGtu/p1dDHH2R81OfkyEZPjWhdwVOryDqvPywKO0DgmX9UX8oSSMjkm7COqjJSnlUn6SCsj6Ebq9Wr78+iO6mN/45A1xlafe3sijr+5b0Uc+gj94pXED2/ZHeNRLzsyv48n99rKqLvsy4U3EAfiQByIA3EgDsSBOBAH4gBxIA7EQVnPUe5HMjkQB+JAHIgDcSAOEAfiQByIA3EgDsSBOBAH4gBxUNe7TDDnI6TrH69ZNDkQB+JAHIgDceCtrHvRTA7EgTgQB4gDcSAOxIE4EAfiQByIA3FAnXHJ/n5xa3+ZHCAOxIE4EAfiQByIg5rXSbDAz0HgpDjcVkRrZjAiDjOD4TjMDIbjMDMYjsPMYDgOM4N9N5u3pb3AoG8dCbZNvACetgAAAABJRU5ErkJggg=="
+
+@derive(sql.Row)
+struct ImageRow {
+    id: str,
+    sha256: str,
+    media_type: str,
+    byte_size: i64,
+}
+
+@derive(sql.Row)
+struct WorkCoverRow {
+    cover_image_id: str,
+    revision: i64,
+}
+
+fn cover_magic_media_type(data: [u8]) -> str {
+    if data.len >= 8u64 && data[0] == 137u8 && data[1] == 80u8 && data[2] == 78u8 && data[3] == 71u8
+        && data[4] == 13u8 && data[5] == 10u8 && data[6] == 26u8 && data[7] == 10u8 {
+        return "image/png".clone()
+    }
+    if data.len >= 3u64 && data[0] == 255u8 && data[1] == 216u8 && data[2] == 255u8 {
+        return "image/jpeg".clone()
+    }
+    if data.len >= 12u64 && data[0] == 82u8 && data[1] == 73u8 && data[2] == 70u8 && data[3] == 70u8
+        && data[8] == 87u8 && data[9] == 69u8 && data[10] == 66u8 && data[11] == 80u8 {
+        return "image/webp".clone()
+    }
+    "".clone()
+}
+
+fn cover_u32_be(data: [u8], at: u64) -> u64 {
+    if at + 4u64 > data.len { return 0u64 }
+    (data[at].to_u64() << 24u64) | (data[at + 1u64].to_u64() << 16u64) | (data[at + 2u64].to_u64() << 8u64) | data[at + 3u64].to_u64()
+}
+
+fn cover_dims(data: [u8], media_type: str) -> (u64, u64) {
+    if media_type == "image/png" && data.len >= 24u64 {
+        return (cover_u32_be(data, 16u64), cover_u32_be(data, 20u64))
+    }
+    (0u64, 0u64)
+}
+
+pub fn cover_url_for_id(image_id: str) -> str {
+    if image_id.len == 0u64 { return "".clone() }
+    "/api/v1/images/${image_id}/cover"
+}
+
+fn cover_blob_path(sha: str) -> str needs { ServerEnv } {
+    "${ServerEnv.blob_dir()}/covers/${sha}"
+}
+
+fn cover_write_blob(sha: str, data: [u8]) -> bool needs { std.sys.Fs, ServerEnv } {
+    if !ensure_dir("${ServerEnv.blob_dir()}/covers") { return false }
+    try {
+        std.sys.Fs.write_atomic(cover_blob_path(sha.clone()), data)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+fn cover_store_bytes(work_id: str, data: [u8], source: str, origin_url: str, now_ms: i64) -> Option<str>
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    if data.len == 0u64 || data.len > COVER_MAX_BYTES { return Option.None }
+    let media_type: str = cover_magic_media_type(data)
+    if media_type.len == 0u64 { return Option.None }
+    let sha: str = std.enc.hex_32(std.crypto.sha256(data))
+    let existing: Option<ImageRow> = try {
+        sql.query_opt<ImageRow>(
+            "SELECT id AS id, sha256 AS sha256, media_type AS media_type, byte_size AS byte_size FROM image WHERE sha256 = ? LIMIT 1",
+            [sql.text(sha.clone())],
+        )?
+    } catch { _ => Option.None }
+    let image_id: str = match existing {
+        .Some(r) => r.id,
+        .None => {
+            let id: str = match new_uuid() { .Some(v) => v, .None => return Option.None }
+            let dims = cover_dims(data, media_type.clone())
+            let inserted: bool = try {
+                let _ = sql.exec(
+                    "INSERT INTO image (id, sha256, media_type, byte_size, width, height, source, origin_url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [sql.text(id.clone()), sql.text(sha.clone()), sql.text(media_type.clone()), sql.int(data.len.to_i64()), sql.int(dims.0.to_i64()), sql.int(dims.1.to_i64()), sql.text(source.clone()), sql.text(origin_url.clone()), sql.int(now_ms)],
+                )?
+                true
+            } catch { _ => false }
+            if !inserted { return Option.None }
+            id
+        }
+    }
+    if !cover_write_blob(sha, data) { return Option.None }
+    let wrow: Option<WorkCoverRow> = try {
+        sql.query_opt<WorkCoverRow>(
+            "SELECT COALESCE(cover_image_id, '') AS cover_image_id, revision AS revision FROM works WHERE id = ? LIMIT 1",
+            [sql.text(work_id.clone())],
+        )?
+    } catch { _ => Option.None }
+    let rev: i64 = match wrow {
+        .Some(r) => {
+            if r.cover_image_id.len > 0u64 { return Option.Some(r.cover_image_id) }
+            r.revision + 1i64
+        }
+        .None => return Option.None,
+    }
+    let ok: bool = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let _ = tx.exec(spike_store.q(
+                "UPDATE works SET cover_image_id = ?, revision = ?, updated_at = ? WHERE id = ?",
+                [sql.text(image_id.clone()), sql.int(rev), sql.int(now_ms), sql.text(work_id.clone())],
+            ))?
+            let _ = tx.exec(spike_store.q(
+                "INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'upsert', ?, ?)",
+                [sql.text(work_id.clone()), sql.int(rev), sql.int(now_ms)],
+            ))?
+            true
+        })?
+    } catch { _ => false }
+    if !ok { return Option.None }
+    Option.Some(image_id)
+}
+
+fn cover_fetch_openlibrary(url: str) -> Option<Vec<u8>> needs { redspine_egress.TlsNative, std.mem.Arena } {
+    if !std.text.starts_with(url, OPENLIBRARY_COVER_PREFIX) { return Option.None }
+    let path: str = url[OPENLIBRARY_COVER_PREFIX.len..url.len].clone()
+    if path.len == 0u64 || path.len > 200u64 { return Option.None }
+    if std.text.contains(path.clone(), "..") || std.text.contains(path.clone(), " ") || std.text.contains(path.clone(), "\n") { return Option.None }
+    let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
+    headers.push(redspine_egress.HttpHeader { name: "Accept".clone(), value: "image/*".clone() })
+    let opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
+        timeout_ms: COVER_TIMEOUT_MS,
+        ca_file: "".clone(),
+        max_response_bytes: COVER_MAX_BYTES,
+    }
+    let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
+    let resp: redspine_egress.HttpsResponse = try {
+        redspine_egress.https_request("GET", OPENLIBRARY_COVER_HOST.clone(), 443u32, "/${path}", headers.view_of(), empty.view_of(), opts)?
+    } catch { _ => return Option.None }
+    if resp.status != 200u16 || resp.body.len() == 0u64 || resp.body.len() > COVER_MAX_BYTES { return Option.None }
+    Option.Some(resp.body)
+}
+
+/// Fetch and store a cover from an allowlisted provider URL for a work that has no cover yet.
+/// Never accepts arbitrary hosts; fixture URLs only work when REDSPINE_METADATA_FIXTURE=1.
+pub fn cover_store_from_url(work_id: str, url: str, now_ms: i64) -> Option<str>
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv, std.sys.Env, redspine_egress.TlsNative, std.mem.Arena } {
+    let u: str = url.trim().clone()
+    if u.len == 0u64 { return Option.None }
+    if std.text.starts_with(u.clone(), "fixture://") {
+        if !metadata_fixture_enabled() { return Option.None }
+        let decoded: Vec<u8> = try { std.enc.base64_decode_vec(FIXTURE_COVER_B64, .Standard)? } catch { _ => return Option.None }
+        return cover_store_bytes(work_id, decoded.view_of(), "fixture".clone(), u, now_ms)
+    }
+    if !std.text.starts_with(u.clone(), OPENLIBRARY_COVER_PREFIX) { return Option.None }
+    let bytes: Vec<u8> = match cover_fetch_openlibrary(u.clone()) {
+        .Some(b) => b,
+        .None => return Option.None,
+    }
+    cover_store_bytes(work_id, bytes.view_of(), "openlibrary".clone(), u, now_ms)
+}
+
+pub fn cover_store_candidate(work_id: str, cover_url: str, now_ms: i64) -> Option<str>
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv, std.sys.Env, redspine_egress.TlsNative, std.mem.Arena } {
+    if cover_url.len == 0u64 { return Option.None }
+    let existing: str = try {
+        sql.scalar<str>("SELECT COALESCE(cover_image_id, '') FROM works WHERE id = ? LIMIT 1", [sql.text(work_id.clone())])?
+    } catch { _ => "".clone() }
+    if existing.len > 0u64 { return Option.None }
+    cover_store_from_url(work_id, cover_url, now_ms)
+}
+
+/// GET /api/v1/images/{id}/cover — authenticated, content-addressed, ETag + 304.
+pub fn handle_image_cover(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let image_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("image not found") }
+    let row: Option<ImageRow> = try {
+        sql.query_opt<ImageRow>(
+            "SELECT id AS id, sha256 AS sha256, media_type AS media_type, byte_size AS byte_size FROM image WHERE id = ? LIMIT 1",
+            [sql.text(image_id)],
+        )?
+    } catch { _ => return error_500() }
+    let img: ImageRow = match row { .Some(r) => r, .None => return error_404_detail("image not found") }
+    let etag: str = "\"sha256:${img.sha256}\""
+    let cached: bool = match req.header("If-None-Match") {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            t == etag || t == "*"
+        }
+        .None => false,
+    }
+    if cached {
+        let r: http.Response = http.Response.empty(304u16)
+        return r.with_header("ETag", etag).with_header("Cache-Control", "private, max-age=86400")
+    }
+    let data: Vec<u8> = try { std.sys.Fs.read(cover_blob_path(img.sha256.clone()))? } catch { _ => return error_404_detail("image not found") }
+    let r: http.Response = http.Response.bytes(200u16, data).with_content_type(img.media_type.clone())
+    r.with_header("ETag", etag)
+        .with_header("Cache-Control", "private, max-age=86400")
+        .with_header("X-Redspine-Image-Size", "${img.byte_size}")
+}

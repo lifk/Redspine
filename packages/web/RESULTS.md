@@ -662,3 +662,12 @@ sources and evidence changed.
 - **Real browser smoke:** updated for Dashboard landing + Library nav; `WEB REAL SMOKE OK` (dashboard empty state, library grid/add/search/refresh, re-login dashboard, imports/upload/approve/reject, work detail reading + metadata lock/unlock + fixture re-enrich, Jobs, Devices pairing/revoke, delete). New screenshot `evidence/real-dashboard-empty.png`; refreshed `real-catalog.png`, `real-work-detail.png`, `real-imports-empty.png` etc.
 - **Artifact:** `web/surface.wasm` **1,375,569 B**, SHA-256 `59a51a60fc0251ff8a8f3062f2160eb4a4785e5efdcaf30fe14c53945b684912`.
 - **Limits:** cover placeholders only (no real cover image pipeline yet); fixed sidebar width/desktop-first layout; no dashboard customization/reordering; no grid/table toggle or cover-size control; dashboard does not yet show pending import/job counts.
+
+## Extension — real cover images in Library and Dashboard (2026-12-23)
+
+- **Model:** `Work`/`WorkInfo` parse `cover_image_id`/`cover_url`; VM tests cover parsing (**30/30**).
+- **Rendering:** card cover frames reserve a 180×250 poster area. When `cover_url` is present the wasm view emits an external-image node; a new `api_covers` export maps slot→URL, `window.js` decodes image rect/clip instances, and `host.js` syncs a pointer-transparent `#covers` DOM `<img>` layer (clipped on scroll, removed when off-screen) styled by `admin.css`. Cards without covers keep the colored initial placeholder.
+- **Library add panel:** now toggleable from the toolbar (`Add a book`/`Hide add panel`), opens automatically for an empty library, closes after adding a book, and Dashboard quick actions open it directly; covers and controls stay visible without permanently occupying the page.
+- **Real browser smoke:** offline fixture re-enrich stores the cover; smoke waits for loaded cover images on Library and Dashboard, logs URL/natural 180×260 image, and saves `evidence/real-library-cover.png` and `evidence/real-dashboard.png`; `WEB REAL SMOKE OK`.
+- **Artifact:** `web/surface.wasm` **1,383,938 B**, SHA-256 `c3a28c90182d98a0755accfa0c75b501e36dc0899be4223c88531fb01697e923`. Offline gate **PASS=17 FAIL=0**.
+- **Limits:** DOM image layer is Web-host specific (Android cover display not wired yet); no cover size variants, lazy placeholder shimmer, broken-image fallback text, user upload/remove/replace, or cover editing UI in work detail.
