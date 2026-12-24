@@ -1,4 +1,4 @@
-# M12 — Manual work metadata editing in the Web admin
+# M12 — Manual work metadata editing in the WebView
 
 **Date:** 2026-12-23  
 **Scope:** edit title, subtitle and authors on the work-detail screen using the existing `PATCH /api/v1/works/{id}` contract, refresh the detail and metadata sources, and cover it in the real-browser smoke.  
@@ -35,6 +35,6 @@ REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 REDSPINE_SKIP_ANDROID=1 bash scripts/ver
 
 ## Limits
 
-- Description editing is not exposed in this form (only title/subtitle/authors); editions/copies/assets remain read-only in Web admin.
+- Description editing is not exposed in this form (only title/subtitle/authors); editions/copies/assets remain read-only in WebView.
 - Saving always sends title/authors/subtitle (no partial diff or optimistic conflict check against revision); no undo/history beyond metadata claims.
 - Work-detail refresh remains explicit; reading progress/annotations are not re-fetched after saving metadata.

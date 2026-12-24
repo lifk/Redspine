@@ -1,7 +1,7 @@
-# M22 — Modern responsive Web admin visual refresh
+# M22 — Modern responsive WebView visual refresh
 
 **Date:** 2026-12-23  
-**Scope:** production-oriented visual and interaction refresh of the Blood Web admin across the static shell/CSS (`index.html`, `admin.css`), host JS polish (`host.js`), and the Blood-rendered UI (`web.blood`), followed by four Antigravity / Gemini Helium visual-review rounds until PASS. API, host bridge, accessibility mirror and smoke contracts stay intact.  
+**Scope:** production-oriented visual and interaction refresh of the Blood WebView across the static shell/CSS (`index.html`, `admin.css`), host JS polish (`host.js`), and the Blood-rendered UI (`web.blood`), followed by four Antigravity / Gemini Helium visual-review rounds until PASS. API, host bridge, accessibility mirror and smoke contracts stay intact.  
 **Status:** verified: Web VM tests **39/39**, real-browser Firefox smoke `WEB REAL SMOKE OK` (public + offline fixture runs), offline gate **20/20**, full gate **23/23**, Antigravity visual review final verdict **PASS** (conversation `30af1bf2-77c8-4f1e-a9a1-c6ebcb4acc15`). Wasm **1,493,116 B**, SHA-256 `9186fd62d0aae5efd3079611fff37eea31248374e6ea63f6d7a55feb6f9d357b`.
 
 ## Final design
@@ -36,7 +36,7 @@
 ## Visual review iterations (Antigravity / Gemini Helium)
 1. Initial review: **NEEDS WORK** — microscopic shrink-to-fit text, palette mismatch, global file bar, clipped canvas, raw engineering dumps, cover/catalog/CTA/badge issues.
 2. Round 2: **NEEDS WORK** — improved but flagged black test cover, red Connected dot, unlabeled file bar, scroll cues, stale counts, sparse jobs rows, plain status text, setup lockup.
-3. Round 3: **NEEDS WORK** — large leap; remaining P0/P1 were plaintext password on Sign in, unlabeled second lookup input, 3rd-card sliver/cover mismatch on Home, and “Blood Web admin” copy.
+3. Round 3: **NEEDS WORK** — large leap; remaining P0/P1 were plaintext password on Sign in, unlabeled second lookup input, 3rd-card sliver/cover mismatch on Home, and “Blood WebView” copy.
 4. Round 4: **PASS** — all blockers resolved (masked passwords, Redspine login copy, labeled lookup + Open Library, matching cover art and clean 2-card Home, no sliver). Remaining notes are non-blocking polish (e.g., lookup CTA hierarchy, compact status-dot placement, field placeholders unsupported by current Blood field API).
 
 ## Commands and results

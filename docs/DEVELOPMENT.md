@@ -6,7 +6,7 @@ This document holds the engineering-facing material that used to live in the REA
 
 Redspine is built in **Blood** (pinned to v0.0.21, `.blood-version`; see [research 07](research/07-blood-v0.0.19-release.md) and [research 09](research/09-blood-ecosystem-2026-12-24.md)):
 
-- **Redspine server** — blood HTTP API + Web admin host: `pkg/http`, `sql.sqlite` (pure-Blood SQLite 3 with WAL, transactions and external-content FTS5), content-addressed blobs, durable in-process jobs, auth via libsodium Argon2id FFI, OpenSSL TLS egress FFI, and an embedded **Blood Web** admin built with `pkg/ui`/`ui.web`. Runs behind Caddy/nginx; it binds loopback only.
+- **Redspine server** — blood HTTP API + WebView host: `pkg/http`, `sql.sqlite` (pure-Blood SQLite 3 with WAL, transactions and external-content FTS5), content-addressed blobs, durable in-process jobs, auth via libsodium Argon2id FFI, OpenSSL TLS egress FFI, and an embedded **Blood Web** admin built with `pkg/ui`/`ui.web`. Runs behind Caddy/nginx; it binds loopback only.
 - **Redspine Reader (Android)** — Blood app using `pkg/ui` + `ui.android` + C23/Vulkan/JNI NDK host, with a Blood-native reader for reflowable EPUB 2/3 and rasterized PDF (PDFium FFI prebuilt `chromium/8218`).
 - **Shared Blood workspace** (`packages/server`, `web`, `sync-store`, `egress`, `metadata`, `android`, plus donor spikes) shares the type system, text model and test suites.
 
@@ -18,7 +18,7 @@ Redspine is built in **Blood** (pinned to v0.0.21, `.blood-version`; see [resear
 ┌──────────────────────────────────▼────────────────────────────────────┐
 │ Redspine server (Blood: pkg/http · bsqlite WAL+FTS5 · content blobs)   │
 │ Catalog · Metadata · Ingest · Search · Reading & Sync · Jobs · Auth    │
-│ /admin: Blood Web admin (pkg/ui web wasm) + JSON API                  │
+│ /view: Blood WebView (pkg/ui web wasm) + JSON API                  │
 └───────┬────────────────────────────────────┬──────────────────────────┘
         │ HTTPS via native TLS FFI           │ planned: optional acquire worker
   metadata providers (Open Library only)  ┌──▼─────────────────────────────────┐
@@ -63,7 +63,7 @@ More in [product doc §8](design/01-product.md#8-open-product-questions).
 - **Design and research:** design docs 01–08, research notes 01–09, ADRs and gap register are written.
 - **M1 spikes:** `bash spikes/run-all.sh` → **PASS=20, FAIL=0, SKIP=1**; combined integration scenario `INTEGRATION_OK`; evidence in [spikes/REPORT.md](../spikes/REPORT.md) and [M1-spikes.md](measurements/M1-spikes.md).
 - **Product packages:**
-  - `packages/server`: file-backed bsqlite server with Argon2id auth, sessions/CSRF, pairing/Bearer devices, catalog + FTS5 search, work edit/delete, resumable uploads → EPUB/PDF analysis → staged import review/approve/reject → content-addressed asset blobs, asset HEAD/Range/ETag download, durable `/api/v1/sync/*`, derived work reading/annotations/overview APIs, work detail with editions/copies/assets, `/admin` hosting, OpenLibrary lookup with SQLite cache, provider claims/locks/metadata review, durable jobs (`metadata.enrich`, `cover.fetch`, `ingest.analyze`, `acquire.irc` with retry/backoff/cancel/run and a 500 ms ticker), cover pipeline (fetch, content-addressed storage, ETag/304 serving, server-side thumbnail/large JPEG variants, replace/remove/upload, embedded EPUB/PDF extraction, bounded retries), async analysis with conservative EPUB auto-approve, physical copy add/edit (`POST /works/{id}/copies`, `PATCH /copies/{id}`), borrower tracking (`lent_to`), IRC acquisition requests (`/api/v1/acquisition/requests`, migration 12) with TLS IRC search, DCC policy/download, safe extraction and inbox staging, and sync log compaction/archive (`POST /api/v1/sync/compact`, `GET /api/v1/sync/archive`, migration 13 `sync_archive`, materialized snapshot `state_json`, 410 cursor expiry), plus personal libraries/shelves CRUD and work membership, catalog facets/filters and persisted provider rating scores (migration 15).
+  - `packages/server`: file-backed bsqlite server with Argon2id auth, sessions/CSRF, pairing/Bearer devices, catalog + FTS5 search, work edit/delete, resumable uploads → EPUB/PDF analysis → staged import review/approve/reject → content-addressed asset blobs, asset HEAD/Range/ETag download, durable `/api/v1/sync/*`, derived work reading/annotations/overview APIs, work detail with editions/copies/assets, `/view` hosting, OpenLibrary lookup with SQLite cache, provider claims/locks/metadata review, durable jobs (`metadata.enrich`, `cover.fetch`, `ingest.analyze`, `acquire.irc` with retry/backoff/cancel/run and a 500 ms ticker), cover pipeline (fetch, content-addressed storage, ETag/304 serving, server-side thumbnail/large JPEG variants, replace/remove/upload, embedded EPUB/PDF extraction, bounded retries), async analysis with conservative EPUB auto-approve, physical copy add/edit (`POST /works/{id}/copies`, `PATCH /copies/{id}`), borrower tracking (`lent_to`), IRC acquisition requests (`/api/v1/acquisition/requests`, migration 12) with TLS IRC search, DCC policy/download, safe extraction and inbox staging, and sync log compaction/archive (`POST /api/v1/sync/compact`, `GET /api/v1/sync/archive`, migration 13 `sync_archive`, materialized snapshot `state_json`, 410 cursor expiry), plus personal libraries/shelves CRUD and work membership, catalog facets/filters and persisted provider rating scores (migration 15).
   - `packages/web`: Blood wasm admin with modern warm-dark responsive UI (brand shell + system-font design system, host JS screen metadata/drawer/cover fallback/skip-link/drag-drop polish) — sidebar, Home dashboard with stat cards/Continue reading/shelf grid, Library cover grid/add/search plus `Filters & shelves` panel (personal libraries/shelves, automatic author/series/genre facets, persisted rating filters and sorts), setup/login, chunked upload, Imports review/edit/approve/reject with job state + auto-approve toggle, IRC acquisition request panel/list with cancel/retry and View import, work detail hero with reading/annotations, library/shelf membership toggles, metadata sources, row/stack cover panel, edit metadata, physical copy add/edit/lending, two-step delete, Jobs screen, Devices pairing/revoke + reading sync log stats/compact.
   - `packages/sync-store`: codec for all 11 sync ops, persistence, replay/conflict copies, paging/410, epoch 409, snapshot JSON, sync archive/compaction with materialized state and cursor expiry.
   - `packages/egress`: OpenSSL FFI HTTPS + raw TLS stream with chain/hostname verification, no plaintext fallback.
@@ -84,7 +84,7 @@ export PATH=/path/to/blood-v0.0.21/bin:$PATH
 blood pkg fetch
 bash scripts/verify-m2.sh                 # full local gate (public + Android)
 REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 REDSPINE_SKIP_ANDROID=1 bash scripts/verify-m2.sh
-bash scripts/preview.sh --reset           # local demo server + web admin
+bash scripts/preview.sh --reset           # local demo server + WebView
 bash scripts/make-release.sh dist/release # build no-Blood Linux bundles
 python3 scripts/backup_test.py --binary <server-binary> --port 18095
 ```
@@ -102,7 +102,7 @@ redspine/
 ├── .github/workflows/                ci.yml, preview.yml, release.yml
 ├── assets/                           redspine-logo.png / -256.png / .svg
 ├── packages/
-│   ├── server/                       redspine_server (pkg/http, bsqlite, auth, ingest, sync, reading APIs, /admin)
+│   ├── server/                       redspine_server (pkg/http, bsqlite, auth, ingest, sync, reading APIs, /view)
 │   ├── web/                          redspine_web (pkg/ui + ui.web wasm admin)
 │   ├── sync-store/                   redspine_sync_store (codec, persistence, replay, snapshot JSON)
 │   ├── egress/                       redspine_egress (OpenSSL FFI HTTPS + TLS stream)
@@ -133,7 +133,7 @@ redspine/
 | [04 — Reading, progress and sync](design/04-reading-sync.md) | Canonical `epub_text`/`fixed_pages`, layout → visible ranges, evidence + masks, dwell rules, positions, annotations, ops log, snapshots, compaction, epoch, fuzz plan |
 | [05 — Android app](design/05-android-app.md) | Blood + `pkg/ui` Android host, platform bridges, local mirror, sync engine, screens, reader, spikes S1–S7 |
 | [06 — Cataloging, metadata and acquisition](design/06-cataloging-and-acquisition.md) | Fast add, upload/inbox pipeline, provider adapters/quotas, field precedence, classification, Calibre import, OpenBooks mechanics, safe helper |
-| [07 — API contract](design/07-api-contract.md) | Conventions, device auth + web login/cookie/CSRF, catalog, scans, uploads/imports, sync wire, acquisition endpoints, jobs/admin, compatibility |
+| [07 — API contract](design/07-api-contract.md) | Conventions, device auth + web login/cookie/CSRF, catalog, scans, uploads/imports, sync wire, acquisition endpoints, jobs/manage, compatibility |
 | [08 — Roadmap and verification plan](design/08-roadmap.md) | Blood-first milestones M0–M6, spike-first M1, stop/go gates, tracks, post-v1 candidates |
 | [Gap register](gap-register.md) | Living table of Blood gaps and how each is built, ported or wrapped |
 | [Decisions (ADRs)](decisions.md) | Recorded decisions with context, consequences and status |

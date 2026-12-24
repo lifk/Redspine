@@ -301,7 +301,7 @@ Response `200`:
 - Returns `{ "ops": [{ "seq", "op_id", "type", "asset_id?", "collection_id?", "annotation_id?", "session_id?", "hlc", "base_seq", "payload", "server_received_at" }], "next_cursor", "has_more", "min_retained_seq", "log_epoch", "server_hlc", "server_time" }` in ascending `seq` order, only ops with `seq > after`.
 - `next_cursor` is the last returned `seq` (or `after` when empty). It advances only over a contiguous returned range; new ops written during pagination have higher seqs and appear later.
 - If `after < min_retained_seq - 1` (i.e., some op after the client's cursor was compacted away), return `410 cursor_expired` with `{ "code": "cursor_expired", "snapshot_seq": S, "min_retained_seq": S+1 }`. The client installs a snapshot and replays its outbox; it never guesses missing ops. (With no compaction, `S = 0`, `min_retained_seq = 1`, and `after = 0` is valid.)
-- `types` optionally filters returned ops (e.g. only `read.*`), but cursor semantics are unchanged: the client must not advance `next_cursor` past filtered-out ops unless it does not need them. In v1 Android pulls all types; the filter is for diagnostics/admin.
+- `types` optionally filters returned ops (e.g. only `read.*`), but cursor semantics are unchanged: the client must not advance `next_cursor` past filtered-out ops unless it does not need them. In v1 Android pulls all types; the filter is for diagnostics/WebView.
 
 **`GET /api/v1/sync/snapshot`** (personal + catalog baseline, `ETag` supported)
 
@@ -341,9 +341,9 @@ Shared catalog changes since a catalog cursor: `{ "changes": [{ "catalog_seq", "
 
 **Derived read-only views** (not write paths):
 
-- `GET /api/v1/works/{work_id}/reading` → per-user reading state, derived coverage summary, per-asset read state and per-device positions for the app/admin.
+- `GET /api/v1/works/{work_id}/reading` → per-user reading state, derived coverage summary, per-asset read state and per-device positions for the app/WebView.
 - `GET /api/v1/annotations?asset_id=&work_id=&kind=&cursor=` → current annotations (no history) for the caller.
-- There is no `PATCH reading` REST endpoint in v1: all personal writes use `POST /sync/ops`, including the web admin (which calls the same service). This keeps one merge path.
+- There is no `PATCH reading` REST endpoint in v1: all personal writes use `POST /sync/ops`, including the WebView (which calls the same service). This keeps one merge path.
 
 ### 6.5 Catalog log
 

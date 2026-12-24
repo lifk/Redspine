@@ -8,15 +8,15 @@
 
 ## 1. Shape
 
-Redspine is a **Blood-first** workspace. The server, shared domain/text/store packages, web admin, Android app, reader and acquisition helper are written in **Blood** (pinned v0.0.19 toolchain or a later explicitly pinned release). Rust/Rune are not part of the runtime baseline; they are donor code for ports and a gated fallback UI option only (ADR-014/016).
+Redspine is a **Blood-first** workspace. The server, shared domain/text/store packages, WebView, Android app, reader and acquisition helper are written in **Blood** (pinned v0.0.19 toolchain or a later explicitly pinned release). Rust/Rune are not part of the runtime baseline; they are donor code for ports and a gated fallback UI option only (ADR-014/016).
 
 ```text
  Blood Android app (pkg/ui android + Blood reader) ──HTTPS──┐
- Blood Web admin (pkg/ui web wasm + JS host, at /admin) ────┤  reverse proxy (Caddy/nginx: TLS, compression, limits)
+ Blood WebView (pkg/ui web wasm + JS host, at /view) ────┤  reverse proxy (Caddy/nginx: TLS, compression, limits)
                                                             ▼
                                      ┌──────────────────────────────────────────────┐
                                      │ redspine server (Blood, pkg/http)            │
-                                     │  /api/v1 · /admin static bundle              │
+                                     │  /api/v1 · /view static bundle              │
                                      │  Catalog · Metadata · Ingest · Search        │
                                      │  Reading & Sync · Jobs · Assets · Auth       │
                                      │  bsqlite (WAL + FTS5)   content-addressed    │
@@ -55,14 +55,14 @@ redspine/
 │   ├── xhtml/                     XHTML/HTML + CSS-subset parser for epub_text and the reader (built/ported, gap)
 │   ├── acquire/                   optional IRC/DCC helper protocol + worker implementation
 │   ├── reader/                    Blood-native EPUB flow tree/layout/pagination, selection/highlight geometry, PDF rasterizer trait, page cache
-│   ├── ui/                        shared Blood UI theme/components/formatting for web admin + Android app
+│   ├── ui/                        shared Blood UI theme/components/formatting for WebView + Android app
 │   ├── web/                       pkg/ui web entry (wasm + JS host) for the admin console
 │   ├── android/                   pkg/ui android entry (cdylib) for Redspine Reader
 │   ├── server/                    pkg/http API, services, jobs, auth, admin static hosting, CLI commands
 │   ├── cli/                       redspine binary entry: serve, acquire-worker, backup, restore, check, admin
 │   └── ffi/                       native boundaries: audited KDF, native TLS egress, PDFium wrapper, Android services bridge
 ├── android/                       APK packaging for pkg/ui android host (C23/Vulkan/JNI NDK host + Blood cdylib)
-├── web/                           generated wasm/JS bundle and fallback page served at /admin
+├── web/                           generated wasm/JS bundle and fallback page served at /view
 ├── contracts/                     golden vectors, API fixtures, provider/ingest fixtures, mock IRC/DCC fixtures
 └── docs/
 ```
@@ -89,7 +89,7 @@ redspine/
 | XML / XHTML / CSS | `pkg/xml` XML 1.0 token scanner + **`redspine-xhtml`** parser/CSS-subset package (to build/port) | `pkg/xml` is not a tree builder or HTML5 parser; v1 needs a tolerant XHTML parser producing the `epub_text_v1` model and a style/flow tree. Port a permissive Rust parser (e.g. html5ever-style logic) or build a focused XHTML + CSS-subset parser in Blood (gap G-XHTML). |
 | PDF | **`pkg/pdf`** for page count/text/metadata-ish parsing; PDF rasterization through FFI PDFium or Android bridge | No Blood PDF renderer; reader's `PageRasterizer` gap G-PDF-RENDER; server ingest only needs page count/structure. |
 | Images | **`pkg/image`** (PNG/JPEG/GIF/WebP/BMP/QOI/PPM decoders, resizing, encoders) | Covers/EPUB images; bound pixel counts and memory. |
-| UI web | **`pkg/ui` + `ui.web`** wasm host (JS window/render/input host) | Primary web admin path; spike S5 (build pipeline, browser matrix, CSP, text input, a11y). Fallback: Blood `pkg/http` server-rendered HTML + minimal JS, still Blood-first. |
+| UI web | **`pkg/ui` + `ui.web`** wasm host (JS window/render/input host) | Primary WebView path; spike S5 (build pipeline, browser matrix, CSP, text input, a11y). Fallback: Blood `pkg/http` server-rendered HTML + minimal JS, still Blood-first. |
 | UI Android | **`pkg/ui` + `ui.android`** surface driver + C23/Vulkan/JNI NDK host (NativeActivity, `hasCode=false`) | Android target/NDK code paths exist in compiler; host compiled manually with NDK. Spike S4 (APK build/sign/install, lifecycle, IME, text, a11y, touch, performance). |
 | Jobs/concurrency/limits | `std.tasks`, channels, `pkg/schedule`, `pkg/ratelimit`, `pkg/cache` | Our durable job table/leases/queue built in Blood on top. |
 | Compression | `std.compress` (deflate/gzip/zstd) + `pkg/brotli`/`pkg/lz4`/`pkg/xz`/`pkg/snappy` as needed | Response compression at reverse proxy; archive extraction in worker. |
@@ -185,7 +185,7 @@ Schema rules: use only bsqlite-supported SQL (no recursive CTE, RIGHT/FULL/NATUR
 **Built-in gaps to close in `server`/`httpd` packages (tracked in gap register):**
 - JSON/HTTP edge hardening: strict content-type, request size limits, slowloris/deadline tuning, chunked upload limits, structured error problem+json; test against malformed requests.
 - Idempotency-Key store + replay, ETag/If-Match/If-None-Match, Range/206, static bundle serving with hashed caching, CSP and security headers (or set at reverse proxy).
-- Cookie/CSRF middleware for web admin; session rotation/TTL; web-login endpoint.
+- Cookie/CSRF middleware for WebView; session rotation/TTL; web-login endpoint.
 - Multipart/chunked upload endpoints (or raw binary chunk PUT with Content-Range) for Android/web.
 - Outbound native TLS transport for provider/IRC HTTPS (FFI); `pkg/http` client is IPv4-only — either accept IPv4-only for providers or port dialer IPv6 support / use native HTTP client bridge only for TLS+connect, keeping Blood HTTP parsing.
 - Streaming downloads for large assets; response compression (proxy can handle).
@@ -205,7 +205,7 @@ Schema rules: use only bsqlite-supported SQL (no recursive CTE, RIGHT/FULL/NATUR
 | Outbound TLS | Native TLS backend (OpenSSL/libcurl via FFI) for metadata providers and IRC; certificate validation on, no `InsecureSkipVerify`-equivalent. Track replacing with audited Blood TLS if it matures. |
 | Passwords | **Argon2id via audited native FFI (libsodium/argon2)** in production; `std.crypto.Argon2` layer for tests/dev so Blood crypto is exercised; tuned params, per-password salt, constant-time verify. Never log passwords. |
 | Device tokens / sessions | 256-bit secrets from OS RNG; only hashes stored (HMAC/SHA-256 via native FFI or constant-time compare); prefix lookup; revocable; web sessions HttpOnly/Secure/SameSite=Strict cookies + in-memory CSRF token, 30-day persistent TTL [target]. |
-| Web admin | Blood Web static bundle served at `/admin` with strict CSP (`script-src 'self' 'wasm-unsafe-eval'` as required by wasm host; no remote scripts), no device tokens in browser storage. Fallback server-rendered HTML is same-origin with CSP/CSRF. |
+| WebView | Blood Web static bundle served at `/view` with strict CSP (`script-src 'self' 'wasm-unsafe-eval'` as required by wasm host; no remote scripts), no device tokens in browser storage. Fallback server-rendered HTML is same-origin with CSP/CSRF. |
 | Pairing | Single-use codes, ≤ 10 min TTL, hashed, rate-limited, invalidated on use/new code; QR carries server URL + cert fingerprint. |
 | Untrusted input | Upload/archive/EPUB/PDF/XHTML/JSON/CSS/HTML all size/depth-bounded; `pkg/zip` bounded reader; custom XHTML/CSS parser fuzzed and corpus-tested; no script execution; remote resources blocked. `std.SecureMap` for untrusted keys. |
 | Native/FFI | Only `packages/ffi` with declared symbols/caps in root manifest; pinned library versions; no fetched package gets `allow_ffi` except first-party vetted packages; wrappers tested/fuzzed at ABI boundaries; document each in gap register. |
@@ -220,8 +220,8 @@ Schema rules: use only bsqlite-supported SQL (no recursive CTE, RIGHT/FULL/NATUR
 ## 7. Operations and observability
 
 - **Binary:** `redspine` multi-call: `serve`, `acquire-worker`, `backup`, `restore`, `check`, `admin create`. Built from Blood `cli`/server packages with `blood build --release`.
-- **Web admin:** built from `packages/web` via Blood wasm target + `pkg/ui/web` JS host; output (index.html, JS, wasm) is content-hashed and either embedded in the server binary (preferred) or served from a configured directory. Build id shown in admin status.
-- **Health:** `/api/v1/healthz` liveness; `/api/v1/admin/status` readiness: DB integrity (`PRAGMA integrity_check` via bsqlite), disk free, missing blobs, queue lag, last backup, helper/provider status, web build id.
+- **WebView:** built from `packages/web` via Blood wasm target + `pkg/ui/web` JS host; output (index.html, JS, wasm) is content-hashed and either embedded in the server binary (preferred) or served from a configured directory. Build id shown in admin status.
+- **Health:** `/api/v1/healthz` liveness; `/api/v1/view/status` readiness: DB integrity (`PRAGMA integrity_check` via bsqlite), disk free, missing blobs, queue lag, last backup, helper/provider status, web build id.
 - **Logs:** structured JSON via `std.Log`/`pkg/log` to stdout, level configurable; job failures include id/kind/attempt with secrets redacted; rotation to systemd/journald/Docker.
 - **Metrics:** not v1; `pkg/metrics` (Prometheus) optional later.
 - **Deployment:** systemd unit or Docker image; Caddy/nginx reverse proxy example with TLS + security headers + compression; data volume `/var/lib/redspine`; `redspine check` for DB/blob/FTS consistency; migrations at startup in a transaction; backup before major upgrades; no auto-update.
@@ -269,5 +269,5 @@ Schema rules: use only bsqlite-supported SQL (no recursive CTE, RIGHT/FULL/NATUR
 
 ## 10. Related documents and decisions
 
-- Gap register: [`docs/gap-register.md`](../gap-register.md) (v0 maintained through delivery; XHTML parser, FTS BM25 ranking, outbound native TLS, audited KDF FFI, PDFium rasterizer, web admin host, Android host/platform/a11y bridges, text layout, HTTP edge features).
-- ADRs: [domain model](../decisions.md#adr-001--work--edition--copy--asset), [evidence-based reading](../decisions.md#adr-002--reading-progress-is-evidence-not-position), [bsqlite/blobs/jobs](../decisions.md#adr-003--bsqlite--content-addressed-blobs--in-process-jobs), [sync protocol](../decisions.md#adr-004--per-user-ops-log-snapshot--compaction-and-log-epoch), [Blood-first](../decisions.md#adr-005--blood-first-reference-implementation-rustrune-are-donorfallback-only), [Android](../decisions.md#adr-006--android-blood--pkgui-android-with-a-blood-native-reader), [Web admin](../decisions.md#adr-009--blood-web-admin-on-pkgui-web-with-a-server-rendered-fallback), [gap policy](../decisions.md#adr-014--gap-policy-build-in-blood--port--audited-ffi), [security boundary](../decisions.md#adr-015--security-boundary-reverse-proxy-tls--native-audited-kdftls-egress), [UI policy](../decisions.md#adr-016--blood-pkgui-first-for-web-and-android-ui-rune-only-as-gated-fallback).
+- Gap register: [`docs/gap-register.md`](../gap-register.md) (v0 maintained through delivery; XHTML parser, FTS BM25 ranking, outbound native TLS, audited KDF FFI, PDFium rasterizer, WebView host, Android host/platform/a11y bridges, text layout, HTTP edge features).
+- ADRs: [domain model](../decisions.md#adr-001--work--edition--copy--asset), [evidence-based reading](../decisions.md#adr-002--reading-progress-is-evidence-not-position), [bsqlite/blobs/jobs](../decisions.md#adr-003--bsqlite--content-addressed-blobs--in-process-jobs), [sync protocol](../decisions.md#adr-004--per-user-ops-log-snapshot--compaction-and-log-epoch), [Blood-first](../decisions.md#adr-005--blood-first-reference-implementation-rustrune-are-donorfallback-only), [Android](../decisions.md#adr-006--android-blood--pkgui-android-with-a-blood-native-reader), [WebView](../decisions.md#adr-009--blood-web-admin-on-pkgui-web-with-a-server-rendered-fallback), [gap policy](../decisions.md#adr-014--gap-policy-build-in-blood--port--audited-ffi), [security boundary](../decisions.md#adr-015--security-boundary-reverse-proxy-tls--native-audited-kdftls-egress), [UI policy](../decisions.md#adr-016--blood-pkgui-first-for-web-and-android-ui-rune-only-as-gated-fallback).

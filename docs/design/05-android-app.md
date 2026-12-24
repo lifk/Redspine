@@ -35,7 +35,7 @@ Redspine Reader is a **Blood-written Android app** using Blood's own UI stack (`
 |---|---|---|
 | `core` | Domain types, UUIDv7 helpers, HLC, interval/mask algebra, coverage/frontier math, ReaderLocator, tracking state machine | Pure Blood, `caps: []`, property tests, native + wasm |
 | `text` | `epub_text_v1` normalization/manifest/hash | Shared server ingest + reader; manifest verified on device before tracking |
-| `api` | DTOs, error codes, sync op types, auth payloads, client contracts | Shared server, app, web admin |
+| `api` | DTOs, error codes, sync op types, auth payloads, client contracts | Shared server, app, WebView |
 | `xhtml` | Tolerant XHTML + CSS-subset parser → flow tree with canonical ranges | Built/ported in Blood; gap G-XHTML; fuzz/corpus tests |
 | `reader` | EPUB layout/pagination with Blood UI text primitives, page index, selection/hit-testing/highlight geometry, PDF page model, `PageRasterizer` trait, bounded caches | No webview; pure parts testable headlessly with `pkg/ui` headless hosts |
 | `ui` | Shared Blood UI theme, tokens, formatting, book card, progress strip, forms, sheets, dialogs, empty/error states | Shared with `web` admin; `ui.kit` where suitable |
@@ -91,7 +91,7 @@ All file, DB, and network work runs on worker tasks (not the UI frame); results 
 
 ## 5. UI: Blood `pkg/ui` on Android
 
-- The app is a `pkg/ui` application (`ui.App<Msg>`/`Window`/`ui.Scene` + `ui.android.Surface` via `AndroidApp.h` ABI; no Java/Kotlin UI screens). State lives in one app model with pure selectors/memos; `ui.VList`/virtual rows for long lists; theme tokens/components from `packages/ui` shared with web admin.
+- The app is a `pkg/ui` application (`ui.App<Msg>`/`Window`/`ui.Scene` + `ui.android.Surface` via `AndroidApp.h` ABI; no Java/Kotlin UI screens). State lives in one app model with pure selectors/memos; `ui.VList`/virtual rows for long lists; theme tokens/components from `packages/ui` shared with WebView.
 - **Layout/shell:** edge-to-edge, safe area/insets, soft keyboard inset (host toggles keyboard), scroll/fling/touch from `ui` input events; Android Back mapped to closing sheets/pages first; configuration/rotation and background/resume handled by the C23 `ANativeActivity` host (state/snapshot round-trip). Exact lifecycle/insets/IME behavior is validated in S4.
 - **Screens:**
   - **Library (home):** top bar with sync/offline indicator + search; filter chips/sheet (genre tree descendants, tags, collection, format, ownership, reading status, downloaded); sort; grid/list; "Continue reading" row (cover, title, covered-fraction strip, resume point with device/format if remote); all books with cover/title/authors/ownership/format badges + two-tone read strip; long-press quick actions; empty state offers Scan ISBN / Import file.
@@ -208,14 +208,14 @@ Tests: shared golden vectors, jump-to-end invariants, reflow equivalence, outbox
 | Pure Blood logic | Interval/mask algebra, coverage metrics, exposure qualification, HLC, ISBN normalization, ReaderLocator mapping — `blood test` inline/property tests with shrinking + shared golden vectors (`contracts/reading/`); `@budget` on hot paths. |
 | `xhtml`/`reader` | EPUB parsing/style-subset corpus; pagination determinism; canonical range mapping; reflow equivalence across ≥6 layouts; CJK/RTL/combining marks/emoji; image-only spine; malformed/unsupported/DRM files; bounded caches; headless UI host tests. |
 | Local DB/sync | bsqlite schema/migration tests; snapshot/ops/catalog apply transactions; outbox crash matrix; convergence with two simulated clients; 401/409/410/413/timeout paths; HLC clock fuzz. |
-| Blood UI | Headless `ui.FakeShell`/`Window.headless`/`OutlineText` + element/tree/outline assertions + scripted pointer/key input for key screens; web wasm browser tests for shared components/admin; Android emulator/device screenshots/trees where host supports debug capture. |
+| Blood UI | Headless `ui.FakeShell`/`Window.headless`/`OutlineText` + element/tree/outline assertions + scripted pointer/key input for key screens; web wasm browser tests for shared components/WebView; Android emulator/device screenshots/trees where host supports debug capture. |
 | Android platform | Emulator/device tests for C23 host lifecycle/rotation/insets/Back, IME/text fields, SAF, Keystore shim, scanner bridge (synthetic codes/test images), share intent bridge, optional PDF bridge; permission denial paths. |
 | Reader device tests | 10-book EPUB corpus + PDFs: open/TOC/search jump/next/prev/scrubber/link/footnote/back, font/theme/rotation/scroll switching, process death, low memory; golden emitted evidence/positions. PDF zoom/pan/scroll/page restore/memory. |
 | Performance | Cold start → library first frame, reader open, chapter layout, page turn jank, memory on large EPUB/PDF, APK size; `blood bench`/`profile`, Android perf tools; `docs/measurements/`. |
 | Accessibility | TalkBack script, font/display scale, contrast, focus order, reduced motion; manual device sign-off (Android a11y bridge may need building/porting — S4/S7). |
 | Security/build | No secrets in logs/backups/exports; TLS failure/fingerprint paths; release APK not debuggable; dependency/gap-register review; pinned compiler + `package.lock`; `blood check`/`lint` clean. |
 
-**Quality gates:** `blood check` + `blood lint` clean; Blood tests green; Android APK builds/installs; Web admin builds (doc 03/08); instrumented/device suite green; no open P0/P1 crash/data-loss bug; budgets measured or explicitly flagged.
+**Quality gates:** `blood check` + `blood lint` clean; Blood tests green; Android APK builds/installs; WebView builds (doc 03/08); instrumented/device suite green; no open P0/P1 crash/data-loss bug; budgets measured or explicitly flagged.
 
 ---
 
@@ -229,7 +229,7 @@ Each spike writes `docs/measurements/M1-<id>.md` with numbers and go/no-go.
 | S1 | **Blood-native EPUB flow renderer + canonical tracking** on a 10-book reflowable corpus (jump/TOC/search/link/backward, font/rotation/scroll changes, process death, large chapter, images/table) using `redspine-xhtml` + `pkg/ui` text | Golden invariants pass (jump to 90% adds zero evidence until dwell; reflow adds none; same passage under ≥6 layouts gives identical covered code points; sequential reading has no holes); no visual corruption on corpus's supported styles; first page ≤300 ms [target] after open; page turn ≤16 ms [target]; memory bounded. | Narrow supported-style contract (defer tables/ruby/advanced CSS), optimize/port text layout from Rune-text/Parley ideas, or revisit format scope with owner. No Kotlin/Rust WebView reader. |
 | S2 | **Selection, highlights and notes** over Blood-laid-out text | Exact canonical ranges for word/line/cross-page/cross-paragraph/CJK/emoji selections; no off-by-one; smooth drag/selection handles; highlights stay on same text across font/theme/rotation/pagination; conflict-copy UI; 60 fps drag [target]. | Simplify v1 selection (word/sentence/paragraph-level) or improve hit-testing; highlights don't ship until exact mapping passes. |
 | S3 | **PDF rasterization**: PDFium via FFI vs platform `PdfRenderer` JNI bridge on 20+ real PDFs (textbook, scanned, two-column, CJK/RTL, 100 MB+, 500+ pages) | One backend chosen; agreed max PDF opens without OOM; acceptable open/page-turn latency; zoom/pan/rotation/scroll/cutouts correct; page count matches server `coord_total`; encrypted PDFs rejected gracefully; APK size impact measured. | Lower documented PDF limits, use the other backend, or defer PDF to v1.1; EPUB work continues. |
-| S5 | **Blood Web admin** (`pkg/ui` web): build wasm + JS host, serve at `/admin`; login cookie + CSRF; browser matrix; startup/size; keyboard focus/ARIA; static CSP (`wasm-unsafe-eval`) | Admin loads and logs in in supported desktop browsers; CSP passes; first interactive ≤2.5 s LAN warm [target]; bundle sizes recorded; keyboard navigation and labels usable. | Fallback to Blood `pkg/http` server-rendered HTML + minimal JS (still Blood-first); keep Blood Web as experimental admin path. |
+| S5 | **Blood WebView** (`pkg/ui` web): build wasm + JS host, serve at `/view`; login cookie + CSRF; browser matrix; startup/size; keyboard focus/ARIA; static CSP (`wasm-unsafe-eval`) | Admin loads and logs in in supported desktop browsers; CSP passes; first interactive ≤2.5 s LAN warm [target]; bundle sizes recorded; keyboard navigation and labels usable. | Fallback to Blood `pkg/http` server-rendered HTML + minimal JS (still Blood-first); keep Blood Web as experimental admin path. |
 | S6 | **Sync convergence** with two devices and different layouts | Derived read set/coverage/frontier identical; per-device positions preserved; conflict copies preserved; no lost ops after kill/restart, 410 snapshot or epoch change. | Fix protocol/client; sync doesn't ship until green. |
 | S7 | **Performance and accessibility** soak: library scroll, reader open/layout/page turn, stats, scanner/import; TalkBack script; large font/display settings; low memory | Budgets measured; no crash/OOM over 30-minute reading session; TalkBack script passes (after building missing Android a11y bridge if needed); reduced motion respected. | Fix highest-value measured problem, re-run; document unmet budget with cause/plan. |
 
@@ -238,7 +238,7 @@ Each spike writes `docs/measurements/M1-<id>.md` with numbers and go/no-go.
 ## 11. Android roadmap slice (detail in doc 08)
 
 1. **M1 spikes:** S4 first (Blood Android host/APK + platform gaps), then S1–S3, S5; build `xhtml` parser and reader prototype; decide go/no-go paths with owner.
-2. **M2 server foundation in Blood:** bsqlite schema/FTS5 + pkg/http API + auth; web admin login/basic catalog if S5 passes.
+2. **M2 server foundation in Blood:** bsqlite schema/FTS5 + pkg/http API + auth; WebView login/basic catalog if S5 passes.
 3. **M3 core client + sync + reader:** pairing/login, local bsqlite mirror, snapshot/outbox/sync, library/detail, reader chrome/settings, selection/highlights via S2, offline downloads, stats; S6/S7 first pass.
 4. **M4 capture/metadata UI:** scanner bridge + pending scans/review, share/import bridge, SAF upload, imports review, metadata edit/conflicts, collections, Calibre status.
 5. **M5 acquisition UI:** search/request/queue/staged import review.

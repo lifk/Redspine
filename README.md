@@ -34,9 +34,9 @@ Prebuilt Linux and Android artifacts are published on the **[Releases page](../.
 
 | Asset | What it is | Start here |
 |---|---|---|
-| `redspine-preview-linux-x86_64.tar.gz` | Self-contained demo: real server + Web admin + EPUB/PDF fixtures, seeded automatically | **Best first test** |
-| `redspine-server-linux-x86_64.tar.gz` | Real server + Web admin + backup helper for your own empty library | For actual use |
-| `redspine-android-arm64-debug.apk` | Debug-signed Android reader (arm64) | Pair from Web admin → Devices |
+| `redspine-preview-linux-x86_64.tar.gz` | Self-contained demo: real server + WebView + EPUB/PDF fixtures, seeded automatically | **Best first test** |
+| `redspine-server-linux-x86_64.tar.gz` | Real server + WebView + backup helper for your own empty library | For actual use |
+| `redspine-android-arm64-debug.apk` | Debug-signed Android reader (arm64) | Pair from WebView → Devices |
 | `*.sha256` | Checksums for each asset | `sha256sum -c file.sha256` |
 
 The **`edge`** release is updated from `main` on every push; tagged releases (`v*`) are snapshots. Each asset also appears under the run's Actions artifacts.
@@ -51,9 +51,9 @@ cd redspine-preview
 ./scripts/preview.sh
 ```
 
-Open <http://127.0.0.1:8090/admin/> and sign in with **demo / redspine-demo**. The launcher seeds an EPUB, a PDF and a catalog-only work, and prints a single-use Android pairing code. The demo library is stored in `./.preview`; pass `--reset` for a fresh seed or `--smoke` for a quick health check.
+Open <http://127.0.0.1:8090/view/> and sign in with **demo / redspine-demo**. The launcher seeds an EPUB, a PDF and a catalog-only work, and prints a single-use Android pairing code. The demo library is stored in `./.preview`; pass `--reset` for a fresh seed or `--smoke` for a quick health check.
 
-### Run with Docker Compose (server + Web admin)
+### Run with Docker Compose (server + WebView)
 
 From the repository root, with Docker installed:
 
@@ -62,7 +62,7 @@ cp .env.example .env        # optional: edit port/IRC settings
 docker compose up --build -d
 ```
 
-Open <http://127.0.0.1:8080/admin/> and create the owner account on the first visit. Everything is in one container: the Blood server, the JSON API and the embedded Web admin. Data persists in the `redspine-data` named volume (`/data`); the image builds the server with the pinned Blood toolchain, so Docker is the only host requirement.
+Open <http://127.0.0.1:8080/view/> and create the owner account on the first visit. Everything is in one container: the Blood server, the JSON API and the embedded WebView. Data persists in the `redspine-data` named volume (`/data`); the image builds the server with the pinned Blood toolchain, so Docker is the only host requirement.
 
 ```bash
 docker compose logs -f redspine   # follow logs
@@ -89,15 +89,15 @@ cd redspine-server
 ./scripts/run-server.sh
 ```
 
-Open <http://127.0.0.1:8080/admin/>. The first visit creates the owner account and library. Data lives under `./data/` (`redspine.db` and `blobs/`). For network or internet access, put Caddy/nginx in front for HTTPS and forward to `http://127.0.0.1:8080`; the server binds to loopback only.
+Open <http://127.0.0.1:8080/view/>. The first visit creates the owner account and library. Data lives under `./data/` (`redspine.db` and `blobs/`). For network or internet access, put Caddy/nginx in front for HTTPS and forward to `http://127.0.0.1:8080`; the server binds to loopback only.
 
 ---
 
 ## What it does
 
-**Web admin**
+**WebView**
 
-- Modern near-black Blood Web library inspired by modern self-hosted library managers and the Runefin design language: ambient gradient surfaces, line icons, responsive sidebar/nav, home dashboard with Continue reading, cover-forward library grid with search, work detail hero/edition/copy/reading panels, polished Imports, Activity, Devices, sync-log and Options views.
+- Viewing-first WebView: Home and Library are for browsing by default, with a warm near-black Blood Web design (ambient gradient surfaces, line icons, responsive sidebar/nav, cover-forward grid, search/sort/filter, Continue reading and work-detail reading progress). Administrative screens and actions stay out of the way until you open **Manage**: **Manage → Edit book** reveals copy/metadata/cover/delete editing, **Manage → Options → Edit settings** reveals IRC and metadata-provider configuration, and **Manage** reveals Imports, Activity, Devices, Quick actions and Add a book.
 - Add books manually or via Open Library, Google Books, optional Hardcover, plus optional scraped Goodreads and Amazon providers, by title, author or ISBN. Candidate results preview title/subtitle, authors, description, cover, rating, publisher, publish date, language, pages, ISBN-10/13, series and genres; Use result fills the Add book form (core fields plus expandable publisher/date/pages/ISBN/series/genres/description fields) and creating the work stores publisher, date, language, pages, ISBNs, series and genres on its edition/work records. Provider ratings are persisted per work during metadata enrichment and exposed as rating filters/sort and score aggregates in catalog lists and detail.
 - Options page to enable/configure IRC book requests in the browser (host, port, channel, search bot, nick, optional CA file and timeout), save optional Google Books API key and Hardcover API token, toggle the Goodreads and Amazon scraped providers, and inspect metadata-provider status. Settings and keys are stored in the database (never returned to the browser), with environment variables still supported as defaults/fallback. The top **Server version** panel shows the running server version so you can see if it is behind.
 - Work detail **Import & update metadata** panel: search providers by optional title/author/ISBN (blank fields reuse the book's title and author), re-enrich, review per-field suggestions with confidence and source, accept claims, lock/unlock fields, and edit title/subtitle/authors/description directly.
@@ -130,7 +130,7 @@ Open <http://127.0.0.1:8080/admin/>. The first visit creates the owner account a
 ## Connect the Android reader
 
 1. Install `redspine-android-arm64-debug.apk` on an arm64 Android device (or an emulator with ARM translation). Debug builds are for testing.
-2. In the Web admin, open **Devices** and create a pairing code.
+2. In the WebView, open **Manage → Devices** and create a pairing code.
 3. Open the Redspine app, enter the server base URL (for example `http://192.168.1.20:8080`, or your HTTPS reverse-proxy URL) and the pairing code.
 4. The app pairs, stores the token in Keystore, and loads your library.
 
@@ -146,7 +146,7 @@ For HTTPS, use a certificate trusted by Android or supply a CA file in the app. 
 | `REDSPINE_BIND` | `127.0.0.1` | Listen address (`127.0.0.1` default; `0.0.0.0` for Docker/LAN behind a firewall) |
 | `REDSPINE_DB` | `./data/redspine.db` | SQLite database path |
 | `REDSPINE_BLOB_DIR` | sibling `blobs/` of the DB | Uploaded book and cover blobs |
-| `REDSPINE_WEB_DIR` | packaged `web/` | Web admin static bundle |
+| `REDSPINE_WEB_DIR` | packaged `web/` | WebView static bundle |
 | `REDSPINE_SECURE_COOKIE=1` | off | Mark session cookies Secure when behind HTTPS |
 | `REDSPINE_INGEST_AUTO_APPROVE=1` | off | Default auto-approve for complete EPUB uploads |
 | `REDSPINE_METADATA_FIXTURE=1` | off | Offline deterministic metadata/cover fixture (testing only) |

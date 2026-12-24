@@ -24,7 +24,7 @@ REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 REDSPINE_SKIP_ANDROID=1 bash scripts/ver
 - **WorkDetail / parser:** `CopyDetail` includes `lent_to` (nullable, empty string in Web parser); server selects `COALESCE(lent_to,'')`.
 - **Add copy:** `POST /api/v1/works/{id}/copies` accepts optional `lent_to` (trimmed, ≤100 chars) and inserts it into the copy row.
 - **Patch copy:** `PATCH /api/v1/copies/{id}` accepts optional `lent_to` (≤100 chars; empty clears to null). If `ownership_status` is changed to anything other than `lent` and `lent_to` is not supplied, `lent_to` is cleared automatically (so returning/marking a copy owned/lost does not leave a stale borrower). At least one of ownership_status/condition/location/notes/lent_to is required.
-- **Web admin:** work copy line appends `· lent to <name>` when present; the inline copy edit form adds **Copy lent to** and sends it in the PATCH body; selecting a copy prefills the borrower, cancel/open reset clears it, and the smoke verifies `Copy: physical · lent · condition fair · Shelf C · lent to Sam` and `Copy notes: Borrowed by Sam` after save.
+- **WebView:** work copy line appends `· lent to <name>` when present; the inline copy edit form adds **Copy lent to** and sends it in the PATCH body; selecting a copy prefills the borrower, cancel/open reset clears it, and the smoke verifies `Copy: physical · lent · condition fair · Shelf C · lent to Sam` and `Copy notes: Borrowed by Sam` after save.
 - **Tests:** server VM test asserts `lent_to` is set to `Sam` on the fetch/notes patch and cleared when a follow-up PATCH sets ownership `owned` + location `Desk`; live ingest adds the same plus a check that ownership away from lent clears `lent_to`; Web VM copy test asserts `lent_to` in the PATCH body, parses it back in the response and resets on cancel; real-browser smoke edits/scans it on the copy.
 
 ## Evidence
@@ -36,4 +36,4 @@ REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 REDSPINE_SKIP_ANDROID=1 bash scripts/ver
 ## Limits
 
 - Only a free-text borrower name is stored; no due date, lending history, borrower contact list or notifications (`lent_at` remains unused).
-- Lending is edited in Web admin only; Android/device clients receive `lent_to` via work detail metadata only if they call it.
+- Lending is edited in WebView only; Android/device clients receive `lent_to` via work detail metadata only if they call it.

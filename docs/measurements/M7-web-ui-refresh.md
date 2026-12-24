@@ -1,7 +1,7 @@
-# M7 — Web admin UI refresh (Grimmory / BookOrbit inspiration)
+# M7 — WebView UI refresh (Grimmory / BookOrbit inspiration)
 
 **Date:** 2026-12-23  
-**Scope:** Web admin app shell, Home dashboard, Library cover grid, auth cards, field styling.  
+**Scope:** WebView app shell, Home dashboard, Library cover grid, auth cards, field styling.  
 **Status:** verified with Web VM tests and real-server Firefox smoke.
 
 ## Inspiration reviewed

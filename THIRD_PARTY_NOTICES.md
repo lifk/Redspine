@@ -12,7 +12,7 @@ software and services:
 | **libsodium** (system `libsodium`) | Argon2id password hashing in `packages/server` | ISC | Linked dynamically by `packages/server`; not vendored |
 | **PDFium** (`chromium/8218` prebuilt by `bblanchon/pdfium-binaries`) | PDF page rasterization for the Android PDF reader and M1 S3 spike | MIT packaging license (Benoit Blanchon) plus bundled third-party licenses in the upstream archive; see `spikes/s3-pdf/include/PDFIUM_LICENSE.txt` and the upstream `licenses/` directory | `libpdfium.so` is **not committed**: Android fetches and SHA-256-verifies it via `packages/android/tools/fetch-pdfium.sh`; M1 S3 uses `SPIKE_PDFIUM_LIB` |
 | **Android SDK / NDK / build-tools** | Building/signing the Android APK and host C sources | Android SDK License / NDK License (tooling only) | CI installs via `sdkmanager`; not vendored |
-| **Firefox** (headless + Marionette) | Browser smoke tests for the Web admin | MPL-2.0 | Test/dev tooling only; not vendored |
+| **Firefox** (headless + Marionette) | Browser smoke tests for the WebView | MPL-2.0 | Test/dev tooling only; not vendored |
 | **Open Library** (`openlibrary.org`) | Metadata lookup (title/author/ISBN search) | Open Library data/API terms; see openlibrary.org | Network adapter in `packages/metadata`; users must respect its rate limits/terms |
 | **Python 3 standard library** | Live test scripts, benchmarks, Mock TLS/HTTP servers | PSF License | Scripts under `packages/*/scripts`, `packages/server`, `scripts/` |
 

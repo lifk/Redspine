@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Product verification: server + ingest + sync + metadata + web admin + egress + Android app build.
+# Product verification: server + ingest + sync + metadata + WebView + egress + Android app build.
 # Requires Blood v0.0.21 on PATH (or BLOOD_BIN), Firefox for the headless browser smoke, and an
 # Android SDK/NDK (ANDROID_HOME / ANDROID_SDK_ROOT, or ~/Android/Sdk) for the APK build.
 # Public-network checks (public TLS endpoints, OpenLibrary lookup, web metadata lookup) run by

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build simple no-Blood release bundles:
-#   redspine-server-linux-x86_64.tar.gz  (real server + Web admin + backup/Calibre helpers + launcher)
+#   redspine-server-linux-x86_64.tar.gz  (real server + WebView + backup/Calibre helpers + launcher)
 #   redspine-preview-linux-x86_64.tar.gz (seeded demo bundle from scripts/make-preview-bundle.sh)
 # Both are written to dist/release/ with .sha256 files.
 set -euo pipefail
@@ -52,7 +52,7 @@ chmod +x "$SERVER_STAGE/redspine-server" "$SERVER_STAGE/scripts/run-server.sh" "
 cat > "$SERVER_STAGE/README.txt" <<'EOF'
 Redspine server (Linux x86-64)
 ==============================
-This bundle contains the real Redspine self-hosted library server, the Web admin assets,
+This bundle contains the real Redspine self-hosted library server, the WebView assets,
 a launcher plus the backup/restore and read-only Calibre import helpers. No Blood toolchain is needed to run it.
 
 Requirements: Linux x86-64 with glibc 2.39+ (Ubuntu 24.04 or newer) and Python 3
@@ -64,7 +64,7 @@ Quick start:
   cd redspine-server
   ./scripts/run-server.sh
 
-Then open http://127.0.0.1:8080/admin/ in a browser. The first visit asks you to create
+Then open http://127.0.0.1:8080/view/ in a browser. The first visit asks you to create
 the owner account and library name. Data is stored under ./data/ (redspine.db + blobs/).
 
 Environment variables:
@@ -79,7 +79,7 @@ Environment variables:
 TLS: Redspine listens on loopback for use behind Caddy/nginx; put your TLS reverse proxy
 in front and forward to http://127.0.0.1:8080. Do not expose it directly to the internet.
 
-Android reader: sign in to the Web admin, open Devices, create a pairing code, and enter
+Android reader: sign in to the WebView, choose Manage → Devices, create a pairing code, and enter
 the server URL plus that code in the Redspine Android app (reachable over LAN or HTTPS).
 
 Backup and restore (run from this bundle directory):
@@ -92,7 +92,7 @@ Calibre migration (read-only source; server must be running):
   python3 scripts/calibre_import.py --library "/path/to/Calibre Library" \
     --base-url http://127.0.0.1:8080 --username owner --password 'your-password'
 
-See the project README and docs/ for the Web admin features, Android reader and limits.
+See the project README and docs/ for the WebView features, Android reader and limits.
 EOF
 
 cp "$ROOT/scripts/preview.sh" "$SERVER_STAGE/scripts/" 2>/dev/null || true

@@ -1,7 +1,7 @@
 # M18 — Server-side cover resize variants (thumbnail and large)
 
 **Date:** 2026-12-23  
-**Scope:** on-demand server-side cover resizing with `pkg/image`, content-addressed variant caching, API URL fields, variant serving/ETag/304, and Web admin usage (thumbnail on cards, large on work detail).  
+**Scope:** on-demand server-side cover resizing with `pkg/image`, content-addressed variant caching, API URL fields, variant serving/ETag/304, and WebView usage (thumbnail on cards, large on work detail).  
 **Status:** verified offline: server tests **20/20**, Web VM tests **37/37**, real-browser smoke OK (thumb + large URLs), offline gate **PASS=19 FAIL=0**.
 
 ## Commands and results

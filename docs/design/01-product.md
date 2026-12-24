@@ -15,9 +15,9 @@ Two programs, one product:
 - **Redspine server** — the authority for the catalog, files, metadata, reading history and acquisition jobs. Small, fast, runs on a home server, no cloud dependency.
 - **Redspine Reader (Android)** — a first-class offline reader and the fastest way to add a physical book (scan its ISBN) or an ebook (share/upload). It can browse, read, annotate and sync the whole library without a connection.
 
-The server also ships a **minimal web admin** for bulk work that is miserable on a phone (merging duplicates, fixing metadata, reviewing imports, configuring acquisition). It is an admin console, not a second reader.
+The server also ships a **minimal WebView** for bulk work that is miserable on a phone (merging duplicates, fixing metadata, reviewing imports, configuring acquisition). It is a viewing-first WebView, not a second reader; editing and configuration stay behind Manage/Edit toggles.
 
-**Reference implementation: Blood-first.** Redspine exists to test Blood, so the server, web admin, Android app, reader and shared packages are written in **Blood** (pinned initially to v0.0.19): `pkg/http` + `bsqlite`/`sql.sqlite` on the server, `pkg/ui` web for the admin, `pkg/ui`/`ui.android` + C23/Vulkan/JNI NDK host for Android, and a Blood-native reader. Whatever Blood lacks is **built in Blood or ported** from Rust/other languages; audited native libraries are wrapped via FFI only where necessary. Rust and Rune are donor/fallback only, not a runtime baseline (ADR-005/014/016). v1 reads reflowable EPUB 2/3 (documented style subset) and rasterized PDF pages; fixed-layout EPUB and comics follow later.
+**Reference implementation: Blood-first.** Redspine exists to test Blood, so the server, WebView, Android app, reader and shared packages are written in **Blood** (pinned initially to v0.0.19): `pkg/http` + `bsqlite`/`sql.sqlite` on the server, `pkg/ui` web for the admin, `pkg/ui`/`ui.android` + C23/Vulkan/JNI NDK host for Android, and a Blood-native reader. Whatever Blood lacks is **built in Blood or ported** from Rust/other languages; audited native libraries are wrapped via FFI only where necessary. Rust and Rune are donor/fallback only, not a runtime baseline (ADR-005/014/016). v1 reads reflowable EPUB 2/3 (documented style subset) and rasterized PDF pages; fixed-layout EPUB and comics follow later.
 
 ### The three claims v1 must make true
 
@@ -83,7 +83,7 @@ The owner: a technical, self-hosting reader with hundreds to low thousands of bo
 | Reading | Explicit reading state and finished, append-only read evidence and unread/reset masks, materialized read set, per-device positions, sessions, annotations (highlights, notes, bookmarks) with conflict copies, derived coverage/frontier/furthest/suggestion, stats. |
 | Sync | Personal op log: batched idempotent push, per-user sequence cursors, snapshots and compaction, HLC merge, log epoch; shared catalog change log; per-field LWW for annotations and state. |
 | Acquisition | Optional OpenBooks-style IRC search and DCC download helper process with durable queue, rate limits, quarantine, extraction and hand-off to ingest. Network/channel/bot/nick are user-configured; the module is off by default. Search UI exposed through API and Android. |
-| Administration | One-owner setup, device pairing, token management, provider keys, inbox, jobs, backup/restore. Web admin is a **Blood Web** console (`pkg/ui` web wasm, fallback Blood server-rendered HTML) served same-origin by the server; no Node toolchain, no Rune baseline. |
+| Administration | One-owner setup, device pairing, token management, provider keys, inbox, jobs, backup/restore. WebView is a **Blood Web** console (`pkg/ui` web wasm, fallback Blood server-rendered HTML) served same-origin by the server; no Node toolchain, no Rune baseline. |
 | API | Versioned JSON over HTTPS, file download with range/ETag, cover endpoints. OpenAPI document generated from the contract. |
 
 **Android reader**
@@ -179,8 +179,8 @@ Normative details, merge rules and worked examples are in [doc 04](04-reading-sy
 | SVR-09 | Asset, cover and thumbnail endpoints support ETag and range requests for resumable download. |
 | SVR-10 | Acquisition module: OpenBooks-style IRC search, queued DCC download, rate limiting, safe extraction, staged import; user-configured and disabled until configured. No hardcoded upstream network, channel, bot or nick. |
 | SVR-11 | Durable job queue for enrichment, ingest processing, covers and acquisition with retries, backoff, cancellation and observable state. |
-| SVR-12 | Auth: owner setup, one-time pairing codes, hashed device tokens, revoke device; web admin uses an HttpOnly session cookie + CSRF token; all non-health endpoints require auth. |
-| SVR-13 | Blood Web admin covers inbox/import review, duplicate merge, metadata edit/lock, genre management, acquisition configuration and queue, device management, backup/jobs status. |
+| SVR-12 | Auth: owner setup, one-time pairing codes, hashed device tokens, revoke device; WebView uses an HttpOnly session cookie + CSRF token; all non-health endpoints require auth. |
+| SVR-13 | Blood WebView covers inbox/import review, duplicate merge, metadata edit/lock, genre management, acquisition configuration and queue, device management, backup/jobs status. |
 | SVR-14 | Backup produces a consistent SQLite snapshot + blob manifest; restore is documented and tested. |
 | SVR-15 | Import from a Calibre library or CSV/JSON as a migration path (read-only on the source; no Calibre DB writes). |
 
@@ -210,7 +210,7 @@ All are **[target]** until a benchmark exists; measured numbers replace them in 
 | Metadata lookup | p95 ≤ 2.5 s with 3 providers, cached lookup ≤ 50 ms | Harness with recorded/replayed provider responses + live smoke test. |
 | Android cold start | Library first frame ≤ 800 ms on a mid-range device, cached data | Blood/Android timing instrumentation on reference device. |
 | Reader open | Previously opened local EPUB/PDF ready ≤ 1.5 s on a mid-range device | Blood/Android timing on reference device. |
-| Web admin first interactive | ≤ 2.5 s on a desktop over LAN with warm cache; cold Wasm load and bundle sizes reported | Browser performance trace on reference desktop; `docs/measurements/M2-rune-web.md`. |
+| WebView first interactive | ≤ 2.5 s on a desktop over LAN with warm cache; cold Wasm load and bundle sizes reported | Browser performance trace on reference desktop; `docs/measurements/M2-rune-web.md`. |
 | Page interaction | No disk/network/database work on the Blood UI frame thread; jank < 1% over 5 min read on reference device | Blood UI frame timing + Android profiling on reference device. |
 | Resilience | Kill app mid-read: ≤ 2 s of progress events lost; all previously flushed events survive | Fault-injection test. |
 | Scale | D1 = 5,000 works, 10,000 copies, 10,000 assets, 2,000,000 read-set intervals, 100k personal ops, 10 devices; D2 = 5× D1 for headroom | Generated fixtures, not assumptions. |
@@ -232,7 +232,7 @@ v1 is done when these pass on a real Android device against a real server:
 7. Add tags, a genre, and a collection on device A; device B sees them after sync; a manual metadata lock on the server survives a forced re-enrichment.
 8. Revoke device B; its next sync gets 401 and stops; device A is unaffected.
 9. Backup → wipe → restore reproduces catalog, files, coverage, annotations and job history (or documented job re-queue).
-10. Web admin (Blood Web, wasm) loads in a supported desktop browser over HTTPS, logs in through the HttpOnly session + CSRF flow, completes import review and metadata edit, and survives reload/login expiry without exposing device tokens.
+10. WebView (Blood Web, wasm) loads in a supported desktop browser over HTTPS, logs in through the HttpOnly session + CSRF flow, completes import review and metadata edit, and survives reload/login expiry without exposing device tokens.
 11. Every non-functional budget in §6.2 has either a passing measurement or an explicit "not yet met" note in `docs/measurements/`.
 
 ---
@@ -245,8 +245,8 @@ These do not block design; defaults are given so implementation can proceed, and
 |---|---|---|
 | Q1 | Final product/repo name and app ID | `Redspine`, `dev.luis.redspine` (placeholder; rename before release) |
 | Q2 | Single owner or household accounts in v1? | Data model supports many users; UI ships single-owner setup, additional users via admin later. |
-| Q3 | Web admin stack | Blood Web (`pkg/ui` web wasm) served same-origin by the Blood server; fallback Blood server-rendered HTML + minimal JS; no Rune/Node baseline, no web reader. |
-| Q4 | Reference implementation language | **Blood-first, owner-directed 2026-12-22**: Blood server, web admin, Android app and reader; gaps built/ported, audited FFI only where necessary; Rust/Rune donor/fallback only. |
+| Q3 | WebView stack | Blood Web (`pkg/ui` web wasm) served same-origin by the Blood server; fallback Blood server-rendered HTML + minimal JS; no Rune/Node baseline, no web reader. |
+| Q4 | Reference implementation language | **Blood-first, owner-directed 2026-12-22**: Blood server, WebView, Android app and reader; gaps built/ported, audited FFI only where necessary; Rust/Rune donor/fallback only. |
 | Q5 | IRC downloads: always manual review? | Manual staged import by default; per-format auto-approve opt-in. |
 | Q6 | Formats in v1 | Reflowable EPUB 2/3 (documented style subset) + PDF. Fixed-layout EPUB, CBZ/CBR, MOBI/AZW3 show a clear "not supported yet/in v1" state and are post-v1. |
 | Q7 | Reading stats detail and retention | Sessions kept indefinitely (small); analytics computed locally/server-side; no telemetry leaves server. |

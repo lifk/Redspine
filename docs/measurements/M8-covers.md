@@ -1,7 +1,7 @@
 # M8 — Cover image pipeline + Web cover rendering
 
 **Date:** 2026-12-23  
-**Scope:** fetch/store/serve provider cover images; render real covers in Web admin Library + Dashboard.  
+**Scope:** fetch/store/serve provider cover images; render real covers in WebView Library + Dashboard.  
 **Status:** verified offline with fixture provider, real server and headless Firefox.
 
 ## Commands and results

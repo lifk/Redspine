@@ -2,7 +2,7 @@
 
 **Status:** working draft · 2026-12-22  
 **Depends on:** [02-domain-model](02-domain-model.md), [04-reading-sync](04-reading-sync.md), [06-cataloging-acquisition](06-cataloging-and-acquisition.md).  
-**Purpose:** this is the language-neutral boundary between server and clients. The Blood reference server, the Blood Web admin, the Blood Android app and any donor/port implementation are all written against it. A generated OpenAPI document must match it; when they differ, this document and the conformance tests decide, then the spec is regenerated.
+**Purpose:** this is the language-neutral boundary between server and clients. The Blood reference server, the Blood WebView, the Blood Android app and any donor/port implementation are all written against it. A generated OpenAPI document must match it; when they differ, this document and the conformance tests decide, then the spec is regenerated.
 
 ---
 
@@ -14,7 +14,7 @@
 | Format | JSON (`application/json; charset=utf-8`) except binary uploads/downloads. Field names `snake_case`. Unknown response fields must be ignored by clients; unknown request fields are rejected with `422`. |
 | IDs | UUIDv7 strings. Server-generated unless stated (annotations, scan IDs and operation IDs are client-generated). |
 | Timestamps | UTC RFC 3339 with milliseconds (`2026-12-22T09:30:00.000Z`). Partial **dates** are strings `YYYY`, `YYYY-MM` or `YYYY-MM-DD`. |
-| Auth | Android: `Authorization: Bearer <device-token>` (256-bit random, shown once, hash stored server-side). Blood Web admin: HttpOnly `redspine_admin` session cookie + in-memory CSRF token (`X-CSRF-Token` on unsafe methods). Unauthenticated: `/healthz`, `/auth/login`, `/auth/pair`, `/auth/web-login`, `/setup` (only while uninitialized), and static `/admin` assets. No device token is ever accepted from browser storage. |
+| Auth | Android: `Authorization: Bearer <device-token>` (256-bit random, shown once, hash stored server-side). Blood WebView: HttpOnly `redspine_admin` session cookie + in-memory CSRF token (`X-CSRF-Token` on unsafe methods). Unauthenticated: `/healthz`, `/auth/login`, `/auth/pair`, `/auth/web-login`, `/setup` (only while uninitialized), and static `/view` assets. No device token is ever accepted from browser storage. |
 | Transport | HTTPS recommended via reverse proxy. Plain HTTP is allowed only with explicit `allow_insecure_http` server config; pairing payload marks it. No HSTS/CORS assumptions. |
 | Compression | Server compresses JSON and text with gzip or br when `Accept-Encoding` allows. Sync pull responses over 16 KiB must be compressed. |
 | Concurrency | Catalog REST edits use `If-Match: "<revision>"` (or `base_revision` in the body for scan convenience). Mismatch → `409 conflict` with current representation. Missing header on an update → `428 precondition_required`. Personal reading data is **not** edited with If-Match: all its writes go through `/sync/ops` and merge by the rules in doc 04. |
@@ -56,7 +56,7 @@
 `POST /api/v1/setup` is available only while no owner exists; afterwards it returns `409 already_initialized`.
 
 Request: `{ "username": "luis", "password": "...", "server_name": "library", "library_name": "Luis's library" }`  
-Response `201`: `{ "user": {id, username, role: "owner"}, "next": "login" }`. Password checked against a documented policy (length ≥ 12, no absurd composition rules); hashed with Argon2id (audited native FFI in production; `std.crypto.Argon2` layer for tests/dev) with tuned parameters. The Blood Web admin's first-run screen calls this endpoint when `GET /api/v1/auth/me` reports `initialized: false`, then logs in through `/auth/web-login`. Setup closes permanently once the owner exists; set the server up before exposing it to untrusted networks.
+Response `201`: `{ "user": {id, username, role: "owner"}, "next": "login" }`. Password checked against a documented policy (length ≥ 12, no absurd composition rules); hashed with Argon2id (audited native FFI in production; `std.crypto.Argon2` layer for tests/dev) with tuned parameters. The Blood WebView's first-run screen calls this endpoint when `GET /api/v1/auth/me` reports `initialized: false`, then logs in through `/auth/web-login`. Setup closes permanently once the owner exists; set the server up before exposing it to untrusted networks.
 
 ### 2.2 Device login (no browser needed)
 
@@ -85,7 +85,7 @@ The token is returned exactly once. Login failure is uniform (`invalid_credentia
 
 Pairing QR carries the certificate fingerprint when TLS is used; the app shows it during manual pairing and refuses a changed fingerprint without explicit confirmation.
 
-### 2.4 Web admin login (Blood Web)
+### 2.4 WebView login (Blood Web)
 
 `POST /api/v1/auth/web-login`
 
@@ -97,7 +97,7 @@ Response `200` with `Set-Cookie: redspine_admin=<opaque>; HttpOnly; Secure; Same
 - `GET /api/v1/auth/me` with a cookie returns `{ "user", "auth": "web_session", "expires_at" }` (with a Bearer token it returns the device shape above).
 - `POST /api/v1/auth/web-logout` revokes the session and clears the cookie (`204`). Logout is CSRF-protected as an unsafe request.
 - Max session lifetime 30 days [target] (persistent web sessions); login is rate-limited; a new login rotates the session ID. Sessions are listed/revoked in admin device/session management.
-- The Blood Web bundle is static and same-origin, so no CORS is required. `/admin` never receives device tokens; opening the admin in a browser logs in separately.
+- The Blood Web bundle is static and same-origin, so no CORS is required. `/view` never receives device tokens; opening the admin in a browser logs in separately.
 
 ---
 
@@ -259,7 +259,7 @@ Embedded metadata never auto-creates a work without review unless the user enabl
 
 ## 7. Reading, annotations and sync
 
-**Personal reading data is written only through sync ops** (`POST /api/v1/sync/ops`). There are no REST write endpoints for positions, evidence, masks, reading status or annotations; the web admin submits the same operations to the same service. This gives online and offline clients a single merge path. Personal libraries/shelves additionally have owner-scoped REST CRUD endpoints for online management (noted in §4), while collection sync ops remain supported for offline clients. The read endpoints below are derived views. Normative op types, merge rules, range encodings and cursors are in [04-reading-sync](04-reading-sync.md) §5–§6.
+**Personal reading data is written only through sync ops** (`POST /api/v1/sync/ops`). There are no REST write endpoints for positions, evidence, masks, reading status or annotations; the WebView submits the same operations to the same service. This gives online and offline clients a single merge path. Personal libraries/shelves additionally have owner-scoped REST CRUD endpoints for online management (noted in §4), while collection sync ops remain supported for offline clients. The read endpoints below are derived views. Normative op types, merge rules, range encodings and cursors are in [04-reading-sync](04-reading-sync.md) §5–§6.
 
 | Method & path | Purpose |
 |---|---|
@@ -302,11 +302,11 @@ Security and etiquette limits are enforced server-side, not just in the UI: comm
 | `GET /api/v1/jobs/{id}` | Job detail with progress and sanitized errors. |
 | `POST /api/v1/jobs/{id}/retry`, `.../cancel` | Manual control; retry resets attempts for the same logical job. |
 | `GET /api/v1/healthz` | Unauthenticated liveness: `{ "status": "ok", "version": "..." }`. No library data. |
-| `GET /admin` | Blood Web admin static app (not under `/api/v1`): `pkg/ui` web wasm + JS host, or the server-rendered HTML fallback. The client checks session state through `/api/v1/auth/me` and shows its login screen; no library data is embedded in the HTML/JS bundle. |
-| `GET /api/v1/admin/status` | Authenticated readiness: DB integrity, disk free, blob count, queue depth, provider status, last backup time. |
-| `GET /api/v1/admin/export` | Export catalog + user data as JSON Lines/CSV bundle (not blobs) for portability. |
-| `GET /api/v1/admin/backup` info + `POST /api/v1/admin/backup` | Trigger a consistent backup; docs 03 defines on-disk layout. |
-| Web admin | Static Blood Web bundle served at `/admin`: `index.html`, JS host, hashed `.wasm`/assets, unsupported-browser fallback page, strict CSP (`script-src 'self' 'wasm-unsafe-eval'` as required by the wasm host; no remote scripts). Fallback is Blood server-rendered HTML + minimal JS with the same session cookie + CSRF flow (§2.4). Not part of `/api/v1`. |
+| `GET /view` (legacy alias `GET /admin`) | Blood WebView static app (not under `/api/v1`): `pkg/ui` web wasm + JS host, or the server-rendered HTML fallback. The client checks session state through `/api/v1/auth/me` and shows its login screen; no library data is embedded in the HTML/JS bundle. |
+| `GET /api/v1/view/status` | Authenticated readiness: DB integrity, disk free, blob count, queue depth, provider status, last backup time. |
+| `GET /api/v1/view/export` | Export catalog + user data as JSON Lines/CSV bundle (not blobs) for portability. |
+| `GET /api/v1/view/backup` info + `POST /api/v1/view/backup` | Trigger a consistent backup; docs 03 defines on-disk layout. |
+| WebView | Static Blood Web bundle served at `/view`: `index.html`, JS host, hashed `.wasm`/assets, unsupported-browser fallback page, strict CSP (`script-src 'self' 'wasm-unsafe-eval'` as required by the wasm host; no remote scripts). Fallback is Blood server-rendered HTML + minimal JS with the same session cookie + CSRF flow (§2.4). Not part of `/api/v1`. |
 
 ---
 

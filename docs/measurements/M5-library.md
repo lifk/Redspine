@@ -1,7 +1,7 @@
-# M5 — Metadata cache/claims/jobs + Web admin metadata & Jobs
+# M5 — Metadata cache/claims/jobs + WebView metadata & Jobs
 
 **Date:** 2026-12-23  
-**Scope:** server metadata cache, claims/locks/review, durable `metadata.enrich` job queue; Web admin work-detail Metadata sources panel and Jobs screen.  
+**Scope:** server metadata cache, claims/locks/review, durable `metadata.enrich` job queue; WebView work-detail Metadata sources panel and Jobs screen.  
 **Status:** verified on synthetic/fixture data and live offline gate; public provider smoke not rerun in this pass.
 
 ## What changed
@@ -10,7 +10,7 @@
 - **Server routes:** cached `GET /api/v1/metadata/lookup` (`X-Redspine-Metadata-Cache/Outcome/Cache-Key`), `GET/POST /api/v1/works/{id}/metadata[/enrich|accept|lock]`, `GET /api/v1/jobs`, `POST /api/v1/jobs/run`, `POST /api/v1/jobs/{id}/cancel|retry`.
 - **Enrichment rules:** provider claims stored with source/ref/confidence; only empty unlocked fields auto-filled (`first_published` from fixture year); accept applies + locks; lock toggle; user/import initial claims recorded for provenance.
 - **Offline fixture provider:** `REDSPINE_METADATA_FIXTURE=1` deterministic candidates + explicit no-match (`isbn=9780000000002`, `q=zzzz-no-match`) for cache/tests without network.
-- **Web admin:** work detail Metadata sources panel (claims/provenance, lock/unlock, accept, re-enrich with optional ISBN) and Jobs nav screen (list/run/cancel/retry).
+- **WebView:** work detail Metadata sources panel (claims/provenance, lock/unlock, accept, re-enrich with optional ISBN) and Jobs nav screen (list/run/cancel/retry).
 
 ## Commands and results
 

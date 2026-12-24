@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a self-contained runnable preview bundle (real Blood server + web admin + demo fixtures).
+# Build a self-contained runnable preview bundle (real Blood server + WebView + demo fixtures).
 # Usage: bash scripts/make-preview-bundle.sh [output-dir]
 # Produces dist/redspine-preview.tar.gz (+ .sha256) by default.
 set -euo pipefail
@@ -33,7 +33,7 @@ chmod +x "$OUT/scripts/preview.sh" "$OUT/scripts/preview_seed.py" "$OUT/redspine
 cat > "$OUT/README.txt" <<'EOF'
 Redspine preview bundle
 ========================
-This bundle runs the real Blood Redspine server with the real Web admin, seeded with
+This bundle runs the real Blood Redspine server with the real WebView, seeded with
 demo books (EPUB + PDF) so you can give feedback quickly.
 
 Requirements: Linux x86-64 with glibc 2.39+ (Ubuntu 24.04 or newer), python3 and curl.
@@ -44,7 +44,7 @@ Quick start:
   cd redspine-preview
   ./scripts/preview.sh
 
-Then open http://127.0.0.1:8090/admin/ and log in with:
+Then open http://127.0.0.1:8090/view/ and log in with:
   username: demo
   password: redspine-demo
 

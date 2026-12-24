@@ -1,4 +1,4 @@
-# Redspine Web admin — Blood Web (`redspine_web`) M2 wiring
+# Redspine WebView — Blood Web (`redspine_web`) M2 wiring
 
 Date: 2026-12-22  
 Package: `redspine/packages/web/` (`Package { name: "redspine_web" }`)  
@@ -235,7 +235,7 @@ Output: `evidence/web-real-smoke.txt`; screenshots `evidence/real-*.png`. This r
 
 ## Library management extension: uploads, imports review, metadata lookup, work detail (2026-12-23)
 
-Extends the real-server Blood Web admin without changing the existing setup/login/catalog
+Extends the real-server Blood WebView without changing the existing setup/login/catalog
 flows, strict CSP, zero-import wasm bundle, or CSRF-in-wasm-only rule.
 
 ### Outcome
@@ -628,7 +628,7 @@ sources and evidence changed.
 
 ## Extension — Devices & pairing screen (2026-12-23)
 
-- **Devices screen:** new Web admin nav tab (`Devices`) with a **Pair a reader** panel
+- **Devices screen:** new WebView nav tab (`Devices`) with a **Pair a reader** panel
   (Create pairing code → shows the 8-character code, expiry, QR payload and instructions)
   and a **Paired devices** list (name/platform/created/last seen/revoked) with **Revoke
   device** actions. Uses existing `POST /api/v1/devices/pairing-codes`, `GET /api/v1/devices`,
@@ -735,7 +735,7 @@ sources and evidence changed.
 - **Artifact:** `web/surface.wasm` unchanged **1,463,274 B**, SHA-256 `33928ab58e860ebfea6c4f477e53fd2ed0211bbf18c2eb50c66a4061dc7eb999`.
 - **Limits:** provider choice is automatic (both queried, OpenLibrary first); no per-provider toggle or priority UI yet; Google cover thumbnails are fetched only for allowlisted `books.google.com/books/content` URLs.
 
-## Extension — cover thumbnail/large variants in Web admin (2026-12-23)
+## Extension — cover thumbnail/large variants in WebView (2026-12-23)
 
 - **Model:** `Work` and `WorkInfo` parse `cover_thumb_url` and `cover_large_url`; `parse_work`/`parse_work_info` default missing fields to empty for compatibility.
 - **Rendering:** `api_covers` maps Library/Dashboard card slots to `cover_thumb_url` (fallback `cover_url`) and the work-detail preview slot 64 to `cover_large_url` (fallback `cover_url`).
@@ -751,7 +751,7 @@ sources and evidence changed.
 - **Artifact:** `web/surface.wasm` **1,481,224 B**, SHA-256 `e5a94fc0884b3c55578ae3a988b65f2b0f327ea0eaa17e074628afc57c4d265d`.
 - **Limits:** panel shows stats/compacts only (no archived-op row list, TTL/scheduling or archive pruning); refresh still requires Devices navigation/button.
 
-## Extension — Modern responsive Web admin refresh + visual-review pass (2026-12-23)
+## Extension — Modern responsive WebView refresh + visual-review pass (2026-12-23)
 
 - **Shell/design:** cool-navy palette with crimson/gold accents, slim status-only header with emerald/amber/red `data-state` dot, contextual compact file toolbar (labeled field, custom Choose button, format hint, single filename line) for Imports/Work, skip link and focus-visible polish, clamped surface height, scroll fade cues and cover framing; system fonts only.
 - **Host JS:** screen metadata sync (`body[data-screen]`, title, nav `aria-current`, `redspine:screenchange`), cover load/error/fallback lifecycle, skip-link focus, drag/drop, online/offline, `window.RedspineAdmin`; file inputs reset and clear labels after uploads.

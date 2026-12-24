@@ -408,13 +408,13 @@ def main():
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         m = ws.Marionette(marionette_port)
-        m.cmd("WebDriver:Navigate", {"url": f"{base}/admin"})
+        m.cmd("WebDriver:Navigate", {"url": f"{base}/view"})
 
-        # 1. First run -> Setup screen served from real /admin bundle.
+        # 1. First run -> Setup screen served from real /view bundle.
         st = ws.wait_for(m, lambda s: ws.control(s, "input:Username") and ws.control(s, "button:Create library"), "setup screen")
         assert st["errorHidden"], st
         m.shot(str(EVIDENCE / "real-setup.png"))
-        log.append(f"real /admin loaded; setup controls={st['controls']}")
+        log.append(f"real /view loaded; setup controls={st['controls']}")
 
         # 2. Setup + automatic login -> empty catalog.
         m.type_into("input[aria-label='Username']", "luis")
@@ -429,14 +429,22 @@ def main():
                          and "Loading library" not in s["screenText"], "dashboard after setup", timeout=25.0)
         assert "Luis Library" in st["screenText"], st["screenText"]
         assert "redspine_admin" not in st["cookie"], st["cookie"]
+        assert ws.control(st, "button:Manage") is not None, st["controls"]
+        assert ws.control(st, "button:Imports") is None, st["controls"]
         m.shot(str(EVIDENCE / "real-dashboard-empty.png"))
-        log.append(f"setup+auto-login OK; dashboard text={st['screenText']!r}")
+        log.append(f"setup+auto-login OK in viewing mode (Manage toggle present, admin nav hidden); dashboard text={st['screenText']!r}")
         m.click("button[aria-label='Library']")
         st = ws.wait_for(m, lambda s: "Every book on your shelves" in s["screenText"]
                          and "Loading catalog" not in s["screenText"], "empty library after setup", timeout=25.0)
         assert "No books in the catalog yet." in st["screenText"], st["screenText"]
+        assert ws.control(st, "button:Add a book") is None and ws.control(st, "input:Title") is None, st["controls"]
         log.append(f"library empty state text={st['screenText']!r}")
         m.shot(str(EVIDENCE / "real-empty-catalog.png"))
+        m.click("button[aria-label='Manage']")
+        st = ws.wait_for(m, lambda s: ws.control(s, "button:Done") is not None
+                         and ws.control(s, "button:Imports") is not None, "manage mode enabled", timeout=10.0)
+        click_label(m, "Add a book", direction=1)
+        st = ws.wait_for(m, lambda s: ws.control(s, "input:Title") is not None, "add panel opened in manage mode", timeout=10.0)
 
         # 3. Add first book through the UI (CSRF POST /api/v1/works).
         m.type_into("input[aria-label='Title']", "The Left Hand of Darkness")
@@ -498,7 +506,7 @@ def main():
                          and ws.control(s, "button:Sign in"), "login error")
         m.shot(str(EVIDENCE / "real-login-error.png"))
 
-        m.cmd("WebDriver:Navigate", {"url": f"{base}/admin"})
+        m.cmd("WebDriver:Navigate", {"url": f"{base}/view"})
         st = ws.wait_for(m, lambda s: ws.control(s, "input:Username") and ws.control(s, "button:Sign in")
                          and not ws.control(s, "button:Create library"), "login after reload")
         m.type_into("input[aria-label='Username']", "luis")
@@ -512,12 +520,16 @@ def main():
         storage = m.val(m.cmd("WebDriver:ExecuteScript", {
             "script": "return JSON.stringify({local: {...localStorage}, session: {...sessionStorage}})", "args": []}))
         assert storage == '{"local":{},"session":{}}', storage
+        assert ws.control(st, "button:Manage") is not None and ws.control(st, "button:Imports") is None, st["controls"]
         m.shot(str(EVIDENCE / "real-login-again.png"))
-        log.append(f"re-login after reload shows dashboard with both books; cookie HttpOnly; web storage={storage}")
+        log.append(f"re-login after reload shows viewing-mode dashboard with both books; cookie HttpOnly; web storage={storage}")
 
         # 7. Library management: file upload via the Blood/host upload bridge.
         fixture = REPO / "spikes/s1-s2-reader/fixtures/mini.epub"
         assert fixture.is_file(), fixture
+        m.click("button[aria-label='Manage']")
+        ws.wait_for(m, lambda s: ws.control(s, "button:Done") is not None
+                    and ws.control(s, "button:Imports") is not None, "manage mode after re-login", timeout=10.0)
         m.click("button[aria-label='Imports']")
         st = ws.wait_for(m, lambda s: ws.control(s, "button:Upload file")
                          and "No staged imports yet." in s["screenText"]
@@ -600,10 +612,13 @@ def main():
         wait_text(m, "Bookmark at page 2", direction=1, timeout=15.0)
         wait_text(m, "The river ran quietly", direction=1, timeout=15.0)
         st = wait_text(m, "Note · Opening line", direction=1, timeout=15.0)
-        wait_control(m, "Delete book", direction=1, timeout=20.0)
-        st = m.state()
+        assert ws.control(st, "button:Delete book") is None and ws.control(st, "button:Edit book") is not None, st["controls"]
         m.shot(str(EVIDENCE / "real-work-detail-progress.png"))
-        log.append(f"continue-reading click opened work detail: asset {approved_asset_id} 302 / 704 units 43%, status reading rating 4 notes 'Bookmark at page 2', position page 2 offset 302 progression 428, annotation highlight range 0-50 quote/note")
+        m.click("button[aria-label='Edit book']")
+        st = ws.wait_for(m, lambda s: ws.control(s, "button:Done editing") is not None
+                         and ws.control(s, "button:Add physical copy") is not None, "work editor opened", timeout=15.0)
+        wait_control(m, "Delete book", direction=1, timeout=20.0)
+        log.append(f"continue-reading click opened viewing-mode work detail: asset {approved_asset_id} 302 / 704 units 43%, status reading rating 4 notes 'Bookmark at page 2', position page 2 offset 302 progression 428, annotation highlight range 0-50 quote/note; Edit book toggle revealed editor controls")
         # 9a. Manual work metadata edit: PATCH work with title/authors/subtitle and refresh detail.
         type_label(m, "Work subtitle", "River Edition", direction=-1)
         ws.wait_for(m, lambda s: any(c == "input:Work subtitle=River Edition" for c in s["controls"]), "work subtitle typed")
@@ -825,6 +840,10 @@ def main():
         st = ws.wait_for(m, lambda s: "Back to catalog" in s["screenText"]
                          and "Piranesi" in s["screenText"], "Piranesi work detail", timeout=25.0)
         log.append(f"opened Piranesi work detail from catalog card {piranesi_card!r}")
+        assert ws.control(m.state(), "button:Delete book") is None
+        m.click("button[aria-label='Edit book']")
+        ws.wait_for(m, lambda s: ws.control(s, "button:Done editing") is not None
+                    and ws.control(s, "input:Work title") is not None, "Piranesi work editor opened", timeout=15.0)
         wait_control(m, "Delete book", direction=1, timeout=20.0)
         exec_js(m, """window.__redspineFetchLog = [];
 const orig = window.fetch.bind(window);
@@ -994,7 +1013,11 @@ return 'installed';""")
         m.shot(str(EVIDENCE / "real-jobs-acquire.png"))
         log.append("Jobs screen shows succeeded acquire.irc job")
         m.click("button[aria-label='Options']")
-        st = ws.wait_for(m, lambda s: "Server version" in s["screenText"] and "Book requests" in s["screenText"] and "IRC server host" in s["screenText"] and any(c.startswith("button:Save options=") for c in s["controls"]) and any(c.startswith("button:Enable IRC acquisition=") or c.startswith("button:Disable IRC acquisition=") for c in s["controls"]), "options screen", timeout=20.0)
+        st = ws.wait_for(m, lambda s: "Server version" in s["screenText"] and "Book requests" in s["screenText"] and "Current IRC connection" in s["screenText"] and ws.control(s, "button:Edit settings") is not None and ws.control(s, "button:Save options") is None, "options viewing screen", timeout=20.0)
+        time.sleep(0.45)
+        m.shot(str(EVIDENCE / "real-options-view.png"))
+        m.click("button[aria-label='Edit settings']")
+        st = ws.wait_for(m, lambda s: "IRC server host" in s["screenText"] and any(c.startswith("button:Save options=") for c in s["controls"]) and any(c.startswith("button:Enable IRC acquisition=") or c.startswith("button:Disable IRC acquisition=") for c in s["controls"]) and ws.control(s, "button:Close settings") is not None, "options edit screen", timeout=20.0)
         time.sleep(0.45)
         m.shot(str(EVIDENCE / "real-options.png"))
         wheel_delta(m, 700)

@@ -1,7 +1,7 @@
 # M30 — Web UX peer review and refinement
 
 **Date:** 2026-12-24  
-**Scope:** full visual and interaction review of the Blood Web admin against two leading self-hosted library managers, covering navigation/chrome, dashboard, library toolbar, cover grid, filters, work detail, secondary screens, iconography, palette and responsive behavior.  
+**Scope:** full visual and interaction review of the Blood WebView against two leading self-hosted library managers, covering navigation/chrome, dashboard, library toolbar, cover grid, filters, work detail, secondary screens, iconography, palette and responsive behavior.  
 **Status:** verified: Web VM tests **46/46**, real-browser smoke `WEB REAL SMOKE OK`, full gate **23/23**; refreshed public-fixture screenshots in `packages/web/evidence/real-*.png`.
 
 ## Peer-review takeaways
@@ -47,5 +47,5 @@
 
 - No global search / command palette, table view, sidebar collapse or mobile bottom navigation.
 - Grid cards do not expose hover quick actions or reading-progress bars.
-- Work detail remains a single vertical scroll rather than tabs; the Web admin has no built-in reader, so there is no Read CTA.
+- Work detail remains a single vertical scroll rather than tabs; the WebView has no built-in reader, so there is no Read CTA.
 - Book requests and provider settings could be split into subsections as they grow.

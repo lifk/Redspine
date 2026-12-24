@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Quick preview server + web admin for feedback.
+# Quick preview server + WebView for feedback.
 # Local repo:  bash scripts/preview.sh [--reset] [--rebuild] [--smoke]
 # CI bundle:   ./scripts/preview.sh          (run from extracted redspine-preview/)
 set -euo pipefail
@@ -54,13 +54,13 @@ else
     ( cd "$ROOT" && "$BLOOD" build --release redspine_server.main -o "$SERVER_BIN" ) >&2
   fi
   if [ ! -f "$WEB_DIR/index.html" ] || [ ! -f "$WEB_DIR/surface.wasm" ]; then
-    echo "Web admin assets missing at $WEB_DIR" >&2
+    echo "WebView assets missing at $WEB_DIR" >&2
     exit 1
   fi
 fi
 
 [ -x "$SERVER_BIN" ] || { echo "Server binary not executable: $SERVER_BIN" >&2; exit 1; }
-[ -f "$WEB_DIR/index.html" ] || { echo "Web admin index missing in $WEB_DIR" >&2; exit 1; }
+[ -f "$WEB_DIR/index.html" ] || { echo "WebView index missing in $WEB_DIR" >&2; exit 1; }
 [ -f "$EPUB_FIXTURE" ] || { echo "EPUB fixture missing: $EPUB_FIXTURE" >&2; exit 1; }
 [ -f "$PDF_FIXTURE" ] || { echo "PDF fixture missing: $PDF_FIXTURE" >&2; exit 1; }
 
@@ -140,9 +140,9 @@ fi
 
 if [ "$SMOKE" = "1" ]; then
   curl -fsS "http://127.0.0.1:$PORT/api/v1/healthz" >/dev/null
-  ADMIN_CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/admin/")"
+  ADMIN_CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/view/")"
   [ "$ADMIN_CODE" = "200" ] || { echo "Admin route returned $ADMIN_CODE" >&2; exit 1; }
-  curl -fsS "http://127.0.0.1:$PORT/admin/" | grep -q "index.html\|surface.wasm\|admin" || true
+  curl -fsS "http://127.0.0.1:$PORT/view/" | grep -q "index.html\|surface.wasm\|admin" || true
   echo "PREVIEW_SMOKE_OK port=$PORT admin=$ADMIN_CODE"
   exit 0
 fi
@@ -151,7 +151,7 @@ cat <<EOF
 
 Redspine preview is running (data: $DATA_DIR)
 
-  Web admin:     http://127.0.0.1:$PORT/admin/
+  WebView:     http://127.0.0.1:$PORT/view/
   Health API:    http://127.0.0.1:$PORT/api/v1/healthz
   Demo login:    demo / redspine-demo
   Pairing code:  ${PAIR_CODE:-<run again with --reset if unavailable>}  (single-use; new code printed on fresh start)

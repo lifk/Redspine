@@ -40,14 +40,14 @@ This document defines how books get into the library, how metadata is fetched an
 
 **Other physical-entry paths:**
 - **Manual ISBN entry** (same resolve endpoint) and **Add manually** (title + author(s) required; ISBN optional).
-- **Bulk ISBN paste / scanner file** in web admin: paste up to 500 ISBNs → resolve/review → save selected; unresolved items stay in the review list.
+- **Bulk ISBN paste / scanner file** in WebView: paste up to 500 ISBNs → resolve/review → save selected; unresolved items stay in the review list.
 - **Calibre/CSV import** (§6) brings existing physical records.
 
 **Copy-level fields** (`condition`, `location`, `lent_to`, `lent_at`, `ownership_status`, `acquisition_source`, `price_minor`/`currency`, `notes`) are on the Copy, never on Work/Edition (doc 02 §3.4).
 
 ### 2.2 Ebooks — upload, share and inbox
 
-**Sources (v1):** Android share/open-with (`ACTION_SEND`/`ACTION_VIEW`), in-app file picker, web admin upload, watched `inbox/` folder, and approved IRC downloads. OPDS catalogs and public-domain feed browsing are listed as later additions (§7.3), not v1 requirements.
+**Sources (v1):** Android share/open-with (`ACTION_SEND`/`ACTION_VIEW`), in-app file picker, WebView upload, watched `inbox/` folder, and approved IRC downloads. OPDS catalogs and public-domain feed browsing are listed as later additions (§7.3), not v1 requirements.
 
 **Upload path:** client computes SHA-256 + size (optional but enables early duplicate detection), creates an upload session, sends contiguous chunks (`Content-Range`), completes it; server re-hashes while streaming and verifies. Unfinished uploads expire after 24 h. Unsupported/over-limit types are rejected before storage; duplicates return the existing asset and create no copy.
 
@@ -188,9 +188,9 @@ Every provider/embedded value is stored as a `metadata_claim` (entity, field, JS
 
 ## 5. Metadata review and admin workflows
 
-- **Book detail (Blood Android app / Blood Web admin):** "Metadata sources" panel lists field → current value (source) → alternatives; buttons accept/lock; "Re-enrich" queues `metadata.enrich`; "Unlock" allows future proposals.
+- **Book detail (Blood Android app / Blood WebView):** "Metadata sources" panel lists field → current value (source) → alternatives; buttons accept/lock; "Re-enrich" queues `metadata.enrich`; "Unlock" allows future proposals.
 - **Imports → Review:** cover, filename, format, size, hash, embedded metadata, proposed new work/edition and existing match candidates with reasons; editable fields; *Approve as new / Attach to existing / Reject*. Approving uses doc 07 §6.2; edits are saved as user claims and locks before the import is created.
-- **Duplicate Center (web admin):** groups by identifier, hash and fuzzy title/author candidates; side-by-side merge with keep choices; dismiss pair to avoid repeated suggestions.
+- **Duplicate Center (WebView):** groups by identifier, hash and fuzzy title/author candidates; side-by-side merge with keep choices; dismiss pair to avoid repeated suggestions.
 - **Jobs page:** enrichment, analysis, covers, backups, GC and acquisition with progress, retries, cancel, sanitized errors.
 - **Undo/restore:** soft-deleted works/copies/imports are recoverable for 30 days [target] unless the user explicitly purges; import rejection frees unowned blobs immediately.
 
