@@ -649,7 +649,7 @@ def main():
         if SKIP_PUBLIC:
             type_label(m, "ISBN", "9780441013593", direction=1)
             click_label(m, "Re-enrich from providers", direction=1)
-            st = wait_text(m, "Metadata enriched — review suggestions below", direction=1, timeout=30.0)
+            st = wait_text(m, "Metadata enriched — review suggestions below", direction=-1, timeout=30.0)
             st = wait_text(m, "Built-in lookup", direction=1, timeout=20.0)
             assert "Dune" in st["screenText"], st["screenText"]
             st = wait_text(m, "Google Books", direction=1, timeout=20.0)
