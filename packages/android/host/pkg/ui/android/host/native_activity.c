@@ -113,6 +113,11 @@ typedef struct BloodAndroidHost {
     float                       origin_x_dp;
     float                       origin_y_dp;
     float                       previous_y_dp;
+    float                       touch_velocity_dp_s;
+    uint64_t                    last_move_ns;
+    bool                        fling_active;
+    float                       fling_velocity_dp_s;
+    uint64_t                    fling_last_ns;
     AndroidImages               images;
     bool                        has_renderer;
     bool                        dragging;
@@ -550,6 +555,8 @@ static void blood_android_reset_pointer(BloodAndroidHost *host) {
     host->dragging = false;
     host->grabbed = false;
     host->sliding = false;
+    host->fling_active = false;
+    host->fling_velocity_dp_s = 0.0f;
 }
 
 // Returns +1 to call showSoftInput, -1 to call hideSoftInput, or 0 for no-op.
@@ -890,10 +897,34 @@ static void blood_android_on_frame_ns(int64_t frame_time_ns, void *data) {
             host->configure_force_resize = false;
             blood_android_configure_window_pinned(host, force);
         }
-        if (!host->paused && !host->stopped && !host->destroyed && !host->trapped &&
+        bool ready = !host->paused && !host->stopped && !host->destroyed && !host->trapped &&
             host->configured && host->window != NULL && host->handle != 0uLL &&
-            host->wants_frame && !host->event_in_flight &&
-            !host->configure_in_flight && !host->draining_retired) {
+            !host->event_in_flight && !host->configure_in_flight && !host->draining_retired;
+        if (ready && host->fling_active) {
+            uint64_t now_ns = blood_android_event_ns(frame_time_ns);
+            uint64_t dt_ns = now_ns > host->fling_last_ns ? now_ns - host->fling_last_ns : 16666667uLL;
+            if (dt_ns < 4000000uLL) dt_ns = 4000000uLL;
+            if (dt_ns > 50000000uLL) dt_ns = 50000000uLL;
+            host->fling_last_ns = now_ns;
+            float dt_s = (float)dt_ns / 1000000000.0f;
+            int32_t dy = blood_android_fixed16_dp(host->fling_velocity_dp_s * dt_s);
+            host->fling_velocity_dp_s *= powf(0.93f, (float)dt_ns / 16666667.0f);
+            if (fabsf(host->fling_velocity_dp_s) < 40.0f) {
+                host->fling_active = false;
+            }
+            if (dy != 0) {
+                if (!blood_android_dispatch_pinned(
+                        host, BLOOD_ANDROID_EV_SCROLL, 0u, 0, dy, now_ns, NULL, 0, false)) {
+                    (void)blood_android_unpin(host);
+                    return;
+                }
+            }
+            if (host->fling_active && !host->frame_posted && !host->paused && !host->stopped &&
+                !host->destroyed && !host->trapped && host->configured && host->window != NULL) {
+                blood_android_post_frame(host);
+            }
+        }
+        if (ready && host->wants_frame) {
             bool retry = host->retry;
             host->retry = false;
             uint32_t kind = retry ? BLOOD_ANDROID_EV_RESIZE : BLOOD_ANDROID_EV_TICK;
@@ -1482,8 +1513,19 @@ static bool blood_android_track_touch(
     }
     if (host->dragging) {
         // EV_SCROLL uses content-motion sign (+b moves content down, matching BloodViewController.m).
-        int32_t dy = blood_android_fixed16_dp(y_dp - host->previous_y_dp);
+        float dy_dp = y_dp - host->previous_y_dp;
+        int32_t dy = blood_android_fixed16_dp(dy_dp);
         host->previous_y_dp = y_dp;
+        uint64_t dt_ns = now_ns > host->last_move_ns ? now_ns - host->last_move_ns : 0uLL;
+        if (dt_ns > 0uLL && dt_ns < 150000000uLL) {
+            float inst = dy_dp / ((float)dt_ns / 1000000000.0f);
+            if (inst > 5000.0f) inst = 5000.0f;
+            if (inst < -5000.0f) inst = -5000.0f;
+            host->touch_velocity_dp_s = host->touch_velocity_dp_s * 0.60f + inst * 0.40f;
+        } else if (dt_ns >= 150000000uLL) {
+            host->touch_velocity_dp_s = 0.0f;
+        }
+        host->last_move_ns = now_ns;
         if (dy != 0) {
             if (!blood_android_dispatch_pinned(
                     host, BLOOD_ANDROID_EV_SCROLL, 0u, 0, dy, now_ns, NULL, 0, false)) {
@@ -1572,6 +1614,9 @@ static int blood_android_handle_motion(
             host->origin_x_dp = x_dp;
             host->origin_y_dp = y_dp;
             host->previous_y_dp = y_dp;
+            host->touch_velocity_dp_s = 0.0f;
+            host->last_move_ns = now_ns;
+            host->fling_active = false;
             host->dragging = false;
             host->grabbed = false;
             host->sliding = false;
@@ -1635,7 +1680,21 @@ static int blood_android_handle_motion(
                 return 1;
             }
             bool was_dragging = host->dragging;
+            float fling_velocity = host->touch_velocity_dp_s;
+            uint64_t last_move_ns = host->last_move_ns;
             blood_android_reset_pointer(host);
+            if (was_dragging) {
+                if (now_ns > last_move_ns && now_ns - last_move_ns <= 90000000uLL &&
+                    fabsf(fling_velocity) >= 120.0f) {
+                    if (fling_velocity > 5000.0f) fling_velocity = 5000.0f;
+                    if (fling_velocity < -5000.0f) fling_velocity = -5000.0f;
+                    host->fling_active = true;
+                    host->fling_velocity_dp_s = fling_velocity;
+                    host->fling_last_ns = now_ns;
+                    blood_android_post_frame(host);
+                }
+                return 1;
+            }
             if (!was_dragging) {
                 if (!blood_android_dispatch_pinned(
                         host,

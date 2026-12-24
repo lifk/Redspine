@@ -1426,6 +1426,9 @@ export async function start(opts = {}) {
   let width = 0, height = fixedHeight || posFinite(surface.clientHeight) || 134
   let scale = 1, serial = 0, sendSeq = 0, raf = 0, timer = 0, pointer = null, pointerCaptured = false
   let touchScroll = false, touchDragging = false, touchStartX = 0, touchStartY = 0, touchLastX = 0, touchLastY = 0
+  let touchPendingX = 0, touchPendingY = 0, touchPendingPt = null, touchRaf = 0
+  let touchVelX = 0, touchVelY = 0, touchLastMoveAt = 0
+  let momentumRaf = 0, momentumVx = 0, momentumVy = 0, momentumLastAt = 0
   let detachWindowPointer = null, observer = null, sync = null, tornDown = false
   let lastInputWasPointer = false, lastFrame = null, lastStepNow = 0
   let pagePolish = null
@@ -1656,6 +1659,8 @@ export async function start(opts = {}) {
     pointerCaptured = false
     touchScroll = false
     touchDragging = false
+    stopTouchFlush()
+    stopMomentum()
     if (!wasCaptured || typeof surface.releasePointerCapture !== 'function') return
     try {
       if (typeof surface.hasPointerCapture !== 'function' || surface.hasPointerCapture(id)) {
@@ -1905,12 +1910,12 @@ export async function start(opts = {}) {
     })).then(({ status, text }) => deliverApi(id, status, text))
   }
 
-  function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now()) {
+  function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now(), render = true) {
     if (tornDown || ui.dead) return null
     const mySeq = ++sendSeq
     let frame
     lastFrame = null
-    lastInterleaved = false
+    if (render) lastInterleaved = false
     try {
       if (type === ev.key) lastInputWasPointer = false
       lastStepNow = now
@@ -1925,15 +1930,18 @@ export async function start(opts = {}) {
       }
       lastFrame = frame
       frame.pointerFocus = lastInputWasPointer
-      paint(frame)
-      sync(frame, type === ev.down)
-      applyShellState(frame)
-      pumpApi()
+      if (render) {
+        paint(frame)
+        sync(frame, type === ev.down)
+        applyShellState(frame)
+        pumpApi()
+      }
     } catch (err) {
       failRuntime(err, serial === 0)
       return null
     }
     if (tornDown || ui.dead) return null
+    if (!render) return frame
     if (sendSeq !== mySeq) return lastFrame
     const state = frame.wakeup.kind === 'now' ? 'moving' : frame.wakeup.kind === 'at' ? 'waiting' : 'at rest'
     setText('counter', `${++serial} · ${state}`)
@@ -1958,15 +1966,75 @@ export async function start(opts = {}) {
   }
 
   // Reuses the same timestamp for the preceding `EV.move` and `EV.scroll` so `route_event_tick`
-  // never injects a `Tick` between them; an unconsumed scroll leaves `FrameBuffers` untouched.
-  function dispatchScroll(movePt, sx, sy) {
+  // never injects a `Tick` between them; the move step updates hover/focus state without painting
+  // and only the final scroll frame is drawn (one paint per presented frame, no flicker).
+  function dispatchScroll(movePt, sx, sy, render = true) {
     const now = movePt ? performance.now() : lastStepNow
-    if (movePt && !send(ev.move, 0, movePt[0], movePt[1], now)) return false
+    if (movePt && !send(ev.move, 0, movePt[0], movePt[1], now, false)) return false
     if (tornDown || ui.dead) return false
     const before = !captureScroll && lastFrame ? frameDigest(lastFrame) : null
-    const after = send(ev.scroll, 0, sx, sy, now)
+    const after = send(ev.scroll, 0, sx, sy, now, render)
     if (!after) return false
     return captureScroll || (before !== null && frameDigest(after) !== before)
+  }
+
+  function stopTouchFlush() {
+    if (touchRaf) { cancelAnimationFrame(touchRaf); touchRaf = 0 }
+    touchPendingX = 0
+    touchPendingY = 0
+    touchPendingPt = null
+  }
+
+  function stopMomentum() {
+    if (momentumRaf) { cancelAnimationFrame(momentumRaf); momentumRaf = 0 }
+    momentumVx = 0
+    momentumVy = 0
+  }
+
+  function flushTouchScroll() {
+    touchRaf = 0
+    if (tornDown || ui.dead) { touchPendingX = 0; touchPendingY = 0; touchPendingPt = null; return }
+    const sx = clampI32(touchPendingX * 16)
+    const sy = clampI32(touchPendingY * 16)
+    const pt = touchPendingPt
+    touchPendingX = 0
+    touchPendingY = 0
+    touchPendingPt = null
+    if (pt && (sx !== 0 || sy !== 0)) dispatchScroll(pt, sx, sy)
+  }
+
+  // Touch fling inertia: keeps the same content-motion physics as the finger, decaying to rest
+  // and stopping immediately when the engine consumes no more scroll (boundary) or a new touch lands.
+  function startMomentum(vx, vy) {
+    stopMomentum()
+    const speed = Math.hypot(vx, vy)
+    if (!Number.isFinite(speed) || speed < 0.06) return
+    const cap = 4.0
+    const scale = speed > cap ? cap / speed : 1
+    momentumVx = vx * scale
+    momentumVy = vy * scale
+    momentumLastAt = performance.now()
+    const step = () => {
+      momentumRaf = 0
+      if (tornDown || ui.dead || pointer !== null) { stopMomentum(); return }
+      const t = performance.now()
+      const dt = Math.min(34, Math.max(8, t - momentumLastAt))
+      momentumLastAt = t
+      const dx = momentumVx * dt
+      const dy = momentumVy * dt
+      const sx = clampI32(dx * 16)
+      const sy = clampI32(dy * 16)
+      if ((sx === 0 && sy === 0) || !dispatchScroll(null, sx, sy)) { stopMomentum(); return }
+      const decay = Math.pow(0.93, dt / 16.667)
+      momentumVx *= decay
+      momentumVy *= decay
+      if (Math.abs(momentumVx) > 0.02 || Math.abs(momentumVy) > 0.02) {
+        momentumRaf = requestAnimationFrame(step)
+      } else {
+        stopMomentum()
+      }
+    }
+    momentumRaf = requestAnimationFrame(step)
   }
 
   function resize() {
@@ -2081,8 +2149,20 @@ export async function start(opts = {}) {
     const onPointerUp = e => {
       if (pointer === null || pointer !== e.pointerId) return
       const wasTouchDrag = touchScroll && touchDragging
+      const idlePause = performance.now() - touchLastMoveAt
+      const flingVx = idlePause > 90 ? 0 : touchVelX
+      const flingVy = idlePause > 90 ? 0 : touchVelY
+      const pendingX = touchPendingX
+      const pendingY = touchPendingY
+      const pendingPt = touchPendingPt
       releasePointer()
-      if (wasTouchDrag) return
+      if (wasTouchDrag) {
+        const sx = clampI32(pendingX * 16)
+        const sy = clampI32(pendingY * 16)
+        if (pendingPt && (sx !== 0 || sy !== 0)) dispatchScroll(pendingPt, sx, sy)
+        startMomentum(flingVx, flingVy)
+        return
+      }
       if (!point(ev.up, e)) send(ev.cancel)
     }
     const onPointerCancel = e => {
@@ -2112,6 +2192,8 @@ export async function start(opts = {}) {
       }
       pointer = e.pointerId
       pointerCaptured = captured
+      stopMomentum()
+      stopTouchFlush()
       if (e.pointerType === 'touch') {
         touchScroll = true
         touchDragging = false
@@ -2119,6 +2201,9 @@ export async function start(opts = {}) {
         touchStartY = e.clientY
         touchLastX = e.clientX
         touchLastY = e.clientY
+        touchVelX = 0
+        touchVelY = 0
+        touchLastMoveAt = performance.now()
       }
       if (!captured) {
         const capture = { capture: true }
@@ -2140,24 +2225,32 @@ export async function start(opts = {}) {
       if (isInputElement(e.target)) return
       if (!e.isPrimary || (pointer !== null && e.pointerId !== pointer)) return
       if (touchScroll && pointer !== null && e.pointerId === pointer) {
-        const dx = e.clientX - touchLastX
-        const dy = e.clientY - touchLastY
+        const nowMs = performance.now()
         if (!touchDragging) {
           const totalX = Math.abs(e.clientX - touchStartX)
           const totalY = Math.abs(e.clientY - touchStartY)
           if (totalX + totalY > 10) {
             touchDragging = true
             send(ev.cancel)
+            touchLastX = touchStartX
+            touchLastY = touchStartY
+            touchLastMoveAt = nowMs
+          } else {
+            return
           }
         }
+        const dx = e.clientX - touchLastX
+        const dy = e.clientY - touchLastY
+        const dt = Math.max(1, nowMs - touchLastMoveAt)
+        touchLastMoveAt = nowMs
         touchLastX = e.clientX
         touchLastY = e.clientY
-        if (touchDragging) {
-          const pt = readPoint(e)
-          const sx = clampI32(dx * 16)
-          const sy = clampI32(dy * 16)
-          if (pt && (sx !== 0 || sy !== 0)) dispatchScroll(pt, sx, sy)
-        }
+        touchVelX = touchVelX * 0.65 + (dx / dt) * 0.35
+        touchVelY = touchVelY * 0.65 + (dy / dt) * 0.35
+        touchPendingX += dx
+        touchPendingY += dy
+        touchPendingPt = readPoint(e)
+        if (!touchRaf) touchRaf = requestAnimationFrame(flushTouchScroll)
         return
       }
       if (pointer === null || e.pointerId === pointer) point(ev.move, e)
@@ -2168,6 +2261,7 @@ export async function start(opts = {}) {
     listen(surface, 'pointercancel', onPointerCancel)
     listen(surface, 'wheel', e => {
       if (tornDown || ui.dead || e.defaultPrevented || e.ctrlKey || e.metaKey) return
+      stopMomentum()
       if (!Number.isFinite(e.deltaX) || !Number.isFinite(e.deltaY)) return
       const mult = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? (height || 600) : 1
       // EV_SCROLL uses content-motion sign (+a content right, +b content down); DOM wheel is viewport-offset.
