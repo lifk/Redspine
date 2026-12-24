@@ -668,6 +668,7 @@ def main():
             st = wait_text(m, "Built-in lookup", direction=1, timeout=20.0)
             assert "Dune" in st["screenText"], st["screenText"]
             st = wait_text(m, "Google Books", direction=1, timeout=20.0)
+            st = wait_text(m, "Deluxe Edition", direction=1, timeout=20.0)
             assert "Deluxe Edition" in st["screenText"], st["screenText"]
             assert any(c.startswith("button:Accept claim") for c in st["controls"]), st["controls"]
             m.shot(str(EVIDENCE / "real-metadata-sources.png"))
