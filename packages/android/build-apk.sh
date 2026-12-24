@@ -46,11 +46,23 @@ echo "[1/6] Blood cdylib (target android-arm64)"
 echo "[2/6] NativeActivity manifest/resources + native libs"
 cp build/libredspine_android.so build/apk/staging/lib/arm64-v8a/libredspine_android.so
 cp "$PDFIUM_LIB" build/apk/staging/lib/arm64-v8a/libpdfium.so
+VERSION_CODE="${REDSPINE_VERSION_CODE:-}"
+if [ -z "$VERSION_CODE" ]; then
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    COMMIT_COUNT="$(git rev-list --count HEAD 2>/dev/null || echo 0)"
+    if ! [ "$COMMIT_COUNT" -ge 1 ] 2>/dev/null; then COMMIT_COUNT=1; fi
+    VERSION_CODE=$((1000 + COMMIT_COUNT))
+  else
+    VERSION_CODE=1001
+  fi
+fi
+VERSION_NAME="${REDSPINE_VERSION_NAME:-0.2.0}"
+echo "versionCode=$VERSION_CODE versionName=$VERSION_NAME"
 aapt2 compile --dir android/res -o build/apk/res.zip
 aapt2 link -o build/apk/base.apk -I "$SDK/platforms/android-35/android.jar" \
   --manifest android/AndroidManifest.xml \
   --min-sdk-version 28 --target-sdk-version 35 \
-  --version-code 2 --version-name 0.2.0 build/apk/res.zip
+  --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" build/apk/res.zip
 python3 - "$ROOT/build/apk/base.apk" "$ROOT/build/apk/unaligned.apk" "$ROOT/build/apk/staging/lib/arm64-v8a/libredspine_android.so" "$ROOT/build/apk/staging/lib/arm64-v8a/libpdfium.so" <<'PY'
 import sys, zipfile
 src, dst, so, pdfium = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
@@ -71,17 +83,21 @@ PY
 echo "[3/6] zipalign (16 KiB page alignment)"
 zipalign -f -P 16 4 build/apk/unaligned.apk build/apk/aligned.apk
 
-echo "[4/6] debug keystore"
-KEYSTORE="$SDK/redspine-reader-debug.keystore"
+echo "[4/6] stable debug keystore"
+# Public, non-secret debug key shared by local and CI builds so APK updates install
+# over previous builds without an uninstall (signature must stay identical).
+KEYSTORE="${REDSPINE_KEYSTORE:-$ROOT/android/redspine-debug.keystore}"
+KEYSTORE_PASS="${REDSPINE_KEYSTORE_PASS:-android}"
+KEY_PASS="${REDSPINE_KEY_PASS:-android}"
+KEY_ALIAS="${REDSPINE_KEY_ALIAS:-redspine}"
 if [ ! -f "$KEYSTORE" ]; then
-  keytool -genkeypair -keystore "$KEYSTORE" -storepass android -keypass android \
-    -alias redspine -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=Redspine Reader,O=Redspine,C=US" >/dev/null 2>&1
+  echo "Stable debug keystore not found at $KEYSTORE (set REDSPINE_KEYSTORE to override)" >&2
+  exit 1
 fi
 
 echo "[5/6] apksigner sign"
-apksigner sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android \
-  --ks-key-alias redspine --min-sdk-version 28 \
+apksigner sign --ks "$KEYSTORE" --ks-pass "pass:$KEYSTORE_PASS" --key-pass "pass:$KEY_PASS" \
+  --ks-key-alias "$KEY_ALIAS" --min-sdk-version 28 \
   --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
   --v4-signing-enabled false \
   --out artifacts/redspine-android-debug.apk build/apk/aligned.apk

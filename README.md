@@ -129,7 +129,7 @@ Open <http://127.0.0.1:8080/view/>. The first visit creates the owner account an
 
 ## Connect the Android reader
 
-1. Install `redspine-android-arm64-debug.apk` on an arm64 Android device (or an emulator with ARM translation). Debug builds are for testing.
+1. Install `redspine-android-arm64-debug.apk` on an arm64 Android device (or an emulator with ARM translation). Debug builds are for testing and share a stable project debug signing key so later updates install over earlier builds; if an older test build signed with a different key is installed, uninstall it once first.
 2. In the WebView, open **Manage → Devices** and create a pairing code.
 3. Open the Redspine app, enter the server base URL (for example `http://192.168.1.20:8080`, or your HTTPS reverse-proxy URL) and the pairing code.
 4. The app pairs, stores the token in Keystore, and loads your library.
