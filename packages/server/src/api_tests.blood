@@ -49,7 +49,7 @@ priv fn job_or_default(move o: Option<JobView>) -> JobView {
 test "HTTP flow: setup, login/me, cookie/CSRF, works FTS5, errors and logout" {
     provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
         let applied: u64 = prepare_database()?
-        assert applied == 15u64
+        assert applied == 16u64
         provide { std.sys.Poll.Live, std.sys.Net.Live, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
             let srv: http.TestServer = http.TestServer.new()?
             let health: http.TestRes = srv.get("/healthz")
@@ -207,6 +207,36 @@ test "HTTP flow: setup, login/me, cookie/CSRF, works FTS5, errors and logout" {
             let wrong_method: http.TestRes = srv.call(http.TestReq.delete("/api/v1/auth/me"))
             assert wrong_method.status == 405u16
             assert header_clone(wrong_method, "Allow").len() > 0u64
+
+            let unread_reading: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work1_id}/reading").header("Cookie", cookie.clone()))
+            assert unread_reading.status == 200u16
+            let ur: WorkReadingView = unread_reading.json<WorkReadingView>()?
+            assert ur.read_status == "unread"
+            let overview0: http.TestRes = srv.call(http.TestReq.get("/api/v1/reading/overview").header("Cookie", cookie.clone()))
+            assert overview0.status == 200u16
+            let ov0: ReadingOverviewResponse = overview0.json<ReadingOverviewResponse>()?
+            assert ov0.counts.finished == 0u64 && ov0.counts.unread >= 2u64
+            let no_csrf_read: http.TestRes = srv.call(http.TestReq.patch("/api/v1/works/${work1_id}/read-status").header("Cookie", cookie.clone()).header("Content-Type", "application/json").body_text("{\"status\":\"read\"}"))
+            assert no_csrf_read.status == 403u16
+            let bad_read: http.TestRes = srv.call(http.TestReq.patch("/api/v1/works/${work1_id}/read-status").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()).header("Content-Type", "application/json").body_text("{\"status\":\"maybe\"}"))
+            assert bad_read.status == 422u16
+            let mark_read: http.TestRes = srv.call(http.TestReq.patch("/api/v1/works/${work1_id}/read-status").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()).header("Content-Type", "application/json").body_text("{\"status\":\"read\"}"))
+            assert mark_read.status == 200u16
+            let mr: WorkReadStatusView = mark_read.json<WorkReadStatusView>()?
+            assert mr.work_id == work1_id && mr.status == "read"
+            let read_reading: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work1_id}/reading").header("Cookie", cookie.clone()))
+            let rr: WorkReadingView = read_reading.json<WorkReadingView>()?
+            assert rr.read_status == "read"
+            let overview1: http.TestRes = srv.call(http.TestReq.get("/api/v1/reading/overview").header("Cookie", cookie.clone()))
+            let ov1: ReadingOverviewResponse = overview1.json<ReadingOverviewResponse>()?
+            assert ov1.counts.finished == 1u64 && ov1.counts.unread <= ov0.counts.unread - 1u64
+            let mark_unread: http.TestRes = srv.call(http.TestReq.patch("/api/v1/works/${work1_id}/read-status").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()).header("Content-Type", "application/json").body_text("{\"status\":\"unread\"}"))
+            assert mark_unread.status == 200u16
+            let overview2: http.TestRes = srv.call(http.TestReq.get("/api/v1/reading/overview").header("Cookie", cookie.clone()))
+            let ov2: ReadingOverviewResponse = overview2.json<ReadingOverviewResponse>()?
+            assert ov2.counts.finished == 0u64 && ov2.counts.unread == ov0.counts.unread
+            let missing_read: http.TestRes = srv.call(http.TestReq.patch("/api/v1/works/019b0000-0000-7000-8000-000000000000/read-status").header("Cookie", cookie.clone()).header("X-CSRF-Token", login_body.csrf_token.clone()).header("Content-Type", "application/json").body_text("{\"status\":\"read\"}"))
+            assert missing_read.status == 404u16
 
             let logout_no_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-logout").header("Cookie", cookie.clone()))
             assert logout_no_csrf.status == 403u16
@@ -388,7 +418,7 @@ test "static admin serves fallback page and safe web bundle assets with CSP" {
 test "metadata cache, claims, locks, enrichment and durable job queue" {
     let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("REDSPINE_METADATA_FIXTURE", "1")])?
     provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Fixed(env_map), SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
-        assert prepare_database()? == 15u64
+        assert prepare_database()? == 16u64
         provide { std.sys.Poll.Live, std.sys.Net.Live, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
             let srv: http.TestServer = http.TestServer.new()?
             let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
@@ -581,7 +611,7 @@ test "metadata cache, claims, locks, enrichment and durable job queue" {
 test "cover management replace/delete and cover.fetch retry backoff" {
     let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("REDSPINE_METADATA_FIXTURE", "1")])?
     provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Fixed(env_map), SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
-        assert prepare_database()? == 15u64
+        assert prepare_database()? == 16u64
         provide { std.sys.Poll.Live, std.sys.Net.Live, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
             let srv: http.TestServer = http.TestServer.new()?
             let _ = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
@@ -763,7 +793,7 @@ test "cover management replace/delete and cover.fetch retry backoff" {
 
 test "background ingest jobs retry with backoff and support cancel/retry controls" {
     provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
-        assert prepare_database()? == 15u64
+        assert prepare_database()? == 16u64
         provide { std.sys.Poll.Live, std.sys.Net.Live, ServerEnvLive(18080u16, false, "/missing".clone(), "/blobs".clone()), redspine_egress.TlsNative, std.mem.Arena } {
         let now: i64 = now_ms()
         let payload: str = "{\"staged_import_id\":\"missing-stage-id\"}"
@@ -811,7 +841,7 @@ test "file-backed DB persists setup, session cookie, works, FTS5 and device toke
         let device_token: str = ""
 
         provide { sql.sqlite.Open(db_path.clone(), readers: 2u64, busy_ms: 5000u64) } {
-            assert prepare_database()? == 15u64
+            assert prepare_database()? == 16u64
             let p: spike_store.StorePragmas = spike_store.read_pragmas()?
             assert p.journal_mode == "wal"
             assert p.synchronous == 2i64
@@ -949,7 +979,7 @@ test "acquisition protocol parses IRC lines, results, DCC offers and enforces po
 test "metadata Google Books fixture flows through lookup cache, claims and accept" {
     let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("REDSPINE_METADATA_FIXTURE", "1"), ("REDSPINE_GOOGLEBOOKS_FIXTURE", "1")])?
     provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Fixed(env_map), SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
-        assert prepare_database()? == 15u64
+        assert prepare_database()? == 16u64
         provide { std.sys.Poll.Live, std.sys.Net.Live, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
             let srv: http.TestServer = http.TestServer.new()?
             let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
@@ -1036,7 +1066,7 @@ test "metadata Google Books fixture flows through lookup cache, claims and accep
 
 test "cover resize variants thumbnail and large are generated, cached and served" {
     provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
-        assert prepare_database()? == 15u64
+        assert prepare_database()? == 16u64
         provide { std.sys.Poll.Live, std.sys.Net.Live, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
             let srv: http.TestServer = http.TestServer.new()?
             let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
@@ -1115,7 +1145,7 @@ test "cover resize variants thumbnail and large are generated, cached and served
 
 test "rich metadata work create persists edition identifiers series genres and provider keys" {
     provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
-        assert prepare_database()? == 15u64
+        assert prepare_database()? == 16u64
         provide { std.sys.Poll.Live, std.sys.Net.Live, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
             let srv: http.TestServer = http.TestServer.new()?
             let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
@@ -1186,7 +1216,7 @@ test "rich metadata work create persists edition identifiers series genres and p
 }
 test "personal libraries, collections, classification facets and persisted score filters" {
     provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
-        assert prepare_database()? == 15u64
+        assert prepare_database()? == 16u64
         provide { std.sys.Poll.Live, std.sys.Net.Live, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
             let srv: http.TestServer = http.TestServer.new()?
             let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))

@@ -264,7 +264,8 @@ Embedded metadata never auto-creates a work without review unless the user enabl
 | Method & path | Purpose |
 |---|---|
 | `GET /api/v1/reading/overview` | Counts, currently-reading list and continue-reading entries (resume point per work) for the caller. |
-| `GET /api/v1/works/{id}/reading` | Derived per-user view: explicit reading state, per-asset `asset_progress` (covered units/fraction, frontier, furthest read, max visited, suggested finish), canonical read-set intervals, masks, and per-device positions. Never accepts writes. |
+| `GET /api/v1/works/{id}/reading` | Derived per-user view: explicit reading state, physical-only `read_status` (`read`/`unread`), per-asset `asset_progress` (covered units/fraction, frontier, furthest read, max visited, suggested finish), canonical read-set intervals, masks, and per-device positions. Never accepts writes. |
+| `PATCH /api/v1/works/{id}/read-status` | Mark a physical/fileless work `read` or `unread` (`{"status":"read"}` or `{"status":"unread"}`); manual physical reads count toward `reading/overview` finished totals. |
 | `GET /api/v1/annotations?work_id=&asset_id=&kind=&cursor=` | Caller's current annotations and conflict copies (no raw history). Paginated. |
 | `GET /api/v1/collections` | Caller's current collections with items. |
 | `POST /api/v1/sync/ops` | Push a batch of idempotent personal operations (doc 04 §6.3). |

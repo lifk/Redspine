@@ -1773,3 +1773,37 @@ test "web organization filters, facets and collection actions" {
 }
 
 
+
+test "physical read status toggles with PATCH and updates local state" {
+    let model = redspine_web.model.Model { screen: redspine_web.model.Screen.WorkDetail, csrf: "csrf-phys", work_detail_id: "w1" }
+    model.work_reading = .Some(redspine_web.model.WorkReading { work_id: "w1".clone(), read_status: "unread".clone() })
+    model.set_physical_read_status("maybe")
+    assert model.physical_read_error.contains("read or unread")
+    assert model.outbox.first.is_none()
+    model.physical_read_error = ""
+    model.set_physical_read_status("read")
+    assert model.physical_read_busy
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "PATCH" && req.path == "/api/v1/works/w1/read-status" && req.csrf == "csrf-phys"
+    assert req.kind == redspine_web.model.Await.ReadStatus
+    assert redspine_web.model.field_str(parse_val(req.body), "status") == "read"
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"status\":\"read\"}")
+    assert !model.physical_read_busy && model.physical_read_error == "" && model.physical_read_notice == "Marked as read"
+    let rd = model.work_reading.clone()
+    if rd is .Some(r) { assert r.read_status == "read" } else { assert false }
+    model.set_physical_read_status("unread")
+    let req2 = unwrap_req(move model.outbox.take())
+    assert redspine_web.model.field_str(parse_val(req2.body), "status") == "unread"
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"status\":\"unread\"}")
+    assert model.physical_read_notice == "Marked as unread"
+    let rd2 = model.work_reading.clone()
+    if rd2 is .Some(r) { assert r.read_status == "unread" } else { assert false }
+    model.set_physical_read_status("read")
+    let _ = unwrap_req(move model.outbox.take())
+    model.on_response(422u32, "{\"code\":\"validation_failed\",\"detail\":\"status must be read or unread\"}")
+    assert !model.physical_read_busy && model.physical_read_error.contains("status must be read or unread")
+    let legacy = redspine_web.model.parse_work_reading("{\"work_id\":\"w1\"}")
+    if legacy is .Some(r) { assert r.read_status == "unread" } else { assert false }
+    let read = redspine_web.model.parse_work_reading("{\"work_id\":\"w1\",\"read_status\":\"read\"}")
+    if read is .Some(r) { assert r.read_status == "read" } else { assert false }
+}

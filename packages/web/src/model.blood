@@ -39,6 +39,7 @@ pub enum Await {
     AddCopy
     SaveCopy
     WorkReading
+    ReadStatus
     DeleteWork
     Overview
     Devices
@@ -349,6 +350,7 @@ pub struct Annotation {
 
 pub struct WorkReading {
     pub work_id: str = ""
+    pub read_status: str = "unread"
     pub assets: Vec<ReadingAsset> = []
     pub reading_states: Vec<ReadingState> = []
     pub annotations: Vec<Annotation> = []
@@ -621,6 +623,9 @@ pub struct Model {
     pub work_reading_loading: bool = false
     pub work_reading_loaded: bool = false
     pub work_reading_error: str = ""
+    pub physical_read_busy: bool = false
+    pub physical_read_error: str = ""
+    pub physical_read_notice: str = ""
     pub delete_confirm: bool = false
     pub delete_busy: bool = false
     pub delete_error: str = ""
@@ -1039,6 +1044,13 @@ pub fn work_reading_path(id: str) -> str {
     s
 }
 
+pub fn work_read_status_path(id: str) -> str {
+    let s = "/api/v1/works/"
+    s.push(encode_query(id))
+    s.push("/read-status")
+    s
+}
+
 pub fn reading_overview_path() -> str {
     "/api/v1/reading/overview"
 }
@@ -1127,6 +1139,12 @@ pub fn copy_edit_body(ownership: str, condition: str, location: str, notes: str,
     o.push("location", json_str(location.trim()))
     o.push("notes", json_str(notes.trim()))
     o.push("lent_to", json_str(lent_to.trim()))
+    o.finish().encode()
+}
+
+pub fn read_status_body(status: str) -> str {
+    let o = std.json.object()
+    o.push("status", json_str(status.trim()))
     o.finish().encode()
 }
 
@@ -2286,12 +2304,25 @@ pub fn parse_work_reading(body: str) -> Option<WorkReading> {
             }
         }
     }
+    let read_status = field_str(v, "read_status")
+    if read_status.len() == 0u64 || (read_status != "read" && read_status != "unread") {
+        read_status = "unread".clone()
+    }
     .Some(WorkReading {
         work_id: work_id,
+        read_status: move read_status,
         assets: move assets,
         reading_states: move reading_states,
         annotations: move annotations,
     })
+}
+
+pub fn parse_read_status(body: str) -> Option<str> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    if !(v is .Object) { return .None }
+    let status = field_str(v, "status")
+    if status == "read" || status == "unread" { return .Some(status) }
+    .None
 }
 
 pub fn parse_overview_entry(v: std.json.Value) -> Option<OverviewEntry> {
@@ -3226,6 +3257,9 @@ pub fn Model.enter_dashboard(mut m: Model) {
     m.work_reading_loading = false
     m.work_reading_loaded = false
     m.work_reading_error = ""
+    m.physical_read_busy = false
+    m.physical_read_error = ""
+    m.physical_read_notice = ""
     m.delete_confirm = false
     m.delete_busy = false
     m.delete_error = ""
@@ -3281,6 +3315,9 @@ pub fn Model.enter_catalog(mut m: Model) {
     m.work_reading_loading = false
     m.work_reading_loaded = false
     m.work_reading_error = ""
+    m.physical_read_busy = false
+    m.physical_read_error = ""
+    m.physical_read_notice = ""
     m.delete_confirm = false
     m.delete_busy = false
     m.delete_error = ""
@@ -3667,6 +3704,9 @@ pub fn Model.open_work(mut m: Model, id: str) {
     m.work_reading_loading = false
     m.work_reading_loaded = false
     m.work_reading_error = ""
+    m.physical_read_busy = false
+    m.physical_read_error = ""
+    m.physical_read_notice = ""
     m.delete_confirm = false
     m.delete_busy = false
     m.delete_error = ""
@@ -3781,6 +3821,25 @@ pub fn Model.request_work_reading(mut m: Model) {
     if req_id == 0u64 {
         m.work_reading_loading = false
         m.work_reading_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.set_physical_read_status(mut m: Model, status: str) {
+    if m.physical_read_busy || m.work_detail_id.len() == 0 { return }
+    let st: str = status.trim().clone()
+    if !(st == "read" || st == "unread") {
+        m.physical_read_error = "Read status must be read or unread"
+        return
+    }
+    m.physical_read_busy = true
+    m.physical_read_error = ""
+    m.physical_read_notice = ""
+    let body = read_status_body(st)
+    let path = work_read_status_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("PATCH", path, body, m.csrf, .ReadStatus)
+    if req_id == 0u64 {
+        m.physical_read_busy = false
+        m.physical_read_error = "A request is already in progress"
     }
 }
 
@@ -3909,6 +3968,9 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.work_reading_loading = false
     m.work_reading_loaded = false
     m.work_reading_error = ""
+    m.physical_read_busy = false
+    m.physical_read_error = ""
+    m.physical_read_notice = ""
     m.delete_confirm = false
     m.delete_busy = false
     m.delete_error = ""
@@ -4031,6 +4093,7 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .AddCopy => m.on_copy_action(status, body, true)
         .SaveCopy => m.on_copy_action(status, body, false)
         .WorkReading => m.on_work_reading(status, body)
+        .ReadStatus => m.on_work_read_status(status, body)
         .DeleteWork => m.on_delete_work(status, body)
         .Overview => m.on_overview(status, body)
         .Devices => m.on_devices(status, body)
@@ -4606,6 +4669,40 @@ priv fn Model.on_work_reading(mut m: Model, status: u32, body: str) {
     }
     m.work_reading = .None
     m.work_reading_error = problem_message(status, body, "Could not load reading progress")
+}
+
+priv fn Model.on_work_read_status(mut m: Model, status: u32, body: str) {
+    m.physical_read_busy = false
+    if status == 200u32 {
+        let parsed = parse_read_status(body)
+        if parsed is .Some(st) {
+            let rd = m.work_reading.clone()
+            if rd is .Some(base) {
+                let next = WorkReading {
+                    work_id: base.work_id.clone(),
+                    read_status: st.clone(),
+                    assets: base.assets.clone(),
+                    reading_states: base.reading_states.clone(),
+                    annotations: base.annotations.clone(),
+                }
+                m.work_reading = .Some(move next)
+            }
+            m.physical_read_error = ""
+            if st == "read" {
+                m.physical_read_notice = "Marked as read"
+            } else {
+                m.physical_read_notice = "Marked as unread"
+            }
+        } else {
+            m.physical_read_error = "Unexpected read status response from server"
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.physical_read_error = problem_message(status, body, "Could not update read status")
 }
 
 priv fn Model.on_delete_work(mut m: Model, status: u32, body: str) {

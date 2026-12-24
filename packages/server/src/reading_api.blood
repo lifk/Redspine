@@ -61,9 +61,86 @@ struct AnnotationView {
 @derive(std.Json)
 struct WorkReadingView {
     work_id: str,
+    read_status: str,
     assets: Vec<ReadingAssetView>,
     reading_states: Vec<ReadingStateView>,
     annotations: Vec<AnnotationView>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct WorkReadStatusPatchRequest {
+    status: str,
+}
+
+@derive(std.Json)
+struct WorkReadStatusView {
+    work_id: str,
+    status: str,
+}
+
+@derive(sql.Row)
+struct WorkIdOnly {
+    id: str,
+}
+
+fn work_read_status_get(user_id: str, work_id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let row: Option<str> = sql.scalar_opt<str>(
+        "SELECT status AS status FROM work_read_status WHERE user_id = ? AND work_id = ? LIMIT 1",
+        [sql.text(user_id), sql.text(work_id)],
+    )?
+    match row {
+        .Some(v) => if v == "read" { "read".clone() } else { "unread".clone() },
+        .None => "unread".clone(),
+    }
+}
+
+fn work_has_ready_asset(work_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n: i64 = sql.scalar<i64>(
+        "SELECT count(*) FROM assets a JOIN copies c ON c.id = a.copy_id JOIN editions e ON e.id = c.edition_id WHERE e.work_id = ? AND e.deleted_at IS NULL AND c.deleted_at IS NULL AND a.deleted_at IS NULL AND a.state = 'ready'",
+        [sql.text(work_id)],
+    )?
+    n > 0i64
+}
+
+/// PATCH /api/v1/works/{id}/read-status — mark a physical-only work read or unread.
+pub fn handle_work_read_status_patch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let exists: i64 = try {
+        sql.scalar<i64>("SELECT count(*) FROM works WHERE id = ? AND deleted_at IS NULL", [sql.text(work_id.clone())])?
+    } catch { _ => return error_500() }
+    if exists == 0i64 { return error_404_detail("work not found") }
+    let text: str = match read_json_limited(req, WORK_BODY_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 32 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: WorkReadStatusPatchRequest = try {
+        std.json.decode<WorkReadStatusPatchRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown read status field"),
+    }
+    let status: str = input.status.trim().clone()
+    if !(status == "read" || status == "unread") {
+        return error_422("status must be read or unread")
+    }
+    let now: i64 = now_ms()
+    let ok: bool = try {
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO work_read_status (user_id, work_id, status, updated_at) VALUES (?, ?, ?, ?)",
+            [sql.text(user.id.clone()), sql.text(work_id.clone()), sql.text(status.clone()), sql.int(now)],
+        )?
+        true
+    } catch { _ => false }
+    if !ok { return error_500() }
+    let view: WorkReadStatusView = WorkReadStatusView { work_id: work_id, status: status }
+    http.Response.json(200u16, view)
 }
 
 @derive(sql.Row)
@@ -190,7 +267,11 @@ pub fn handle_work_reading(req: http.Request) -> http.Response needs { sql.Db, s
         }
     }
     annotations.sort_by { a, b => a.annotation_id.cmp(b.annotation_id) }
-    let body: WorkReadingView = WorkReadingView { work_id: work_id, assets: assets, reading_states: reading_states, annotations: annotations }
+    let read_status: str = match (try work_read_status_get(user.id.clone(), work_id.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let body: WorkReadingView = WorkReadingView { work_id: work_id, read_status: read_status, assets: assets, reading_states: reading_states, annotations: annotations }
     http.Response.json(200u16, body)
 }
 @derive(std.Json)
@@ -410,6 +491,24 @@ pub fn handle_reading_overview(req: http.Request) -> http.Response needs { sql.D
         })
     }
     entries.sort_by { a, b => b.resume_seq.cmp(a.resume_seq) }
+    let physical_total: u64 = try {
+        let rows: Vec<WorkIdOnly> = sql.query_as<WorkIdOnly>("SELECT id AS id FROM works WHERE deleted_at IS NULL", [])?
+        let count: u64 = 0u64
+        for i in 0..rows.len() {
+            if !work_has_ready_asset(rows[i].id.clone())? { count += 1u64 }
+        }
+        count
+    } catch { _ => return error_500() }
+    let physical_read: u64 = try {
+        let rows: Vec<WorkIdOnly> = sql.query_as<WorkIdOnly>("SELECT rs.work_id AS id FROM work_read_status rs JOIN works w ON w.id = rs.work_id WHERE rs.user_id = ? AND rs.status = 'read' AND w.deleted_at IS NULL", [sql.text(user.id.clone())])?
+        let count: u64 = 0u64
+        for i in 0..rows.len() {
+            if !work_has_ready_asset(rows[i].id.clone())? { count += 1u64 }
+        }
+        count
+    } catch { _ => return error_500() }
+    if physical_read > 0u64 { finished += physical_read }
+    if physical_total > physical_read { unread += physical_total - physical_read }
     let body: ReadingOverviewResponse = ReadingOverviewResponse {
         counts: OverviewCounts { unread: unread, reading: reading, finished: finished, with_progress: with_progress },
         entries: entries,
