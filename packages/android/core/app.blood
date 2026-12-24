@@ -18,6 +18,8 @@ pub const TAGLINE: str = "Blood Android · paired library"
 pub enum Screen {
     Pairing
     Catalog
+    Reading
+    Settings
     Reader
 }
 
@@ -27,6 +29,13 @@ pub enum Msg {
     Refresh
     Forget
     QueryChanged(str)
+    GotoLibrary
+    GotoReading
+    GotoSettings
+    CycleSort
+    OverviewLoaded(ReadingOverview)
+    OverviewFailed(str)
+    ServerVersionLoaded(str)
     ToggleFilters
     ToggleHasFile
     FilterAuthor(str)
@@ -84,6 +93,7 @@ pub enum Msg {
     EpubJumpTo(u64)
     EpubNextHit
     EpubPrevHit
+    ToggleReaderChrome
     ReaderDisplayToggle
     ReaderFontSmaller
     ReaderFontLarger
@@ -116,6 +126,9 @@ pub struct Book {
     pub rating: f64 = 0.0
     pub rating_count: u64 = 0u64
     pub has_file: bool = false
+    pub formats: Vec<str> = []
+    pub is_physical: bool = false
+    pub read_status: str = ""
     pub cover_thumb_url: str = ""
     pub cover_url: str = ""
 }
@@ -149,6 +162,47 @@ pub struct CatalogPage {
     pub items: Vec<Book>
     pub next_cursor: Option<str>
     pub facets: AndroidFacets = AndroidFacets {}
+}
+
+@derive(std.Json)
+pub struct OverviewCounts {
+    pub unread: u64 = 0u64
+    pub reading: u64 = 0u64
+    pub finished: u64 = 0u64
+    pub with_progress: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct OverviewEntry {
+    pub work_id: str = ""
+    pub title: str = ""
+    pub authors: Vec<str> = []
+    pub asset_id: str = ""
+    pub format: str = ""
+    pub coord_total: u64 = 0u64
+    pub coord_version: str = ""
+    pub status: str = ""
+    pub rating: u64 = 0u64
+    pub covered_units: u64 = 0u64
+    pub annotation_count: u64 = 0u64
+    pub resume_device_id: Option<str> = .None
+    pub resume_page: Option<u64> = .None
+    pub resume_global_offset: Option<u64> = .None
+    pub resume_progression_milli: Option<u64> = .None
+    pub resume_seq: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct ReadingOverview {
+    pub counts: OverviewCounts = OverviewCounts {}
+    pub entries: Vec<OverviewEntry> = []
+}
+
+@derive(std.Json)
+pub struct HealthInfo {
+    pub status: str = ""
+    pub service: str = ""
+    pub version: str = ""
 }
 
 @derive(std.Json)
@@ -340,7 +394,14 @@ pub struct AppState {
     pub error: str = ""
     pub query: str = ""
     pub books: Vec<Book> = []
+    pub catalog_sort: u64 = 0u64
     pub covers: Vec<BookCover> = []
+    pub overview: ReadingOverview = ReadingOverview {}
+    pub overview_loaded: bool = false
+    pub overview_loading: bool = false
+    pub overview_error: str = ""
+    pub server_version: str = ""
+    pub reader_return_screen: Screen = Screen.Catalog
     pub filter_panel_open: bool = false
     pub filter_author: str = ""
     pub filter_series: str = ""
@@ -364,11 +425,13 @@ pub struct AppState {
     pub want_pair: bool = false
     pub want_refresh: bool = false
     pub want_status: bool = false
+    pub want_overview: bool = false
     pub want_forget: bool = false
     pub bootstrapped: bool = false
     // --- Reader state -------------------------------------------------------
     pub reader_loading: bool = false
     pub reader_loaded: bool = false
+    pub reader_chrome_open: bool = false
     pub reader_error: str = ""
     pub reader_work_id: str = ""
     pub reader_asset_id: str = ""
@@ -660,6 +723,19 @@ pub fn parse_catalog(body: [u8]) -> Option<CatalogPage> {
     let text = try { std.bytes.to_str(body)? } catch { _ => return .None }
     let page: CatalogPage = try { std.json.decode<CatalogPage>(text)? } catch { _ => return .None }
     .Some { value: page }
+}
+
+pub fn parse_overview(body: [u8]) -> Option<ReadingOverview> {
+    let text = try { std.bytes.to_str(body)? } catch { _ => return .None }
+    let ov: ReadingOverview = try { std.json.decode<ReadingOverview>(text)? } catch { _ => return .None }
+    .Some { value: ov }
+}
+
+pub fn parse_health_version(body: [u8]) -> Option<str> {
+    let text = try { std.bytes.to_str(body)? } catch { _ => return .None }
+    let info: HealthInfo = try { std.json.decode<HealthInfo>(text)? } catch { _ => return .None }
+    if info.version.len == 0u64 { return .None }
+    .Some { value: info.version }
 }
 
 pub fn parse_sync_status(body: [u8]) -> Option<SyncStatus> {
@@ -1018,6 +1094,7 @@ pub fn apply_config(mut s: AppState, cfg: AppConfig) {
         s.loading = true
         s.want_refresh = true
         s.want_status = true
+        s.want_overview = true
         s.want_pair = false
         s.want_forget = false
     } else {
@@ -1028,6 +1105,7 @@ pub fn apply_config(mut s: AppState, cfg: AppConfig) {
         s.loading = false
         s.want_refresh = false
         s.want_status = false
+        s.want_overview = false
         if s.pair_code.len > 0u64 && server_url_valid(s.server_url) {
             s.want_pair = true
             s.loading = true
@@ -1040,6 +1118,11 @@ pub fn apply_config(mut s: AppState, cfg: AppConfig) {
 pub fn clear_books(mut s: AppState) {
     s.books = []
     s.covers = []
+    s.overview = ReadingOverview {}
+    s.overview_loaded = false
+    s.overview_loading = false
+    s.overview_error = ""
+    s.want_overview = false
     s.query = ""
     s.filter_panel_open = false
     s.filter_author = ""
@@ -1415,6 +1498,7 @@ fn step_reader_page(mut s: AppState, dir: i64) {
 }
 
 pub fn clear_reader(mut s: AppState) {
+    s.reader_chrome_open = false
     s.reader_display_open = false
     s.want_relayout = false
     s.reader_resources = []
@@ -1494,6 +1578,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.want_pair = true
             s.want_refresh = false
             s.want_status = false
+            s.want_overview = false
             s.loading = true
         }
         Msg.Refresh => {
@@ -1506,6 +1591,8 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.error = ""
             s.want_refresh = true
             s.want_status = true
+            s.want_overview = true
+            s.overview_loading = true
             if s.outbox.len() > 0u64 { s.want_sync = true }
             s.loading = true
         }
@@ -1532,8 +1619,38 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.want_pair = false
             s.want_refresh = false
             s.want_status = false
+            s.want_overview = false
             s.want_forget = true
+            s.server_version = ""
+            s.reader_return_screen = Screen.Catalog
+            s.catalog_sort = 0u64
         }
+        Msg.GotoLibrary => { s.screen = Screen.Catalog }
+        Msg.GotoReading => {
+            s.screen = Screen.Reading
+            if !s.overview_loaded && !s.overview_loading {
+                s.overview_loading = true
+                s.overview_error = ""
+                s.want_overview = true
+            }
+        }
+        Msg.GotoSettings => { s.screen = Screen.Settings }
+        Msg.CycleSort => {
+            s.catalog_sort = if s.catalog_sort >= 2u64 { 0u64 } else { s.catalog_sort + 1u64 }
+        }
+        Msg.OverviewLoaded(ov) => {
+            s.overview = move ov
+            s.overview_loaded = true
+            s.overview_loading = false
+            s.overview_error = ""
+            s.want_overview = false
+        }
+        Msg.OverviewFailed(message) => {
+            s.overview_loading = false
+            s.overview_error = move message
+            s.want_overview = false
+        }
+        Msg.ServerVersionLoaded(version) => { s.server_version = move version }
         Msg.QueryChanged(q) => { s.query = move q }
         Msg.ToggleFilters => { s.filter_panel_open = !s.filter_panel_open }
         Msg.ToggleHasFile => { s.filter_has_file = !s.filter_has_file }
@@ -1565,6 +1682,8 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.want_pair = false
             s.want_refresh = true
             s.want_status = true
+            s.want_overview = true
+            s.overview_loading = true
         }
         Msg.PairFailed(message) => {
             s.screen = Screen.Pairing
@@ -1574,6 +1693,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.want_pair = false
             s.want_refresh = false
             s.want_status = false
+            s.want_overview = false
         }
         Msg.CatalogLoaded(page) => {
             s.books = move page.items
@@ -1599,10 +1719,13 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.want_pair = false
             s.want_refresh = false
             s.want_status = false
+            s.want_overview = false
             s.want_open_book = false
             s.want_sync = false
             s.sync_error = ""
             s.sync_offline = false
+            s.server_version = ""
+            s.reader_return_screen = Screen.Catalog
         }
         Msg.StatusLoaded(status) => {
             s.sync_valid = true
@@ -1623,9 +1746,11 @@ pub fn update(mut s: AppState, move msg: Msg) {
                 s.screen = Screen.Pairing
                 return
             }
+            s.reader_return_screen = if s.screen is Screen.Reader { Screen.Catalog } else { s.screen }
             s.screen = Screen.Reader
             s.reader_loading = true
             s.reader_loaded = false
+            s.reader_chrome_open = false
             s.reader_error = ""
             s.reader_work_id = work_id.clone()
             s.open_work_id = work_id.clone()
@@ -1691,9 +1816,14 @@ pub fn update(mut s: AppState, move msg: Msg) {
                     enqueue_evidence(mut s, s.reader_page)
                 }
             }
-            s.screen = Screen.Catalog
+            s.screen = s.reader_return_screen
+            if s.paired {
+                s.want_overview = true
+                s.overview_loading = true
+            }
             s.reader_loading = false
             s.reader_loaded = false
+            s.reader_chrome_open = false
             s.want_open_book = false
             s.reader_pages = []
             s.reader_page = 0u64
@@ -1740,7 +1870,21 @@ pub fn update(mut s: AppState, move msg: Msg) {
         }
         Msg.NextPage => { step_reader_page(mut s, 1i64) }
         Msg.PrevPage => { step_reader_page(mut s, -1i64) }
-        Msg.ReaderDisplayToggle => { s.reader_display_open = !s.reader_display_open }
+        Msg.ToggleReaderChrome => {
+            if s.reader_loaded && !s.highlight_mode {
+                s.reader_chrome_open = !s.reader_chrome_open
+                if !s.reader_chrome_open {
+                    s.reader_display_open = false
+                    s.epub_toc_open = false
+                    s.epub_search_open = false
+                    s.bookmark_panel_open = false
+                }
+            }
+        }
+        Msg.ReaderDisplayToggle => {
+            if !s.reader_display_open { s.reader_chrome_open = true }
+            s.reader_display_open = !s.reader_display_open
+        }
         Msg.ReaderFontSmaller => {
             let p = s.reader_prefs
             if p.font_size > 12u64 { p.font_size = p.font_size - 2u64 }
@@ -1855,6 +1999,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.reader_loaded = true
             s.reader_error = ""
             s.error = ""
+            s.reader_chrome_open = false
             s.reader_display_open = false
             s.want_relayout = false
             s.want_open_book = false
@@ -1915,6 +2060,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.reader_loading = false
             s.loading = false
             s.reader_loaded = false
+            s.reader_chrome_open = true
             s.reader_error = message.clone()
             s.error = move message
             s.want_open_book = false
@@ -2117,6 +2263,8 @@ pub fn update(mut s: AppState, move msg: Msg) {
         Msg.EnterHighlightMode => {
             if s.reader_loaded && s.reader_pages.len() > 0u64 {
                 s.highlight_mode = true
+                s.reader_chrome_open = true
+                s.reader_display_open = false
                 s.epub_toc_open = false
                 s.epub_search_open = false
                 s.highlight_sel_start = -1i64
@@ -2417,7 +2565,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.want_sync = false
         }
         Msg.Idle => {
-            if !s.want_pair && !s.want_refresh && !s.want_status && !s.want_open_book && !s.want_reader_refresh && !s.want_sync {
+            if !s.want_pair && !s.want_refresh && !s.want_status && !s.want_overview && !s.want_open_book && !s.want_reader_refresh && !s.want_sync {
                 s.loading = false
             }
         }
@@ -2459,10 +2607,10 @@ pub fn sync_line(s: AppState) -> str {
 }
 
 pub fn status_badge(s: AppState) -> str {
-    if s.screen is Screen.Catalog {
+    if s.screen is Screen.Catalog || s.screen is Screen.Reading || s.screen is Screen.Settings {
         if s.loading { return "Syncing" }
-        if s.error.len > 0u64 { return "Offline" }
-        if s.paired { return "Paired" }
+        if s.error.len > 0u64 || s.sync_error.len > 0u64 { return "Offline" }
+        if s.paired { return "Synced" }
     }
     if s.screen is Screen.Reader {
         if s.reader_loading { return "Opening" }
@@ -2470,7 +2618,7 @@ pub fn status_badge(s: AppState) -> str {
         if s.reader_error.len > 0u64 { return "Error" }
     }
     if s.loading { return "Pairing" }
-    "Not paired"
+    return "Not paired"
 }
 
 pub fn authors_text(b: Book) -> str {
@@ -2558,6 +2706,128 @@ pub fn visible_count(s: AppState) -> u64 {
     n
 }
 
+fn ci_less(a: str, b: str) -> bool {
+    let n: u64 = if a.len < b.len { a.len } else { b.len }
+    let i: u64 = 0u64
+    while i < n {
+        let la: u8 = ascii_lower(a.byte(i))
+        let lb: u8 = ascii_lower(b.byte(i))
+        if la != lb { return la < lb }
+        i += 1u64
+    }
+    a.len < b.len
+}
+
+/// Visible book indices in the active sort order (0 recent, 1 title, 2 author).
+pub fn catalog_order(s: AppState) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity<u64>(s.books.len())
+    for i in 0..s.books.len() {
+        if book_visible(s, s.books[i]) { order.push(i) }
+    }
+    if s.catalog_sort == 1u64 || s.catalog_sort == 2u64 {
+        let n: u64 = order.len()
+        if n > 1u64 {
+            for i in 1..n {
+                let cur = order[i]
+                let cur_b = s.books[cur]
+                let cur_key = if s.catalog_sort == 2u64 { authors_text(cur_b.clone()) } else { cur_b.title.clone() }
+                let j = i
+                while j > 0u64 {
+                    let prev_b = s.books[order[j - 1u64]]
+                    let prev_key = if s.catalog_sort == 2u64 { authors_text(prev_b.clone()) } else { prev_b.title.clone() }
+                    if ci_less(prev_key, cur_key) || prev_key.eq_ignore_ascii_case(cur_key.clone()) { break }
+                    order[j] = order[j - 1u64]
+                    j -= 1u64
+                }
+                order[j] = cur
+            }
+        }
+    }
+    order
+}
+
+pub fn sort_label(s: AppState) -> str {
+    if s.catalog_sort == 1u64 { return "Title A-Z".clone() }
+    if s.catalog_sort == 2u64 { return "Author A-Z".clone() }
+    return "Recent".clone()
+}
+
+pub fn book_format_label(b: Book) -> str {
+    for i in 0..b.formats.len() {
+        let f = std.text.lower(b.formats[i].clone())
+        if f == "epub" { return "EPUB".clone() }
+        if f == "pdf" { return "PDF".clone() }
+        if f == "cbz" { return "CBZ".clone() }
+    }
+    if b.is_physical { return "Print".clone() }
+    return "Catalog".clone()
+}
+
+pub fn book_read_label(b: Book) -> str {
+    if b.read_status == "read" { return "Finished".clone() }
+    if b.has_file { return "Unread".clone() }
+    return "".clone()
+}
+
+pub fn entry_authors_text(e: OverviewEntry) -> str {
+    let out = ""
+    for i in 0..e.authors.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(e.authors[i])
+    }
+    if out.len == 0u64 { out.push("Unknown author") }
+    out
+}
+
+pub fn entry_progress_milli(e: OverviewEntry) -> u64 {
+    if e.status == "finished" { return 1000u64 }
+    match e.resume_progression_milli {
+        .Some(p) => {
+            if p > 1000u64 { return 1000u64 }
+            return p
+        }
+        .None => {}
+    }
+    if e.coord_total > 0u64 && e.covered_units > 0u64 {
+        let p = e.covered_units * 1000u64 / e.coord_total
+        if p > 1000u64 { return 1000u64 }
+        return p
+    }
+    0u64
+}
+
+pub fn entry_progress_pct(e: OverviewEntry) -> u64 {
+    entry_progress_milli(e) / 10u64
+}
+
+pub fn entry_status_text(e: OverviewEntry) -> str {
+    if e.status == "finished" { return "Finished".clone() }
+    if e.status == "reading" || e.resume_seq > 0u64 || entry_progress_milli(e) > 0u64 { return "Reading".clone() }
+    return "Not started".clone()
+}
+
+pub fn overview_continue_count(s: AppState) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.overview.entries.len() {
+        let e = s.overview.entries[i]
+        if e.status != "finished" && (entry_progress_milli(e) > 0u64 || e.resume_seq > 0u64 || e.annotation_count > 0u64) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn overview_primary_entry(s: AppState) -> Option<OverviewEntry> {
+    for i in 0..s.overview.entries.len() {
+        let e = s.overview.entries[i].clone()
+        if e.status == "finished" { continue }
+        if entry_progress_milli(e) == 0u64 && e.resume_seq == 0u64 && e.annotation_count == 0u64 { continue }
+        return .Some { value: e }
+    }
+    if s.overview.entries.len() > 0u64 { return .Some { value: s.overview.entries[0].clone() } }
+    return .None
+}
+
 pub fn status_state_label(s: AppState) -> str {
     if s.paired { "paired" }
     else if s.error.len > 0u64 { "error" }
@@ -2565,9 +2835,11 @@ pub fn status_state_label(s: AppState) -> str {
 }
 
 pub fn status_screen_label(s: AppState) -> str {
-    if s.screen is Screen.Catalog { "catalog" }
-    else if s.screen is Screen.Reader { "reader" }
-    else { "pairing" }
+    if s.screen is Screen.Catalog { return "catalog".clone() }
+    if s.screen is Screen.Reading { return "reading".clone() }
+    if s.screen is Screen.Settings { return "settings".clone() }
+    if s.screen is Screen.Reader { return "reader".clone() }
+    return "pairing".clone()
 }
 
 pub fn reader_progression_milli(s: AppState) -> u64 {
@@ -2614,11 +2886,26 @@ pub fn status_summary(s: AppState) -> str {
     out.push("server_time=${one_line(s.server_time)}\n")
     out.push("server_hlc=${one_line(s.server_hlc)}\n")
     out.push("device_id=${s.device_id}\n")
+    out.push("server_version=${one_line(s.server_version)}\n")
+    out.push("catalog_sort=${s.catalog_sort}\n")
+    out.push("overview_loaded=${if s.overview_loaded { "1" } else { "0" }}\n")
+    out.push("overview_entries=${s.overview.entries.len()}\n")
+    out.push("overview_reading=${s.overview.counts.reading}\n")
+    out.push("overview_finished=${s.overview.counts.finished}\n")
+    out.push("overview_unread=${s.overview.counts.unread}\n")
+    out.push("overview_continue=${overview_continue_count(s)}\n")
+    out.push("overview_error=${one_line(s.overview_error)}\n")
     out.push("server_url=${one_line(s.server_url)}\n")
     out.push("ca_file=${one_line(s.ca_file)}\n")
     out.push("query=${one_line(s.query)}\n")
     out.push("error=${one_line(s.error)}\n")
     out.push("titles=${one_line(titles)}\n")
+    out.push("reader_chrome_open=${if s.reader_chrome_open { "1" } else { "0" }}\n")
+    out.push("reader_display_open=${if s.reader_display_open { "1" } else { "0" }}\n")
+    out.push("filters_open=${if s.filter_panel_open { "1" } else { "0" }}\n")
+    out.push("active_filters=${active_filter_count(s)}\n")
+    out.push("reader_continuous=${if s.reader_prefs.continuous { "1" } else { "0" }}\n")
+    out.push("reader_theme=${s.reader_prefs.theme}\n")
     out.push("reader_loading=${if s.reader_loading { "1" } else { "0" }}\n")
     out.push("reader_loaded=${if s.reader_loaded { "1" } else { "0" }}\n")
     out.push("reader_work_id=${s.reader_work_id}\n")
@@ -2876,33 +3163,118 @@ fn reader_image_slot_dims(s: AppState, src: str) -> (u64, u64) {
     (0u64, 0u64)
 }
 
+priv fn android_facet_chip(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    off_st: ui.StyleId,
+    on_st: ui.StyleId,
+    move msg: Msg,
+) {
+    let st = if active { on_st } else { off_st }
+    v.button_box(key, label, .Fill, .Fixed { pt: 30.0 }, st, move msg)
+}
+
+priv fn android_progress_bar(mut v: ui.View<Msg>, key: str, milli: u64) {
+    let track_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
+        clip_children: true
+    })
+    let fill_st = v.style(ui.Style {
+        corners: .Capsule
+        bg: .Some(ui.Color.srgb(198u8, 66u8, 93u8, 1.0))
+    })
+    let clamped: u64 = if milli > 1000u64 { 1000u64 } else { milli }
+    let frac: f32 = if clamped == 0u64 { 0.001 } else if clamped >= 1000u64 { 1.0 } else { clamped.to_f32() / 1000.0 }
+    let rest: f32 = if frac >= 1.0 { 0.0001 } else { 1.0 - frac }
+    v.grid("${key}_bar", ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, style: track_st }, [ui.GridTrack.Fr { n: frac }, ui.GridTrack.Fr { n: rest }], |mut v| {
+        v.col("${key}_fill", ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, style: fill_st }, |mut _v| {})
+        v.spacer("${key}_rest", .Fill, .Fixed { pt: 5.0 })
+    })
+}
+
+priv fn android_cover_thumb(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    author: str,
+    cover: ui.ImageId,
+    w: f32,
+    h: f32,
+    title_st: ui.StyleId,
+    author_st: ui.StyleId,
+) {
+    let seed = android_title_seed(title.clone())
+    let (c1, c2) = android_cover_colors(seed)
+    let cover_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: c1, to: c2, vertical: true })
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14))
+        shadow_blur: 8.0
+        shadow_dy: 3.0
+        shadow_alpha: 0.22
+        pad: ui.Insets.all(6.0)
+    })
+    let cover_img_st = v.style(ui.Style {
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.12))
+        clip_children: true
+        shadow_blur: 8.0
+        shadow_dy: 3.0
+        shadow_alpha: 0.22
+    })
+    if !ui.ImageId.is_none(cover) {
+        v.col("${key}_frame", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: cover_img_st, align: .Center, justify: .Center }, |mut v| {
+            v.image("${key}_image", ui.Size { w: w, h: h }, cover)
+        })
+    } else {
+        v.col("${key}_cover", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: cover_st, align: .Center, justify: .Center, gap: 3.0 }, |mut v| {
+            if w <= 50.0 {
+                let initial_st = v.style(ui.Style { font: ui.Font.aligned(20.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center), color: .Some(ui.Color.srgb(255u8, 246u8, 240u8, 0.96)) })
+                v.text("${key}_t1", android_initial(title.clone()), initial_st)
+            } else {
+                let tl = wrap_text(one_line(title.clone()), 12u64)
+                if tl.len() > 0u64 { v.text("${key}_t1", android_short(tl[0].clone(), 12u64), title_st) }
+                if tl.len() > 1u64 { v.text("${key}_t2", android_short(tl[1].clone(), 12u64), title_st) }
+                if author.len > 0u64 { v.text("${key}_author", android_short(author.clone(), 18u64), author_st) }
+            }
+        })
+    }
+}
+
+priv fn android_stat_card(mut v: ui.View<Msg>, key: str, value: u64, label: str) {
+    let card_st = v.style(ui.Style {
+        pad: ui.Insets.all(10.0)
+        radius: 14.0
+        bg: .Some(ui.Color.srgb(21u8, 27u8, 41u8, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(45u8, 55u8, 78u8, 1.0))
+    })
+    let val_st = v.style(ui.Style { font: ui.Font.aligned(21.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center), color: .Some(ui.Color.srgb(245u8, 241u8, 236u8, 1.0)) })
+    let lbl_st = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_MEDIUM, ui.TextAlign.Center), color: .Some(ui.Color.srgb(154u8, 167u8, 190u8, 1.0)) })
+    let text = ""
+    text.push_u64(value)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 2.0, align: .Center }, |mut v| {
+        v.text("value", text, val_st)
+        v.text("label", label, lbl_st)
+    })
+}
+
 priv fn android_book_card(
     mut v: ui.View<Msg>,
     idx: u64,
     b: Book,
-    card_bg: ui.Color,
-    edge: ui.Color,
     title_st: ui.StyleId,
     meta_st: ui.StyleId,
-    cover_letter_st: ui.StyleId,
+    badge_st: ui.StyleId,
     cover_title_st: ui.StyleId,
     cover_author_st: ui.StyleId,
     cover: ui.ImageId,
 ) {
-    let card_st = v.style(ui.Style {
-        pad: ui.Insets.all(10.0)
-        radius: 14.0
-        bg: .Some(card_bg)
-        border_w: 1.0
-        border: .Some(edge)
-        shadow_blur: 10.0
-        shadow_dy: 4.0
-        shadow_alpha: 0.22
-    })
-    let mat_st = v.style(ui.Style {
-        pad: ui.Insets.all(0.0)
-        radius: 0.0
-    })
     let seed = android_title_seed(b.title.clone())
     let (c1, c2) = android_cover_colors(seed)
     let cover_st = v.style(ui.Style {
@@ -2912,57 +3284,57 @@ priv fn android_book_card(
         border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14))
         shadow_blur: 10.0
         shadow_dy: 4.0
-        shadow_alpha: 0.24
+        shadow_alpha: 0.26
         pad: ui.Insets.all(8.0)
     })
     let cover_img_st = v.style(ui.Style {
         radius: 10.0
         border_w: 1.0
-        border: .Some(edge)
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
         clip_children: true
         shadow_blur: 10.0
         shadow_dy: 4.0
-        shadow_alpha: 0.24
+        shadow_alpha: 0.26
     })
-    v.col_at("book", idx, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }, |mut v| {
+    v.col_at("book", idx, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+        v.on_click(Msg.OpenBook(b.id.clone()))
         v.col("cover-wrap", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
-            v.col("cover-mat", ui.Box { w: .Hug, h: .Hug, style: mat_st, align: .Center, justify: .Center }, |mut v| {
-                if !ui.ImageId.is_none(cover) {
-                    v.col("cover-img-frame", ui.Box { w: .Fixed { pt: 96.0 }, h: .Fixed { pt: 144.0 }, style: cover_img_st, align: .Center, justify: .Center }, |mut v| {
-                        v.image("cover_image", ui.Size { w: 96.0, h: 144.0 }, cover)
-                    })
-                } else {
-                v.col("cover", ui.Box { w: .Fixed { pt: 98.0 }, h: .Fixed { pt: 140.0 }, gap: 4.0, pad: ui.Insets.all(8.0), style: cover_st, align: .Center, justify: .Center }, |mut v| {
-                    let tlines = wrap_text(one_line(b.title.clone()), 12u64)
-                    let l1 = if tlines.len() > 0u64 { tlines[0].clone() } else { android_short(b.title.clone(), 14u64) }
-                    v.text("cover-title-1", android_short(l1, 14u64), cover_title_st)
-                    if tlines.len() > 1u64 {
-                        v.text("cover-title-2", android_short(tlines[1].clone(), 14u64), cover_title_st)
+            if !ui.ImageId.is_none(cover) {
+                v.col("cover-frame", ui.Box { w: .Fixed { pt: 100.0 }, h: .Fixed { pt: 150.0 }, style: cover_img_st, align: .Center, justify: .Center }, |mut v| {
+                    v.image("cover_image", ui.Size { w: 100.0, h: 150.0 }, cover)
+                })
+            } else {
+                v.col("cover", ui.Box { w: .Fixed { pt: 100.0 }, h: .Fixed { pt: 150.0 }, gap: 4.0, pad: ui.Insets.all(8.0), style: cover_st, align: .Center, justify: .Center }, |mut v| {
+                    let lines = wrap_text(one_line(b.title.clone()), 13u64)
+                    let l1 = if lines.len() > 0u64 { lines[0].clone() } else { android_short(b.title.clone(), 13u64) }
+                    v.text("cover-title-1", android_short(l1, 13u64), cover_title_st)
+                    if lines.len() > 1u64 {
+                        v.text("cover-title-2", android_short(lines[1].clone(), 13u64), cover_title_st)
                     }
                     v.text("cover-author", android_short(authors_text(b.clone()), 20u64), cover_author_st)
                 })
-                }
-            })
-        })
-        v.text_box("title", android_short(b.title.clone(), 28u64), .Fill, .Fixed { pt: 21.0 }, title_st)
-        v.text_box("author", android_short(authors_text(b.clone()), 26u64), .Fill, .Fixed { pt: 18.0 }, meta_st)
-        if b.rating > 0.0 {
-            let scaled: u64 = (b.rating * 10.0 + 0.5).to_u64()
-            let rt = "Rated "
-            rt.push_u64(scaled / 10u64)
-            rt.push(".")
-            rt.push_u64(scaled % 10u64)
-            if b.rating_count > 0u64 {
-                rt.push(" · ")
-                rt.push_u64(b.rating_count)
-                rt.push(" ratings")
             }
-            v.text_box("rating", rt, .Fill, .Fixed { pt: 17.0 }, meta_st)
+        })
+        let raw_title = one_line(b.title.clone())
+        let tl = wrap_text(raw_title, 17u64)
+        let t1 = if tl.len() > 0u64 { android_short(tl[0].clone(), 17u64) } else { android_short(b.title.clone(), 17u64) }
+        v.text_box("title-1", t1, .Fill, .Fixed { pt: 17.0 }, title_st)
+        if tl.len() > 1u64 {
+            v.text_box("title-2", android_short(tl[1].clone(), 17u64), .Fill, .Fixed { pt: 17.0 }, title_st)
+        } else {
+            v.spacer("title-2-pad", .Fill, .Fixed { pt: 17.0 })
         }
-        ui.kit.button(mut v, "read", "Read", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.OpenBook(b.id.clone()))
+        v.text_box("author", android_short(authors_text(b.clone()), 22u64), .Fill, .Fixed { pt: 16.0 }, meta_st)
+        v.row("meta", ui.Box { w: .Fill, h: .Fixed { pt: 14.0 }, gap: 4.0, align: .Center }, |mut v| {
+            v.text("fmt", android_short(book_format_label(b.clone()), 10u64), meta_st)
+            v.spacer("meta-sp", .Fill, .Hug)
+            let rl = book_read_label(b.clone())
+            if rl.len > 0u64 {
+                v.text("state", rl, badge_st)
+            }
+        })
     })
 }
-
 
 priv fn android_sync_small(s: AppState) -> str {
     if s.sync_valid {
@@ -2972,56 +3344,77 @@ priv fn android_sync_small(s: AppState) -> str {
             out.push(" changes waiting")
             return out
         }
-        if s.sync_error.len > 0u64 { return "Offline" }
-        return "Synced"
+        if s.sync_error.len > 0u64 { return "Offline".clone() }
+        return "Synced".clone()
     }
-    if s.sync_error.len > 0u64 { return "Offline · changes will sync later" }
-    if s.loading { return "Syncing library…" }
-    "Ready"
+    if s.sync_error.len > 0u64 { return "Offline · changes will sync later".clone() }
+    if s.loading { return "Syncing library…".clone() }
+    return "Ready".clone()
 }
 
 pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
     let page = ui.Color.srgb(11u8, 15u8, 24u8, 1.0)
-    let card = ui.Color.srgb(23u8, 30u8, 45u8, 1.0)
-    let edge = ui.Color.srgb(42u8, 53u8, 78u8, 1.0)
+    let card = ui.Color.srgb(21u8, 27u8, 41u8, 1.0)
+    let inner = ui.Color.srgb(15u8, 20u8, 32u8, 1.0)
+    let edge = ui.Color.srgb(45u8, 55u8, 78u8, 1.0)
     let ink = ui.Color.srgb(245u8, 241u8, 236u8, 1.0)
     let muted = ui.Color.srgb(154u8, 167u8, 190u8, 1.0)
     let gold = ui.Color.srgb(216u8, 183u8, 122u8, 1.0)
     let blood = ui.Color.srgb(178u8, 47u8, 72u8, 1.0)
+    let ok_green = ui.Color.srgb(118u8, 214u8, 170u8, 1.0)
     let error_bg = ui.Color.srgb(58u8, 22u8, 28u8, 1.0)
     let rp = s.reader_prefs
+    let is_pdf_reader = s.screen is Screen.Reader && s.reader_kind == "pdf"
+    let rt: u64 = if is_pdf_reader { 0u64 } else { rp.theme }
     let rp_fs: f32 = rp.font_size.to_f32()
     let rp_line_h: f32 = (rp.font_size * rp.line_height_milli / 1000u64).to_f32() + 4.0
-    let rp_bg = if rp.theme == 1u64 { ui.Color.srgb(244u8, 235u8, 214u8, 1.0) } else if rp.theme == 2u64 { ui.Color.srgb(249u8, 248u8, 244u8, 1.0) } else { ui.Color.srgb(11u8, 15u8, 24u8, 1.0) }
-    let rp_fg = if rp.theme == 1u64 { ui.Color.srgb(68u8, 52u8, 34u8, 1.0) } else if rp.theme == 2u64 { ui.Color.srgb(24u8, 24u8, 28u8, 1.0) } else { ui.Color.srgb(240u8, 236u8, 230u8, 1.0) }
-    let rp_hl_bg = if rp.theme == 1u64 { ui.Color.srgb(238u8, 211u8, 146u8, 1.0) } else if rp.theme == 2u64 { ui.Color.srgb(255u8, 233u8, 150u8, 1.0) } else { ui.Color.srgb(64u8, 50u8, 20u8, 1.0) }
-    let rp_hl_fg = if rp.theme == 1u64 { ui.Color.srgb(83u8, 56u8, 20u8, 1.0) } else if rp.theme == 2u64 { ui.Color.srgb(70u8, 48u8, 10u8, 1.0) } else { ui.Color.srgb(255u8, 228u8, 132u8, 1.0) }
-    let rp_sel_bg = if rp.theme == 1u64 { ui.Color.srgb(208u8, 223u8, 239u8, 1.0) } else if rp.theme == 2u64 { ui.Color.srgb(210u8, 229u8, 255u8, 1.0) } else { ui.Color.srgb(30u8, 48u8, 80u8, 1.0) }
-    let rp_sel_fg = if rp.theme == 1u64 { ui.Color.srgb(25u8, 55u8, 95u8, 1.0) } else if rp.theme == 2u64 { ui.Color.srgb(20u8, 50u8, 110u8, 1.0) } else { ui.Color.srgb(180u8, 214u8, 255u8, 1.0) }
-    let rp_sel_hl_bg = if rp.theme == 1u64 { ui.Color.srgb(224u8, 214u8, 172u8, 1.0) } else if rp.theme == 2u64 { ui.Color.srgb(236u8, 226u8, 180u8, 1.0) } else { ui.Color.srgb(52u8, 68u8, 66u8, 1.0) }
+    let rp_bg = if rt == 1u64 { ui.Color.srgb(244u8, 235u8, 214u8, 1.0) } else if rt == 2u64 { ui.Color.srgb(249u8, 248u8, 244u8, 1.0) } else { ui.Color.srgb(11u8, 15u8, 24u8, 1.0) }
+    let rp_fg = if rt == 1u64 { ui.Color.srgb(68u8, 52u8, 34u8, 1.0) } else if rt == 2u64 { ui.Color.srgb(24u8, 24u8, 28u8, 1.0) } else { ui.Color.srgb(240u8, 236u8, 230u8, 1.0) }
+    let rp_hl_bg = if rt == 1u64 { ui.Color.srgb(238u8, 211u8, 146u8, 1.0) } else if rt == 2u64 { ui.Color.srgb(255u8, 233u8, 150u8, 1.0) } else { ui.Color.srgb(64u8, 50u8, 20u8, 1.0) }
+    let rp_hl_fg = if rt == 1u64 { ui.Color.srgb(83u8, 56u8, 20u8, 1.0) } else if rt == 2u64 { ui.Color.srgb(70u8, 48u8, 10u8, 1.0) } else { ui.Color.srgb(255u8, 228u8, 132u8, 1.0) }
+    let rp_sel_bg = if rt == 1u64 { ui.Color.srgb(208u8, 223u8, 239u8, 1.0) } else if rt == 2u64 { ui.Color.srgb(210u8, 229u8, 255u8, 1.0) } else { ui.Color.srgb(30u8, 48u8, 80u8, 1.0) }
+    let rp_sel_fg = if rt == 1u64 { ui.Color.srgb(25u8, 55u8, 95u8, 1.0) } else if rt == 2u64 { ui.Color.srgb(20u8, 50u8, 110u8, 1.0) } else { ui.Color.srgb(180u8, 214u8, 255u8, 1.0) }
+    let rp_sel_hl_bg = if rt == 1u64 { ui.Color.srgb(224u8, 214u8, 172u8, 1.0) } else if rt == 2u64 { ui.Color.srgb(236u8, 226u8, 180u8, 1.0) } else { ui.Color.srgb(52u8, 68u8, 66u8, 1.0) }
+    let r_ink = rp_fg
+    let r_muted = if rt == 1u64 { ui.Color.srgb(116u8, 96u8, 72u8, 1.0) } else if rt == 2u64 { ui.Color.srgb(98u8, 98u8, 108u8, 1.0) } else { muted }
+    let r_accent = if rt == 1u64 { ui.Color.srgb(124u8, 86u8, 32u8, 1.0) } else if rt == 2u64 { ui.Color.srgb(132u8, 78u8, 24u8, 1.0) } else { gold }
+    let r_panel_bg = if rt == 1u64 { ui.Color.srgb(238u8, 229u8, 210u8, 1.0) } else if rt == 2u64 { ui.Color.srgb(246u8, 245u8, 242u8, 1.0) } else { card }
+    let r_panel_edge = if rt == 1u64 { ui.Color.srgb(196u8, 180u8, 150u8, 1.0) } else if rt == 2u64 { ui.Color.srgb(214u8, 212u8, 208u8, 1.0) } else { edge }
+    let r_field_bg = if rt == 1u64 { ui.Color.srgb(249u8, 242u8, 227u8, 1.0) } else if rt == 2u64 { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { inner }
+    let r_btn_bg = if rt == 1u64 { ui.Color.srgb(228u8, 217u8, 196u8, 1.0) } else if rt == 2u64 { ui.Color.srgb(236u8, 234u8, 230u8, 1.0) } else { ui.Color.srgb(25u8, 32u8, 48u8, 1.0) }
+    let r_btn_edge = if rt == 1u64 { ui.Color.srgb(202u8, 186u8, 156u8, 1.0) } else if rt == 2u64 { ui.Color.srgb(212u8, 210u8, 206u8, 1.0) } else { edge }
+    let r_track = if rt == 0u64 { ui.Color.srgb(255u8, 255u8, 255u8, 0.10) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.12) }
+
     let root_st = v.style(ui.Style {
-        pad: ui.Insets { left: if s.screen is Screen.Reader { rp.margin.to_f32() } else { 16.0 }, top: 40.0, right: if s.screen is Screen.Reader { rp.margin.to_f32() } else { 16.0 }, bottom: 16.0 }
-        gradient: .Some(ui.Gradient { from: ui.Color.srgb(15u8, 20u8, 32u8, 1.0), to: ui.Color.srgb(9u8, 12u8, 19u8, 1.0), vertical: true })
+        pad: ui.Insets {
+            left: if s.screen is Screen.Reader { 0.0 } else { 16.0 }
+            top: if s.screen is Screen.Reader { 34.0 } else { 36.0 }
+            right: if s.screen is Screen.Reader { 0.0 } else { 16.0 }
+            bottom: if s.screen is Screen.Reader { 0.0 } else { 0.0 }
+        }
+        gradient: .Some(ui.Gradient { from: ui.Color.srgb(14u8, 18u8, 30u8, 1.0), to: ui.Color.srgb(8u8, 11u8, 18u8, 1.0), vertical: true })
         color: .Some(ink)
     })
-    let title_st = v.style(ui.Style { font: ui.Font.sized(21.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
-    let heading_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
-    let subtitle_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(muted) })
-    let overline_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(gold) })
-    let label_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(muted) })
+    let heading_st = v.style(ui.Style { font: ui.Font.sized(21.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
     let section_st = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
     let row_title_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
     let row_meta_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(muted) })
-    let cover_letter_st = v.style(ui.Style { font: ui.Font.sized(34.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(255u8, 245u8, 238u8, 0.94)) })
-    let cover_title_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(255u8, 246u8, 240u8, 0.96)) })
-    let cover_author_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_MEDIUM), color: .Some(ui.Color.srgb(255u8, 245u8, 238u8, 0.72)) })
+    let top_title_st = v.style(ui.Style { font: ui.Font.sized(18.5, ui.FACE_SEMIBOLD), color: .Some(ink) })
+    let top_sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(muted) })
+    let subtitle_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(muted) })
+    let label_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(gold) })
+    let overline_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), color: .Some(gold) })
+    let cover_title_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(255u8, 246u8, 240u8, 0.96)) })
+    let cover_author_st = v.style(ui.Style { font: ui.Font.sized(8.5, ui.FACE_MEDIUM), color: .Some(ui.Color.srgb(255u8, 245u8, 238u8, 0.72)) })
+    let book_title_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(ink) })
+    let book_meta_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(muted) })
+    let book_badge_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_MEDIUM), color: .Some(gold) })
     let field_st = v.style(ui.Style {
         pad: ui.Insets.xy(12.0, 10.0)
-        radius: 10.0
+        radius: 12.0
         bg: .Some(ui.Color.srgb(13u8, 18u8, 29u8, 1.0))
         border_w: 1.0
-        border: .Some(ui.Color.srgb(164u8, 186u8, 220u8, 0.22))
+        border: .Some(ui.Color.srgb(164u8, 186u8, 220u8, 0.18))
         color: .Some(ink)
         focus_for: v.scope_id().child("field")
     })
@@ -3033,14 +3426,267 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
         border: .Some(edge)
         shadow_blur: 14.0
         shadow_dy: 6.0
+        shadow_alpha: 0.18
+    })
+    let inner_st = v.style(ui.Style {
+        pad: ui.Insets.all(10.0)
+        radius: 12.0
+        bg: .Some(inner)
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.06))
+    })
+    let chip_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(21u8, 27u8, 41u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(29u8, 37u8, 55u8, 1.0))
+        color: .Some(ui.Color.srgb(208u8, 218u8, 234u8, 1.0))
+        radius: 16.0
+        border_w: 1.0
+        border: .Some(edge)
+        pad: ui.Insets.xy(10.0, 5.0)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, ui.TextAlign.Center)
+    })
+    let chip_on_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(150u8, 42u8, 63u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(170u8, 50u8, 73u8, 1.0))
+        color: .Some(ui.Color.srgb(255u8, 246u8, 242u8, 1.0))
+        radius: 16.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14))
+        pad: ui.Insets.xy(10.0, 5.0)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    let tool_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(21u8, 27u8, 41u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(29u8, 37u8, 55u8, 1.0))
+        color: .Some(ui.Color.srgb(208u8, 218u8, 234u8, 1.0))
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(edge)
+        pad: ui.Insets.xy(4.0, 5.0)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, ui.TextAlign.Center)
+    })
+    let tool_on_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(150u8, 42u8, 63u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(170u8, 50u8, 73u8, 1.0))
+        color: .Some(ui.Color.srgb(255u8, 246u8, 242u8, 1.0))
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14))
+        pad: ui.Insets.xy(4.0, 5.0)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    let primary_btn_st = v.style(ui.Style {
+        bg: .Some(blood)
+        hover_bg: .Some(ui.Color.srgb(196u8, 56u8, 82u8, 1.0))
+        pressed_bg: .Some(ui.Color.srgb(140u8, 35u8, 56u8, 1.0))
+        color: .Some(ui.Color.srgb(255u8, 247u8, 243u8, 1.0))
+        radius: 12.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.12))
+        pad: ui.Insets.xy(14.0, 9.0)
+        font: ui.Font.aligned(13.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    let secondary_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(25u8, 32u8, 48u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(32u8, 41u8, 61u8, 1.0))
+        color: .Some(ink)
+        radius: 12.0
+        border_w: 1.0
+        border: .Some(edge)
+        pad: ui.Insets.xy(12.0, 8.0)
+        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, ui.TextAlign.Center)
+    })
+    let ghost_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(25u8, 32u8, 48u8, 1.0))
+        color: .Some(ui.Color.srgb(208u8, 218u8, 234u8, 1.0))
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(edge)
+        pad: ui.Insets.xy(10.0, 5.0)
+        font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, ui.TextAlign.Center)
+    })
+    let danger_btn_st = v.style(ui.Style {
+        bg: .None
+        color: .Some(ui.Color.srgb(255u8, 168u8, 178u8, 1.0))
+        radius: 12.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(178u8, 47u8, 72u8, 0.65))
+        pad: ui.Insets.xy(12.0, 8.0)
+        font: ui.Font.aligned(12.5, ui.FACE_MEDIUM, ui.TextAlign.Center)
+    })
+    let nav_st = v.style(ui.Style {
+        bg: .None
+        color: .Some(muted)
+        radius: 12.0
+        pad: ui.Insets.xy(8.0, 6.0)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, ui.TextAlign.Center)
+    })
+    let nav_on_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(58u8, 24u8, 35u8, 1.0))
+        color: .Some(ui.Color.srgb(255u8, 240u8, 240u8, 1.0))
+        radius: 12.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(178u8, 47u8, 72u8, 0.55))
+        pad: ui.Insets.xy(8.0, 6.0)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    let brand_mark_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: ui.Color.srgb(192u8, 60u8, 88u8, 1.0), to: ui.Color.srgb(120u8, 29u8, 51u8, 1.0), vertical: true })
+        color: .Some(ui.Color.srgb(255u8, 246u8, 241u8, 1.0))
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.16))
+    })
+    let brand_letter_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(255u8, 246u8, 241u8, 1.0)) })
+    let hero_mark_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: ui.Color.srgb(206u8, 70u8, 98u8, 1.0), to: ui.Color.srgb(118u8, 26u8, 48u8, 1.0), vertical: true })
+        color: .Some(ui.Color.srgb(255u8, 246u8, 241u8, 1.0))
+        radius: 18.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.18))
+        shadow_blur: 20.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.35
+    })
+    let hero_letter_st = v.style(ui.Style { font: ui.Font.sized(34.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(255u8, 246u8, 241u8, 1.0)) })
+    let hero_title_st = v.style(ui.Style { font: ui.Font.aligned(25.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center), color: .Some(ink) })
+    let center_sub_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, ui.TextAlign.Center), color: .Some(muted) })
+    let error_box_st = v.style(ui.Style {
+        pad: ui.Insets.all(10.0)
+        radius: 10.0
+        bg: .Some(error_bg)
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(178u8, 47u8, 72u8, 0.8))
+    })
+    let err_txt_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(ui.Color.srgb(255u8, 205u8, 208u8, 1.0)) })
+    let note_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(130u8, 143u8, 168u8, 1.0)) })
+    let reader_line_st = v.style(ui.Style { font: ui.Font.sized(rp_fs, ui.FACE_REGULAR), color: .Some(rp_fg) })
+    let reader_meta_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(r_muted) })
+    let reader_hl_st = v.style(ui.Style { font: ui.Font.sized(rp_fs, ui.FACE_REGULAR), color: .Some(rp_hl_fg), bg: .Some(rp_hl_bg) })
+    let reader_sel_st = v.style(ui.Style { font: ui.Font.sized(rp_fs, ui.FACE_REGULAR), color: .Some(rp_sel_fg), bg: .Some(rp_sel_bg) })
+    let reader_sel_hl_st = v.style(ui.Style { font: ui.Font.sized(rp_fs, ui.FACE_REGULAR), color: .Some(rp_hl_fg), bg: .Some(rp_sel_hl_bg) })
+    let hl_title_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(r_accent) })
+    let hl_quote_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(r_ink) })
+    let hl_note_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(r_muted) })
+    let reader_page_st = v.style(ui.Style {
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+        radius: 0.0
+        bg: .None
+        border_w: 0.0
+    })
+    let r_title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD), color: .Some(r_ink) })
+    let r_sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(r_muted) })
+    let r_meta_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(r_muted) })
+    let r_note_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(r_muted) })
+    let r_panel_st = v.style(ui.Style {
+        pad: ui.Insets.all(10.0)
+        radius: 16.0
+        bg: .Some(r_panel_bg)
+        border_w: 1.0
+        border: .Some(r_panel_edge)
+        shadow_blur: 18.0
+        shadow_dy: 8.0
         shadow_alpha: 0.20
     })
-    let reader_page_st = v.style(ui.Style {
-        pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 6.0 }
+    let r_field_st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 10.0)
         radius: 12.0
-        bg: .Some(rp_bg)
+        bg: .Some(r_field_bg)
         border_w: 1.0
-        border: .Some(if rp.theme == 0u64 { ui.Color.srgb(255u8, 255u8, 255u8, 0.08) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.12) })
+        border: .Some(r_panel_edge)
+        color: .Some(r_ink)
+        focus_for: v.scope_id().child("rfield")
+    })
+    let r_btn_st = v.style(ui.Style {
+        bg: .Some(r_btn_bg)
+        color: .Some(r_ink)
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(r_btn_edge)
+        pad: ui.Insets.xy(10.0, 5.0)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, ui.TextAlign.Center)
+    })
+    let r_btn_on_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(150u8, 42u8, 63u8, 1.0))
+        color: .Some(ui.Color.srgb(255u8, 246u8, 242u8, 1.0))
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14))
+        pad: ui.Insets.xy(10.0, 5.0)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    let r_tool_st = v.style(ui.Style {
+        bg: .Some(r_btn_bg)
+        color: .Some(r_ink)
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(r_btn_edge)
+        pad: ui.Insets.xy(4.0, 5.0)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, ui.TextAlign.Center)
+    })
+    let r_tool_on_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(150u8, 42u8, 63u8, 1.0))
+        color: .Some(ui.Color.srgb(255u8, 246u8, 242u8, 1.0))
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14))
+        pad: ui.Insets.xy(4.0, 5.0)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    let r_list_btn_st = v.style(ui.Style {
+        bg: .Some(r_field_bg)
+        color: .Some(r_ink)
+        radius: 9.0
+        border_w: 1.0
+        border: .Some(r_panel_edge)
+        pad: ui.Insets.xy(8.0, 5.0)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, ui.TextAlign.Center)
+    })
+    let r_danger_st = v.style(ui.Style {
+        bg: .None
+        color: .Some(if rt == 0u64 { ui.Color.srgb(255u8, 168u8, 178u8, 1.0) } else { ui.Color.srgb(164u8, 42u8, 64u8, 1.0) })
+        radius: 9.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(178u8, 47u8, 72u8, 0.60))
+        pad: ui.Insets.xy(8.0, 5.0)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, ui.TextAlign.Center)
+    })
+    let r_disp_btn_st = v.style(ui.Style {
+        bg: .Some(r_field_bg)
+        hover_bg: .Some(r_btn_bg)
+        color: .Some(r_ink)
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(r_panel_edge)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    let r_disp_on_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(150u8, 42u8, 63u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(170u8, 50u8, 73u8, 1.0))
+        color: .Some(ui.Color.srgb(255u8, 246u8, 242u8, 1.0))
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14))
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    let r_disp_val_st = v.style(ui.Style {
+        color: .Some(r_ink)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(12.0, ui.FACE_REGULAR, ui.TextAlign.Center)
     })
     let disp_btn_st = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(26u8, 34u8, 50u8, 1.0))
@@ -3067,701 +3713,993 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
         text_align: .Some(ui.TextAlign.Center)
         font: ui.Font.aligned(12.0, ui.FACE_REGULAR, ui.TextAlign.Center)
     })
-    let brand_mark_st = v.style(ui.Style {
-        gradient: .Some(ui.Gradient { from: ui.Color.srgb(192u8, 60u8, 88u8, 1.0), to: ui.Color.srgb(120u8, 29u8, 51u8, 1.0), vertical: true })
-        color: .Some(ui.Color.srgb(255u8, 246u8, 241u8, 1.0))
-        radius: 10.0
-        border_w: 1.0
-        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.16))
-    })
-    let brand_letter_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(255u8, 246u8, 241u8, 1.0)) })
-    let badge_text = status_badge(s)
-    let pill_bg = if badge_text == "Offline" || badge_text == "Error" {
-        ui.Color.srgb(70u8, 24u8, 32u8, 1.0)
-    } else if badge_text == "Paired" || badge_text == "Reading" {
-        ui.Color.srgb(26u8, 66u8, 58u8, 1.0)
-    } else if badge_text == "Syncing" || badge_text == "Pairing" || badge_text == "Opening" {
-        ui.Color.srgb(62u8, 48u8, 22u8, 1.0)
+    let badge = status_badge(s)
+    let dot_color = if badge == "Offline" || badge == "Error" {
+        ui.Color.srgb(238u8, 106u8, 122u8, 1.0)
+    } else if badge == "Synced" || badge == "Reading" {
+        ok_green
+    } else if badge == "Syncing" || badge == "Pairing" || badge == "Opening" {
+        gold
     } else {
-        ui.Color.srgb(40u8, 47u8, 62u8, 1.0)
+        ui.Color.srgb(154u8, 167u8, 190u8, 1.0)
     }
-    let pill_fg = if badge_text == "Offline" || badge_text == "Error" {
-        ui.Color.srgb(255u8, 178u8, 184u8, 1.0)
-    } else if badge_text == "Paired" || badge_text == "Reading" {
-        ui.Color.srgb(186u8, 240u8, 214u8, 1.0)
-    } else if badge_text == "Syncing" || badge_text == "Pairing" || badge_text == "Opening" {
-        ui.Color.srgb(244u8, 218u8, 160u8, 1.0)
-    } else {
-        ui.Color.srgb(208u8, 218u8, 234u8, 1.0)
-    }
-    let pill_st = v.style(ui.Style {
-        corners: .Capsule
-        bg: .Some(pill_bg)
-        border_w: 1.0
-        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
-        pad: ui.Insets.xy(10.0, 5.0)
-    })
-    let pill_txt = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(pill_fg) })
-    let wine_btn_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(178u8, 47u8, 72u8, 1.0))
-        color: .Some(ui.Color.srgb(255u8, 247u8, 243u8, 1.0))
-        radius: 10.0
-        border_w: 1.0
-        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.12))
-        font: ui.Font.aligned(13.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
-    })
-    let next_btn_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(150u8, 42u8, 63u8, 1.0))
-        color: .Some(ui.Color.srgb(255u8, 244u8, 240u8, 1.0))
-        radius: 10.0
-        border_w: 1.0
-        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
-        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
-    })
-    let ghost_btn_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(23u8, 30u8, 45u8, 1.0))
-        color: .Some(ui.Color.srgb(208u8, 218u8, 234u8, 1.0))
-        radius: 9.0
-        border_w: 1.0
-        border: .Some(edge)
-        font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, ui.TextAlign.Center)
-    })
-    let err_box_st = v.style(ui.Style {
-        pad: ui.Insets.all(10.0)
-        radius: 10.0
-        bg: .Some(error_bg)
-        border_w: 1.0
-        border: .Some(ui.Color.srgb(178u8, 47u8, 72u8, 0.8))
-    })
-    let err_txt_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(ui.Color.srgb(255u8, 205u8, 208u8, 1.0)) })
-    let note_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(130u8, 143u8, 168u8, 1.0)) })
-    let reader_line_st = v.style(ui.Style { font: ui.Font.sized(rp_fs, ui.FACE_REGULAR), color: .Some(rp_fg) })
-    let reader_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(muted) })
-    let reader_hl_st = v.style(ui.Style { font: ui.Font.sized(rp_fs, ui.FACE_REGULAR), color: .Some(rp_hl_fg), bg: .Some(rp_hl_bg) })
-    let reader_sel_st = v.style(ui.Style { font: ui.Font.sized(rp_fs, ui.FACE_REGULAR), color: .Some(rp_sel_fg), bg: .Some(rp_sel_bg) })
-    let reader_sel_hl_st = v.style(ui.Style { font: ui.Font.sized(rp_fs, ui.FACE_REGULAR), color: .Some(rp_hl_fg), bg: .Some(rp_sel_hl_bg) })
-    let hl_title_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(255u8, 228u8, 132u8, 1.0)) })
-    let hl_quote_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(ink) })
-    let hl_note_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(muted) })
+    let dot_st = v.style(ui.Style { corners: .Capsule, bg: .Some(dot_color) })
+    let badge_text_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(dot_color) })
 
-
-    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root_st }) { mut v =>
-        if s.screen != Screen.Reader {
-        v.row("header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            v.col("brand-mark", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, style: brand_mark_st, align: .Center, justify: .Center }, |mut v| {
-                v.text("brand-letter", "R", brand_letter_st)
-            })
-            v.col("brand", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
-                v.text("title", "Redspine Reader", title_st)
-                v.text("tagline", "Your personal library", subtitle_st)
-            }
-            v.col("status", ui.Box { w: .Hug, h: .Hug, style: pill_st, align: .Center, justify: .Center }) { mut v =>
-                v.text("status_text", badge_text, pill_txt)
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: root_st }) { mut v =>
+        if s.screen != Screen.Reader && s.screen != Screen.Pairing {
+            let screen_title = if s.screen is Screen.Catalog { "Your library" } else if s.screen is Screen.Reading { "Reading" } else { "Settings" }
+            let screen_sub = if s.screen is Screen.Catalog { "Redspine Reader" } else if s.screen is Screen.Reading { "Pick up where you left off" } else { "Server, reading and device" }
+            v.row("header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.col("brand-mark", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, style: brand_mark_st, align: .Center, justify: .Center }, |mut v| {
+                    v.text("brand-letter", "R", brand_letter_st)
+                })
+                v.col("brand", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                    v.text("title", screen_title, top_title_st)
+                    v.text("tagline", screen_sub, top_sub_st)
+                }
+                v.row("status", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    v.col("status_dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st }, |mut _v| {})
+                    v.text("status_text", badge, badge_text_st)
+                }
             }
         }
-        }
-        if s.error.len > 0u64 {
+        if s.screen != Screen.Reader && s.screen != Screen.Pairing && s.error.len > 0u64 {
             let err_lines = wrap_text(s.error, 44u64)
-            v.col("error_box", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: err_box_st }) { mut v =>
+            v.col("error_box", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: error_box_st }) { mut v =>
                 for i in 0..err_lines.len() {
                     v.text_box("error_text_${i}", err_lines[i], .Fill, .Fixed { pt: 18.0 }, err_txt_st)
                 }
             }
         }
         if s.screen is Screen.Pairing {
-            v.scroll("pair_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
-                v.col("pair-intro", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 4.0 }, |mut v| {
-                    v.text("pair-overline", "GET STARTED", overline_st)
+            v.scroll("pair_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 18.0 } }, |mut v| {
+                v.col("pair-hero", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 6.0 } }, |mut v| {
+                    v.col("pair-mark", ui.Box { w: .Fixed { pt: 66.0 }, h: .Fixed { pt: 66.0 }, style: hero_mark_st, align: .Center, justify: .Center }, |mut v| {
+                        v.text("pair-letter", "R", hero_letter_st)
+                    })
+                    v.text_box("pair-title", "Redspine Reader", .Fill, .Fixed { pt: 34.0 }, hero_title_st)
+                    v.text_box("pair-tagline", "Your library, wherever you read", .Fill, .Fixed { pt: 18.0 }, center_sub_st)
+                })
+                v.col("pair_form", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: panel_st }, |mut v| {
+                    v.text("pair-overline", "CONNECT A SERVER", overline_st)
                     v.text("pair-heading", "Pair this device", heading_st)
-                    let intro = wrap_text("Connect to your Redspine server so your library and reading progress stay in sync.", 44u64)
+                    let intro = wrap_text("Connect to your Redspine server to sync your library, reading progress, highlights and bookmarks.", 46u64)
                     for i in 0..intro.len() {
                         v.text_box("pair-intro-${i}", intro[i], .Fill, .Fixed { pt: 17.0 }, row_meta_st)
                     }
-                    v.col("pair-steps", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
-                        v.text_box("pair-step-1", "1  Open Redspine admin → Devices", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
-                        v.text_box("pair-step-2", "2  Create a single-use pairing code", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
-                        v.text_box("pair-step-3", "3  Enter the server URL and code below", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
-                    })
-                })
-                v.col("pair_form", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: panel_st }, |mut v| {
+                    v.spacer("pair-gap1", .Fill, .Fixed { pt: 2.0 })
                     v.text("server_label", "Server URL", label_st)
-                    v.field("server_url", "http://127.0.0.1:8080", s.server_url, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 44.0 }, style: field_st }, |move q| Msg.ServerUrlChanged(move q))
+                    v.field("server_url", "https://library.example.com", s.server_url, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 44.0 }, style: field_st }, |move q| Msg.ServerUrlChanged(move q))
                     v.text("code_label", "Pairing code", label_st)
                     v.field("pair_code", "8-character code", s.pair_code, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 44.0 }, style: field_st }, |move q| Msg.PairCodeChanged(move q))
                     v.text("device_label", "Device name", label_st)
                     v.field("device_name", "Android Reader", s.device_name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 44.0 }, style: field_st }, |move q| Msg.DeviceNameChanged(move q))
-                    v.spacer("gap", .Fill, .Fixed { pt: 4.0 })
+                    v.spacer("pair-gap2", .Fill, .Fixed { pt: 2.0 })
                     let pair_label = if s.loading { "Pairing…" } else { "Pair device" }
-                    v.button_box("pair", pair_label, .Fill, .Fixed { pt: 44.0 }, wine_btn_st, Msg.Pair)
+                    v.button_box("pair", pair_label, .Fill, .Fixed { pt: 46.0 }, primary_btn_st, Msg.Pair)
                 })
-                let note_lines = wrap_text("Codes expire quickly and work once. Use the same server URL shown in the Redspine admin → Devices panel. HTTPS is recommended outside your home network.", 48u64)
-                v.col("notes", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-                    for i in 0..note_lines.len() {
-                        v.text_box("note_${i}", note_lines[i], .Fill, .Fixed { pt: 16.0 }, note_st)
+                if s.error.len > 0u64 {
+                    let err_lines = wrap_text(s.error, 44u64)
+                    v.col("pair_error_box", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: error_box_st }) { mut v =>
+                        for i in 0..err_lines.len() {
+                            v.text_box("pair_error_text_${i}", err_lines[i], .Fill, .Fixed { pt: 18.0 }, err_txt_st)
+                        }
+                    }
+                }
+                v.col("pair_help", ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: inner_st }, |mut v| {
+                    v.text("pair-help-title", "How pairing works", row_title_st)
+                    let steps = wrap_text("1  Open Redspine admin, then Devices.\n2  Create a single-use pairing code.\n3  Enter the server URL and code here.", 44u64)
+                    for i in 0..steps.len() {
+                        v.text_box("pair-step-${i}", steps[i], .Fill, .Fixed { pt: 17.0 }, row_meta_st)
                     }
                 })
+                v.text_box("pair_version", "Redspine Reader ${APP_VERSION} · Blood Android", .Fill, .Fixed { pt: 16.0 }, note_st)
             })
         } else if s.screen is Screen.Catalog {
-            v.field("search", "Search title or author", s.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 44.0 }, style: field_st }, |move q| Msg.QueryChanged(move q))
+            v.field("search", "Search title, author, or series", s.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 42.0 }, style: field_st }, |move q| Msg.QueryChanged(move q))
             let fcount = active_filter_count(s)
-            v.row("catalog_filter_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                let filter_label = if s.filter_panel_open { "Hide filters".clone() } else if fcount > 0u64 {
+            v.row("catalog_filter_bar", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }, |mut v| {
+                let filter_label = if s.filter_panel_open { "Filters (close)" } else if fcount > 0u64 {
                     let l = "Filters ("
                     l.push_u64(fcount)
                     l.push(")")
                     l
-                } else { "Filters & shelves".clone() }
-                ui.kit.button(mut v, "filters_toggle", filter_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.ToggleFilters)
-                let files_label = if s.filter_has_file { "Files only: On" } else { "Files only" }
-                ui.kit.button(mut v, "files_only_toggle", files_label, ui.kit.ButtonStyle { kind: if s.filter_has_file { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.ToggleHasFile)
-                if fcount > 0u64 {
-                    ui.kit.button(mut v, "filters_clear", "Clear", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.ClearFilters)
-                }
+                } else { "Filters".clone() }
+                android_facet_chip(mut v, "filters_toggle", filter_label, fcount > 0u64 || s.filter_panel_open, chip_st, chip_on_st, Msg.ToggleFilters)
+                let files_label = if s.filter_has_file { "Files only" } else { "All books" }
+                android_facet_chip(mut v, "files_only_toggle", files_label, s.filter_has_file, chip_st, chip_on_st, Msg.ToggleHasFile)
+                let sort_lbl = "Sort: ${sort_label(s)}"
+                android_facet_chip(mut v, "sort_toggle", sort_lbl, false, chip_st, chip_st, Msg.CycleSort)
             })
             if s.filter_panel_open {
-                v.col("filters_panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 6.0 }, |mut v| {
-                    v.text("filters_heading", "Filters & automatic classification", row_title_st)
-                    if s.libraries.len() > 0u64 {
-                        v.text("filters_libraries_label", "Libraries", label_st)
-                        for i in 0..s.libraries.len() {
-                            let lib = s.libraries[i].clone()
-                            let active = s.filter_library_id == lib.id
-                            let lbl = lib.name.clone()
-                            lbl.push(" (")
-                            lbl.push_u64(lib.work_ids.len())
-                            lbl.push(")")
-                            ui.kit.button(mut v, "filter_library_${i}", lbl, ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterLibrary(lib.id.clone()))
+                v.col("filters_panel", ui.Box { w: .Fill, h: .Fixed { pt: 292.0 }, style: panel_st, gap: 6.0, pad: ui.Insets.all(10.0) }, |mut v| {
+                    v.row("filters_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        v.text("filters_heading", "Filter library", row_title_st)
+                        v.spacer("filters-head-sp", .Fill, .Hug)
+                        if fcount > 0u64 {
+                            v.button_box("filters_clear", "Clear all", .Hug, .Fixed { pt: 28.0 }, ghost_btn_st, Msg.ClearFilters)
                         }
-                    }
-                    if s.collections.len() > 0u64 {
-                        v.text("filters_collections_label", "Shelves", label_st)
-                        for i in 0..s.collections.len() {
-                            let col = s.collections[i].clone()
-                            let active = s.filter_collection_id == col.id
-                            let lbl = col.name.clone()
-                            lbl.push(" (")
-                            lbl.push_u64(col.work_ids.len())
-                            lbl.push(")")
-                            ui.kit.button(mut v, "filter_collection_${i}", lbl, ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterCollection(col.id.clone()))
+                    })
+                    v.scroll("filters_scroll", ui.Box { w: .Fill, h: .Fill, gap: 7.0 }, |mut v| {
+                        if s.libraries.len() > 0u64 {
+                            v.text("filters_libraries_label", "Libraries", label_st)
+                            let i = 0u64
+                            let n = s.libraries.len()
+                            while i < n {
+                                v.row("filter_lib_row_${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                                    let lib = s.libraries[i].clone()
+                                    let lbl = lib.name.clone()
+                                    lbl.push(" (")
+                                    lbl.push_u64(lib.work_ids.len())
+                                    lbl.push(")")
+                                    android_facet_chip(mut v, "filter_library_${i}", lbl, s.filter_library_id == lib.id, chip_st, chip_on_st, Msg.FilterLibrary(lib.id.clone()))
+                                    if i + 1u64 < n {
+                                        let lib2 = s.libraries[i + 1u64].clone()
+                                        let lbl2 = lib2.name.clone()
+                                        lbl2.push(" (")
+                                        lbl2.push_u64(lib2.work_ids.len())
+                                        lbl2.push(")")
+                                        android_facet_chip(mut v, "filter_library_${i + 1u64}", lbl2, s.filter_library_id == lib2.id, chip_st, chip_on_st, Msg.FilterLibrary(lib2.id.clone()))
+                                    } else {
+                                        v.spacer("filter_lib_pad_${i}", .Fill, .Hug)
+                                    }
+                                })
+                                i += 2u64
+                            }
                         }
-                    }
-                    if s.genre_facets.len() > 0u64 {
-                        v.text("filters_genres_label", "Genres", label_st)
-                        let gn = if s.genre_facets.len() > 8u64 { 8u64 } else { s.genre_facets.len() }
-                        for i in 0..gn {
-                            let g = s.genre_facets[i].clone()
-                            let active = s.filter_genre == g.name
-                            let lbl = g.name.clone()
-                            lbl.push(" (")
-                            lbl.push_u64(g.count)
-                            lbl.push(")")
-                            ui.kit.button(mut v, "filter_genre_${i}", lbl, ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterGenre(g.name.clone()))
+                        if s.collections.len() > 0u64 {
+                            v.text("filters_collections_label", "Shelves", label_st)
+                            let i = 0u64
+                            let n = s.collections.len()
+                            while i < n {
+                                v.row("filter_shelf_row_${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                                    let col = s.collections[i].clone()
+                                    let lbl = col.name.clone()
+                                    lbl.push(" (")
+                                    lbl.push_u64(col.work_ids.len())
+                                    lbl.push(")")
+                                    android_facet_chip(mut v, "filter_collection_${i}", lbl, s.filter_collection_id == col.id, chip_st, chip_on_st, Msg.FilterCollection(col.id.clone()))
+                                    if i + 1u64 < n {
+                                        let col2 = s.collections[i + 1u64].clone()
+                                        let lbl2 = col2.name.clone()
+                                        lbl2.push(" (")
+                                        lbl2.push_u64(col2.work_ids.len())
+                                        lbl2.push(")")
+                                        android_facet_chip(mut v, "filter_collection_${i + 1u64}", lbl2, s.filter_collection_id == col2.id, chip_st, chip_on_st, Msg.FilterCollection(col2.id.clone()))
+                                    } else {
+                                        v.spacer("filter_shelf_pad_${i}", .Fill, .Hug)
+                                    }
+                                })
+                                i += 2u64
+                            }
                         }
-                    }
-                    if s.series_facets.len() > 0u64 {
-                        v.text("filters_series_label", "Series", label_st)
-                        let sn = if s.series_facets.len() > 8u64 { 8u64 } else { s.series_facets.len() }
-                        for i in 0..sn {
-                            let se = s.series_facets[i].clone()
-                            let active = s.filter_series == se.name
-                            let lbl = se.name.clone()
-                            lbl.push(" (")
-                            lbl.push_u64(se.count)
-                            lbl.push(")")
-                            ui.kit.button(mut v, "filter_series_${i}", lbl, ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterSeries(se.name.clone()))
+                        if s.genre_facets.len() > 0u64 {
+                            v.text("filters_genres_label", "Genres", label_st)
+                            let limit = if s.genre_facets.len() > 8u64 { 8u64 } else { s.genre_facets.len() }
+                            let i = 0u64
+                            while i < limit {
+                                v.row("filter_genre_row_${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                                    let g = s.genre_facets[i].clone()
+                                    let lbl = g.name.clone()
+                                    lbl.push(" (")
+                                    lbl.push_u64(g.count)
+                                    lbl.push(")")
+                                    android_facet_chip(mut v, "filter_genre_${i}", lbl, s.filter_genre == g.name, chip_st, chip_on_st, Msg.FilterGenre(g.name.clone()))
+                                    if i + 1u64 < limit {
+                                        let g2 = s.genre_facets[i + 1u64].clone()
+                                        let lbl2 = g2.name.clone()
+                                        lbl2.push(" (")
+                                        lbl2.push_u64(g2.count)
+                                        lbl2.push(")")
+                                        android_facet_chip(mut v, "filter_genre_${i + 1u64}", lbl2, s.filter_genre == g2.name, chip_st, chip_on_st, Msg.FilterGenre(g2.name.clone()))
+                                    } else {
+                                        v.spacer("filter_genre_pad_${i}", .Fill, .Hug)
+                                    }
+                                })
+                                i += 2u64
+                            }
                         }
-                    }
-                    if s.author_facets.len() > 0u64 {
-                        v.text("filters_authors_label", "Authors", label_st)
-                        let an = if s.author_facets.len() > 8u64 { 8u64 } else { s.author_facets.len() }
-                        for i in 0..an {
-                            let au = s.author_facets[i].clone()
-                            let active = s.filter_author == au.name
-                            let lbl = au.name.clone()
-                            lbl.push(" (")
-                            lbl.push_u64(au.count)
-                            lbl.push(")")
-                            ui.kit.button(mut v, "filter_author_${i}", lbl, ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterAuthor(au.name.clone()))
+                        if s.series_facets.len() > 0u64 {
+                            v.text("filters_series_label", "Series", label_st)
+                            let limit = if s.series_facets.len() > 8u64 { 8u64 } else { s.series_facets.len() }
+                            let i = 0u64
+                            while i < limit {
+                                v.row("filter_series_row_${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                                    let se = s.series_facets[i].clone()
+                                    let lbl = se.name.clone()
+                                    lbl.push(" (")
+                                    lbl.push_u64(se.count)
+                                    lbl.push(")")
+                                    android_facet_chip(mut v, "filter_series_${i}", lbl, s.filter_series == se.name, chip_st, chip_on_st, Msg.FilterSeries(se.name.clone()))
+                                    if i + 1u64 < limit {
+                                        let se2 = s.series_facets[i + 1u64].clone()
+                                        let lbl2 = se2.name.clone()
+                                        lbl2.push(" (")
+                                        lbl2.push_u64(se2.count)
+                                        lbl2.push(")")
+                                        android_facet_chip(mut v, "filter_series_${i + 1u64}", lbl2, s.filter_series == se2.name, chip_st, chip_on_st, Msg.FilterSeries(se2.name.clone()))
+                                    } else {
+                                        v.spacer("filter_series_pad_${i}", .Fill, .Hug)
+                                    }
+                                })
+                                i += 2u64
+                            }
                         }
-                    }
-                    v.text("filters_rating_label", "Minimum rating", label_st)
-                    v.row("filters_rating_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                        ui.kit.button(mut v, "filter_rating_any", "Any", ui.kit.ButtonStyle { kind: if s.filter_min_rating == 0u64 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterMinRating(0u64))
-                        ui.kit.button(mut v, "filter_rating_40", "4.0+", ui.kit.ButtonStyle { kind: if s.filter_min_rating == 40u64 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterMinRating(40u64))
-                        ui.kit.button(mut v, "filter_rating_45", "4.5+", ui.kit.ButtonStyle { kind: if s.filter_min_rating == 45u64 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterMinRating(45u64))
+                        if s.author_facets.len() > 0u64 {
+                            v.text("filters_authors_label", "Authors", label_st)
+                            let limit = if s.author_facets.len() > 8u64 { 8u64 } else { s.author_facets.len() }
+                            let i = 0u64
+                            while i < limit {
+                                v.row("filter_author_row_${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                                    let au = s.author_facets[i].clone()
+                                    let lbl = au.name.clone()
+                                    lbl.push(" (")
+                                    lbl.push_u64(au.count)
+                                    lbl.push(")")
+                                    android_facet_chip(mut v, "filter_author_${i}", lbl, s.filter_author == au.name, chip_st, chip_on_st, Msg.FilterAuthor(au.name.clone()))
+                                    if i + 1u64 < limit {
+                                        let au2 = s.author_facets[i + 1u64].clone()
+                                        let lbl2 = au2.name.clone()
+                                        lbl2.push(" (")
+                                        lbl2.push_u64(au2.count)
+                                        lbl2.push(")")
+                                        android_facet_chip(mut v, "filter_author_${i + 1u64}", lbl2, s.filter_author == au2.name, chip_st, chip_on_st, Msg.FilterAuthor(au2.name.clone()))
+                                    } else {
+                                        v.spacer("filter_author_pad_${i}", .Fill, .Hug)
+                                    }
+                                })
+                                i += 2u64
+                            }
+                        }
+                        v.text("filters_rating_label", "Minimum rating", label_st)
+                        v.row("filters_rating_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                            android_facet_chip(mut v, "filter_rating_any", "Any", s.filter_min_rating == 0u64, chip_st, chip_on_st, Msg.FilterMinRating(0u64))
+                            android_facet_chip(mut v, "filter_rating_40", "4.0+", s.filter_min_rating == 40u64, chip_st, chip_on_st, Msg.FilterMinRating(40u64))
+                            android_facet_chip(mut v, "filter_rating_45", "4.5+", s.filter_min_rating == 45u64, chip_st, chip_on_st, Msg.FilterMinRating(45u64))
+                        })
                     })
                 })
             }
             let total = s.books.len()
-            let matched: Vec<u64> = Vec.with_capacity<u64>(total)
-            for i in 0..total {
-                if book_visible(s, s.books[i]) {
-                    matched.push(i)
-                }
-            }
+            let matched = catalog_order(s)
             let shown = matched.len()
             let count_label = if s.query.len > 0u64 || fcount > 0u64 {
                 "${shown} of ${total} matches"
-            } else {
-                "${total} books"
-            }
-            v.row("catalog-head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            } else { "${total} books" }
+            v.row("catalog-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                 v.col("catalog-title-col", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
-                    v.text("library-heading", "Your library", section_st)
-                    v.text_box("count", count_label, .Fill, .Fixed { pt: 17.0 }, subtitle_st)
+                    v.text("library-heading", count_label, section_st)
+                    let sub = if s.query.len > 0u64 { "Search results" } else { "Sorted by ${sort_label(s)}" }
+                    v.text_box("count", sub, .Fill, .Fixed { pt: 16.0 }, note_st)
                 })
                 let refresh_label = if s.loading { "Refreshing…" } else { "Refresh" }
-                ui.kit.button(mut v, "refresh", refresh_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: false }, .Dark, Msg.Refresh)
-            })
-            v.row("catalog-sync-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                v.text_box("sync_line", android_sync_small(s), .Fill, .Fixed { pt: 16.0 }, note_st)
-                if s.paired {
-                    v.button_box("forget", "Unpair", .Fixed { pt: 88.0 }, .Fixed { pt: 34.0 }, ghost_btn_st, Msg.Forget)
-                }
+                v.button_box("refresh", refresh_label, .Hug, .Fixed { pt: 32.0 }, chip_st, Msg.Refresh)
             })
             if total == 0u64 {
-                let empty_label = if s.loading { "Loading catalog…" } else { "No books yet" }
+                let empty_label = if s.loading { "Loading library…" } else { "No books yet" }
                 let empty_sub = if s.loading { "Fetching your library from the server." } else { "Add books in Redspine admin, then tap Refresh." }
-                v.col("empty-card", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 6.0, align: .Center }, |mut v| {
+                v.col("empty-card", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 5.0, align: .Center }, |mut v| {
                     v.text("empty", empty_label, section_st)
                     v.text_box("empty_sub", empty_sub, .Fill, .Fixed { pt: 18.0 }, row_meta_st)
                 })
             } else if shown == 0u64 {
                 v.col("no-matches-card", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 6.0, align: .Center }, |mut v| {
                     v.text("no-matches-title", "No matches", section_st)
-                    v.text("no-matches-sub", "Try another title or author.", row_meta_st)
-                    ui.kit.button(mut v, "clear_search", "Clear search", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.QueryChanged("".clone()))
+                    v.text("no-matches-sub", "Try another title or clear your filters.", row_meta_st)
+                    v.button_box("clear_search", "Clear search", .Fill, .Fixed { pt: 36.0 }, secondary_btn_st, Msg.QueryChanged("".clone()))
                 })
             } else {
-                v.scroll("books", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }, |mut v| {
+                v.scroll("books", ui.Box { w: .Fill, h: .Fill, gap: 13.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 6.0 } }, |mut v| {
                     let idx = 0u64
                     while idx < shown {
                         let i1 = matched[idx]
                         let b1 = s.books[i1]
-                        let row_key = "book-row-${idx}"
-                        v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start }, |mut v| {
-                            android_book_card(mut v, i1, b1, card, edge, row_title_st, row_meta_st, cover_letter_st, cover_title_st, cover_author_st, book_cover_image(s, b1.id.clone()))
+                        v.row("book-row-${idx}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start }, |mut v| {
+                            android_book_card(mut v, i1, b1, book_title_st, book_meta_st, book_badge_st, cover_title_st, cover_author_st, book_cover_image(s, b1.id.clone()))
                             if idx + 1u64 < shown {
                                 let i2 = matched[idx + 1u64]
                                 let b2 = s.books[i2]
-                                android_book_card(mut v, i2, b2, card, edge, row_title_st, row_meta_st, cover_letter_st, cover_title_st, cover_author_st, book_cover_image(s, b2.id.clone()))
+                                android_book_card(mut v, i2, b2, book_title_st, book_meta_st, book_badge_st, cover_title_st, cover_author_st, book_cover_image(s, b2.id.clone()))
                             } else {
-                                v.spacer("book-pad", .Fill, .Fixed { pt: 1.0 })
+                                v.spacer("book-pad-1-${idx}", .Fill, .Fixed { pt: 1.0 })
+                            }
+                            if idx + 2u64 < shown {
+                                let i3 = matched[idx + 2u64]
+                                let b3 = s.books[i3]
+                                android_book_card(mut v, i3, b3, book_title_st, book_meta_st, book_badge_st, cover_title_st, cover_author_st, book_cover_image(s, b3.id.clone()))
+                            } else {
+                                v.spacer("book-pad-2-${idx}", .Fill, .Fixed { pt: 1.0 })
                             }
                         })
-                        idx = idx + 2u64
+                        idx += 3u64
                     }
                 })
             }
-        } else {
-            // --- Reader screen -------------------------------------------------
-            let back_style = ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: false }
-            v.row("reader_header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.button(mut v, "back", "Library", back_style, .Dark, Msg.BackToCatalog)
-                v.col("reader_titles", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                    let heading = if s.reader_title.len > 0u64 { s.reader_title } else { APP_NAME.clone() }
-                    v.text_box("reader_title", heading, .Fill, .Fixed { pt: 21.0 }, row_title_st)
-                    if s.reader_authors.len > 0u64 {
-                        v.text_box("reader_authors", s.reader_authors, .Fill, .Fixed { pt: 16.0 }, row_meta_st)
+        } else if s.screen is Screen.Reading {
+            v.scroll("reading_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 6.0 } }, |mut v| {
+                if s.overview_loading && !s.overview_loaded {
+                    v.col("reading_loading", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 5.0, align: .Center }, |mut v| {
+                        v.text("reading_loading_title", "Loading reading activity…", section_st)
+                        v.text("reading_loading_sub", "Checking your progress and bookmarks.", row_meta_st)
+                    })
+                } else if s.overview_error.len > 0u64 && !s.overview_loaded {
+                    v.col("reading_error_panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 6.0 }, |mut v| {
+                        v.text("reading_error_title", "Could not load reading activity", section_st)
+                        let msg_lines = wrap_text(one_line(s.overview_error.clone()), 44u64)
+                        for i in 0..msg_lines.len() {
+                            v.text_box("reading_error_line_${i}", msg_lines[i], .Fill, .Fixed { pt: 17.0 }, row_meta_st)
+                        }
+                        v.button_box("reading_retry", "Try again", .Fill, .Fixed { pt: 38.0 }, secondary_btn_st, Msg.GotoReading)
+                    })
+                } else {
+                    v.row("reading_stats", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start }, |mut v| {
+                        android_stat_card(mut v, "stat_reading", s.overview.counts.reading, "Reading")
+                        android_stat_card(mut v, "stat_finished", s.overview.counts.finished, "Finished")
+                        android_stat_card(mut v, "stat_unread", s.overview.counts.unread, "Unread")
+                    })
+                    if s.overview.entries.len() == 0u64 {
+                        v.col("reading_empty", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 6.0, align: .Center }, |mut v| {
+                            v.text("reading_empty_title", "No readable books yet", section_st)
+                            let empty_lines = wrap_text("Import EPUB or PDF files in Redspine admin to read them here and track your progress.", 44u64)
+                            for ei in 0..empty_lines.len() {
+                                v.text_box("reading_empty_sub_${ei}", empty_lines[ei], .Fill, .Fixed { pt: 17.0 }, row_meta_st)
+                            }
+                            v.button_box("reading_refresh", "Refresh", .Fill, .Fixed { pt: 38.0 }, primary_btn_st, Msg.Refresh)
+                        })
+                    } else {
+                        let primary = overview_primary_entry(s)
+                        match primary {
+                            .Some(hero) => {
+                                v.col("reading_hero", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 9.0 }, |mut v| {
+                                    v.row("reading_hero_row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }, |mut v| {
+                                        android_cover_thumb(mut v, "hero_cover", hero.title.clone(), entry_authors_text(hero.clone()), book_cover_image(s, hero.work_id.clone()), 82.0, 123.0, cover_title_st, cover_author_st)
+                                        v.col("reading_hero_info", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+                                            let has_progress = entry_progress_milli(hero.clone()) > 0u64 || hero.resume_seq > 0u64 || hero.annotation_count > 0u64
+                                            let over = if has_progress { "CONTINUE READING" } else { "START READING" }
+                                            v.text("reading_hero_overline", over, overline_st)
+                                            let ht = one_line(hero.title.clone())
+                                            let htl = wrap_text(ht, 24u64)
+                                            let h1 = if htl.len() > 0u64 { android_short(htl[0].clone(), 24u64) } else { android_short(hero.title.clone(), 24u64) }
+                                            v.text_box("reading_hero_title", h1, .Fill, .Fixed { pt: 21.0 }, row_title_st)
+                                            if htl.len() > 1u64 {
+                                                v.text_box("reading_hero_title2", android_short(htl[1].clone(), 24u64), .Fill, .Fixed { pt: 18.0 }, row_title_st)
+                                            }
+                                            v.text_box("reading_hero_author", android_short(entry_authors_text(hero.clone()), 34u64), .Fill, .Fixed { pt: 16.0 }, row_meta_st)
+                                            let stat = "${entry_status_text(hero.clone())} · ${entry_progress_pct(hero.clone())}%"
+                                            v.text_box("reading_hero_status", stat, .Fill, .Fixed { pt: 16.0 }, note_st)
+                                            android_progress_bar(mut v, "hero_progress", entry_progress_milli(hero.clone()))
+                                            if hero.annotation_count > 0u64 {
+                                                let notes = ""
+                                                notes.push_u64(hero.annotation_count)
+                                                notes.push(" highlights & marks")
+                                                v.text_box("reading_hero_marks", notes, .Fill, .Fixed { pt: 15.0 }, note_st)
+                                            }
+                                        })
+                                    })
+                                    let btn_label = if entry_progress_milli(hero.clone()) > 0u64 || hero.resume_seq > 0u64 { "Continue reading" } else { "Start reading" }
+                                    v.button_box("reading_primary_open", btn_label, .Fill, .Fixed { pt: 40.0 }, primary_btn_st, Msg.OpenBook(hero.work_id.clone()))
+                                })
+                                let others: u64 = if s.overview.entries.len() > 1u64 { s.overview.entries.len() - 1u64 } else { 0u64 }
+                                if others > 0u64 {
+                                    v.row("reading_list_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                        v.text("reading_list_title", "In your reader", row_title_st)
+                                        v.spacer("reading_list_sp", .Fill, .Hug)
+                                        v.button_box("reading_refresh", "Refresh", .Hug, .Fixed { pt: 28.0 }, ghost_btn_st, Msg.Refresh)
+                                    })
+                                }
+                                for ei in 0..s.overview.entries.len() {
+                                    let e = s.overview.entries[ei].clone()
+                                    if e.work_id == hero.work_id { continue }
+                                    let entry_st = v.style(ui.Style {
+                                        pad: ui.Insets.all(10.0)
+                                        radius: 14.0
+                                        bg: .Some(card)
+                                        border_w: 1.0
+                                        border: .Some(edge)
+                                    })
+                                    v.col_at("reading_entry", ei, ui.Box { w: .Fill, h: .Hug, style: entry_st, gap: 8.0 }, |mut v| {
+                                        v.on_click(Msg.OpenBook(e.work_id.clone()))
+                                        v.row("reading_entry_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                                            android_cover_thumb(mut v, "entry_cover_${ei}", e.title.clone(), entry_authors_text(e.clone()), book_cover_image(s, e.work_id.clone()), 46.0, 69.0, cover_title_st, cover_author_st)
+                                            v.col("reading_entry_info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                                                v.text_box("reading_entry_title", android_short(one_line(e.title.clone()), 30u64), .Fill, .Fixed { pt: 19.0 }, row_title_st)
+                                                v.text_box("reading_entry_author", android_short(entry_authors_text(e.clone()), 32u64), .Fill, .Fixed { pt: 16.0 }, row_meta_st)
+                                                let line = "${entry_status_text(e.clone())} · ${entry_progress_pct(e.clone())}%"
+                                                v.text_box("reading_entry_progress", line, .Fill, .Fixed { pt: 16.0 }, note_st)
+                                            })
+                                        })
+                                        android_progress_bar(mut v, "entry_progress_${ei}", entry_progress_milli(e.clone()))
+                                    })
+                                }
+                            }
+                            .None => {}
+                        }
                     }
                 }
-                if s.reader_loaded && s.reader_pages.len() > 0u64 {
-                    v.row("bookmark_header_actions", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                        let bm_label = if s.bookmark_panel_open { "Marks (close)" } else { "Marks ${s.bookmarks.len() + s.highlights.len()}" }
-                        ui.kit.button(mut v, "bookmark_toggle", bm_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: false }, .Dark, Msg.ToggleBookmarks)
-                        ui.kit.button(mut v, "bookmark_add", "Bookmark", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: false }, .Dark, Msg.AddBookmark)
+            })
+        } else if s.screen is Screen.Settings {
+            v.scroll("settings_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 6.0 } }, |mut v| {
+                v.col("settings_server_panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 10.0 }, |mut v| {
+                    v.row("settings_server_head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                        v.col("settings_mark", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, style: brand_mark_st, align: .Center, justify: .Center }, |mut v| {
+                            v.text("settings_mark_letter", "R", brand_letter_st)
+                        })
+                        v.col("settings_server_title_col", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                            v.text("settings_server_title", "Redspine server", row_title_st)
+                            v.text_box("settings_server_url", android_short(one_line(s.server_url.clone()), 34u64), .Fill, .Fixed { pt: 16.0 }, note_st)
+                        })
+                        v.row("settings_status", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
+                            v.col("settings_dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st }, |mut _v| {})
+                            v.text("settings_status_text", android_sync_small(s), badge_text_st)
+                        })
+                    })
+                    v.col("settings_version_box", ui.Box { w: .Fill, h: .Hug, style: inner_st, gap: 3.0 }, |mut v| {
+                        v.text("settings_version_overline", "SERVER VERSION", overline_st)
+                        let sv = if s.server_version.len > 0u64 {
+                            let x = "v"
+                            x.push(one_line(s.server_version.clone()))
+                            x
+                        } else { "Unknown".clone() }
+                        v.text("settings_server_version_value", sv, heading_st)
+                        let vnote = wrap_text("Compare this version with the latest Redspine release to see if your server is behind.", 48u64)
+                        for vi in 0..vnote.len() {
+                            v.text_box("settings_server_version_note_${vi}", vnote[vi], .Fill, .Fixed { pt: 16.0 }, note_st)
+                        }
+                    })
+                    v.col("settings_rows", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                        v.row("settings_row_app", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            v.text_box("settings_row_app_label", "App version", .Fill, .Fixed { pt: 17.0 }, row_meta_st)
+                            v.text("settings_row_app_value", "Redspine Reader ${APP_VERSION}", row_title_st)
+                        })
+                        v.row("settings_row_device", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            v.text_box("settings_row_device_label", "Device", .Fill, .Fixed { pt: 17.0 }, row_meta_st)
+                            v.text_box("settings_row_device_value", android_short(one_line(s.device_name.clone()), 22u64), .Fixed { pt: 150.0 }, .Fixed { pt: 17.0 }, row_title_st)
+                        })
+                        v.row("settings_row_sync", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            v.text_box("settings_row_sync_label", "Reading", .Fill, .Fixed { pt: 17.0 }, row_meta_st)
+                            let counts = ""
+                            counts.push_u64(s.overview.counts.reading)
+                            counts.push(" reading · ")
+                            counts.push_u64(s.overview.counts.finished)
+                            counts.push(" finished")
+                            v.text("settings_row_sync_value", counts, row_title_st)
+                        })
+                    })
+                    v.row("settings_server_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        let refresh_label = if s.loading { "Refreshing…" } else { "Refresh server" }
+                        v.button_box("settings_refresh", refresh_label, .Fill, .Fixed { pt: 38.0 }, secondary_btn_st, Msg.Refresh)
+                        v.button_box("settings_unpair", "Unpair device", .Fill, .Fixed { pt: 38.0 }, danger_btn_st, Msg.Forget)
+                    })
+                })
+                v.col("settings_reading_panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 8.0 }, |mut v| {
+                    v.text("settings_reading_heading", "Reading", section_st)
+                    let rhelp = wrap_text("Theme, font, margins and page flow. Saved on this device.", 48u64)
+                    for ri in 0..rhelp.len() {
+                        v.text_box("settings_reading_help_${ri}", rhelp[ri], .Fill, .Fixed { pt: 16.0 }, note_st)
+                    }
+                    v.text("settings_theme_label", "Theme", label_st)
+                    v.row("settings_theme_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                        android_facet_chip(mut v, "settings_theme_dark", "Dark", s.reader_prefs.theme == 0u64, chip_st, chip_on_st, Msg.ReaderTheme(0u64))
+                        android_facet_chip(mut v, "settings_theme_sepia", "Sepia", s.reader_prefs.theme == 1u64, chip_st, chip_on_st, Msg.ReaderTheme(1u64))
+                        android_facet_chip(mut v, "settings_theme_light", "Light", s.reader_prefs.theme == 2u64, chip_st, chip_on_st, Msg.ReaderTheme(2u64))
+                    })
+                    v.text("settings_flow_label", "Page flow", label_st)
+                    v.row("settings_flow_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                        android_facet_chip(mut v, "settings_flow_scroll", "Scroll", s.reader_prefs.continuous, chip_st, chip_on_st, Msg.ReaderMode(true))
+                        android_facet_chip(mut v, "settings_flow_pages", "Pages", !s.reader_prefs.continuous, chip_st, chip_on_st, Msg.ReaderMode(false))
+                    })
+                    let line_tenths = s.reader_prefs.line_height_milli / 100u64
+                    let para_pct = s.reader_prefs.paragraph_gap_milli / 10u64
+                    let line_lbl = "${line_tenths / 10u64}.${line_tenths % 10u64}x"
+                    v.row("settings_font_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        v.text_box("settings_font_label", "Font size", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                        v.button_box("settings_font_minus", "A-", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderFontSmaller)
+                        let fs = ""
+                        fs.push_u64(s.reader_prefs.font_size)
+                        fs.push(" pt")
+                        v.text_box("settings_font_value", fs, .Fixed { pt: 54.0 }, .Fixed { pt: 32.0 }, disp_val_st)
+                        v.button_box("settings_font_plus", "A+", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderFontLarger)
+                    })
+                    v.row("settings_line_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        v.text_box("settings_line_label", "Line spacing", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                        v.button_box("settings_line_minus", "-", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderLineTighter)
+                        v.text_box("settings_line_value", line_lbl, .Fixed { pt: 54.0 }, .Fixed { pt: 32.0 }, disp_val_st)
+                        v.button_box("settings_line_plus", "+", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderLineLooser)
+                    })
+                    v.row("settings_margin_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        v.text_box("settings_margin_label", "Margins", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                        v.button_box("settings_margin_minus", "-", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderMarginSmaller)
+                        let mg = ""
+                        mg.push_u64(s.reader_prefs.margin)
+                        mg.push(" dp")
+                        v.text_box("settings_margin_value", mg, .Fixed { pt: 54.0 }, .Fixed { pt: 32.0 }, disp_val_st)
+                        v.button_box("settings_margin_plus", "+", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderMarginLarger)
+                    })
+                    v.row("settings_para_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        v.text_box("settings_para_label", "Paragraph gap", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                        v.button_box("settings_para_minus", "-", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderParaTighter)
+                        let pg = ""
+                        pg.push_u64(para_pct)
+                        pg.push("%")
+                        v.text_box("settings_para_value", pg, .Fixed { pt: 54.0 }, .Fixed { pt: 32.0 }, disp_val_st)
+                        v.button_box("settings_para_plus", "+", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderParaLooser)
+                    })
+                    v.button_box("settings_reading_reset", "Reset reading defaults", .Fill, .Fixed { pt: 36.0 }, secondary_btn_st, Msg.ReaderDisplayReset)
+                })
+                v.col("settings_about_panel", ui.Box { w: .Fill, h: .Hug, style: inner_st, gap: 3.0 }, |mut v| {
+                    v.text("settings_about_title", "About Redspine Reader", row_title_st)
+                    v.text_box("settings_about_line", "Version ${APP_VERSION} · Blood Android · self-hosted library", .Fill, .Fixed { pt: 17.0 }, note_st)
+                })
+            })
+        } else {
+            // --- Reader screen: immersive text-first reading --------------------
+            let reader_surface_st = v.style(ui.Style {
+                pad: ui.Insets { left: rp.margin.to_f32(), top: 0.0, right: rp.margin.to_f32(), bottom: 8.0 }
+                bg: .Some(rp_bg)
+            })
+            v.col("reader_surface", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: reader_surface_st }, |mut v| {
+            let show_chrome = s.reader_chrome_open || s.reader_loading || !s.reader_loaded
+            if show_chrome {
+                v.row("reader_header", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.button_box("back", "Library", .Hug, .Fixed { pt: 32.0 }, r_btn_st, Msg.BackToCatalog)
+                    v.col("reader_titles", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                        let heading = if s.reader_title.len > 0u64 { android_short(one_line(s.reader_title.clone()), 24u64) } else { APP_NAME.clone() }
+                        v.text_box("reader_title", heading, .Fill, .Fixed { pt: 19.0 }, r_title_st)
+                        if s.reader_authors.len > 0u64 {
+                            v.text_box("reader_authors", android_short(one_line(s.reader_authors.clone()), 28u64), .Fill, .Fixed { pt: 15.0 }, r_sub_st)
+                        }
+                    }
+                    if s.reader_kind != "pdf" && s.reader_loaded && s.reader_pages.len() > 0u64 {
+                        let marks_label = "Marks ${s.bookmarks.len() + s.highlights.len()}"
+                        v.button_box("bookmark_toggle", marks_label, .Hug, .Fixed { pt: 32.0 }, if s.bookmark_panel_open { r_btn_on_st } else { r_btn_st }, Msg.ToggleBookmarks)
+                    }
+                    if s.reader_kind != "pdf" {
+                        let disp_label = if s.reader_display_open { "Aa (close)" } else { "Aa" }
+                        v.button_box("reader_display_toggle", disp_label, .Hug, .Fixed { pt: 32.0 }, if s.reader_display_open { r_btn_on_st } else { r_btn_st }, Msg.ReaderDisplayToggle)
                     }
                 }
             }
-            if s.sync_error.len > 0u64 || s.outbox.len() > 0u64 {
-                v.text_box("reader_sync", android_sync_small(s), .Fill, .Fixed { pt: 16.0 }, note_st)
+            if s.error.len > 0u64 && !s.reader_loaded {
+                let err_lines = wrap_text(one_line(s.error.clone()), 44u64)
+                v.col("reader_error_box", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: error_box_st }) { mut v =>
+                    for i in 0..err_lines.len() {
+                        v.text_box("reader_error_text_${i}", err_lines[i], .Fill, .Fixed { pt: 17.0 }, err_txt_st)
+                    }
+                }
             }
             if s.reader_loading {
-                v.text("reader_opening", "Opening book… downloading and preparing pages", subtitle_st)
+                v.col("reader_opening_panel", ui.Box { w: .Fill, h: .Hug, style: r_panel_st, gap: 5.0, align: .Center }, |mut v| {
+                    v.text("reader_opening", "Opening book…", r_title_st)
+                    v.text_box("reader_opening_sub", "Downloading and preparing pages.", .Fill, .Fixed { pt: 17.0 }, r_note_st)
+                })
             } else if s.reader_loaded && s.reader_pages.len() > 0u64 {
-                v.text_box("reader_progress", reader_page_progress_text(s), .Fill, .Fixed { pt: 19.0 }, reader_meta_st)
-                let prog_track_st = v.style(ui.Style {
-                    corners: .Capsule
-                    bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
-                    clip_children: true
-                })
-                let prog_fill_st = v.style(ui.Style {
-                    corners: .Capsule
-                    bg: .Some(ui.Color.srgb(198u8, 66u8, 93u8, 1.0))
-                })
-                let pm: u64 = reader_progression_milli(s)
-                let frac: f32 = if pm == 0u64 { 0.001 } else if pm >= 1000u64 { 1.0 } else { pm.to_f32() / 1000.0 }
-                let rest: f32 = if frac >= 1.0 { 0.0001 } else { 1.0 - frac }
-                v.grid("reader_progress_bar", ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, style: prog_track_st }, [ui.GridTrack.Fr { n: frac }, ui.GridTrack.Fr { n: rest }], |mut v| {
-                    v.col("fill", ui.Box { w: .Fill, h: .Fixed { pt: 5.0 }, style: prog_fill_st }, |mut _v| {})
-                    v.spacer("rest", .Fill, .Fixed { pt: 5.0 })
-                })
-                if s.reader_kind == "pdf" {
-                    if s.reader_evidence_disabled && s.reader_diagnostic.len > 0u64 {
-                        v.text_box("reader_diagnostic_line", one_line(s.reader_diagnostic.clone()), .Fill, .Fixed { pt: 16.0 }, err_txt_st)
-                    }
-                    if s.pdf_error.len > 0u64 {
-                        v.text_box("pdf_error_line", one_line(s.pdf_error.clone()), .Fill, .Fixed { pt: 16.0 }, err_txt_st)
-                    }
-                    v.row("pdf_tools", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-                        let toc_label = if s.epub_toc_open { "Contents (close)" } else { "Contents (${s.reader_toc.len()})" }
-                        ui.kit.button(mut v, "pdf_toc_toggle", toc_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubTocToggle)
-                        let search_label = if s.epub_search_open { "Search (close)" } else { "Search" }
-                        ui.kit.button(mut v, "pdf_search_toggle", search_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubSearchToggle)
-                    })
-                    v.row("pdf_zoom_tools", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-                        ui.kit.button(mut v, "pdf_zoom_out", "Zoom -", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.PdfZoomOut)
-                        ui.kit.button(mut v, "pdf_zoom_in", "Zoom +", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.PdfZoomIn)
-                        ui.kit.button(mut v, "pdf_zoom_reset", "${s.pdf_zoom_percent}%", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.PdfZoomReset)
-                    })
-                    if s.pdf_zoom_percent > 100u64 {
-                        v.row("pdf_pan_tools", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                            ui.kit.button(mut v, "pdf_pan_left", "Left", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.PdfPanLeft)
-                            ui.kit.button(mut v, "pdf_pan_right", "Right", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.PdfPanRight)
-                            ui.kit.button(mut v, "pdf_pan_up", "Up", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.PdfPanUp)
-                            ui.kit.button(mut v, "pdf_pan_down", "Down", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.PdfPanDown)
-                        })
-                    }
-                    if s.epub_toc_open {
-                        if s.reader_toc.len() == 0u64 {
-                            v.text("pdf_toc_empty", "No table of contents in this PDF.", subtitle_st)
+                if show_chrome {
+                    let total_pages = s.reader_pages.len()
+                    let cur_page = if s.reader_page < total_pages { s.reader_page + 1u64 } else { total_pages }
+                    let pct = reader_progression_milli(s) / 10u64
+                    v.row("reader_progress_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        let page_lbl = if s.reader_prefs.continuous && s.reader_kind != "pdf" && !s.highlight_mode {
+                            let pl = ""
+                            pl.push_u64(pct)
+                            pl.push("% read")
+                            pl
                         } else {
-                            let toc_panel_st = card_style(mut v, card, edge)
-                            v.scroll("pdf_toc_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 100.0 }, gap: 4.0, pad: ui.Insets.all(4.0), style: toc_panel_st }, |mut v| {
-                                for i in 0..s.reader_toc.len() {
-                                    let e = s.reader_toc[i]
-                                    let indent = if e.depth > 0u64 { "  " } else { "" }
-                                    let label = "${indent}${e.title} · p.${e.page + 1u64}"
-                                    ui.kit.button(mut v, "pdf_toc_${i}", label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubJumpTo(e.page))
-                                }
-                            })
+                            "Page ${cur_page} of ${total_pages}"
                         }
-                    }
-                    if s.epub_search_open {
-                        v.row("pdf_search_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                            v.field("pdf_search", "Search this PDF", s.epub_search_query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st }, |move q| Msg.EpubSearchQueryChanged(move q))
-                            ui.kit.button(mut v, "pdf_search_submit", "Find", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.EpubSearchSubmit)
+                        v.text_box("reader_progress", page_lbl, .Fill, .Fixed { pt: 17.0 }, r_meta_st)
+                        let pct_lbl = ""
+                        pct_lbl.push_u64(pct)
+                        pct_lbl.push("%")
+                        v.text("reader_progress_pct", pct_lbl, r_note_st)
+                    })
+                    let r_track_st = v.style(ui.Style { corners: .Capsule, bg: .Some(r_track), clip_children: true })
+                    let r_fill_st = v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.srgb(198u8, 66u8, 93u8, 1.0)) })
+                    let r_pm: u64 = reader_progression_milli(s)
+                    let r_clamped: u64 = if r_pm > 1000u64 { 1000u64 } else { r_pm }
+                    let r_frac: f32 = if r_clamped == 0u64 { 0.001 } else if r_clamped >= 1000u64 { 1.0 } else { r_clamped.to_f32() / 1000.0 }
+                    let r_rest: f32 = if r_frac >= 1.0 { 0.0001 } else { 1.0 - r_frac }
+                    v.grid("reader_progress_bar", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: r_track_st }, [ui.GridTrack.Fr { n: r_frac }, ui.GridTrack.Fr { n: r_rest }], |mut v| {
+                        v.col("fill", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: r_fill_st }, |mut _v| {})
+                        v.spacer("rest", .Fill, .Fixed { pt: 4.0 })
+                    })
+                    if s.reader_kind != "pdf" && s.reader_display_open {
+                        let line_tenths = s.reader_prefs.line_height_milli / 100u64
+                        let para_pct = s.reader_prefs.paragraph_gap_milli / 10u64
+                        let line_lbl = "${line_tenths / 10u64}.${line_tenths % 10u64}x"
+                        v.col("reader_display_panel", ui.Box { w: .Fill, h: .Hug, style: r_panel_st, gap: 5.0, pad: ui.Insets.all(10.0) }, |mut v| {
+                            v.row("display_theme_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                v.text_box("display_theme_label", "Theme", .Fill, .Fixed { pt: 18.0 }, r_meta_st)
+                                v.button_box("display_theme_dark", "Dark", .Fixed { pt: 54.0 }, .Fixed { pt: 30.0 }, if s.reader_prefs.theme == 0u64 { r_disp_on_st } else { r_disp_btn_st }, Msg.ReaderTheme(0u64))
+                                v.button_box("display_theme_sepia", "Sepia", .Fixed { pt: 54.0 }, .Fixed { pt: 30.0 }, if s.reader_prefs.theme == 1u64 { r_disp_on_st } else { r_disp_btn_st }, Msg.ReaderTheme(1u64))
+                                v.button_box("display_theme_light", "Light", .Fixed { pt: 54.0 }, .Fixed { pt: 30.0 }, if s.reader_prefs.theme == 2u64 { r_disp_on_st } else { r_disp_btn_st }, Msg.ReaderTheme(2u64))
+                            })
+                            v.row("display_font_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                v.text_box("display_font_label", "Font size", .Fill, .Fixed { pt: 18.0 }, r_meta_st)
+                                v.button_box("display_font_minus", "A-", .Fixed { pt: 42.0 }, .Fixed { pt: 30.0 }, r_disp_btn_st, Msg.ReaderFontSmaller)
+                                let fsv = ""
+                                fsv.push_u64(s.reader_prefs.font_size)
+                                fsv.push(" pt")
+                                v.text_box("display_font_value", fsv, .Fixed { pt: 54.0 }, .Fixed { pt: 30.0 }, r_disp_val_st)
+                                v.button_box("display_font_plus", "A+", .Fixed { pt: 42.0 }, .Fixed { pt: 30.0 }, r_disp_btn_st, Msg.ReaderFontLarger)
+                            })
+                            v.row("display_line_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                v.text_box("display_line_label", "Line spacing", .Fill, .Fixed { pt: 18.0 }, r_meta_st)
+                                v.button_box("display_line_minus", "-", .Fixed { pt: 42.0 }, .Fixed { pt: 30.0 }, r_disp_btn_st, Msg.ReaderLineTighter)
+                                v.text_box("display_line_value", line_lbl, .Fixed { pt: 54.0 }, .Fixed { pt: 30.0 }, r_disp_val_st)
+                                v.button_box("display_line_plus", "+", .Fixed { pt: 42.0 }, .Fixed { pt: 30.0 }, r_disp_btn_st, Msg.ReaderLineLooser)
+                            })
+                            v.row("display_margin_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                v.text_box("display_margin_label", "Margins", .Fill, .Fixed { pt: 18.0 }, r_meta_st)
+                                v.button_box("display_margin_minus", "-", .Fixed { pt: 42.0 }, .Fixed { pt: 30.0 }, r_disp_btn_st, Msg.ReaderMarginSmaller)
+                                let mgv = ""
+                                mgv.push_u64(s.reader_prefs.margin)
+                                mgv.push(" dp")
+                                v.text_box("display_margin_value", mgv, .Fixed { pt: 54.0 }, .Fixed { pt: 30.0 }, r_disp_val_st)
+                                v.button_box("display_margin_plus", "+", .Fixed { pt: 42.0 }, .Fixed { pt: 30.0 }, r_disp_btn_st, Msg.ReaderMarginLarger)
+                            })
+                            v.row("display_para_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                v.text_box("display_para_label", "Paragraph gap", .Fill, .Fixed { pt: 18.0 }, r_meta_st)
+                                v.button_box("display_para_minus", "-", .Fixed { pt: 42.0 }, .Fixed { pt: 30.0 }, r_disp_btn_st, Msg.ReaderParaTighter)
+                                let pgv = ""
+                                pgv.push_u64(para_pct)
+                                pgv.push("%")
+                                v.text_box("display_para_value", pgv, .Fixed { pt: 54.0 }, .Fixed { pt: 30.0 }, r_disp_val_st)
+                                v.button_box("display_para_plus", "+", .Fixed { pt: 42.0 }, .Fixed { pt: 30.0 }, r_disp_btn_st, Msg.ReaderParaLooser)
+                            })
+                            v.row("display_mode_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                v.text_box("display_mode_label", "Page flow", .Fill, .Fixed { pt: 18.0 }, r_meta_st)
+                                v.button_box("display_mode_scroll", "Scroll", .Fixed { pt: 62.0 }, .Fixed { pt: 30.0 }, if s.reader_prefs.continuous { r_disp_on_st } else { r_disp_btn_st }, Msg.ReaderMode(true))
+                                v.button_box("display_mode_pages", "Pages", .Fixed { pt: 62.0 }, .Fixed { pt: 30.0 }, if s.reader_prefs.continuous { r_disp_btn_st } else { r_disp_on_st }, Msg.ReaderMode(false))
+                                v.button_box("display_reset", "Reset", .Fixed { pt: 54.0 }, .Fixed { pt: 30.0 }, r_disp_btn_st, Msg.ReaderDisplayReset)
+                            })
                         })
-                        if s.epub_search_ran {
-                            if s.pdf_has_text {
-                                v.text_box("pdf_search_result", epub_search_result_text(s), .Fill, .Fixed { pt: 17.0 }, reader_meta_st)
+                    }
+                }
+                if s.reader_kind == "pdf" {
+                    if show_chrome {
+                        if s.reader_evidence_disabled && s.reader_diagnostic.len > 0u64 {
+                            v.text_box("reader_diagnostic_line", one_line(s.reader_diagnostic.clone()), .Fill, .Fixed { pt: 16.0 }, err_txt_st)
+                        }
+                        if s.pdf_error.len > 0u64 {
+                            v.text_box("pdf_error_line", one_line(s.pdf_error.clone()), .Fill, .Fixed { pt: 16.0 }, err_txt_st)
+                        }
+                        v.row("pdf_tools", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }, |mut v| {
+                            let toc_label = if s.epub_toc_open { "Contents (close)" } else { "Contents (${s.reader_toc.len()})" }
+                            android_facet_chip(mut v, "pdf_toc_toggle", toc_label, s.epub_toc_open, r_tool_st, r_tool_on_st, Msg.EpubTocToggle)
+                            let search_label = if s.epub_search_open { "Search (close)" } else { "Search" }
+                            android_facet_chip(mut v, "pdf_search_toggle", search_label, s.epub_search_open, r_tool_st, r_tool_on_st, Msg.EpubSearchToggle)
+                        })
+                        if s.epub_toc_open {
+                            if s.reader_toc.len() == 0u64 {
+                                v.text("pdf_toc_empty", "No table of contents in this PDF.", r_note_st)
                             } else {
-                                v.text_box("pdf_search_result", "No text layer on this page; PDF search is unavailable for scanned documents.", .Fill, .Fixed { pt: 17.0 }, reader_meta_st)
+                                v.col("pdf_toc_panel", ui.Box { w: .Fill, h: .Fixed { pt: 132.0 }, style: r_panel_st, gap: 4.0, pad: ui.Insets.all(6.0) }, |mut v| {
+                                    v.scroll("pdf_toc_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, |mut v| {
+                                        for i in 0..s.reader_toc.len() {
+                                            let e = s.reader_toc[i]
+                                            let indent = if e.depth > 0u64 { "  " } else { "" }
+                                            let label = "${indent}${e.title} · p.${e.page + 1u64}"
+                                            v.button_box("pdf_toc_${i}", label, .Fill, .Fixed { pt: 32.0 }, r_list_btn_st, Msg.EpubJumpTo(e.page))
+                                        }
+                                    })
+                                })
                             }
                         }
-                        if s.epub_search_hits.len() > 1u64 {
-                            v.row("pdf_search_nav", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-                                ui.kit.button(mut v, "pdf_hit_prev", "Prev hit", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubPrevHit)
-                                ui.kit.button(mut v, "pdf_hit_next", "Next hit", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubNextHit)
-                            })
-                        }
-                        if s.epub_search_hits.len() > 0u64 {
-                            let hits = s.epub_search_hits.clone()
-                            let hit_panel_st = card_style(mut v, card, edge)
-                            v.scroll("pdf_hits_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 96.0 }, gap: 4.0, pad: ui.Insets.all(4.0), style: hit_panel_st }, |mut v| {
-                                for hi in 0..hits.len() {
-                                    let h = hits[hi]
-                                    let snippet = redspine_android_core.reader.truncate_utf8(one_line(h.snippet.clone()), 70u64)
-                                    let label = "p.${h.page + 1u64}: ${snippet}"
-                                    ui.kit.button(mut v, "pdf_hit_${hi}", label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubJumpTo(h.page))
+                        if s.epub_search_open {
+                            v.col("pdf_search_panel", ui.Box { w: .Fill, h: .Hug, style: r_panel_st, gap: 6.0, pad: ui.Insets.all(8.0) }, |mut v| {
+                                v.row("pdf_search_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                    v.field("pdf_search", "Search this PDF", s.epub_search_query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: r_field_st }, |move q| Msg.EpubSearchQueryChanged(move q))
+                                    v.button_box("pdf_search_submit", "Find", .Hug, .Fixed { pt: 40.0 }, primary_btn_st, Msg.EpubSearchSubmit)
+                                })
+                                if s.epub_search_ran {
+                                    if s.pdf_has_text {
+                                        v.text_box("pdf_search_result", epub_search_result_text(s), .Fill, .Fixed { pt: 17.0 }, r_meta_st)
+                                    } else {
+                                        v.text_box("pdf_search_result", "No text layer on this page; PDF search is unavailable for scanned documents.", .Fill, .Fixed { pt: 17.0 }, r_meta_st)
+                                    }
+                                }
+                                if s.epub_search_hits.len() > 1u64 {
+                                    v.row("pdf_search_nav", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                                        android_facet_chip(mut v, "pdf_hit_prev", "Prev hit", false, r_tool_st, r_tool_st, Msg.EpubPrevHit)
+                                        android_facet_chip(mut v, "pdf_hit_next", "Next hit", false, r_tool_st, r_tool_st, Msg.EpubNextHit)
+                                    })
+                                }
+                                if s.epub_search_hits.len() > 0u64 {
+                                    let hits = s.epub_search_hits.clone()
+                                    v.scroll("pdf_hits_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 106.0 }, gap: 4.0 }, |mut v| {
+                                        for hi in 0..hits.len() {
+                                            let h = hits[hi]
+                                            let snippet = redspine_android_core.reader.truncate_utf8(one_line(h.snippet.clone()), 70u64)
+                                            let label = "p.${h.page + 1u64}: ${snippet}"
+                                            v.button_box("pdf_hit_${hi}", label, .Fill, .Fixed { pt: 32.0 }, r_list_btn_st, Msg.EpubJumpTo(h.page))
+                                        }
+                                    })
                                 }
                             })
                         }
                     }
                     let page_index = if s.reader_page < s.reader_pages.len() { s.reader_page } else { 0u64 }
                     let img_ok = !ui.ImageId.is_none(s.pdf_image) && s.pdf_image_page == page_index && s.pdf_image_w > 0u64 && s.pdf_image_h > 0u64
-                    v.scroll("pdf_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, |mut v| {
-                        if img_ok {
-                            let iw = s.pdf_image_w.to_f32()
-                            let ih = s.pdf_image_h.to_f32()
-                            let sw = 370.0 / iw
-                            let sh = 520.0 / ih
-                            let scale = if sw < sh { sw } else { sh }
-                            let dw = iw * scale
-                            let dh = ih * scale
-                            v.image("pdf_page", ui.Size { w: dw, h: dh }, s.pdf_image)
-                        } else {
-                            v.text("pdf_page_pending", "Rendering PDF page…", subtitle_st)
-                        }
-                    })
-                } else {
-                if s.highlight_mode {
-                    v.text_box("reader_highlight_info", highlight_info_text(s), .Fill, .Fixed { pt: 18.0 }, reader_meta_st)
-                }
-                if s.highlight_mode {
-                    v.col("highlight_controls", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                        v.text_box("highlight_hint", highlight_selection_label(s), .Fill, .Fixed { pt: 18.0 }, reader_meta_st)
-                        v.field("highlight_note", "Note (optional)", s.highlight_note, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st }, |move q| Msg.HighlightNoteChanged(move q))
-                        v.row("highlight_actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                            ui.kit.button(mut v, "save_highlight", "Save highlight", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true, disabled: s.highlight_sel_start < 0i64 }, .Dark, Msg.SaveHighlight)
-                            ui.kit.button(mut v, "cancel_highlight", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true }, .Dark, Msg.CancelHighlight)
-                        }
-                    }
-                } else {
-                    v.row("reader_tools", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "highlight_toggle", "Highlight", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EnterHighlightMode)
-                        let display_label = if s.reader_display_open { "Display (close)" } else { "Aa Display" }
-                        ui.kit.button(mut v, "reader_display_toggle", display_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.ReaderDisplayToggle)
-                        ui.kit.button(mut v, "reader_refresh", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.RefreshReader)
-                    }
-                    if s.reader_display_open {
-                        let line_tenths = s.reader_prefs.line_height_milli / 100u64
-                        let para_pct = s.reader_prefs.paragraph_gap_milli / 10u64
-                        v.col("reader_display_panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 6.0, pad: ui.Insets.all(10.0) }, |mut v| {
-                            v.row("display_font_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                                v.text_box("display_font_label", "Font size", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
-                                v.button_box("display_font_minus", "A-", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderFontSmaller)
-                                v.text_box("display_font_value", "${s.reader_prefs.font_size} pt", .Fixed { pt: 48.0 }, .Fixed { pt: 32.0 }, disp_val_st)
-                                v.button_box("display_font_plus", "A+", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderFontLarger)
-                            })
-                            v.row("display_line_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                                v.text_box("display_line_label", "Line spacing", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
-                                v.button_box("display_line_minus", "-", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderLineTighter)
-                                v.text_box("display_line_value", "${line_tenths / 10u64}.${line_tenths % 10u64}x", .Fixed { pt: 48.0 }, .Fixed { pt: 32.0 }, disp_val_st)
-                                v.button_box("display_line_plus", "+", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderLineLooser)
-                            })
-                            v.row("display_margin_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                                v.text_box("display_margin_label", "Margins", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
-                                v.button_box("display_margin_minus", "-", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderMarginSmaller)
-                                v.text_box("display_margin_value", "${s.reader_prefs.margin} dp", .Fixed { pt: 48.0 }, .Fixed { pt: 32.0 }, disp_val_st)
-                                v.button_box("display_margin_plus", "+", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderMarginLarger)
-                            })
-                            v.row("display_para_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                                v.text_box("display_para_label", "Paragraph gap", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
-                                v.button_box("display_para_minus", "-", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderParaTighter)
-                                v.text_box("display_para_value", "${para_pct}%", .Fixed { pt: 48.0 }, .Fixed { pt: 32.0 }, disp_val_st)
-                                v.button_box("display_para_plus", "+", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderParaLooser)
-                            })
-                            v.row("display_theme_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                                v.text_box("display_theme_label", "Theme", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
-                                v.button_box("display_theme_dark", "Dark", .Fixed { pt: 54.0 }, .Fixed { pt: 32.0 }, if s.reader_prefs.theme == 0u64 { disp_on_st } else { disp_btn_st }, Msg.ReaderTheme(0u64))
-                                v.button_box("display_theme_sepia", "Sepia", .Fixed { pt: 54.0 }, .Fixed { pt: 32.0 }, if s.reader_prefs.theme == 1u64 { disp_on_st } else { disp_btn_st }, Msg.ReaderTheme(1u64))
-                                v.button_box("display_theme_light", "Light", .Fixed { pt: 54.0 }, .Fixed { pt: 32.0 }, if s.reader_prefs.theme == 2u64 { disp_on_st } else { disp_btn_st }, Msg.ReaderTheme(2u64))
-                            })
-                            v.row("display_mode_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                                v.text_box("display_mode_label", "Page flow", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
-                                v.button_box("display_mode_scroll", "Scroll", .Fixed { pt: 62.0 }, .Fixed { pt: 32.0 }, if s.reader_prefs.continuous { disp_on_st } else { disp_btn_st }, Msg.ReaderMode(true))
-                                v.button_box("display_mode_pages", "Pages", .Fixed { pt: 62.0 }, .Fixed { pt: 32.0 }, if s.reader_prefs.continuous { disp_btn_st } else { disp_on_st }, Msg.ReaderMode(false))
-                                v.button_box("display_reset", "Reset", .Fixed { pt: 54.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderDisplayReset)
-                            })
-                        })
-                    }
-                }
-                if !s.highlight_mode {
-                    v.row("epub_tools", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-                        let toc_label = if s.epub_toc_open { "Contents (close)" } else { "Contents (${s.reader_toc.len()})" }
-                        ui.kit.button(mut v, "epub_toc_toggle", toc_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubTocToggle)
-                        let search_label = if s.epub_search_open { "Search (close)" } else { "Search" }
-                        ui.kit.button(mut v, "epub_search_toggle", search_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubSearchToggle)
-                    })
-                    if s.epub_toc_open {
-                        if s.reader_toc.len() == 0u64 {
-                            v.text("epub_toc_empty", "No table of contents in this EPUB.", subtitle_st)
-                        } else {
-                            let toc_panel_st = card_style(mut v, card, edge)
-                            v.scroll("epub_toc_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 110.0 }, gap: 4.0, pad: ui.Insets.all(4.0), style: toc_panel_st }, |mut v| {
-                                for i in 0..s.reader_toc.len() {
-                                    let e = s.reader_toc[i]
-                                    let indent = if e.depth > 0u64 { "  " } else { "" }
-                                    let label = "${indent}${e.title} · p.${e.page + 1u64}"
-                                    ui.kit.button(mut v, "epub_toc_${i}", label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubJumpTo(e.page))
-                                }
-                            })
-                        }
-                    }
-                    if s.epub_search_open {
-                        v.row("epub_search_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                            v.field("epub_search", "Search this book", s.epub_search_query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: field_st }, |move q| Msg.EpubSearchQueryChanged(move q))
-                            ui.kit.button(mut v, "epub_search_submit", "Find", ui.kit.ButtonStyle { kind: .Primary, size: .Md, fill: true }, .Dark, Msg.EpubSearchSubmit)
-                        })
-                        if s.epub_search_ran {
-                            v.text_box("epub_search_result", epub_search_result_text(s), .Fill, .Fixed { pt: 17.0 }, reader_meta_st)
-                        }
-                        if s.epub_search_hits.len() > 1u64 {
-                            v.row("epub_search_nav", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-                                ui.kit.button(mut v, "epub_hit_prev", "Prev hit", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubPrevHit)
-                                ui.kit.button(mut v, "epub_hit_next", "Next hit", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubNextHit)
-                            })
-                        }
-                        if s.epub_search_hits.len() > 0u64 {
-                            let hits = s.epub_search_hits.clone()
-                            let hit_panel_st = card_style(mut v, card, edge)
-                            v.scroll("epub_hits_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 104.0 }, gap: 4.0, pad: ui.Insets.all(4.0), style: hit_panel_st }, |mut v| {
-                                for hi in 0..hits.len() {
-                                    let h = hits[hi]
-                                    let snippet = redspine_android_core.reader.truncate_utf8(one_line(h.snippet.clone()), 70u64)
-                                    let label = "p.${h.page + 1u64}: ${snippet}"
-                                    ui.kit.button(mut v, "epub_hit_${hi}", label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EpubJumpTo(h.page))
-                                }
-                            })
-                        }
-                    }
-                }
-                if s.highlight_error.len > 0u64 {
-                    v.text_box("highlight_error_line", one_line(s.highlight_error), .Fill, .Fixed { pt: 17.0 }, err_txt_st)
-                }
-                let page_index = if s.reader_page < s.reader_pages.len() { s.reader_page } else { 0u64 }
-                if s.reader_prefs.continuous && !s.highlight_mode {
-                    v.scroll("reader_scroll_cont", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 6.0 }, style: reader_page_st }, |mut v| {
-                        if s.reader_pages.len() == 0u64 {
-                            v.text("no_lines", "(blank page)", subtitle_st)
-                        }
-                        let first_page = page_index
-                        for pi in first_page..s.reader_pages.len() {
-                            let plines = s.reader_pages[pi].lines
-                            if plines.len() == 0u64 { continue }
-                            if pi > first_page {
-                                v.spacer("page_gap_${pi}", .Fill, .Fixed { pt: 12.0 })
+                    v.scroll("pdf_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(4.0) }, |mut v| {
+                        v.col("pdf_page_body", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                            v.on_click(Msg.ToggleReaderChrome)
+                            if img_ok {
+                                let iw = s.pdf_image_w.to_f32()
+                                let ih = s.pdf_image_h.to_f32()
+                                let sw = 350.0 / iw
+                                let sh = 520.0 / ih
+                                let scale = if sw < sh { sw } else { sh }
+                                let dw = iw * scale
+                                let dh = ih * scale
+                                v.image("pdf_page", ui.Size { w: dw, h: dh }, s.pdf_image)
+                            } else {
+                                v.text("pdf_page_pending", "Rendering PDF page…", r_note_st)
                             }
-                            let pimgs = s.reader_pages[pi].images
-                            let first_img_ok = pimgs.len() > 0u64 && !ui.ImageId.is_none(reader_image_for(s, pimgs[0u64].src.clone()))
-                            for li in 0..plines.len() {
-                                let label = plines[li].clone()
-                                if first_img_ok && std.text.starts_with(label.clone(), "[image: ") { continue }
-                                let hl = line_highlighted_on_page(s, pi, li)
-                                let line_style = if hl { reader_hl_st } else { reader_line_st }
-                                let shown = if hl {
-                                    let marked = "[H] "
-                                    std.text.push(mut marked, label)
-                                    marked
-                                } else { label }
-                                v.text_box("cline_${pi}_${li}", shown, .Fill, .Fixed { pt: rp_line_h }, line_style)
+                        })
+                    })
+                    if show_chrome {
+                        v.row("pdf_zoom_tools", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                            android_facet_chip(mut v, "pdf_zoom_out", "Zoom -", false, r_tool_st, r_tool_st, Msg.PdfZoomOut)
+                            let zl = ""
+                            zl.push_u64(s.pdf_zoom_percent)
+                            zl.push("%")
+                            v.button_box("pdf_zoom_reset", zl, .Fill, .Fixed { pt: 30.0 }, r_list_btn_st, Msg.PdfZoomReset)
+                            android_facet_chip(mut v, "pdf_zoom_in", "Zoom +", false, r_tool_st, r_tool_st, Msg.PdfZoomIn)
+                        })
+                        if s.pdf_zoom_percent > 100u64 {
+                            v.row("pdf_pan_tools", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                                android_facet_chip(mut v, "pdf_pan_left", "Left", false, r_tool_st, r_tool_st, Msg.PdfPanLeft)
+                                android_facet_chip(mut v, "pdf_pan_right", "Right", false, r_tool_st, r_tool_st, Msg.PdfPanRight)
+                                android_facet_chip(mut v, "pdf_pan_up", "Up", false, r_tool_st, r_tool_st, Msg.PdfPanUp)
+                                android_facet_chip(mut v, "pdf_pan_down", "Down", false, r_tool_st, r_tool_st, Msg.PdfPanDown)
+                            })
+                        }
+                        v.row("reader_nav", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                            v.button_box("prev", "Prev", .Fill, .Fixed { pt: 38.0 }, r_btn_st, Msg.PrevPage)
+                            v.button_box("next", "Next", .Fill, .Fixed { pt: 38.0 }, if s.reader_page + 1u64 >= s.reader_pages.len() { r_btn_st } else { r_btn_on_st }, Msg.NextPage)
+                        }
+                    }
+                } else {
+                    if show_chrome {
+                        if s.highlight_mode {
+                            v.col("highlight_controls", ui.Box { w: .Fill, h: .Hug, style: r_panel_st, gap: 5.0, pad: ui.Insets.all(10.0) }) { mut v =>
+                                v.text_box("reader_highlight_info", highlight_info_text(s), .Fill, .Fixed { pt: 18.0 }, r_meta_st)
+                                v.text_box("highlight_hint", highlight_selection_label(s), .Fill, .Fixed { pt: 18.0 }, r_meta_st)
+                                v.field("highlight_note", "Note (optional)", s.highlight_note, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: r_field_st }, |move q| Msg.HighlightNoteChanged(move q))
+                                v.row("highlight_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                                    v.button_box("save_highlight", "Save highlight", .Fill, .Fixed { pt: 38.0 }, if s.highlight_sel_start < 0i64 { r_btn_st } else { primary_btn_st }, Msg.SaveHighlight)
+                                    v.button_box("cancel_highlight", "Cancel", .Fill, .Fixed { pt: 38.0 }, r_btn_st, Msg.CancelHighlight)
+                                }
                             }
-                            for ii in 0..pimgs.len() {
-                                let pim = pimgs[ii]
-                                let img = reader_image_for(s, pim.src.clone())
-                                if ui.ImageId.is_none(img) { continue }
-                                let dims = reader_image_slot_dims(s, pim.src.clone())
-                                if dims.0 == 0u64 || dims.1 == 0u64 { continue }
-                                let iw = dims.0.to_f32()
-                                let ih = dims.1.to_f32()
-                                let max_w = 280.0
-                                let max_h = 420.0
-                                let sw = max_w / iw
-                                let sh = max_h / ih
-                                let sc = if sw < sh { sw } else { sh }
-                                v.col("page_img_wrap_${pi}_${ii}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }, |mut v| {
-                                    v.image("page_img_${pi}_${ii}", ui.Size { w: iw * sc, h: ih * sc }, img)
+                        }
+                        if !s.highlight_mode && s.epub_toc_open {
+                            if s.reader_toc.len() == 0u64 {
+                                v.text("epub_toc_empty", "No table of contents in this EPUB.", r_note_st)
+                            } else {
+                                v.col("epub_toc_panel", ui.Box { w: .Fill, h: .Fixed { pt: 140.0 }, style: r_panel_st, gap: 4.0, pad: ui.Insets.all(6.0) }, |mut v| {
+                                    v.scroll("epub_toc_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, |mut v| {
+                                        for i in 0..s.reader_toc.len() {
+                                            let e = s.reader_toc[i]
+                                            let indent = if e.depth > 0u64 { "  " } else { "" }
+                                            let label = "${indent}${e.title} · p.${e.page + 1u64}"
+                                            v.button_box("epub_toc_${i}", label, .Fill, .Fixed { pt: 32.0 }, r_list_btn_st, Msg.EpubJumpTo(e.page))
+                                        }
+                                    })
                                 })
                             }
                         }
-                    })
-                } else {
-                    let lines = s.reader_pages[page_index].lines
-                    v.scroll("reader_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 6.0 }, style: reader_page_st }, |mut v| {
-                        if lines.len() == 0u64 {
-                            v.text("no_lines", "(blank page)", subtitle_st)
-                        }
-                        let page_imgs = s.reader_pages[page_index].images
-                        let page_img_ok = page_imgs.len() > 0u64 && !ui.ImageId.is_none(reader_image_for(s, page_imgs[0u64].src.clone()))
-                        for li in 0..lines.len() {
-                            let label = lines[li].clone()
-                            if page_img_ok && !s.highlight_mode && std.text.starts_with(label.clone(), "[image: ") { continue }
-                            let hl = line_highlighted(s, li)
-                            let sel = line_selected(s, li)
-                            let line_style = reader_line_st
-                            if hl && sel {
-                                let marked = "[H][SEL] "
-                                std.text.push(mut marked, label)
-                                label = marked
-                                line_style = reader_sel_hl_st
-                            } else if hl {
-                                let marked = "[H] "
-                                std.text.push(mut marked, label)
-                                label = marked
-                                line_style = reader_hl_st
-                            } else if sel {
-                                let marked = "[SEL] "
-                                std.text.push(mut marked, label)
-                                label = marked
-                                line_style = reader_sel_st
-                            }
-                            v.text_box("line_${li}", label, .Fill, .Fixed { pt: rp_line_h }, line_style)
-                            if s.highlight_mode {
-                                v.on_click(Msg.TapLine(li))
-                            }
-                        }
-                        for ii in 0..page_imgs.len() {
-                            let pim = page_imgs[ii]
-                            let img = reader_image_for(s, pim.src.clone())
-                            if ui.ImageId.is_none(img) { continue }
-                            let dims = reader_image_slot_dims(s, pim.src.clone())
-                            if dims.0 == 0u64 || dims.1 == 0u64 { continue }
-                            let iw = dims.0.to_f32()
-                            let ih = dims.1.to_f32()
-                            let max_w = 280.0
-                            let max_h = 420.0
-                            let sw = max_w / iw
-                            let sh = max_h / ih
-                            let sc = if sw < sh { sw } else { sh }
-                            v.col("page_img_wrap_${ii}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }, |mut v| {
-                                v.image("page_img_${ii}", ui.Size { w: iw * sc, h: ih * sc }, img)
+                        if !s.highlight_mode && s.epub_search_open {
+                            v.col("epub_search_panel", ui.Box { w: .Fill, h: .Hug, style: r_panel_st, gap: 6.0, pad: ui.Insets.all(8.0) }, |mut v| {
+                                v.row("epub_search_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                    v.field("epub_search", "Search this book", s.epub_search_query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: r_field_st }, |move q| Msg.EpubSearchQueryChanged(move q))
+                                    v.button_box("epub_search_submit", "Find", .Hug, .Fixed { pt: 40.0 }, primary_btn_st, Msg.EpubSearchSubmit)
+                                })
+                                if s.epub_search_ran {
+                                    v.text_box("epub_search_result", epub_search_result_text(s), .Fill, .Fixed { pt: 17.0 }, r_meta_st)
+                                }
+                                if s.epub_search_hits.len() > 1u64 {
+                                    v.row("epub_search_nav", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                                        android_facet_chip(mut v, "epub_hit_prev", "Prev hit", false, r_tool_st, r_tool_st, Msg.EpubPrevHit)
+                                        android_facet_chip(mut v, "epub_hit_next", "Next hit", false, r_tool_st, r_tool_st, Msg.EpubNextHit)
+                                    })
+                                }
+                                if s.epub_search_hits.len() > 0u64 {
+                                    let hits = s.epub_search_hits.clone()
+                                    v.scroll("epub_hits_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 112.0 }, gap: 4.0 }, |mut v| {
+                                        for hi in 0..hits.len() {
+                                            let h = hits[hi]
+                                            let snippet = redspine_android_core.reader.truncate_utf8(one_line(h.snippet.clone()), 70u64)
+                                            let label = "p.${h.page + 1u64}: ${snippet}"
+                                            v.button_box("epub_hit_${hi}", label, .Fill, .Fixed { pt: 32.0 }, r_list_btn_st, Msg.EpubJumpTo(h.page))
+                                        }
+                                    })
+                                }
                             })
                         }
-                    })
-                }
-                if s.highlights.len() > 0u64 && (s.highlight_mode || s.bookmark_panel_open) {
-                    let panel_st = card_style(mut v, card, ui.Color.srgb(98u8, 78u8, 28u8, 1.0))
-                    v.col("highlights_panel", ui.Box { w: .Fill, h: .Fixed { pt: 150.0 }, gap: 4.0, pad: ui.Insets.all(8.0), style: panel_st }) { mut v =>
-                        v.text_box("highlights_title", "Highlights (${s.highlights.len()})", .Fill, .Fixed { pt: 18.0 }, hl_title_st)
-                        v.scroll("highlights_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
-                            for hi in 0..s.highlights.len() {
-                                let a = s.highlights[hi]
-                                let q = redspine_android_core.reader.truncate_utf8(one_line(a.quote.clone()), 180u64)
-                                let note = redspine_android_core.reader.truncate_utf8(one_line(a.note.clone()), 120u64)
-                                v.col_at("highlight_item", hi, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                                    v.text_box("hl_quote", "“${q}”", .Fill, .Fixed { pt: 17.0 }, hl_quote_st)
-                                    if note.len > 0u64 {
-                                        v.text_box("hl_note", "Note: ${note}", .Fill, .Fixed { pt: 16.0 }, hl_note_st)
-                                    }
-                                    ui.kit.button(mut v, "delete_highlight", "Delete highlight", ui.kit.ButtonStyle { kind: .Danger, size: .Sm, fill: true }, .Dark, Msg.DeleteHighlight(a.annotation_id.clone()))
+                        if s.highlight_error.len > 0u64 {
+                            v.text_box("highlight_error_line", one_line(s.highlight_error.clone()), .Fill, .Fixed { pt: 17.0 }, err_txt_st)
+                        }
+                    }
+                    let page_index = if s.reader_page < s.reader_pages.len() { s.reader_page } else { 0u64 }
+                    if s.reader_prefs.continuous && !s.highlight_mode {
+                        v.scroll("reader_scroll_cont", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 28.0 }, style: reader_page_st }, |mut v| {
+                            v.col("reader_continuous_body", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                                v.on_click(Msg.ToggleReaderChrome)
+                                if s.reader_pages.len() == 0u64 {
+                                    v.text("no_lines", "(blank page)", r_note_st)
                                 }
-                            }
+                                let first_page = page_index
+                                for pi in first_page..s.reader_pages.len() {
+                                    let plines = s.reader_pages[pi].lines
+                                    if plines.len() == 0u64 { continue }
+                                    if pi > first_page {
+                                        v.spacer("page_gap_${pi}", .Fill, .Fixed { pt: 18.0 })
+                                    }
+                                    let pimgs = s.reader_pages[pi].images
+                                    let first_img_ok = pimgs.len() > 0u64 && !ui.ImageId.is_none(reader_image_for(s, pimgs[0u64].src.clone()))
+                                    for li in 0..plines.len() {
+                                        let label = plines[li].clone()
+                                        if first_img_ok && std.text.starts_with(label.clone(), "[image: ") { continue }
+                                        let hl = line_highlighted_on_page(s, pi, li)
+                                        let line_style = if hl { reader_hl_st } else { reader_line_st }
+                                        v.text_box("cline_${pi}_${li}", label, .Fill, .Fixed { pt: rp_line_h }, line_style)
+                                    }
+                                    for ii in 0..pimgs.len() {
+                                        let pim = pimgs[ii]
+                                        let img = reader_image_for(s, pim.src.clone())
+                                        if ui.ImageId.is_none(img) { continue }
+                                        let dims = reader_image_slot_dims(s, pim.src.clone())
+                                        if dims.0 == 0u64 || dims.1 == 0u64 { continue }
+                                        let iw = dims.0.to_f32()
+                                        let ih = dims.1.to_f32()
+                                        let max_w = 270.0
+                                        let max_h = 400.0
+                                        let sw = max_w / iw
+                                        let sh = max_h / ih
+                                        let sc = if sw < sh { sw } else { sh }
+                                        v.col("page_img_wrap_${pi}_${ii}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }, |mut v| {
+                                            v.image("page_img_${pi}_${ii}", ui.Size { w: iw * sc, h: ih * sc }, img)
+                                        })
+                                    }
+                                }
+                            })
+                        })
+                    } else {
+                        let lines = s.reader_pages[page_index].lines
+                        v.scroll("reader_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 28.0 }, style: reader_page_st }, |mut v| {
+                            v.col("reader_page_body", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                                if !s.highlight_mode { v.on_click(Msg.ToggleReaderChrome) }
+                                if lines.len() == 0u64 {
+                                    v.text("no_lines", "(blank page)", r_note_st)
+                                }
+                                let page_imgs = s.reader_pages[page_index].images
+                                let page_img_ok = page_imgs.len() > 0u64 && !ui.ImageId.is_none(reader_image_for(s, page_imgs[0u64].src.clone()))
+                                for li in 0..lines.len() {
+                                    let label = lines[li].clone()
+                                    if page_img_ok && !s.highlight_mode && std.text.starts_with(label.clone(), "[image: ") { continue }
+                                    let hl = line_highlighted(s, li)
+                                    let sel = line_selected(s, li)
+                                    let line_style = reader_line_st
+                                    if hl && sel {
+                                        line_style = reader_sel_hl_st
+                                    } else if hl {
+                                        line_style = reader_hl_st
+                                    } else if sel {
+                                        line_style = reader_sel_st
+                                    }
+                                    v.text_box("line_${li}", label, .Fill, .Fixed { pt: rp_line_h }, line_style)
+                                    if s.highlight_mode {
+                                        v.on_click(Msg.TapLine(li))
+                                    }
+                                }
+                                for ii in 0..page_imgs.len() {
+                                    let pim = page_imgs[ii]
+                                    let img = reader_image_for(s, pim.src.clone())
+                                    if ui.ImageId.is_none(img) { continue }
+                                    let dims = reader_image_slot_dims(s, pim.src.clone())
+                                    if dims.0 == 0u64 || dims.1 == 0u64 { continue }
+                                    let iw = dims.0.to_f32()
+                                    let ih = dims.1.to_f32()
+                                    let max_w = 270.0
+                                    let max_h = 400.0
+                                    let sw = max_w / iw
+                                    let sh = max_h / ih
+                                    let sc = if sw < sh { sw } else { sh }
+                                    v.col("page_img_wrap_${ii}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }, |mut v| {
+                                        v.image("page_img_${ii}", ui.Size { w: iw * sc, h: ih * sc }, img)
+                                    })
+                                }
+                            })
                         })
                     }
-                }
-                }
-                if !s.highlight_mode {
-                    if s.bookmark_error.len > 0u64 {
-                        v.text_box("bookmark_error_line", one_line(s.bookmark_error.clone()), .Fill, .Fixed { pt: 16.0 }, err_txt_st)
-                    }
-                    if s.bookmark_panel_open {
-                        let bm_panel_st = card_style(mut v, card, ui.Color.srgb(58u8, 92u8, 128u8, 1.0))
-                        v.col("bookmarks_panel", ui.Box { w: .Fill, h: .Fixed { pt: 130.0 }, gap: 4.0, pad: ui.Insets.all(6.0), style: bm_panel_st }) { mut v =>
-                            v.text_box("bookmarks_title", "Bookmarks (${s.bookmarks.len()})", .Fill, .Fixed { pt: 18.0 }, hl_title_st)
-                            if s.bookmarks.len() == 0u64 {
-                                v.text("bookmarks_empty", "No bookmarks yet. Turn to a page and tap Bookmark page.", subtitle_st)
-                            } else {
-                                v.scroll("bookmarks_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, |mut v| {
-                                    for bi in 0..s.bookmarks.len() {
-                                        let bm = s.bookmarks[bi]
-                                        let q = redspine_android_core.reader.truncate_utf8(one_line(bm.quote.clone()), 120u64)
-                                        let bm_page = match bookmark_page_for(s, bm) {
-                                            .Some(p) => p + 1u64,
-                                            .None => 0u64,
+                    if show_chrome && !s.highlight_mode {
+                        v.row("reader_tools", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }, |mut v| {
+                            android_facet_chip(mut v, "epub_toc_toggle", "Contents", s.epub_toc_open, r_tool_st, r_tool_on_st, Msg.EpubTocToggle)
+                            android_facet_chip(mut v, "epub_search_toggle", "Search", s.epub_search_open, r_tool_st, r_tool_on_st, Msg.EpubSearchToggle)
+                            android_facet_chip(mut v, "highlight_toggle", "Highlight", false, r_tool_st, r_tool_st, Msg.EnterHighlightMode)
+                            android_facet_chip(mut v, "bookmark_add", "Bookmark", s.bookmark_panel_open, r_tool_st, r_tool_on_st, Msg.AddBookmark)
+                            android_facet_chip(mut v, "reader_refresh", "Refresh", false, r_tool_st, r_tool_st, Msg.RefreshReader)
+                        })
+                        if s.bookmark_panel_open {
+                            if s.bookmark_error.len > 0u64 {
+                                v.text_box("bookmark_error_line", one_line(s.bookmark_error.clone()), .Fill, .Fixed { pt: 16.0 }, err_txt_st)
+                            }
+                            v.col("marks_panel", ui.Box { w: .Fill, h: .Fixed { pt: 190.0 }, style: r_panel_st, gap: 5.0, pad: ui.Insets.all(8.0) }) { mut v =>
+                                v.row("marks_panel_head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                    v.text_box("marks_title", "Bookmarks & highlights", .Fill, .Fixed { pt: 18.0 }, hl_title_st)
+                                    let bm_count = ""
+                                    bm_count.push_u64(s.bookmarks.len())
+                                    bm_count.push(" · ")
+                                    bm_count.push_u64(s.highlights.len())
+                                    v.text("marks_count", bm_count, r_note_st)
+                                })
+                                v.scroll("marks_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }, |mut v| {
+                                    if s.bookmarks.len() == 0u64 && s.highlights.len() == 0u64 {
+                                        v.text("bookmarks_empty", "No bookmarks yet. Tap Bookmark to save this page.", r_note_st)
+                                    }
+                                    if s.bookmarks.len() > 0u64 {
+                                        v.text("bookmarks_title", "Bookmarks (${s.bookmarks.len()})", hl_title_st)
+                                        for bi in 0..s.bookmarks.len() {
+                                            let bm = s.bookmarks[bi]
+                                            let q = redspine_android_core.reader.truncate_utf8(one_line(bm.quote.clone()), 100u64)
+                                            let bm_page = match bookmark_page_for(s, bm) {
+                                                .Some(p) => p + 1u64,
+                                                .None => 0u64,
+                                            }
+                                            v.col_at("bookmark_item", bi, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                                v.text_box("bm_quote", "p.${bm_page} · ${q}", .Fill, .Fixed { pt: 17.0 }, hl_quote_st)
+                                                v.row("bm_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                                    v.button_box("bookmark_jump", "Jump", .Fill, .Fixed { pt: 30.0 }, r_list_btn_st, Msg.JumpBookmark(bm.annotation_id.clone()))
+                                                    v.button_box("bookmark_delete", "Delete bookmark", .Fill, .Fixed { pt: 30.0 }, r_danger_st, Msg.DeleteBookmark(bm.annotation_id.clone()))
+                                                }
+                                            }
                                         }
-                                        v.col_at("bookmark_item", bi, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                                            v.text_box("bm_quote", "p.${bm_page} · ${q}", .Fill, .Fixed { pt: 17.0 }, hl_quote_st)
-                                            v.row("bm_actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                                                ui.kit.button(mut v, "bookmark_jump", "Jump", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.JumpBookmark(bm.annotation_id.clone()))
-                                                ui.kit.button(mut v, "bookmark_delete", "Delete bookmark", ui.kit.ButtonStyle { kind: .Danger, size: .Sm, fill: true }, .Dark, Msg.DeleteBookmark(bm.annotation_id.clone()))
+                                    }
+                                    if s.highlights.len() > 0u64 {
+                                        v.text("highlights_title", "Highlights (${s.highlights.len()})", hl_title_st)
+                                        for hi in 0..s.highlights.len() {
+                                            let a = s.highlights[hi]
+                                            let q = redspine_android_core.reader.truncate_utf8(one_line(a.quote.clone()), 160u64)
+                                            let note = redspine_android_core.reader.truncate_utf8(one_line(a.note.clone()), 120u64)
+                                            v.col_at("highlight_item", hi, ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                                v.text_box("hl_quote", "“${q}”", .Fill, .Fixed { pt: 17.0 }, hl_quote_st)
+                                                if note.len > 0u64 {
+                                                    v.text_box("hl_note", "Note: ${note}", .Fill, .Fixed { pt: 16.0 }, hl_note_st)
+                                                }
+                                                v.button_box("delete_highlight", "Delete highlight", .Fill, .Fixed { pt: 30.0 }, r_danger_st, Msg.DeleteHighlight(a.annotation_id.clone()))
                                             }
                                         }
                                     }
                                 })
                             }
                         }
+                        if !s.reader_prefs.continuous {
+                            v.row("reader_nav", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                                v.button_box("prev", "Prev", .Fill, .Fixed { pt: 38.0 }, r_btn_st, Msg.PrevPage)
+                                v.button_box("next", "Next", .Fill, .Fixed { pt: 38.0 }, if s.reader_page + 1u64 >= s.reader_pages.len() { r_btn_st } else { r_btn_on_st }, Msg.NextPage)
+                            }
+                        }
                     }
                 }
-                v.row("reader_nav", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                    ui.kit.button(mut v, "prev", "Prev", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true, disabled: s.reader_page == 0u64 }, .Dark, Msg.PrevPage)
-                    ui.kit.button(mut v, "next", "Next", ui.kit.ButtonStyle { kind: .Secondary, size: .Md, fill: true, disabled: s.reader_page + 1u64 >= s.reader_pages.len() }, .Dark, Msg.NextPage)
-                }
             } else if s.reader_error.len > 0u64 {
-                v.text("reader_error_hint", "Could not open this book. Tap Library to return to the catalog.", subtitle_st)
+                v.col("reader_error_panel", ui.Box { w: .Fill, h: .Hug, style: r_panel_st, gap: 6.0 }, |mut v| {
+                    v.text("reader_error_title", "Could not open this book", r_title_st)
+                    v.text_box("reader_error_hint", "Tap Library to return to the catalog and try another file.", .Fill, .Fixed { pt: 17.0 }, r_note_st)
+                })
             } else {
-                v.text("reader_wait", "No book is open. Tap Library to return to the catalog.", subtitle_st)
+                v.text("reader_wait", "No book is open. Tap Library to return to the catalog.", r_note_st)
             }
+            })
+        }
+        if s.screen != Screen.Reader && s.screen != Screen.Pairing {
+            let nav_line_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.07)) })
+            v.col("nav_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: nav_line_st }, |mut _v| {})
+            v.row("bottom_nav", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 14.0 } }, |mut v| {
+                v.button_box("nav_library", "Library", .Fill, .Fixed { pt: 38.0 }, if s.screen is Screen.Catalog { nav_on_st } else { nav_st }, Msg.GotoLibrary)
+                v.button_box("nav_reading", "Reading", .Fill, .Fixed { pt: 38.0 }, if s.screen is Screen.Reading { nav_on_st } else { nav_st }, Msg.GotoReading)
+                v.button_box("nav_settings", "Settings", .Fill, .Fixed { pt: 38.0 }, if s.screen is Screen.Settings { nav_on_st } else { nav_st }, Msg.GotoSettings)
+            })
         }
     }
 }

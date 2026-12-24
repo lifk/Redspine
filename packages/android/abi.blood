@@ -414,10 +414,48 @@ priv fn do_fetch_status(mut s: redspine_android_core.AppState) needs { std.sys.N
     match redspine_android_core.parse_sync_status(reply.body.view_of()) {
         .Some(status) => {
             redspine_android_core.update(mut s, redspine_android_core.Msg.StatusLoaded(move status))
+            do_fetch_health(mut s)
         }
         .None => {
             redspine_android_core.update(mut s, redspine_android_core.Msg.StatusFailed("Sync status failed: invalid response from server".clone()))
         }
+    }
+}
+
+priv fn do_fetch_health(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    let reply = http_request("GET", s.server_url, "/api/v1/healthz", "", "", s.ca_file.clone())
+    if reply.connected && reply.status == 200u16 {
+        match redspine_android_core.parse_health_version(reply.body.view_of()) {
+            .Some(v) => { redspine_android_core.update(mut s, redspine_android_core.Msg.ServerVersionLoaded(move v)) }
+            .None => {}
+        }
+    }
+}
+
+priv fn do_fetch_overview(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    if s.token.len == 0u64 || !s.paired {
+        redspine_android_core.update(mut s, redspine_android_core.Msg.OverviewFailed("Not paired".clone()))
+        return
+    }
+    let reply = http_request("GET", s.server_url, "/api/v1/reading/overview", s.token, "", s.ca_file.clone())
+    if !reply.connected {
+        let msg = "Reading overview failed: ${reply.error}"
+        redspine_android_core.update(mut s, redspine_android_core.Msg.OverviewFailed(move msg))
+        return
+    }
+    if reply.status == 401u16 {
+        let msg = redspine_android_core.auth_lost_message(reply.status, reply.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.AuthLost(move msg))
+        return
+    }
+    if reply.status != 200u16 {
+        let msg = redspine_android_core.http_error_message("Reading overview", reply.status, reply.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.OverviewFailed(move msg))
+        return
+    }
+    match redspine_android_core.parse_overview(reply.body.view_of()) {
+        .Some(ov) => { redspine_android_core.update(mut s, redspine_android_core.Msg.OverviewLoaded(move ov)) }
+        .None => { redspine_android_core.update(mut s, redspine_android_core.Msg.OverviewFailed("Reading overview failed: invalid response from server".clone())) }
     }
 }
 
@@ -989,7 +1027,7 @@ priv fn relayout_reader(mut h: AppHost) -> bool needs { std.sys.Fs } {
 
 priv fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore } {
     let guard: u64 = 0u64
-    while (s.want_pair || s.want_refresh || s.want_status || s.want_forget || s.want_open_book || s.want_reader_refresh || s.want_sync) && guard < 16u64 {
+    while (s.want_pair || s.want_refresh || s.want_status || s.want_overview || s.want_forget || s.want_open_book || s.want_reader_refresh || s.want_sync) && guard < 16u64 {
         guard += 1u64
         if s.want_forget {
             s.want_forget = false
@@ -1011,6 +1049,10 @@ priv fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.N
         if s.want_status {
             s.want_status = false
             do_fetch_status(mut s)
+        }
+        if s.want_overview {
+            s.want_overview = false
+            do_fetch_overview(mut s)
         }
         if s.want_open_book {
             s.want_open_book = false
@@ -1103,7 +1145,7 @@ pub fn android_event(
                     h.state.prefs_dirty = false
                 }
                 if layout_changed { h.surface.inner.window.invalidate() }
-                let pending = h.state.want_pair || h.state.want_refresh || h.state.want_status || h.state.want_forget || h.state.want_open_book || h.state.want_reader_refresh || h.state.want_sync
+                let pending = h.state.want_pair || h.state.want_refresh || h.state.want_status || h.state.want_overview || h.state.want_forget || h.state.want_open_book || h.state.want_reader_refresh || h.state.want_sync
                 if pending {
                     h.surface.frame(h.state, handle)
                     process_pending(mut h.state)

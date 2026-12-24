@@ -17,6 +17,14 @@ pure core has **20 native tests** (13 existing + 7 new), `scripts/reader_runtime
 passes **47/47 checks** against the real server + emulator, and the legacy
 `scripts/runtime_test.py` still passes **56/56 checks**. Details are in the final section.
 
+## M28 UX review + immersive reader addendum (2026-12-24)
+
+- Bottom navigation **Library / Reading / Settings**, pairing onboarding, 3-column cover-forward library with search/filter/sort chips, Reading overview/continue hero, Settings server version (from `/api/v1/healthz`) + app version + reader prefs.
+- Reader is text-first/immersive by default (chrome hidden), infinite vertical scrolling default, tap text/page toggles header/progress/tools/panels; theme-aware Sepia/Light surfaces with dark status-bar strip; PDF page-first viewer with tap-to-toggle tools. Highlight markers use color styling without `[H]`/`[SEL]` prefixes.
+- Pure core **40/40**; new `scripts/ux_runtime_test.py` **24/24** on API 35 with evidence in `evidence/ux/`; older runtime scripts retain pre-M28 tap coordinates. See [docs/measurements/M28-android-ux-review-settings-version.md](../../docs/measurements/M28-android-ux-review-settings-version.md).
+
+---
+
 ---
 
 ## v0.0.21 upgrade addendum (2026-12-24)

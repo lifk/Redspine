@@ -229,12 +229,13 @@ test "pairing, catalog, status and error state transitions" {
     redspine_android_core.update(mut s, redspine_android_core.Msg.StatusLoaded(st))
     s.want_refresh = false
     s.want_status = false
+    s.want_overview = false
     assert s.sync_valid && s.sync_seq == 0u64 && s.catalog_seq == 2u64
     assert s.log_epoch == "0192f0aa-bbcc-7dde-8000-112233445566"
     assert std.text.contains(redspine_android_core.sync_line(s), "Sync seq 0 · catalog 2 · epoch 0192f0aa")
     redspine_android_core.update(mut s, redspine_android_core.Msg.Idle)
     assert !s.loading
-    assert redspine_android_core.status_badge(s) == "Paired"
+    assert redspine_android_core.status_badge(s) == "Synced"
 
     // Search filters loaded books by title and author.
     redspine_android_core.update(mut s, redspine_android_core.Msg.QueryChanged("le guin"))
@@ -254,6 +255,7 @@ test "pairing, catalog, status and error state transitions" {
     assert std.text.contains(redspine_android_core.sync_line(s), "offline")
     s.want_refresh = false
     s.want_status = false
+    s.want_overview = false
     redspine_android_core.update(mut s, redspine_android_core.Msg.Idle)
     assert !s.loading && s.paired && s.books.len() == 2u64
 
@@ -577,4 +579,111 @@ test "reader display preferences adjust, clamp, persist, and reset" {
     assert parsed.reader_theme == 2u64 && !parsed.reader_continuous
     redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderDisplayReset)
     assert s.reader_prefs == redspine_android_core.reader.ReaderPrefs {} && s.want_relayout
+}
+
+test "reading overview parses, summarizes and drives navigation" {
+    let body = "{\"counts\":{\"unread\":3,\"reading\":1,\"finished\":8,\"with_progress\":2},\"entries\":[{\"work_id\":\"w1\",\"title\":\"The Quiet River\",\"authors\":[\"Ursula K. Le Guin\"],\"asset_id\":\"a1\",\"format\":\"epub\",\"coord_total\":704,\"coord_version\":\"epub_text_v1\",\"status\":\"reading\",\"rating\":4,\"covered_units\":302,\"annotation_count\":2,\"resume_device_id\":\"dev-1\",\"resume_page\":2,\"resume_global_offset\":302,\"resume_progression_milli\":428,\"resume_seq\":3},{\"work_id\":\"w2\",\"title\":\"Piranesi\",\"authors\":[\"Susanna Clarke\"],\"asset_id\":\"a2\",\"format\":\"epub\",\"coord_total\":100,\"coord_version\":\"epub_text_v1\",\"status\":\"unread\",\"rating\":0,\"covered_units\":0,\"annotation_count\":0,\"resume_device_id\":null,\"resume_page\":null,\"resume_global_offset\":null,\"resume_progression_milli\":null,\"resume_seq\":0}]}"
+    let raw = std.bytes.of_str(body)
+    let ov = match redspine_android_core.parse_overview(raw.view_of()) {
+        .Some(v) => v
+        .None => { assert false; redspine_android_core.ReadingOverview {} }
+    }
+    assert ov.counts.reading == 1u64 && ov.counts.finished == 8u64 && ov.counts.unread == 3u64
+    assert ov.entries.len() == 2u64
+    assert ov.entries[0].title == "The Quiet River" && ov.entries[0].authors[0] == "Ursula K. Le Guin"
+    assert redspine_android_core.entry_progress_milli(ov.entries[0]) == 428u64
+    assert redspine_android_core.entry_progress_pct(ov.entries[0]) == 42u64
+    assert redspine_android_core.entry_status_text(ov.entries[0]) == "Reading"
+    assert redspine_android_core.entry_status_text(ov.entries[1]) == "Not started"
+    assert redspine_android_core.entry_authors_text(ov.entries[0]) == "Ursula K. Le Guin"
+
+    let s = redspine_android_core.AppState {}
+    redspine_android_core.update(mut s, redspine_android_core.Msg.PairSucceeded("sng_secret", "dev-1"))
+    redspine_android_core.update(mut s, redspine_android_core.Msg.CatalogLoaded(sample_page()))
+    redspine_android_core.update(mut s, redspine_android_core.Msg.OverviewLoaded(ov))
+    assert s.overview_loaded && !s.overview_loading && s.overview.counts.finished == 8u64
+    assert redspine_android_core.overview_continue_count(s) == 1u64
+    let has_primary = match redspine_android_core.overview_primary_entry(s) {
+        .Some(_) => true
+        .None => false
+    }
+    assert has_primary
+
+    redspine_android_core.update(mut s, redspine_android_core.Msg.GotoReading)
+    assert s.screen is redspine_android_core.Screen.Reading
+    redspine_android_core.update(mut s, redspine_android_core.Msg.GotoSettings)
+    assert s.screen is redspine_android_core.Screen.Settings
+    redspine_android_core.update(mut s, redspine_android_core.Msg.ServerVersionLoaded("0.2.0".clone()))
+    assert s.server_version == "0.2.0"
+    assert std.text.contains(redspine_android_core.status_summary(s), "server_version=0.2.0")
+    assert std.text.contains(redspine_android_core.status_summary(s), "overview_finished=8")
+    redspine_android_core.update(mut s, redspine_android_core.Msg.GotoLibrary)
+    assert s.screen is redspine_android_core.Screen.Catalog
+
+    // Opening from Reading returns to Reading and refreshes the overview afterwards.
+    redspine_android_core.update(mut s, redspine_android_core.Msg.GotoReading)
+    redspine_android_core.update(mut s, redspine_android_core.Msg.OpenBook("w1".clone()))
+    assert s.screen is redspine_android_core.Screen.Reader
+    redspine_android_core.update(mut s, redspine_android_core.Msg.BackToCatalog)
+    assert s.screen is redspine_android_core.Screen.Reading && s.want_overview
+    redspine_android_core.update(mut s, redspine_android_core.Msg.OverviewFailed("offline".clone()))
+    assert !s.overview_loading && s.overview_error == "offline" && s.overview_loaded
+}
+
+test "catalog sort cycles recent, title and author" {
+    let body = "{\"items\":[{\"id\":\"w1\",\"title\":\"Zeta\",\"authors\":[\"Zed Author\"],\"revision\":1,\"formats\":[\"epub\"],\"is_physical\":true,\"read_status\":\"read\"},{\"id\":\"w2\",\"title\":\"alpha\",\"authors\":[\"Beta Writer\"],\"revision\":1,\"has_file\":true,\"is_physical\":true,\"read_status\":\"unread\"},{\"id\":\"w3\",\"title\":\"Beta\",\"authors\":[\"Alpha Writer\"],\"revision\":1,\"has_file\":true}],\"next_cursor\":null}"
+    let raw = std.bytes.of_str(body)
+    let page = match redspine_android_core.parse_catalog(raw.view_of()) {
+        .Some(p) => p
+        .None => { assert false; redspine_android_core.CatalogPage { items: [], next_cursor: .None } }
+    }
+    assert page.items[0].formats.len() == 1u64 && page.items[0].formats[0] == "epub"
+    assert page.items[0].is_physical && page.items[0].read_status == "read"
+    assert redspine_android_core.book_format_label(page.items[0]) == "EPUB"
+    assert redspine_android_core.book_read_label(page.items[0]) == "Finished"
+    assert redspine_android_core.book_format_label(page.items[1]) == "Print"
+    assert redspine_android_core.book_read_label(page.items[2]) == "Unread"
+
+    let s = redspine_android_core.AppState {}
+    redspine_android_core.update(mut s, redspine_android_core.Msg.CatalogLoaded(page))
+    assert redspine_android_core.sort_label(s) == "Recent"
+    let recent = redspine_android_core.catalog_order(s)
+    assert recent.len() == 3u64 && recent[0] == 0u64 && recent[2] == 2u64
+    redspine_android_core.update(mut s, redspine_android_core.Msg.CycleSort)
+    assert s.catalog_sort == 1u64 && redspine_android_core.sort_label(s) == "Title A-Z"
+    let by_title = redspine_android_core.catalog_order(s)
+    assert by_title[0] == 1u64 && by_title[1] == 2u64 && by_title[2] == 0u64
+    redspine_android_core.update(mut s, redspine_android_core.Msg.CycleSort)
+    assert s.catalog_sort == 2u64 && redspine_android_core.sort_label(s) == "Author A-Z"
+    let by_author = redspine_android_core.catalog_order(s)
+    assert by_author[0] == 2u64 && by_author[1] == 1u64 && by_author[2] == 0u64
+    redspine_android_core.update(mut s, redspine_android_core.Msg.CycleSort)
+    assert s.catalog_sort == 0u64 && redspine_android_core.sort_label(s) == "Recent"
+    redspine_android_core.update(mut s, redspine_android_core.Msg.ToggleHasFile)
+    assert redspine_android_core.catalog_order(s).len() == 2u64
+}
+
+test "server version health parsing and new screens draw" {
+    let raw = std.bytes.of_str("{\"status\":\"ok\",\"service\":\"redspine\",\"version\":\"0.2.0\"}")
+    let ver = match redspine_android_core.parse_health_version(raw.view_of()) {
+        .Some(v) => v
+        .None => "".clone()
+    }
+    assert ver == "0.2.0"
+    let bad = std.bytes.of_str("{\"status\":\"ok\"}")
+    assert redspine_android_core.parse_health_version(bad.view_of()).is_none()
+
+    let s = redspine_android_core.AppState { paired: true, screen: redspine_android_core.Screen.Reading, server_version: "0.2.0".clone() }
+    let v: ui.View<redspine_android_core.Msg> = ui.View.new<redspine_android_core.Msg>(512u64, 360.0, 720.0)
+    v.begin()
+    redspine_android_core.app_draw(s, mut v)
+    v.finish_build()
+    assert v.node_count() > 25u64
+
+    let s2 = redspine_android_core.AppState { paired: true, screen: redspine_android_core.Screen.Settings, server_version: "0.2.0".clone(), device_name: "Pixel Reader".clone() }
+    let v2: ui.View<redspine_android_core.Msg> = ui.View.new<redspine_android_core.Msg>(512u64, 360.0, 720.0)
+    v2.begin()
+    redspine_android_core.app_draw(s2, mut v2)
+    v2.finish_build()
+    assert v2.node_count() > 25u64
 }

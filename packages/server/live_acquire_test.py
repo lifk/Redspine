@@ -182,7 +182,7 @@ def main():
         check("retry completed acquisition -> 409", st == 409, f"status={st}")
 
         st, _, _, text, opts = req(a.port, "GET", "/api/v1/options", headers=cookie_h)
-        check("options GET reports env-enabled IRC acquisition", st == 200 and opts.get("acquisition_enabled") is True and opts.get("acquisition_source") == "environment" and opts.get("irc_host") == "127.0.0.1" and opts.get("irc_port") == mock_port and opts.get("metadata_openlibrary") is True, f"status={st} {text[:260]}")
+        check("options GET reports env-enabled IRC acquisition", st == 200 and opts.get("server_version") == "0.2.0" and opts.get("acquisition_enabled") is True and opts.get("acquisition_source") == "environment" and opts.get("irc_host") == "127.0.0.1" and opts.get("irc_port") == mock_port and opts.get("metadata_openlibrary") is True, f"status={st} {text[:260]}")
         st, _, _, text, _ = req(a.port, "PUT", "/api/v1/options", {"acquisition_enabled": True, "irc_host": "irc.example", "irc_port": 6697, "irc_channel": "#ebooks", "irc_bot": "search", "irc_nick": "Redspine", "irc_ca_file": "", "irc_timeout_ms": 15000}, headers=cookie_h)
         check("options PUT without CSRF -> 403", st == 403, f"status={st} {text[:160]}")
         st, _, _, text, _ = req(a.port, "PUT", "/api/v1/options", {"acquisition_enabled": True, "irc_host": "irc.example", "irc_port": 0, "irc_channel": "#ebooks", "irc_bot": "search", "irc_nick": "Redspine", "irc_ca_file": "", "irc_timeout_ms": 15000}, headers=web)
