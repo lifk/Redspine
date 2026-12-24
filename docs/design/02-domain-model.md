@@ -223,7 +223,7 @@ These are deliberately four different things.
 
 **Tag table:** `id`, `name` (display), `normalized` (NFKC → trim → case-fold, unique), `created_at`, `created_by`. `work_tag`: `work_id`, `tag_id`, `created_at`. No hierarchy.
 
-**Collection table:** `id`, `user_id`, `name`, `description?`, `sort_order`, `created_at`, `updated_at`, `deleted_at`. `collection_item`: `collection_id`, `work_id`, `position` (fractional or spaced integer for manual ordering), `added_at`; UNIQUE(`collection_id`, `work_id`). A collection lists works; physical shelf location stays on the copy.
+**Personal library / collection tables:** `personal_collection` carries `id`, `user_id`, `kind` (`library` or `collection`), `name`, `description`, `sort_order`, timestamps and soft delete; `personal_collection_item` links `collection_id` to `work_id` with `position` and `added_at`, UNIQUE(`collection_id`, `work_id`). A user always keeps at least one personal library by default; shelves are curated personal collections. Both list works; physical shelf location stays on the copy. Provider ratings persist separately in `work_metadata_score` (`work_id`, `source`, `source_ref`, `rating`, `rating_count`, `fetched_at`) as evidence for score filters, never as reading truth.
 
 **Provider subjects** (BISAC, BIC, LCSH, Open Library subjects, Google categories, Hardcover genres) are stored as metadata evidence with a suggested mapping. They never become curated genres automatically except through an optional explicit "bulk accept suggestions" action, which records `source = import`.
 

@@ -103,6 +103,21 @@ enum Msg {
     CatalogPrevPage
     CatalogNextPage
     CatalogToggleView
+    ToggleCatalogFilters
+    NewCollectionName(str)
+    CreateLibrary
+    CreateShelf
+    DeleteLibrary(str)
+    DeleteShelf(str)
+    FilterLibrary(str)
+    FilterCollection(str)
+    FilterAuthor(str)
+    FilterSeries(str)
+    FilterGenre(str)
+    FilterMinRating(str)
+    SortCatalog(str)
+    ClearCatalogFilters
+    ToggleWorkCollection(str, str, bool)
     OptionsHostChanged(str)
     OptionsPortChanged(str)
     OptionsChannelChanged(str)
@@ -124,6 +139,7 @@ priv fn on_setup_lib(move value: str) -> Msg { Msg.SetupLib(move value) }
 priv fn on_login_user(move value: str) -> Msg { Msg.LoginUser(move value) }
 priv fn on_login_pass(move value: str) -> Msg { Msg.LoginPass(move value) }
 priv fn on_search(move value: str) -> Msg { Msg.SearchChanged(move value) }
+priv fn on_new_collection_name(move value: str) -> Msg { Msg.NewCollectionName(move value) }
 priv fn on_add_title(move value: str) -> Msg { Msg.AddTitle(move value) }
 priv fn on_add_authors(move value: str) -> Msg { Msg.AddAuthors(move value) }
 priv fn on_add_subtitle(move value: str) -> Msg { Msg.AddSubtitle(move value) }
@@ -812,6 +828,9 @@ priv fn ui_book_card(mut v: ui.View<Msg>, key: str, slot: u64, w: redspine_web.m
                 if w.subtitle.len() > 0u64 {
                     v.text_box("subtitle", short_title(w.subtitle.clone(), max_title), .Fill, .Hug, sub_st)
                 }
+                if w.rating > 0.0 {
+                    v.text("rating", ui_rating_text(w.rating, w.rating_count), muted_st)
+                }
                 v.row("meta-row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
                     v.col("authors-col", ui.Box { w: .Fill, h: .Hug }, |mut v| {
                         v.text_box("authors", authors_text(w.clone()), .Fill, .Hug, muted_st)
@@ -877,6 +896,9 @@ priv fn ui_book_row(mut v: ui.View<Msg>, key: str, slot: u64, w: redspine_web.mo
                 v.text("subtitle", short_title(w.subtitle.clone(), max_title), sub_st)
             }
             v.text("authors", authors_text(w.clone()), muted_st)
+            if w.rating > 0.0 {
+                v.text("rating", ui_rating_text(w.rating, w.rating_count), muted_st)
+            }
         })
         v.button_box("details", "View details", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, ghost_st, Msg.OpenWork(w.id.clone()))
     })
@@ -1895,6 +1917,8 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                                             v.button_box("view-list", "List", .Hug, .Hug, seg_st, Msg.CatalogToggleView)
                                         }
                                     })
+                                    let filter_label = if s.organize_panel_open { "Hide filters" } else { "Filters & shelves" }
+                                    v.button_box("filters-toggle", filter_label, .Hug, .Hug, secondary_st, Msg.ToggleCatalogFilters)
                                     let count = ""
                                     count.push_u64(s.works.len())
                                     count.push(" books")
@@ -1932,6 +1956,164 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                             v.scroll("catalog-scroll-${s.view_rev}", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }, |mut v| {
                                 if s.catalog_notice.len() > 0 {
                                     v.text("catalog-notice", s.catalog_notice, success_st)
+                                }
+                                if redspine_web.model.Model.has_active_filters(s.clone()) {
+                                    v.row("active-filters-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                        let fl = "Active filters:"
+                                        if s.filter_library_id.len() > 0u64 {
+                                            for i in 0..s.facets.libraries.len() {
+                                                if s.facets.libraries[i].id == s.filter_library_id {
+                                                    fl.push(" library ")
+                                                    fl.push(s.facets.libraries[i].name.clone())
+                                                }
+                                            }
+                                        }
+                                        if s.filter_collection_id.len() > 0u64 {
+                                            for i in 0..s.facets.collections.len() {
+                                                if s.facets.collections[i].id == s.filter_collection_id {
+                                                    fl.push(" shelf ")
+                                                    fl.push(s.facets.collections[i].name.clone())
+                                                }
+                                            }
+                                        }
+                                        if s.filter_author.len() > 0u64 { fl.push(" author "); fl.push(s.filter_author.clone()) }
+                                        if s.filter_series.len() > 0u64 { fl.push(" series "); fl.push(s.filter_series.clone()) }
+                                        if s.filter_genre.len() > 0u64 { fl.push(" genre "); fl.push(s.filter_genre.clone()) }
+                                        if s.filter_min_rating.len() > 0u64 { fl.push(" rating ≥ "); fl.push(s.filter_min_rating.clone()) }
+                                        if s.catalog_sort.len() > 0u64 { fl.push(" sort "); fl.push(s.catalog_sort.clone()) }
+                                        v.text("active-filters-text", fl, caption_st)
+                                        v.spacer("active-filters-spacer", .Fill, .Hug)
+                                        v.button_styled("clear-filters", "Clear filters", secondary_st, Msg.ClearCatalogFilters)
+                                    })
+                                }
+                                if s.organize_panel_open {
+                                    let chip_st = v.style(ui.Style {
+                                        bg: .Some(ui.Color.srgb(24u8, 24u8, 29u8, 1.0)),
+                                        hover_bg: .Some(ui.Color.srgb(34u8, 34u8, 41u8, 1.0)),
+                                        color: .Some(ui.Color.srgb(222u8, 216u8, 209u8, 1.0)),
+                                        radius: 999.0,
+                                        pad: ui.Insets.xy(10.0, 5.0),
+                                        border_w: 1.0,
+                                        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.09)),
+                                        font: ui.Font { scale: 0.78, face: 1u8 }
+                                    })
+                                    let chip_on_st = v.style(ui.Style {
+                                        bg: .Some(ui.Color.srgb(64u8, 24u8, 36u8, 1.0)),
+                                        hover_bg: .Some(ui.Color.srgb(82u8, 30u8, 46u8, 1.0)),
+                                        color: .Some(ui.Color.srgb(255u8, 228u8, 232u8, 1.0)),
+                                        radius: 999.0,
+                                        pad: ui.Insets.xy(10.0, 5.0),
+                                        border_w: 1.0,
+                                        border: .Some(ui.Color.srgb(217u8, 38u8, 70u8, 0.55)),
+                                        font: ui.Font { scale: 0.78, face: 2u8 }
+                                    })
+                                    let danger_st = v.style(ui.Style {
+                                        bg: .None,
+                                        hover_bg: .Some(ui.Color.srgb(64u8, 24u8, 32u8, 1.0)),
+                                        color: .Some(ui.Color.srgb(236u8, 150u8, 160u8, 1.0)),
+                                        radius: 999.0,
+                                        pad: ui.Insets.xy(8.0, 5.0),
+                                        border_w: 0.0,
+                                        font: ui.Font { scale: 0.76, face: 1u8 }
+                                    })
+                                    v.col("filters-panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 10.0, pad: ui.Insets.all(14.0) }, |mut v| {
+                                        v.text("filters-heading", "Libraries, shelves & automatic filters", heading_st)
+                                        if s.facets_error.len() > 0u64 { v.text("filters-error", s.facets_error, error_st) }
+                                        if s.organize_error.len() > 0u64 { v.text("organize-error", s.organize_error, error_st) }
+                                        if s.organize_notice.len() > 0u64 { v.text("organize-notice", s.organize_notice, success_st) }
+                                        v.row("new-collection-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }, |mut v| {
+                                            v.col("new-collection-col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                                                v.text("new-collection-label", "New library or shelf", label_st)
+                                                v.field("new-collection-name", "Name (e.g. Favorites)", s.new_collection_name, ui.FieldSpec { style: field_st }, on_new_collection_name)
+                                            })
+                                            v.button_box("create-library", "Add library", .Hug, .Hug, secondary_st, Msg.CreateLibrary)
+                                            v.button_box("create-shelf", "Add shelf", .Hug, .Hug, secondary_st, Msg.CreateShelf)
+                                        })
+                                        if !s.facets_loaded {
+                                            v.text("filters-loading", "Loading libraries, shelves and facets…", muted_st)
+                                        }
+                                        v.text("filter-libraries-label", "Libraries", label_st)
+                                        if s.facets.libraries.len() == 0u64 {
+                                            v.text("filter-libraries-empty", "No libraries yet.", muted_st)
+                                        }
+                                        for i in 0..s.facets.libraries.len() {
+                                            let lib = s.facets.libraries[i].clone()
+                                            let selected = s.filter_library_id == lib.id
+                                            let ll = lib.name.clone()
+                                            ll.push(" (")
+                                            ll.push_u64(lib.work_count)
+                                            ll.push(")")
+                                            v.row("filter-library-row-${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                                v.button_box("filter-library-${i}", ll, .Hug, .Hug, if selected { chip_on_st } else { chip_st }, Msg.FilterLibrary(lib.id.clone()))
+                                                v.spacer("filter-library-spacer-${i}", .Fill, .Hug)
+                                                if s.facets.libraries.len() > 1u64 {
+                                                    v.button_box("delete-library-${i}", "Delete", .Hug, .Hug, danger_st, Msg.DeleteLibrary(lib.id.clone()))
+                                                }
+                                            })
+                                        }
+                                        v.text("filter-collections-label", "Shelves & collections", label_st)
+                                        if s.facets.collections.len() == 0u64 {
+                                            v.text("filter-collections-empty", "No shelves yet — add one above to curate your own sets.", muted_st)
+                                        }
+                                        for i in 0..s.facets.collections.len() {
+                                            let col = s.facets.collections[i].clone()
+                                            let selected = s.filter_collection_id == col.id
+                                            let cl = col.name.clone()
+                                            cl.push(" (")
+                                            cl.push_u64(col.work_count)
+                                            cl.push(")")
+                                            v.row("filter-collection-row-${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                                v.button_box("filter-collection-${i}", cl, .Hug, .Hug, if selected { chip_on_st } else { chip_st }, Msg.FilterCollection(col.id.clone()))
+                                                v.spacer("filter-collection-spacer-${i}", .Fill, .Hug)
+                                                v.button_box("delete-collection-${i}", "Delete", .Hug, .Hug, danger_st, Msg.DeleteShelf(col.id.clone()))
+                                            })
+                                        }
+                                        v.text("filter-genres-label", "Genres", label_st)
+                                        let gn = if s.facets.genres.len() > 12u64 { 12u64 } else { s.facets.genres.len() }
+                                        for i in 0..gn {
+                                            let g = s.facets.genres[i].clone()
+                                            let selected = s.filter_genre == g.name
+                                            let gl = g.name.clone()
+                                            gl.push(" (")
+                                            gl.push_u64(g.count)
+                                            gl.push(")")
+                                            v.button_box("filter-genre-${i}", gl, .Hug, .Hug, if selected { chip_on_st } else { chip_st }, Msg.FilterGenre(g.name.clone()))
+                                        }
+                                        v.text("filter-authors-label", "Authors", label_st)
+                                        let an = if s.facets.authors.len() > 12u64 { 12u64 } else { s.facets.authors.len() }
+                                        for i in 0..an {
+                                            let au = s.facets.authors[i].clone()
+                                            let selected = s.filter_author == au.name
+                                            let al = au.name.clone()
+                                            al.push(" (")
+                                            al.push_u64(au.count)
+                                            al.push(")")
+                                            v.button_box("filter-author-${i}", al, .Hug, .Hug, if selected { chip_on_st } else { chip_st }, Msg.FilterAuthor(au.name.clone()))
+                                        }
+                                        v.text("filter-series-label", "Series", label_st)
+                                        let sn = if s.facets.series.len() > 12u64 { 12u64 } else { s.facets.series.len() }
+                                        for i in 0..sn {
+                                            let se = s.facets.series[i].clone()
+                                            let selected = s.filter_series == se.name
+                                            let sl = se.name.clone()
+                                            sl.push(" (")
+                                            sl.push_u64(se.count)
+                                            sl.push(")")
+                                            v.button_box("filter-series-${i}", sl, .Hug, .Hug, if selected { chip_on_st } else { chip_st }, Msg.FilterSeries(se.name.clone()))
+                                        }
+                                        v.row("filter-rating-sort-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                            v.text("filter-rating-label", "Rating", label_st)
+                                            v.button_box("filter-rating-40", "4.0+", .Hug, .Hug, if s.filter_min_rating == "4.0" { chip_on_st } else { chip_st }, Msg.FilterMinRating("4.0".clone()))
+                                            v.button_box("filter-rating-45", "4.5+", .Hug, .Hug, if s.filter_min_rating == "4.5" { chip_on_st } else { chip_st }, Msg.FilterMinRating("4.5".clone()))
+                                            v.spacer("filter-sort-spacer", .Fill, .Hug)
+                                            v.text("filter-sort-label", "Sort", label_st)
+                                            v.button_box("sort-recent", "Recent", .Hug, .Hug, if s.catalog_sort.len() == 0u64 || s.catalog_sort == "recent" { chip_on_st } else { chip_st }, Msg.SortCatalog("".clone()))
+                                            v.button_box("sort-title", "Title", .Hug, .Hug, if s.catalog_sort == "title" { chip_on_st } else { chip_st }, Msg.SortCatalog("title".clone()))
+                                            v.button_box("sort-author", "Author", .Hug, .Hug, if s.catalog_sort == "author" { chip_on_st } else { chip_st }, Msg.SortCatalog("author".clone()))
+                                            v.button_box("sort-rating", "Rating", .Hug, .Hug, if s.catalog_sort == "rating" { chip_on_st } else { chip_st }, Msg.SortCatalog("rating".clone()))
+                                        })
+                                        v.button_styled("filters-clear-inline", "Clear all filters", secondary_st, Msg.ClearCatalogFilters)
+                                    })
                                 }
                                 if s.overview_loading && s.overview.is_none() {
                                     v.text("overview-loading", "Loading reading overview…", muted_st)
@@ -3087,6 +3269,25 @@ pub fn draw(s: redspine_web.model.Model, mut v: ui.View<Msg>) {
                                                     if facts.len() > 0u64 {
                                                         ui_para(mut v, "work-hero-facts", facts, caption_st)
                                                     }
+                                                    if s.facets.libraries.len() > 0u64 || s.facets.collections.len() > 0u64 {
+                                                        v.col("work-shelves", ui.Box { w: .Fill, h: .Hug, gap: 5.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }, |mut v| {
+                                                            v.text("work-shelves-label", "Libraries & shelves", label_st)
+                                                            for i in 0..s.facets.libraries.len() {
+                                                                let lib = s.facets.libraries[i].clone()
+                                                                let inside = redspine_web.model.collection_contains(lib.clone(), w.id.clone())
+                                                                let lbl = if inside { "✓ In " } else { "+ Add to " }
+                                                                lbl.push(lib.name.clone())
+                                                                v.button_box("work-library-${i}", lbl, .Hug, .Hug, secondary_st, Msg.ToggleWorkCollection("library".clone(), lib.id.clone(), !inside))
+                                                            }
+                                                            for i in 0..s.facets.collections.len() {
+                                                                let col = s.facets.collections[i].clone()
+                                                                let inside = redspine_web.model.collection_contains(col.clone(), w.id.clone())
+                                                                let lbl = if inside { "✓ In " } else { "+ Add to " }
+                                                                lbl.push(col.name.clone())
+                                                                v.button_box("work-collection-${i}", lbl, .Hug, .Hug, secondary_st, Msg.ToggleWorkCollection("collection".clone(), col.id.clone(), !inside))
+                                                            }
+                                                        })
+                                                    }
                                                     v.row("work-hero-actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }, |mut v| {
                                                         v.button_styled("hero-add-copy", "Add a copy", secondary_st, Msg.AddPhysicalCopy)
                                                     })
@@ -3685,6 +3886,21 @@ pub fn on(mut s: redspine_web.model.Model, move msg: Msg, move cmds: ui.Cmds<Msg
             s.catalog_list_view = !s.catalog_list_view
             s.view_rev = s.view_rev + 1u64
         }
+        Msg.ToggleCatalogFilters => s.toggle_organize_panel()
+        Msg.NewCollectionName(value) => s.set_new_collection_name(value)
+        Msg.CreateLibrary => s.create_personal_collection("library".clone())
+        Msg.CreateShelf => s.create_personal_collection("collection".clone())
+        Msg.DeleteLibrary(id) => s.delete_personal_collection("library".clone(), id)
+        Msg.DeleteShelf(id) => s.delete_personal_collection("collection".clone(), id)
+        Msg.FilterLibrary(id) => s.toggle_library_filter(id)
+        Msg.FilterCollection(id) => s.toggle_collection_filter(id)
+        Msg.FilterAuthor(name) => s.toggle_author_filter(name)
+        Msg.FilterSeries(name) => s.toggle_series_filter(name)
+        Msg.FilterGenre(name) => s.toggle_genre_filter(name)
+        Msg.FilterMinRating(rating) => s.toggle_min_rating_filter(rating)
+        Msg.SortCatalog(sort) => s.set_catalog_sort(sort)
+        Msg.ClearCatalogFilters => s.clear_catalog_filters()
+        Msg.ToggleWorkCollection(kind, id, present) => s.set_work_collection(kind, id, s.work_detail_id.clone(), present)
         Msg.OptionsHostChanged(value) => {
             s.opt_irc_host = move value
             s.options_error = ""

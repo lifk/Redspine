@@ -64,6 +64,17 @@ priv const ROUTE_SYNC_ARCHIVE: u32 = 61u32
 priv const ROUTE_OPTIONS_GET: u32 = 62u32
 priv const ROUTE_OPTIONS_PUT: u32 = 63u32
 priv const ROUTE_ACQ_SELECT: u32 = 64u32
+priv const ROUTE_LIBRARIES_GET: u32 = 65u32
+priv const ROUTE_LIBRARIES_POST: u32 = 66u32
+priv const ROUTE_LIBRARY_PATCH: u32 = 67u32
+priv const ROUTE_LIBRARY_DELETE: u32 = 68u32
+priv const ROUTE_LIBRARY_ITEMS_POST: u32 = 69u32
+priv const ROUTE_COLLECTIONS_GET: u32 = 70u32
+priv const ROUTE_COLLECTIONS_POST: u32 = 71u32
+priv const ROUTE_COLLECTION_PATCH: u32 = 72u32
+priv const ROUTE_COLLECTION_DELETE: u32 = 73u32
+priv const ROUTE_COLLECTION_ITEMS_POST: u32 = 74u32
+priv const ROUTE_CATALOG_FACETS: u32 = 75u32
 
 priv const API_CSP: str = "default-src 'none'; frame-ancestors 'none'"
 priv const ADMIN_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
@@ -338,6 +349,17 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         b.add_with_plan(http.Method.Delete, "/api/v1/works/{id}/cover", ROUTE_WORK_COVER_DELETE, discard)?
         b.add_with_plan(http.Method.Get, "/api/v1/annotations", ROUTE_ANNOTATIONS, discard)?
         b.add_with_plan(http.Method.Get, "/api/v1/reading/overview", ROUTE_READING_OVERVIEW, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/libraries", ROUTE_LIBRARIES_GET, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/libraries", ROUTE_LIBRARIES_POST, work_buf)?
+        b.add_with_plan(http.Method.Patch, "/api/v1/libraries/{id}", ROUTE_LIBRARY_PATCH, work_buf)?
+        b.add_with_plan(http.Method.Delete, "/api/v1/libraries/{id}", ROUTE_LIBRARY_DELETE, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/libraries/{id}/items", ROUTE_LIBRARY_ITEMS_POST, work_buf)?
+        b.add_with_plan(http.Method.Get, "/api/v1/collections", ROUTE_COLLECTIONS_GET, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/collections", ROUTE_COLLECTIONS_POST, work_buf)?
+        b.add_with_plan(http.Method.Patch, "/api/v1/collections/{id}", ROUTE_COLLECTION_PATCH, work_buf)?
+        b.add_with_plan(http.Method.Delete, "/api/v1/collections/{id}", ROUTE_COLLECTION_DELETE, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/collections/{id}/items", ROUTE_COLLECTION_ITEMS_POST, work_buf)?
+        b.add_with_plan(http.Method.Get, "/api/v1/catalog/facets", ROUTE_CATALOG_FACETS, discard)?
         b.add_with_plan(http.Method.Get, "/admin", ROUTE_ADMIN_INDEX, discard)?
         b.add_with_plan(http.Method.Get, "/admin/", ROUTE_ADMIN_INDEX_SLASH, discard)?
         b.add_with_plan(http.Method.Get, "/admin/{file}", ROUTE_ADMIN_FILE, discard)?
@@ -525,6 +547,39 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         }
         if rid == ROUTE_WORK_COVER_DELETE {
             return http.Outcome.Reply(handle_work_cover_delete(req))
+        }
+        if rid == ROUTE_LIBRARIES_GET {
+            return http.Outcome.Reply(handle_collection_list(req, "library".clone()))
+        }
+        if rid == ROUTE_LIBRARIES_POST {
+            return http.Outcome.Reply(handle_collection_create(req, "library".clone()))
+        }
+        if rid == ROUTE_LIBRARY_PATCH {
+            return http.Outcome.Reply(handle_collection_patch(req, "library".clone()))
+        }
+        if rid == ROUTE_LIBRARY_DELETE {
+            return http.Outcome.Reply(handle_collection_delete(req, "library".clone()))
+        }
+        if rid == ROUTE_LIBRARY_ITEMS_POST {
+            return http.Outcome.Reply(handle_collection_item(req, "library".clone()))
+        }
+        if rid == ROUTE_COLLECTIONS_GET {
+            return http.Outcome.Reply(handle_collection_list(req, "collection".clone()))
+        }
+        if rid == ROUTE_COLLECTIONS_POST {
+            return http.Outcome.Reply(handle_collection_create(req, "collection".clone()))
+        }
+        if rid == ROUTE_COLLECTION_PATCH {
+            return http.Outcome.Reply(handle_collection_patch(req, "collection".clone()))
+        }
+        if rid == ROUTE_COLLECTION_DELETE {
+            return http.Outcome.Reply(handle_collection_delete(req, "collection".clone()))
+        }
+        if rid == ROUTE_COLLECTION_ITEMS_POST {
+            return http.Outcome.Reply(handle_collection_item(req, "collection".clone()))
+        }
+        if rid == ROUTE_CATALOG_FACETS {
+            return http.Outcome.Reply(handle_catalog_facets(req))
         }
         if rid == ROUTE_ADMIN_INDEX || rid == ROUTE_ADMIN_INDEX_SLASH {
             return http.Outcome.Reply(serve_admin_index())
@@ -781,10 +836,10 @@ fn handle_me(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock }
 }
 
 fn handle_works_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
-    match authenticate_any(req) {
+    let user_id: str = match authenticate_any(req) {
+        .Web(s) => s.user.id.clone(),
+        .Device(d) => d.user.id.clone(),
         .None => return error_401(),
-        .Web(_) => (),
-        .Device(_) => (),
     }
     let raw_query: str = match (try std.text.from_utf8_slice(req.query())) {
         .Ok(s) => s,
@@ -795,13 +850,37 @@ fn handle_works_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.
     } catch {
         _ => return error_400("malformed_request", "malformed query string"),
     }
-    let q: str = ""
-    let limit: u64 = 50u64
+    let fq: WorksQuery = WorksQuery {}
     for i in 0..pairs.len() {
-        if pairs[i].0 == "q" {
-            q = pairs[i].1.clone()
-        } else if pairs[i].0 == "limit" {
-            let v: str = pairs[i].1.trim().clone()
+        let key: str = pairs[i].0.clone()
+        let val: str = pairs[i].1.clone()
+        if key == "q" {
+            fq.q = val
+        } else if key == "author" {
+            fq.author = val.trim().clone()
+        } else if key == "series" {
+            fq.series = val.trim().clone()
+        } else if key == "genre" {
+            fq.genre = val.trim().clone()
+        } else if key == "library" || key == "library_id" {
+            fq.library_id = val.trim().clone()
+        } else if key == "collection" || key == "collection_id" {
+            fq.collection_id = val.trim().clone()
+        } else if key == "sort" {
+            let s: str = val.trim().clone()
+            if !(s == "" || s == "recent" || s == "title" || s == "author" || s == "rating") {
+                return error_422("sort must be recent, title, author or rating")
+            }
+            fq.sort = s
+        } else if key == "min_rating" {
+            let v: str = val.trim().clone()
+            let parsed: f64 = try { std.num.parse_f64(v)? } catch { _ => return error_422("min_rating must be a number between 0 and 5") }
+            if parsed < 0.0 || parsed > 5.0 {
+                return error_422("min_rating must be between 0 and 5")
+            }
+            fq.min_rating = parsed
+        } else if key == "limit" {
+            let v: str = val.trim().clone()
             if v.len() == 0u64 {
                 return error_422("limit must be a positive integer")
             }
@@ -813,21 +892,18 @@ fn handle_works_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.
             if parsed == 0u64 {
                 return error_422("limit must be a positive integer")
             }
-            limit = if parsed > 200u64 { 200u64 } else { parsed }
+            fq.limit = if parsed > 200u64 { 200u64 } else { parsed }
         }
     }
-    let items: Vec<WorkView> = if q.trim().len() == 0u64 {
-        match (try list_works(limit)) {
-            .Ok(v) => v,
-            .Err(_) => return error_500(),
-        }
-    } else {
-        match (try search_works(q.trim().clone(), limit)) {
-            .Ok(v) => v,
-            .Err(_) => return error_500(),
-        }
+    let items: Vec<WorkView> = match (try query_works(user_id.clone(), fq)) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
     }
-    let page: CatalogPage = CatalogPage { items, next_cursor: Option.None }
+    let facets: CatalogFacets = match catalog_facets_for(user_id, now_ms()) {
+        .Some(v) => v,
+        .None => return error_500(),
+    }
+    let page: CatalogPage = CatalogPage { items, next_cursor: Option.None, facets: facets }
     http.Response.json(200u16, page)
 }
 

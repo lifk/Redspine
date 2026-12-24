@@ -1,0 +1,481 @@
+/// Personal libraries/shelves, membership, catalog filters and automatic classification facets.
+namespace redspine_server
+
+pub const ORGANIZE_NAME_MAX: u64 = 80u64
+pub const ORGANIZE_DESC_MAX: u64 = 500u64
+pub const ORGANIZE_BODY_MAX: u64 = 8_192u64
+
+@derive(sql.Row)
+struct CollectionRow {
+    id: str,
+    kind: str,
+    name: str,
+    description: str,
+    sort_order: i64,
+    created_at: i64,
+    updated_at: i64,
+    work_count: i64,
+}
+
+@derive(sql.Row)
+struct CollectionIdRow {
+    id: str,
+}
+
+@derive(sql.Row)
+struct WorkIdRow {
+    work_id: str,
+}
+
+@derive(sql.Row)
+struct FacetRow {
+    name: str,
+    count: i64,
+}
+
+@derive(std.Json)
+pub struct CollectionView {
+    pub id: str,
+    pub kind: str,
+    pub name: str,
+    pub description: str,
+    pub sort_order: u64,
+    pub work_count: u64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub work_ids: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct CollectionList {
+    pub items: Vec<CollectionView>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct CollectionCreateRequest {
+    name: str,
+    description: Option<str> = Option.None,
+    sort_order: Option<u64> = Option.None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct CollectionPatchRequest {
+    name: Option<str> = Option.None,
+    description: Option<str> = Option.None,
+    sort_order: Option<u64> = Option.None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct CollectionItemRequest {
+    work_id: str,
+    present: bool,
+}
+
+@derive(std.Json)
+pub struct FacetCount {
+    pub name: str,
+    pub count: u64,
+}
+
+@derive(std.Json)
+pub struct CatalogFacets {
+    pub authors: Vec<FacetCount>,
+    pub series: Vec<FacetCount>,
+    pub genres: Vec<FacetCount>,
+    pub libraries: Vec<CollectionView>,
+    pub collections: Vec<CollectionView>,
+}
+
+fn organize_user_id(req: http.Request) -> Option<str> needs { sql.Db, std.sys.Clock } {
+    match authenticate_any(req) {
+        .Web(s) => Option.Some(s.user.id.clone()),
+        .Device(d) => Option.Some(d.user.id.clone()),
+        .None => Option.None,
+    }
+}
+
+fn organize_work_ids(collection_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<WorkIdRow> = sql.query_as<WorkIdRow>(
+        "SELECT i.work_id AS work_id FROM personal_collection_item i JOIN works w ON w.id = i.work_id WHERE i.collection_id = ? AND w.deleted_at IS NULL ORDER BY i.position ASC, i.added_at ASC, i.work_id ASC",
+        [sql.text(collection_id)],
+    )?
+    let out: Vec<str> = Vec.with_capacity<str>(rows.len())
+    for i in 0..rows.len() { out.push(rows[i].work_id.clone()) }
+    out
+}
+
+fn organize_collection_view(id: str, user_id: str, kind: str) -> Option<CollectionView> needs { sql.Db } {
+    let row: Option<CollectionRow> = try {
+        sql.query_opt<CollectionRow>(
+            "SELECT c.id AS id, c.kind AS kind, c.name AS name, c.description AS description, c.sort_order AS sort_order, c.created_at AS created_at, c.updated_at AS updated_at, (SELECT count(*) FROM personal_collection_item i JOIN works w ON w.id = i.work_id AND w.deleted_at IS NULL WHERE i.collection_id = c.id) AS work_count FROM personal_collection c WHERE c.id = ? AND c.user_id = ? AND c.kind = ? AND c.deleted_at IS NULL LIMIT 1",
+            [sql.text(id), sql.text(user_id), sql.text(kind)],
+        )?
+    } catch { _ => return Option.None }
+    let r: CollectionRow = match row { .Some(v) => v, .None => return Option.None }
+    let work_ids: Vec<str> = match (try organize_work_ids(r.id.clone())) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<str>(),
+    }
+    Option.Some(CollectionView {
+        id: r.id,
+        kind: r.kind,
+        name: r.name,
+        description: r.description,
+        sort_order: if r.sort_order > 0i64 { r.sort_order.to_u64() } else { 0u64 },
+        work_count: if r.work_count > 0i64 { r.work_count.to_u64() } else { 0u64 },
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        work_ids: work_ids,
+    })
+}
+
+fn organize_ensure_default_library(user_id: str, kind: str, now_ms: i64) -> bool needs { sql.Db } {
+    if kind != "library" { return true }
+    let count: i64 = match (try sql.scalar<i64>("SELECT count(*) FROM personal_collection WHERE user_id = ? AND kind = 'library' AND deleted_at IS NULL", [sql.text(user_id.clone())])) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if count > 0i64 { return true }
+    let lib_name: str = match (try sql.scalar_opt<str>("SELECT value AS value FROM server_meta WHERE key = 'library_name' LIMIT 1", [])) {
+        .Ok(Option.Some(v)) => {
+            let t: str = v.trim().clone()
+            if t.len() > 0u64 { t } else { "My Library".clone() }
+        }
+        _ => "My Library".clone(),
+    }
+    let id: str = "lib-${user_id}"
+    match (try {
+        let _ = sql.exec(
+            "INSERT OR IGNORE INTO personal_collection (id, user_id, kind, name, description, sort_order, created_at, updated_at) VALUES (?, ?, 'library', ?, '', 0, ?, ?)",
+            [sql.text(id), sql.text(user_id), sql.text(lib_name), sql.int(now_ms), sql.int(now_ms)],
+        )?
+        true
+    }) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+fn organize_name_ok(name: str) -> bool {
+    let t: str = name.trim().clone()
+    t.len() > 0u64 && t.len() <= ORGANIZE_NAME_MAX
+}
+
+fn organize_name_taken(user_id: str, kind: str, name: str, exclude_id: str) -> bool needs { sql.Db } {
+    let n: i64 = match (try sql.scalar<i64>(
+        "SELECT count(*) FROM personal_collection WHERE user_id = ? AND kind = ? AND lower(name) = lower(?) AND deleted_at IS NULL AND id != ?",
+        [sql.text(user_id), sql.text(kind), sql.text(name.trim().clone()), sql.text(exclude_id)],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => 0i64,
+    }
+    n > 0i64
+}
+
+fn organize_list_views(user_id: str, kind: str, now: i64) -> Option<Vec<CollectionView>> needs { sql.Db } {
+    if !organize_ensure_default_library(user_id.clone(), kind.clone(), now) {
+        return Option.None
+    }
+    let ids: Vec<CollectionIdRow> = match (try sql.query_as<CollectionIdRow>(
+        "SELECT id AS id FROM personal_collection WHERE user_id = ? AND kind = ? AND deleted_at IS NULL ORDER BY sort_order ASC, lower(name) ASC, created_at ASC",
+        [sql.text(user_id.clone()), sql.text(kind.clone())],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    let items: Vec<CollectionView> = Vec.with_capacity<CollectionView>(ids.len())
+    for i in 0..ids.len() {
+        match organize_collection_view(ids[i].id.clone(), user_id.clone(), kind.clone()) {
+            .Some(v) => items.push(v),
+            .None => (),
+        }
+    }
+    Option.Some(items)
+}
+
+/// GET /api/v1/libraries or /api/v1/collections — personal lists, default library ensured.
+pub fn handle_collection_list(req: http.Request, kind: str) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user_id: str = match organize_user_id(req) {
+        .Some(v) => v,
+        .None => return error_401(),
+    }
+    match organize_list_views(user_id, kind, now_ms()) {
+        .Some(items) => http.Response.json(200u16, CollectionList { items: items }),
+        .None => error_500(),
+    }
+}
+
+/// POST /api/v1/libraries or /api/v1/collections — create a personal collection/shelf/library.
+pub fn handle_collection_create(req: http.Request, kind: str) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let text: str = match read_json_limited(req, ORGANIZE_BODY_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 8 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: CollectionCreateRequest = try {
+        std.json.decode<CollectionCreateRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown collection field"),
+    }
+    if !organize_name_ok(input.name.clone()) {
+        return error_422("name must be 1..80 characters")
+    }
+    let name: str = input.name.trim().clone()
+    if organize_name_taken(user.id.clone(), kind.clone(), name.clone(), "".clone()) {
+        return problem_response(409u16, "Conflict", "collection_name_conflict", "a collection with that name already exists")
+    }
+    let description: str = match input.description {
+        .Some(v) => {
+            let d: str = v.trim().clone()
+            if d.len() > ORGANIZE_DESC_MAX { return error_422("description must be at most 500 characters") }
+            d
+        }
+        .None => "".clone(),
+    }
+    let sort_order: u64 = match input.sort_order {
+        .Some(n) => {
+            if n > 1_000_000u64 { return error_422("sort_order must be at most 1000000") }
+            n
+        }
+        .None => 0u64,
+    }
+    let id: str = match new_uuid() {
+        .Some(v) => v,
+        .None => return error_500(),
+    }
+    let now: i64 = now_ms()
+    let ok: bool = try {
+        let _ = sql.exec(
+            "INSERT INTO personal_collection (id, user_id, kind, name, description, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [sql.text(id.clone()), sql.text(user.id.clone()), sql.text(kind.clone()), sql.text(name.clone()), sql.text(description.clone()), sql.int(sort_order.to_i64()), sql.int(now), sql.int(now)],
+        )?
+        true
+    } catch { _ => false }
+    if !ok { return error_500() }
+    match organize_collection_view(id, user.id.clone(), kind) {
+        .Some(v) => http.Response.json(201u16, v),
+        .None => error_500(),
+    }
+}
+
+/// PATCH /api/v1/libraries/{id} or /api/v1/collections/{id} — rename/reorder a personal collection.
+pub fn handle_collection_patch(req: http.Request, kind: str) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("collection not found") }
+    let current: CollectionView = match organize_collection_view(id.clone(), user.id.clone(), kind.clone()) {
+        .Some(v) => v,
+        .None => return error_404_detail("collection not found"),
+    }
+    let text: str = match read_json_limited(req, ORGANIZE_BODY_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 8 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: CollectionPatchRequest = try {
+        std.json.decode<CollectionPatchRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown collection field"),
+    }
+    if input.name is .None && input.description is .None && input.sort_order is .None {
+        return error_422("provide at least one of name, description, sort_order")
+    }
+    let new_name: str = match input.name {
+        .Some(v) => {
+            if !organize_name_ok(v.clone()) { return error_422("name must be 1..80 characters") }
+            let n: str = v.trim().clone()
+            if organize_name_taken(user.id.clone(), kind.clone(), n.clone(), id.clone()) {
+                return problem_response(409u16, "Conflict", "collection_name_conflict", "a collection with that name already exists")
+            }
+            n
+        }
+        .None => current.name.clone(),
+    }
+    let new_desc: str = match input.description {
+        .Some(v) => {
+            let d: str = v.trim().clone()
+            if d.len() > ORGANIZE_DESC_MAX { return error_422("description must be at most 500 characters") }
+            d
+        }
+        .None => current.description.clone(),
+    }
+    let new_sort: u64 = match input.sort_order {
+        .Some(n) => {
+            if n > 1_000_000u64 { return error_422("sort_order must be at most 1000000") }
+            n
+        }
+        .None => current.sort_order,
+    }
+    let now: i64 = now_ms()
+    let ok: bool = try {
+        let _ = sql.exec(
+            "UPDATE personal_collection SET name = ?, description = ?, sort_order = ?, updated_at = ? WHERE id = ? AND user_id = ? AND kind = ? AND deleted_at IS NULL",
+            [sql.text(new_name), sql.text(new_desc), sql.int(new_sort.to_i64()), sql.int(now), sql.text(id.clone()), sql.text(user.id.clone()), sql.text(kind.clone())],
+        )?
+        true
+    } catch { _ => false }
+    if !ok { return error_500() }
+    match organize_collection_view(id, user.id.clone(), kind) {
+        .Some(v) => http.Response.json(200u16, v),
+        .None => error_404_detail("collection not found"),
+    }
+}
+
+/// DELETE /api/v1/libraries/{id} or /api/v1/collections/{id} — soft-delete; the last library is kept.
+pub fn handle_collection_delete(req: http.Request, kind: str) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("collection not found") }
+    match organize_collection_view(id.clone(), user.id.clone(), kind.clone()) {
+        .Some(_) => (),
+        .None => return error_404_detail("collection not found"),
+    }
+    if kind == "library" {
+        let active: i64 = try {
+            sql.scalar<i64>("SELECT count(*) FROM personal_collection WHERE user_id = ? AND kind = 'library' AND deleted_at IS NULL", [sql.text(user.id.clone())])?
+        } catch { _ => return error_500() }
+        if active <= 1i64 { return error_422("at least one library is required") }
+    }
+    let now: i64 = now_ms()
+    let ok: bool = try {
+        let _ = sql.exec(
+            "UPDATE personal_collection SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ? AND kind = ? AND deleted_at IS NULL",
+            [sql.int(now), sql.int(now), sql.text(id), sql.text(user.id), sql.text(kind)],
+        )?
+        true
+    } catch { _ => false }
+    if !ok { return error_500() }
+    http.Response.no_content()
+}
+
+/// POST /api/v1/libraries/{id}/items or /api/v1/collections/{id}/items — add/remove a work.
+pub fn handle_collection_item(req: http.Request, kind: str) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("collection not found") }
+    match organize_collection_view(id.clone(), user.id.clone(), kind.clone()) {
+        .Some(_) => (),
+        .None => return error_404_detail("collection not found"),
+    }
+    let text: str = match read_json_limited(req, ORGANIZE_BODY_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 8 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: CollectionItemRequest = try {
+        std.json.decode<CollectionItemRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown collection item field"),
+    }
+    let work_id: str = input.work_id.trim().clone()
+    if work_id.len() == 0u64 { return error_422("work_id is required") }
+    let exists: i64 = match (try sql.scalar<i64>("SELECT count(*) FROM works WHERE id = ? AND deleted_at IS NULL", [sql.text(work_id.clone())])) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    if exists == 0i64 { return error_404_detail("work not found") }
+    let now: i64 = now_ms()
+    let ok: bool = if input.present {
+        try {
+            let pos: i64 = sql.scalar<i64>("SELECT count(*) FROM personal_collection_item WHERE collection_id = ?", [sql.text(id.clone())])?
+            let _ = sql.exec(
+                "INSERT OR IGNORE INTO personal_collection_item (collection_id, work_id, added_at, position) VALUES (?, ?, ?, ?)",
+                [sql.text(id.clone()), sql.text(work_id.clone()), sql.int(now), sql.int(pos)],
+            )?
+            true
+        } catch { _ => false }
+    } else {
+        try {
+            let _ = sql.exec("DELETE FROM personal_collection_item WHERE collection_id = ? AND work_id = ?", [sql.text(id.clone()), sql.text(work_id.clone())])?
+            true
+        } catch { _ => false }
+    }
+    if !ok { return error_500() }
+    match organize_collection_view(id, user.id.clone(), kind) {
+        .Some(v) => http.Response.json(200u16, v),
+        .None => error_404_detail("collection not found"),
+    }
+}
+
+fn organize_facet_counts(rows: Vec<FacetRow>) -> Vec<FacetCount> {
+    let out: Vec<FacetCount> = Vec.with_capacity<FacetCount>(rows.len())
+    for i in 0..rows.len() {
+        let r: FacetRow = rows[i].clone()
+        out.push(FacetCount {
+            name: r.name,
+            count: if r.count > 0i64 { r.count.to_u64() } else { 0u64 },
+        })
+    }
+    out
+}
+
+/// Classification facets plus the caller's personal libraries and shelves.
+pub fn catalog_facets_for(user_id: str, now: i64) -> Option<CatalogFacets> needs { sql.Db } {
+    let libraries: Vec<CollectionView> = match organize_list_views(user_id.clone(), "library".clone(), now) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let collections: Vec<CollectionView> = match organize_list_views(user_id, "collection".clone(), now) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let author_rows: Vec<FacetRow> = match (try sql.query_as<FacetRow>(
+        "SELECT c.name AS name, count(DISTINCT ct.work_id) AS count FROM contributions ct JOIN contributors c ON c.id = ct.contributor_id JOIN works w ON w.id = ct.work_id AND w.deleted_at IS NULL WHERE ct.role IN ('author', 'co_author') AND c.deleted_at IS NULL GROUP BY c.name ORDER BY count DESC, lower(c.name) ASC LIMIT 100",
+        [],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    let series_rows: Vec<FacetRow> = match (try sql.query_as<FacetRow>(
+        "SELECT s.name AS name, count(DISTINCT ws.work_id) AS count FROM work_series ws JOIN series s ON s.id = ws.series_id JOIN works w ON w.id = ws.work_id AND w.deleted_at IS NULL WHERE s.deleted_at IS NULL GROUP BY s.name ORDER BY count DESC, lower(s.name) ASC LIMIT 100",
+        [],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    let genre_rows: Vec<FacetRow> = match (try sql.query_as<FacetRow>(
+        "SELECT g.name AS name, count(DISTINCT wg.work_id) AS count FROM work_genre wg JOIN genres g ON g.id = wg.genre_id JOIN works w ON w.id = wg.work_id AND w.deleted_at IS NULL WHERE g.deleted_at IS NULL GROUP BY g.name ORDER BY count DESC, lower(g.name) ASC LIMIT 100",
+        [],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    Option.Some(CatalogFacets {
+        authors: organize_facet_counts(author_rows),
+        series: organize_facet_counts(series_rows),
+        genres: organize_facet_counts(genre_rows),
+        libraries: libraries,
+        collections: collections,
+    })
+}
+
+/// GET /api/v1/catalog/facets — automatic classification facets by author, series and genre.
+pub fn handle_catalog_facets(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user_id: str = match organize_user_id(req) {
+        .Some(v) => v,
+        .None => return error_401(),
+    }
+    match catalog_facets_for(user_id, now_ms()) {
+        .Some(v) => http.Response.json(200u16, v),
+        .None => error_500(),
+    }
+}

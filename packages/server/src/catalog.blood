@@ -8,11 +8,39 @@ struct WorkRow {
     revision: i64,
     authors: str,
     cover_image_id: str,
+    rating: f64,
+    rating_count: i64,
+    series_name: str,
+    genres: str,
 }
 
 @derive(sql.Row)
 struct AuthorRow {
     name: str,
+}
+
+const WORK_SELECT: str = "SELECT w.id AS id, w.title AS title, w.revision AS revision, COALESCE(s.authors, '') AS authors, COALESCE(w.cover_image_id, '') AS cover_image_id, CAST(COALESCE((SELECT sc.rating FROM work_metadata_score sc WHERE sc.work_id = w.id ORDER BY sc.rating_count DESC, sc.rating DESC, sc.source ASC LIMIT 1), 0.0) AS REAL) AS rating, COALESCE((SELECT sc.rating_count FROM work_metadata_score sc WHERE sc.work_id = w.id ORDER BY sc.rating_count DESC, sc.rating DESC, sc.source ASC LIMIT 1), 0) AS rating_count, COALESCE((SELECT se.name FROM work_series ws JOIN series se ON se.id = ws.series_id WHERE ws.work_id = w.id AND se.deleted_at IS NULL ORDER BY ws.is_primary DESC, se.name ASC LIMIT 1), '') AS series_name, COALESCE((SELECT GROUP_CONCAT(g.name, ', ') FROM work_genre wg JOIN genres g ON g.id = wg.genre_id WHERE wg.work_id = w.id AND g.deleted_at IS NULL), '') AS genres FROM works w LEFT JOIN work_search s ON s.work_id = w.id"
+
+pub struct WorksQuery {
+    pub q: str = ""
+    pub author: str = ""
+    pub series: str = ""
+    pub genre: str = ""
+    pub library_id: str = ""
+    pub collection_id: str = ""
+    pub min_rating: f64 = 0.0
+    pub sort: str = ""
+    pub limit: u64 = 50u64
+}
+
+fn split_names(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let parts: Vec<str> = std.text.split(raw, ", ")
+    for p in parts {
+        let t: str = p.trim().clone()
+        if t.len() > 0u64 { out.push(t) }
+    }
+    out
 }
 
 fn clone_authors(authors: [str]) -> Vec<str> {
@@ -58,14 +86,16 @@ fn work_from_row(r: WorkRow) -> WorkView needs { sql.Db } fails { sql.Error } {
         cover_url: cover_url_for_id(r.cover_image_id.clone()),
         cover_thumb_url: cover_thumb_url_for_id(r.cover_image_id.clone()),
         cover_large_url: cover_large_url_for_id(r.cover_image_id.clone()),
+        series_name: r.series_name.clone(),
+        genres: split_names(r.genres.clone()),
+        rating: r.rating,
+        rating_count: if r.rating_count > 0i64 { r.rating_count.to_u64() } else { 0u64 },
     }
 }
 
 pub fn get_work(work_id: str) -> Option<WorkView> needs { sql.Db } fails { sql.Error } {
-    let row: Option<WorkRow> = sql.query_opt<WorkRow>(
-        "SELECT w.id AS id, w.title AS title, w.revision AS revision, COALESCE(s.authors, '') AS authors, COALESCE(w.cover_image_id, '') AS cover_image_id FROM works w LEFT JOIN work_search s ON s.work_id = w.id WHERE w.id = ? AND w.deleted_at IS NULL LIMIT 1",
-        [sql.text(work_id)],
-    )?
+    let q: str = "${WORK_SELECT} WHERE w.id = ? AND w.deleted_at IS NULL LIMIT 1"
+    let row: Option<WorkRow> = sql.query_opt<WorkRow>(q, [sql.text(work_id)])?
     match row {
         .Some(r) => Option.Some(work_from_row(r)?),
         .None => Option.None,
@@ -73,10 +103,8 @@ pub fn get_work(work_id: str) -> Option<WorkView> needs { sql.Db } fails { sql.E
 }
 
 pub fn list_works(limit: u64) -> Vec<WorkView> needs { sql.Db } fails { sql.Error } {
-    let rows: Vec<WorkRow> = sql.query_as<WorkRow>(
-        "SELECT w.id AS id, w.title AS title, w.revision AS revision, COALESCE(s.authors, '') AS authors, COALESCE(w.cover_image_id, '') AS cover_image_id FROM works w LEFT JOIN work_search s ON s.work_id = w.id WHERE w.deleted_at IS NULL ORDER BY w.updated_at DESC, w.id DESC LIMIT ?",
-        [sql.int(limit.to_i64())],
-    )?
+    let q: str = "${WORK_SELECT} WHERE w.deleted_at IS NULL ORDER BY w.updated_at DESC, w.id DESC LIMIT ?"
+    let rows: Vec<WorkRow> = sql.query_as<WorkRow>(q, [sql.int(limit.to_i64())])?
     let out: Vec<WorkView> = Vec.with_capacity<WorkView>(rows.len())
     for i in 0..rows.len() {
         let r: WorkRow = rows[i]
@@ -100,6 +128,112 @@ pub fn search_works(query: str, limit: u64) -> Vec<WorkView> needs { sql.Db } fa
         }
     }
     out
+}
+
+fn work_matches_filters(work_id: str, fq: WorksQuery, user_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if fq.author.len() > 0u64 {
+        let n: i64 = sql.scalar<i64>(
+            "SELECT count(*) FROM contributions ct JOIN contributors c ON c.id = ct.contributor_id WHERE ct.work_id = ? AND ct.role IN ('author', 'co_author') AND c.deleted_at IS NULL AND lower(c.name) = lower(?)",
+            [sql.text(work_id.clone()), sql.text(fq.author.clone())],
+        )?
+        if n == 0i64 { return false }
+    }
+    if fq.series.len() > 0u64 {
+        let n: i64 = sql.scalar<i64>(
+            "SELECT count(*) FROM work_series ws JOIN series se ON se.id = ws.series_id WHERE ws.work_id = ? AND se.deleted_at IS NULL AND lower(se.name) = lower(?)",
+            [sql.text(work_id.clone()), sql.text(fq.series.clone())],
+        )?
+        if n == 0i64 { return false }
+    }
+    if fq.genre.len() > 0u64 {
+        let n: i64 = sql.scalar<i64>(
+            "SELECT count(*) FROM work_genre wg JOIN genres g ON g.id = wg.genre_id LEFT JOIN genres p ON p.id = g.parent_id WHERE wg.work_id = ? AND g.deleted_at IS NULL AND (lower(g.name) = lower(?) OR (p.id IS NOT NULL AND p.deleted_at IS NULL AND lower(p.name) = lower(?)))",
+            [sql.text(work_id.clone()), sql.text(fq.genre.clone()), sql.text(fq.genre.clone())],
+        )?
+        if n == 0i64 { return false }
+    }
+    if fq.library_id.len() > 0u64 {
+        let n: i64 = sql.scalar<i64>(
+            "SELECT count(*) FROM personal_collection_item i JOIN personal_collection c ON c.id = i.collection_id WHERE i.work_id = ? AND c.id = ? AND c.kind = 'library' AND c.user_id = ? AND c.deleted_at IS NULL",
+            [sql.text(work_id.clone()), sql.text(fq.library_id.clone()), sql.text(user_id.clone())],
+        )?
+        if n == 0i64 { return false }
+    }
+    if fq.collection_id.len() > 0u64 {
+        let n: i64 = sql.scalar<i64>(
+            "SELECT count(*) FROM personal_collection_item i JOIN personal_collection c ON c.id = i.collection_id WHERE i.work_id = ? AND c.id = ? AND c.kind = 'collection' AND c.user_id = ? AND c.deleted_at IS NULL",
+            [sql.text(work_id.clone()), sql.text(fq.collection_id.clone()), sql.text(user_id.clone())],
+        )?
+        if n == 0i64 { return false }
+    }
+    if fq.min_rating > 0.0 {
+        let best: f64 = sql.scalar<f64>(
+            "SELECT COALESCE((SELECT sc.rating FROM work_metadata_score sc WHERE sc.work_id = w.id ORDER BY sc.rating_count DESC, sc.rating DESC, sc.source ASC LIMIT 1), 0.0) FROM works w WHERE w.id = ?",
+            [sql.text(work_id.clone())],
+        )?
+        if best < fq.min_rating { return false }
+    }
+    true
+}
+
+fn work_sort_cmp(a: WorkView, b: WorkView, sort: str) -> std.Ordering {
+    if sort == "title" {
+        return std.text.cmp(std.text.lower(a.title.clone()), std.text.lower(b.title.clone()))
+    }
+    if sort == "author" {
+        let aa: str = if a.authors.len() > 0u64 { a.authors[0].clone() } else { "".clone() }
+        let bb: str = if b.authors.len() > 0u64 { b.authors[0].clone() } else { "".clone() }
+        let c: std.Ordering = std.text.cmp(std.text.lower(aa), std.text.lower(bb))
+        match c {
+            .Equal => return std.text.cmp(std.text.lower(a.title.clone()), std.text.lower(b.title.clone())),
+            _ => return c,
+        }
+    }
+    if sort == "rating" {
+        if a.rating > b.rating { return std.Ordering.Less }
+        if a.rating < b.rating { return std.Ordering.Greater }
+        if a.rating_count > b.rating_count { return std.Ordering.Less }
+        if a.rating_count < b.rating_count { return std.Ordering.Greater }
+        return std.text.cmp(std.text.lower(a.title.clone()), std.text.lower(b.title.clone()))
+    }
+    std.Ordering.Equal
+}
+
+/// Catalog query used by GET /api/v1/works: FTS text plus classification, personal
+/// library/shelf membership and persisted provider rating filters. Filters are
+/// evaluated with scalar SQL checks in Blood to stay within bsqlite's supported plans.
+pub fn query_works(user_id: str, fq: WorksQuery) -> Vec<WorkView> needs { sql.Db } fails { sql.Error } {
+    let limit: u64 = if fq.limit == 0u64 { 50u64 } else if fq.limit > 200u64 { 200u64 } else { fq.limit }
+    let has_filters: bool = fq.author.len() > 0u64 || fq.series.len() > 0u64 || fq.genre.len() > 0u64 || fq.library_id.len() > 0u64 || fq.collection_id.len() > 0u64 || fq.min_rating > 0.0
+    let sort: str = fq.sort.trim().clone()
+    if fq.q.trim().len() > 0u64 && !has_filters {
+        return search_works(fq.q.trim().clone(), limit)?
+    }
+    let candidates: Vec<WorkView> = if fq.q.trim().len() > 0u64 {
+        search_works(fq.q.trim().clone(), 200u64)?
+    } else {
+        let q: str = "${WORK_SELECT} WHERE w.deleted_at IS NULL ORDER BY w.updated_at DESC, w.id DESC"
+        let rows: Vec<WorkRow> = sql.query_as<WorkRow>(q, [])?
+        let all: Vec<WorkView> = Vec.with_capacity<WorkView>(rows.len())
+        for i in 0..rows.len() { all.push(work_from_row(rows[i].clone())?) }
+        all
+    }
+    let out: Vec<WorkView> = Vec.with_capacity<WorkView>(limit)
+    for i in 0..candidates.len() {
+        let w: WorkView = candidates[i].clone()
+        if !has_filters || work_matches_filters(w.id.clone(), fq.clone(), user_id.clone())? {
+            out.push(w)
+        }
+    }
+    if sort == "title" || sort == "author" || sort == "rating" {
+        out.sort_by(|a: WorkView, b: WorkView| -> std.Ordering { work_sort_cmp(a, b, sort.clone()) })
+    }
+    if out.len() <= limit {
+        return out
+    }
+    let capped: Vec<WorkView> = Vec.with_capacity<WorkView>(limit)
+    for i in 0..limit { capped.push(out[i].clone()) }
+    capped
 }
 
 pub struct WorkCreateMeta {
@@ -278,5 +412,5 @@ pub fn create_work(
         true
     })?
     let _ = created
-    WorkView { id: work_id.clone(), title: title.clone(), authors: clone_authors(authors.view_of()), revision: 1u64, cover_image_id: "".clone(), cover_url: "".clone(), cover_thumb_url: "".clone(), cover_large_url: "".clone() }
+    WorkView { id: work_id.clone(), title: title.clone(), authors: clone_authors(authors.view_of()), revision: 1u64, cover_image_id: "".clone(), cover_url: "".clone(), cover_thumb_url: "".clone(), cover_large_url: "".clone(), series_name: meta.series_name.trim().clone(), genres: clone_authors(meta.genres.view_of()), rating: 0.0, rating_count: 0u64 }
 }

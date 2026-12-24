@@ -64,6 +64,7 @@ pub enum Await {
     AcqSelect
     OptionsGet
     OptionsSave
+    CollectionAction
 }
 
 pub struct Work {
@@ -76,6 +77,33 @@ pub struct Work {
     pub cover_url: str = ""
     pub cover_thumb_url: str = ""
     pub cover_large_url: str = ""
+    pub series_name: str = ""
+    pub genres: Vec<str> = []
+    pub rating: f64 = 0.0
+    pub rating_count: u64 = 0u64
+}
+
+pub struct PersonalCollection {
+    pub id: str = ""
+    pub kind: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub sort_order: u64 = 0u64
+    pub work_count: u64 = 0u64
+    pub work_ids: Vec<str> = []
+}
+
+pub struct FacetCount {
+    pub name: str = ""
+    pub count: u64 = 0u64
+}
+
+pub struct CatalogFacets {
+    pub authors: Vec<FacetCount> = []
+    pub series: Vec<FacetCount> = []
+    pub genres: Vec<FacetCount> = []
+    pub libraries: Vec<PersonalCollection> = []
+    pub collections: Vec<PersonalCollection> = []
 }
 
 pub struct LoginInfo {
@@ -676,6 +704,24 @@ pub struct Model {
     /// Library browser state: page index, grid/list mode.
     pub catalog_page: u64 = 0u64
     pub catalog_list_view: bool = false
+    /// Personal libraries/shelves, automatic classification facets and catalog filters.
+    pub facets: CatalogFacets = CatalogFacets {}
+    pub facets_loaded: bool = false
+    pub facets_error: str = ""
+    pub filter_library_id: str = ""
+    pub filter_collection_id: str = ""
+    pub filter_author: str = ""
+    pub filter_series: str = ""
+    pub filter_genre: str = ""
+    pub filter_min_rating: str = ""
+    pub catalog_sort: str = ""
+    pub organize_panel_open: bool = false
+    pub new_collection_name: str = ""
+    pub organize_busy: bool = false
+    pub organize_error: str = ""
+    pub organize_notice: str = ""
+    pub organize_pending_delete_kind: str = ""
+    pub organize_pending_delete_id: str = ""
 }
 
 /// Percent-encodes `q` for a URL query parameter (RFC 3986 unreserved kept, UTF-8 bytes escaped).
@@ -880,10 +926,78 @@ pub fn reject_body(reason: str) -> str {
 }
 
 pub fn works_path(q: str) -> str {
+    works_path_filtered(q, "", "", "", "", "", "", "")
+}
+
+pub fn works_path_filtered(q: str, library_id: str, collection_id: str, author: str, series: str, genre: str, min_rating: str, sort: str) -> str {
     let s = "/api/v1/works?q="
     s.push(encode_query(q))
     s.push("&limit=200")
+    if library_id.len() > 0u64 {
+        s.push("&library=")
+        s.push(encode_query(library_id))
+    }
+    if collection_id.len() > 0u64 {
+        s.push("&collection=")
+        s.push(encode_query(collection_id))
+    }
+    if author.len() > 0u64 {
+        s.push("&author=")
+        s.push(encode_query(author))
+    }
+    if series.len() > 0u64 {
+        s.push("&series=")
+        s.push(encode_query(series))
+    }
+    if genre.len() > 0u64 {
+        s.push("&genre=")
+        s.push(encode_query(genre))
+    }
+    if min_rating.len() > 0u64 {
+        s.push("&min_rating=")
+        s.push(encode_query(min_rating))
+    }
+    if sort.len() > 0u64 {
+        s.push("&sort=")
+        s.push(encode_query(sort))
+    }
     s
+}
+
+pub fn collection_kind_path(kind: str) -> str {
+    if kind == "library" { "/api/v1/libraries".clone() } else { "/api/v1/collections".clone() }
+}
+
+pub fn collection_path(kind: str, id: str) -> str {
+    let s = collection_kind_path(kind.clone())
+    s.push("/")
+    s.push(encode_query(id))
+    s
+}
+
+pub fn collection_items_path(kind: str, id: str) -> str {
+    let s = collection_path(kind, id)
+    s.push("/items")
+    s
+}
+
+pub fn collection_create_body(name: str) -> str {
+    let o = std.json.object()
+    o.push("name", json_str(name.trim()))
+    o.finish().encode()
+}
+
+pub fn collection_rename_body(name: str) -> str {
+    let o = std.json.object()
+    o.push("name", json_str(name.trim()))
+    o.finish().encode()
+}
+
+pub fn collection_item_body(work_id: str, present: bool) -> str {
+    let o = std.json.object()
+    o.push("work_id", json_str(work_id))
+    o.push("present", std.json.Value.Bool { value: present })
+    o.finish().encode()
 }
 
 pub fn import_path(id: str) -> str {
@@ -1436,7 +1550,103 @@ pub fn parse_work(v: std.json.Value) -> Option<Work> {
         cover_url: field_str(v, "cover_url"),
         cover_thumb_url: field_str(v, "cover_thumb_url"),
         cover_large_url: field_str(v, "cover_large_url"),
+        series_name: field_str(v, "series_name"),
+        genres: field_list(v, "genres"),
+        rating: field_f64(v, "rating"),
+        rating_count: field_u64(v, "rating_count"),
     })
+}
+
+fn parse_personal_collection(v: std.json.Value) -> Option<PersonalCollection> {
+    let id = field_str(v, "id")
+    if id.len() == 0u64 { return .None }
+    .Some(PersonalCollection {
+        id: id,
+        kind: field_str(v, "kind"),
+        name: field_str(v, "name"),
+        description: field_str(v, "description"),
+        sort_order: field_u64(v, "sort_order"),
+        work_count: field_u64(v, "work_count"),
+        work_ids: field_list(v, "work_ids"),
+    })
+}
+
+fn parse_facet_count(v: std.json.Value) -> Option<FacetCount> {
+    let name = field_str(v, "name")
+    if name.len() == 0u64 { return .None }
+    .Some(FacetCount { name: name, count: field_u64(v, "count") })
+}
+
+fn parse_facet_counts(v: std.json.Value, key: str) -> Vec<FacetCount> {
+    let out: Vec<FacetCount> = []
+    if v is .Object {
+        if v.get_view(key) is .Some(list) {
+            if list is .List {
+                let n = list.len()
+                for i in 0..n {
+                    let raw = list.at(i) ?? std.json.Value.Null
+                    if parse_facet_count(raw) is .Some(fc) { out.push(fc) }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_personal_collections(v: std.json.Value, key: str) -> Vec<PersonalCollection> {
+    let out: Vec<PersonalCollection> = []
+    if v is .Object {
+        if v.get_view(key) is .Some(list) {
+            if list is .List {
+                let n = list.len()
+                for i in 0..n {
+                    let raw = list.at(i) ?? std.json.Value.Null
+                    if parse_personal_collection(raw) is .Some(pc) { out.push(pc) }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_facets_from_value(v: std.json.Value) -> Option<CatalogFacets> {
+    if !(v is .Object) { return .None }
+    let fv = match v.get_view("facets") {
+        .Some(x) => x.clone(),
+        .None => return .None,
+    }
+    if !(fv is .Object) { return .None }
+    .Some(CatalogFacets {
+        authors: parse_facet_counts(fv.clone(), "authors"),
+        series: parse_facet_counts(fv.clone(), "series"),
+        genres: parse_facet_counts(fv.clone(), "genres"),
+        libraries: parse_personal_collections(fv.clone(), "libraries"),
+        collections: parse_personal_collections(fv.clone(), "collections"),
+    })
+}
+
+pub fn parse_facets(body: str) -> Option<CatalogFacets> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    parse_facets_from_value(v)
+}
+
+pub fn collection_contains(c: PersonalCollection, work_id: str) -> bool {
+    for i in 0..c.work_ids.len() {
+        if c.work_ids[i] == work_id { return true }
+    }
+    false
+}
+
+pub fn Model.has_active_filters(m: Model) -> bool {
+    m.filter_library_id.len() > 0u64 || m.filter_collection_id.len() > 0u64
+        || m.filter_author.len() > 0u64 || m.filter_series.len() > 0u64
+        || m.filter_genre.len() > 0u64 || m.filter_min_rating.len() > 0u64
+        || m.catalog_sort.len() > 0u64
+}
+
+pub fn parse_single_collection(body: str) -> Option<PersonalCollection> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    parse_personal_collection(v)
 }
 
 pub fn parse_works(body: str) -> Option<Vec<Work>> {
@@ -2403,7 +2613,21 @@ pub fn Model.restore_session(mut m: Model, info: LoginInfo) {
     m.overview_loaded = false
     m.overview_error = ""
     m.catalog_notice = ""
-    let path = works_path("")
+    m.facets = CatalogFacets {}
+    m.facets_loaded = false
+    m.facets_error = ""
+    m.filter_library_id = ""
+    m.filter_collection_id = ""
+    m.filter_author = ""
+    m.filter_series = ""
+    m.filter_genre = ""
+    m.filter_min_rating = ""
+    m.catalog_sort = ""
+    m.organize_error = ""
+    m.organize_notice = ""
+    m.organize_busy = false
+    m.new_collection_name = ""
+    let path = works_path_filtered(m.search_query, m.filter_library_id.clone(), m.filter_collection_id.clone(), m.filter_author.clone(), m.filter_series.clone(), m.filter_genre.clone(), m.filter_min_rating.clone(), m.catalog_sort.clone())
     let id = m.outbox.enqueue("GET", path, "", "", .Works)
     if id == 0u64 {
         m.works_loading = false
@@ -2779,7 +3003,16 @@ pub fn Model.refresh_works(mut m: Model) {
     if m.works_loading { return }
     m.works_loading = true
     m.works_error = ""
-    let path = works_path(m.search_query)
+    let path = works_path_filtered(
+        m.search_query,
+        m.filter_library_id.clone(),
+        m.filter_collection_id.clone(),
+        m.filter_author.clone(),
+        m.filter_series.clone(),
+        m.filter_genre.clone(),
+        m.filter_min_rating.clone(),
+        m.catalog_sort.clone(),
+    )
     let id = m.outbox.enqueue("GET", path, "", "", .Works)
     if id == 0u64 {
         m.works_loading = false
@@ -2797,6 +3030,125 @@ pub fn Model.refresh_overview(mut m: Model) {
     if id == 0u64 {
         m.overview_loading = false
         m.overview_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.toggle_library_filter(mut m: Model, id: str) {
+    if m.filter_library_id == id { m.filter_library_id = "" } else { m.filter_library_id = id.clone() }
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.toggle_collection_filter(mut m: Model, id: str) {
+    if m.filter_collection_id == id { m.filter_collection_id = "" } else { m.filter_collection_id = id.clone() }
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.toggle_author_filter(mut m: Model, name: str) {
+    if m.filter_author == name { m.filter_author = "" } else { m.filter_author = name.clone() }
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.toggle_series_filter(mut m: Model, name: str) {
+    if m.filter_series == name { m.filter_series = "" } else { m.filter_series = name.clone() }
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.toggle_genre_filter(mut m: Model, name: str) {
+    if m.filter_genre == name { m.filter_genre = "" } else { m.filter_genre = name.clone() }
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.toggle_min_rating_filter(mut m: Model, rating: str) {
+    if m.filter_min_rating == rating { m.filter_min_rating = "" } else { m.filter_min_rating = rating.clone() }
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.set_catalog_sort(mut m: Model, sort: str) {
+    if m.catalog_sort == sort { m.catalog_sort = "" } else { m.catalog_sort = sort.clone() }
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.clear_catalog_filters(mut m: Model) {
+    m.filter_library_id = ""
+    m.filter_collection_id = ""
+    m.filter_author = ""
+    m.filter_series = ""
+    m.filter_genre = ""
+    m.filter_min_rating = ""
+    m.catalog_sort = ""
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.toggle_organize_panel(mut m: Model) {
+    m.organize_panel_open = !m.organize_panel_open
+}
+
+pub fn Model.set_new_collection_name(mut m: Model, value: str) {
+    m.new_collection_name = value.clone()
+    m.organize_error = ""
+}
+
+pub fn Model.create_personal_collection(mut m: Model, kind: str) {
+    if m.organize_busy { return }
+    let name: str = m.new_collection_name.trim().clone()
+    if name.len() == 0u64 {
+        m.organize_error = "Name is required".clone()
+        return
+    }
+    m.organize_busy = true
+    m.organize_error = ""
+    m.organize_notice = ""
+    let path = collection_kind_path(kind.clone())
+    let body = collection_create_body(name)
+    let id = m.outbox.enqueue("POST", path, body, m.csrf.clone(), .CollectionAction)
+    if id == 0u64 {
+        m.organize_busy = false
+        m.organize_error = "A request is already in progress".clone()
+    }
+}
+
+pub fn Model.delete_personal_collection(mut m: Model, kind: str, id: str) {
+    if m.organize_busy || id.len() == 0u64 { return }
+    m.organize_busy = true
+    m.organize_error = ""
+    m.organize_notice = ""
+    let path = collection_path(kind.clone(), id.clone())
+    let rid = m.outbox.enqueue("DELETE", path, "", m.csrf.clone(), .CollectionAction)
+    if rid == 0u64 {
+        m.organize_busy = false
+        m.organize_error = "A request is already in progress".clone()
+        return
+    }
+    // Remember which collection disappears when the 204 response arrives.
+    m.new_collection_name = ""
+    m.organize_notice = ""
+    // Delete uses the same Await; store the target in a sentinel works? Update via request path parsing on response not available.
+    // Instead mark by clearing through organize_error is avoided; delete_personal_collection uses pending_delete_* below.
+    m.organize_pending_delete_kind = kind.clone()
+    m.organize_pending_delete_id = id.clone()
+}
+
+pub fn Model.set_work_collection(mut m: Model, kind: str, collection_id: str, work_id: str, present: bool) {
+    if m.organize_busy || collection_id.len() == 0u64 || work_id.len() == 0u64 { return }
+    m.organize_busy = true
+    m.organize_error = ""
+    m.organize_notice = ""
+    m.organize_pending_delete_kind = ""
+    m.organize_pending_delete_id = ""
+    let path = collection_items_path(kind, collection_id)
+    let body = collection_item_body(work_id, present)
+    let id = m.outbox.enqueue("POST", path, body, m.csrf.clone(), .CollectionAction)
+    if id == 0u64 {
+        m.organize_busy = false
+        m.organize_error = "A request is already in progress".clone()
     }
 }
 
@@ -3620,6 +3972,23 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.opt_meta_fixture = false
     m.opt_googlebooks_key = ""
     m.opt_hardcover_key = ""
+    m.facets = CatalogFacets {}
+    m.facets_loaded = false
+    m.facets_error = ""
+    m.filter_library_id = ""
+    m.filter_collection_id = ""
+    m.filter_author = ""
+    m.filter_series = ""
+    m.filter_genre = ""
+    m.filter_min_rating = ""
+    m.catalog_sort = ""
+    m.organize_panel_open = false
+    m.new_collection_name = ""
+    m.organize_busy = false
+    m.organize_error = ""
+    m.organize_notice = ""
+    m.organize_pending_delete_kind = ""
+    m.organize_pending_delete_id = ""
 }
 
 pub fn Model.on_response(mut m: Model, status: u32, body: str) {
@@ -3672,6 +4041,7 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .AcqSelect => m.on_acq_action(status, body, "Downloading selected result")
         .OptionsGet => m.on_options_get(status, body)
         .OptionsSave => m.on_options_save(status, body)
+        .CollectionAction => m.on_collection_action(status, body)
         .None => {}
     }
 }
@@ -3764,7 +4134,21 @@ priv fn Model.on_login(mut m: Model, status: u32, body: str) {
                 m.overview_loaded = false
                 m.overview_error = ""
                 m.catalog_notice = ""
-                let path = works_path("")
+                m.facets = CatalogFacets {}
+                m.facets_loaded = false
+                m.facets_error = ""
+                m.filter_library_id = ""
+                m.filter_collection_id = ""
+                m.filter_author = ""
+                m.filter_series = ""
+                m.filter_genre = ""
+                m.filter_min_rating = ""
+                m.catalog_sort = ""
+                m.organize_error = ""
+                m.organize_notice = ""
+                m.organize_busy = false
+                m.new_collection_name = ""
+                let path = works_path_filtered(m.search_query, m.filter_library_id.clone(), m.filter_collection_id.clone(), m.filter_author.clone(), m.filter_series.clone(), m.filter_genre.clone(), m.filter_min_rating.clone(), m.catalog_sort.clone())
                 let id = m.outbox.enqueue("GET", path, "", "", .Works)
                 if id == 0u64 {
                     m.works_loading = false
@@ -3793,6 +4177,14 @@ priv fn Model.on_works(mut m: Model, status: u32, body: str) {
                 m.works = move items
                 m.works_loaded = true
                 m.works_error = ""
+                match parse_facets(body) {
+                    .Some(f) => {
+                        m.facets = move f
+                        m.facets_loaded = true
+                        m.facets_error = ""
+                    }
+                    .None => {}
+                }
                 if m.screen == .Dashboard && !m.overview_loaded && !m.overview_loading {
                     m.refresh_overview()
                 }
@@ -4699,6 +5091,94 @@ priv fn Model.on_logout(mut m: Model, status: u32, body: str) {
     }
     let msg = problem_message(status, body, "Server sign-out failed")
     m.clear_session(msg)
+}
+
+priv fn Model.on_collection_action(mut m: Model, status: u32, body: str) {
+    m.organize_busy = false
+    if status == 204u32 {
+        let kind: str = m.organize_pending_delete_kind.clone()
+        let id: str = m.organize_pending_delete_id.clone()
+        if id.len() > 0u64 {
+            let old_libs: Vec<PersonalCollection> = m.facets.libraries.clone()
+            let old_cols: Vec<PersonalCollection> = m.facets.collections.clone()
+            if kind == "library" {
+                let libs: Vec<PersonalCollection> = []
+                for i in 0..old_libs.len() {
+                    if old_libs[i].id != id { libs.push(old_libs[i].clone()) }
+                }
+                m.facets.libraries = libs
+            } else {
+                let cols: Vec<PersonalCollection> = []
+                for i in 0..old_cols.len() {
+                    if old_cols[i].id != id { cols.push(old_cols[i].clone()) }
+                }
+                m.facets.collections = cols
+            }
+        }
+        m.organize_pending_delete_kind = ""
+        m.organize_pending_delete_id = ""
+        m.organize_error = ""
+        m.organize_notice = "Collection deleted".clone()
+        if m.screen == .Catalog || m.screen == .Dashboard {
+            m.refresh_works()
+        }
+        return
+    }
+    if status == 200u32 || status == 201u32 {
+        m.organize_pending_delete_kind = ""
+        m.organize_pending_delete_id = ""
+        m.organize_error = ""
+        match parse_single_collection(body) {
+            .Some(c) => {
+                let label = "Saved "
+                label.push(c.name.clone())
+                m.organize_notice = move label
+                let old_libs: Vec<PersonalCollection> = m.facets.libraries.clone()
+                let old_cols: Vec<PersonalCollection> = m.facets.collections.clone()
+                let out: Vec<PersonalCollection> = []
+                let found = false
+                if c.kind == "library" {
+                    for i in 0..old_libs.len() {
+                        if old_libs[i].id == c.id {
+                            out.push(c.clone())
+                            found = true
+                        } else {
+                            out.push(old_libs[i].clone())
+                        }
+                    }
+                    if !found { out.push(c.clone()) }
+                    m.facets.libraries = out
+                } else {
+                    for i in 0..old_cols.len() {
+                        if old_cols[i].id == c.id {
+                            out.push(c.clone())
+                            found = true
+                        } else {
+                            out.push(old_cols[i].clone())
+                        }
+                    }
+                    if !found { out.push(c.clone()) }
+                    m.facets.collections = out
+                }
+                m.facets_loaded = true
+                m.new_collection_name = ""
+            }
+            .None => {
+                m.organize_notice = "Saved".clone()
+            }
+        }
+        if m.screen == .Catalog || m.screen == .Dashboard {
+            m.refresh_works()
+        }
+        return
+    }
+    m.organize_pending_delete_kind = ""
+    m.organize_pending_delete_id = ""
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.organize_error = problem_message(status, body, "Could not update library")
 }
 
 /// Applies a search/refresh request when the user submits the catalog search field.

@@ -232,7 +232,7 @@ def run_flow(client, state, start_owned, restart=None):
     check("works GET unauthenticated 401", st == 401 and problem_code(raw) == "unauthenticated", f"{st}")
     st, h, raw = client.get("/api/v1/works", {"Cookie": cookie})
     obj = jbody(raw)
-    check("works GET empty catalog", st == 200 and obj == {"items": [], "next_cursor": None}, f"{st} {raw!r}")
+    check("works GET empty catalog", st == 200 and isinstance(obj, dict) and obj.get("items") == [] and obj.get("next_cursor") is None and isinstance(obj.get("facets"), dict) and obj["facets"].get("libraries"), f"{st} {raw!r}")
 
     work1 = {"title": "The Left Hand of Darkness", "authors": ["Ursula K. Le Guin"], "subtitle": "Hainish Cycle", "description": "A lone envoy on a frozen world."}
     work2 = {"title": "A Wizard of Earthsea", "authors": ["Ursula K. Le Guin", "Ada Lovelace"]}
@@ -295,7 +295,8 @@ def run_flow(client, state, start_owned, restart=None):
 
     q = urllib.parse.quote("zzzznotfound")
     st, h, raw = client.get("/api/v1/works?q=" + q, {"Cookie": cookie})
-    check("works FTS5 search miss empty", st == 200 and jbody(raw) == {"items": [], "next_cursor": None}, f"{st} {raw!r}")
+    obj = jbody(raw)
+    check("works FTS5 search miss empty", st == 200 and isinstance(obj, dict) and obj.get("items") == [] and obj.get("next_cursor") is None and isinstance(obj.get("facets"), dict), f"{st} {raw!r}")
 
     st, h, raw = client.get("/api/v1/works?limit=abc", {"Cookie": cookie})
     check("works invalid limit 422", st == 422, f"{st} {raw!r}")

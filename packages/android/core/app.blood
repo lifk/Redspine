@@ -27,6 +27,14 @@ pub enum Msg {
     Refresh
     Forget
     QueryChanged(str)
+    ToggleFilters
+    FilterAuthor(str)
+    FilterSeries(str)
+    FilterGenre(str)
+    FilterMinRating(u64)
+    FilterLibrary(str)
+    FilterCollection(str)
+    ClearFilters
     ServerUrlChanged(str)
     PairCodeChanged(str)
     DeviceNameChanged(str)
@@ -87,12 +95,41 @@ pub struct Book {
     pub title: str
     pub authors: Vec<str>
     pub revision: u64
+    pub series_name: str = ""
+    pub genres: Vec<str> = []
+    pub rating: f64 = 0.0
+    pub rating_count: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct LibraryFacet {
+    pub id: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub work_count: u64 = 0u64
+    pub work_ids: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct AndroidFacets {
+    pub authors: Vec<AndroidFacetCount> = []
+    pub series: Vec<AndroidFacetCount> = []
+    pub genres: Vec<AndroidFacetCount> = []
+    pub libraries: Vec<LibraryFacet> = []
+    pub collections: Vec<LibraryFacet> = []
+}
+
+@derive(std.Json)
+pub struct AndroidFacetCount {
+    pub name: str = ""
+    pub count: u64 = 0u64
 }
 
 @derive(std.Json)
 pub struct CatalogPage {
     pub items: Vec<Book>
     pub next_cursor: Option<str>
+    pub facets: AndroidFacets = AndroidFacets {}
 }
 
 @derive(std.Json)
@@ -284,6 +321,18 @@ pub struct AppState {
     pub error: str = ""
     pub query: str = ""
     pub books: Vec<Book> = []
+    pub filter_panel_open: bool = false
+    pub filter_author: str = ""
+    pub filter_series: str = ""
+    pub filter_genre: str = ""
+    pub filter_min_rating: u64 = 0u64
+    pub filter_library_id: str = ""
+    pub filter_collection_id: str = ""
+    pub libraries: Vec<LibraryFacet> = []
+    pub collections: Vec<LibraryFacet> = []
+    pub author_facets: Vec<AndroidFacetCount> = []
+    pub series_facets: Vec<AndroidFacetCount> = []
+    pub genre_facets: Vec<AndroidFacetCount> = []
     pub sync_valid: bool = false
     pub sync_seq: u64 = 0u64
     pub min_retained_seq: u64 = 1u64
@@ -912,6 +961,18 @@ pub fn apply_config(mut s: AppState, cfg: AppConfig) {
 pub fn clear_books(mut s: AppState) {
     s.books = []
     s.query = ""
+    s.filter_panel_open = false
+    s.filter_author = ""
+    s.filter_series = ""
+    s.filter_genre = ""
+    s.filter_min_rating = 0u64
+    s.filter_library_id = ""
+    s.filter_collection_id = ""
+    s.libraries = []
+    s.collections = []
+    s.author_facets = []
+    s.series_facets = []
+    s.genre_facets = []
     s.sync_valid = false
     s.sync_seq = 0u64
     s.min_retained_seq = 1u64
@@ -1385,6 +1446,21 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.want_forget = true
         }
         Msg.QueryChanged(q) => { s.query = move q }
+        Msg.ToggleFilters => { s.filter_panel_open = !s.filter_panel_open }
+        Msg.FilterAuthor(name) => { s.filter_author = if s.filter_author == name { "".clone() } else { name } }
+        Msg.FilterSeries(name) => { s.filter_series = if s.filter_series == name { "".clone() } else { name } }
+        Msg.FilterGenre(name) => { s.filter_genre = if s.filter_genre == name { "".clone() } else { name } }
+        Msg.FilterMinRating(rating) => { s.filter_min_rating = if s.filter_min_rating == rating { 0u64 } else { rating } }
+        Msg.FilterLibrary(id) => { s.filter_library_id = if s.filter_library_id == id { "".clone() } else { id } }
+        Msg.FilterCollection(id) => { s.filter_collection_id = if s.filter_collection_id == id { "".clone() } else { id } }
+        Msg.ClearFilters => {
+            s.filter_author = ""
+            s.filter_series = ""
+            s.filter_genre = ""
+            s.filter_min_rating = 0u64
+            s.filter_library_id = ""
+            s.filter_collection_id = ""
+        }
         Msg.ServerUrlChanged(v) => { s.server_url = move v }
         Msg.PairCodeChanged(v) => { s.pair_code = normalize_pair_code(v) }
         Msg.DeviceNameChanged(v) => { s.device_name = move v }
@@ -1410,6 +1486,11 @@ pub fn update(mut s: AppState, move msg: Msg) {
         }
         Msg.CatalogLoaded(page) => {
             s.books = move page.items
+            s.libraries = move page.facets.libraries
+            s.collections = move page.facets.collections
+            s.author_facets = move page.facets.authors
+            s.series_facets = move page.facets.series
+            s.genre_facets = move page.facets.genres
             s.error = ""
         }
         Msg.CatalogFailed(message) => {
@@ -2177,11 +2258,66 @@ pub fn book_matches(b: Book, query: str) -> bool {
     false
 }
 
+fn book_in_facet(facets: Vec<LibraryFacet>, id: str, work_id: str) -> bool {
+    for i in 0..facets.len() {
+        if facets[i].id == id {
+            for j in 0..facets[i].work_ids.len() {
+                if facets[i].work_ids[j] == work_id { return true }
+            }
+            return false
+        }
+    }
+    false
+}
+
+pub fn active_filter_count(s: AppState) -> u64 {
+    let n: u64 = 0u64
+    if s.filter_author.len > 0u64 { n += 1u64 }
+    if s.filter_series.len > 0u64 { n += 1u64 }
+    if s.filter_genre.len > 0u64 { n += 1u64 }
+    if s.filter_min_rating > 0u64 { n += 1u64 }
+    if s.filter_library_id.len > 0u64 { n += 1u64 }
+    if s.filter_collection_id.len > 0u64 { n += 1u64 }
+    n
+}
+
+pub fn book_visible(s: AppState, b: Book) -> bool {
+    if !book_matches(b.clone(), s.query) { return false }
+    if s.filter_author.len > 0u64 {
+        let ok: bool = false
+        for i in 0..b.authors.len() {
+            if b.authors[i].eq_ignore_ascii_case(s.filter_author.clone()) { ok = true }
+        }
+        if !ok { return false }
+    }
+    if s.filter_series.len > 0u64 {
+        if b.series_name.len == 0u64 || !b.series_name.eq_ignore_ascii_case(s.filter_series.clone()) { return false }
+    }
+    if s.filter_genre.len > 0u64 {
+        let ok: bool = false
+        for i in 0..b.genres.len() {
+            if b.genres[i].eq_ignore_ascii_case(s.filter_genre.clone()) { ok = true }
+        }
+        if !ok { return false }
+    }
+    if s.filter_min_rating > 0u64 {
+        let threshold: f64 = s.filter_min_rating.to_f64() / 10.0
+        if b.rating + 0.0001 < threshold { return false }
+    }
+    if s.filter_library_id.len > 0u64 {
+        if !book_in_facet(s.libraries.clone(), s.filter_library_id.clone(), b.id.clone()) { return false }
+    }
+    if s.filter_collection_id.len > 0u64 {
+        if !book_in_facet(s.collections.clone(), s.filter_collection_id.clone(), b.id.clone()) { return false }
+    }
+    true
+}
+
 pub fn visible_count(s: AppState) -> u64 {
     let n: u64 = 0u64
     for i in 0..s.books.len() {
         let b = s.books[i]
-        if book_matches(b, s.query) { n += 1u64 }
+        if book_visible(s, b) { n += 1u64 }
     }
     n
 }
@@ -2537,6 +2673,19 @@ priv fn android_book_card(
         })
         v.text_box("title", android_short(b.title.clone(), 28u64), .Fill, .Fixed { pt: 21.0 }, title_st)
         v.text_box("author", android_short(authors_text(b.clone()), 26u64), .Fill, .Fixed { pt: 18.0 }, meta_st)
+        if b.rating > 0.0 {
+            let scaled: u64 = (b.rating * 10.0 + 0.5).to_u64()
+            let rt = "Rated "
+            rt.push_u64(scaled / 10u64)
+            rt.push(".")
+            rt.push_u64(scaled % 10u64)
+            if b.rating_count > 0u64 {
+                rt.push(" · ")
+                rt.push_u64(b.rating_count)
+                rt.push(" ratings")
+            }
+            v.text_box("rating", rt, .Fill, .Fixed { pt: 17.0 }, meta_st)
+        }
         ui.kit.button(mut v, "read", "Read", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.OpenBook(b.id.clone()))
     })
 }
@@ -2743,15 +2892,102 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
             })
         } else if s.screen is Screen.Catalog {
             v.field("search", "Search title or author", s.query, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 44.0 }, style: field_st }, |move q| Msg.QueryChanged(move q))
+            let fcount = active_filter_count(s)
+            v.row("catalog_filter_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                let filter_label = if s.filter_panel_open { "Hide filters".clone() } else if fcount > 0u64 {
+                    let l = "Filters ("
+                    l.push_u64(fcount)
+                    l.push(")")
+                    l
+                } else { "Filters & shelves".clone() }
+                ui.kit.button(mut v, "filters_toggle", filter_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.ToggleFilters)
+                if fcount > 0u64 {
+                    ui.kit.button(mut v, "filters_clear", "Clear", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.ClearFilters)
+                }
+            })
+            if s.filter_panel_open {
+                v.col("filters_panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 6.0 }, |mut v| {
+                    v.text("filters_heading", "Filters & automatic classification", row_title_st)
+                    if s.libraries.len() > 0u64 {
+                        v.text("filters_libraries_label", "Libraries", label_st)
+                        for i in 0..s.libraries.len() {
+                            let lib = s.libraries[i].clone()
+                            let active = s.filter_library_id == lib.id
+                            let lbl = lib.name.clone()
+                            lbl.push(" (")
+                            lbl.push_u64(lib.work_ids.len())
+                            lbl.push(")")
+                            ui.kit.button(mut v, "filter_library_${i}", lbl, ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterLibrary(lib.id.clone()))
+                        }
+                    }
+                    if s.collections.len() > 0u64 {
+                        v.text("filters_collections_label", "Shelves", label_st)
+                        for i in 0..s.collections.len() {
+                            let col = s.collections[i].clone()
+                            let active = s.filter_collection_id == col.id
+                            let lbl = col.name.clone()
+                            lbl.push(" (")
+                            lbl.push_u64(col.work_ids.len())
+                            lbl.push(")")
+                            ui.kit.button(mut v, "filter_collection_${i}", lbl, ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterCollection(col.id.clone()))
+                        }
+                    }
+                    if s.genre_facets.len() > 0u64 {
+                        v.text("filters_genres_label", "Genres", label_st)
+                        let gn = if s.genre_facets.len() > 8u64 { 8u64 } else { s.genre_facets.len() }
+                        for i in 0..gn {
+                            let g = s.genre_facets[i].clone()
+                            let active = s.filter_genre == g.name
+                            let lbl = g.name.clone()
+                            lbl.push(" (")
+                            lbl.push_u64(g.count)
+                            lbl.push(")")
+                            ui.kit.button(mut v, "filter_genre_${i}", lbl, ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterGenre(g.name.clone()))
+                        }
+                    }
+                    if s.series_facets.len() > 0u64 {
+                        v.text("filters_series_label", "Series", label_st)
+                        let sn = if s.series_facets.len() > 8u64 { 8u64 } else { s.series_facets.len() }
+                        for i in 0..sn {
+                            let se = s.series_facets[i].clone()
+                            let active = s.filter_series == se.name
+                            let lbl = se.name.clone()
+                            lbl.push(" (")
+                            lbl.push_u64(se.count)
+                            lbl.push(")")
+                            ui.kit.button(mut v, "filter_series_${i}", lbl, ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterSeries(se.name.clone()))
+                        }
+                    }
+                    if s.author_facets.len() > 0u64 {
+                        v.text("filters_authors_label", "Authors", label_st)
+                        let an = if s.author_facets.len() > 8u64 { 8u64 } else { s.author_facets.len() }
+                        for i in 0..an {
+                            let au = s.author_facets[i].clone()
+                            let active = s.filter_author == au.name
+                            let lbl = au.name.clone()
+                            lbl.push(" (")
+                            lbl.push_u64(au.count)
+                            lbl.push(")")
+                            ui.kit.button(mut v, "filter_author_${i}", lbl, ui.kit.ButtonStyle { kind: if active { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterAuthor(au.name.clone()))
+                        }
+                    }
+                    v.text("filters_rating_label", "Minimum rating", label_st)
+                    v.row("filters_rating_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        ui.kit.button(mut v, "filter_rating_any", "Any", ui.kit.ButtonStyle { kind: if s.filter_min_rating == 0u64 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterMinRating(0u64))
+                        ui.kit.button(mut v, "filter_rating_40", "4.0+", ui.kit.ButtonStyle { kind: if s.filter_min_rating == 40u64 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterMinRating(40u64))
+                        ui.kit.button(mut v, "filter_rating_45", "4.5+", ui.kit.ButtonStyle { kind: if s.filter_min_rating == 45u64 { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.FilterMinRating(45u64))
+                    })
+                })
+            }
             let total = s.books.len()
             let matched: Vec<u64> = Vec.with_capacity<u64>(total)
             for i in 0..total {
-                if book_matches(s.books[i], s.query) {
+                if book_visible(s, s.books[i]) {
                     matched.push(i)
                 }
             }
             let shown = matched.len()
-            let count_label = if s.query.len > 0u64 {
+            let count_label = if s.query.len > 0u64 || fcount > 0u64 {
                 "${shown} of ${total} matches"
             } else {
                 "${total} books"

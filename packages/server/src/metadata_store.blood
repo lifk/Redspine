@@ -209,6 +209,8 @@ pub fn metadata_fixture_candidates(isbn: str, q: str, author: str, limit: u64) -
             genres: ["Science Fiction".clone()]
             series_name: "Dune".clone()
             series_position: "1".clone()
+            rating: 4.6f64
+            rating_count: 1200u64
             cover_id: Option.None
             cover_url: FIXTURE_COVER_URL.clone()
         })
@@ -244,6 +246,8 @@ pub fn metadata_fixture_candidates(isbn: str, q: str, author: str, limit: u64) -
             publish_year: Option.Some(1968u64 + i)
             publishers: ["Fixture Press".clone()]
             isbn13: Option.None
+            rating: if i == 0u64 { 4.4f64 } else { 0.0f64 }
+            rating_count: if i == 0u64 { 100u64 } else { 0u64 }
             cover_id: Option.None
             cover_url: FIXTURE_COVER_URL.clone()
         })
@@ -405,6 +409,22 @@ fn metadata_claim_upsert(
             )?
         }
     }
+}
+
+/// Persist a provider rating/count snapshot for catalog score filters. The latest
+/// snapshot per work/source/ref wins; work lists pick the source with the most ratings.
+fn metadata_score_upsert(
+    work_id: str, source: str, source_ref: str, rating: f64, rating_count: u64, now_ms: i64,
+) needs { sql.Db } {
+    if rating <= 0.0 || rating > 5.0 { return }
+    let count_i: i64 = if rating_count > i64.MAX.to_u64() { i64.MAX } else { rating_count.to_i64() }
+    let _ = try {
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO work_metadata_score (work_id, source, source_ref, rating, rating_count, fetched_at) VALUES (?, ?, ?, ?, ?, ?)",
+            [sql.text(work_id), sql.text(source), sql.text(source_ref), sql.real(rating), sql.int(count_i), sql.int(now_ms)],
+        )?
+        true
+    } catch { _ => false }
 }
 
 pub fn metadata_record_claim(
@@ -816,6 +836,9 @@ pub fn metadata_enrich_work(
                 claims_recorded += 1u64
             }
             .None => {}
+        }
+        if c.rating > 0.0 && c.rating <= 5.0 {
+            metadata_score_upsert(work_id.clone(), c.source.clone(), c.source_ref.clone(), c.rating, c.rating_count, now_ms)
         }
         if c.cover_url.len > 0u64 {
             match cover_fetch_and_store(work_id.clone(), c.cover_url.clone(), now_ms, false) {

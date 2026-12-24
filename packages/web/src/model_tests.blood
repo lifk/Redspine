@@ -1666,3 +1666,98 @@ test "web options saves provider keys without exposing them" {
     assert model.opt_meta_googlebooks && model.opt_meta_hardcover
     assert model.opt_googlebooks_key == "" && model.opt_hardcover_key == ""
 }
+test "web organization filters, facets and collection actions" {
+    let p = redspine_web.model.works_path_filtered("dune", "lib1", "shelf1", "Frank Herbert", "Dune Chronicles", "Science Fiction", "4.0", "rating")
+    assert p == "/api/v1/works?q=dune&limit=200&library=lib1&collection=shelf1&author=Frank%20Herbert&series=Dune%20Chronicles&genre=Science%20Fiction&min_rating=4.0&sort=rating"
+
+    let body = "{\"items\":[{\"id\":\"w1\",\"title\":\"Dune\",\"authors\":[\"Frank Herbert\"],\"revision\":1,\"series_name\":\"Dune Chronicles\",\"genres\":[\"Science Fiction\"],\"rating\":4.55,\"rating_count\":2000}],\"next_cursor\":null,\"facets\":{\"authors\":[{\"name\":\"Frank Herbert\",\"count\":1}],\"series\":[{\"name\":\"Dune Chronicles\",\"count\":1}],\"genres\":[{\"name\":\"Science Fiction\",\"count\":1},{\"name\":\"Fantasy\",\"count\":2}],\"libraries\":[{\"id\":\"lib1\",\"kind\":\"library\",\"name\":\"My Library\",\"description\":\"\",\"sort_order\":0,\"work_count\":1,\"work_ids\":[\"w1\"]}],\"collections\":[{\"id\":\"shelf1\",\"kind\":\"collection\",\"name\":\"Favorites\",\"description\":\"\",\"sort_order\":0,\"work_count\":0,\"work_ids\":[]}]}}"
+    let model = redspine_web.model.Model { screen: redspine_web.model.Screen.Catalog, csrf: "c", works_loaded: true }
+    model.refresh_works()
+    let req = unwrap_req(move model.outbox.take())
+    assert req.path == "/api/v1/works?q=&limit=200"
+    model.on_response(200u32, body)
+    assert model.works.len() == 1u64
+    assert model.works[0].series_name == "Dune Chronicles"
+    assert model.works[0].genres.len() == 1u64 && model.works[0].genres[0] == "Science Fiction"
+    assert model.works[0].rating > 4.5 && model.works[0].rating < 4.6 && model.works[0].rating_count == 2000u64
+    assert model.facets_loaded && model.facets.authors.len() == 1u64 && model.facets.genres.len() == 2u64
+    assert model.facets.libraries.len() == 1u64 && model.facets.collections.len() == 1u64
+    assert redspine_web.model.collection_contains(model.facets.libraries[0].clone(), "w1")
+    assert !redspine_web.model.collection_contains(model.facets.collections[0].clone(), "w1")
+
+    model.toggle_genre_filter("Fantasy")
+    let greq = unwrap_req(move model.outbox.take())
+    assert greq.path == "/api/v1/works?q=&limit=200&genre=Fantasy"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    assert model.filter_genre == "Fantasy"
+    assert redspine_web.model.Model.has_active_filters(model.clone())
+    model.toggle_genre_filter("Fantasy")
+    let greq2 = unwrap_req(move model.outbox.take())
+    assert greq2.path == "/api/v1/works?q=&limit=200"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    assert model.filter_genre == ""
+    assert !redspine_web.model.Model.has_active_filters(model.clone())
+
+    model.toggle_library_filter("lib1")
+    let lreq = unwrap_req(move model.outbox.take())
+    assert lreq.path == "/api/v1/works?q=&limit=200&library=lib1"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    model.toggle_min_rating_filter("4.5")
+    let rreq = unwrap_req(move model.outbox.take())
+    assert rreq.path == "/api/v1/works?q=&limit=200&library=lib1&min_rating=4.5"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    model.set_catalog_sort("rating")
+    let sreq = unwrap_req(move model.outbox.take())
+    assert sreq.path == "/api/v1/works?q=&limit=200&library=lib1&min_rating=4.5&sort=rating"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    model.clear_catalog_filters()
+    let creq = unwrap_req(move model.outbox.take())
+    assert creq.path == "/api/v1/works?q=&limit=200"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+
+    // Create a shelf and refresh catalog (server returns the collection view).
+    model.toggle_organize_panel()
+    assert model.organize_panel_open
+    model.set_new_collection_name("Favorites")
+    model.create_personal_collection("collection")
+    let post = unwrap_req(move model.outbox.take())
+    assert post.method == "POST" && post.path == "/api/v1/collections"
+    assert redspine_web.model.field_str(parse_val(post.body), "name") == "Favorites"
+    model.on_response(201u32, "{\"id\":\"shelf2\",\"kind\":\"collection\",\"name\":\"Favorites\",\"description\":\"\",\"sort_order\":0,\"work_count\":0,\"work_ids\":[]}")
+    assert !model.organize_busy && model.organize_error == "" && model.organize_notice == "Saved Favorites"
+    assert model.new_collection_name == ""
+    assert model.facets.collections.len() == 2u64
+    let refresh = unwrap_req(move model.outbox.take())
+    assert refresh.path == "/api/v1/works?q=&limit=200"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+
+    // Add a work to a shelf from WorkDetail without reloading the catalog.
+    let detail = redspine_web.model.Model { screen: redspine_web.model.Screen.WorkDetail, csrf: "c", work_detail_id: "w1" }
+    detail.facets = match redspine_web.model.parse_facets(body) { .Some(f) => f, .None => { assert false; redspine_web.model.CatalogFacets {} } }
+    detail.set_work_collection("collection".clone(), "shelf1".clone(), "w1".clone(), true)
+    let ireq = unwrap_req(move detail.outbox.take())
+    assert ireq.method == "POST" && ireq.path == "/api/v1/collections/shelf1/items"
+    let ib = parse_val(ireq.body)
+    assert redspine_web.model.field_str(ib, "work_id") == "w1" && redspine_web.model.field_bool(ib, "present")
+    detail.on_response(200u32, "{\"id\":\"shelf1\",\"kind\":\"collection\",\"name\":\"Favorites\",\"description\":\"\",\"sort_order\":0,\"work_count\":1,\"work_ids\":[\"w1\"]}")
+    assert detail.organize_notice == "Saved Favorites"
+    assert redspine_web.model.collection_contains(detail.facets.collections[0].clone(), "w1")
+    assert detail.outbox.first.is_none()
+
+    detail.delete_personal_collection("collection".clone(), "shelf1".clone())
+    let dreq = unwrap_req(move detail.outbox.take())
+    assert dreq.method == "DELETE" && dreq.path == "/api/v1/collections/shelf1"
+    detail.on_response(204u32, "")
+    assert detail.organize_notice == "Collection deleted"
+    assert detail.facets.collections.len() == 0u64
+    assert detail.outbox.first.is_none()
+
+    // Server errors surface on the organization panel.
+    detail.set_new_collection_name("Favorites")
+    detail.create_personal_collection("collection")
+    let _ = unwrap_req(move detail.outbox.take())
+    detail.on_response(409u32, "{\"code\":\"collection_name_conflict\",\"detail\":\"duplicate name\"}")
+    assert !detail.organize_busy && detail.organize_error.contains("duplicate name")
+}
+
+

@@ -105,7 +105,7 @@ Response `200` with `Set-Cookie: redspine_admin=<opaque>; HttpOnly; Secure; Same
 
 ### 3.1 Work card and detail
 
-`GET /api/v1/works` query parameters: `q` (title/author/series/ISBN text), `genre` (id, includes descendants by default; `genre_descendants=false` for exact), `tag`, `collection`, `format` (`epub|pdf|cbz|physical`), `ownership` (`any|physical|digital|both`), `status` (`unread|reading|paused|finished|dnf`), `sort` (`title|author|recent|added|published|series`), `limit`, `cursor`. Returns `{ "items": [WorkCard...], "next_cursor": ... }`.
+`GET /api/v1/works` query parameters: `q` (title/author/series/ISBN text), `library`/`library_id` and `collection`/`collection_id` (personal library/shelf membership), `author`, `series`, `genre` (name or id, includes one-level descendants), `min_rating` (0–5), `sort` (`recent|title|author|rating`, default recent), `limit` (1–200, default 50), plus future catalog filters `format`, `ownership`, `status`, `tag`. Returns `{ "items": [WorkCard...], "next_cursor": ..., "facets": { authors, series, genres, libraries, collections } }`. Work cards include `series_name`, `genres`, and persisted best-provider `rating`/`rating_count`.`
 
 `WorkCard` is what lists and search render:
 
@@ -155,7 +155,7 @@ All catalog writes are online operations (offline capture is limited to scans an
 | `POST /works/{id}/fields/{field}/accept` | Accept a provider claim for a field | Records the claim's value and sets a lock; body `{ "source_kind": "provider", "source_name": "openlibrary" }`. |
 | `DELETE /works/{id}/fields/{field}/lock` | Unlock a field | Future enrichment may then propose; current value stays until changed. |
 
-Genres admin: `GET /genres` (tree), `POST /genres` `{name, parent_id?}`, `PATCH /genres/{id}`, `DELETE /genres/{id}?strategy=reparent|clear` (owner). Tags admin: `GET /tags?q=`, `POST /tags/{id}/merge` `{target_tag_id}`. Collections are personal and **all their writes go through sync ops** (`collection.upsert`, `collection.delete`, `collection.item.set` in doc 04 §6.2) so they work offline; `GET /collections` returns the caller's current collections read-only.
+Genres admin: `GET /genres` (tree), `POST /genres` `{name, parent_id?}`, `PATCH /genres/{id}`, `DELETE /genres/{id}?strategy=reparent|clear` (owner). Tags admin: `GET /tags?q=`, `POST /tags/{id}/merge` `{target_tag_id}`. Personal libraries and shelves/collections are private to the owner: `GET/POST /api/v1/libraries`, `PATCH/DELETE /api/v1/libraries/{id}`, `POST /api/v1/libraries/{id}/items` (`{work_id, present}`), and the equivalent `/api/v1/collections` routes manage sets of works; `GET /api/v1/catalog/facets` returns automatic author/series/genre facets plus the caller's libraries/shelves. The sync ops (`collection.upsert`, `collection.delete`, `collection.item.set`) remain available for offline clients. Metadata score claims are persisted by enrichment into `work_metadata_score`; the list card uses the rating from the provider with the highest `rating_count`, and `min_rating`/rating sort operate on that score.
 
 ### 4.1 Creating from a lookup candidate
 
@@ -259,7 +259,7 @@ Embedded metadata never auto-creates a work without review unless the user enabl
 
 ## 7. Reading, annotations and sync
 
-**All personal reading data is written only through sync ops** (`POST /api/v1/sync/ops`). There are no REST write endpoints for positions, evidence, masks, reading status, annotations or collections; the web admin submits the same operations to the same service. This gives online and offline clients a single merge path. The read endpoints below are derived views. Normative op types, merge rules, range encodings and cursors are in [04-reading-sync](04-reading-sync.md) §5–§6.
+**Personal reading data is written only through sync ops** (`POST /api/v1/sync/ops`). There are no REST write endpoints for positions, evidence, masks, reading status or annotations; the web admin submits the same operations to the same service. This gives online and offline clients a single merge path. Personal libraries/shelves additionally have owner-scoped REST CRUD endpoints for online management (noted in §4), while collection sync ops remain supported for offline clients. The read endpoints below are derived views. Normative op types, merge rules, range encodings and cursors are in [04-reading-sync](04-reading-sync.md) §5–§6.
 
 | Method & path | Purpose |
 |---|---|
