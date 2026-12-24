@@ -200,6 +200,21 @@ python3 scripts/calibre_import.py \
 
 ---
 
+## Import from Grimmory (BookLore)
+
+`scripts/grimmory_import.py` migrates a Grimmory / BookLore instance through its public HTTP API into Redspine's public API (read-only on the source; Python 3 standard library only):
+
+```bash
+python3 scripts/grimmory_import.py \
+  --grimmory-url https://booklore.home.luis.quest \
+  --grimmory-username lifk --grimmory-password 'your-grimmory-password' \
+  --base-url http://127.0.0.1:8080 --username owner --password 'your-redspine-password'
+```
+
+- Reads books, metadata, libraries, physical/read status, covers and primary EPUB/PDF files without writing to Grimmory.
+- Creates rich works (title, subtitle, authors, publisher, date, language, pages, validated ISBN-10/13, series/position, genres), physical copies, finished statuses, personal libraries mapped from Grimmory libraries, covers and imported EPUB/PDF assets.
+- Idempotent via a journal (`--journal`, default `~/.local/state/redspine/grimmory-import.json`); `--dry-run`, `--limit`, `--book-id`, `--skip-covers`, `--skip-files`, `--books-json` and `--force` are available.
+
 ## Current limits
 
 - **Personal prototype:** single-owner first, no production hardening or multi-user permissions yet. Do not expose it directly to the internet.

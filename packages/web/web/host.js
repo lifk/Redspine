@@ -1050,7 +1050,19 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
       }
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault()
-        if (!e.repeat) send(ev.key, 0, 13)
+        if (!e.repeat) {
+          let submit = null
+          for (const host of [access, accessOverlay]) {
+            if (!host) continue
+            for (const btn of host.querySelectorAll('button')) {
+              const label = btn.getAttribute('aria-label')
+              if (label === 'Sign in' || label === 'Create library') { submit = btn; break }
+            }
+            if (submit) break
+          }
+          if (submit) submit.click()
+          else send(ev.key, 0, 13)
+        }
         return
       }
       if (e.key === 'Tab') {
@@ -1131,7 +1143,15 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         }
         const label = accessibleLabel(c.name)
         if (b.ariaLabel !== label) b.ariaLabel = label
-        if (input) b.syncEditor(c, frame)
+        if (input) {
+          const placeholder = label === 'Search catalog' ? 'Search title, author, or ISBN…' : ''
+          if (placeholder) {
+            if (b.placeholder !== placeholder) b.placeholder = placeholder
+          } else if (b.hasAttribute?.('placeholder')) {
+            b.removeAttribute?.('placeholder')
+          }
+          b.syncEditor(c, frame)
+        }
         const isPlainButton = !input && c.role !== ROLE.switch
         if (isPlainButton && (c.flags & A11Y_FLAG.selectable)) b.ariaPressed = String(!!(c.flags & A11Y_FLAG.selected))
         else b.removeAttribute('aria-pressed')

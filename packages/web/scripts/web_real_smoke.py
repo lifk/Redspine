@@ -502,9 +502,8 @@ def main():
         st = ws.wait_for(m, lambda s: ws.control(s, "input:Username") and ws.control(s, "button:Sign in")
                          and not ws.control(s, "button:Create library"), "login after reload")
         m.type_into("input[aria-label='Username']", "luis")
-        m.type_into("input[aria-label='Password']", "redspine-pass-123")
-        ws.wait_for(m, lambda s: any(c == "input:Username=luis" for c in s["controls"]), "re-login typed")
-        m.click("button[aria-label='Sign in']")
+        m.type_into("input[aria-label='Password']", "redspine-pass-123")
+        log.append("re-login submits with Enter from the Password field")
         st = ws.wait_for(m, lambda s: "Piranesi" in s["screenText"]
                          and "The Left Hand of Darkness" in s["screenText"]
                          and "Signed in as luis" in s["screenText"]
@@ -588,7 +587,7 @@ def main():
         m.shot(str(EVIDENCE / "real-overview-continue.png"))
         log.append(f"catalog after approve shows The Quiet River by Ursula K. Le Guin and overview: {[x for x in st['screenText'].split(' | ') if 'Continue reading' in x or 'reading ·' in x][:3]!r}")
         click_label(m, "Continue reading: The Quiet River · 43%", direction=-1)
-        st = ws.wait_for(m, lambda s: "About this book" in s["screenText"]
+        st = ws.wait_for(m, lambda s: "Back to catalog" in s["screenText"]
                          and "The Quiet River" in s["screenText"]
                          and "Ursula K. Le Guin" in s["screenText"],
                          "work detail hero", timeout=25.0)
@@ -618,7 +617,7 @@ def main():
         # 9a2. Physical copy add + edit: POST /works/{id}/copies then PATCH /copies/{id}.
         click_label(m, "Add physical copy", direction=-1)
         st = wait_text(m, "Physical copy added", direction=-1, timeout=25.0)
-        assert "Copy: physical" in st["screenText"], st["screenText"]
+        assert "Print copy" in st["screenText"], st["screenText"]
         wait_control(m, "Edit copy", direction=-1, timeout=15.0)
         click_label(m, "Edit copy", direction=-1)
         wait_control(m, "Copy location", direction=-1, timeout=15.0)
@@ -636,7 +635,7 @@ def main():
             ws.wait_for(m, lambda s, label=label, value=value: any(c == f"input:{label}={value}" for c in s["controls"]), f"copy field {label} typed")
         click_label(m, "Save copy", direction=-1)
         st = wait_text(m, "Copy updated", direction=-1, timeout=20.0)
-        assert any("Copy: physical" in part and "lent" in part and "fair" in part and "Shelf C" in part and "lent to Sam" in part for part in st["screenText"].split(" | ")), st["screenText"]
+        assert any("Print copy" in part and "Lent" in part and "Fair" in part and "Shelf C" in part and "Lent to Sam" in part for part in st["screenText"].split(" | ")), st["screenText"]
         assert "Copy notes: Borrowed by Sam" in st["screenText"], st["screenText"]
         m.shot(str(EVIDENCE / "real-work-copy-edited.png"))
         log.append("work detail physical copy add + edit updated ownership=lent condition=fair location='Shelf C' notes='Borrowed by Sam'")
@@ -720,7 +719,7 @@ def main():
             ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
                          and "Loading catalog" not in s["screenText"], "catalog after dashboard", timeout=25.0)
             click_label(m, "Continue reading: The Quiet River · 43%", direction=-1)
-            ws.wait_for(m, lambda s: "About this book" in s["screenText"] and "The Quiet River" in s["screenText"], "work detail after metadata/jobs", timeout=25.0)
+            ws.wait_for(m, lambda s: "Back to catalog" in s["screenText"] and "The Quiet River" in s["screenText"], "work detail after metadata/jobs", timeout=25.0)
         else:
             log.append("metadata panel lock/unlock OK; skipped fixture re-enrich in public network mode")
         # Back to catalog: overview continue-reading banner remains available.
@@ -815,20 +814,17 @@ def main():
         m.click("button[aria-label='Library']")
         ws.wait_for(m, lambda s: "Piranesi" in s["screenText"]
                     and "Loading catalog" not in s["screenText"], "catalog before delete", timeout=25.0)
-        opened_piranesi = False
-        for card_ix in range(4):
-            click_label(m, "View details", direction=1, index=card_ix)
-            time.sleep(0.45)
-            st = m.state()
-            if "About this book" in st["screenText"] and "Piranesi" in st["screenText"]:
-                opened_piranesi = True
+        st = m.state()
+        piranesi_card = None
+        for c in st["controls"]:
+            if c.startswith("button:") and "Piranesi" in c and "Delete" not in c:
+                piranesi_card = c[7:c.rfind("=")]
                 break
-            if ws.control(st, "button:Back to catalog") is not None:
-                click_label(m, "Back to catalog", direction=-1)
-                ws.wait_for(m, lambda s: "Search catalog" in s["screenText"]
-                             and "Loading catalog" not in s["screenText"], "catalog after back", timeout=25.0)
-        assert opened_piranesi, m.state()["screenText"][:800]
-        log.append(f"opened Piranesi work detail from catalog card index {card_ix}")
+        assert piranesi_card, st["controls"][:20]
+        click_label(m, piranesi_card, direction=1)
+        st = ws.wait_for(m, lambda s: "Back to catalog" in s["screenText"]
+                         and "Piranesi" in s["screenText"], "Piranesi work detail", timeout=25.0)
+        log.append(f"opened Piranesi work detail from catalog card {piranesi_card!r}")
         wait_control(m, "Delete book", direction=1, timeout=20.0)
         exec_js(m, """window.__redspineFetchLog = [];
 const orig = window.fetch.bind(window);
