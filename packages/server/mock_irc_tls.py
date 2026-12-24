@@ -83,7 +83,8 @@ def main():
     lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     lsock.bind(("127.0.0.1", 0))
     lsock.listen(4)
-    lsock.settimeout(30.0)
+    # The Web/API smoke starts this mock long before the IRC acquisition step; keep it waiting.
+    lsock.settimeout(600.0)
     port = lsock.getsockname()[1]
     tmp = args.port_file + ".tmp"
     with open(tmp, "w") as f:
