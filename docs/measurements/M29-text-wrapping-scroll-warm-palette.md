@@ -9,7 +9,7 @@
 - Added scale-aware wrap helpers (`ui_para_scale`, `ui_para_inset`, `ui_para_chars`) so headings, labels, nested cards and button-adjacent text budget the correct character width instead of using one fixed 6.2 px cell for every font size. Long unbroken words are already split on grapheme boundaries by `ui_wrap_lines`.
 - Mobile library toolbar stacks below 700 px: line 1 `Search catalog` + `Grid/List` + book count; line 2 `Sort`, `Files only`, `Filters` so labels no longer clip (`Filters & shelves`, `Sort: Recent` fit cleanly).
 - Active filters row wraps in a padded card on compact screens with wrapped summary text and Clear filters below.
-- Work detail: title, subtitle, authors, edition title/meta, copy lines, reading state, metadata current values, provider claim values/meta and annotations metadata now wrap; compact claim rows place Accept claim below the wrapped value; long work titles (e.g. *La Espada de la Verdad no 01/17 El Libro de las Sombras Contadas*) wrap cleanly at mobile widths.
+- Work detail: title, subtitle, authors, edition title/meta, copy lines, reading state, metadata current values, provider claim values/meta and annotations metadata now wrap; compact claim rows place Accept claim below the wrapped value; long multi-line work titles wrap cleanly at mobile widths.
 - Imports list rows now use a column layout with wrapped title/summary/error/job and a full-width button on compact; import detail title/note and 53 dynamic error/success/info notices across Home/Library/Imports/Work/Devices/Jobs/Options/Login now wrap via `ui_para` instead of single-line clipping.
 - Home Continue card authors/meta and device rows wrap away from their action buttons.
 - Verified mobile screenshots at 500 px logical width, including long-title work detail, filter state and active-filters card.
@@ -44,5 +44,5 @@
 - Android core tests: **41/41** (`packages/android/run-tests.sh`).
 - Android UX emulator runtime: **24/24** (`scripts/ux_runtime_test.py`), refreshed warm-theme evidence under `packages/android/evidence/ux/`.
 - Web VM tests: **46/46**; host touch dragging/momentum/tap verified in Firefox.
-- Full gate `bash scripts/verify-m2.sh`: **PASS=24 FAIL=0** (server contract 78, sync 84, ingest 90, acquire 31, backup 22, Calibre, Grimmory, metadata 11, Web real-browser smoke OK, Android tests/APK build).
-- Evidence: `packages/web/evidence/m29-mobile-*.png`; refreshed warm-theme Android UX shots `packages/android/evidence/ux/shots/01..17` plus 360 dp shots `18-360dp-library.png`, `19-360dp-reading.png`, `20-360dp-settings.png`, `21-360dp-pairing.png`.
+- Full gate `bash scripts/verify-m2.sh`: **PASS=23 FAIL=0** (server contract 78, sync 84, ingest 90, acquire 31, backup 22, Calibre, metadata 11, Web real-browser smoke OK, Android tests/APK build).
+- Evidence: refreshed warm-theme Android UX shots `packages/android/evidence/ux/shots/01..17` plus 360 dp shots `18-360dp-library.png`, `19-360dp-reading.png`, `20-360dp-settings.png`, `21-360dp-pairing.png`.

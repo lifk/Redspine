@@ -154,8 +154,8 @@ def main():
     SHOTS.mkdir(parents=True)
     (EVIDENCE / "ux-runtime-test.txt").write_text("")
     log("Redspine Reader Android UX runtime verification")
-    check("APK exists", APK.exists(), str(APK))
-    check("server binary exists", Path(rt.SERVER_BIN).exists(), str(rt.SERVER_BIN))
+    check("APK exists", APK.exists(), str(APK.relative_to(ROOT)))
+    check("server binary exists", Path(rt.SERVER_BIN).exists(), Path(rt.SERVER_BIN).name)
 
     # Start clean server with PDF + EPUB fixtures (PDF first so EPUB sorts first as recent).
     rt.PORT = PORT

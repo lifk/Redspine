@@ -3,7 +3,7 @@
 - Generated: 2026-12-23T23:15:52Z
 - Commit: `91ca050`
 - Platform: Linux 7.3.6-2-cachyos x86_64
-- Server binary: `/home/luis/Projects/sanguine/build/bench/redspine-server`
+- Server binary: `build/bench/redspine-server`
 - Synthetic catalog: 300 works (60 timed samples/endpoint, 8 concurrent clients)
 
 ## Binary and asset sizes
@@ -76,7 +76,7 @@
   "platform": "Linux 7.3.6-2-cachyos x86_64",
   "python": "3.14.10",
   "rss_samples": 106,
-  "server_bin": "/home/luis/Projects/sanguine/build/bench/redspine-server",
+  "server_bin": "build/bench/redspine-server",
   "sizes": {
     "admin_css": 23790,
     "android_debug_apk": 5632500,
@@ -198,7 +198,7 @@
     }
   },
   "total_wall_s": 5.43,
-  "web_dir": "/home/luis/Projects/sanguine/packages/web/web",
+  "web_dir": "packages/web/web",
   "works": 300
 }
 ```

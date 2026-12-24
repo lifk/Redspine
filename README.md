@@ -30,7 +30,7 @@ Screenshots show the built-in preview/demo library (The Quiet River fixture plus
 
 ## Download and try it (no Blood toolchain needed)
 
-Prebuilt Linux and Android artifacts are published on the **[Releases page](https://github.com/lifk/Redspine/releases)**:
+Prebuilt Linux and Android artifacts are published on the **[Releases page](../../releases)**:
 
 | Asset | What it is | Start here |
 |---|---|---|
@@ -97,7 +97,7 @@ Open <http://127.0.0.1:8080/admin/>. The first visit creates the owner account a
 
 **Web admin**
 
-- Modern near-black Blood Web library (inspired by Runefin, Grimmory and BookOrbit): ambient gradient surfaces, line icons, responsive sidebar/nav, home dashboard with Continue reading, cover-forward library grid with search, work detail hero/edition/copy/reading panels, polished Imports, Activity, Devices, sync-log and Options views.
+- Modern near-black Blood Web library inspired by modern self-hosted library managers and the Runefin design language: ambient gradient surfaces, line icons, responsive sidebar/nav, home dashboard with Continue reading, cover-forward library grid with search, work detail hero/edition/copy/reading panels, polished Imports, Activity, Devices, sync-log and Options views.
 - Add books manually or via Open Library, Google Books, optional Hardcover, plus optional scraped Goodreads and Amazon providers, by title, author or ISBN. Candidate results preview title/subtitle, authors, description, cover, rating, publisher, publish date, language, pages, ISBN-10/13, series and genres; Use result fills the Add book form (core fields plus expandable publisher/date/pages/ISBN/series/genres/description fields) and creating the work stores publisher, date, language, pages, ISBNs, series and genres on its edition/work records. Provider ratings are persisted per work during metadata enrichment and exposed as rating filters/sort and score aggregates in catalog lists and detail.
 - Options page to enable/configure IRC book requests in the browser (host, port, channel, search bot, nick, optional CA file and timeout), save optional Google Books API key and Hardcover API token, toggle the Goodreads and Amazon scraped providers, and inspect metadata-provider status. Settings and keys are stored in the database (never returned to the browser), with environment variables still supported as defaults/fallback. The top **Server version** panel shows the running server version so you can see if it is behind.
 - Work detail **Import & update metadata** panel: search providers by optional title/author/ISBN (blank fields reuse the book's title and author), re-enrich, review per-field suggestions with confidence and source, accept claims, lock/unlock fields, and edit title/subtitle/authors/description directly.
@@ -200,21 +200,6 @@ python3 scripts/calibre_import.py \
 - The source library is opened read-only (`sqlite3` `mode=ro`) and journal writes are refused inside the library folder. A journal (`--journal`, default `~/.local/state/redspine/calibre-import.json`) keeps reruns idempotent. Use `--dry-run` to preview, `--limit`/`--book-id` for partial imports, and `--skip-covers`/`--no-catalog-only`/`--no-description` to tune behavior.
 
 ---
-
-## Import from Grimmory (BookLore)
-
-`scripts/grimmory_import.py` migrates a Grimmory / BookLore instance through its public HTTP API into Redspine's public API (read-only on the source; Python 3 standard library only):
-
-```bash
-python3 scripts/grimmory_import.py \
-  --grimmory-url https://booklore.home.luis.quest \
-  --grimmory-username lifk --grimmory-password 'your-grimmory-password' \
-  --base-url http://127.0.0.1:8080 --username owner --password 'your-redspine-password'
-```
-
-- Reads books, metadata, libraries, physical/read status, covers and primary EPUB/PDF files without writing to Grimmory.
-- Creates rich works (title, subtitle, authors, publisher, date, language, pages, validated ISBN-10/13, series/position, genres), physical copies, finished statuses, personal libraries mapped from Grimmory libraries, covers and imported EPUB/PDF assets.
-- Idempotent via a journal (`--journal`, default `~/.local/state/redspine/grimmory-import.json`); `--dry-run`, `--limit`, `--book-id`, `--skip-covers`, `--skip-files`, `--books-json` and `--force` are available.
 
 ## Current limits
 

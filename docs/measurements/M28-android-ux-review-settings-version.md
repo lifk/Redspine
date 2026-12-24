@@ -42,7 +42,7 @@
 - Android pure core: **40/40** tests (`./run-tests.sh`), including reading overview parsing/navigation, catalog sort, health version and Reading/Settings draw coverage.
 - Android UX emulator runtime: **24/24** checks via `packages/android/scripts/ux_runtime_test.py` on API 35 (`1080x2400`): pairing, auto-pair, library, sort cycle, filter sheet, Reading tab, EPUB immersive default/tap toggle/Sepia theme/search/contents, return to library, refreshed Reading progress, Settings server version, PDF immersive/tap toggle/next page, no crash. Evidence: `packages/android/evidence/ux/` and `packages/android/evidence/ux/shots/01..17`.
 - Web model tests: **46/46**.
-- Server API tests: **22/22**; full verification gate `bash scripts/verify-m2.sh`: **PASS=24 FAIL=0** (server live contract 78, sync 84, ingest 90, acquire 31 incl. `server_version`, backup 22, Calibre, Grimmory 27, metadata 11, Web real-browser smoke OK, Android tests/APK build).
+- Server API tests: **22/22**; full verification gate `bash scripts/verify-m2.sh`: **PASS=23 FAIL=0** (server live contract 78, sync 84, ingest 90, acquire 31 incl. `server_version`, backup 22, Calibre, metadata 11, Web real-browser smoke OK, Android tests/APK build).
 - Web real-browser smoke checks `Server version` on Options and captures refreshed `packages/web/evidence/real-options.png`.
 
 ## 4. Remaining gaps

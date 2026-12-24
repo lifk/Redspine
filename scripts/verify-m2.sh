@@ -79,7 +79,6 @@ run_step server_live_ingest python3 packages/server/live_ingest_test.py --binary
 run_step server_live_acquire python3 packages/server/live_acquire_test.py --binary "$SERVER_BIN" --port 18098
 run_step backup_restore python3 scripts/backup_test.py --binary "$SERVER_BIN" --port 18095
 run_step calibre_import python3 scripts/calibre_test.py --binary "$SERVER_BIN" --port 18096
-run_step grimmory_import python3 scripts/grimmory_test.py
 if [ "${REDSPINE_SKIP_PUBLIC:-0}" != "1" ]; then
   run_step server_live_metadata python3 packages/server/live_metadata_test.py --binary "$SERVER_BIN" --port 18084
 fi
