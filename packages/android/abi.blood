@@ -9,6 +9,7 @@ struct AppHost {
     pdf_doc: Option<std.ffi.MutPtr<u8>>
     pdf_doc_path: str
     pdf_image: ui.ImageId
+    cover_tried: Vec<str>
 }
 
 struct HttpReply {
@@ -45,6 +46,11 @@ pub shareable extern service AndroidHttps {
     priv fn body_len(handle: std.ffi.MutPtr<u8>) -> u64 = "redspine_android_https_body_len";
     priv fn body_copy(handle: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "redspine_android_https_body_copy";
     priv fn release(handle: std.ffi.MutPtr<u8>) = "redspine_android_https_free";
+}
+
+/// Android BitmapFactory image decoding into RGBA pixels (covers).
+pub shareable extern service AndroidImageDecode {
+    priv fn decode(data: [u8], mut out: [u8], max_dim: u32) -> u64 = "redspine_android_decode_image";
 }
 
 /// Android Keystore AES-256-GCM token encryption (key alias redspine_token_v1).
@@ -154,6 +160,12 @@ priv fn save_config(s: redspine_android_core.AppState) needs { std.sys.Fs, Andro
         device_id: s.device_id.clone()
         token_enc: enc
         ca_file: s.ca_file.clone()
+        reader_font_size: s.reader_prefs.font_size
+        reader_line_height_milli: s.reader_prefs.line_height_milli
+        reader_margin: s.reader_prefs.margin
+        reader_paragraph_gap_milli: s.reader_prefs.paragraph_gap_milli
+        reader_theme: s.reader_prefs.theme
+        reader_continuous: s.reader_prefs.continuous
     }
     let text = redspine_android_core.format_config(cfg)
     let _ = write_file(redspine_android_core.CONFIG_PATH, text)
@@ -629,7 +641,9 @@ priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net,
                 return
             }
         }
-        redspine_android_core.reader.build_reader_book(work_id.clone(), asset_id.clone(), title.clone(), authors_join.clone(), mut_epub)
+        let built = redspine_android_core.reader.build_reader_book_prefs(work_id.clone(), asset_id.clone(), title.clone(), authors_join.clone(), mut_epub, s.reader_prefs)
+        built.source_path = book_path.clone()
+        built
     }
     if reader_book.pages.len() == 0u64 {
         redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed("Book produced no readable pages".clone()))
@@ -853,6 +867,126 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
     changed
 }
 
+priv fn cover_known(h: AppHost, book_id: str) -> bool {
+    for i in 0..h.state.covers.len() {
+        if h.state.covers[i].book_id == book_id { return true }
+    }
+    for i in 0..h.cover_tried.len() {
+        if h.cover_tried[i] == book_id { return true }
+    }
+    false
+}
+
+priv fn sync_covers(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode } {
+    if !(h.state.screen is redspine_android_core.Screen.Catalog) || !h.state.paired || h.state.token.len == 0u64 { return false }
+    let changed = false
+    let budget: u64 = 16u64
+    while budget > 0u64 {
+        let books_n = h.state.books.len()
+        let idx: i64 = -1i64
+        let url: str = ""
+        for i in 0..books_n {
+            let b = h.state.books[i]
+            if b.cover_thumb_url.len == 0u64 && b.cover_url.len == 0u64 { continue }
+            if cover_known(h, b.id.clone()) { continue }
+            idx = i.to_i64()
+            url = if b.cover_thumb_url.len > 0u64 { b.cover_thumb_url.clone() } else { b.cover_url.clone() }
+            break
+        }
+        if idx < 0i64 { break }
+        let book_id = h.state.books[idx.to_u64()].id.clone()
+        h.cover_tried.push(book_id.clone())
+        let reply = http_request("GET", h.state.server_url.clone(), url, h.state.token.clone(), "", h.state.ca_file.clone())
+        changed = true
+        budget -= 1u64
+        if !reply.connected || reply.status != 200u16 || reply.body.len() == 0u64 { continue }
+        let max_dim: u32 = 144u32
+        let max_bytes: u64 = 144u64 * 144u64 * 4u64
+        let rgba = std.bytes.Bytes.zeroed(max_bytes)
+        let packed = AndroidImageDecode.decode(reply.body.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim)
+        if packed == 0u64 { continue }
+        let w: u64 = (packed >> 32u64) & 0xFFFFFFFFu64
+        let hh: u64 = packed & 0xFFFFFFFFu64
+        if w == 0u64 || hh == 0u64 || w * hh * 4u64 > max_bytes { continue }
+        let img = pdf_upload_image(handle, ui.ImageId.none(), rgba.view_of()[0..w * hh * 4u64], w, hh)
+        if ui.ImageId.is_none(img) { continue }
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.CoverLoaded(book_id, img, w, hh))
+    }
+    changed
+}
+
+fn reader_image_known(s: redspine_android_core.AppState, src: str) -> bool {
+    for i in 0..s.reader_images.len() {
+        if s.reader_images[i].src == src { return true }
+    }
+    false
+}
+
+priv fn sync_reader_images(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, AndroidImageDecode } {
+    if !h.state.reader_loaded || h.state.reader_resources.len() == 0u64 { return false }
+    let changed = false
+    let done: u64 = 0u64
+    let rn = h.state.reader_resources.len()
+    for i in 0..rn {
+        if done >= 4u64 { break }
+        let src = h.state.reader_resources[i].path.clone()
+        if reader_image_known(h.state, src.clone()) { continue }
+        let body = h.state.reader_resources[i].data.clone()
+        done += 1u64
+        changed = true
+        if body.len() == 0u64 {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderImageLoaded(src, ui.ImageId.none(), 0u64, 0u64))
+            continue
+        }
+        let max_dim: u32 = 360u32
+        let max_bytes: u64 = 360u64 * 360u64 * 4u64
+        let rgba = std.bytes.Bytes.zeroed(max_bytes)
+        let packed = AndroidImageDecode.decode(body.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim)
+        if packed == 0u64 {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderImageLoaded(src, ui.ImageId.none(), 0u64, 0u64))
+            continue
+        }
+        let w: u64 = (packed >> 32u64) & 0xFFFFFFFFu64
+        let hh: u64 = packed & 0xFFFFFFFFu64
+        if w == 0u64 || hh == 0u64 || w * hh * 4u64 > max_bytes {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderImageLoaded(src, ui.ImageId.none(), 0u64, 0u64))
+            continue
+        }
+        let img = pdf_upload_image(handle, ui.ImageId.none(), rgba.view_of()[0..w * hh * 4u64], w, hh)
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderImageLoaded(src, img, w, hh))
+    }
+    changed
+}
+
+priv fn relayout_reader(mut h: AppHost) -> bool needs { std.sys.Fs } {
+    if !h.state.want_relayout { return false }
+    h.state.want_relayout = false
+    if !h.state.reader_loaded || h.state.reader_kind != "epub" { return false }
+    let path = h.state.pdf_path.clone()
+    if path.len == 0u64 { return false }
+    let bytes_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path.clone())?) } catch { _ => Option.None }
+    let bytes: Vec<u8> = match bytes_opt {
+        .Some(b) => b
+        .None => return false
+    }
+    let epub_opt: Option<redspine_android_core.epub.EpubBook> = try { Option.Some(redspine_android_core.epub.open_epub(bytes.view_of())?) } catch { _ => Option.None }
+    let epub = match epub_opt {
+        .Some(e) => e
+        .None => return false
+    }
+    let new_book = redspine_android_core.reader.build_reader_book_prefs(
+        h.state.reader_work_id.clone(), h.state.reader_asset_id.clone(),
+        h.state.reader_title.clone(), h.state.reader_authors.clone(),
+        epub, h.state.reader_prefs)
+    new_book.source_path = path.clone()
+    let old_page = h.state.reader_page
+    let offset: u64 = if old_page < h.state.reader_pages.len() { h.state.reader_pages[old_page].global_start } else { 0u64 }
+    let new_page = redspine_android_core.reader.page_for_offset(new_book.clone(), offset)
+    let covered = h.state.reader_covered_units
+    redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderRelayouted(new_book, new_page, covered))
+    true
+}
+
 priv fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore } {
     let guard: u64 = 0u64
     while (s.want_pair || s.want_refresh || s.want_status || s.want_forget || s.want_open_book || s.want_reader_refresh || s.want_sync) && guard < 16u64 {
@@ -910,7 +1044,7 @@ priv fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.N
 pub fn android_open(snapshot: [u8]) -> u64 {
     let state = if snapshot.len > 0u64 { redspine_android_core.decode_snapshot(snapshot) } else { redspine_android_core.AppState {} }
     let surface = ui.android.Surface.new<redspine_android_core.Msg>(256u64, ui.tokens.Theme.Dark)
-    let host = AppHost { surface, state, pdf_doc: Option.None, pdf_doc_path: "".clone(), pdf_image: ui.ImageId.none() }
+    let host = AppHost { surface, state, pdf_doc: Option.None, pdf_doc_path: "".clone(), pdf_image: ui.ImageId.none(), cover_tried: Vec.new<str>() }
     match std.hot.try_box_new<AppHost>(move host) {
         .Ok(handle) => handle
         .Err(unboxed) => {
@@ -951,7 +1085,7 @@ pub fn android_event(
 ) -> u32 {
     let scalar = if kind == ui.engine.EV_TEXT && b <= 0 && text.len > 0u64 { first_scalar(text) } else { b }
     let ev = ui.engine.HostEvent { kind, mods, a, b: scalar, t_ns: now_ns }
-    provide { ui.WindowHost, Pdfium, AndroidHttps, AndroidKeystore, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } {
+    provide { ui.WindowHost, Pdfium, AndroidHttps, AndroidKeystore, AndroidImageDecode, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } {
         match std.hot.try_with_box_mut<AppHost, u32>(
             handle,
             |mut h: AppHost| -> u32 {
@@ -961,6 +1095,14 @@ pub fn android_event(
                 h.state.now_ns = now_ns
                 bootstrap(mut h.state)
                 h.surface.inner.window.invalidate()
+                let layout_changed = relayout_reader(mut h)
+                let covers_changed = sync_covers(mut h, handle)
+                if covers_changed { h.surface.inner.window.invalidate() }
+                if h.state.prefs_dirty {
+                    save_config(h.state)
+                    h.state.prefs_dirty = false
+                }
+                if layout_changed { h.surface.inner.window.invalidate() }
                 let pending = h.state.want_pair || h.state.want_refresh || h.state.want_status || h.state.want_forget || h.state.want_open_book || h.state.want_reader_refresh || h.state.want_sync
                 if pending {
                     h.surface.frame(h.state, handle)
@@ -982,6 +1124,10 @@ pub fn android_event(
                     process_pending(mut h.state)
                     h.surface.inner.window.invalidate()
                 }
+                let covers_after = sync_covers(mut h, handle)
+                if covers_after { h.surface.inner.window.invalidate() }
+                let reader_images_changed = sync_reader_images(mut h, handle)
+                if reader_images_changed { h.surface.inner.window.invalidate() }
                 h.surface.frame(h.state, handle)
                 let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
                 let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }

@@ -28,6 +28,7 @@ pub enum Msg {
     Forget
     QueryChanged(str)
     ToggleFilters
+    ToggleHasFile
     FilterAuthor(str)
     FilterSeries(str)
     FilterGenre(str)
@@ -83,6 +84,21 @@ pub enum Msg {
     EpubJumpTo(u64)
     EpubNextHit
     EpubPrevHit
+    ReaderDisplayToggle
+    ReaderFontSmaller
+    ReaderFontLarger
+    ReaderLineTighter
+    ReaderLineLooser
+    ReaderMarginSmaller
+    ReaderMarginLarger
+    ReaderParaTighter
+    ReaderParaLooser
+    ReaderTheme(u64)
+    ReaderMode(bool)
+    ReaderDisplayReset
+    ReaderRelayouted(redspine_android_core.reader.ReaderBook, u64, u64)
+    CoverLoaded(str, ui.ImageId, u64, u64)
+    ReaderImageLoaded(str, ui.ImageId, u64, u64)
     SyncPushed(PushResponse)
     SyncFailed(str)
     Idle
@@ -99,6 +115,9 @@ pub struct Book {
     pub genres: Vec<str> = []
     pub rating: f64 = 0.0
     pub rating_count: u64 = 0u64
+    pub has_file: bool = false
+    pub cover_thumb_url: str = ""
+    pub cover_url: str = ""
 }
 
 @derive(std.Json)
@@ -321,11 +340,13 @@ pub struct AppState {
     pub error: str = ""
     pub query: str = ""
     pub books: Vec<Book> = []
+    pub covers: Vec<BookCover> = []
     pub filter_panel_open: bool = false
     pub filter_author: str = ""
     pub filter_series: str = ""
     pub filter_genre: str = ""
     pub filter_min_rating: u64 = 0u64
+    pub filter_has_file: bool = false
     pub filter_library_id: str = ""
     pub filter_collection_id: str = ""
     pub libraries: Vec<LibraryFacet> = []
@@ -356,10 +377,16 @@ pub struct AppState {
     pub reader_total: u64 = 0u64
     pub reader_page: u64 = 0u64
     pub reader_pages: Vec<redspine_android_core.reader.ReaderPage> = []
+    pub reader_resources: Vec<redspine_android_core.epub.EpubResource> = []
+    pub reader_images: Vec<ReaderImageSlot> = []
     pub reader_covered_units: u64 = 0u64
     pub reader_resumed: bool = false
     pub reader_toc: Vec<redspine_android_core.reader.ReaderTocEntry> = []
     pub epub_toc_open: bool = false
+    pub reader_prefs: redspine_android_core.reader.ReaderPrefs = redspine_android_core.reader.ReaderPrefs {}
+    pub reader_display_open: bool = false
+    pub want_relayout: bool = false
+    pub prefs_dirty: bool = false
     pub epub_search_open: bool = false
     pub epub_search_query: str = ""
     pub epub_search_hits: Vec<redspine_android_core.reader.ReaderSearchHit> = []
@@ -865,6 +892,20 @@ pub fn auth_lost_message(status: u16, body: [u8]) -> str {
 
 // --- Config file: key=value lines -----------------------------------------
 
+pub struct BookCover {
+    pub book_id: str = ""
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub w: u64 = 0u64
+    pub h: u64 = 0u64
+}
+
+pub struct ReaderImageSlot {
+    pub src: str = ""
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub w: u64 = 0u64
+    pub h: u64 = 0u64
+}
+
 pub struct AppConfig {
     pub server_url: str = ""
     pub pair_code: str = ""
@@ -873,6 +914,12 @@ pub struct AppConfig {
     pub device_id: str = ""
     pub token_enc: str = ""
     pub ca_file: str = ""
+    pub reader_font_size: u64 = 16u64
+    pub reader_line_height_milli: u64 = 1400u64
+    pub reader_margin: u64 = 16u64
+    pub reader_paragraph_gap_milli: u64 = 500u64
+    pub reader_theme: u64 = 0u64
+    pub reader_continuous: bool = true
 }
 
 fn clean_value(value: str) -> str {
@@ -902,6 +949,24 @@ pub fn parse_config(text: str) -> AppConfig {
         else if key == "device_id" { cfg.device_id = value }
         else if key == "token_enc" { cfg.token_enc = value }
         else if key == "ca_file" { cfg.ca_file = value }
+        else if key == "reader_font" {
+            let n: u64 = try { std.num.parse_u64(value)? } catch { _ => 0u64 }
+            if n >= 12u64 && n <= 30u64 { cfg.reader_font_size = n }
+        } else if key == "reader_line" {
+            let n: u64 = try { std.num.parse_u64(value)? } catch { _ => 0u64 }
+            if n >= 1000u64 && n <= 2200u64 { cfg.reader_line_height_milli = n }
+        } else if key == "reader_margin" {
+            let n: u64 = try { std.num.parse_u64(value)? } catch { _ => 0u64 }
+            if n >= 8u64 && n <= 40u64 { cfg.reader_margin = n }
+        } else if key == "reader_para" {
+            let n: u64 = try { std.num.parse_u64(value)? } catch { _ => 0u64 }
+            if n <= 1500u64 { cfg.reader_paragraph_gap_milli = n }
+        } else if key == "reader_theme" {
+            let n: u64 = try { std.num.parse_u64(value)? } catch { _ => 0u64 }
+            if n <= 2u64 { cfg.reader_theme = n }
+        } else if key == "reader_continuous" {
+            if value == "0" { cfg.reader_continuous = false } else { cfg.reader_continuous = true }
+        }
     }
     cfg
 }
@@ -918,6 +983,12 @@ pub fn format_config(cfg: AppConfig) -> str {
     if cfg.ca_file.len > 0u64 {
         out.push("ca_file=${clean_value(cfg.ca_file)}\n")
     }
+    out.push("reader_font=${cfg.reader_font_size}\n")
+    out.push("reader_line=${cfg.reader_line_height_milli}\n")
+    out.push("reader_margin=${cfg.reader_margin}\n")
+    out.push("reader_para=${cfg.reader_paragraph_gap_milli}\n")
+    out.push("reader_theme=${cfg.reader_theme}\n")
+    out.push("reader_continuous=${if cfg.reader_continuous { "1" } else { "0" }}\n")
     out
 }
 
@@ -930,6 +1001,14 @@ pub fn apply_config(mut s: AppState, cfg: AppConfig) {
     s.ca_file = cfg.ca_file.clone()
     s.device_name = if cfg.device_name.len > 0u64 { cfg.device_name } else { DEFAULT_DEVICE_NAME.clone() }
     s.pair_code = normalize_pair_code(cfg.pair_code)
+    s.reader_prefs = redspine_android_core.reader.ReaderPrefs {
+        font_size: cfg.reader_font_size
+        line_height_milli: cfg.reader_line_height_milli
+        margin: cfg.reader_margin
+        paragraph_gap_milli: cfg.reader_paragraph_gap_milli
+        theme: cfg.reader_theme
+        continuous: cfg.reader_continuous
+    }
     s.error = ""
     if cfg.token.len > 0u64 {
         s.token = cfg.token.clone()
@@ -960,12 +1039,14 @@ pub fn apply_config(mut s: AppState, cfg: AppConfig) {
 
 pub fn clear_books(mut s: AppState) {
     s.books = []
+    s.covers = []
     s.query = ""
     s.filter_panel_open = false
     s.filter_author = ""
     s.filter_series = ""
     s.filter_genre = ""
     s.filter_min_rating = 0u64
+    s.filter_has_file = false
     s.filter_library_id = ""
     s.filter_collection_id = ""
     s.libraries = []
@@ -1091,15 +1172,19 @@ pub fn highlights_on_page(s: AppState) -> u64 {
     n
 }
 
-fn line_highlighted(s: AppState, line_idx: u64) -> bool {
-    if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return false }
-    let page = s.reader_pages[s.reader_page]
+fn line_highlighted_on_page(s: AppState, page_idx: u64, line_idx: u64) -> bool {
+    if s.reader_pages.len() == 0u64 || page_idx >= s.reader_pages.len() { return false }
+    let page = s.reader_pages[page_idx]
     if line_idx >= page.line_ranges.len() { return false }
     let line = page.line_ranges[line_idx]
     for i in 0..s.highlights.len() {
         if annotation_on_line(s.highlights[i].clone(), line) { return true }
     }
     false
+}
+
+fn line_highlighted(s: AppState, line_idx: u64) -> bool {
+    line_highlighted_on_page(s, s.reader_page, line_idx)
 }
 
 fn line_selected(s: AppState, line_idx: u64) -> bool {
@@ -1330,6 +1415,10 @@ fn step_reader_page(mut s: AppState, dir: i64) {
 }
 
 pub fn clear_reader(mut s: AppState) {
+    s.reader_display_open = false
+    s.want_relayout = false
+    s.reader_resources = []
+    s.reader_images = []
     s.reader_loading = false
     s.reader_loaded = false
     s.reader_error = ""
@@ -1447,6 +1536,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
         }
         Msg.QueryChanged(q) => { s.query = move q }
         Msg.ToggleFilters => { s.filter_panel_open = !s.filter_panel_open }
+        Msg.ToggleHasFile => { s.filter_has_file = !s.filter_has_file }
         Msg.FilterAuthor(name) => { s.filter_author = if s.filter_author == name { "".clone() } else { name } }
         Msg.FilterSeries(name) => { s.filter_series = if s.filter_series == name { "".clone() } else { name } }
         Msg.FilterGenre(name) => { s.filter_genre = if s.filter_genre == name { "".clone() } else { name } }
@@ -1458,6 +1548,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.filter_series = ""
             s.filter_genre = ""
             s.filter_min_rating = 0u64
+            s.filter_has_file = false
             s.filter_library_id = ""
             s.filter_collection_id = ""
         }
@@ -1649,12 +1740,123 @@ pub fn update(mut s: AppState, move msg: Msg) {
         }
         Msg.NextPage => { step_reader_page(mut s, 1i64) }
         Msg.PrevPage => { step_reader_page(mut s, -1i64) }
+        Msg.ReaderDisplayToggle => { s.reader_display_open = !s.reader_display_open }
+        Msg.ReaderFontSmaller => {
+            let p = s.reader_prefs
+            if p.font_size > 12u64 { p.font_size = p.font_size - 2u64 }
+            if p != s.reader_prefs {
+                s.reader_prefs = p
+                s.want_relayout = true
+                s.prefs_dirty = true
+            }
+        }
+        Msg.ReaderFontLarger => {
+            let p = s.reader_prefs
+            if p.font_size < 30u64 { p.font_size = p.font_size + 2u64 }
+            if p != s.reader_prefs {
+                s.reader_prefs = p
+                s.want_relayout = true
+                s.prefs_dirty = true
+            }
+        }
+        Msg.ReaderLineTighter => {
+            let p = s.reader_prefs
+            if p.line_height_milli > 1000u64 { p.line_height_milli = p.line_height_milli - 100u64 }
+            if p != s.reader_prefs {
+                s.reader_prefs = p
+                s.want_relayout = true
+                s.prefs_dirty = true
+            }
+        }
+        Msg.ReaderLineLooser => {
+            let p = s.reader_prefs
+            if p.line_height_milli < 2200u64 { p.line_height_milli = p.line_height_milli + 100u64 }
+            if p != s.reader_prefs {
+                s.reader_prefs = p
+                s.want_relayout = true
+                s.prefs_dirty = true
+            }
+        }
+        Msg.ReaderMarginSmaller => {
+            let p = s.reader_prefs
+            if p.margin > 8u64 { p.margin = p.margin - 4u64 }
+            if p != s.reader_prefs {
+                s.reader_prefs = p
+                s.want_relayout = true
+                s.prefs_dirty = true
+            }
+        }
+        Msg.ReaderMarginLarger => {
+            let p = s.reader_prefs
+            if p.margin < 40u64 { p.margin = p.margin + 4u64 }
+            if p != s.reader_prefs {
+                s.reader_prefs = p
+                s.want_relayout = true
+                s.prefs_dirty = true
+            }
+        }
+        Msg.ReaderParaTighter => {
+            let p = s.reader_prefs
+            if p.paragraph_gap_milli >= 100u64 { p.paragraph_gap_milli = p.paragraph_gap_milli - 100u64 }
+            if p != s.reader_prefs {
+                s.reader_prefs = p
+                s.want_relayout = true
+                s.prefs_dirty = true
+            }
+        }
+        Msg.ReaderParaLooser => {
+            let p = s.reader_prefs
+            if p.paragraph_gap_milli < 1500u64 { p.paragraph_gap_milli = p.paragraph_gap_milli + 100u64 }
+            if p != s.reader_prefs {
+                s.reader_prefs = p
+                s.want_relayout = true
+                s.prefs_dirty = true
+            }
+        }
+        Msg.ReaderTheme(theme) => {
+            let p = s.reader_prefs
+            p.theme = if theme <= 2u64 { theme } else { 0u64 }
+            if p != s.reader_prefs {
+                s.reader_prefs = p
+                s.prefs_dirty = true
+            }
+        }
+        Msg.ReaderMode(continuous) => {
+            let p = s.reader_prefs
+            p.continuous = continuous
+            if p != s.reader_prefs {
+                s.reader_prefs = p
+                s.prefs_dirty = true
+            }
+        }
+        Msg.ReaderDisplayReset => {
+            s.reader_prefs = redspine_android_core.reader.ReaderPrefs {}
+            s.want_relayout = true
+            s.prefs_dirty = true
+        }
+        Msg.ReaderRelayouted(book, page, covered_units) => {
+            s.reader_pages = book.pages.clone()
+            s.reader_resources = book.resources.clone()
+            s.reader_toc = book.toc.clone()
+            s.reader_total = book.coord_total
+            s.reader_title = book.title.clone()
+            s.reader_authors = book.authors.clone()
+            s.reader_covered_units = covered_units
+            s.reader_kind = book.kind.clone()
+            let total = s.reader_pages.len()
+            s.reader_page = if total == 0u64 { 0u64 } else if page >= total { total - 1u64 } else { page }
+            s.highlight_sel_start = -1i64
+            s.highlight_sel_end = -1i64
+            s.want_relayout = false
+        }
         Msg.ReaderLoaded(book, start_page, resumed, covered_units) => {
             s.reader_loading = false
             s.loading = false
             s.reader_loaded = true
             s.reader_error = ""
             s.error = ""
+            s.reader_display_open = false
+            s.want_relayout = false
             s.want_open_book = false
             s.reader_work_id = book.work_id.clone()
             s.reader_asset_id = book.asset_id.clone()
@@ -1662,6 +1864,8 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.reader_authors = book.authors.clone()
             s.reader_total = book.coord_total
             s.reader_pages = book.pages.clone()
+            s.reader_resources = book.resources.clone()
+            s.reader_images = []
             s.reader_covered_units = covered_units
             s.reader_resumed = resumed
             s.reader_kind = book.kind.clone()
@@ -2148,6 +2352,36 @@ pub fn update(mut s: AppState, move msg: Msg) {
                 s.want_reader_refresh = true
             }
         }
+        Msg.CoverLoaded(book_id, image, w, h) => {
+            let found = false
+            for i in 0..s.covers.len() {
+                if s.covers[i].book_id == book_id {
+                    s.covers[i].image = image
+                    s.covers[i].w = w
+                    s.covers[i].h = h
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                s.covers.push(BookCover { book_id: book_id, image: image, w: w, h: h })
+            }
+        }
+        Msg.ReaderImageLoaded(src, image, w, h) => {
+            let found = false
+            for i in 0..s.reader_images.len() {
+                if s.reader_images[i].src == src {
+                    s.reader_images[i].image = image
+                    s.reader_images[i].w = w
+                    s.reader_images[i].h = h
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                s.reader_images.push(ReaderImageSlot { src: src, image: image, w: w, h: h })
+            }
+        }
         Msg.SyncPushed(resp) => {
             let removed_ids: Vec<str> = []
             for a in resp.accepted { removed_ids.push(a.op_id.clone()) }
@@ -2276,6 +2510,7 @@ pub fn active_filter_count(s: AppState) -> u64 {
     if s.filter_series.len > 0u64 { n += 1u64 }
     if s.filter_genre.len > 0u64 { n += 1u64 }
     if s.filter_min_rating > 0u64 { n += 1u64 }
+    if s.filter_has_file { n += 1u64 }
     if s.filter_library_id.len > 0u64 { n += 1u64 }
     if s.filter_collection_id.len > 0u64 { n += 1u64 }
     n
@@ -2283,6 +2518,7 @@ pub fn active_filter_count(s: AppState) -> u64 {
 
 pub fn book_visible(s: AppState, b: Book) -> bool {
     if !book_matches(b.clone(), s.query) { return false }
+    if s.filter_has_file && !b.has_file { return false }
     if s.filter_author.len > 0u64 {
         let ok: bool = false
         for i in 0..b.authors.len() {
@@ -2619,6 +2855,27 @@ priv fn android_short(text: str, max_chars: u64) -> str {
     redspine_android_core.reader.truncate_utf8(one_line(text.clone()), max_chars)
 }
 
+pub fn book_cover_image(s: AppState, book_id: str) -> ui.ImageId {
+    for i in 0..s.covers.len() {
+        if s.covers[i].book_id == book_id { return s.covers[i].image }
+    }
+    ui.ImageId.none()
+}
+
+pub fn reader_image_for(s: AppState, src: str) -> ui.ImageId {
+    for i in 0..s.reader_images.len() {
+        if s.reader_images[i].src == src { return s.reader_images[i].image }
+    }
+    ui.ImageId.none()
+}
+
+fn reader_image_slot_dims(s: AppState, src: str) -> (u64, u64) {
+    for i in 0..s.reader_images.len() {
+        if s.reader_images[i].src == src { return (s.reader_images[i].w, s.reader_images[i].h) }
+    }
+    (0u64, 0u64)
+}
+
 priv fn android_book_card(
     mut v: ui.View<Msg>,
     idx: u64,
@@ -2630,6 +2887,7 @@ priv fn android_book_card(
     cover_letter_st: ui.StyleId,
     cover_title_st: ui.StyleId,
     cover_author_st: ui.StyleId,
+    cover: ui.ImageId,
 ) {
     let card_st = v.style(ui.Style {
         pad: ui.Insets.all(10.0)
@@ -2657,9 +2915,23 @@ priv fn android_book_card(
         shadow_alpha: 0.24
         pad: ui.Insets.all(8.0)
     })
+    let cover_img_st = v.style(ui.Style {
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(edge)
+        clip_children: true
+        shadow_blur: 10.0
+        shadow_dy: 4.0
+        shadow_alpha: 0.24
+    })
     v.col_at("book", idx, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }, |mut v| {
         v.col("cover-wrap", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
             v.col("cover-mat", ui.Box { w: .Hug, h: .Hug, style: mat_st, align: .Center, justify: .Center }, |mut v| {
+                if !ui.ImageId.is_none(cover) {
+                    v.col("cover-img-frame", ui.Box { w: .Fixed { pt: 96.0 }, h: .Fixed { pt: 144.0 }, style: cover_img_st, align: .Center, justify: .Center }, |mut v| {
+                        v.image("cover_image", ui.Size { w: 96.0, h: 144.0 }, cover)
+                    })
+                } else {
                 v.col("cover", ui.Box { w: .Fixed { pt: 98.0 }, h: .Fixed { pt: 140.0 }, gap: 4.0, pad: ui.Insets.all(8.0), style: cover_st, align: .Center, justify: .Center }, |mut v| {
                     let tlines = wrap_text(one_line(b.title.clone()), 12u64)
                     let l1 = if tlines.len() > 0u64 { tlines[0].clone() } else { android_short(b.title.clone(), 14u64) }
@@ -2669,6 +2941,7 @@ priv fn android_book_card(
                     }
                     v.text("cover-author", android_short(authors_text(b.clone()), 20u64), cover_author_st)
                 })
+                }
             })
         })
         v.text_box("title", android_short(b.title.clone(), 28u64), .Fill, .Fixed { pt: 21.0 }, title_st)
@@ -2717,8 +2990,18 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
     let gold = ui.Color.srgb(216u8, 183u8, 122u8, 1.0)
     let blood = ui.Color.srgb(178u8, 47u8, 72u8, 1.0)
     let error_bg = ui.Color.srgb(58u8, 22u8, 28u8, 1.0)
+    let rp = s.reader_prefs
+    let rp_fs: f32 = rp.font_size.to_f32()
+    let rp_line_h: f32 = (rp.font_size * rp.line_height_milli / 1000u64).to_f32() + 4.0
+    let rp_bg = if rp.theme == 1u64 { ui.Color.srgb(244u8, 235u8, 214u8, 1.0) } else if rp.theme == 2u64 { ui.Color.srgb(249u8, 248u8, 244u8, 1.0) } else { ui.Color.srgb(11u8, 15u8, 24u8, 1.0) }
+    let rp_fg = if rp.theme == 1u64 { ui.Color.srgb(68u8, 52u8, 34u8, 1.0) } else if rp.theme == 2u64 { ui.Color.srgb(24u8, 24u8, 28u8, 1.0) } else { ui.Color.srgb(240u8, 236u8, 230u8, 1.0) }
+    let rp_hl_bg = if rp.theme == 1u64 { ui.Color.srgb(238u8, 211u8, 146u8, 1.0) } else if rp.theme == 2u64 { ui.Color.srgb(255u8, 233u8, 150u8, 1.0) } else { ui.Color.srgb(64u8, 50u8, 20u8, 1.0) }
+    let rp_hl_fg = if rp.theme == 1u64 { ui.Color.srgb(83u8, 56u8, 20u8, 1.0) } else if rp.theme == 2u64 { ui.Color.srgb(70u8, 48u8, 10u8, 1.0) } else { ui.Color.srgb(255u8, 228u8, 132u8, 1.0) }
+    let rp_sel_bg = if rp.theme == 1u64 { ui.Color.srgb(208u8, 223u8, 239u8, 1.0) } else if rp.theme == 2u64 { ui.Color.srgb(210u8, 229u8, 255u8, 1.0) } else { ui.Color.srgb(30u8, 48u8, 80u8, 1.0) }
+    let rp_sel_fg = if rp.theme == 1u64 { ui.Color.srgb(25u8, 55u8, 95u8, 1.0) } else if rp.theme == 2u64 { ui.Color.srgb(20u8, 50u8, 110u8, 1.0) } else { ui.Color.srgb(180u8, 214u8, 255u8, 1.0) }
+    let rp_sel_hl_bg = if rp.theme == 1u64 { ui.Color.srgb(224u8, 214u8, 172u8, 1.0) } else if rp.theme == 2u64 { ui.Color.srgb(236u8, 226u8, 180u8, 1.0) } else { ui.Color.srgb(52u8, 68u8, 66u8, 1.0) }
     let root_st = v.style(ui.Style {
-        pad: ui.Insets { left: 16.0, top: 40.0, right: 16.0, bottom: 16.0 }
+        pad: ui.Insets { left: if s.screen is Screen.Reader { rp.margin.to_f32() } else { 16.0 }, top: 40.0, right: if s.screen is Screen.Reader { rp.margin.to_f32() } else { 16.0 }, bottom: 16.0 }
         gradient: .Some(ui.Gradient { from: ui.Color.srgb(15u8, 20u8, 32u8, 1.0), to: ui.Color.srgb(9u8, 12u8, 19u8, 1.0), vertical: true })
         color: .Some(ink)
     })
@@ -2753,8 +3036,36 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
         shadow_alpha: 0.20
     })
     let reader_page_st = v.style(ui.Style {
-        pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 6.0 }
-        radius: 0.0
+        pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 6.0 }
+        radius: 12.0
+        bg: .Some(rp_bg)
+        border_w: 1.0
+        border: .Some(if rp.theme == 0u64 { ui.Color.srgb(255u8, 255u8, 255u8, 0.08) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.12) })
+    })
+    let disp_btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(26u8, 34u8, 50u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(33u8, 44u8, 64u8, 1.0))
+        color: .Some(ui.Color.srgb(232u8, 236u8, 244u8, 1.0))
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(edge)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    let disp_on_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(150u8, 42u8, 63u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(170u8, 50u8, 73u8, 1.0))
+        color: .Some(ui.Color.srgb(255u8, 246u8, 242u8, 1.0))
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14))
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center)
+    })
+    let disp_val_st = v.style(ui.Style {
+        color: .Some(ink)
+        text_align: .Some(ui.TextAlign.Center)
+        font: ui.Font.aligned(12.0, ui.FACE_REGULAR, ui.TextAlign.Center)
     })
     let brand_mark_st = v.style(ui.Style {
         gradient: .Some(ui.Gradient { from: ui.Color.srgb(192u8, 60u8, 88u8, 1.0), to: ui.Color.srgb(120u8, 29u8, 51u8, 1.0), vertical: true })
@@ -2824,11 +3135,11 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
     })
     let err_txt_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(ui.Color.srgb(255u8, 205u8, 208u8, 1.0)) })
     let note_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(130u8, 143u8, 168u8, 1.0)) })
-    let reader_line_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(240u8, 236u8, 230u8, 1.0)) })
+    let reader_line_st = v.style(ui.Style { font: ui.Font.sized(rp_fs, ui.FACE_REGULAR), color: .Some(rp_fg) })
     let reader_meta_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(muted) })
-    let reader_hl_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(255u8, 228u8, 132u8, 1.0)), bg: .Some(ui.Color.srgb(64u8, 50u8, 20u8, 1.0)) })
-    let reader_sel_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(180u8, 214u8, 255u8, 1.0)), bg: .Some(ui.Color.srgb(30u8, 48u8, 80u8, 1.0)) })
-    let reader_sel_hl_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(255u8, 228u8, 132u8, 1.0)), bg: .Some(ui.Color.srgb(52u8, 68u8, 66u8, 1.0)) })
+    let reader_hl_st = v.style(ui.Style { font: ui.Font.sized(rp_fs, ui.FACE_REGULAR), color: .Some(rp_hl_fg), bg: .Some(rp_hl_bg) })
+    let reader_sel_st = v.style(ui.Style { font: ui.Font.sized(rp_fs, ui.FACE_REGULAR), color: .Some(rp_sel_fg), bg: .Some(rp_sel_bg) })
+    let reader_sel_hl_st = v.style(ui.Style { font: ui.Font.sized(rp_fs, ui.FACE_REGULAR), color: .Some(rp_hl_fg), bg: .Some(rp_sel_hl_bg) })
     let hl_title_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(ui.Color.srgb(255u8, 228u8, 132u8, 1.0)) })
     let hl_quote_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(ink) })
     let hl_note_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(muted) })
@@ -2901,6 +3212,8 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                     l
                 } else { "Filters & shelves".clone() }
                 ui.kit.button(mut v, "filters_toggle", filter_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.ToggleFilters)
+                let files_label = if s.filter_has_file { "Files only: On" } else { "Files only" }
+                ui.kit.button(mut v, "files_only_toggle", files_label, ui.kit.ButtonStyle { kind: if s.filter_has_file { .Primary } else { .Secondary }, size: .Sm, fill: true }, .Dark, Msg.ToggleHasFile)
                 if fcount > 0u64 {
                     ui.kit.button(mut v, "filters_clear", "Clear", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.ClearFilters)
                 }
@@ -3027,11 +3340,11 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                         let b1 = s.books[i1]
                         let row_key = "book-row-${idx}"
                         v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start }, |mut v| {
-                            android_book_card(mut v, i1, b1, card, edge, row_title_st, row_meta_st, cover_letter_st, cover_title_st, cover_author_st)
+                            android_book_card(mut v, i1, b1, card, edge, row_title_st, row_meta_st, cover_letter_st, cover_title_st, cover_author_st, book_cover_image(s, b1.id.clone()))
                             if idx + 1u64 < shown {
                                 let i2 = matched[idx + 1u64]
                                 let b2 = s.books[i2]
-                                android_book_card(mut v, i2, b2, card, edge, row_title_st, row_meta_st, cover_letter_st, cover_title_st, cover_author_st)
+                                android_book_card(mut v, i2, b2, card, edge, row_title_st, row_meta_st, cover_letter_st, cover_title_st, cover_author_st, book_cover_image(s, b2.id.clone()))
                             } else {
                                 v.spacer("book-pad", .Fill, .Fixed { pt: 1.0 })
                             }
@@ -3185,9 +3498,53 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                         }
                     }
                 } else {
-                    v.row("reader_tools", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                    v.row("reader_tools", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                         ui.kit.button(mut v, "highlight_toggle", "Highlight", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.EnterHighlightMode)
+                        let display_label = if s.reader_display_open { "Display (close)" } else { "Aa Display" }
+                        ui.kit.button(mut v, "reader_display_toggle", display_label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.ReaderDisplayToggle)
                         ui.kit.button(mut v, "reader_refresh", "Refresh", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, Msg.RefreshReader)
+                    }
+                    if s.reader_display_open {
+                        let line_tenths = s.reader_prefs.line_height_milli / 100u64
+                        let para_pct = s.reader_prefs.paragraph_gap_milli / 10u64
+                        v.col("reader_display_panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 6.0, pad: ui.Insets.all(10.0) }, |mut v| {
+                            v.row("display_font_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                v.text_box("display_font_label", "Font size", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                                v.button_box("display_font_minus", "A-", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderFontSmaller)
+                                v.text_box("display_font_value", "${s.reader_prefs.font_size} pt", .Fixed { pt: 48.0 }, .Fixed { pt: 32.0 }, disp_val_st)
+                                v.button_box("display_font_plus", "A+", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderFontLarger)
+                            })
+                            v.row("display_line_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                v.text_box("display_line_label", "Line spacing", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                                v.button_box("display_line_minus", "-", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderLineTighter)
+                                v.text_box("display_line_value", "${line_tenths / 10u64}.${line_tenths % 10u64}x", .Fixed { pt: 48.0 }, .Fixed { pt: 32.0 }, disp_val_st)
+                                v.button_box("display_line_plus", "+", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderLineLooser)
+                            })
+                            v.row("display_margin_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                v.text_box("display_margin_label", "Margins", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                                v.button_box("display_margin_minus", "-", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderMarginSmaller)
+                                v.text_box("display_margin_value", "${s.reader_prefs.margin} dp", .Fixed { pt: 48.0 }, .Fixed { pt: 32.0 }, disp_val_st)
+                                v.button_box("display_margin_plus", "+", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderMarginLarger)
+                            })
+                            v.row("display_para_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                v.text_box("display_para_label", "Paragraph gap", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                                v.button_box("display_para_minus", "-", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderParaTighter)
+                                v.text_box("display_para_value", "${para_pct}%", .Fixed { pt: 48.0 }, .Fixed { pt: 32.0 }, disp_val_st)
+                                v.button_box("display_para_plus", "+", .Fixed { pt: 42.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderParaLooser)
+                            })
+                            v.row("display_theme_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                v.text_box("display_theme_label", "Theme", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                                v.button_box("display_theme_dark", "Dark", .Fixed { pt: 54.0 }, .Fixed { pt: 32.0 }, if s.reader_prefs.theme == 0u64 { disp_on_st } else { disp_btn_st }, Msg.ReaderTheme(0u64))
+                                v.button_box("display_theme_sepia", "Sepia", .Fixed { pt: 54.0 }, .Fixed { pt: 32.0 }, if s.reader_prefs.theme == 1u64 { disp_on_st } else { disp_btn_st }, Msg.ReaderTheme(1u64))
+                                v.button_box("display_theme_light", "Light", .Fixed { pt: 54.0 }, .Fixed { pt: 32.0 }, if s.reader_prefs.theme == 2u64 { disp_on_st } else { disp_btn_st }, Msg.ReaderTheme(2u64))
+                            })
+                            v.row("display_mode_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                                v.text_box("display_mode_label", "Page flow", .Fill, .Fixed { pt: 18.0 }, row_meta_st)
+                                v.button_box("display_mode_scroll", "Scroll", .Fixed { pt: 62.0 }, .Fixed { pt: 32.0 }, if s.reader_prefs.continuous { disp_on_st } else { disp_btn_st }, Msg.ReaderMode(true))
+                                v.button_box("display_mode_pages", "Pages", .Fixed { pt: 62.0 }, .Fixed { pt: 32.0 }, if s.reader_prefs.continuous { disp_btn_st } else { disp_on_st }, Msg.ReaderMode(false))
+                                v.button_box("display_reset", "Reset", .Fixed { pt: 54.0 }, .Fixed { pt: 32.0 }, disp_btn_st, Msg.ReaderDisplayReset)
+                            })
+                        })
                     }
                 }
                 if !s.highlight_mode {
@@ -3244,38 +3601,105 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                     v.text_box("highlight_error_line", one_line(s.highlight_error), .Fill, .Fixed { pt: 17.0 }, err_txt_st)
                 }
                 let page_index = if s.reader_page < s.reader_pages.len() { s.reader_page } else { 0u64 }
-                let lines = s.reader_pages[page_index].lines
-                v.scroll("reader_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.all(14.0), style: reader_page_st }, |mut v| {
-                    if lines.len() == 0u64 {
-                        v.text("no_lines", "(blank page)", subtitle_st)
-                    }
-                    for li in 0..lines.len() {
-                        let label = lines[li].clone()
-                        let hl = line_highlighted(s, li)
-                        let sel = line_selected(s, li)
-                        let line_style = reader_line_st
-                        if hl && sel {
-                            let marked = "[H][SEL] "
-                            std.text.push(mut marked, label)
-                            label = marked
-                            line_style = reader_sel_hl_st
-                        } else if hl {
-                            let marked = "[H] "
-                            std.text.push(mut marked, label)
-                            label = marked
-                            line_style = reader_hl_st
-                        } else if sel {
-                            let marked = "[SEL] "
-                            std.text.push(mut marked, label)
-                            label = marked
-                            line_style = reader_sel_st
+                if s.reader_prefs.continuous && !s.highlight_mode {
+                    v.scroll("reader_scroll_cont", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 6.0 }, style: reader_page_st }, |mut v| {
+                        if s.reader_pages.len() == 0u64 {
+                            v.text("no_lines", "(blank page)", subtitle_st)
                         }
-                        v.text_box("line_${li}", label, .Fill, .Fixed { pt: 26.0 }, line_style)
-                        if s.highlight_mode {
-                            v.on_click(Msg.TapLine(li))
+                        let first_page = page_index
+                        for pi in first_page..s.reader_pages.len() {
+                            let plines = s.reader_pages[pi].lines
+                            if plines.len() == 0u64 { continue }
+                            if pi > first_page {
+                                v.spacer("page_gap_${pi}", .Fill, .Fixed { pt: 12.0 })
+                            }
+                            let pimgs = s.reader_pages[pi].images
+                            let first_img_ok = pimgs.len() > 0u64 && !ui.ImageId.is_none(reader_image_for(s, pimgs[0u64].src.clone()))
+                            for li in 0..plines.len() {
+                                let label = plines[li].clone()
+                                if first_img_ok && std.text.starts_with(label.clone(), "[image: ") { continue }
+                                let hl = line_highlighted_on_page(s, pi, li)
+                                let line_style = if hl { reader_hl_st } else { reader_line_st }
+                                let shown = if hl {
+                                    let marked = "[H] "
+                                    std.text.push(mut marked, label)
+                                    marked
+                                } else { label }
+                                v.text_box("cline_${pi}_${li}", shown, .Fill, .Fixed { pt: rp_line_h }, line_style)
+                            }
+                            for ii in 0..pimgs.len() {
+                                let pim = pimgs[ii]
+                                let img = reader_image_for(s, pim.src.clone())
+                                if ui.ImageId.is_none(img) { continue }
+                                let dims = reader_image_slot_dims(s, pim.src.clone())
+                                if dims.0 == 0u64 || dims.1 == 0u64 { continue }
+                                let iw = dims.0.to_f32()
+                                let ih = dims.1.to_f32()
+                                let max_w = 280.0
+                                let max_h = 420.0
+                                let sw = max_w / iw
+                                let sh = max_h / ih
+                                let sc = if sw < sh { sw } else { sh }
+                                v.col("page_img_wrap_${pi}_${ii}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }, |mut v| {
+                                    v.image("page_img_${pi}_${ii}", ui.Size { w: iw * sc, h: ih * sc }, img)
+                                })
+                            }
                         }
-                    }
-                })
+                    })
+                } else {
+                    let lines = s.reader_pages[page_index].lines
+                    v.scroll("reader_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 6.0 }, style: reader_page_st }, |mut v| {
+                        if lines.len() == 0u64 {
+                            v.text("no_lines", "(blank page)", subtitle_st)
+                        }
+                        let page_imgs = s.reader_pages[page_index].images
+                        let page_img_ok = page_imgs.len() > 0u64 && !ui.ImageId.is_none(reader_image_for(s, page_imgs[0u64].src.clone()))
+                        for li in 0..lines.len() {
+                            let label = lines[li].clone()
+                            if page_img_ok && !s.highlight_mode && std.text.starts_with(label.clone(), "[image: ") { continue }
+                            let hl = line_highlighted(s, li)
+                            let sel = line_selected(s, li)
+                            let line_style = reader_line_st
+                            if hl && sel {
+                                let marked = "[H][SEL] "
+                                std.text.push(mut marked, label)
+                                label = marked
+                                line_style = reader_sel_hl_st
+                            } else if hl {
+                                let marked = "[H] "
+                                std.text.push(mut marked, label)
+                                label = marked
+                                line_style = reader_hl_st
+                            } else if sel {
+                                let marked = "[SEL] "
+                                std.text.push(mut marked, label)
+                                label = marked
+                                line_style = reader_sel_st
+                            }
+                            v.text_box("line_${li}", label, .Fill, .Fixed { pt: rp_line_h }, line_style)
+                            if s.highlight_mode {
+                                v.on_click(Msg.TapLine(li))
+                            }
+                        }
+                        for ii in 0..page_imgs.len() {
+                            let pim = page_imgs[ii]
+                            let img = reader_image_for(s, pim.src.clone())
+                            if ui.ImageId.is_none(img) { continue }
+                            let dims = reader_image_slot_dims(s, pim.src.clone())
+                            if dims.0 == 0u64 || dims.1 == 0u64 { continue }
+                            let iw = dims.0.to_f32()
+                            let ih = dims.1.to_f32()
+                            let max_w = 280.0
+                            let max_h = 420.0
+                            let sw = max_w / iw
+                            let sh = max_h / ih
+                            let sc = if sw < sh { sw } else { sh }
+                            v.col("page_img_wrap_${ii}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }, |mut v| {
+                                v.image("page_img_${ii}", ui.Size { w: iw * sc, h: ih * sc }, img)
+                            })
+                        }
+                    })
+                }
                 if s.highlights.len() > 0u64 && (s.highlight_mode || s.bookmark_panel_open) {
                     let panel_st = card_style(mut v, card, ui.Color.srgb(98u8, 78u8, 28u8, 1.0))
                     v.col("highlights_panel", ui.Box { w: .Fill, h: .Fixed { pt: 150.0 }, gap: 4.0, pad: ui.Insets.all(8.0), style: panel_st }) { mut v =>

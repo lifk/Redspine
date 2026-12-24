@@ -1405,6 +1405,7 @@ export async function start(opts = {}) {
   const [kind, draw] = renRes.value
   let width = 0, height = fixedHeight || posFinite(surface.clientHeight) || 134
   let scale = 1, serial = 0, sendSeq = 0, raf = 0, timer = 0, pointer = null, pointerCaptured = false
+  let touchScroll = false, touchDragging = false, touchStartX = 0, touchStartY = 0, touchLastX = 0, touchLastY = 0
   let detachWindowPointer = null, observer = null, sync = null, tornDown = false
   let lastInputWasPointer = false, lastFrame = null, lastStepNow = 0
   let pagePolish = null
@@ -1633,6 +1634,8 @@ export async function start(opts = {}) {
     const wasCaptured = pointerCaptured
     pointer = null
     pointerCaptured = false
+    touchScroll = false
+    touchDragging = false
     if (!wasCaptured || typeof surface.releasePointerCapture !== 'function') return
     try {
       if (typeof surface.hasPointerCapture !== 'function' || surface.hasPointerCapture(id)) {
@@ -2057,7 +2060,9 @@ export async function start(opts = {}) {
     setText('renderer', kind === 'WebGPU' ? 'WebGPU uses the shared WGSL shader' : 'Canvas 2D draws the shapes here')
     const onPointerUp = e => {
       if (pointer === null || pointer !== e.pointerId) return
+      const wasTouchDrag = touchScroll && touchDragging
       releasePointer()
+      if (wasTouchDrag) return
       if (!point(ev.up, e)) send(ev.cancel)
     }
     const onPointerCancel = e => {
@@ -2087,6 +2092,14 @@ export async function start(opts = {}) {
       }
       pointer = e.pointerId
       pointerCaptured = captured
+      if (e.pointerType === 'touch') {
+        touchScroll = true
+        touchDragging = false
+        touchStartX = e.clientX
+        touchStartY = e.clientY
+        touchLastX = e.clientX
+        touchLastY = e.clientY
+      }
       if (!captured) {
         const capture = { capture: true }
         window.addEventListener('pointerup', onPointerUp, capture)
@@ -2105,7 +2118,29 @@ export async function start(opts = {}) {
     })
     listen(surface, 'pointermove', e => {
       if (isInputElement(e.target)) return
-      if (e.isPrimary && (pointer === null || e.pointerId === pointer)) point(ev.move, e)
+      if (!e.isPrimary || (pointer !== null && e.pointerId !== pointer)) return
+      if (touchScroll && pointer !== null && e.pointerId === pointer) {
+        const dx = e.clientX - touchLastX
+        const dy = e.clientY - touchLastY
+        if (!touchDragging) {
+          const totalX = Math.abs(e.clientX - touchStartX)
+          const totalY = Math.abs(e.clientY - touchStartY)
+          if (totalX + totalY > 10) {
+            touchDragging = true
+            send(ev.cancel)
+          }
+        }
+        touchLastX = e.clientX
+        touchLastY = e.clientY
+        if (touchDragging) {
+          const pt = readPoint(e)
+          const sx = clampI32(dx * 16)
+          const sy = clampI32(dy * 16)
+          if (pt && (sx !== 0 || sy !== 0)) dispatchScroll(pt, sx, sy)
+        }
+        return
+      }
+      if (pointer === null || e.pointerId === pointer) point(ev.move, e)
     })
     listen(surface, 'pointerup', onPointerUp)
     listen(surface, 'pointerleave', () => { if (pointer === null) send(ev.move, 0, -16, -16) })

@@ -37,6 +37,12 @@ pub struct EpubTocItem {
     pub depth: u64
 }
 
+pub struct EpubResource {
+    pub path: str = ""
+    pub media_type: str = ""
+    pub data: Vec<u8> = []
+}
+
 pub struct EpubBook {
     pub title: str
     pub opf_path: str
@@ -45,6 +51,7 @@ pub struct EpubBook {
     pub flows: Vec<redspine_android_core.flow.ChapterFlow>
     pub model: redspine_android_core.text.TextModel
     pub toc: Vec<EpubTocItem> = []
+    pub resources: Vec<EpubResource> = []
 }
 
 /// Directory part of a zip path ("OEBPS/content.opf" -> "OEBPS"; "content.opf" -> "").
@@ -356,7 +363,48 @@ pub fn open_epub(data: [u8]) -> EpubBook fails { EpubError } {
             toc.push(EpubTocItem { title: headings[i].clone(), spine_index: i, depth: 0u64 })
         }
     }
-    EpubBook { title, opf_path, manifest, spine, flows, model, toc }
+    // Extract referenced image resources (bounded so one huge illustrated book cannot exhaust memory).
+    let resources: Vec<EpubResource> = []
+    let seen_images: Vec<str> = []
+    let total_bytes: u64 = 0u64
+    for i in 0..flows.len() {
+        if i >= spine.len() || resources.len() >= 24u64 { break }
+        let base = path_dir(spine[i].path.clone())
+        let blocks = flows[i].blocks.clone()
+        for bi in 0..blocks.len() {
+            if resources.len() >= 24u64 { break }
+            let runs = blocks[bi].runs.clone()
+            for ri in 0..runs.len() {
+                if resources.len() >= 24u64 { break }
+                let run = runs[ri]
+                if !(run.kind is .Image) || run.src.len() == 0u64 { continue }
+                let resolved = join_path(base.clone(), run.src.clone())
+                let already: bool = false
+                for sp in seen_images {
+                    if sp == resolved { already = true; break }
+                }
+                if already { continue }
+                seen_images.push(resolved.clone())
+                let media: str = ""
+                for m in manifest {
+                    if m.path == resolved { media = m.media_type.clone(); break }
+                }
+                if !std.text.starts_with(media.clone(), "image/") { continue }
+                let img_bytes: Option<Vec<u8>> = try { Option.Some(entry_bytes(archive, resolved.clone())?) } catch { _ => Option.None }
+                match img_bytes {
+                    .Some(data) => {
+                        let n = data.len()
+                        if n > 0u64 && n <= 4_194_304u64 && total_bytes + n <= 33_554_432u64 {
+                            total_bytes += n
+                            resources.push(EpubResource { path: resolved, media_type: media, data: data })
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    EpubBook { title, opf_path, manifest, spine, flows, model, toc, resources }
 }
 
 /// Compare the locally recomputed model with a server manifest. Returns the first mismatch

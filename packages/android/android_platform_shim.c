@@ -14,6 +14,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <jni.h>
+#include <android/bitmap.h>
 #include <android/log.h>
 #include <limits.h>
 #include <pthread.h>
@@ -916,4 +917,75 @@ done:
     (void)(*env)->PopLocalFrame(env, NULL);
     rp_detach_env(attached);
     return written;
+}
+
+/* Decodes a PNG/JPEG/etc. image with Android BitmapFactory into RGBA pixels.
+ * Returns ((width << 32) | height) for the decoded (and optionally downscaled)
+ * image, or 0 on failure. The longest side is capped at max_dim so out_len must
+ * be at least max_dim * max_dim * 4 bytes. */
+uint64_t redspine_android_decode_image(
+    const uint8_t *data, size_t data_len, uint8_t *out, uint64_t out_len, uint32_t max_dim) {
+    if (data == NULL || data_len == 0u || data_len > (size_t)INT_MAX || out == NULL ||
+        out_len == 0u || max_dim == 0u || max_dim > 2048u) {
+        return 0u;
+    }
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 64) != 0) {
+        rp_detach_env(attached);
+        return 0u;
+    }
+    uint64_t packed = 0u;
+    jclass factory = rp_class(env, "android/graphics/BitmapFactory");
+    jclass bitmap_cls = rp_class(env, "android/graphics/Bitmap");
+    if (factory == NULL || bitmap_cls == NULL) goto done;
+    jmethodID decode = rp_smid(env, factory, "decodeByteArray", "([BII)Landroid/graphics/Bitmap;");
+    jmethodID get_w = rp_mid(env, bitmap_cls, "getWidth", "()I");
+    jmethodID get_h = rp_mid(env, bitmap_cls, "getHeight", "()I");
+    if (decode == NULL || get_w == NULL || get_h == NULL) goto done;
+    jbyteArray arr = rp_new_jbytes(env, data, data_len);
+    if (arr == NULL) goto done;
+    jobject bmp = (*env)->CallStaticObjectMethod(env, factory, decode, arr, (jint)0, (jint)data_len);
+    if (rp_exc_text(env, NULL, 0u, "Bitmap decode failed") || bmp == NULL) goto done;
+    jint iw = (*env)->CallIntMethod(env, bmp, get_w);
+    jint ih = (*env)->CallIntMethod(env, bmp, get_h);
+    if (rp_exc_text(env, NULL, 0u, NULL) || iw <= 0 || ih <= 0) goto done;
+    uint32_t w = (uint32_t)iw;
+    uint32_t h = (uint32_t)ih;
+    jobject cur = bmp;
+    uint32_t longest = w > h ? w : h;
+    if (longest > max_dim) {
+        uint32_t nw = (uint32_t)(((uint64_t)w * (uint64_t)max_dim) / (uint64_t)longest);
+        uint32_t nh = (uint32_t)(((uint64_t)h * (uint64_t)max_dim) / (uint64_t)longest);
+        if (nw == 0u) nw = 1u;
+        if (nh == 0u) nh = 1u;
+        jmethodID scale = rp_smid(env, bitmap_cls, "createScaledBitmap", "(Landroid/graphics/Bitmap;IIZ)Landroid/graphics/Bitmap;");
+        if (scale == NULL) goto done;
+        jobject sb = (*env)->CallStaticObjectMethod(env, bitmap_cls, scale, bmp, (jint)nw, (jint)nh, (jboolean)1);
+        if (rp_exc_text(env, NULL, 0u, "Bitmap scale failed") || sb == NULL) goto done;
+        cur = sb;
+        w = nw;
+        h = nh;
+    }
+    AndroidBitmapInfo info;
+    memset(&info, 0, sizeof(info));
+    if (AndroidBitmap_getInfo(env, cur, &info) != 0) goto done;
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || info.width == 0u || info.height == 0u) goto done;
+    uint64_t need = (uint64_t)info.width * (uint64_t)info.height * 4u;
+    if (need > out_len) goto done;
+    void *pixels = NULL;
+    if (AndroidBitmap_lockPixels(env, cur, &pixels) != 0 || pixels == NULL) goto done;
+    for (uint32_t y = 0u; y < info.height; y++) {
+        memcpy(out + (size_t)y * (size_t)info.width * 4u,
+               (const uint8_t *)pixels + (size_t)y * (size_t)info.stride,
+               (size_t)info.width * 4u);
+    }
+    (void)AndroidBitmap_unlockPixels(env, cur);
+    packed = ((uint64_t)info.width << 32) | (uint64_t)info.height;
+
+done:
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return packed;
 }
