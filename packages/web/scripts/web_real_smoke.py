@@ -385,11 +385,11 @@ def main():
     env.update({
         "REDSPINE_IRC_HOST": "127.0.0.1", "REDSPINE_IRC_PORT": str(acq_port),
         "REDSPINE_IRC_CHANNEL": "#ebooks", "REDSPINE_IRC_BOT": "search", "REDSPINE_IRC_NICK": "Redspine",
-        "REDSPINE_IRC_CA_FILE": str(certs / "ca.crt"), "REDSPINE_IRC_ALLOW_LOOPBACK": "1",
+        "REDSPINE_IRC_CA_FILE": "packages/egress/fixtures/tls/ca.crt", "REDSPINE_IRC_ALLOW_LOOPBACK": "1",
         "REDSPINE_IRC_TIMEOUT_MS": "5000",
     })
     srv_log = open(os.path.join(tmp, "server.log"), "wb")
-    srv = subprocess.Popen([SERVER, "--port", str(port)], env=env, stdout=srv_log, stderr=subprocess.STDOUT)
+    srv = subprocess.Popen([SERVER, "--port", str(port)], env=env, cwd=str(REPO), stdout=srv_log, stderr=subprocess.STDOUT)
     log = []
     profile = os.path.join(TMP_ROOT, "redspine-web-ff-profile-real")
     shutil.rmtree(profile, ignore_errors=True)
@@ -432,7 +432,7 @@ def main():
         m.shot(str(EVIDENCE / "real-dashboard-empty.png"))
         log.append(f"setup+auto-login OK; dashboard text={st['screenText']!r}")
         m.click("button[aria-label='Library']")
-        st = ws.wait_for(m, lambda s: "Search catalog" in s["screenText"]
+        st = ws.wait_for(m, lambda s: "Every book on your shelves" in s["screenText"]
                          and "Loading catalog" not in s["screenText"], "empty library after setup", timeout=25.0)
         assert "No books in the catalog yet." in st["screenText"], st["screenText"]
         log.append(f"library empty state text={st['screenText']!r}")
@@ -734,7 +734,7 @@ def main():
         else:
             # 10. Metadata lookup in Catalog Add book; candidate click fills Title/Authors.
             m.click("button[aria-label='Library']")
-            st = ws.wait_for(m, lambda s: "Search catalog" in s["screenText"] and "Loading catalog" not in s["screenText"], "catalog ready for lookup")
+            st = ws.wait_for(m, lambda s: "Every book on your shelves" in s["screenText"] and "Loading catalog" not in s["screenText"], "catalog ready for lookup")
             if ws.control(st, "input:Lookup title") is None:
                 click_label(m, "Add a book", direction=1)
                 wait_control(m, "Lookup title", direction=1)
