@@ -110,6 +110,7 @@ pub enum Msg {
     ViewportChanged(u64, u64)
     ReaderScrollBy(f32, f32)
     ReaderScrollFraction(f32)
+    CatalogScrollBy(f32, f32)
     CoverLoaded(str, ui.ImageId, u64, u64)
     ReaderImageLoaded(str, ui.ImageId, u64, u64)
     SyncPushed(PushResponse)
@@ -434,6 +435,8 @@ pub struct AppState {
     // --- Live window / reader viewport state --------------------------------
     pub viewport_w: u64 = 0u64
     pub viewport_h: u64 = 0u64
+    pub catalog_scroll_y: f32 = 0.0
+    pub catalog_view_h: f32 = 0.0
     pub reader_layout_w: u64 = 0u64
     pub reader_layout_h: u64 = 0u64
     pub reader_scroll_y: f32 = 0.0
@@ -1664,10 +1667,9 @@ fn reader_scroll_total(s: AppState) -> f32 {
     let total: f32 = 0.0
     let n = s.reader_pages.len()
     for pi in 0..n {
-        total = total + reader_page_visual_height(s, pi, line_h, cw)
-        if pi + 1u64 < n { total = total + 18.0 }
+        total = total + reader_page_visual_height(s, pi, line_h, cw) + 18.0
     }
-    total + 28.0
+    total
 }
 
 fn reader_scroll_page_at(s: AppState, y: f32) -> u64 {
@@ -1775,6 +1777,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
         Msg.GotoSettings => { s.screen = Screen.Settings }
         Msg.CycleSort => {
             s.catalog_sort = if s.catalog_sort >= 2u64 { 0u64 } else { s.catalog_sort + 1u64 }
+            s.catalog_scroll_y = 0.0
         }
         Msg.OverviewLoaded(ov) => {
             s.overview = move ov
@@ -1789,15 +1792,15 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.want_overview = false
         }
         Msg.ServerVersionLoaded(version) => { s.server_version = move version }
-        Msg.QueryChanged(q) => { s.query = move q }
+        Msg.QueryChanged(q) => { s.query = move q; s.catalog_scroll_y = 0.0 }
         Msg.ToggleFilters => { s.filter_panel_open = !s.filter_panel_open }
-        Msg.ToggleHasFile => { s.filter_has_file = !s.filter_has_file }
-        Msg.FilterAuthor(name) => { s.filter_author = if s.filter_author == name { "".clone() } else { name } }
-        Msg.FilterSeries(name) => { s.filter_series = if s.filter_series == name { "".clone() } else { name } }
-        Msg.FilterGenre(name) => { s.filter_genre = if s.filter_genre == name { "".clone() } else { name } }
-        Msg.FilterMinRating(rating) => { s.filter_min_rating = if s.filter_min_rating == rating { 0u64 } else { rating } }
-        Msg.FilterLibrary(id) => { s.filter_library_id = if s.filter_library_id == id { "".clone() } else { id } }
-        Msg.FilterCollection(id) => { s.filter_collection_id = if s.filter_collection_id == id { "".clone() } else { id } }
+        Msg.ToggleHasFile => { s.filter_has_file = !s.filter_has_file; s.catalog_scroll_y = 0.0 }
+        Msg.FilterAuthor(name) => { s.filter_author = if s.filter_author == name { "".clone() } else { name }; s.catalog_scroll_y = 0.0 }
+        Msg.FilterSeries(name) => { s.filter_series = if s.filter_series == name { "".clone() } else { name }; s.catalog_scroll_y = 0.0 }
+        Msg.FilterGenre(name) => { s.filter_genre = if s.filter_genre == name { "".clone() } else { name }; s.catalog_scroll_y = 0.0 }
+        Msg.FilterMinRating(rating) => { s.filter_min_rating = if s.filter_min_rating == rating { 0u64 } else { rating }; s.catalog_scroll_y = 0.0 }
+        Msg.FilterLibrary(id) => { s.filter_library_id = if s.filter_library_id == id { "".clone() } else { id }; s.catalog_scroll_y = 0.0 }
+        Msg.FilterCollection(id) => { s.filter_collection_id = if s.filter_collection_id == id { "".clone() } else { id }; s.catalog_scroll_y = 0.0 }
         Msg.ClearFilters => {
             s.filter_author = ""
             s.filter_series = ""
@@ -1806,6 +1809,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.filter_has_file = false
             s.filter_library_id = ""
             s.filter_collection_id = ""
+            s.catalog_scroll_y = 0.0
         }
         Msg.ServerUrlChanged(v) => { s.server_url = move v }
         Msg.PairCodeChanged(v) => { s.pair_code = normalize_pair_code(v) }
@@ -2254,6 +2258,23 @@ pub fn update(mut s: AppState, move msg: Msg) {
                     enqueue_position(mut s, page, "scroll".clone())
                 }
             }
+        }
+        Msg.CatalogScrollBy(dy, view_h) => {
+            if !std.f32.is_finite(dy) || dy == 0.0 { return }
+            if std.f32.is_finite(view_h) && view_h > 60.0 { s.catalog_view_h = view_h }
+            let shown = visible_count(s)
+            let rows = (shown + 2u64) / 3u64
+            let total = rows.to_f32() * 248.0
+            let vh: f32 = if s.catalog_view_h > 60.0 { s.catalog_view_h } else if s.viewport_h > 200u64 { s.viewport_h.to_f32() } else { 520.0 }
+            let max_y: f32 = if total > vh { total - vh } else { 0.0 }
+            let next = s.catalog_scroll_y + dy
+            if next < 0.0 { s.catalog_scroll_y = 0.0; return }
+            if next > max_y {
+                if max_y <= 0.0 { s.catalog_scroll_y = 0.0; return }
+                s.catalog_scroll_y = max_y
+                return
+            }
+            s.catalog_scroll_y = next
         }
         Msg.ReaderFailed(message) => {
             s.reader_loading = false
@@ -3087,6 +3108,8 @@ pub fn status_summary(s: AppState) -> str {
     out.push("device_id=${s.device_id}\n")
     out.push("server_version=${one_line(s.server_version)}\n")
     out.push("catalog_sort=${s.catalog_sort}\n")
+    let csy = (s.catalog_scroll_y * 1000.0).to_i64()
+    out.push("catalog_scroll_y_milli=${csy}\n")
     out.push("overview_loaded=${if s.overview_loaded { "1" } else { "0" }}\n")
     out.push("overview_entries=${s.overview.entries.len()}\n")
     out.push("overview_reading=${s.overview.counts.reading}\n")
@@ -3493,9 +3516,6 @@ priv fn android_cover_thumb(
         radius: 5.0
         border_w: 1.0
         border: .Some(ui.Color.srgb(20u8, 12u8, 15u8, 0.55))
-        shadow_blur: 8.0
-        shadow_dy: 3.0
-        shadow_alpha: 0.36
         clip_children: true
     })
     let cover_img_st = v.style(ui.Style {
@@ -3503,9 +3523,6 @@ priv fn android_cover_thumb(
         border_w: 1.0
         border: .Some(ui.Color.srgb(20u8, 12u8, 15u8, 0.55))
         clip_children: true
-        shadow_blur: 8.0
-        shadow_dy: 3.0
-        shadow_alpha: 0.36
     })
     let mono_st = v.style(ui.Style {
         font: ui.Font.aligned(if w <= 50.0 { 20.0 } else { 30.0 }, ui.FACE_BOLD, ui.TextAlign.Center)
@@ -3565,9 +3582,6 @@ priv fn android_book_card(
         radius: 5.0
         border_w: 1.0
         border: .Some(ui.Color.srgb(20u8, 12u8, 15u8, 0.55))
-        shadow_blur: 8.0
-        shadow_dy: 3.0
-        shadow_alpha: 0.36
         clip_children: true
     })
     let cover_img_st = v.style(ui.Style {
@@ -3575,9 +3589,6 @@ priv fn android_book_card(
         border_w: 1.0
         border: .Some(ui.Color.srgb(20u8, 12u8, 15u8, 0.55))
         clip_children: true
-        shadow_blur: 8.0
-        shadow_dy: 3.0
-        shadow_alpha: 0.36
     })
     let mono_st = v.style(ui.Style {
         font: ui.Font.aligned(36.0, ui.FACE_BOLD, ui.TextAlign.Center)
@@ -4327,30 +4338,59 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                     v.button_box("clear_search", "Clear search", .Fill, .Fixed { pt: 36.0 }, secondary_btn_st, Msg.QueryChanged("".clone()))
                 })
             } else {
-                v.scroll("books", ui.Box { w: .Fill, h: .Fill, gap: 13.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 6.0 } }, |mut v| {
-                    let idx = 0u64
-                    while idx < shown {
-                        let i1 = matched[idx]
-                        let b1 = s.books[i1]
-                        v.row("book-row-${idx}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start }, |mut v| {
-                            android_book_card(mut v, i1, b1, book_title_st, book_meta_st, book_badge_st, cover_title_st, cover_author_st, book_cover_image(s, b1.id.clone()))
-                            if idx + 1u64 < shown {
-                                let i2 = matched[idx + 1u64]
-                                let b2 = s.books[i2]
-                                android_book_card(mut v, i2, b2, book_title_st, book_meta_st, book_badge_st, cover_title_st, cover_author_st, book_cover_image(s, b2.id.clone()))
+                // Virtualized 3-column grid: only the visible rows plus a small overscan are
+                // mounted, so large libraries stay smooth while the custom scroll offset
+                // can coast with the native fling inertia.
+                let row_count = (shown + 2u64) / 3u64
+                let stride: f32 = 248.0
+                let vh_est: f32 = if s.catalog_view_h > 60.0 { s.catalog_view_h } else if s.viewport_h > 200u64 { s.viewport_h.to_f32() - 250.0 } else { 520.0 }
+                let total_h: f32 = row_count.to_f32() * stride
+                let max_y: f32 = if total_h > vh_est { total_h - vh_est } else { 0.0 }
+                let scroll_y = if s.catalog_scroll_y < 0.0 { 0.0 } else if s.catalog_scroll_y > max_y { max_y } else { s.catalog_scroll_y }
+                let first_row = (scroll_y / stride).to_u64()
+                let first_row = if first_row >= row_count && row_count > 0u64 { row_count - 1u64 } else { first_row }
+                let row_top_offset = scroll_y - first_row.to_f32() * stride
+                let window_end = scroll_y + vh_est + 260.0
+                let end_row = first_row
+                let row_scan = first_row
+                let top_scan = first_row.to_f32() * stride
+                while row_scan < row_count && top_scan < window_end {
+                    end_row = row_scan + 1u64
+                    row_scan += 1u64
+                    top_scan += stride
+                }
+                if end_row <= first_row && first_row < row_count { end_row = first_row + 1u64 }
+                let list_at = ui.ListAt { first: first_row, end: end_row, anchor: first_row, top: 0.0 - row_top_offset, sticky: Option.None, count: row_count }
+                v.col("catalog_books_shell", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                    v.list("catalog_books_list", ui.Box { w: .Fill, h: .Fill }, list_at, |mut v| {
+                        for row in first_row..end_row {
+                            let base = row * 3u64
+                            v.row_ix(row, ui.Box { w: .Fill, h: .Fixed { pt: 248.0 }, gap: 10.0, align: .Start }, |mut v| {
+                                let col = 0u64
+                                while col < 3u64 {
+                                    let pos = base + col
+                                    if pos < shown {
+                                        let bi = matched[pos]
+                                        let b = s.books[bi]
+                                        android_book_card(mut v, bi, b, book_title_st, book_meta_st, book_badge_st, cover_title_st, cover_author_st, book_cover_image(s, b.id.clone()))
+                                    } else {
+                                        v.spacer("book-pad-${row}-${col}", .Fill, .Hug)
+                                    }
+                                    col += 1u64
+                                }
+                            })
+                        }
+                    })
+                    v.on_input(|move e| match e.kind {
+                        .Wheel { dy, .. } => {
+                            if std.f32.is_finite(dy) && dy != 0.0 {
+                                .Send(Msg.CatalogScrollBy(dy, e.rect.h))
                             } else {
-                                v.spacer("book-pad-1-${idx}", .Fill, .Fixed { pt: 1.0 })
+                                .Take
                             }
-                            if idx + 2u64 < shown {
-                                let i3 = matched[idx + 2u64]
-                                let b3 = s.books[i3]
-                                android_book_card(mut v, i3, b3, book_title_st, book_meta_st, book_badge_st, cover_title_st, cover_author_st, book_cover_image(s, b3.id.clone()))
-                            } else {
-                                v.spacer("book-pad-2-${idx}", .Fill, .Fixed { pt: 1.0 })
-                            }
-                        })
-                        idx += 3u64
-                    }
+                        }
+                        _ => .Pass,
+                    })
                 })
             }
         } else if s.screen is Screen.Reading {
@@ -4922,97 +4962,89 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                     }
                     let page_index = if s.reader_page < s.reader_pages.len() { s.reader_page } else { 0u64 }
                     if s.reader_prefs.continuous && !s.highlight_mode {
-                        let cont_view_st = v.style(ui.Style { clip_children: true })
                         let n_pages = s.reader_pages.len()
-                        let scroll_y = s.reader_scroll_y
-                        let view_est: f32 = if v.vp().h > 80.0 { v.vp().h - 34.0 } else { 520.0 }
-                        let first_pi = n_pages
+                        let line_h = reader_line_box_height(s)
+                        let cw = reader_content_width(s)
+                        let total_h = reader_scroll_total(s)
+                        let view_est: f32 = if s.viewport_h > 180u64 { s.viewport_h.to_f32() - 120.0 } else if v.vp().h > 80.0 { v.vp().h - 34.0 } else { 520.0 }
+                        let max_y: f32 = if total_h > view_est { total_h - view_est } else { 0.0 }
+                        let scroll_y = if s.reader_scroll_y < 0.0 { 0.0 } else if s.reader_scroll_y > max_y { max_y } else { s.reader_scroll_y }
+                        let window_end = scroll_y + view_est + 260.0
+                        let first_pi = 0u64
                         let first_top: f32 = 0.0
-                        if n_pages > 0u64 {
-                            let scan_top: f32 = 0.0
-                            let pi = 0u64
-                            while pi < n_pages {
-                                let ph = reader_page_visual_height(s, pi, rp_line_h, surface_w)
-                                if scroll_y < scan_top + ph {
-                                    first_pi = pi
-                                    first_top = scan_top
-                                    break
-                                }
-                                scan_top = scan_top + ph + 18.0
-                                pi = pi + 1u64
+                        let end_pi = 0u64
+                        let found = false
+                        let scan_top: f32 = 0.0
+                        for pi in 0..n_pages {
+                            let row_h = reader_page_visual_height(s, pi, line_h, cw) + 18.0
+                            if !found && (scan_top + row_h > scroll_y || pi + 1u64 == n_pages) {
+                                first_pi = pi
+                                first_top = scan_top
+                                found = true
                             }
+                            if scan_top < window_end { end_pi = pi + 1u64 }
+                            scan_top = scan_top + row_h
                         }
-                        let lead = if first_pi < n_pages { first_top - scroll_y } else { 0.0 }
-                        let tail_h: f32 = if first_pi >= n_pages {
-                            let rem = reader_scroll_total(s) - scroll_y
-                            if rem > 28.0 { rem } else { 28.0 }
-                        } else { 28.0 }
+                        if end_pi <= first_pi && first_pi < n_pages { end_pi = first_pi + 1u64 }
+                        let list_at = ui.ListAt { first: first_pi, end: end_pi, anchor: first_pi, top: first_top - scroll_y, sticky: Option.None, count: n_pages }
                         v.col("reader_cont_shell", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-                            v.col("reader_cont_viewport", ui.Box { w: .Fill, h: .Fill, style: cont_view_st }, |mut v| {
+                            v.list("reader_cont_list", ui.Box { w: .Fill, h: .Fill }, list_at, |mut v| {
                                 if n_pages == 0u64 {
-                                    v.text("no_lines", "(blank page)", r_note_st)
+                                    v.col_ix(0u64, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+                                        v.text("no_lines", "(blank page)", r_note_st)
+                                    })
                                 }
-                                if lead > 0.5 {
-                                    v.spacer("reader_cont_lead", .Fill, .Fixed { pt: lead })
-                                }
-                                let pi = first_pi
-                                let top_cur = first_top
-                                let window_end = scroll_y + view_est + 520.0
-                                while pi < n_pages && top_cur < window_end {
+                                for pi in first_pi..end_pi {
                                     let page_model = s.reader_pages[pi]
                                     let plines = page_model.lines
                                     let pimgs = page_model.images
                                     let n_lines = plines.len()
                                     let n_imgs = pimgs.len()
                                     let n_text = if n_lines >= n_imgs { n_lines - n_imgs } else { n_lines }
-                                    let ph = reader_page_visual_height(s, pi, rp_line_h, surface_w)
-                                    if pi > first_pi {
-                                        v.spacer("page_gap_${pi}", .Fill, .Fixed { pt: 18.0 })
-                                    }
-                                    if n_lines > 0u64 || n_imgs > 0u64 {
-                                        v.col("reader_cont_page_${pi}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-                                            for li in 0..n_lines {
-                                                let label = plines[li].clone()
-                                                let skip_line = false
-                                                if li >= n_text {
-                                                    let ii = li - n_text
-                                                    if ii < n_imgs {
-                                                        let src = pimgs[ii].src.clone()
-                                                        let img = reader_image_for(s, src.clone())
-                                                        let dims = reader_image_slot_dims(s, src.clone())
-                                                        if !ui.ImageId.is_none(img) && dims.0 > 0u64 && dims.1 > 0u64 {
-                                                            skip_line = true
+                                    v.col_ix(pi, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+                                        if n_lines > 0u64 || n_imgs > 0u64 {
+                                            v.col("page_content_${pi}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                                                for li in 0..n_lines {
+                                                    let label = plines[li].clone()
+                                                    let skip_line = false
+                                                    if li >= n_text {
+                                                        let ii = li - n_text
+                                                        if ii < n_imgs {
+                                                            let src = pimgs[ii].src.clone()
+                                                            let img = reader_image_for(s, src.clone())
+                                                            let dims = reader_image_slot_dims(s, src.clone())
+                                                            if !ui.ImageId.is_none(img) && dims.0 > 0u64 && dims.1 > 0u64 {
+                                                                skip_line = true
+                                                            }
                                                         }
                                                     }
+                                                    if skip_line { continue }
+                                                    let hl = line_highlighted_on_page(s, pi, li)
+                                                    let line_style = if hl { reader_hl_st } else { reader_line_st }
+                                                    v.text_box("cline_${pi}_${li}", label, .Fill, .Fixed { pt: rp_line_h }, line_style)
                                                 }
-                                                if skip_line { continue }
-                                                let hl = line_highlighted_on_page(s, pi, li)
-                                                let line_style = if hl { reader_hl_st } else { reader_line_st }
-                                                v.text_box("cline_${pi}_${li}", label, .Fill, .Fixed { pt: rp_line_h }, line_style)
-                                            }
-                                            for ii in 0..n_imgs {
-                                                let pim = pimgs[ii]
-                                                let img = reader_image_for(s, pim.src.clone())
-                                                if ui.ImageId.is_none(img) { continue }
-                                                let dims = reader_image_slot_dims(s, pim.src.clone())
-                                                if dims.0 == 0u64 || dims.1 == 0u64 { continue }
-                                                let iw = dims.0.to_f32()
-                                                let ih = dims.1.to_f32()
-                                                let max_w = if surface_w > 60.0 { surface_w } else { 270.0 }
-                                                let max_h = 400.0
-                                                let sw = max_w / iw
-                                                let sh = max_h / ih
-                                                let sc = if sw < sh { sw } else { sh }
-                                                v.col("page_img_wrap_${pi}_${ii}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }, |mut v| {
-                                                    v.image("page_img_${pi}_${ii}", ui.Size { w: iw * sc, h: ih * sc }, img)
-                                                })
-                                            }
-                                        })
-                                    }
-                                    top_cur = top_cur + ph + 18.0
-                                    pi = pi + 1u64
+                                                for ii in 0..n_imgs {
+                                                    let pim = pimgs[ii]
+                                                    let img = reader_image_for(s, pim.src.clone())
+                                                    if ui.ImageId.is_none(img) { continue }
+                                                    let dims = reader_image_slot_dims(s, pim.src.clone())
+                                                    if dims.0 == 0u64 || dims.1 == 0u64 { continue }
+                                                    let iw = dims.0.to_f32()
+                                                    let ih = dims.1.to_f32()
+                                                    let max_w = if cw > 60.0 { cw } else { 270.0 }
+                                                    let max_h = 400.0
+                                                    let sw = max_w / iw
+                                                    let sh = max_h / ih
+                                                    let sc = if sw < sh { sw } else { sh }
+                                                    v.col("page_img_wrap_${pi}_${ii}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }, |mut v| {
+                                                        v.image("page_img_${pi}_${ii}", ui.Size { w: iw * sc, h: ih * sc }, img)
+                                                    })
+                                                }
+                                            })
+                                        }
+                                        v.spacer("page_gap_${pi}", .Fill, .Fixed { pt: 18.0 })
+                                    })
                                 }
-                                v.spacer("reader_cont_tail", .Fill, .Fixed { pt: tail_h })
                             })
                             v.on_input(|move e| match e.kind {
                                 .Wheel { dy, .. } => {

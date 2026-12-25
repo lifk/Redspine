@@ -916,8 +916,8 @@ static void blood_android_on_frame_ns(int64_t frame_time_ns, void *data) {
             host->fling_last_ns = now_ns;
             float dt_s = (float)dt_ns / 1000000000.0f;
             int32_t dy = blood_android_fixed16_dp(host->fling_velocity_dp_s * dt_s);
-            host->fling_velocity_dp_s *= powf(0.93f, (float)dt_ns / 16666667.0f);
-            if (fabsf(host->fling_velocity_dp_s) < 40.0f) {
+            host->fling_velocity_dp_s *= powf(0.95f, (float)dt_ns / 16666667.0f);
+            if (fabsf(host->fling_velocity_dp_s) < 18.0f) {
                 host->fling_active = false;
             }
             if (dy != 0) {
@@ -1548,16 +1548,21 @@ static bool blood_android_track_touch(
         float dy_dp = y_dp - host->previous_y_dp;
         int32_t dy = blood_android_fixed16_dp(dy_dp);
         host->previous_y_dp = y_dp;
-        uint64_t dt_ns = now_ns > host->last_move_ns ? now_ns - host->last_move_ns : 0uLL;
-        if (dt_ns > 0uLL && dt_ns < 150000000uLL) {
-            float inst = dy_dp / ((float)dt_ns / 1000000000.0f);
-            if (inst > 5000.0f) inst = 5000.0f;
-            if (inst < -5000.0f) inst = -5000.0f;
-            host->touch_velocity_dp_s = host->touch_velocity_dp_s * 0.60f + inst * 0.40f;
-        } else if (dt_ns >= 150000000uLL) {
+        if (emit_move) {
+            uint64_t dt_ns = now_ns > host->last_move_ns ? now_ns - host->last_move_ns : 0uLL;
+            if (dt_ns > 0uLL && dt_ns < 200000000uLL) {
+                float inst = dy_dp / ((float)dt_ns / 1000000000.0f);
+                if (inst > 6000.0f) inst = 6000.0f;
+                if (inst < -6000.0f) inst = -6000.0f;
+                host->touch_velocity_dp_s = host->touch_velocity_dp_s * 0.65f + inst * 0.35f;
+            } else if (dt_ns >= 200000000uLL) {
+                host->touch_velocity_dp_s = 0.0f;
+            }
+            host->last_move_ns = now_ns;
+        } else if (now_ns > host->last_move_ns && now_ns - host->last_move_ns > 280000000uLL) {
+            // Finger paused before lifting: there is no fling velocity to carry.
             host->touch_velocity_dp_s = 0.0f;
         }
-        host->last_move_ns = now_ns;
         if (dy != 0) {
             if (!blood_android_dispatch_pinned(
                     host, BLOOD_ANDROID_EV_SCROLL, 0u, 0, dy, now_ns, NULL, 0, false)) {
@@ -1716,10 +1721,10 @@ static int blood_android_handle_motion(
             uint64_t last_move_ns = host->last_move_ns;
             blood_android_reset_pointer(host);
             if (was_dragging) {
-                if (now_ns > last_move_ns && now_ns - last_move_ns <= 90000000uLL &&
-                    fabsf(fling_velocity) >= 120.0f) {
-                    if (fling_velocity > 5000.0f) fling_velocity = 5000.0f;
-                    if (fling_velocity < -5000.0f) fling_velocity = -5000.0f;
+                if (now_ns > last_move_ns && now_ns - last_move_ns <= 300000000uLL &&
+                    fabsf(fling_velocity) >= 80.0f) {
+                    if (fling_velocity > 7000.0f) fling_velocity = 7000.0f;
+                    if (fling_velocity < -7000.0f) fling_velocity = -7000.0f;
                     host->fling_active = true;
                     host->fling_velocity_dp_s = fling_velocity;
                     host->fling_last_ns = now_ns;

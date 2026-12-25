@@ -229,7 +229,7 @@ function navLabelForValue(value) {
 // Derives a stable screen key, human label and active nav label from the rendered frame's
 // accessibility text/controls so host.js can keep document title, active nav state and CSS hooks
 // in sync without changing the wasm ABI or relying on any fixed screen order.
-export function deriveShellState(frame) {
+export function deriveShellState(frame, previousScreen = 'unknown') {
   const runs = Array.isArray(frame?.runs) ? frame.runs : []
   let viewing = ''
   for (const run of runs) {
@@ -274,7 +274,13 @@ export function deriveShellState(frame) {
     else if (allText.includes('Reading progress, your copy and book details')) screen = 'work'
     else if (allText.includes('Every book on your shelves')) screen = 'catalog'
     else if (allText.includes('Your reading life at a glance')) screen = 'home'
-    else if (controls.length > 0 || allText.includes('Connecting to the Redspine server')) screen = 'boot'
+    else if (allText.includes('Connecting to the Redspine server')) screen = 'boot'
+  }
+  // Scrolled views can clip their only screen-identifying controls/labels out of the
+  // accessibility snapshot. Keep the last known screen instead of misclassifying the
+  // frame as boot (which used to replay the whole-page enter animation on scroll).
+  if (screen === 'unknown' && previousScreen && previousScreen !== 'unknown') {
+    screen = previousScreen
   }
   const meta = SHELL_SCREEN_META[screen] || SHELL_SCREEN_META.unknown
   const label = meta.label || viewing
@@ -1574,7 +1580,7 @@ export async function start(opts = {}) {
   // cross-component events) in sync with the rendered frame. DOM mutations are diffed and
   // hard-fail-safe so optional/missing elements never break the render loop.
   function applyShellState(frame) {
-    const next = deriveShellState(frame)
+    const next = deriveShellState(frame, shellState.screen)
     const prevScreen = shellState.screen
     shellState.screen = next.screen
     shellState.viewing = next.viewing
@@ -1653,6 +1659,7 @@ export async function start(opts = {}) {
       if (tornDown || ui.dead || !lastFrame || isFastScroll()) return
       try {
         paint(lastFrame)
+        sync(lastFrame, false)
         applyShellState(lastFrame)
       } catch (err) {
         failRuntime(err)
@@ -1959,8 +1966,10 @@ export async function start(opts = {}) {
       frame.pointerFocus = lastInputWasPointer
       if (render) {
         paint(frame)
-        sync(frame, type === ev.down)
-        if (!isFastScroll()) applyShellState(frame)
+        if (!isFastScroll()) {
+          sync(frame, type === ev.down)
+          applyShellState(frame)
+        }
         pumpApi()
       }
     } catch (err) {
@@ -1995,14 +2004,41 @@ export async function start(opts = {}) {
   // Reuses the same timestamp for the preceding `EV.move` and `EV.scroll` so `route_event_tick`
   // never injects a `Tick` between them; the move step updates hover/focus state without painting
   // and only the final scroll frame is drawn (one paint per presented frame, no flicker).
+  // Cheap visual-change probe for momentum: text runs and image rects move when scroll is
+  // consumed, so we avoid hashing every geometry/text plane on each coasting frame.
+  function frameScrollMoved(a, b) {
+    if (!a || !b) return true
+    const ar = Array.isArray(a.runs) ? a.runs : []
+    const br = Array.isArray(b.runs) ? b.runs : []
+    if (ar.length !== br.length) return true
+    const probe = (i) => {
+      const x = ar[i], y = br[i]
+      return x.x !== y.x || x.y !== y.y || x.w !== y.w || x.h !== y.h || x.text !== y.text
+    }
+    const head = Math.min(ar.length, 48)
+    for (let i = 0; i < head; i++) if (probe(i)) return true
+    for (let i = Math.max(head, ar.length - 24); i < ar.length; i++) if (probe(i)) return true
+    const ai = Array.isArray(a.imageInstances) ? a.imageInstances : []
+    const bi = Array.isArray(b.imageInstances) ? b.imageInstances : []
+    if (ai.length !== bi.length) return true
+    for (let i = 0; i < ai.length; i++) {
+      const x = ai[i].rect, y = bi[i].rect
+      if (!x || !y || x[0] !== y[0] || x[1] !== y[1] || x[2] !== y[2] || x[3] !== y[3]) return true
+    }
+    return ar.length === 0 && ai.length === 0
+  }
+
   function dispatchScroll(movePt, sx, sy, render = true, checkConsume = false) {
     const now = performance.now()
     if (movePt && !send(ev.move, 0, movePt[0], movePt[1], now, false)) return false
     if (tornDown || ui.dead) return false
-    const before = checkConsume && !captureScroll && lastFrame ? frameDigest(lastFrame) : null
+    const beforeFrame = checkConsume && !captureScroll && lastFrame ? lastFrame : null
+    const before = checkConsume === true && beforeFrame ? frameDigest(beforeFrame) : null
     const after = send(ev.scroll, 0, sx, sy, now, render)
     if (!after) return false
-    return !checkConsume || captureScroll || (before !== null && frameDigest(after) !== before)
+    if (!checkConsume || captureScroll) return true
+    if (checkConsume === 'visual') return beforeFrame ? frameScrollMoved(beforeFrame, after) : true
+    return before !== null && frameDigest(after) !== before
   }
 
   function stopTouchFlush() {
@@ -2057,11 +2093,11 @@ export async function start(opts = {}) {
       const sy = clampI32(dy * 16)
       // Ask whether the engine actually consumed this step so a fling stops at the content edge
       // instead of spinning rAF frames against a clamped scroll offset.
-      if ((sx === 0 && sy === 0) || !dispatchScroll(null, sx, sy, true, true)) { stopMomentum(); return }
-      const decay = Math.pow(0.93, dt / 16.667)
+      if ((sx === 0 && sy === 0) || !dispatchScroll(null, sx, sy, true, 'visual')) { stopMomentum(); return }
+      const decay = Math.pow(0.95, dt / 16.667)
       momentumVx *= decay
       momentumVy *= decay
-      if (Math.abs(momentumVx) > 0.02 || Math.abs(momentumVy) > 0.02) {
+      if (Math.abs(momentumVx) > 0.015 || Math.abs(momentumVy) > 0.015) {
         momentumRaf = requestAnimationFrame(step)
       } else {
         stopMomentum()
@@ -2188,8 +2224,8 @@ export async function start(opts = {}) {
       if (pointer === null || pointer !== e.pointerId) return
       const wasTouchDrag = touchScroll && touchDragging
       const idlePause = performance.now() - touchLastMoveAt
-      const flingVx = idlePause > 90 ? 0 : touchVelX
-      const flingVy = idlePause > 90 ? 0 : touchVelY
+      const flingVx = idlePause > 180 ? 0 : touchVelX
+      const flingVy = idlePause > 180 ? 0 : touchVelY
       const pendingX = touchPendingX
       const pendingY = touchPendingY
       const pendingPt = touchPendingPt
