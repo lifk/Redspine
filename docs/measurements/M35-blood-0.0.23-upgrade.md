@@ -2,6 +2,7 @@
 
 **Date:** 2026-12-25  
 **Compiler:** Blood v0.0.23 (`blood 0.0.23 (#304e45c1, store vintage #ce5d0f30)`; release commit `f3fc22cb0beab5bef698feaf274a7d472deb61af`; Linux x86-64 archive SHA-256 `22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a`)  
+**Status:** verified locally: offline gate **22/22**, full public gate **23/23**, package smoke **4/4**.  
 **Scope:** jump from Blood v0.0.21 to the latest v0.0.23, refresh every package lock and the vendored Android C23/Vulkan host, migrate the community HTML5 parser to the consolidated `adonm/blood-web` source, fix external package installation, and apply the low-risk follow-ups from research notes 08, 09 and 11.
 
 ## Why v0.0.23
@@ -49,4 +50,4 @@
 - Android core tests (`packages/android/run-tests.sh`): **42/42**; signed debug APK built with updated vendored host (`versionCode 1070`).
 - Offline gate with Android: `REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 bash scripts/verify-m2.sh` → **PASS=22 FAIL=0** (logs: `/tmp/redspine-m2-20261225-111924`): root check, sync-store 11/11, server 22/22, egress 3/3 + local TLS 21/21, server contract 78/78, sync 84/84, ingest 90/90, acquire 31/31, backup 22 checks, Calibre OK, Web real smoke OK, Android core 42/42 + APK build OK.
 - Package install smoke against pushed commit `d8a114e`: `python3 scripts/package_smoke.py --ref d8a114e` → **PACKAGE_SMOKE_OK packages=4** (`redspine_android_core`, `redspine_sync_store`, `redspine_web`, `redspine_android` all `pkg add` into throwaway projects; library packages also `blood check` clean; the Android app package resolves `redspine_android_core` and its platform service providers are root-app-only by design). The smoke script supplies the grants/callbacks Blood v0.0.23 now requires on `pkg add`.
-- Public metadata live check is run in the full gate after final commit; result recorded in the commit/verification log.
+- Full public gate: `bash scripts/verify-m2.sh` → **PASS=23 FAIL=0** (logs: `/tmp/redspine-m2-20261225-112640`): egress TLS 25/25 (1 public skip), server contract 78/78, sync 84/84, ingest 90/90, acquire 31/31, backup 22 checks, Calibre OK, metadata live 11/11, Web real smoke OK, Android tests 42/42 + APK build OK.
