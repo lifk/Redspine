@@ -5,14 +5,17 @@ import {
 
 const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
 
+const SANS = 'system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",sans-serif'
+const SERIF = '"Iowan Old Style","Palatino Linotype","Book Antiqua",Georgia,"Noto Serif",serif'
+const MONO = 'ui-monospace,SFMono-Regular,Menlo,Consolas,monospace'
 const FACES = {
-  [FACE.regular]: '400 {s}px system-ui,sans-serif',
-  [FACE.medium]: '500 {s}px system-ui,sans-serif',
-  [FACE.semibold]: '600 {s}px system-ui,sans-serif',
-  [FACE.bold]: '700 {s}px system-ui,sans-serif',
-  [FACE.mono]: '400 {s}px ui-monospace,SFMono-Regular,Menlo,monospace',
-  [FACE.light]: '300 {s}px system-ui,sans-serif',
-  [FACE.tabularMono]: '400 {s}px ui-monospace,SFMono-Regular,Menlo,monospace',
+  [FACE.regular]: '400 {s}px ' + SANS,
+  [FACE.medium]: '500 {s}px ' + SANS,
+  [FACE.semibold]: '600 {s}px ' + SANS,
+  [FACE.bold]: '700 {s}px ' + SERIF,
+  [FACE.mono]: '400 {s}px ' + MONO,
+  [FACE.light]: '400 {s}px ' + SERIF,
+  [FACE.tabularMono]: '400 {s}px ' + MONO,
 }
 
 export const load = async path => {

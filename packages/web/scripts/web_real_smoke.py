@@ -555,7 +555,7 @@ def main():
         st = m.state()
         assert any(c == "input:Title=The Quiet River" for c in st["controls"]), (st["controls"], st["screenText"])
         assert any(c == "input:Authors=" for c in st["controls"]), st["controls"]
-        assert "EPUB" in st["screenText"] and "3076 bytes" in st["screenText"], st["screenText"]
+        assert "EPUB" in st["screenText"] and "3.0 KB" in st["screenText"], st["screenText"]
         assert "mini.epub" in st["screenText"], st["screenText"]
         m.shot(str(EVIDENCE / "real-import-uploaded.png"))
         log.append(f"upload bridge staged needs_review import; detail text={st['screenText'][:420]!r}")
@@ -599,14 +599,14 @@ def main():
         m.shot(str(EVIDENCE / "real-overview-continue.png"))
         log.append(f"catalog after approve shows The Quiet River by Ursula K. Le Guin and overview: {[x for x in st['screenText'].split(' | ') if 'Continue reading' in x or 'reading ·' in x][:3]!r}")
         click_label(m, "Continue reading: The Quiet River · 43%", direction=-1)
-        st = ws.wait_for(m, lambda s: "Back to catalog" in s["screenText"]
+        st = ws.wait_for(m, lambda s: "Back to library" in s["screenText"]
                          and "The Quiet River" in s["screenText"]
                          and "Ursula K. Le Guin" in s["screenText"],
                          "work detail hero", timeout=25.0)
         m.shot(str(EVIDENCE / "real-work-detail.png"))
         wait_text(m, "Reading progress", direction=1, timeout=20.0)
         st = wait_text(m, "43% read · 302 of 704", direction=1, timeout=20.0)
-        assert "EPUB" in st["screenText"] and "3076 bytes" in st["screenText"], st["screenText"]
+        assert "EPUB" in st["screenText"] and "3.0 KB" in st["screenText"], st["screenText"]
         assert "mini.epub" in st["screenText"], st["screenText"]
         wait_text(m, "reading · rating 4", direction=1, timeout=15.0)
         wait_text(m, "Bookmark at page 2", direction=1, timeout=15.0)
@@ -735,10 +735,10 @@ def main():
             ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
                          and "Loading catalog" not in s["screenText"], "catalog after dashboard", timeout=25.0)
             click_label(m, "Continue reading: The Quiet River · 43%", direction=-1)
-            ws.wait_for(m, lambda s: "Back to catalog" in s["screenText"] and "The Quiet River" in s["screenText"], "work detail after metadata/jobs", timeout=25.0)
+            ws.wait_for(m, lambda s: "Back to library" in s["screenText"] and "The Quiet River" in s["screenText"], "work detail after metadata/jobs", timeout=25.0)
         else:
             log.append("metadata panel lock/unlock OK; skipped fixture re-enrich in public network mode")
-        # Back to catalog: overview continue-reading banner remains available.
+        # Back to library: overview continue-reading banner remains available.
         m.click("button[aria-label='Library']")
         st = ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
                          and "Loading catalog" not in s["screenText"]
@@ -838,7 +838,7 @@ def main():
                 break
         assert piranesi_card, st["controls"][:20]
         click_label(m, piranesi_card, direction=1)
-        st = ws.wait_for(m, lambda s: "Back to catalog" in s["screenText"]
+        st = ws.wait_for(m, lambda s: "Back to library" in s["screenText"]
                          and "Piranesi" in s["screenText"], "Piranesi work detail", timeout=25.0)
         log.append(f"opened Piranesi work detail from catalog card {piranesi_card!r}")
         assert ws.control(m.state(), "button:Delete book") is None

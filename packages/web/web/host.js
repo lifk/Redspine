@@ -54,7 +54,7 @@ const HOST_STYLE_CSS = `@layer blood-ui-host {
   :is(#access, #access-overlay) button { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   :is(#access, #access-overlay) button { margin: 0; background: none; border: 0; padding: 0; color: transparent; border-radius: 6px; }
   :is(#access, #access-overlay) button:focus-visible { outline: 1.5px solid #dee2e7; outline-offset: -5px; border-radius: 12px; }
-  :is(#access, #access-overlay) input { position: absolute; top: 0; left: 0; margin: 0; pointer-events: auto; user-select: text; touch-action: auto; background: transparent; border: 0; padding: 0 10px; font: 13px system-ui; color: #efeff1; caret-color: #b9d5ff; border-radius: 6px; min-width: 0; box-sizing: border-box; outline: none; }
+  :is(#access, #access-overlay) input { position: absolute; top: 0; left: 0; margin: 0; pointer-events: auto; user-select: text; touch-action: auto; background: transparent; border: 0; padding: 0 10px; font: 13px system-ui; color: #f2eae2; caret-color: #c23b4e; border-radius: 6px; min-width: 0; box-sizing: border-box; outline: none; }
   :is(#access, #access-overlay):not(.blood-focus) input:focus-visible,
   :is(#access, #access-overlay).no-shapes input:focus-visible { outline: 1.5px solid #dee2e7; outline-offset: 2px; }
   @media (forced-colors: none) {
@@ -260,7 +260,7 @@ export function deriveShellState(frame) {
     const allText = runs.map(r => (typeof r?.text === 'string' ? r.text : '')).join(' ').replace(/\s+/g, ' ')
     if (names.has('Create library')) screen = 'setup'
     else if (names.has('Sign in')) screen = 'login'
-    else if (names.has('Back to catalog') || names.has('Save work metadata') || names.has('Add physical copy')) screen = 'work'
+    else if (names.has('Back to library') || names.has('Save work metadata') || names.has('Add physical copy')) screen = 'work'
     else if (names.has('Search catalog')) screen = 'catalog'
     else if (names.has('Run queued jobs') || names.has('Refresh jobs')) screen = 'jobs'
     else if (names.has('Create pairing code')) screen = 'devices'
