@@ -64,7 +64,8 @@ More in [product doc §8](design/01-product.md#8-open-product-questions).
 - **M1 spikes:** `bash spikes/run-all.sh` → **PASS=20, FAIL=0, SKIP=1**; combined integration scenario `INTEGRATION_OK`; evidence in [spikes/REPORT.md](../spikes/REPORT.md) and [M1-spikes.md](measurements/M1-spikes.md).
 - **Product packages:**
   - `packages/server`: file-backed bsqlite server with Argon2id auth, sessions/CSRF, pairing/Bearer devices, catalog + FTS5 search, work edit/delete, resumable uploads → EPUB/PDF analysis → staged import review/approve/reject → content-addressed asset blobs, asset HEAD/Range/ETag download, durable `/api/v1/sync/*`, derived work reading/annotations/overview APIs, work detail with editions/copies/assets, `/view` hosting, OpenLibrary lookup with SQLite cache, provider claims/locks/metadata review, durable jobs (`metadata.enrich`, `cover.fetch`, `ingest.analyze`, `acquire.irc` with retry/backoff/cancel/run and a 500 ms ticker), cover pipeline (fetch, content-addressed storage, ETag/304 serving, server-side thumbnail/large JPEG variants, replace/remove/upload, embedded EPUB/PDF extraction, bounded retries), async analysis with conservative EPUB auto-approve, physical copy add/edit (`POST /works/{id}/copies`, `PATCH /copies/{id}`), borrower tracking (`lent_to`), IRC acquisition requests (`/api/v1/acquisition/requests`, migration 12) with TLS IRC search, DCC policy/download, safe extraction and inbox staging, and sync log compaction/archive (`POST /api/v1/sync/compact`, `GET /api/v1/sync/archive`, migration 13 `sync_archive`, materialized snapshot `state_json`, 410 cursor expiry), plus personal libraries/shelves CRUD and work membership, catalog facets/filters and persisted provider rating scores (migration 15).
-  - `packages/web`: Blood wasm admin with modern warm-dark responsive UI (brand shell + system-font design system, host JS screen metadata/drawer/cover fallback/skip-link/drag-drop polish) — sidebar, Home dashboard with stat cards/Continue reading/shelf grid, Library cover grid/add/search plus `Filters & shelves` panel (personal libraries/shelves, automatic author/series/genre facets, persisted rating filters and sorts), setup/login, chunked upload, Imports review/edit/approve/reject with job state + auto-approve toggle, IRC acquisition request panel/list with cancel/retry and View import, work detail hero with reading/annotations, library/shelf membership toggles, metadata sources, row/stack cover panel, edit metadata, physical copy add/edit/lending, two-step delete, Jobs screen, Devices pairing/revoke + reading sync log stats/compact.
+  - `packages/client`: `redspine_client`, the shared Blood client model + UI screens used by the Web host and (in progress) the Android app.
+  - `packages/web`: Blood wasm host wrapping `redspine_client` with the browser UI bridge (brand shell + system-font design system, host JS screen metadata/drawer/cover fallback/skip-link/drag-drop polish) — sidebar, Home dashboard with stat cards/Continue reading/shelf grid, Library cover grid/add/search plus `Filters & shelves` panel (personal libraries/shelves, automatic author/series/genre facets, persisted rating filters and sorts), setup/login, chunked upload, Imports review/edit/approve/reject with job state + auto-approve toggle, IRC acquisition request panel/list with cancel/retry and View import, work detail hero with reading/annotations, library/shelf membership toggles, metadata sources, row/stack cover panel, edit metadata, physical copy add/edit/lending, two-step delete, Jobs screen, Devices pairing/revoke + reading sync log stats/compact.
   - `packages/sync-store`: codec for all 11 sync ops, persistence, replay/conflict copies, paging/410, epoch 409, snapshot JSON, sync archive/compaction with materialized state and cursor expiry.
   - `packages/egress`: OpenSSL FFI HTTPS + raw TLS stream with chain/hostname verification, no plaintext fallback.
   - `packages/metadata`: ISBN-10/13 validation + OpenLibrary and Google Books search/ISBN adapters, cover URLs, optional Google Books API key and combined lookups with per-provider fallback.
@@ -103,7 +104,8 @@ redspine/
 ├── assets/                           redspine-logo.png / -256.png / .svg
 ├── packages/
 │   ├── server/                       redspine_server (pkg/http, bsqlite, auth, ingest, sync, reading APIs, /view)
-│   ├── web/                          redspine_web (pkg/ui + ui.web wasm admin)
+│   ├── client/                       redspine_client (shared model + UI screens)
+│   ├── web/                          redspine_web (ui.web wasm host bridge)
 │   ├── sync-store/                   redspine_sync_store (codec, persistence, replay, snapshot JSON)
 │   ├── egress/                       redspine_egress (OpenSSL FFI HTTPS + TLS stream)
 │   ├── metadata/                     redspine_metadata (OpenLibrary adapter)
@@ -115,7 +117,7 @@ redspine/
     ├── DEVELOPMENT.md                this file
     ├── decisions.md, gap-register.md
     ├── measurements/                 M1-spikes.md … M25-blood-0.0.21-upgrade.md
-    ├── design/                       01-product … 08-roadmap
+    ├── design/                       01-product … 09-shared-client-parity
     └── research/                     01-library-managers … 09-blood-ecosystem-2026-12-24
 ```
 
@@ -135,6 +137,7 @@ redspine/
 | [06 — Cataloging, metadata and acquisition](design/06-cataloging-and-acquisition.md) | Fast add, upload/inbox pipeline, provider adapters/quotas, field precedence, classification, Calibre import, OpenBooks mechanics, safe helper |
 | [07 — API contract](design/07-api-contract.md) | Conventions, device auth + web login/cookie/CSRF, catalog, scans, uploads/imports, sync wire, acquisition endpoints, jobs/manage, compatibility |
 | [08 — Roadmap and verification plan](design/08-roadmap.md) | Blood-first milestones M0–M6, spike-first M1, stop/go gates, tracks, post-v1 candidates |
+| [09 — Shared Web/Android client and feature parity](design/09-shared-client-parity.md) | Shared `redspine_client` model/screens, Android host adapter, bearer-auth route coverage, native reader handoff, mobile layout, upload/download bridges and retirement of duplicate Android management screens |
 | [Gap register](gap-register.md) | Living table of Blood gaps and how each is built, ported or wrapped |
 | [Decisions (ADRs)](decisions.md) | Recorded decisions with context, consequences and status |
 

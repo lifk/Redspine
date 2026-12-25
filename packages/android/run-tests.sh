@@ -9,7 +9,7 @@ export PATH="$(dirname "$BLOOD_BIN"):$PATH"
 export BLOOD_CC="$ROOT/tools/clang-gnu"
 cd "$ROOT/core"
 "$BLOOD_BIN" check
-"$BLOOD_BIN" test
+"$BLOOD_BIN" test "$ROOT/core"
 cd "$ROOT"
 unset BLOOD_CC
 "$BLOOD_BIN" check
