@@ -10,7 +10,7 @@ TARBALL="$DIST_DIR/$(basename "$OUT").tar.gz"
 if [ -n "${BLOOD_BIN:-}" ]; then BLOOD="$BLOOD_BIN"
 elif command -v blood >/dev/null 2>&1; then BLOOD="$(command -v blood)"
 elif [ -x "$HOME/.blood/bin/blood" ]; then BLOOD="$HOME/.blood/bin/blood"
-else echo "Blood v0.0.21 not found (set BLOOD_BIN)" >&2; exit 1
+else echo "Blood v0.0.23 not found (set BLOOD_BIN)" >&2; exit 1
 fi
 mkdir -p "$DIST_DIR"
 rm -rf "$OUT"

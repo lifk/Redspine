@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-23  
 **Package:** `packages/android` (nested workspace; excluded from the repository root workspace)  
-**Compiler:** current pin Blood v0.0.21 (see [M25 upgrade addendum](#v0021-upgrade-addendum-2026-12-24)); historical sections below record v0.0.19/v0.2.0 M2–M20 runs.  
+**Compiler:** current pin Blood v0.0.23 (see M35 and M25 upgrade addenda); historical sections below record v0.0.19/v0.0.21/v0.2.0 M2–M20 runs.  
 **Server:** `<tmp>/redspine-server` built from `packages/server`  
 **Verdict:** **Wired and verified on an Android 15 emulator (API 35).** A real Blood
 `ui.android` app pairs with the real Blood server using a single-use pairing code, saves and
@@ -27,6 +27,15 @@ passes **47/47 checks** against the real server + emulator, and the legacy
 
 ---
 
+## v0.0.23 upgrade addendum (2026-12-25)
+
+- Compiler pin, all package locks and vendored `host/pkg/ui/**` refreshed to Blood v0.0.23; local fling, WindowHost adopt stubs and JNI VM hook re-applied on upstream `native_activity.c`.
+- Archived `adonm/blood-html` replaced by vendored `adonm/blood-web` v0.11.0 `pkg/html` (package 0.9.0) as workspace package `packages/android/vendor/blood_html`; core DOM adapter and entity regression test updated.
+- Repository root workspace now includes Android packages so external `pkg add github:lifk/Redspine@<sha> --path packages/android` resolves `redspine_android_core` (Blood Bank installability); `scripts/package_smoke.py` added.
+- Core tests **42/42**; signed debug APK built (`versionCode 1070`). See [docs/measurements/M35-blood-0.0.23-upgrade.md](../../docs/measurements/M35-blood-0.0.23-upgrade.md).
+
+---
+
 ## v0.0.21 upgrade addendum (2026-12-24)
 
 - Vendored `host/pkg/ui/**` refreshed to Blood v0.0.21: upstream image store/Vulkan image lane replaces the temporary custom `vulkan_image_*` pass; printable keys/IME/Back/text fixes come from upstream; Redspine keeps only the bridge export rename, WindowHost adopt stubs and JNI VM hook.
@@ -39,7 +48,7 @@ passes **47/47 checks** against the real server + emulator, and the legacy
 
 | Path | Purpose |
 |---|---|
-| `package.blood`, `workspace.blood`, `package.lock` | Root `redspine_android` cdylib package + nested workspace (`.`, `core`). Links copied C23 host sources; `redspine-android` is not a root-workspace member. |
+| `package.blood`, `workspace.blood`, `package.lock` | Root `redspine_android` cdylib package + nested workspace (`.`, `core`, `vendor/blood_html`). Links copied C23 host sources; since v0.0.23 the repository root workspace also lists the Android packages so external `pkg add --path packages/android` resolves workspace siblings (Blood Bank installability). |
 | `core/` (`redspine_android_core`) | Pure Blood UI/model package: screen states, `want_pair`/`want_refresh`/`want_status`/`want_forget` command state, URL validation, pairing-code normalization, JSON DTOs/parsers, HTTP response parser, config/status codecs, snapshot codec, `ui.App<Msg>` screens, and 13 native tests. No network or filesystem I/O. |
 | `abi.blood` | `AndroidApp.h` ABI exports (`ANativeActivity_onCreate`, `blood_android_open/close/event/snapshot`), app-private config/status file I/O via `std.sys.Fs`, plain HTTP/1.1 client over `std.sys.Net` TCP, and execution of the core's `want_*` commands. |
 | `host/` | Verbatim v0.0.19 Android host C23/Vulkan/JNI sources (same as S4) plus a minimal in-package change: `bridge.c` entry rename to `blood_redspine_activity_entry` / `blood_redspine_native_activity_on_create`, and a printable-key helper in `native_activity.c` mapping US-layout printable Android key codes (A–Z, 0–9, space, punctuation, shifted pairs) to `BLOOD_ANDROID_EV_TEXT`. No files outside `packages/android` were changed. |
