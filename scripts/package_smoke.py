@@ -22,12 +22,48 @@ WEB_CALLBACKS = [
     "step_surface",
 ]
 
+UI_GRANTS = [
+    'Grant { via: ["{root}", "ui"], allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }',
+    'Grant { via: ["{root}", "ui.android"], allow_ffi: true }',
+]
+
 PACKAGES = [
-    {"name": "redspine_android_core", "path": "packages/android/core", "extra": []},
-    {"name": "redspine_sync_store", "path": "packages/sync-store", "extra": ["--caps", "Clock,Fs,Stdio"]},
-    {"name": "redspine_web", "path": "packages/web",
-     "extra": ["--allow-ffi"] + [x for cb in WEB_CALLBACKS for x in ("--allow-callback", cb)]},
-    {"name": "redspine_android", "path": "packages/android", "extra": ["--allow-ffi"]},
+    {
+        "name": "redspine_android_core",
+        "path": "packages/android/core",
+        "extra": [],
+        "grants": UI_GRANTS,
+    },
+    {
+        "name": "redspine_sync_store",
+        "path": "packages/sync-store",
+        "extra": ["--caps", "Clock,Fs,Stdio"],
+        "grants": [
+            'Grant { via: ["{root}", "sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }',
+            'Grant { via: ["{root}", "spike_sync"], caps: [.Stdio] }',
+            'Grant { via: ["{root}", "sql"], caps: [.Clock] }',
+            'Grant { via: ["{root}", "sql.sqlite"], caps: [.Clock, .Fs, .Stdio] }',
+        ],
+    },
+    {
+        "name": "redspine_web",
+        "path": "packages/web",
+        "extra": ["--allow-ffi"] + [x for cb in WEB_CALLBACKS for x in ("--allow-callback", cb)],
+        "grants": UI_GRANTS,
+    },
+    {
+        "name": "redspine_android",
+        "path": "packages/android",
+        "extra": ["--allow-ffi"] + [x for cb in [
+            "ANativeActivity_onCreate", "blood_android_close", "blood_android_event",
+            "blood_android_open", "blood_android_snapshot",
+        ] for x in ("--allow-callback", cb)],
+        "grants": UI_GRANTS,
+        # Application cdylib: its platform service providers (Pdfium/WindowHost/JNI) are only
+        # valid when built as the root app, so external `blood check` intentionally refuses
+        # them; `pkg add` resolving the workspace sibling is the installability check here.
+        "check": False,
+    },
 ]
 
 
@@ -60,11 +96,15 @@ def main():
             name = spec["name"]
             proj = root / name
             proj.mkdir()
-            (proj / "package.blood").write_text('Package { name: "pkg_smoke", version: "0.1.0", src: "." }\n')
+            grants = "\n".join("        " + g.replace("{root}", name) for g in spec["grants"])
+            (proj / "package.blood").write_text(
+                'Package {\n    name: "pkg_smoke"\n    version: "0.1.0"\n    src: "."\n    grants: [\n'
+                + grants + '\n    ]\n}\n')
+            (proj / "smoke.blood").write_text("namespace pkg_smoke\npub fn ok() -> u64 { 1u64 }\n")
             cmd = [args.blood, "pkg", "add", f"github:lifk/Redspine@{ref}", "--path", spec["path"], "--name", name] + spec["extra"]
             rc, out = run(cmd, proj, env)
-            check_rc, check_out = (1, "")
-            if rc == 0:
+            check_rc, check_out = (0, "")
+            if rc == 0 and spec.get("check", True):
                 check_rc, check_out = run([args.blood, "check"], proj, env)
             ok = rc == 0 and check_rc == 0
             if not ok:
