@@ -261,3 +261,4 @@ In rough order of expected value, to be re-ranked after real use:
 7. **Smart collections/saved filters, lending history/reminders, household UI, iOS/desktop clients** (Blood `pkg/ui` already targets iOS/desktop, so these are natural Blood extensions).
 8. **Background sync/upload scheduler** via a minimal Android platform service.
 9. **Contribute Blood fixes back upstream:** Android host packaging, a11y, text layout/selection APIs, FTS ranking, native TLS/KDF audit status, XHTML parser if generalized.
+10. **Manga / light-novel source plugins (Mihon/LNReader successor), parked until books are solid:** Redspine-native source API + declarative descriptors with embedded **PsychoScript** as the sandboxed logic layer; host owns network/cookies/rate limits/DOM parsing/image storage; server-first runner. See [ideas parking lot](../ideas.md#manga--light-novel-source-plugins-mihon--lnreader-successor).
