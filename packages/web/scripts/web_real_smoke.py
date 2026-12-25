@@ -608,6 +608,8 @@ def main():
         st = wait_text(m, "43% read · 302 of 704", direction=1, timeout=20.0)
         assert "EPUB" in st["screenText"] and "3.0 KB" in st["screenText"], st["screenText"]
         assert "mini.epub" in st["screenText"], st["screenText"]
+        bring_control(m, "Download", direction=1, max_steps=30)
+        log.append(f"work detail exposes asset Download action for {approved_asset_id}")
         wait_text(m, "reading · rating 4", direction=1, timeout=15.0)
         wait_text(m, "Bookmark at page 2", direction=1, timeout=15.0)
         wait_text(m, "The river ran quietly", direction=1, timeout=15.0)

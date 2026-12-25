@@ -284,6 +284,11 @@ def main():
         check("settings shows server version 0.2.0 and app version", st["server_version"] == "0.2.0")
         screenshot("15-settings.png")
 
+        # Hardware Back on Settings returns to Library instead of leaving the app.
+        adb_shell("input", "keyevent", "4")
+        st, _ = wait_status(lambda x: x.get("screen") == "catalog", "hardware back from settings")
+        check("hardware back from Settings returns to Library", st["screen"] == "catalog")
+
         # PDF immersive + chrome toggle.
         tap(190, 2288, 1.2)
         wait_status(lambda x: x.get("screen") == "catalog", "library before PDF")
@@ -298,6 +303,14 @@ def main():
         tap(800, 2310, 1.2)
         st, _ = wait_status(lambda x: x.get("reader_page") == "2", "PDF next page", timeout=10.0)
         check("PDF Next advances page in chrome", st["reader_page"] == "2")
+
+        # Hardware Back closes reader chrome first, then returns to Library.
+        adb_shell("input", "keyevent", "4")
+        st, _ = wait_status(lambda x: x.get("reader_chrome_open") == "0" and x.get("screen") == "reader", "back closes chrome")
+        check("hardware back closes reader chrome first", st["reader_chrome_open"] == "0")
+        adb_shell("input", "keyevent", "4")
+        st, _ = wait_status(lambda x: x.get("screen") == "catalog", "hardware back from reader")
+        check("hardware back from reader returns to Library", st["screen"] == "catalog")
 
         crash = adb("logcat", "-d", "-b", "crash", check_rc=False)
         check("no app crash in logcat", "FATAL EXCEPTION" not in crash and PKG not in crash, crash[-300:])

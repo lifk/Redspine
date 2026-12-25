@@ -1436,6 +1436,7 @@ export async function start(opts = {}) {
   let touchVelX = 0, touchVelY = 0, touchLastMoveAt = 0
   let momentumRaf = 0, momentumVx = 0, momentumVy = 0, momentumLastAt = 0
   let momentumActive = false, fastSettleRaf = 0
+  let wheelScrolling = false, wheelSettleTimer = 0
   let detachWindowPointer = null, observer = null, sync = null, tornDown = false
   let lastInputWasPointer = false, lastFrame = null, lastStepNow = 0
   let pagePolish = null
@@ -1647,7 +1648,17 @@ export async function start(opts = {}) {
   }
 
   function isFastScroll() {
-    return (touchScroll && touchDragging) || momentumActive
+    return (touchScroll && touchDragging) || momentumActive || wheelScrolling
+  }
+
+  function markWheelScroll() {
+    wheelScrolling = true
+    if (wheelSettleTimer) clearTimeout(wheelSettleTimer)
+    wheelSettleTimer = setTimeout(() => {
+      wheelSettleTimer = 0
+      wheelScrolling = false
+      scheduleFastSettle()
+    }, 140)
   }
 
   // Restores the settled frame (soft shadows, screen text, shell metadata) once a drag/fling ends;
@@ -1703,6 +1714,8 @@ export async function start(opts = {}) {
   function teardown() {
     if (tornDown) return
     tornDown = true
+    if (wheelSettleTimer) { clearTimeout(wheelSettleTimer); wheelSettleTimer = 0 }
+    wheelScrolling = false
     lastFrame = null
     lastInterleaved = false
     if (fastSettleRaf) { cancelAnimationFrame(fastSettleRaf); fastSettleRaf = 0 }
@@ -1926,6 +1939,22 @@ export async function start(opts = {}) {
     apiInFlight = true
     if (method === 'UPLOAD') { runUpload(id, req); return }
     if (method === 'COVER_UPLOAD') { runCoverUpload(id, req); return }
+    if (method === 'DOWNLOAD') {
+      try {
+        const link = document.createElement('a')
+        link.href = path
+        link.download = ''
+        link.rel = 'noopener'
+        link.style.display = 'none'
+        document.body.appendChild(link)
+        link.click()
+        link.remove()
+        deliverApi(id, 200, '{}')
+      } catch (err) {
+        deliverApi(id, 0, JSON.stringify({ code: 'download_failed', detail: 'Could not start download: ' + (err?.message || String(err)) }))
+      }
+      return
+    }
     const headers = { Accept: 'application/json' }
     const csrf = typeof req?.csrf === 'string' ? req.csrf : ''
     if (csrf) headers['X-CSRF-Token'] = csrf
@@ -2345,7 +2374,8 @@ export async function start(opts = {}) {
       const sx = clampI32(dx * 16)
       const sy = clampI32(dy * 16)
       if ((dx === 0 && dy === 0) || (sx === 0 && sy === 0)) return
-      if (dispatchScroll(readPoint(e), sx, sy, true, true)) e.preventDefault()
+      markWheelScroll()
+      if (dispatchScroll(readPoint(e), sx, sy, true, 'visual')) e.preventDefault()
     }, { passive: false })
     const isRootTarget = node => !node || node === window || node === document
       || (document.body != null && node === document.body)
@@ -2379,7 +2409,8 @@ export async function start(opts = {}) {
         const delta = (e.key === 'PageDown' ? -1 : 1) * Math.round((height || 600) * 0.85)
         const sy = clampI32(delta * 16)
         if (sy === 0) return
-        if (dispatchScroll([Math.round(width * 8), Math.round(height * 8)], 0, sy, true, true)) {
+        markWheelScroll()
+        if (dispatchScroll([Math.round(width * 8), Math.round(height * 8)], 0, sy, true, 'visual')) {
           e.preventDefault()
         }
         return
