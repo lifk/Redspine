@@ -81,7 +81,7 @@ struct BloodAndroidText {
     jmethodID paint_set_features, paint_get_text_widths, paint_get_fm, paint_get_text_bounds;
     jmethodID fm_init, tf_create_weight, tf_create_family, rect_init;
     jmethodID bmp_create, bmp_get_pixels, bmp_recycle, canvas_init, canvas_draw_text;
-    jfieldID fm_ascent, fm_descent, fm_leading, tf_default, tf_sans_serif, tf_monospace;
+    jfieldID fm_ascent, fm_descent, fm_leading, tf_default, tf_sans_serif, tf_serif, tf_monospace;
     jfieldID rect_left, rect_top, rect_right, rect_bottom, cfg_argb_8888;
 };
 
@@ -325,6 +325,7 @@ static bool text_resolve_ids(BloodAndroidText *t, JNIEnv *env) {
             "(Ljava/lang/String;I)Landroid/graphics/Typeface;", &t->tf_create_family)
         && jni_sfid(env, t->cls_typeface, "DEFAULT", "Landroid/graphics/Typeface;", &t->tf_default)
         && jni_sfid(env, t->cls_typeface, "SANS_SERIF", "Landroid/graphics/Typeface;", &t->tf_sans_serif)
+        && jni_sfid(env, t->cls_typeface, "SERIF", "Landroid/graphics/Typeface;", &t->tf_serif)
         && jni_sfid(env, t->cls_typeface, "MONOSPACE", "Landroid/graphics/Typeface;", &t->tf_monospace)
         && jni_mid(env, t->cls_rect, "<init>", "()V", &t->rect_init)
         && jni_fid(env, t->cls_rect, "left", "I", &t->rect_left)
@@ -345,7 +346,7 @@ static bool text_resolve_ids(BloodAndroidText *t, JNIEnv *env) {
 static bool text_init_objects(BloodAndroidText *t, JNIEnv *env, bool encoded) {
     static const jchar k_tnum[4] = { 't', 'n', 'u', 'm' };
     static const jchar k_cap_h[1] = { 'H' };
-    jobject sans = NULL, mono = NULL;
+    jobject sans = NULL, serif = NULL, mono = NULL;
     bool ok = false;
 
     t->paint = jni_take_global(env, (*env)->NewObject(
@@ -371,11 +372,13 @@ static bool text_init_objects(BloodAndroidText *t, JNIEnv *env, bool encoded) {
 
     sans = (*env)->GetStaticObjectField(env, t->cls_typeface, t->tf_sans_serif);
     if (jni_clear_exc(env) || sans == NULL) goto done;
+    serif = (*env)->GetStaticObjectField(env, t->cls_typeface, t->tf_serif);
+    if (jni_clear_exc(env) || serif == NULL) goto done;
     mono = (*env)->GetStaticObjectField(env, t->cls_typeface, t->tf_monospace);
     if (jni_clear_exc(env) || mono == NULL) goto done;
 
     for (uint32_t i = 0u; i < BLOOD_TEXT_FACE_SLOTS; ++i) {
-        jobject base = (i == 4u || i == 6u) ? mono : sans;
+        jobject base = (i == 4u || i == 6u) ? mono : (i == 3u || i == 5u) ? serif : sans;
         jobject tf = (*env)->CallStaticObjectMethod(
             env, t->cls_typeface, t->tf_create_weight, base, k_face_weights[i], (jint)JNI_FALSE);
         if (!(t->typefaces[i] = jni_take_global(env, tf))) goto done;
@@ -384,6 +387,7 @@ static bool text_init_objects(BloodAndroidText *t, JNIEnv *env, bool encoded) {
 
 done:
     jni_unref_local(env, mono);
+    jni_unref_local(env, serif);
     jni_unref_local(env, sans);
     return ok;
 }
