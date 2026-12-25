@@ -1429,6 +1429,7 @@ export async function start(opts = {}) {
   let touchPendingX = 0, touchPendingY = 0, touchPendingPt = null, touchRaf = 0
   let touchVelX = 0, touchVelY = 0, touchLastMoveAt = 0
   let momentumRaf = 0, momentumVx = 0, momentumVy = 0, momentumLastAt = 0
+  let momentumActive = false, fastSettleRaf = 0
   let detachWindowPointer = null, observer = null, sync = null, tornDown = false
   let lastInputWasPointer = false, lastFrame = null, lastStepNow = 0
   let pagePolish = null
@@ -1639,10 +1640,33 @@ export async function start(opts = {}) {
     } catch {}
   }
 
+  function isFastScroll() {
+    return (touchScroll && touchDragging) || momentumActive
+  }
+
+  // Restores the settled frame (soft shadows, screen text, shell metadata) once a drag/fling ends;
+  // fast scroll frames skip those costs so every gesture frame fits in a vsync budget.
+  function scheduleFastSettle() {
+    if (fastSettleRaf || tornDown || ui.dead || !lastFrame) return
+    fastSettleRaf = requestAnimationFrame(() => {
+      fastSettleRaf = 0
+      if (tornDown || ui.dead || !lastFrame || isFastScroll()) return
+      try {
+        paint(lastFrame)
+        applyShellState(lastFrame)
+      } catch (err) {
+        failRuntime(err)
+      }
+    })
+  }
+
   function paint(frame) {
-    lastInterleaved = !!draw(frame, width, height, scale, { baseInk: ink, overlayInk, showShapes, showLabels })
-    mirrorScreenText(frame)
-    refreshCoverMap()
+    const fast = isFastScroll()
+    lastInterleaved = !!draw(frame, width, height, scale, { baseInk: ink, overlayInk, showShapes, showLabels, fast })
+    if (!fast) {
+      mirrorScreenText(frame)
+      refreshCoverMap()
+    }
     syncCovers(frame)
   }
 
@@ -1674,6 +1698,9 @@ export async function start(opts = {}) {
     tornDown = true
     lastFrame = null
     lastInterleaved = false
+    if (fastSettleRaf) { cancelAnimationFrame(fastSettleRaf); fastSettleRaf = 0 }
+    stopMomentum(false)
+    stopTouchFlush()
     releasePointer()
     observer?.disconnect()
     clearSchedule()
@@ -1933,7 +1960,7 @@ export async function start(opts = {}) {
       if (render) {
         paint(frame)
         sync(frame, type === ev.down)
-        applyShellState(frame)
+        if (!isFastScroll()) applyShellState(frame)
         pumpApi()
       }
     } catch (err) {
@@ -1968,14 +1995,14 @@ export async function start(opts = {}) {
   // Reuses the same timestamp for the preceding `EV.move` and `EV.scroll` so `route_event_tick`
   // never injects a `Tick` between them; the move step updates hover/focus state without painting
   // and only the final scroll frame is drawn (one paint per presented frame, no flicker).
-  function dispatchScroll(movePt, sx, sy, render = true) {
-    const now = movePt ? performance.now() : lastStepNow
+  function dispatchScroll(movePt, sx, sy, render = true, checkConsume = false) {
+    const now = performance.now()
     if (movePt && !send(ev.move, 0, movePt[0], movePt[1], now, false)) return false
     if (tornDown || ui.dead) return false
-    const before = !captureScroll && lastFrame ? frameDigest(lastFrame) : null
+    const before = checkConsume && !captureScroll && lastFrame ? frameDigest(lastFrame) : null
     const after = send(ev.scroll, 0, sx, sy, now, render)
     if (!after) return false
-    return captureScroll || (before !== null && frameDigest(after) !== before)
+    return !checkConsume || captureScroll || (before !== null && frameDigest(after) !== before)
   }
 
   function stopTouchFlush() {
@@ -1985,10 +2012,13 @@ export async function start(opts = {}) {
     touchPendingPt = null
   }
 
-  function stopMomentum() {
+  function stopMomentum(settle = true) {
     if (momentumRaf) { cancelAnimationFrame(momentumRaf); momentumRaf = 0 }
     momentumVx = 0
     momentumVy = 0
+    const wasActive = momentumActive
+    momentumActive = false
+    if (wasActive && settle) scheduleFastSettle()
   }
 
   function flushTouchScroll() {
@@ -2006,13 +2036,14 @@ export async function start(opts = {}) {
   // Touch fling inertia: keeps the same content-motion physics as the finger, decaying to rest
   // and stopping immediately when the engine consumes no more scroll (boundary) or a new touch lands.
   function startMomentum(vx, vy) {
-    stopMomentum()
+    stopMomentum(false)
     const speed = Math.hypot(vx, vy)
     if (!Number.isFinite(speed) || speed < 0.06) return
     const cap = 4.0
     const scale = speed > cap ? cap / speed : 1
     momentumVx = vx * scale
     momentumVy = vy * scale
+    momentumActive = true
     momentumLastAt = performance.now()
     const step = () => {
       momentumRaf = 0
@@ -2024,7 +2055,9 @@ export async function start(opts = {}) {
       const dy = momentumVy * dt
       const sx = clampI32(dx * 16)
       const sy = clampI32(dy * 16)
-      if ((sx === 0 && sy === 0) || !dispatchScroll(null, sx, sy)) { stopMomentum(); return }
+      // Ask whether the engine actually consumed this step so a fling stops at the content edge
+      // instead of spinning rAF frames against a clamped scroll offset.
+      if ((sx === 0 && sy === 0) || !dispatchScroll(null, sx, sy, true, true)) { stopMomentum(); return }
       const decay = Math.pow(0.93, dt / 16.667)
       momentumVx *= decay
       momentumVy *= decay
@@ -2042,7 +2075,12 @@ export async function start(opts = {}) {
     const nextW = posFinite(surface.clientWidth)
     const nextH = fixedHeight || posFinite(surface.clientHeight)
     const rawDpr = typeof devicePixelRatio === 'number' ? posFinite(devicePixelRatio) : 0
-    const nextS = Math.min(rawDpr || 1, 3)
+    const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
+    let nextS = Math.min(rawDpr || 1, coarse ? 2 : 3)
+    const maxPixels = coarse ? 4_500_000 : 8_000_000
+    if (nextW && nextH && nextS > 1 && nextW * nextH * nextS * nextS > maxPixels) {
+      nextS = Math.max(1, Math.sqrt(maxPixels / (nextW * nextH)))
+    }
     if (!nextW || !nextH || (nextW === width && nextH === height && nextS === scale)) return
     width = nextW
     height = nextH
@@ -2192,7 +2230,7 @@ export async function start(opts = {}) {
       }
       pointer = e.pointerId
       pointerCaptured = captured
-      stopMomentum()
+      stopMomentum(false)
       stopTouchFlush()
       if (e.pointerType === 'touch') {
         touchScroll = true
@@ -2271,7 +2309,7 @@ export async function start(opts = {}) {
       const sx = clampI32(dx * 16)
       const sy = clampI32(dy * 16)
       if ((dx === 0 && dy === 0) || (sx === 0 && sy === 0)) return
-      if (dispatchScroll(readPoint(e), sx, sy)) e.preventDefault()
+      if (dispatchScroll(readPoint(e), sx, sy, true, true)) e.preventDefault()
     }, { passive: false })
     const isRootTarget = node => !node || node === window || node === document
       || (document.body != null && node === document.body)
@@ -2305,7 +2343,7 @@ export async function start(opts = {}) {
         const delta = (e.key === 'PageDown' ? -1 : 1) * Math.round((height || 600) * 0.85)
         const sy = clampI32(delta * 16)
         if (sy === 0) return
-        if (dispatchScroll([Math.round(width * 8), Math.round(height * 8)], 0, sy)) {
+        if (dispatchScroll([Math.round(width * 8), Math.round(height * 8)], 0, sy, true, true)) {
           e.preventDefault()
         }
         return

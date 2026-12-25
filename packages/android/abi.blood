@@ -10,6 +10,9 @@ struct AppHost {
     pdf_doc_path: str
     pdf_image: ui.ImageId
     cover_tried: Vec<str>
+    covers_busy: bool
+    images_busy: bool
+    last_scroll_ns: u64
 }
 
 struct HttpReply {
@@ -679,7 +682,9 @@ priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net,
                 return
             }
         }
-        let built = redspine_android_core.reader.build_reader_book_prefs(work_id.clone(), asset_id.clone(), title.clone(), authors_join.clone(), mut_epub, s.reader_prefs)
+        let vw: u64 = if s.viewport_w >= 220u64 { s.viewport_w } else { 360u64 }
+        let vh: u64 = if s.viewport_h > 34u64 { s.viewport_h - 34u64 } else { 520u64 }
+        let built = redspine_android_core.reader.build_reader_book_viewport(work_id.clone(), asset_id.clone(), title.clone(), authors_join.clone(), mut_epub, s.reader_prefs, vw, vh)
         built.source_path = book_path.clone()
         built
     }
@@ -915,10 +920,10 @@ priv fn cover_known(h: AppHost, book_id: str) -> bool {
     false
 }
 
-priv fn sync_covers(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode } {
+priv fn sync_covers(mut h: AppHost, handle: u64, budget_in: u64) -> bool needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode } {
     if !(h.state.screen is redspine_android_core.Screen.Catalog) || !h.state.paired || h.state.token.len == 0u64 { return false }
     let changed = false
-    let budget: u64 = 16u64
+    let budget: u64 = budget_in
     while budget > 0u64 {
         let books_n = h.state.books.len()
         let idx: i64 = -1i64
@@ -960,13 +965,13 @@ fn reader_image_known(s: redspine_android_core.AppState, src: str) -> bool {
     false
 }
 
-priv fn sync_reader_images(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, AndroidImageDecode } {
+priv fn sync_reader_images(mut h: AppHost, handle: u64, budget: u64) -> bool needs { ui.WindowHost, AndroidImageDecode } {
     if !h.state.reader_loaded || h.state.reader_resources.len() == 0u64 { return false }
     let changed = false
     let done: u64 = 0u64
     let rn = h.state.reader_resources.len()
     for i in 0..rn {
-        if done >= 4u64 { break }
+        if done >= budget { break }
         let src = h.state.reader_resources[i].path.clone()
         if reader_image_known(h.state, src.clone()) { continue }
         let body = h.state.reader_resources[i].data.clone()
@@ -996,6 +1001,23 @@ priv fn sync_reader_images(mut h: AppHost, handle: u64) -> bool needs { ui.Windo
     changed
 }
 
+priv fn sync_viewport(mut s: redspine_android_core.AppState, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 { return }
+    let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+    if ui.WindowHost.window_display(handle, mut slot) == 1u64 {
+        let fr = slot[0u64].frame_rect()
+        let wf = ui.Rect.right(fr)
+        let hf = ui.Rect.bottom(fr)
+        if std.f32.is_finite(wf) && std.f32.is_finite(hf) && wf >= 200.0 && hf >= 200.0 {
+            let w = std.f32.round(wf).to_u64()
+            let hh = std.f32.round(hf).to_u64()
+            if w != s.viewport_w || hh != s.viewport_h {
+                redspine_android_core.update(mut s, redspine_android_core.Msg.ViewportChanged(w, hh))
+            }
+        }
+    }
+}
+
 priv fn relayout_reader(mut h: AppHost) -> bool needs { std.sys.Fs } {
     if !h.state.want_relayout { return false }
     h.state.want_relayout = false
@@ -1012,16 +1034,20 @@ priv fn relayout_reader(mut h: AppHost) -> bool needs { std.sys.Fs } {
         .Some(e) => e
         .None => return false
     }
-    let new_book = redspine_android_core.reader.build_reader_book_prefs(
+    let vw: u64 = if h.state.viewport_w >= 220u64 { h.state.viewport_w } else { 360u64 }
+    let vh: u64 = if h.state.viewport_h > 34u64 { h.state.viewport_h - 34u64 } else { 520u64 }
+    let new_book = redspine_android_core.reader.build_reader_book_viewport(
         h.state.reader_work_id.clone(), h.state.reader_asset_id.clone(),
         h.state.reader_title.clone(), h.state.reader_authors.clone(),
-        epub, h.state.reader_prefs)
+        epub, h.state.reader_prefs, vw, vh)
     new_book.source_path = path.clone()
     let old_page = h.state.reader_page
     let offset: u64 = if old_page < h.state.reader_pages.len() { h.state.reader_pages[old_page].global_start } else { 0u64 }
     let new_page = redspine_android_core.reader.page_for_offset(new_book.clone(), offset)
     let covered = h.state.reader_covered_units
+    let frac = redspine_android_core.reader_scroll_fraction(h.state)
     redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderRelayouted(new_book, new_page, covered))
+    redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderScrollFraction(frac))
     true
 }
 
@@ -1086,7 +1112,7 @@ priv fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.N
 pub fn android_open(snapshot: [u8]) -> u64 {
     let state = if snapshot.len > 0u64 { redspine_android_core.decode_snapshot(snapshot) } else { redspine_android_core.AppState {} }
     let surface = ui.android.Surface.new<redspine_android_core.Msg>(256u64, ui.tokens.Theme.Dark)
-    let host = AppHost { surface, state, pdf_doc: Option.None, pdf_doc_path: "".clone(), pdf_image: ui.ImageId.none(), cover_tried: Vec.new<str>() }
+    let host = AppHost { surface, state, pdf_doc: Option.None, pdf_doc_path: "".clone(), pdf_image: ui.ImageId.none(), cover_tried: Vec.new<str>(), covers_busy: false, images_busy: false, last_scroll_ns: 0u64 }
     match std.hot.try_box_new<AppHost>(move host) {
         .Ok(handle) => handle
         .Err(unboxed) => {
@@ -1133,44 +1159,88 @@ pub fn android_event(
             |mut h: AppHost| -> u32 {
                 if reduce_motion { h.surface.inner.window.prefer(.Reduced) }
                 h.state.now_ns = now_ns
+                let is_scroll_input = kind == ui.engine.EV_MOVE || kind == ui.engine.EV_SCROLL
+                let is_tick = kind == ui.engine.EV_TICK
+                let is_frame_only = is_scroll_input || is_tick
+                if !is_frame_only { sync_viewport(mut h.state, handle) }
+                if is_scroll_input { h.last_scroll_ns = now_ns }
+                let page_before = h.state.reader_page
                 ui.android.route(mut h.surface.inner.window, mut h.state, ev)
                 h.state.now_ns = now_ns
                 bootstrap(mut h.state)
-                h.surface.inner.window.invalidate()
-                let layout_changed = relayout_reader(mut h)
-                let covers_changed = sync_covers(mut h, handle)
-                if covers_changed { h.surface.inner.window.invalidate() }
+
+                if h.state.want_relayout {
+                    if relayout_reader(mut h) { h.surface.inner.window.invalidate() }
+                }
                 if h.state.prefs_dirty {
                     save_config(h.state)
                     h.state.prefs_dirty = false
                 }
-                if layout_changed { h.surface.inner.window.invalidate() }
-                let pending = h.state.want_pair || h.state.want_refresh || h.state.want_status || h.state.want_overview || h.state.want_forget || h.state.want_open_book || h.state.want_reader_refresh || h.state.want_sync
-                if pending {
+
+                if is_scroll_input {
+                    // Scroll/fling frames update the virtual reader and paint only; disk status is
+                    // written on page boundaries, and network/image work waits for an idle event.
+                    if h.state.outbox_dirty { save_outbox(mut h.state) }
+                    if h.state.reader_page != page_before { write_status(h.state) }
+                } else if is_tick {
+                    // Choreographer frame: present pending scene work without per-frame disk I/O
+                    // or full catalog scans. Continue incremental cover/image loading only when it
+                    // cannot block an active scroll gesture.
+                    let scrolling = h.last_scroll_ns > 0u64 && now_ns > h.last_scroll_ns &&
+                        now_ns - h.last_scroll_ns < 120_000_000u64
+                    if h.covers_busy && !scrolling {
+                        if sync_covers(mut h, handle, 1u64) {
+                            h.surface.inner.window.invalidate()
+                        } else {
+                            h.covers_busy = false
+                        }
+                    }
+                    if h.images_busy {
+                        if sync_reader_images(mut h, handle, 1u64) {
+                            h.surface.inner.window.invalidate()
+                        } else {
+                            h.images_busy = false
+                        }
+                    }
+                    if h.state.outbox_dirty { save_outbox(mut h.state) }
                     h.surface.frame(h.state, handle)
-                    process_pending(mut h.state)
-                    // Network results mutate state outside App.on; mark the scene dirty
-                    // and rebuild so the post-request screen is actually presented.
-                    h.surface.inner.window.invalidate()
                 } else {
-                    save_outbox(mut h.state)
-                    write_status(h.state)
+                    let pending = h.state.want_pair || h.state.want_refresh || h.state.want_status || h.state.want_overview ||
+                        h.state.want_forget || h.state.want_open_book || h.state.want_reader_refresh || h.state.want_sync
+                    if pending {
+                        h.surface.frame(h.state, handle)
+                        process_pending(mut h.state)
+                        // Network results mutate state outside App.on; mark the scene dirty
+                        // and rebuild so the post-request screen is actually presented.
+                        h.surface.inner.window.invalidate()
+                    } else {
+                        save_outbox(mut h.state)
+                        write_status(h.state)
+                    }
+                    let pdf_changed = pdf_sync(mut h, handle)
+                    if pdf_changed {
+                        h.surface.inner.window.invalidate()
+                        save_outbox(mut h.state)
+                        write_status(h.state)
+                    }
+                    if h.state.want_sync {
+                        process_pending(mut h.state)
+                        h.surface.inner.window.invalidate()
+                    }
+                    if sync_covers(mut h, handle, 4u64) {
+                        h.surface.inner.window.invalidate()
+                        h.covers_busy = true
+                    } else {
+                        h.covers_busy = false
+                    }
+                    if sync_reader_images(mut h, handle, 2u64) {
+                        h.surface.inner.window.invalidate()
+                        h.images_busy = true
+                    } else {
+                        h.images_busy = false
+                    }
+                    h.surface.frame(h.state, handle)
                 }
-                let pdf_changed = pdf_sync(mut h, handle)
-                if pdf_changed {
-                    h.surface.inner.window.invalidate()
-                    save_outbox(mut h.state)
-                    write_status(h.state)
-                }
-                if h.state.want_sync {
-                    process_pending(mut h.state)
-                    h.surface.inner.window.invalidate()
-                }
-                let covers_after = sync_covers(mut h, handle)
-                if covers_after { h.surface.inner.window.invalidate() }
-                let reader_images_changed = sync_reader_images(mut h, handle)
-                if reader_images_changed { h.surface.inner.window.invalidate() }
-                h.surface.frame(h.state, handle)
                 let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
                 let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
                 h.surface.requests(editor_bytes, false)

@@ -324,7 +324,7 @@ export function hasOverlayQuads(frame) {
 
 // Rounded rectangles, rounded clips, and linear gradients for browsers without WebGPU, sharing
 // the quad-rendering body with the pre-bucketed interleaved Canvas 2D pass.
-function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, scale) {
+function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, scale, fast = false) {
   const half = p => decodeHalf(data.getUint16(p, true))
   // Canvas expects straight sRGB; the GPU records contain premultiplied linear color.
   function color(p) {
@@ -382,7 +382,9 @@ function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, s
           const rawDy = half(p + QUAD.shadow + 2)
           dy = Number.isFinite(rawDy) ? rawDy : 0
           sa = Math.min(1, finiteNonNeg(half(p + QUAD.shadow + 6)))
-          hasShadow = blur > 0.01 && sa > 0.001
+          // Canvas 2D shadowBlur is far too expensive per frame during touch scrolling; skip soft
+          // shadows on fast-scroll frames and restore them on the settled repaint.
+          hasShadow = !fast && blur > 0.01 && sa > 0.001
         }
         if (border > 0 && kind !== QUAD_KIND.glow && kind !== QUAD_KIND.vibrancy) {
           strokeStyle = color(p + QUAD.secondInk)
@@ -422,7 +424,7 @@ function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, s
 // `null`/`undefined` or any finite negative integer draws all bands in stable ascending 8-bit band
 // order per layer pass; integer `0..255` filters to that exact band; all other values (including
 // `NaN`, `±Infinity`, non-integers, and values `> 255`) match none (still honoring `clear`).
-export function drawQuads2d(ctx, frame, width, height, scale, layer = 'all', clear = true, band = -1) {
+export function drawQuads2d(ctx, frame, width, height, scale, layer = 'all', clear = true, band = -1, fast = false) {
   ctx.setTransform(scale, 0, 0, scale, 0, 0)
   if (clear) ctx.clearRect(0, 0, width, height)
   const wantBand = parseBandFilter(band)
@@ -432,7 +434,7 @@ export function drawQuads2d(ctx, frame, width, height, scale, layer = 'all', cle
   const fbClipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
   const data = new DataView(frame.quads.buffer, frame.quads.byteOffset, count * STRIDE.quad)
   const [field, pointerFocus] = suppressionTargets(frame)
-  const drawOne = createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, scale)
+  const drawOne = createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, scale, fast)
   const passes = layer === 'base' ? [false] : layer === 'overlay' ? [true] : [false, true]
   if (wantBand >= 0) {
     for (const wantOverlay of passes) {
@@ -686,6 +688,7 @@ export async function renderer(back, fail, overlay = null) {
     const overlayInk = targets?.overlayInk ?? null
     const showShapes = targets?.showShapes !== false
     const showLabels = targets?.showLabels !== false
+    const fast = !!targets?.fast
     const count = validCount(frame.quads, frame.count, STRIDE.quad)
     const fbClipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
     const [field, pointerFocus] = suppressionTargets(frame)
@@ -698,7 +701,7 @@ export async function renderer(back, fail, overlay = null) {
     }
     const composite2dLayer = (inkCtx, layerBase, firstArr, qCounts, totalQ, maxQ, runsInfo, runBuckets) => {
       const top = Math.max(maxQ, runsInfo.maxBand)
-      const drawOne = data ? createQuadPainter(inkCtx, frame, data, fbClipCount, field, pointerFocus, scale) : null
+      const drawOne = data ? createQuadPainter(inkCtx, frame, data, fbClipCount, field, pointerFocus, scale, fast) : null
       const order = quadBuckets?.order
       for (let b = 0; b <= top; b++) {
         const qn = qCounts ? qCounts[b] : (b === 0 ? totalQ : 0)
@@ -729,7 +732,7 @@ export async function renderer(back, fail, overlay = null) {
         const baseRunBuckets = bucketRunsByBand(frame.runs, false, baseRuns)
         composite2dLayer(baseInk, 0, qb?.baseFirst ?? null, part.baseCounts, part.baseCount, part.baseMaxBand, baseRuns, baseRunBuckets)
       } else {
-        drawQuads2d(ctx, frame, w, h, scale, 'base', true)
+        drawQuads2d(ctx, frame, w, h, scale, 'base', true, -1, fast)
         baseDirty = part.baseCount > 0
         if (baseInk) labels(baseInk, frame.runs, w, h, scale, 'base', true)
       }
@@ -747,7 +750,7 @@ export async function renderer(back, fail, overlay = null) {
       } else {
         const hasOv = part.overlayCount > 0
         if (hasOv || overlayDirty) {
-          drawQuads2d(ovCtx, frame, w, h, scale, 'overlay', true)
+          drawQuads2d(ovCtx, frame, w, h, scale, 'overlay', true, -1, fast)
           overlayDirty = hasOv
         }
         if (overlayInk) labels(overlayInk, frame.runs, w, h, scale, 'overlay', true)
@@ -760,7 +763,7 @@ export async function renderer(back, fail, overlay = null) {
     const ovInterleave = needsInterleave(part.overlayCount, part.ovMaxBand, ovRuns)
     const crossLayer = crossesLayer(baseRuns, part.overlayCount)
     if (!baseInk) {
-      drawQuads2d(ctx, frame, w, h, scale, 'all', true)
+      drawQuads2d(ctx, frame, w, h, scale, 'all', true, -1, fast)
       baseDirty = (part.baseCount + part.overlayCount) > 0
       return false
     }
@@ -778,7 +781,7 @@ export async function renderer(back, fail, overlay = null) {
       composite2dLayer(baseInk, 0, qb?.baseFirst ?? null, part.baseCounts, part.baseCount, part.baseMaxBand, baseRuns, baseRunBuckets)
       composite2dLayer(baseInk, part.baseCount, qb?.ovFirst ?? null, part.ovCounts, part.overlayCount, part.ovMaxBand, ovRuns, ovRunBuckets)
     } else {
-      drawQuads2d(ctx, frame, w, h, scale, 'all', true)
+      drawQuads2d(ctx, frame, w, h, scale, 'all', true, -1, fast)
       baseDirty = (part.baseCount + part.overlayCount) > 0
       labels(baseInk, frame.runs, w, h, scale, 'all', true)
     }

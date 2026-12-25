@@ -897,3 +897,51 @@ test "reader display preferences change pagination deterministically" {
         assert big.pages[0].lines.len() > 0u64
     }
 }
+
+test "reader reflows to the live viewport and maps continuous scroll to pages" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let raw = std.sys.Fs.read("fixtures/mini.epub")?
+        let epub = redspine_android_core.epub.open_epub(raw.view_of())?
+        let prefs = redspine_android_core.reader.ReaderPrefs {}
+        let narrow = redspine_android_core.reader.build_reader_book_viewport(
+            "w1".clone(), "a1".clone(), "The Quiet River".clone(), "Ursula K. Le Guin".clone(), epub.clone(), prefs, 360u64, 520u64)
+        let wide = redspine_android_core.reader.build_reader_book_viewport(
+            "w1".clone(), "a1".clone(), "The Quiet River".clone(), "Ursula K. Le Guin".clone(), epub, prefs, 610u64, 880u64)
+        assert narrow.layout_width == 360u64 && narrow.layout_height == 520u64
+        assert wide.layout_width == 610u64 && wide.layout_height == 880u64
+        assert wide.pages.len() == narrow.pages.len()
+        let narrow_lines = narrow.pages[0u64].lines.len()
+        let wide_lines = wide.pages[0u64].lines.len()
+        assert wide_lines < narrow_lines && wide_lines > 0u64
+
+        // A viewport change before the book opens just records the live window; after load it
+        // requests a relayout so lines are recomputed at the new width.
+        let s = redspine_android_core.AppState {}
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ViewportChanged(610u64, 914u64))
+        assert s.viewport_w == 610u64 && s.viewport_h == 914u64 && !s.want_relayout
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderLoaded(wide.clone(), 0u64, false, 0u64))
+        assert s.reader_layout_w == 610u64 && s.reader_layout_h == 880u64
+        assert s.reader_scroll_y == 0.0
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ViewportChanged(700u64, 914u64))
+        assert s.want_relayout
+
+        // Continuous scroll tracks pages and preserves the relative spot across a reflow.
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderScrollBy(-30.0, 880.0))
+        assert s.reader_scroll_y == 0.0
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderScrollBy(60.0, 880.0))
+        assert s.reader_scroll_y > 0.0 && s.reader_page == 0u64
+        let frac = redspine_android_core.reader_scroll_fraction(s)
+        assert frac > 0.0 && frac < 1.0
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderRelayouted(wide.clone(), 0u64, 0u64))
+        assert s.reader_scroll_y == 0.0
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderScrollFraction(frac))
+        assert s.reader_scroll_y > 0.0
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderScrollBy(100000.0, 300.0))
+        let max_scroll = s.reader_scroll_y
+        assert max_scroll > 0.0 && s.reader_page > 0u64
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderScrollBy(100000.0, 300.0))
+        assert s.reader_scroll_y == max_scroll
+        let st = redspine_android_core.status_summary(s)
+        assert std.text.contains(st, "viewport_w=700") && std.text.contains(st, "reader_layout_w=610")
+    }
+}

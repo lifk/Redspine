@@ -107,6 +107,9 @@ pub enum Msg {
     ReaderMode(bool)
     ReaderDisplayReset
     ReaderRelayouted(redspine_android_core.reader.ReaderBook, u64, u64)
+    ViewportChanged(u64, u64)
+    ReaderScrollBy(f32, f32)
+    ReaderScrollFraction(f32)
     CoverLoaded(str, ui.ImageId, u64, u64)
     ReaderImageLoaded(str, ui.ImageId, u64, u64)
     SyncPushed(PushResponse)
@@ -428,6 +431,12 @@ pub struct AppState {
     pub want_overview: bool = false
     pub want_forget: bool = false
     pub bootstrapped: bool = false
+    // --- Live window / reader viewport state --------------------------------
+    pub viewport_w: u64 = 0u64
+    pub viewport_h: u64 = 0u64
+    pub reader_layout_w: u64 = 0u64
+    pub reader_layout_h: u64 = 0u64
+    pub reader_scroll_y: f32 = 0.0
     // --- Reader state -------------------------------------------------------
     pub reader_loading: bool = false
     pub reader_loaded: bool = false
@@ -1178,7 +1187,14 @@ fn enqueue_evidence(mut s: AppState, page_idx: u64) {
     let fingerprint: str = if s.reader_kind == "pdf" {
         redspine_android_core.reader.PDF_LAYOUT_FINGERPRINT.clone()
     } else {
-        redspine_android_core.reader.LAYOUT_FINGERPRINT.clone()
+        let fp = "epub_flow:"
+        fp.push_u64(if s.reader_layout_w > 0u64 { s.reader_layout_w } else { 360u64 })
+        fp.push("x")
+        fp.push_u64(if s.reader_layout_h > 0u64 { s.reader_layout_h } else { 520u64 })
+        fp.push(":")
+        fp.push_u64(s.reader_prefs.margin)
+        fp.push("px")
+        fp
     }
     let json = redspine_android_core.reader.build_evidence_op(
         op_id.clone(), hlc, s.reader_asset_id.clone(), ranges.view_of(), session,
@@ -1452,6 +1468,7 @@ fn jump_reader_page(mut s: AppState, page_idx: u64, reason: str) {
     if !s.reader_evidence_disabled {
         enqueue_position(mut s, page_idx, reason)
     }
+    reader_scroll_anchor(mut s)
     if s.outbox.len() > 0u64 { s.want_sync = true }
 }
 
@@ -1498,6 +1515,9 @@ fn step_reader_page(mut s: AppState, dir: i64) {
 }
 
 pub fn clear_reader(mut s: AppState) {
+    s.reader_scroll_y = 0.0
+    s.reader_layout_w = 0u64
+    s.reader_layout_h = 0u64
     s.reader_chrome_open = false
     s.reader_display_open = false
     s.want_relayout = false
@@ -1552,6 +1572,124 @@ pub fn clear_reader(mut s: AppState) {
     s.pdf_content_loaded = false
     s.reader_evidence_disabled = false
     s.reader_diagnostic = ""
+}
+
+fn reader_line_box_height(s: AppState) -> f32 {
+    let rp = s.reader_prefs
+    (rp.font_size * rp.line_height_milli / 1000u64).to_f32() + 4.0
+}
+
+fn reader_content_width(s: AppState) -> f32 {
+    let w: f32 = if s.viewport_w >= 220u64 { s.viewport_w.to_f32() } else { 360.0 }
+    let m = s.reader_prefs.margin.to_f32()
+    if w > 2.0 * m + 40.0 { w - 2.0 * m } else { 200.0 }
+}
+
+fn reader_page_visual_height(s: AppState, pi: u64, line_h: f32, content_w: f32) -> f32 {
+    if pi >= s.reader_pages.len() { return 0.0 }
+    let page = s.reader_pages[pi]
+    let n_lines = page.lines.len()
+    let pimgs = page.images
+    let n_imgs = pimgs.len()
+    let n_text = if n_lines >= n_imgs { n_lines - n_imgs } else { n_lines }
+    // Image placeholders are replaced by the decoded tile when it is ready; count whichever
+    // child the renderer actually mounts so scroll geometry matches laid-out rows exactly.
+    let visible_lines = n_text
+    for ii in 0..n_imgs {
+        let src = pimgs[ii].src.clone()
+        let img = reader_image_for(s, src.clone())
+        let dims = reader_image_slot_dims(s, src.clone())
+        if ui.ImageId.is_none(img) || dims.0 == 0u64 || dims.1 == 0u64 {
+            visible_lines = visible_lines + 1u64
+        }
+    }
+    let h: f32 = 0.0
+    let children = 0u64
+    if visible_lines > 0u64 {
+        h = visible_lines.to_f32() * line_h
+        if visible_lines > 1u64 { h = h + (visible_lines - 1u64).to_f32() * 2.0 }
+        children = visible_lines
+    }
+    for ii in 0..n_imgs {
+        let src = pimgs[ii].src.clone()
+        let img = reader_image_for(s, src.clone())
+        let dims = reader_image_slot_dims(s, src.clone())
+        if ui.ImageId.is_none(img) || dims.0 == 0u64 || dims.1 == 0u64 { continue }
+        if children > 0u64 { h = h + 2.0 }
+        let iw = dims.0.to_f32()
+        let ih = dims.1.to_f32()
+        let max_w = if content_w > 60.0 { content_w } else { 240.0 }
+        let sw = max_w / iw
+        let sh = 400.0 / ih
+        let sc = if sw < sh { sw } else { sh }
+        h = h + ih * sc + 16.0
+        children = children + 1u64
+    }
+    h
+}
+
+fn reader_page_scroll_top_at_width(s: AppState, page: u64, cw: f32) -> f32 {
+    let line_h = reader_line_box_height(s)
+    let top: f32 = 0.0
+    let n = if page < s.reader_pages.len() { page } else { s.reader_pages.len() }
+    for pi in 0..n {
+        top = top + reader_page_visual_height(s, pi, line_h, cw) + 18.0
+    }
+    top
+}
+
+fn reader_page_scroll_top(s: AppState, page: u64) -> f32 {
+    reader_page_scroll_top_at_width(s, page, reader_content_width(s))
+}
+
+/// Fraction (0..1) read within the current continuous-mode page. Used to keep the same spot
+/// when a fold, rotation or font change reflows the book into a new pagination.
+pub fn reader_scroll_fraction(s: AppState) -> f32 {
+    if !s.reader_loaded || s.reader_kind != "epub" || !s.reader_prefs.continuous { return 0.0 }
+    let n = s.reader_pages.len()
+    if n == 0u64 || s.reader_page >= n { return 0.0 }
+    let old_w: f32 = if s.reader_layout_w > 0u64 { s.reader_layout_w.to_f32() } else if s.viewport_w >= 220u64 { s.viewport_w.to_f32() } else { 360.0 }
+    let m = s.reader_prefs.margin.to_f32()
+    let cw = if old_w > 2.0 * m + 40.0 { old_w - 2.0 * m } else { 200.0 }
+    let top = reader_page_scroll_top_at_width(s, s.reader_page, cw)
+    let ph = reader_page_visual_height(s, s.reader_page, reader_line_box_height(s), cw)
+    if !std.f32.is_finite(ph) || ph <= 1.0 { return 0.0 }
+    let f = (s.reader_scroll_y - top) / ph
+    if !std.f32.is_finite(f) || f <= 0.0 { 0.0 } else if f >= 1.0 { 1.0 } else { f }
+}
+
+fn reader_scroll_total(s: AppState) -> f32 {
+    let line_h = reader_line_box_height(s)
+    let cw = reader_content_width(s)
+    let total: f32 = 0.0
+    let n = s.reader_pages.len()
+    for pi in 0..n {
+        total = total + reader_page_visual_height(s, pi, line_h, cw)
+        if pi + 1u64 < n { total = total + 18.0 }
+    }
+    total + 28.0
+}
+
+fn reader_scroll_page_at(s: AppState, y: f32) -> u64 {
+    let line_h = reader_line_box_height(s)
+    let cw = reader_content_width(s)
+    let top: f32 = 0.0
+    let n = s.reader_pages.len()
+    if n == 0u64 { return 0u64 }
+    for pi in 0..n {
+        let h = reader_page_visual_height(s, pi, line_h, cw)
+        if y < top + h + 18.0 { return pi }
+        top = top + h + 18.0
+    }
+    n - 1u64
+}
+
+fn reader_scroll_anchor(mut s: AppState) {
+    if s.reader_loaded && s.reader_kind == "epub" && s.reader_prefs.continuous {
+        s.reader_scroll_y = reader_page_scroll_top(s, s.reader_page)
+    } else {
+        s.reader_scroll_y = 0.0
+    }
 }
 
 pub fn update(mut s: AppState, move msg: Msg) {
@@ -1757,6 +1895,9 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.reader_asset_id = ""
             s.reader_pages = []
             s.reader_page = 0u64
+            s.reader_scroll_y = 0.0
+            s.reader_layout_w = 0u64
+            s.reader_layout_h = 0u64
             s.reader_total = 0u64
             s.reader_covered_units = 0u64
             s.reader_resumed = false
@@ -1827,6 +1968,9 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.want_open_book = false
             s.reader_pages = []
             s.reader_page = 0u64
+            s.reader_scroll_y = 0.0
+            s.reader_layout_w = 0u64
+            s.reader_layout_h = 0u64
             s.reader_asset_id = ""
             s.reader_work_id = ""
             s.open_work_id = ""
@@ -1971,6 +2115,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             if p != s.reader_prefs {
                 s.reader_prefs = p
                 s.prefs_dirty = true
+                reader_scroll_anchor(mut s)
             }
         }
         Msg.ReaderDisplayReset => {
@@ -1987,11 +2132,14 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.reader_authors = book.authors.clone()
             s.reader_covered_units = covered_units
             s.reader_kind = book.kind.clone()
+            if book.layout_width > 0u64 { s.reader_layout_w = book.layout_width }
+            if book.layout_height > 0u64 { s.reader_layout_h = book.layout_height }
             let total = s.reader_pages.len()
             s.reader_page = if total == 0u64 { 0u64 } else if page >= total { total - 1u64 } else { page }
             s.highlight_sel_start = -1i64
             s.highlight_sel_end = -1i64
             s.want_relayout = false
+            reader_scroll_anchor(mut s)
         }
         Msg.ReaderLoaded(book, start_page, resumed, covered_units) => {
             s.reader_loading = false
@@ -2014,6 +2162,8 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.reader_covered_units = covered_units
             s.reader_resumed = resumed
             s.reader_kind = book.kind.clone()
+            if book.layout_width > 0u64 { s.reader_layout_w = book.layout_width }
+            if book.layout_height > 0u64 { s.reader_layout_h = book.layout_height }
             s.reader_toc = book.toc.clone()
             s.epub_toc_open = false
             s.epub_search_open = false
@@ -2040,6 +2190,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.reader_diagnostic = ""
             let page: u64 = if s.reader_pages.len() == 0u64 || start_page >= s.reader_pages.len() { 0u64 } else { start_page }
             s.reader_page = page
+            reader_scroll_anchor(mut s)
             s.page_shown_ns = s.now_ns
             s.highlight_mode = false
             s.highlight_sel_start = -1i64
@@ -2055,6 +2206,54 @@ pub fn update(mut s: AppState, move msg: Msg) {
                 enqueue_position(mut s, page, if resumed { "jump".clone() } else { "open".clone() })
             }
             if s.outbox.len() > 0u64 { s.want_sync = true }
+        }
+        Msg.ViewportChanged(width, height) => {
+            if width == s.viewport_w && height == s.viewport_h { return }
+            s.viewport_w = width
+            s.viewport_h = height
+            if s.reader_loaded && s.reader_kind == "epub" {
+                s.want_relayout = true
+            }
+        }
+        Msg.ReaderScrollFraction(frac) => {
+            if !s.reader_loaded || s.reader_kind != "epub" || !s.reader_prefs.continuous { return }
+            if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return }
+            if !std.f32.is_finite(frac) || frac <= 0.0 { return }
+            let clamped = if frac > 1.0 { 1.0 } else { frac }
+            let top = reader_page_scroll_top(s, s.reader_page)
+            let ph = reader_page_visual_height(s, s.reader_page, reader_line_box_height(s), reader_content_width(s))
+            let total = reader_scroll_total(s)
+            let vh: f32 = if s.viewport_h > 34u64 { (s.viewport_h - 34u64).to_f32() } else { 520.0 }
+            let max_y: f32 = if total > vh { total - vh } else { 0.0 }
+            let target_y = top + clamped * ph
+            if target_y < 0.0 { target_y = 0.0 }
+            if target_y > max_y { target_y = max_y }
+            if std.f32.is_finite(target_y) { s.reader_scroll_y = target_y }
+        }
+        Msg.ReaderScrollBy(dy, view_h) => {
+            if !s.reader_loaded || s.reader_kind != "epub" || !s.reader_prefs.continuous || s.highlight_mode { return }
+            if !std.f32.is_finite(dy) || dy == 0.0 { return }
+            let total = reader_scroll_total(s)
+            let vh: f32 = if std.f32.is_finite(view_h) && view_h > 60.0 { view_h } else if s.viewport_h > 0u64 { s.viewport_h.to_f32() } else { 520.0 }
+            let max_y: f32 = if total > vh { total - vh } else { 0.0 }
+            let next = s.reader_scroll_y + dy
+            if next < 0.0 { next = 0.0 }
+            if next > max_y { next = max_y }
+            if next == s.reader_scroll_y { return }
+            s.reader_scroll_y = next
+            if s.reader_pages.len() == 0u64 { return }
+            let page = reader_scroll_page_at(s, next + 4.0)
+            if page != s.reader_page && page < s.reader_pages.len() {
+                if !s.reader_evidence_disabled && dwell_ns(s) >= redspine_android_core.reader.PAGE_DWELL_NS {
+                    enqueue_evidence(mut s, s.reader_page)
+                }
+                s.reader_page = page
+                s.page_shown_ns = s.now_ns
+                if !s.reader_evidence_disabled {
+                    // Keep scroll-time updates local/outbox-only: network sync happens on leave/refresh.
+                    enqueue_position(mut s, page, "scroll".clone())
+                }
+            }
         }
         Msg.ReaderFailed(message) => {
             s.reader_loading = false
@@ -2939,6 +3138,12 @@ pub fn status_summary(s: AppState) -> str {
     out.push("reader_range_start=${reader_page_start(s)}\n")
     out.push("reader_range_end=${reader_page_end(s)}\n")
     out.push("reader_progression=${reader_progression_milli(s)}\n")
+    out.push("viewport_w=${s.viewport_w}\n")
+    out.push("viewport_h=${s.viewport_h}\n")
+    out.push("reader_layout_w=${s.reader_layout_w}\n")
+    out.push("reader_layout_h=${s.reader_layout_h}\n")
+    let scroll_y_milli = (s.reader_scroll_y * 1000.0).to_i64()
+    out.push("reader_scroll_y_milli=${scroll_y_milli}\n")
     out.push("reader_covered=${s.reader_covered_units}\n")
     out.push("reader_resumed=${if s.reader_resumed { "1" } else { "0" }}\n")
     let excerpt = ""
@@ -4629,47 +4834,109 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                     }
                     let page_index = if s.reader_page < s.reader_pages.len() { s.reader_page } else { 0u64 }
                     if s.reader_prefs.continuous && !s.highlight_mode {
-                        v.scroll("reader_scroll_cont", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 28.0 }, style: reader_page_st }, |mut v| {
-                            v.col("reader_continuous_body", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-                                v.on_click(Msg.ToggleReaderChrome)
-                                if s.reader_pages.len() == 0u64 {
+                        let cont_view_st = v.style(ui.Style { clip_children: true })
+                        let n_pages = s.reader_pages.len()
+                        let scroll_y = s.reader_scroll_y
+                        let view_est: f32 = if v.vp().h > 80.0 { v.vp().h - 34.0 } else { 520.0 }
+                        let first_pi = n_pages
+                        let first_top: f32 = 0.0
+                        if n_pages > 0u64 {
+                            let scan_top: f32 = 0.0
+                            let pi = 0u64
+                            while pi < n_pages {
+                                let ph = reader_page_visual_height(s, pi, rp_line_h, surface_w)
+                                if scroll_y < scan_top + ph {
+                                    first_pi = pi
+                                    first_top = scan_top
+                                    break
+                                }
+                                scan_top = scan_top + ph + 18.0
+                                pi = pi + 1u64
+                            }
+                        }
+                        let lead = if first_pi < n_pages { first_top - scroll_y } else { 0.0 }
+                        let tail_h: f32 = if first_pi >= n_pages {
+                            let rem = reader_scroll_total(s) - scroll_y
+                            if rem > 28.0 { rem } else { 28.0 }
+                        } else { 28.0 }
+                        v.col("reader_cont_shell", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                            v.col("reader_cont_viewport", ui.Box { w: .Fill, h: .Fill, style: cont_view_st }, |mut v| {
+                                if n_pages == 0u64 {
                                     v.text("no_lines", "(blank page)", r_note_st)
                                 }
-                                let first_page = page_index
-                                for pi in first_page..s.reader_pages.len() {
-                                    let plines = s.reader_pages[pi].lines
-                                    if plines.len() == 0u64 { continue }
-                                    if pi > first_page {
+                                if lead > 0.5 {
+                                    v.spacer("reader_cont_lead", .Fill, .Fixed { pt: lead })
+                                }
+                                let pi = first_pi
+                                let top_cur = first_top
+                                let window_end = scroll_y + view_est + 520.0
+                                while pi < n_pages && top_cur < window_end {
+                                    let page_model = s.reader_pages[pi]
+                                    let plines = page_model.lines
+                                    let pimgs = page_model.images
+                                    let n_lines = plines.len()
+                                    let n_imgs = pimgs.len()
+                                    let n_text = if n_lines >= n_imgs { n_lines - n_imgs } else { n_lines }
+                                    let ph = reader_page_visual_height(s, pi, rp_line_h, surface_w)
+                                    if pi > first_pi {
                                         v.spacer("page_gap_${pi}", .Fill, .Fixed { pt: 18.0 })
                                     }
-                                    let pimgs = s.reader_pages[pi].images
-                                    let first_img_ok = pimgs.len() > 0u64 && !ui.ImageId.is_none(reader_image_for(s, pimgs[0u64].src.clone()))
-                                    for li in 0..plines.len() {
-                                        let label = plines[li].clone()
-                                        if first_img_ok && std.text.starts_with(label.clone(), "[image: ") { continue }
-                                        let hl = line_highlighted_on_page(s, pi, li)
-                                        let line_style = if hl { reader_hl_st } else { reader_line_st }
-                                        v.text_box("cline_${pi}_${li}", label, .Fill, .Fixed { pt: rp_line_h }, line_style)
-                                    }
-                                    for ii in 0..pimgs.len() {
-                                        let pim = pimgs[ii]
-                                        let img = reader_image_for(s, pim.src.clone())
-                                        if ui.ImageId.is_none(img) { continue }
-                                        let dims = reader_image_slot_dims(s, pim.src.clone())
-                                        if dims.0 == 0u64 || dims.1 == 0u64 { continue }
-                                        let iw = dims.0.to_f32()
-                                        let ih = dims.1.to_f32()
-                                        let max_w = 270.0
-                                        let max_h = 400.0
-                                        let sw = max_w / iw
-                                        let sh = max_h / ih
-                                        let sc = if sw < sh { sw } else { sh }
-                                        v.col("page_img_wrap_${pi}_${ii}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }, |mut v| {
-                                            v.image("page_img_${pi}_${ii}", ui.Size { w: iw * sc, h: ih * sc }, img)
+                                    if n_lines > 0u64 || n_imgs > 0u64 {
+                                        v.col("reader_cont_page_${pi}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                                            for li in 0..n_lines {
+                                                let label = plines[li].clone()
+                                                let skip_line = false
+                                                if li >= n_text {
+                                                    let ii = li - n_text
+                                                    if ii < n_imgs {
+                                                        let src = pimgs[ii].src.clone()
+                                                        let img = reader_image_for(s, src.clone())
+                                                        let dims = reader_image_slot_dims(s, src.clone())
+                                                        if !ui.ImageId.is_none(img) && dims.0 > 0u64 && dims.1 > 0u64 {
+                                                            skip_line = true
+                                                        }
+                                                    }
+                                                }
+                                                if skip_line { continue }
+                                                let hl = line_highlighted_on_page(s, pi, li)
+                                                let line_style = if hl { reader_hl_st } else { reader_line_st }
+                                                v.text_box("cline_${pi}_${li}", label, .Fill, .Fixed { pt: rp_line_h }, line_style)
+                                            }
+                                            for ii in 0..n_imgs {
+                                                let pim = pimgs[ii]
+                                                let img = reader_image_for(s, pim.src.clone())
+                                                if ui.ImageId.is_none(img) { continue }
+                                                let dims = reader_image_slot_dims(s, pim.src.clone())
+                                                if dims.0 == 0u64 || dims.1 == 0u64 { continue }
+                                                let iw = dims.0.to_f32()
+                                                let ih = dims.1.to_f32()
+                                                let max_w = if surface_w > 60.0 { surface_w } else { 270.0 }
+                                                let max_h = 400.0
+                                                let sw = max_w / iw
+                                                let sh = max_h / ih
+                                                let sc = if sw < sh { sw } else { sh }
+                                                v.col("page_img_wrap_${pi}_${ii}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }, |mut v| {
+                                                    v.image("page_img_${pi}_${ii}", ui.Size { w: iw * sc, h: ih * sc }, img)
+                                                })
+                                            }
                                         })
                                     }
+                                    top_cur = top_cur + ph + 18.0
+                                    pi = pi + 1u64
                                 }
+                                v.spacer("reader_cont_tail", .Fill, .Fixed { pt: tail_h })
                             })
+                            v.on_input(|move e| match e.kind {
+                                .Wheel { dy, .. } => {
+                                    if std.f32.is_finite(dy) && dy != 0.0 {
+                                        .Send(Msg.ReaderScrollBy(dy, e.rect.h))
+                                    } else {
+                                        .Take
+                                    }
+                                }
+                                _ => .Pass,
+                            })
+                            v.on_click(Msg.ToggleReaderChrome)
                         })
                     } else {
                         let lines = s.reader_pages[page_index].lines
