@@ -116,6 +116,11 @@ pub enum Msg {
     ReaderImageLoaded(str, ui.ImageId, u64, u64)
     SyncPushed(PushResponse)
     SyncFailed(str)
+    CheckUpdate
+    UpdateChecked(UpdateManifest, bool)
+    UpdateCheckFailed(str)
+    OpenUpdateDownload
+    OpenManage
     Idle
 }
 
@@ -208,6 +213,15 @@ pub struct HealthInfo {
     pub status: str = ""
     pub service: str = ""
     pub version: str = ""
+}
+
+@derive(std.Json)
+pub struct UpdateManifest {
+    pub version_name: str = ""
+    pub version_code: u64 = 0u64
+    pub commit: str = ""
+    pub apk_url: str = ""
+    pub sha256: str = ""
 }
 
 @derive(std.Json)
@@ -406,6 +420,16 @@ pub struct AppState {
     pub overview_loading: bool = false
     pub overview_error: str = ""
     pub server_version: str = ""
+    pub update_checking: bool = false
+    pub update_checked: bool = false
+    pub update_available: bool = false
+    pub update_latest_name: str = ""
+    pub update_latest_code: u64 = 0u64
+    pub update_download_url: str = ""
+    pub update_error: str = ""
+    pub want_check_update: bool = false
+    pub want_open_update: bool = false
+    pub want_manage: bool = false
     pub reader_return_screen: Screen = Screen.Catalog
     pub filter_panel_open: bool = false
     pub filter_author: str = ""
@@ -749,6 +773,17 @@ pub fn parse_health_version(body: [u8]) -> Option<str> {
     let info: HealthInfo = try { std.json.decode<HealthInfo>(text)? } catch { _ => return .None }
     if info.version.len == 0u64 { return .None }
     .Some { value: info.version }
+}
+
+pub fn parse_update_manifest(body: [u8]) -> Option<UpdateManifest> {
+    let text = try { std.bytes.to_str(body)? } catch { _ => return .None }
+    let manifest: UpdateManifest = try { std.json.decode<UpdateManifest>(text)? } catch { _ => return .None }
+    if manifest.version_code == 0u64 || manifest.version_name.len == 0u64 || manifest.apk_url.len == 0u64 { return .None }
+    .Some { value: manifest }
+}
+
+pub fn update_is_available(manifest: UpdateManifest, current_code: u64) -> bool {
+    manifest.version_code > current_code && manifest.apk_url.len > 0u64
 }
 
 pub fn parse_sync_status(body: [u8]) -> Option<SyncStatus> {
@@ -1697,6 +1732,37 @@ fn reader_scroll_anchor(mut s: AppState) {
 
 pub fn update(mut s: AppState, move msg: Msg) {
     match move msg {
+        Msg.CheckUpdate => {
+            if s.update_checking { return }
+            s.update_checking = true
+            s.update_checked = false
+            s.update_available = false
+            s.update_error = ""
+            s.want_check_update = true
+        }
+        Msg.UpdateChecked(manifest, available) => {
+            s.update_checking = false
+            s.update_checked = true
+            s.update_available = available
+            s.update_latest_name = manifest.version_name.clone()
+            s.update_latest_code = manifest.version_code
+            s.update_download_url = manifest.apk_url.clone()
+            s.update_error = ""
+        }
+        Msg.UpdateCheckFailed(message) => {
+            s.update_checking = false
+            s.update_checked = false
+            s.update_available = false
+            s.update_error = move message
+        }
+        Msg.OpenUpdateDownload => {
+            if s.update_available && s.update_download_url.len > 0u64 {
+                s.want_open_update = true
+            }
+        }
+        Msg.OpenManage => {
+            s.want_manage = true
+        }
         Msg.Pair => {
             if s.loading { return }
             let url = std.text.trim(s.server_url.clone())
@@ -1763,6 +1829,16 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.want_overview = false
             s.want_forget = true
             s.server_version = ""
+            s.update_checking = false
+            s.update_checked = false
+            s.update_available = false
+            s.update_latest_name = ""
+            s.update_latest_code = 0u64
+            s.update_download_url = ""
+            s.update_error = ""
+            s.want_check_update = false
+            s.want_open_update = false
+            s.want_manage = false
             s.reader_return_screen = Screen.Catalog
             s.catalog_sort = 0u64
         }
@@ -3131,6 +3207,10 @@ pub fn status_summary(s: AppState) -> str {
     out.push("server_hlc=${one_line(s.server_hlc)}\n")
     out.push("device_id=${s.device_id}\n")
     out.push("server_version=${one_line(s.server_version)}\n")
+    out.push("update_checking=${if s.update_checking { "1" } else { "0" }}\n")
+    out.push("update_checked=${if s.update_checked { "1" } else { "0" }}\n")
+    out.push("update_available=${if s.update_available { "1" } else { "0" }}\n")
+    out.push("update_error=${one_line(s.update_error.clone())}\n")
     out.push("catalog_sort=${s.catalog_sort}\n")
     let csy = (s.catalog_scroll_y * 1000.0).to_i64()
     out.push("catalog_scroll_y_milli=${csy}\n")
@@ -4599,11 +4679,35 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                     v.col("settings_rule_1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: hairline_st }, |mut _v| {})
                     let refresh_label = if s.loading { "Refreshing…" } else { "Refresh server" }
                     v.button_box("settings_refresh", refresh_label, .Fill, .Fixed { pt: 38.0 }, secondary_btn_st, Msg.Refresh)
+                    v.button_box("settings_manage", "Manage library", .Fill, .Fixed { pt: 38.0 }, secondary_btn_st, Msg.OpenManage)
                     v.col("settings_rule_2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: hairline_st }, |mut _v| {})
                     v.row("settings_server_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                         v.spacer("settings_unpair_sp", .Fill, .Hug)
                         v.button_box("settings_unpair", "Unpair device", .Hug, .Fixed { pt: 32.0 }, danger_btn_st, Msg.Forget)
                     })
+                })
+                v.col("settings_update_panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 8.0 }, |mut v| {
+                    v.text("settings_update_heading", "App updates", section_st)
+                    let uhelp = wrap_text("Checks the public GitHub edge release for a newer Android build. Download opens the APK in your browser.", android_chars(vw - 60.0, 11.0))
+                    for ui in 0..uhelp.len() {
+                        v.text_box("settings_update_help_${ui}", uhelp[ui], .Fill, .Fixed { pt: 16.0 }, note_st)
+                    }
+                    if s.update_error.len > 0u64 {
+                        let uerr = wrap_text(one_line(s.update_error.clone()), android_chars(vw - 60.0, 12.0))
+                        for ui in 0..uerr.len() {
+                            v.text_box("settings_update_error_${ui}", uerr[ui], .Fill, .Fixed { pt: 17.0 }, err_txt_st)
+                        }
+                    }
+                    if s.update_available {
+                        let uavail = "Update available: ${s.update_latest_name} (build ${s.update_latest_code})"
+                        v.text_box("settings_update_available", one_line(uavail), .Fill, .Fixed { pt: 18.0 }, row_title_st)
+                        v.button_box("settings_update_download", "Open download", .Fill, .Fixed { pt: 38.0 }, primary_btn_st, Msg.OpenUpdateDownload)
+                    } else if s.update_checked && !s.update_checking && s.update_error.len == 0u64 {
+                        let uok = "You are up to date (${APP_VERSION})"
+                        v.text_box("settings_update_status", uok, .Fill, .Fixed { pt: 17.0 }, note_st)
+                    }
+                    let check_label = if s.update_checking { "Checking…" } else { "Check for updates" }
+                    v.button_box("settings_update_check", check_label, .Fill, .Fixed { pt: 38.0 }, secondary_btn_st, Msg.CheckUpdate)
                 })
                 v.col("settings_reading_panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 8.0 }, |mut v| {
                     v.text("settings_reading_heading", "Reading", section_st)

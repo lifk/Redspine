@@ -1249,8 +1249,16 @@ static uint32_t vk_pack_scene(BloodAndroidRenderer *r, BloodVkFrame *f, VkDraws 
     const ImageInst *sorted = scratch;
     for (uint32_t i = 0; i < base + ov; i++) {
         const ImageInst *m = &sorted[i];
-        if (!r->images || !m->image || m->image > ANDROID_IMAGE_SLOTS) continue;
-        uint32_t ix = m->image - 1;
+        if (!r->images || !m->image) continue;
+        uint32_t image_id = m->image;
+        if (image_id & 0x80000000u) {
+            uint32_t slot_no = image_id & 0x7fffffffu;
+            if (slot_no == 0u || slot_no > 64u) continue;
+            image_id = 960u + slot_no; // reserved external texture slots 961..1024
+        } else if (image_id > ANDROID_IMAGE_SLOTS) {
+            continue;
+        }
+        uint32_t ix = image_id - 1u;
         AndroidImage image = r->images->slots[ix];
         if (!image.rgba) continue;
         VkQuadGpu *g = &dst[n++];

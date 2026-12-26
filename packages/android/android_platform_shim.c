@@ -35,6 +35,25 @@
 
 static pthread_mutex_t g_vm_mu = PTHREAD_MUTEX_INITIALIZER;
 static JavaVM *g_vm = NULL;
+static pthread_mutex_t g_activity_mu = PTHREAD_MUTEX_INITIALIZER;
+static jobject g_activity = NULL;
+
+void redspine_android_platform_set_activity(JNIEnv *env, jobject activity) {
+    if (env == NULL || activity == NULL) return;
+    pthread_mutex_lock(&g_activity_mu);
+    jobject old = g_activity;
+    g_activity = (*env)->NewGlobalRef(env, activity);
+    pthread_mutex_unlock(&g_activity_mu);
+    if (old != NULL) (*env)->DeleteGlobalRef(env, old);
+}
+
+static jobject rp_get_activity(JNIEnv *env) {
+    pthread_mutex_lock(&g_activity_mu);
+    jobject ref = g_activity;
+    jobject local = ref != NULL ? (*env)->NewLocalRef(env, ref) : NULL;
+    pthread_mutex_unlock(&g_activity_mu);
+    return local;
+}
 
 void redspine_android_platform_set_vm(JavaVM *vm) {
     pthread_mutex_lock(&g_vm_mu);
@@ -420,7 +439,7 @@ static void *rp_https_request_do(
     int32_t tmo = timeout_ms == 0u ? 10000 : (int32_t)(timeout_ms > 300000u ? 300000u : timeout_ms);
     (*env)->CallVoidMethod(env, conn, set_cto, (jint)tmo);
     (*env)->CallVoidMethod(env, conn, set_rto, (jint)tmo);
-    (*env)->CallVoidMethod(env, conn, set_redirects, JNI_FALSE);
+    (*env)->CallVoidMethod(env, conn, set_redirects, JNI_TRUE);
     if (rp_exc_text(env, errbuf, sizeof(errbuf), "HTTPS setup failed")) {
         snprintf(res->error, sizeof(res->error), "%s", errbuf);
         goto done;
@@ -463,6 +482,8 @@ static void *rp_https_request_do(
 
     jstring accept = (*env)->NewStringUTF(env, "application/json");
     (*env)->CallVoidMethod(env, conn, set_prop, (*env)->NewStringUTF(env, "Accept"), accept);
+    (*env)->CallVoidMethod(env, conn, set_prop, (*env)->NewStringUTF(env, "User-Agent"),
+        (*env)->NewStringUTF(env, "Redspine-Android"));
     if (body_len > 0u) {
         (*env)->CallVoidMethod(env, conn, set_prop, (*env)->NewStringUTF(env, "Content-Type"),
             (*env)->NewStringUTF(env, "application/json"));
@@ -988,4 +1009,127 @@ done:
     (void)(*env)->PopLocalFrame(env, NULL);
     rp_detach_env(attached);
     return packed;
+}
+
+
+/* ------------------------------------------------------------------------- */
+/* Platform app version and URL intent bridge                                */
+/* ------------------------------------------------------------------------- */
+
+static jobject rp_activity_for(JNIEnv *env) {
+    jobject activity = rp_get_activity(env);
+    if (activity == NULL) {
+        __android_log_print(ANDROID_LOG_WARN, RP_LOG_TAG, "Android activity context unavailable");
+    }
+    return activity;
+}
+
+uint64_t redspine_android_platform_version_code(void) {
+    uint64_t result = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 64) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    jclass context_cls = rp_class(env, "android/content/Context");
+    jclass pm_cls = rp_class(env, "android/content/pm/PackageManager");
+    jclass pi_cls = rp_class(env, "android/content/pm/PackageInfo");
+    jmethodID get_pm = rp_mid(env, context_cls, "getPackageManager", "()Landroid/content/pm/PackageManager;");
+    jmethodID get_pkg = rp_mid(env, context_cls, "getPackageName", "()Ljava/lang/String;");
+    jmethodID get_info = rp_mid(env, pm_cls, "getPackageInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;");
+    jmethodID get_long_code = rp_mid(env, pi_cls, "getLongVersionCode", "()J");
+    if (activity != NULL && get_pm != NULL && get_pkg != NULL && get_info != NULL && get_long_code != NULL) {
+        jobject pm = (*env)->CallObjectMethod(env, activity, get_pm);
+        if (!rp_exc_text(env, NULL, 0u, NULL) && pm != NULL) {
+            jstring pkg = (jstring)(*env)->CallObjectMethod(env, activity, get_pkg);
+            if (!rp_exc_text(env, NULL, 0u, NULL) && pkg != NULL) {
+                jobject info = (*env)->CallObjectMethod(env, pm, get_info, pkg, (jint)0);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && info != NULL) {
+                    jlong code = (*env)->CallLongMethod(env, info, get_long_code);
+                    if (!rp_exc_text(env, NULL, 0u, NULL) && code > 0) result = (uint64_t)code;
+                }
+            }
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return result;
+}
+
+uint64_t redspine_android_platform_version_name(uint8_t *out, size_t out_cap) {
+    uint64_t need = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 64) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    jclass context_cls = rp_class(env, "android/content/Context");
+    jclass pm_cls = rp_class(env, "android/content/pm/PackageManager");
+    jclass pi_cls = rp_class(env, "android/content/pm/PackageInfo");
+    jmethodID get_pm = rp_mid(env, context_cls, "getPackageManager", "()Landroid/content/pm/PackageManager;");
+    jmethodID get_pkg = rp_mid(env, context_cls, "getPackageName", "()Ljava/lang/String;");
+    jmethodID get_info = rp_mid(env, pm_cls, "getPackageInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;");
+    jfieldID version_name = (*env)->GetFieldID(env, pi_cls, "versionName", "Ljava/lang/String;");
+    if (activity != NULL && get_pm != NULL && get_pkg != NULL && get_info != NULL && version_name != NULL) {
+        jobject pm = (*env)->CallObjectMethod(env, activity, get_pm);
+        if (!rp_exc_text(env, NULL, 0u, NULL) && pm != NULL) {
+            jstring pkg = (jstring)(*env)->CallObjectMethod(env, activity, get_pkg);
+            if (!rp_exc_text(env, NULL, 0u, NULL) && pkg != NULL) {
+                jobject info = (*env)->CallObjectMethod(env, pm, get_info, pkg, (jint)0);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && info != NULL) {
+                    jstring name = (jstring)(*env)->GetObjectField(env, info, version_name);
+                    if (!rp_exc_text(env, NULL, 0u, NULL) && name != NULL) {
+                        const char *utf = (*env)->GetStringUTFChars(env, name, NULL);
+                        if (utf != NULL) {
+                            size_t n = strlen(utf);
+                            need = (uint64_t)n;
+                            if (out != NULL && out_cap > 0u) {
+                                size_t copy = n < out_cap ? n : out_cap;
+                                memcpy(out, utf, copy);
+                            }
+                            (*env)->ReleaseStringUTFChars(env, name, utf);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return need;
+}
+
+uint64_t redspine_android_platform_open_url(const uint8_t *url_ptr, size_t url_len) {
+    if (url_ptr == NULL || url_len == 0u) return 0u;
+    uint64_t ok = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 64) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    jstring jurl = rp_new_jstring(env, url_ptr, url_len);
+    jclass uri_cls = rp_class(env, "android/net/Uri");
+    jmethodID uri_parse = rp_smid(env, uri_cls, "parse", "(Ljava/lang/String;)Landroid/net/Uri;");
+    jclass intent_cls = rp_class(env, "android/content/Intent");
+    jmethodID intent_ctor = rp_mid(env, intent_cls, "<init>", "(Ljava/lang/String;Landroid/net/Uri;)V");
+    jmethodID add_flags = rp_mid(env, intent_cls, "addFlags", "(I)Landroid/content/Intent;");
+    jclass context_cls = rp_class(env, "android/content/Context");
+    jmethodID start_activity = rp_mid(env, context_cls, "startActivity", "(Landroid/content/Intent;)V");
+    if (activity != NULL && jurl != NULL && uri_parse != NULL && intent_ctor != NULL &&
+        add_flags != NULL && start_activity != NULL) {
+        jobject uri = (*env)->CallStaticObjectMethod(env, uri_cls, uri_parse, jurl);
+        if (!rp_exc_text(env, NULL, 0u, NULL) && uri != NULL) {
+            jstring action = (*env)->NewStringUTF(env, "android.intent.action.VIEW");
+            jobject intent = (*env)->NewObject(env, intent_cls, intent_ctor, action, uri);
+            if (!rp_exc_text(env, NULL, 0u, NULL) && intent != NULL) {
+                (void)(*env)->CallObjectMethod(env, intent, add_flags, (jint)0x10000000);
+                (void)rp_exc_text(env, NULL, 0u, NULL);
+                (void)(*env)->CallVoidMethod(env, activity, start_activity, intent);
+                if (!rp_exc_text(env, NULL, 0u, NULL)) ok = 1u;
+            }
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ok;
 }

@@ -1386,3 +1386,45 @@ test "personal libraries, collections, classification facets and persisted score
     }
 }
 
+test "device bearer can create works, pairing codes and revoke itself" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+        let _ = prepare_database()?
+        provide { std.sys.Poll.Live, std.sys.Net.Live, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            let code_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/devices/pairing-codes").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(PairingCodeRequest { ttl_seconds: Option.Some(300u64) }))
+            assert code_res.status == 200u16
+            let code_body: PairingCodeResponse = code_res.json<PairingCodeResponse>()?
+            let paired: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/pair").json(PairRequest {
+                code: code_body.code.clone(),
+                device: DeviceInput { name: "Device Bearer".clone(), platform: "android".clone(), app_version: "0.2.0".clone() },
+            }))
+            assert paired.status == 200u16
+            let pair_body: PairResponse = paired.json<PairResponse>()?
+            let token: str = pair_body.token.clone()
+            let device_id: str = pair_body.device_id.clone()
+
+            let bearer_code: http.TestRes = srv.call(http.TestReq.post("/api/v1/devices/pairing-codes").bearer(token.clone()).json(PairingCodeRequest { ttl_seconds: Option.Some(300u64) }))
+            assert bearer_code.status == 200u16
+            let bearer_created: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").bearer(token.clone()).json(work_body("Device Book".clone(), ["Device Author".clone()])))
+            assert bearer_created.status == 201u16
+            let work: WorkView = bearer_created.json<WorkView>()?
+            assert work.title == "Device Book"
+            let bearer_devices: http.TestRes = srv.call(http.TestReq.get("/api/v1/devices").bearer(token.clone()))
+            assert bearer_devices.status == 200u16
+            let dev_list: DeviceList = bearer_devices.json<DeviceList>()?
+            assert dev_list.items.len() == 1u64 && dev_list.items[0].id == device_id
+            let revoked: http.TestRes = srv.call(http.TestReq.delete("/api/v1/devices/${device_id}").bearer(token.clone()))
+            assert revoked.status == 204u16
+            let after: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").bearer(token.clone()))
+            assert after.status == 401u16
+        }
+    }
+}
+

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -117,6 +118,14 @@ def write_config(url, code):
     subprocess.run([str(ADB), "shell", f"run-as {PKG} sh -c 'cat > {CONF}'"], input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True)
 
 
+def pairing_code_count():
+    con = sqlite3.connect(str(RUN_DIR / "redspine.db"), timeout=5)
+    try:
+        return con.execute("select count(*) from pairing_code").fetchone()[0]
+    finally:
+        con.close()
+
+
 def upload(api, path, authors):
     data = Path(path).read_bytes()
     sha = hashlib.sha256(data).hexdigest()
@@ -149,9 +158,7 @@ def upload(api, path, authors):
 
 def main():
     EVIDENCE.mkdir(parents=True, exist_ok=True)
-    if SHOTS.exists():
-        shutil.rmtree(SHOTS)
-    SHOTS.mkdir(parents=True)
+    SHOTS.mkdir(parents=True, exist_ok=True)
     (EVIDENCE / "ux-runtime-test.txt").write_text("")
     log("Redspine Reader Android UX runtime verification")
     check("APK exists", APK.exists(), str(APK.relative_to(ROOT)))
@@ -168,7 +175,10 @@ def main():
         check("server setup creates owner", s == 201, f"status={s}")
         api.login("owner", "correct-horse-battery")
         upload(api, ROOT / "core" / "fixtures" / "pdf_outline_2page.pdf", ["PDF Fixture Author"])
-        upload(api, ROOT.parent.parent / "spikes" / "s1-s2-reader" / "fixtures" / "mini.epub", ["Ursula K. Le Guin"])
+        epub_work = upload(api, ROOT.parent.parent / "spikes" / "s1-s2-reader" / "fixtures" / "mini.epub", ["Ursula K. Le Guin"])
+        cover_png = (ROOT.parent.parent / "assets" / "redspine-logo-256.png").read_bytes()
+        cover_status, _, _ = api.req("POST", f"/api/v1/works/{epub_work['work_id']}/cover/upload", raw=cover_png, extra_headers={"Content-Type": "image/png"})
+        check("server uploads an EPUB cover for shared manager checks", cover_status == 200, f"status={cover_status}")
 
         adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}")
         adb("install", "-r", str(APK), timeout=180)
@@ -283,6 +293,31 @@ def main():
         st, _ = wait_status(lambda x: x.get("screen") == "settings", "settings tab")
         check("settings shows server version 0.2.0 and app version", st["server_version"] == "0.2.0")
         screenshot("15-settings.png")
+
+        # App update check (against the published edge update manifest).
+        tap(540, 1488, 0.4)
+        st, _ = wait_status(lambda x: x.get("update_checking") == "0" and (x.get("update_checked") == "1" or len(x.get("update_error", "")) > 0), "update check finished", timeout=25.0)
+        screenshot("22-settings-update-check.png")
+        check("Check for updates completes and reports status", st.get("update_checking") == "0" and st.get("update_available") in ("0", "1"), str({k: st.get(k) for k in ("update_checking", "update_checked", "update_available", "update_error")}))
+
+        # Shared client manager opens over native Settings, handles device-bearer actions, and returns via Back.
+        tap(540, 950, 2.5)
+        screenshot("23-manage-home.png")
+        check("Manage library keeps the app alive", bool(adb_shell("pidof", PKG, check_rc=False).strip()))
+        tap(800, 2300, 1.5)
+        screenshot("24-manage-library.png")
+        tap(960, 82, 1.0)
+        screenshot("25-manage-admin.png")
+        tap(804, 2288, 1.2)
+        screenshot("26-manage-devices.png")
+        before_codes = pairing_code_count()
+        tap(295, 618, 1.5)
+        after_codes = pairing_code_count()
+        screenshot("27-manage-pairing-code.png")
+        check("shared manager creates pairing code with device bearer", after_codes == before_codes + 1, f"{before_codes}->{after_codes}")
+        adb_shell("input", "keyevent", "4")
+        st, _ = wait_status(lambda x: x.get("screen") == "settings", "hardware back from shared manager")
+        check("hardware back from shared manager returns to Settings", st["screen"] == "settings")
 
         # Hardware Back on Settings returns to Library instead of leaving the app.
         adb_shell("input", "keyevent", "4")

@@ -46,6 +46,25 @@ static inline uint32_t android_image_put(AndroidImages *images, uint64_t id,
     return (uint32_t)id;
 }
 
+// Store/replace pixels at an explicit slot id, including an initially empty slot.
+// Used for external texture slots reserved at the high end of the image table.
+static inline uint32_t android_image_put_slot(AndroidImages *images, uint64_t id,
+    const uint8_t *rgba, uint64_t len, uint64_t w, uint64_t h) {
+    if (!images || !rgba || !w || !h || w > 16384 || h > 16384 || len != w * h * 4 ||
+        id == 0 || id > ANDROID_IMAGE_SLOTS) return 0;
+    AndroidImage *slot = &images->slots[id - 1];
+    uint32_t other = images->bytes - android_image_bytes(*slot);
+    if (len > ANDROID_IMAGE_BYTES - other) return 0;
+    uint8_t *copy = malloc((size_t)len);
+    if (!copy) return 0;
+    memcpy(copy, rgba, (size_t)len);
+    free(slot->rgba);
+    *slot = (AndroidImage){ copy, (uint32_t)w, (uint32_t)h };
+    images->bytes = other + (uint32_t)len;
+    images->generation++;
+    return (uint32_t)id;
+}
+
 static inline uint64_t android_image_release(AndroidImages *images, uint64_t id) {
     if (!id || id > ANDROID_IMAGE_SLOTS) return 0;
     AndroidImage *slot = &images->slots[id - 1];

@@ -6,6 +6,13 @@ namespace redspine_android
 struct AppHost {
     surface: ui.android.Surface<redspine_android_core.Msg>
     state: redspine_android_core.AppState
+    client: redspine_client.model.Model
+    client_surface: ui.android.Surface<redspine_client.ui.Msg>
+    client_started: bool
+    client_open: bool
+    client_view_w: f32
+    client_view_h: f32
+    client_cover_tried: Vec<str>
     pdf_doc: Option<std.ffi.MutPtr<u8>>
     pdf_doc_path: str
     pdf_image: ui.ImageId
@@ -54,6 +61,13 @@ pub shareable extern service AndroidHttps {
 /// Android BitmapFactory image decoding into RGBA pixels (covers).
 pub shareable extern service AndroidImageDecode {
     priv fn decode(data: [u8], mut out: [u8], max_dim: u32) -> u64 = "redspine_android_decode_image";
+}
+
+/// Android platform intents / installed package metadata (version check + update download).
+pub shareable extern service AndroidPlatform {
+    priv fn version_code() -> u64 = "redspine_android_platform_version_code";
+    priv fn version_name(mut out: [u8]) -> u64 = "redspine_android_platform_version_name";
+    priv fn open_url(url: [u8]) -> u64 = "redspine_android_platform_open_url";
 }
 
 /// Android Keystore AES-256-GCM token encryption (key alias redspine_token_v1).
@@ -1051,9 +1065,31 @@ priv fn relayout_reader(mut h: AppHost) -> bool needs { std.sys.Fs } {
     true
 }
 
-priv fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore } {
+priv fn do_check_update(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps, AndroidPlatform } {
+    let reply = https_request("GET", "https://github.com/lifk/Redspine/releases/download/edge/update.json", "", "", "", "")
+    if !reply.connected {
+        redspine_android_core.update(mut s, redspine_android_core.Msg.UpdateCheckFailed("Update check failed: ${reply.error}"))
+        return
+    }
+    if reply.status != 200u16 {
+        redspine_android_core.update(mut s, redspine_android_core.Msg.UpdateCheckFailed("Update check failed: server returned HTTP ${reply.status}"))
+        return
+    }
+    match redspine_android_core.parse_update_manifest(reply.body.view_of()) {
+        .Some(manifest) => {
+            let current = AndroidPlatform.version_code()
+            let available = redspine_android_core.update_is_available(manifest.clone(), current)
+            redspine_android_core.update(mut s, redspine_android_core.Msg.UpdateChecked(manifest, available))
+        }
+        .None => {
+            redspine_android_core.update(mut s, redspine_android_core.Msg.UpdateCheckFailed("Update check failed: invalid update manifest".clone()))
+        }
+    }
+}
+
+priv fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform } {
     let guard: u64 = 0u64
-    while (s.want_pair || s.want_refresh || s.want_status || s.want_overview || s.want_forget || s.want_open_book || s.want_reader_refresh || s.want_sync) && guard < 16u64 {
+    while (s.want_pair || s.want_refresh || s.want_status || s.want_overview || s.want_forget || s.want_open_book || s.want_reader_refresh || s.want_sync || s.want_check_update) && guard < 16u64 {
         guard += 1u64
         if s.want_forget {
             s.want_forget = false
@@ -1063,6 +1099,11 @@ priv fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.N
             continue
         }
         let had_token_before = s.token.len > 0u64
+        if s.want_check_update {
+            s.want_check_update = false
+            do_check_update(mut s)
+            continue
+        }
         if s.want_pair {
             s.want_pair = false
             do_pair(mut s)
@@ -1108,11 +1149,228 @@ priv fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.N
 // ABI exports
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Shared client screens (redspine_client) host adapter
+// ---------------------------------------------------------------------------
+
+priv fn parse_slot_u32(raw: str) -> u32 {
+    if raw.len == 0u64 { return 0u32 }
+    let n = 0u64
+    for i in 0..raw.len {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return 0u32 }
+        n = n * 10u64 + (b - '0').to_u64()
+        if n > 4294967295u64 { return 0u32 }
+    }
+    n.to_u32()
+}
+
+priv fn str_list_contains(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+priv fn upload_client_external(handle: u64, slot_raw: u32, rgba: [u8], w: u64, h: u64) -> bool needs { ui.WindowHost } {
+    match ui.ExternalSlot.new(slot_raw) {
+        .Some(slot) => {
+            let win = ui.Window.adopt(handle, ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+            let ok = if ui.Window.is_open(win) {
+                ui.Window.upload_external(mut win, slot, rgba, w, h, ui.PixelOrder.Rgba8)
+            } else { false }
+            let _ = ui.Window.detach(move win)
+            ok
+        }
+        .None => false
+    }
+}
+
+// Returns true when more cover slots remain than this call's budget fetched.
+priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> bool needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode } {
+    if !h.client_started { return false }
+    let payload = redspine_client.ui.covers_payload(h.client)
+    let budget = budget_in
+    let mut_pending = false
+    let i = 0u64
+    while i < payload.len {
+        let end = i
+        while end < payload.len && payload.byte(end) != ';' { end = end + 1u64 }
+        if end > i {
+            let entry = payload[i..end]
+            let k = 0u64
+            while k < entry.len && entry.byte(k) != '|' { k = k + 1u64 }
+            if k > 0u64 && k + 1u64 < entry.len {
+                let slot = parse_slot_u32(entry[0..k])
+                let url = entry[k + 1u64..entry.len].trim().clone()
+                if slot > 0u32 && slot <= 64u32 && url.len > 0u64 && !std.text.ends_with(url.clone(), ".svg") {
+                    let key = "${slot}|${url}"
+                    if !str_list_contains(h.client_cover_tried.clone(), key.clone()) {
+                        if budget == 0u64 {
+                            mut_pending = true
+                            break
+                        }
+                        h.client_cover_tried.push(key)
+                        budget = budget - 1u64
+                        let reply = http_request("GET", h.state.server_url.clone(), url, h.state.token.clone(), "", h.state.ca_file.clone())
+                        if reply.connected && reply.status == 200u16 && reply.body.len() > 0u64 {
+                            let max_dim: u32 = 256u32
+                            let max_bytes: u64 = 256u64 * 256u64 * 4u64
+                            let rgba = std.bytes.Bytes.zeroed(max_bytes)
+                            let packed = AndroidImageDecode.decode(reply.body.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim)
+                            if packed != 0u64 {
+                                let w: u64 = (packed >> 32u64) & 0xFFFFFFFFu64
+                                let hh: u64 = packed & 0xFFFFFFFFu64
+                                if w > 0u64 && hh > 0u64 && w * hh * 4u64 <= max_bytes {
+                                    let _ = upload_client_external(handle, slot, rgba.view_of()[0..w * hh * 4u64], w, hh)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = if end < payload.len { end + 1u64 } else { payload.len }
+    }
+    mut_pending
+}
+
+priv fn service_client_requests(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    if !h.client_started && h.state.paired && h.state.token.len > 0u64 {
+        h.client_started = true
+        let uname: str = if h.state.device_name.trim().len() > 0u64 { h.state.device_name.trim().clone() } else { "Android Reader".clone() }
+        redspine_client.model.Model.begin_device_session(mut h.client, uname)
+    }
+    if !h.client_started { return false }
+    let changed = false
+    let guard = 0u64
+    while guard < 16u64 {
+        guard = guard + 1u64
+        let req_opt = h.client.outbox.take()
+        let req = match req_opt {
+            .Some(r) => r
+            .None => break
+        }
+        let method = req.method.clone()
+        let path = req.path.clone()
+        let body_text: str = ""
+        let status: u16 = 0u16
+        if method == "UPLOAD" {
+            status = 422u16
+            body_text = "{\"code\":\"unsupported\",\"detail\":\"File upload is not available in the Android management screen yet\"}".clone()
+        } else if method == "COVER_UPLOAD" {
+            status = 422u16
+            body_text = "{\"code\":\"unsupported\",\"detail\":\"Cover upload is not available in the Android management screen yet\"}".clone()
+        } else if method == "DOWNLOAD" {
+            status = 422u16
+            body_text = "{\"code\":\"unsupported\",\"detail\":\"Asset download is not available in the Android management screen yet\"}".clone()
+        } else if path == "/api/v1/auth/web-logout" {
+            status = 204u16
+            body_text = "".clone()
+        } else {
+            let reply = http_request(method.clone(), h.state.server_url.clone(), path.clone(), h.state.token.clone(), req.body.clone(), h.state.ca_file.clone())
+            if reply.connected {
+                status = reply.status
+                body_text = try { std.bytes.to_str(reply.body.view_of())? } catch { _ => "".clone() }
+            }
+        }
+        h.client.on_response(status.to_u32(), body_text)
+        changed = true
+        if h.client.screen == redspine_client.model.Screen.Login || h.client.screen == redspine_client.model.Screen.Setup {
+            h.client_open = false
+            break
+        }
+    }
+    changed
+}
+
+priv fn sync_client_viewport(mut h: AppHost, handle: u64) needs { ui.WindowHost } {
+    let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+    if ui.WindowHost.window_display(handle, mut slot) != 1u64 { return }
+    let fr = slot[0u64].frame_rect()
+    let wf = ui.Rect.right(fr)
+    let hf = ui.Rect.bottom(fr)
+    if !std.f32.is_finite(wf) || !std.f32.is_finite(hf) || wf <= 0.0 || hf <= 0.0 { return }
+    if wf == h.client_view_w && hf == h.client_view_h { return }
+    h.client_view_w = wf
+    h.client_view_h = hf
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: (wf * 16.0).to_i32(), b: (hf * 16.0).to_i32(), t_ns: 0u64 }
+    ui.android.route(mut h.client_surface.inner.window, mut h.client, ev)
+}
+
+priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: bool) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode } {
+    sync_client_viewport(mut h, handle)
+    let changed = service_client_requests(mut h)
+    if !h.client_open {
+        h.surface.inner.window.invalidate()
+        h.surface.frame(h.state, handle)
+        let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
+        let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
+        return h.surface.requests(editor_bytes, false) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
+    }
+    if changed { h.client_surface.inner.window.invalidate() }
+    let extra: u32 = if allow_covers && sync_client_covers(mut h, handle, 2u64) { ui.android.REQ_WANTS_FRAME } else { 0u32 }
+    h.client_surface.frame(h.client, handle)
+    let active = h.client_surface.inner.window.slab.shown.ime_cursor.active != 0u32
+    let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
+    h.client_surface.requests(editor_bytes, false) | extra
+}
+
+priv fn open_client_screen(mut h: AppHost, handle: u64) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode } {
+    h.client_open = true
+    if !h.client_started && h.state.paired && h.state.token.len > 0u64 {
+        h.client_started = true
+        let uname: str = if h.state.device_name.trim().len() > 0u64 { h.state.device_name.trim().clone() } else { "Android Reader".clone() }
+        redspine_client.model.Model.begin_device_session(mut h.client, uname)
+    }
+    client_frame_and_requests(mut h, handle, true)
+}
+
+priv fn handle_client_event(mut h: AppHost, handle: u64, ev: ui.engine.HostEvent, kind: u32, a: i32) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode } {
+    if kind == ui.engine.EV_KEY && a == 27i32 {
+        h.client_open = false
+        h.surface.inner.window.invalidate()
+        h.surface.frame(h.state, handle)
+        let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
+        let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
+        return h.surface.requests(editor_bytes, false) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
+    }
+    ui.android.route(mut h.client_surface.inner.window, mut h.client, ev)
+    if h.client.screen == redspine_client.model.Screen.Login || h.client.screen == redspine_client.model.Screen.Setup {
+        h.client_open = false
+        h.surface.inner.window.invalidate()
+        h.surface.frame(h.state, handle)
+        let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
+        let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
+        return h.surface.requests(editor_bytes, false) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
+    }
+    let allow_covers = kind != ui.engine.EV_MOVE && kind != ui.engine.EV_SCROLL && kind != ui.engine.EV_DOWN
+    client_frame_and_requests(mut h, handle, allow_covers)
+}
+
 @export("blood_android_open")
 pub fn android_open(snapshot: [u8]) -> u64 {
     let state = if snapshot.len > 0u64 { redspine_android_core.decode_snapshot(snapshot) } else { redspine_android_core.AppState {} }
     let surface = ui.android.Surface.new<redspine_android_core.Msg>(256u64, ui.tokens.Theme.Dark)
-    let host = AppHost { surface, state, pdf_doc: Option.None, pdf_doc_path: "".clone(), pdf_image: ui.ImageId.none(), cover_tried: Vec.new<str>(), covers_busy: false, images_busy: false, last_scroll_ns: 0u64 }
+    let client_surface = ui.android.Surface.new<redspine_client.ui.Msg>(1024u64, ui.tokens.Theme.Dark)
+    let host = AppHost {
+        surface,
+        state,
+        client: redspine_client.model.Model {},
+        client_surface,
+        client_started: false,
+        client_open: false,
+        client_view_w: 0.0,
+        client_view_h: 0.0,
+        client_cover_tried: Vec.new<str>(),
+        pdf_doc: Option.None,
+        pdf_doc_path: "".clone(),
+        pdf_image: ui.ImageId.none(),
+        cover_tried: Vec.new<str>(),
+        covers_busy: false,
+        images_busy: false,
+        last_scroll_ns: 0u64,
+    }
     match std.hot.try_box_new<AppHost>(move host) {
         .Ok(handle) => handle
         .Err(unboxed) => {
@@ -1153,11 +1411,14 @@ pub fn android_event(
 ) -> u32 {
     let scalar = if kind == ui.engine.EV_TEXT && b <= 0 && text.len > 0u64 { first_scalar(text) } else { b }
     let ev = ui.engine.HostEvent { kind, mods, a, b: scalar, t_ns: now_ns }
-    provide { ui.WindowHost, Pdfium, AndroidHttps, AndroidKeystore, AndroidImageDecode, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } {
+    provide { ui.WindowHost, Pdfium, AndroidHttps, AndroidKeystore, AndroidImageDecode, AndroidPlatform, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } {
         match std.hot.try_with_box_mut<AppHost, u32>(
             handle,
             |mut h: AppHost| -> u32 {
                 if reduce_motion { h.surface.inner.window.prefer(.Reduced) }
+                if h.client_open {
+                    handle_client_event(mut h, handle, ev, kind, a)
+                } else {
                 h.state.now_ns = now_ns
                 let is_scroll_input = kind == ui.engine.EV_MOVE || kind == ui.engine.EV_SCROLL
                 let is_tick = kind == ui.engine.EV_TICK
@@ -1206,7 +1467,7 @@ pub fn android_event(
                     h.surface.frame(h.state, handle)
                 } else {
                     let pending = h.state.want_pair || h.state.want_refresh || h.state.want_status || h.state.want_overview ||
-                        h.state.want_forget || h.state.want_open_book || h.state.want_reader_refresh || h.state.want_sync
+                        h.state.want_forget || h.state.want_open_book || h.state.want_reader_refresh || h.state.want_sync || h.state.want_check_update
                     if pending {
                         h.surface.frame(h.state, handle)
                         process_pending(mut h.state)
@@ -1243,7 +1504,23 @@ pub fn android_event(
                 }
                 let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
                 let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
-                h.surface.requests(editor_bytes, false)
+                let out_bits = h.surface.requests(editor_bytes, false)
+                if h.state.want_open_update {
+                    h.state.want_open_update = false
+                    if h.state.update_download_url.len > 0u64 {
+                        let url_b: [u8] = h.state.update_download_url.clone()
+                        if AndroidPlatform.open_url(url_b) == 0u64 {
+                            h.state.update_error = "Could not open the download in a browser".clone()
+                        }
+                    }
+                }
+                if h.state.want_manage {
+                    h.state.want_manage = false
+                    open_client_screen(mut h, handle)
+                } else {
+                    out_bits
+                }
+                }
             },
         ) {
             .Some(req) => req

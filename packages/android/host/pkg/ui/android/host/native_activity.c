@@ -1267,6 +1267,53 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_image_release(uint64_t host, uint64_t id)
     return result;
 }
 
+// External texture slots (ui.ExternalSlot 1..64) are mapped onto reserved image-table
+// slots 961..1024 so the existing Vulkan image upload path renders Web-compatible covers.
+#define BLOOD_ANDROID_EXTERNAL_IMAGE_BASE 960u
+#define BLOOD_ANDROID_EXTERNAL_IMAGE_SLOTS 64u
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_upload_external_pixels(
+    uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t len,
+    uint64_t w, uint64_t h, uint64_t row_bytes, uint64_t order) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) return 0u;
+    uint64_t ok = 0u;
+    if (slot >= 1u && slot <= BLOOD_ANDROID_EXTERNAL_IMAGE_SLOTS && pixels != NULL &&
+        w > 0u && h > 0u && w <= 16384u && h <= 16384u && row_bytes == w * 4u &&
+        len == row_bytes * h && (order == 0u || order == 1u)) {
+        uint32_t id = BLOOD_ANDROID_EXTERNAL_IMAGE_BASE + (uint32_t)slot;
+        if (order == 0u) {
+            ok = android_image_put_slot(&s->images, id, pixels, len, w, h) ? 1u : 0u;
+        } else {
+            uint8_t *swapped = malloc((size_t)len);
+            if (swapped != NULL) {
+                for (uint64_t i = 0u; i < len; i += 4u) {
+                    swapped[i] = pixels[i + 2u];
+                    swapped[i + 1u] = pixels[i + 1u];
+                    swapped[i + 2u] = pixels[i];
+                    swapped[i + 3u] = pixels[i + 3u];
+                }
+                ok = android_image_put_slot(&s->images, id, swapped, len, w, h) ? 1u : 0u;
+                free(swapped);
+            }
+        }
+    }
+    (void)blood_android_unpin(s);
+    return ok;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) {
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) return 0u;
+    uint64_t result = 0u;
+    if (slot >= 1u && slot <= BLOOD_ANDROID_EXTERNAL_IMAGE_SLOTS) {
+        result = android_image_release(&s->images, BLOOD_ANDROID_EXTERNAL_IMAGE_BASE + slot);
+    }
+    (void)blood_android_unpin(s);
+    return result;
+}
+
+
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_font_metrics(
     uint64_t host,
     float size_pt,
@@ -1318,7 +1365,15 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_window_display(
 
 // Minimal WindowHost surface needed by `ui.Window.adopt` for image upload/release from the
 // app: the Android NativeActivity host owns the window outside `pkg/ui`'s Window.open flow.
-BLOOD_ANDROID_EXPORT uint64_t blood_ui_capabilities(void) { return 0uLL; }
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_capabilities(void) { return (1uLL << 5); /* UI_CAP_EXTERNAL_TEX */ }
+
+// Headless adopt path: no async GPU fence is retained by the Android renderer for external
+// uploads; reporting 0 lets the render queue land retired slots immediately.
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) {
+    (void)host;
+    (void)token;
+    return 0uLL;
+}
 
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_adopt(uint64_t host) {
     if (host == 0uLL) return 0uLL;
@@ -2456,11 +2511,15 @@ static void blood_android_on_low_memory(ANativeActivity *activity) {
 }
 
 extern void redspine_android_platform_set_vm(JavaVM *vm);
+extern void redspine_android_platform_set_activity(JNIEnv *env, jobject activity);
 
 BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
     ANativeActivity *activity, void *saved_state, size_t saved_state_size) {
     if (activity == NULL || activity->callbacks == NULL) return;
     if (activity->vm != NULL) redspine_android_platform_set_vm(activity->vm);
+    if (activity->env != NULL && activity->clazz != NULL) {
+        redspine_android_platform_set_activity(activity->env, activity->clazz);
+    }
 
     BloodAndroidHost *host = (BloodAndroidHost *)calloc(1, sizeof(*host));
     if (host == NULL) {

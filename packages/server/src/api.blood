@@ -956,12 +956,9 @@ fn handle_work_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.C
 }
 
 fn handle_works_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
-    let sess: AuthedSession = match authenticate_session(req) {
-        .Ok(s) => s,
-        .Unauthenticated => return error_401(),
-    }
-    if !csrf_ok(req, sess.csrf_token.clone()) {
-        return error_403_csrf()
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
     }
     if req.body_bytes().len > WORK_BODY_MAX {
         return error_413("request body exceeds 32 KiB")
@@ -1090,12 +1087,9 @@ fn make_pairing_code() -> Option<str> needs { std.sys.Random } {
 }
 
 fn handle_pairing_codes_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, ServerEnv } {
-    let sess: AuthedSession = match authenticate_session(req) {
-        .Ok(s) => s,
-        .Unauthenticated => return error_401(),
-    }
-    if !csrf_ok(req, sess.csrf_token.clone()) {
-        return error_403_csrf()
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
     }
     let body_bytes: [u8] = req.body_bytes()
     if body_bytes.len > PAIRING_BODY_MAX {
@@ -1145,7 +1139,7 @@ fn handle_pairing_codes_post(req: http.Request) -> http.Response needs { sql.Db,
     let now_ms_val: i64 = now_ms()
     let expires_at_s: u64 = now_s_val + ttl
     let inserted: bool = try {
-        insert_pairing_code(code_hash, sess.user.id.clone(), expires_at_s, now_ms_val)?
+        insert_pairing_code(code_hash, user.id.clone(), expires_at_s, now_ms_val)?
     } catch {
         _ => return error_500(),
     }
@@ -1236,12 +1230,13 @@ fn handle_pair_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.
 }
 
 fn handle_devices_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
-    let sess: AuthedSession = match authenticate_session(req) {
-        .Ok(s) => s,
-        .Unauthenticated => return error_401(),
+    let user: UserView = match authenticate_any(req) {
+        .None => return error_401(),
+        .Web(sess) => sess.user,
+        .Device(dev) => dev.user,
     }
     let rows: Vec<DeviceListRow> = try {
-        list_devices(sess.user.id.clone())?
+        list_devices(user.id.clone())?
     } catch {
         _ => return error_500(),
     }
@@ -1264,19 +1259,16 @@ fn handle_devices_get(req: http.Request) -> http.Response needs { sql.Db, std.sy
 }
 
 fn handle_device_delete(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
-    let sess: AuthedSession = match authenticate_session(req) {
-        .Ok(s) => s,
-        .Unauthenticated => return error_401(),
-    }
-    if !csrf_ok(req, sess.csrf_token.clone()) {
-        return error_403_csrf()
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
     }
     let device_id: str = match req.param(0) {
         .Some(v) => v,
         .None => return error_404_detail("device not found"),
     }
     let ok: bool = try {
-        revoke_device(device_id, sess.user.id.clone(), now_ms())?
+        revoke_device(device_id, user.id.clone(), now_ms())?
     } catch {
         _ => return error_500(),
     }
