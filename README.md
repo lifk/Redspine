@@ -120,6 +120,9 @@ Open <http://127.0.0.1:8080/view/>. The first visit creates the owner account an
 - Downloads and reads reflowable EPUB 2/3 books offline with cover and inline illustrations, **immersive text-only reading by default** with **infinite vertical scrolling**, table of contents (nav/NCX/headings), in-book search, page bookmarks, highlights and notes. **Tap the text to open options** (Library, title, Marks, Aa, progress, Contents/Search/Highlight/Bookmark/Refresh) and tap again to hide them; the **Aa Display** panel adjusts font size, line spacing, margins, paragraph spacing, Dark/Sepia/Light theme and Scroll/Pages mode, persisted in app config.
 - Reads PDFs with on-device PDFium rasterization and a Vulkan image pass, plus outline contents, in-book text search, and zoom/pan controls (100–400%); PDF pages open page-first and tap to reveal controls.
 - Syncs reading truth: only content visible for a dwell window counts as read; resume positions are per-device; offline changes queue in a persistent outbox and sync when online.
+- **Manage library** in Settings opens the shared Web management screens on Android (online-only): catalog add/edit, imports, metadata, libraries/shelves, jobs, acquisition, options and devices, using the paired device token.
+- **Check for updates** in Settings checks the public `edge` release `update.json` on GitHub for a newer build and opens the download in the browser.
+- Current shared-screen limitation: native file picker uploads and native asset download/share are planned in the parity follow-up; the native reader and sync work offline.
 
 **Backup helper**
 

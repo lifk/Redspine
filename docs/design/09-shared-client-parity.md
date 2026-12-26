@@ -1,6 +1,6 @@
 # 09 — Shared Web/Android client and feature parity
 
-**Status:** accepted direction; Phase 1 implemented, Phases 2–5 planned  
+**Status:** accepted direction; **Phases 1 and 2 implemented and verified (2026-12-26)**; Phases 3–5 planned  
 **Decision owner:** Redspine maintainer (2026-12-26)
 
 ## 1. Goal and product decisions
@@ -94,22 +94,45 @@ and no plaintext token may be logged or exported.
 - Update build/test scripts and CI cache paths for the root workspace and client test location.
 - Keep behavior unchanged: Web smoke/visuals and Android core tests still pass.
 
-### Phase 2 — Android host adapter for the shared client
+### Phase 2 — Android host adapter for the shared client (done 2026-12-26)
 
-- Add `redspine_client` as a dependency of `redspine_android` (client package must not depend
-  on `ui.android`/`ui.web`).
-- Extend the shared model boot path for device-authenticated mode: Android supplies the paired
-  server URL + bearer token and gets user identity without starting a cookie web session.
-- Implement an Android outbox runner in `packages/android/abi.blood` (or a small host module):
-  drains `outbox.take()`, maps methods/paths/body/CSRF to `http_request` with bearer token,
-  streams uploads/downloads where needed, and calls `model.on_response` with the status/body.
-- Add `ui.android.Surface<redspine_client.ui.Msg>` wrapper (shared `draw`/`on`) and route
-  Android input through it for shared screens.
-- Keep native pairing before entering shared UI; keep native reader state/host paths isolated
-  from the shared client model; define the Read/Continue handoff message/host event.
-- Support shared screens' cover images on Android (external texture slots or a host cover
-  resolver), and downloads (native file/save bridge).
-- Add server bearer route coverage and tests.
+**Implemented and verified:**
+
+- `redspine_android` depends on `redspine_client`; `Model.begin_device_session` restores a
+  bearer-token dashboard without web login; shared UI implements `ui.App<Msg>` and exposes
+  `covers_payload`.
+- Android `AppHost` owns a second `ui.android.Surface<redspine_client.ui.Msg>` and shared
+  `Model`; Settings → **Manage library** opens it over the native app. The host drains the
+  shared `Outbox` through `http_request` with the device bearer token, closes Back to Settings,
+  and returns to Settings on Login/Setup/logout.
+- Covers: Web `covers_payload` slots are parsed on Android, fetched/decoded, uploaded to
+  external texture slots via `ui.Window.upload_external`; reserved image lanes 961–1024 and
+  `blood_ui_upload_external_pixels`/`clear_external_texture`/`gpu_fence` support them.
+- File/media boundary: shared `UPLOAD`/`COVER_UPLOAD`/`DOWNLOAD` requests currently return
+  a clear 422 problem message (native picker/download bridge is Phase 4).
+- Server: `POST /works`, pairing-code creation, `GET /devices` and `DELETE /devices/{id}` accept
+  device bearer auth through `require_write_auth`/`authenticate_any` (cookie writes still
+  require CSRF); covered by a new server integration test.
+- App update check: native Settings panel (`Check for updates`, `Open download`) + manifest
+  parser/state/tests; JNI platform bridge reads PackageManager versionCode/versionName and
+  opens URLs; Android HTTPS adds User-Agent + follows redirects. Release workflow attaches
+  `apk-badging.txt` and generates/uploads `update.json` (versionName/versionCode/commit/APK URL/
+  SHA-256); the app fetches the `edge` manifest. Failure/offline path verified on emulator
+  (HTTP 404 before the first `update.json` publish); success/update-available path is unit-tested
+  against the versionCode comparison and will be exercised by the next release publish.
+- Android shared UI verified on emulator: Home dashboard, Library cover grid with real cover
+  via external texture lanes, admin Manage toggle with 6-item nav, Devices screen and bearer
+  `Create pairing code` action (DB count 1→2), hardware Back returns to native Settings,
+  native reader/pairing/regression flow intact.
+- **Verification:** full offline+Android gate **PASS=22 FAIL=0** (server **23/23**,
+  shared-client model **51/51**, Android core **45/45**, live contract/sync/ingest/acquire all
+  green, Web real smoke OK, signed APK built version 1079); Android emulator UX runtime
+  **32/32** including Phase 2 Manage/covers/update/back/pairing-code checks; evidence
+  `packages/android/evidence/ux/shots/22..27`.
+
+**Deferred to later phases:** file upload/download native bridges (Phase 4), reader
+handoff/Read button (Phase 3), full native screen replacement and mobile insets/Back polish
+(Phase 3/5).
 
 ### Phase 3 — Android shell and mobile layout
 
@@ -127,8 +150,8 @@ and no plaintext token may be logged or exported.
 - Add Android document picker/upload bridge (JNI `ACTION_OPEN_DOCUMENT`/`GET_CONTENT` or
   equivalent), including chunked upload progress/cancel and cover upload; wire into shared
   client upload/cover-upload messages.
-- Add cover image decoding/cache and download/save/share bridge; respect app storage and
-  permissions.
+- Refine the cover image cache/slot lifecycle and add the download/save/share bridge;
+  respect app storage and permissions.
 - Audit every Web action (including destructive confirmations, metadata claims/locks, option
   keys, acquisition selection, device revoke, sync compact) on Android and add emulator tests.
 
@@ -146,19 +169,19 @@ and no plaintext token may be logged or exported.
 
 | Layer | Tests after Phase 1 | Later phases add |
 |---|---|---|
-| Shared model/UI | `cd packages/client && blood test src/model_tests.blood --engine vm` (50/50) | Android host adapter tests, bearer auth model tests |
-| Web host | wasm build, `web_real_smoke`, full offline gate | shared client screen parity checks |
-| Android | `run-tests.sh` core tests (44/44), APK build | emulator UX parity, Back/layout, upload/download |
-| Server | live contract/sync/ingest/acquire suites | bearer mutation route tests for newly opened routes |
+| Shared model/UI | `cd packages/client && blood test src/model_tests.blood --engine vm` (**51/51**) | Android host adapter tests, bearer auth model tests |
+| Web host | wasm build, `web_real_smoke` OK, full offline gate PASS=22 | shared client screen parity checks |
+| Android | `run-tests.sh` core tests (**45/45**), APK built (1079), emulator UX runtime (**32/32**) | mobile layout/insets, reader handoff, upload/download |
+| Server | unit tests **23/23**, live contract/sync/ingest/acquire suites green | live bearer mutation route tests (new unit test covers works/pairing/devices) |
 
 ## 6. Risks and mitigations
 
-- **Cover image path:** Web uses `ExternalSlot`/<img> overlays; Android Vulkan host has numeric
-  image slots and no external-texture implementation yet. Either implement external texture
-  storage in the vendored Android host or add a shared cover-image abstraction; decide in
-  Phase 2 before UI swap.
-- **Uploads:** Android has no general document picker bridge yet; implement with JNI/SAF and
-  test cancellation/resume before claiming full Web parity.
+- **Cover image path (verified):** Web uses `ExternalSlot`/<img> overlays; Android maps
+  external slots to reserved image lanes 961–1024 and uploads decoded covers. Verified on the
+  emulator; keep an eye on slot/cache lifecycle if many covers scroll in/out.
+- **Uploads/downloads:** shared `UPLOAD`/`COVER_UPLOAD`/`DOWNLOAD` currently return explicit 422
+  problem messages on Android; native picker/download bridge is Phase 4 and must be completed
+  before claiming full Web parity.
 - **Offline expectation:** management screens will fail gracefully when offline; native reader
   and reading-progress sync stay offline. If offline browsing becomes required, add a bounded
   response cache later.
