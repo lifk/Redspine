@@ -6,16 +6,16 @@ Redspine is a Blood-first self-hosted library of record and native Android reade
 
 1. [`docs/agents/blood-reference.md`](docs/agents/blood-reference.md) — pinned Blood toolchain, latest release/upgrade status, skill state, commands and language traps.
 2. [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) — architecture, verification numbers, repository layout and full design/research index.
-3. [`docs/design/09-shared-client-parity.md`](docs/design/09-shared-client-parity.md) — Web/Android parity architecture, completed Phases 1–2 and next Phases 3–5.
+3. [`docs/design/09-shared-client-parity.md`](docs/design/09-shared-client-parity.md) — Web/Android parity architecture, completed Phases 1–3 and next Phases 4–5.
 4. Relevant design docs under `docs/design/` and research notes under `docs/research/` (latest daily note: `13-blood-ecosystem-2026-12-26.md`).
 
 ## Current state (2026-12-26)
 
 - Blood is pinned to **0.0.23** in `.blood-version`; latest release **0.0.24** is pending a dedicated migration/upgrade (do not bump casually).
 - One root Blood workspace; shared client UI/model lives in `packages/client` (`redspine_client`), Web host in `packages/web`, server in `packages/server`, Android app/core in `packages/android`.
-- Shared-client parity **Phases 1 and 2 are complete and verified** (2026-12-26): root workspace + `packages/client`, Android Settings → Manage library shared UI with bearer device session/outbox and external cover textures, Settings → Check for updates with release `update.json`, bearer server routes, server/emulator evidence and APK refresh. Next are Phases 3–5 in `docs/design/09-shared-client-parity.md`.
-- Android keeps native pairing, EPUB/PDF reader, reading-progress outbox/sync and platform bridges; shared management screens are online-only by product decision. File upload/download and reader handoff remain Phase 4/3 work.
-- Recent docs/evidence refresh (2026-12-26) and daily research note `13-blood-ecosystem-2026-12-26.md` should stay with any commit; check `git status` before editing. Preserve unrelated uncommitted work from other agents.
+- Shared-client parity **Phases 1–3 are complete and verified** (2026-12-26): root workspace + `packages/client`, shared client screens are the Android app main shell (Home/Library/Imports/Activity/Devices/Options) with one skeleton on Web and app, platform detection (`.Web`/`.AndroidApp`) adapting Read/Continue handoff, Unpair and an Android Options panel (reader appearance, app updates, device info), bearer device session/outbox and external covers, server bearer routes and release `update.json`. Next are Phases 4–5 in `docs/design/09-shared-client-parity.md` (native upload/download bridges, dead native shell cleanup, touch/inset polish).
+- Android keeps native pairing (when unpaired), EPUB/PDF reader, reading-progress outbox/sync and platform bridges; shared management screens are online-only by product decision. File upload/download bridges remain Phase 4 work.
+- Recent docs/evidence refresh (2026-12-26), measurement M37, and research notes 13/14 (other agents may be editing docs 10/14) should be preserved; check `git status` before editing and never overwrite unrelated uncommitted work.
 
 ## Build and verify
 

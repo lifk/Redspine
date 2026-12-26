@@ -1941,3 +1941,85 @@ test "device session restores dashboard without web login" {
     let req = unwrap_req(model.outbox.take())
     assert req.method == "GET" && req.path == "/api/v1/works?q=&limit=200"
 }
+
+test "platform adapts reader handoff, updates and sign-out between browser and app" {
+    let web = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c" }
+    assert web.platform == redspine_client.model.Platform.Web
+    web.read_work("w1")
+    assert web.read_request_id == ""
+    web.check_app_update()
+    assert !web.want_app_update_check && !web.app_update_checking
+    web.sign_out()
+    assert !web.want_unpair && web.logout_busy
+    let web_req = unwrap_req(move web.outbox.take())
+    assert web_req.method == "POST" && web_req.path == "/api/v1/auth/web-logout"
+
+    let app = redspine_client.model.Model {
+        screen: redspine_client.model.Screen.Catalog,
+        platform: redspine_client.model.Platform.AndroidApp
+    }
+    app.read_work("w1")
+    assert app.read_request_id == "w1"
+    app.read_request_id = ""
+    app.continue_work("w1")
+    assert app.read_request_id == "w1"
+    assert app.screen == redspine_client.model.Screen.Catalog
+    app.want_unpair = false
+    app.sign_out()
+    assert app.want_unpair && app.logout_busy
+    assert app.outbox.take() is .None
+    app.check_app_update()
+    assert app.want_app_update_check && app.app_update_checking
+    app.want_app_update_check = false
+    app.app_update_checking = false
+    app.app_update_checked = true
+    app.app_update_available = true
+    app.app_update_url = "/download/redspine.apk"
+    app.open_app_update()
+    assert app.want_app_update_open
+}
+
+test "app reader preferences step within bounds and reset" {
+    let app = redspine_client.model.Model { platform: redspine_client.model.Platform.AndroidApp }
+    assert app.app_reader_font == 16u64 && app.app_reader_line_milli == 1400u64
+    app.app_set_reader_theme(1u64)
+    assert app.app_reader_theme == 1u64 && app.app_reader_prefs_dirty
+    app.app_reader_prefs_dirty = false
+    app.app_set_reader_theme(1u64)
+    assert !app.app_reader_prefs_dirty
+    app.app_reader_font_larger()
+    assert app.app_reader_font == 18u64 && app.app_reader_prefs_dirty
+    app.app_reader_font_smaller()
+    app.app_reader_font_smaller()
+    assert app.app_reader_font == 14u64
+    app.app_reader_line_tighter()
+    assert app.app_reader_line_milli == 1300u64
+    app.app_reader_margin_larger()
+    assert app.app_reader_margin == 20u64
+    app.app_reader_para_tighter()
+    assert app.app_reader_para_milli == 400u64
+    app.app_reader_continuous(false)
+    assert !app.app_reader_continuous
+    app.app_reader_reset()
+    assert app.app_reader_theme == 0u64 && app.app_reader_font == 16u64
+    assert app.app_reader_line_milli == 1400u64 && app.app_reader_margin == 16u64
+    assert app.app_reader_para_milli == 500u64 && app.app_reader_continuous
+    app.app_reader_font = 30u64
+    app.app_reader_font_larger()
+    assert app.app_reader_font == 30u64
+    app.app_reader_font = 12u64
+    app.app_reader_font_smaller()
+    assert app.app_reader_font == 12u64
+}
+
+test "handle_back closes panels and screens before root" {
+    let detail = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, manage_mode: true, csrf: "c" }
+    assert detail.handle_back()
+    assert detail.screen == redspine_client.model.Screen.Catalog
+    let options = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, manage_mode: true, csrf: "c" }
+    options.options_edit_open = true
+    assert options.handle_back() && !options.options_edit_open
+    assert options.handle_back() && options.screen == redspine_client.model.Screen.Dashboard
+    let home = redspine_client.model.Model { screen: redspine_client.model.Screen.Dashboard }
+    assert !home.handle_back()
+}

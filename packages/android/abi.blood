@@ -9,10 +9,13 @@ struct AppHost {
     client: redspine_client.model.Model
     client_surface: ui.android.Surface<redspine_client.ui.Msg>
     client_started: bool
-    client_open: bool
     client_view_w: f32
     client_view_h: f32
     client_cover_tried: Vec<str>
+    platform_loaded: bool
+    app_version: str
+    app_version_code: u64
+    last_status: str
     pdf_doc: Option<std.ffi.MutPtr<u8>>
     pdf_doc_path: str
     pdf_image: ui.ImageId
@@ -1235,12 +1238,177 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> bool 
     mut_pending
 }
 
-priv fn service_client_requests(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
-    if !h.client_started && h.state.paired && h.state.token.len > 0u64 {
-        h.client_started = true
-        let uname: str = if h.state.device_name.trim().len() > 0u64 { h.state.device_name.trim().clone() } else { "Android Reader".clone() }
-        redspine_client.model.Model.begin_device_session(mut h.client, uname)
+priv fn app_version_name() -> str needs { AndroidPlatform } {
+    let buf = std.bytes.Bytes.zeroed(64u64)
+    let n = AndroidPlatform.version_name(mut buf.slice_mut(0u64, 64u64))
+    if n == 0u64 { return "".clone() }
+    let len = if n > 64u64 { 64u64 } else { n }
+    try { std.bytes.to_str(buf.view_of()[0..len])? } catch { _ => "".clone() }
+}
+
+priv fn shared_main_active(h: AppHost) -> bool {
+    if !h.state.paired || h.state.token.len == 0u64 { return false }
+    if h.state.screen == redspine_android_core.Screen.Pairing || h.state.screen == redspine_android_core.Screen.Reader { return false }
+    true
+}
+
+priv fn client_screen_key(sc: redspine_client.model.Screen) -> str {
+    match sc {
+        .Boot => "boot".clone(),
+        .Setup => "setup".clone(),
+        .Login => "login".clone(),
+        .Dashboard => "home".clone(),
+        .Catalog => "catalog".clone(),
+        .Imports => "imports".clone(),
+        .WorkDetail => "work".clone(),
+        .Devices => "devices".clone(),
+        .Jobs => "jobs".clone(),
+        .Options => "options".clone()
     }
+}
+
+priv fn shared_status_text(h: AppHost) -> str {
+    let out = redspine_android_core.status_summary(h.state)
+    out.push("shared_active=${if shared_main_active(h) { "1" } else { "0" }}\n")
+    out.push("shared_screen=${client_screen_key(h.client.screen)}\n")
+    out.push("shared_manage_mode=${if h.client.manage_mode { "1" } else { "0" }}\n")
+    out.push("shared_works=${h.client.works.len()}\n")
+    out.push("shared_works_loaded=${if h.client.works_loaded { "1" } else { "0" }}\n")
+    out.push("shared_works_error=${redspine_android_core.one_line(h.client.works_error.clone())}\n")
+    let ov_entries = 0u64
+    let ov_reading = 0u64
+    match h.client.overview.clone() {
+        .Some(ov) => {
+            ov_entries = ov.entries.len()
+            ov_reading = ov.counts.reading
+        }
+        .None => {}
+    }
+    out.push("shared_overview_loaded=${if h.client.overview_loaded { "1" } else { "0" }}\n")
+    out.push("shared_overview_entries=${ov_entries}\n")
+    out.push("shared_overview_reading=${ov_reading}\n")
+    out.push("shared_work_detail_id=${h.client.work_detail_id}\n")
+    out.push("shared_work_detail_loaded=${if h.client.work_detail_loaded { "1" } else { "0" }}\n")
+    let wd_title = ""
+    match h.client.work_detail.clone() {
+        .Some(wd) => { wd_title = wd.title.clone() }
+        .None => {}
+    }
+    out.push("shared_work_detail_title=${redspine_android_core.one_line(wd_title)}\n")
+    out.push("shared_work_detail_error=${redspine_android_core.one_line(h.client.work_detail_error.clone())}\n")
+    out.push("shared_options_loaded=${if h.client.options_loaded { "1" } else { "0" }}\n")
+    out.push("shared_options_error=${redspine_android_core.one_line(h.client.options_error.clone())}\n")
+    out.push("shared_options_server_version=${h.client.opt_server_version}\n")
+    out.push("shared_devices=${h.client.devices.len()}\n")
+    out.push("shared_devices_loaded=${if h.client.devices_loaded { "1" } else { "0" }}\n")
+    out.push("shared_pairing_busy=${if h.client.pairing_busy { "1" } else { "0" }}\n")
+    out.push("shared_pairing_code=${h.client.pairing_code}\n")
+    out.push("shared_pairing_error=${redspine_android_core.one_line(h.client.pairing_error.clone())}\n")
+    out.push("shared_read_request=${h.client.read_request_id}\n")
+    out.push("shared_want_unpair=${if h.client.want_unpair { "1" } else { "0" }}\n")
+    out.push("shared_app_version=${h.client.app_version}\n")
+    out.push("shared_app_update_checked=${if h.client.app_update_checked { "1" } else { "0" }}\n")
+    out.push("shared_app_update_available=${if h.client.app_update_available { "1" } else { "0" }}\n")
+    out.push("shared_app_update_error=${redspine_android_core.one_line(h.client.app_update_error.clone())}\n")
+    out.push("shared_reader_theme=${h.client.app_reader_theme}\n")
+    out.push("shared_reader_font=${h.client.app_reader_font}\n")
+    out
+}
+
+priv fn write_shared_status_if_changed(mut h: AppHost) needs { std.sys.Fs } {
+    let text = shared_status_text(h)
+    if text != h.last_status {
+        h.last_status = move text
+        let _ = write_file(redspine_android_core.STATUS_PATH, h.last_status.clone())
+    }
+}
+
+priv fn sync_client_platform_fields(mut h: AppHost) needs { AndroidPlatform } {
+    if !h.platform_loaded {
+        h.app_version = app_version_name()
+        h.app_version_code = AndroidPlatform.version_code()
+        h.platform_loaded = true
+    }
+    h.client.platform = redspine_client.model.Platform.AndroidApp
+    h.client.app_version = h.app_version.clone()
+    h.client.app_version_code = h.app_version_code
+    h.client.app_server_url = h.state.server_url.clone()
+    h.client.app_device_name = h.state.device_name.clone()
+    h.client.app_update_checking = h.state.update_checking
+    h.client.app_update_checked = h.state.update_checked
+    h.client.app_update_available = h.state.update_available
+    h.client.app_update_name = h.state.update_latest_name.clone()
+    h.client.app_update_code = h.state.update_latest_code
+    h.client.app_update_url = h.state.update_download_url.clone()
+    h.client.app_update_error = h.state.update_error.clone()
+    h.client.inset_top = 32.0
+    h.client.inset_bottom = 20.0
+    h.client.inset_left = 0.0
+    h.client.inset_right = 0.0
+}
+
+priv fn start_client_session(mut h: AppHost) needs { AndroidPlatform } {
+    if h.client_started { return }
+    h.client_started = true
+    h.client = redspine_client.model.Model {}
+    let uname: str = if h.state.device_name.trim().len() > 0u64 { h.state.device_name.trim().clone() } else { "Android Reader".clone() }
+    redspine_client.model.Model.begin_device_session(mut h.client, uname)
+    h.client.app_reader_theme = h.state.reader_prefs.theme
+    h.client.app_reader_font = h.state.reader_prefs.font_size
+    h.client.app_reader_line_milli = h.state.reader_prefs.line_height_milli
+    h.client.app_reader_margin = h.state.reader_prefs.margin
+    h.client.app_reader_para_milli = h.state.reader_prefs.paragraph_gap_milli
+    h.client.app_reader_continuous = h.state.reader_prefs.continuous
+    h.client_cover_tried.clear()
+    h.last_status = ""
+    h.state.want_refresh = false
+    h.state.want_status = false
+    h.state.want_overview = false
+    sync_client_platform_fields(mut h)
+}
+
+priv fn reset_client_session(mut h: AppHost) {
+    h.client = redspine_client.model.Model {}
+    h.client_started = false
+    h.client_cover_tried.clear()
+    h.client_view_w = 0.0
+    h.client_view_h = 0.0
+    h.last_status = ""
+}
+
+priv fn apply_client_reader_prefs(mut h: AppHost) needs { std.sys.Fs, AndroidKeystore } {
+    if !h.client.app_reader_prefs_dirty { return }
+    h.client.app_reader_prefs_dirty = false
+    let theme = h.client.app_reader_theme
+    if theme > 2u64 { theme = 0u64 }
+    let font = h.client.app_reader_font
+    if font < 12u64 { font = 12u64 }
+    if font > 30u64 { font = 30u64 }
+    let line = h.client.app_reader_line_milli
+    if line < 1000u64 { line = 1000u64 }
+    if line > 2200u64 { line = 2200u64 }
+    let margin = h.client.app_reader_margin
+    if margin < 8u64 { margin = 8u64 }
+    if margin > 40u64 { margin = 40u64 }
+    let para = h.client.app_reader_para_milli
+    if para > 1500u64 { para = 1500u64 }
+    let prefs = redspine_android_core.reader.ReaderPrefs {
+        font_size: font,
+        line_height_milli: line,
+        margin: margin,
+        paragraph_gap_milli: para,
+        theme: theme,
+        continuous: h.client.app_reader_continuous
+    }
+    if prefs != h.state.reader_prefs {
+        h.state.reader_prefs = prefs
+        h.state.prefs_dirty = false
+        save_config(h.state)
+        write_status(h.state)
+    }
+}
+
+priv fn service_client_requests(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
     if !h.client_started { return false }
     let changed = false
     let guard = 0u64
@@ -1257,13 +1425,13 @@ priv fn service_client_requests(mut h: AppHost) -> bool needs { std.sys.Net, std
         let status: u16 = 0u16
         if method == "UPLOAD" {
             status = 422u16
-            body_text = "{\"code\":\"unsupported\",\"detail\":\"File upload is not available in the Android management screen yet\"}".clone()
+            body_text = "{\"code\":\"unsupported\",\"detail\":\"File upload is not available in the Android app yet\"}".clone()
         } else if method == "COVER_UPLOAD" {
             status = 422u16
-            body_text = "{\"code\":\"unsupported\",\"detail\":\"Cover upload is not available in the Android management screen yet\"}".clone()
+            body_text = "{\"code\":\"unsupported\",\"detail\":\"Cover upload is not available in the Android app yet\"}".clone()
         } else if method == "DOWNLOAD" {
             status = 422u16
-            body_text = "{\"code\":\"unsupported\",\"detail\":\"Asset download is not available in the Android management screen yet\"}".clone()
+            body_text = "{\"code\":\"unsupported\",\"detail\":\"Asset download is not available in the Android app yet\"}".clone()
         } else if path == "/api/v1/auth/web-logout" {
             status = 204u16
             body_text = "".clone()
@@ -1277,7 +1445,6 @@ priv fn service_client_requests(mut h: AppHost) -> bool needs { std.sys.Net, std
         h.client.on_response(status.to_u32(), body_text)
         changed = true
         if h.client.screen == redspine_client.model.Screen.Login || h.client.screen == redspine_client.model.Screen.Setup {
-            h.client_open = false
             break
         }
     }
@@ -1298,52 +1465,117 @@ priv fn sync_client_viewport(mut h: AppHost, handle: u64) needs { ui.WindowHost 
     ui.android.route(mut h.client_surface.inner.window, mut h.client, ev)
 }
 
-priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: bool) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode } {
-    sync_client_viewport(mut h, handle)
-    let changed = service_client_requests(mut h)
-    if !h.client_open {
+priv fn native_surface_requests(mut h: AppHost) -> u32 needs { ui.WindowHost } {
+    let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
+    let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
+    h.surface.requests(editor_bytes, false)
+}
+
+priv fn client_surface_requests(mut h: AppHost) -> u32 needs { ui.WindowHost } {
+    let active = h.client_surface.inner.window.slab.shown.ime_cursor.active != 0u32
+    let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
+    h.client_surface.requests(editor_bytes, false)
+}
+
+priv fn client_auth_lost(mut h: AppHost, handle: u64, message: str) -> u32 needs { ui.WindowHost, std.sys.Fs, AndroidKeystore } {
+    remove_outbox_file()
+    redspine_android_core.update(mut h.state, redspine_android_core.Msg.AuthLost(message.clone()))
+    save_config(h.state)
+    reset_client_session(mut h)
+    h.surface.inner.window.invalidate()
+    h.surface.frame(h.state, handle)
+    native_surface_requests(mut h) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
+}
+
+priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, Pdfium } {
+    apply_client_reader_prefs(mut h)
+    if h.client.read_request_id.len() > 0u64 {
+        let id = h.client.read_request_id.clone()
+        h.client.read_request_id = ""
+        sync_viewport(mut h.state, handle)
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.OpenBook(id))
+        process_pending(mut h.state)
+        let pdf_changed = pdf_sync(mut h, handle)
+        if pdf_changed {
+            save_outbox(mut h.state)
+            write_status(h.state)
+        }
         h.surface.inner.window.invalidate()
         h.surface.frame(h.state, handle)
-        let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
-        let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
-        return h.surface.requests(editor_bytes, false) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
+        return native_surface_requests(mut h) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
     }
+    if h.client.want_unpair {
+        h.client.want_unpair = false
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.Forget)
+        process_pending(mut h.state)
+        reset_client_session(mut h)
+        h.surface.inner.window.invalidate()
+        h.surface.frame(h.state, handle)
+        return native_surface_requests(mut h) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
+    }
+    if h.client.want_app_update_check {
+        h.client.want_app_update_check = false
+        do_check_update(mut h.state)
+        sync_client_platform_fields(mut h)
+        write_status(h.state)
+    }
+    if h.client.want_app_update_open {
+        h.client.want_app_update_open = false
+        let url = h.client.app_update_url.clone()
+        if url.len > 0u64 && h.client.app_update_available {
+            if AndroidPlatform.open_url(url) == 0u64 {
+                h.state.update_error = "Could not open the download in a browser".clone()
+                sync_client_platform_fields(mut h)
+            }
+        }
+    }
+    if h.client.screen == redspine_client.model.Screen.Login || h.client.screen == redspine_client.model.Screen.Setup {
+        let msg: str = if h.client.login_error.len() > 0u64 { h.client.login_error.clone() } else { "Session expired. Pair this device again.".clone() }
+        return client_auth_lost(mut h, handle, msg)
+    }
+    0u32
+}
+
+priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: bool) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode } {
+    sync_client_platform_fields(mut h)
+    sync_client_viewport(mut h, handle)
+    let changed = service_client_requests(mut h)
+    if h.client.screen == redspine_client.model.Screen.Login || h.client.screen == redspine_client.model.Screen.Setup {
+        let msg: str = if h.client.login_error.len() > 0u64 { h.client.login_error.clone() } else { "Session expired. Pair this device again.".clone() }
+        return client_auth_lost(mut h, handle, msg)
+    }
+    write_shared_status_if_changed(mut h)
     if changed { h.client_surface.inner.window.invalidate() }
     let extra: u32 = if allow_covers && sync_client_covers(mut h, handle, 2u64) { ui.android.REQ_WANTS_FRAME } else { 0u32 }
     h.client_surface.frame(h.client, handle)
-    let active = h.client_surface.inner.window.slab.shown.ime_cursor.active != 0u32
-    let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
-    h.client_surface.requests(editor_bytes, false) | extra
+    client_surface_requests(mut h) | extra
 }
 
-priv fn open_client_screen(mut h: AppHost, handle: u64) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode } {
-    h.client_open = true
-    if !h.client_started && h.state.paired && h.state.token.len > 0u64 {
-        h.client_started = true
-        let uname: str = if h.state.device_name.trim().len() > 0u64 { h.state.device_name.trim().clone() } else { "Android Reader".clone() }
-        redspine_client.model.Model.begin_device_session(mut h.client, uname)
+priv fn open_shared_main(mut h: AppHost, handle: u64, allow_covers: bool) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode } {
+    let was_started = h.client_started
+    start_client_session(mut h)
+    if was_started {
+        h.client.refresh()
+    } else if h.state.want_sync {
+        process_pending(mut h.state)
     }
-    client_frame_and_requests(mut h, handle, true)
+    sync_client_platform_fields(mut h)
+    h.client_surface.inner.window.invalidate()
+    client_frame_and_requests(mut h, handle, allow_covers)
 }
 
-priv fn handle_client_event(mut h: AppHost, handle: u64, ev: ui.engine.HostEvent, kind: u32, a: i32) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode } {
+priv fn handle_client_event(mut h: AppHost, handle: u64, ev: ui.engine.HostEvent, kind: u32, a: i32) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, Pdfium } {
     if kind == ui.engine.EV_KEY && a == 27i32 {
-        h.client_open = false
-        h.surface.inner.window.invalidate()
-        h.surface.frame(h.state, handle)
-        let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
-        let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
-        return h.surface.requests(editor_bytes, false) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
+        if h.client.handle_back() {
+            h.client_surface.inner.window.invalidate()
+            return client_frame_and_requests(mut h, handle, true) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
+        }
+        return 0u32
     }
     ui.android.route(mut h.client_surface.inner.window, mut h.client, ev)
-    if h.client.screen == redspine_client.model.Screen.Login || h.client.screen == redspine_client.model.Screen.Setup {
-        h.client_open = false
-        h.surface.inner.window.invalidate()
-        h.surface.frame(h.state, handle)
-        let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
-        let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
-        return h.surface.requests(editor_bytes, false) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
-    }
+    let switched = handle_client_actions(mut h, handle)
+    if switched != 0u32 { return switched }
+    h.client_surface.inner.window.invalidate()
     let allow_covers = kind != ui.engine.EV_MOVE && kind != ui.engine.EV_SCROLL && kind != ui.engine.EV_DOWN
     client_frame_and_requests(mut h, handle, allow_covers)
 }
@@ -1359,10 +1591,13 @@ pub fn android_open(snapshot: [u8]) -> u64 {
         client: redspine_client.model.Model {},
         client_surface,
         client_started: false,
-        client_open: false,
         client_view_w: 0.0,
         client_view_h: 0.0,
         client_cover_tried: Vec.new<str>(),
+        platform_loaded: false,
+        app_version: "".clone(),
+        app_version_code: 0u64,
+        last_status: "".clone(),
         pdf_doc: Option.None,
         pdf_doc_path: "".clone(),
         pdf_image: ui.ImageId.none(),
@@ -1415,11 +1650,21 @@ pub fn android_event(
         match std.hot.try_with_box_mut<AppHost, u32>(
             handle,
             |mut h: AppHost| -> u32 {
-                if reduce_motion { h.surface.inner.window.prefer(.Reduced) }
-                if h.client_open {
-                    handle_client_event(mut h, handle, ev, kind, a)
-                } else {
+                if reduce_motion {
+                    h.surface.inner.window.prefer(.Reduced)
+                    h.client_surface.inner.window.prefer(.Reduced)
+                }
                 h.state.now_ns = now_ns
+                bootstrap(mut h.state)
+                let reader_mode = h.state.screen == redspine_android_core.Screen.Reader
+                let pairing_mode = !h.state.paired || h.state.token.len == 0u64 || h.state.screen == redspine_android_core.Screen.Pairing
+                if !reader_mode && !pairing_mode {
+                    if !h.client_started {
+                        let allow_covers = kind != ui.engine.EV_MOVE && kind != ui.engine.EV_SCROLL && kind != ui.engine.EV_DOWN
+                        return open_shared_main(mut h, handle, allow_covers)
+                    }
+                    return handle_client_event(mut h, handle, ev, kind, a)
+                }
                 let is_scroll_input = kind == ui.engine.EV_MOVE || kind == ui.engine.EV_SCROLL
                 let is_tick = kind == ui.engine.EV_TICK
                 let is_frame_only = is_scroll_input || is_tick
@@ -1428,7 +1673,6 @@ pub fn android_event(
                 let page_before = h.state.reader_page
                 ui.android.route(mut h.surface.inner.window, mut h.state, ev)
                 h.state.now_ns = now_ns
-                bootstrap(mut h.state)
 
                 if h.state.want_relayout {
                     if relayout_reader(mut h) { h.surface.inner.window.invalidate() }
@@ -1502,9 +1746,7 @@ pub fn android_event(
                     }
                     h.surface.frame(h.state, handle)
                 }
-                let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
-                let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
-                let out_bits = h.surface.requests(editor_bytes, false)
+                let out_bits = native_surface_requests(mut h)
                 if h.state.want_open_update {
                     h.state.want_open_update = false
                     if h.state.update_download_url.len > 0u64 {
@@ -1514,13 +1756,15 @@ pub fn android_event(
                         }
                     }
                 }
-                if h.state.want_manage {
-                    h.state.want_manage = false
-                    open_client_screen(mut h, handle)
-                } else {
-                    out_bits
+                if shared_main_active(h) {
+                    let allow_covers = kind != ui.engine.EV_MOVE && kind != ui.engine.EV_SCROLL && kind != ui.engine.EV_DOWN
+                    let bits = open_shared_main(mut h, handle, allow_covers)
+                    if !is_tick {
+                        return bits | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
+                    }
+                    return bits
                 }
-                }
+                out_bits
             },
         ) {
             .Some(req) => req

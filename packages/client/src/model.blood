@@ -16,6 +16,14 @@ pub enum Screen {
     Options
 }
 
+/// Host platform: the same client shell runs in the browser and in the Android app,
+/// adapting reader handoff and app-only options while keeping the navigation skeleton.
+@derive(Copy, Eq)
+pub enum Platform {
+    Web
+    AndroidApp
+}
+
 @derive(Copy, Eq)
 pub enum Await {
     None
@@ -528,6 +536,36 @@ pub struct OptionsInfo {
 
 pub struct Model {
     pub screen: Screen = .Boot
+    /// Browser or native Android app; set by the host (device sessions are app mode).
+    pub platform: Platform = .Web
+    /// App-only host data for the Android shell: device, version, update check and reader prefs.
+    pub app_version: str = ""
+    pub app_version_code: u64 = 0u64
+    pub app_server_url: str = ""
+    pub app_device_name: str = ""
+    pub app_update_checking: bool = false
+    pub app_update_checked: bool = false
+    pub app_update_available: bool = false
+    pub app_update_name: str = ""
+    pub app_update_code: u64 = 0u64
+    pub app_update_url: str = ""
+    pub app_update_error: str = ""
+    pub want_app_update_check: bool = false
+    pub want_app_update_open: bool = false
+    pub want_unpair: bool = false
+    pub read_request_id: str = ""
+    pub app_reader_theme: u64 = 0u64
+    pub app_reader_font: u64 = 16u64
+    pub app_reader_line_milli: u64 = 1400u64
+    pub app_reader_margin: u64 = 16u64
+    pub app_reader_para_milli: u64 = 500u64
+    pub app_reader_continuous: bool = true
+    pub app_reader_prefs_dirty: bool = false
+    /// Safe-area insets (logical points) supplied by the host.
+    pub inset_top: f32 = 0.0
+    pub inset_bottom: f32 = 0.0
+    pub inset_left: f32 = 0.0
+    pub inset_right: f32 = 0.0
     /// Viewing-first mode: off by default; admin/edit actions and admin navigation stay hidden until enabled.
     pub manage_mode: bool = false
     /// Contextual editor state for work detail (copy/edit/metadata/cover/delete panels).
@@ -2653,6 +2691,7 @@ pub fn Model.boot(mut m: Model) {
 
 /// Restores a paired Android device session without a web cookie/CSRF login.
 pub fn Model.begin_device_session(mut m: Model, user_name: str) {
+    m.platform = .AndroidApp
     let name = if user_name.trim().len() == 0u64 { "Android Reader".clone() } else { user_name.trim().clone() }
     m.restore_session(LoginInfo {
         user_name: name,
@@ -3351,6 +3390,11 @@ pub fn Model.submit_add(mut m: Model) {
 
 pub fn Model.sign_out(mut m: Model) {
     if m.logout_busy { return }
+    if m.platform == .AndroidApp {
+        m.logout_busy = true
+        m.want_unpair = true
+        return
+    }
     m.logout_busy = true
     let id = m.outbox.enqueue("POST", "/api/v1/auth/web-logout", "", m.csrf, .Logout)
     if id == 0u64 {
@@ -4063,6 +4107,10 @@ pub fn Model.confirm_delete(mut m: Model) {
 
 pub fn Model.continue_work(mut m: Model, id: str) {
     if (m.screen != .Catalog && m.screen != .Dashboard) || id.len() == 0 { return }
+    if m.platform == .AndroidApp {
+        m.read_request_id = id.clone()
+        return
+    }
     let n = m.works.len()
     for i in 0..n {
         if m.works[i].id == id {
@@ -4070,6 +4118,107 @@ pub fn Model.continue_work(mut m: Model, id: str) {
             return
         }
     }
+}
+
+/// App platform: opens a book directly in the native Android reader.
+pub fn Model.read_work(mut m: Model, id: str) {
+    if m.platform != .AndroidApp || id.len() == 0 { return }
+    m.read_request_id = id.clone()
+}
+
+pub fn Model.check_app_update(mut m: Model) {
+    if m.platform != .AndroidApp || m.app_update_checking { return }
+    m.app_update_checking = true
+    m.app_update_checked = false
+    m.app_update_available = false
+    m.app_update_error = ""
+    m.want_app_update_check = true
+}
+
+pub fn Model.open_app_update(mut m: Model) {
+    if m.platform != .AndroidApp { return }
+    if m.app_update_available && m.app_update_url.len() > 0u64 {
+        m.want_app_update_open = true
+    }
+}
+
+pub fn Model.app_set_reader_theme(mut m: Model, theme: u64) {
+    let next = if theme <= 2u64 { theme } else { 0u64 }
+    if next == m.app_reader_theme { return }
+    m.app_reader_theme = next
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.app_reader_font_smaller(mut m: Model) {
+    if m.app_reader_font > 12u64 {
+        m.app_reader_font = m.app_reader_font - 2u64
+        m.app_reader_prefs_dirty = true
+    }
+}
+
+pub fn Model.app_reader_font_larger(mut m: Model) {
+    if m.app_reader_font < 30u64 {
+        m.app_reader_font = m.app_reader_font + 2u64
+        m.app_reader_prefs_dirty = true
+    }
+}
+
+pub fn Model.app_reader_line_tighter(mut m: Model) {
+    if m.app_reader_line_milli > 1000u64 {
+        m.app_reader_line_milli = m.app_reader_line_milli - 100u64
+        m.app_reader_prefs_dirty = true
+    }
+}
+
+pub fn Model.app_reader_line_looser(mut m: Model) {
+    if m.app_reader_line_milli < 2200u64 {
+        m.app_reader_line_milli = m.app_reader_line_milli + 100u64
+        m.app_reader_prefs_dirty = true
+    }
+}
+
+pub fn Model.app_reader_margin_smaller(mut m: Model) {
+    if m.app_reader_margin > 8u64 {
+        m.app_reader_margin = m.app_reader_margin - 4u64
+        m.app_reader_prefs_dirty = true
+    }
+}
+
+pub fn Model.app_reader_margin_larger(mut m: Model) {
+    if m.app_reader_margin < 40u64 {
+        m.app_reader_margin = m.app_reader_margin + 4u64
+        m.app_reader_prefs_dirty = true
+    }
+}
+
+pub fn Model.app_reader_para_tighter(mut m: Model) {
+    if m.app_reader_para_milli >= 100u64 {
+        m.app_reader_para_milli = m.app_reader_para_milli - 100u64
+        m.app_reader_prefs_dirty = true
+    }
+}
+
+pub fn Model.app_reader_para_looser(mut m: Model) {
+    if m.app_reader_para_milli < 1500u64 {
+        m.app_reader_para_milli = m.app_reader_para_milli + 100u64
+        m.app_reader_prefs_dirty = true
+    }
+}
+
+pub fn Model.app_reader_continuous(mut m: Model, continuous: bool) {
+    if m.app_reader_continuous == continuous { return }
+    m.app_reader_continuous = continuous
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.app_reader_reset(mut m: Model) {
+    m.app_reader_theme = 0u64
+    m.app_reader_font = 16u64
+    m.app_reader_line_milli = 1400u64
+    m.app_reader_margin = 16u64
+    m.app_reader_para_milli = 500u64
+    m.app_reader_continuous = true
+    m.app_reader_prefs_dirty = true
 }
 
 pub fn Model.clear_session(mut m: Model, message: str) {
@@ -4257,6 +4406,41 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.organize_notice = ""
     m.organize_pending_delete_kind = ""
     m.organize_pending_delete_id = ""
+    m.want_unpair = false
+    m.want_app_update_check = false
+    m.want_app_update_open = false
+    m.read_request_id = ""
+    m.logout_busy = false
+}
+
+/// Handles Android Back within the shared shell. Returns false on root screens so the
+/// host can let the system handle Back/exit.
+pub fn Model.handle_back(mut m: Model) -> bool {
+    if m.screen == .WorkDetail {
+        if m.work_edit_open {
+            m.toggle_work_edit()
+            return true
+        }
+        m.enter_catalog()
+        return true
+    }
+    if m.add_panel_open {
+        m.toggle_add_panel()
+        return true
+    }
+    if m.organize_panel_open {
+        m.toggle_organize_panel()
+        return true
+    }
+    if m.options_edit_open {
+        m.toggle_options_edit()
+        return true
+    }
+    if m.screen == .Imports || m.screen == .Jobs || m.screen == .Devices || m.screen == .Options {
+        m.enter_dashboard()
+        return true
+    }
+    false
 }
 
 pub fn Model.on_response(mut m: Model, status: u32, body: str) {

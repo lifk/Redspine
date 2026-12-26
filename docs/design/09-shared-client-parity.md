@@ -1,6 +1,6 @@
 # 09 — Shared Web/Android client and feature parity
 
-**Status:** accepted direction; **Phases 1 and 2 implemented and verified (2026-12-26)**; Phases 3–5 planned  
+**Status:** accepted direction; **Phases 1–3 implemented and verified (2026-12-26)**; Phases 4–5 planned
 **Decision owner:** Redspine maintainer (2026-12-26)
 
 ## 1. Goal and product decisions
@@ -15,9 +15,9 @@ Blood client package for the UI screens and state machine:
 - **Management requires a connection.** Catalog management, imports, metadata, devices, jobs,
   acquisition and options use the same online API as Web. The native Android reader and its
   reading-progress outbox/sync remain available offline.
-- The shared Web screens **replace** the current native Android Library/Settings management
-  screens. Native Android keeps pairing, the EPUB/PDF reader, reading-progress sync/offline
-  outbox, PDFium/Keystore/JNI bridges and Android layout/Back/inset handling.
+- The shared Web screens **are the Android app's main shell** (Phases 1–3 verified): native
+  Android keeps pairing (unpaired/auth lost), the EPUB/PDF reader, reading-progress sync/offline
+  outbox, PDFium/Keystore/JNI bridges and the reader/safe-area host handling.
 
 Web is a viewing-first/admin UI, not a second reader; Android remains the native reader.
 
@@ -130,20 +130,54 @@ and no plaintext token may be logged or exported.
   **32/32** including Phase 2 Manage/covers/update/back/pairing-code checks; evidence
   `packages/android/evidence/ux/shots/22..27`.
 
-**Deferred to later phases:** file upload/download native bridges (Phase 4), reader
-handoff/Read button (Phase 3), full native screen replacement and mobile insets/Back polish
-(Phase 3/5).
+**Deferred to later phases:** file upload/download native bridges (Phase 4), retirement of the
+now-unreachable native Catalog/Reading/Settings UI code and broader touch/overflow polish
+(Phase 5).
 
-### Phase 3 — Android shell and mobile layout
+### Phase 3 — Merged app shell, platform adaptation and mobile layout (done 2026-12-26)
 
-- Replace native Android Library/Settings management screens with shared screens; keep native
-  Pairing and Reader.
-- Apply Android layout tweaks: safe-area/edge-to-edge insets, bottom navigation/touch targets
-  (`44dp+`), soft keyboard/IME behavior, portrait/landscape, Android Back (close panels then
-  pop screen), overflow menus instead of hover-only actions, responsive breakpoints, reduced
-  motion.
-- Add Read/Continue entry from shared work detail/catalog to the native reader; preserve return
-  state and update reading progress on return.
+**Implemented and verified:**
+
+- **Shared shell is the Android main view.** When a device is paired (saved token or fresh
+  pairing), Android opens directly into the shared `redspine_client.ui` Home screen with the
+  same skeleton as Web (sidebar on wide screens, shared mobile top bar + bottom navigation on
+  phones). Library is a first-class main nav destination, not hidden under Manage library;
+  manage mode adds Imports/Activity/Devices/Options as on Web. Native screens remain only for
+  pairing (unpaired/auth lost) and the native EPUB/PDF reader.
+- **App vs browser detection and adaptation.** `Model.platform: Platform` (`.Web` /
+  `.AndroidApp`) is supplied by the host and `begin_device_session` marks app sessions.
+  - App: Home/catalog Continue actions and work-detail **Read book / Read** buttons hand off
+    directly to the native reader; ready EPUB/PDF asset rows show **Read** instead of browser
+    **Download**; sidebar/options sign-out is **Unpair device** (clears config and returns to
+    native pairing).
+  - App Options includes a **Redspine Reader** panel with server/device/app versions, native
+    reader appearance controls (theme, page flow, font size, line spacing, margins, paragraph
+    gap, reset) persisted to `redspine.conf`, **App updates** (`Check for updates` /
+    `Open download` from the edge `update.json` manifest), and Unpair device.
+  - Web retains browser upload/download controls, Download actions, Sign out and existing
+    Options; app-only panel/actions are hidden, keeping the shell skeleton unchanged.
+- **Reader handoff.** Read/Continue opens the native reader with its return state preserved;
+  returning refreshes shared work detail or Home/Library progress and overview through the
+  shared outbox.
+- **Android Back and mobile layout.** Hardware Back closes shared editors/panels and pops
+  Options/Devices/Imports/Activity → Home and WorkDetail → Library, while reader Back first
+  closes reader chrome and then returns to the shared shell. Shared shell reserves safe top and
+  bottom padding (32/20 pt) for Android system bars; page flow remains responsive.
+- **Host status/evidence.** Android `status.txt` exposes `shared_*` fields for emulator checks
+  alongside native pairing/reader fields; shared outbox uses the paired device bearer token,
+  external cover textures continue to work from the main shell.
+
+**Verification:** full offline+Android gate **PASS=22 FAIL=0** (server **23/23**, shared-client
+model **54/54**, Android core **45/45**, live contract/sync/ingest/acquire green, Web real smoke
+OK, signed APK version 1081); Android emulator UX runtime **38/38**
+(`UX_RUNTIME_OK checks=38 passed=38`) covering shared Home/Library navigation, work detail
+Read → EPUB/PDF reader and return, Home Continue reading, Options app prefs/update check,
+Devices bearer pairing code, manage nav and Unpair → native pairing; evidence
+`packages/android/evidence/ux/shots/01..23` (merged shots documented in
+[M37](../measurements/M37-merged-app-shell.md)).
+
+**Deferred:** Phase 4 native picker/download bridges; Phase 5 retirement of dead native
+Catalog/Reading/Settings UI and dynamic inset/IME/touch-target polish.
 
 ### Phase 4 — Native file/media bridges
 
@@ -167,12 +201,12 @@ handoff/Read button (Phase 3), full native screen replacement and mobile insets/
 
 ## 5. Verification matrix
 
-| Layer | Tests after Phase 1 | Later phases add |
+| Layer | Verified through Phase 3 | Later phases add |
 |---|---|---|
-| Shared model/UI | `cd packages/client && blood test src/model_tests.blood --engine vm` (**51/51**) | Android host adapter tests, bearer auth model tests |
-| Web host | wasm build, `web_real_smoke` OK, full offline gate PASS=22 | shared client screen parity checks |
-| Android | `run-tests.sh` core tests (**45/45**), APK built (1079), emulator UX runtime (**32/32**) | mobile layout/insets, reader handoff, upload/download |
-| Server | unit tests **23/23**, live contract/sync/ingest/acquire suites green | live bearer mutation route tests (new unit test covers works/pairing/devices) |
+| Shared model/UI | `cd packages/client && blood test src/model_tests.blood --engine vm` (**54/54**); platform adaptation, app prefs/update/read/unpair, Back tests | upload/download bridge tests |
+| Web host | wasm build, `web_real_smoke` OK, full offline gate PASS=22 (platform `.Web`) | shared client screen parity checks |
+| Android | `run-tests.sh` core tests (**45/45**), APK versionCode 1081, emulator UX runtime (**38/38**) | upload/download picker and share tests |
+| Server | unit tests **23/23**, live contract **78/78**, sync **84/84**, ingest **90/90**, acquire **31/31** green | live upload/import bearer audit |
 
 ## 6. Risks and mitigations
 
