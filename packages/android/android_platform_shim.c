@@ -1075,53 +1075,6 @@ done:
     return packed;
 }
 
-uint64_t redspine_android_platform_set_fullscreen(uint64_t enabled) {
-    uint64_t ok = 0u;
-    bool attached = false;
-    JNIEnv *env = NULL;
-    if (!rp_attach_env(&env, &attached)) return 0u;
-    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
-    jobject activity = rp_activity_for(env);
-    if (activity != NULL) {
-        jclass cls = (*env)->GetObjectClass(env, activity);
-        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
-            jmethodID mid = rp_mid(env, cls, "rpSetFullscreen", "(Z)V");
-            if (mid != NULL) {
-                (*env)->CallVoidMethod(env, activity, mid, enabled != 0u ? JNI_TRUE : JNI_FALSE);
-                if (!rp_exc_text(env, NULL, 0u, NULL)) ok = 1u;
-            }
-            (*env)->DeleteLocalRef(env, cls);
-        }
-    }
-    (void)(*env)->PopLocalFrame(env, NULL);
-    rp_detach_env(attached);
-    return ok;
-}
-
-uint64_t redspine_android_platform_cutout_top(void) {
-    uint64_t quarter_dp = 0u;
-    bool attached = false;
-    JNIEnv *env = NULL;
-    if (!rp_attach_env(&env, &attached)) return 0u;
-    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
-    jobject activity = rp_activity_for(env);
-    if (activity != NULL) {
-        jclass cls = (*env)->GetObjectClass(env, activity);
-        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
-            jmethodID mid = rp_mid(env, cls, "rpCutoutTopQuarterDp", "()I");
-            if (mid != NULL) {
-                jint value = (*env)->CallIntMethod(env, activity, mid);
-                if (!rp_exc_text(env, NULL, 0u, NULL) && value > 0) quarter_dp = (uint64_t)value;
-            }
-            (*env)->DeleteLocalRef(env, cls);
-        }
-    }
-    (void)(*env)->PopLocalFrame(env, NULL);
-    rp_detach_env(attached);
-    return quarter_dp;
-}
-
-
 /* ------------------------------------------------------------------------- */
 /* Platform app version and URL intent bridge                                */
 /* ------------------------------------------------------------------------- */
