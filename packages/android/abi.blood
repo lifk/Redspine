@@ -22,6 +22,8 @@ struct AppHost {
     client_started: bool
     client_view_w: f32
     client_view_h: f32
+    native_view_w: f32
+    native_view_h: f32
     client_cover_tried: Vec<str>
     client_cover_slots: Vec<str>
     platform_loaded: bool
@@ -1115,23 +1117,6 @@ priv fn sync_reader_images(mut h: AppHost, handle: u64, budget: u64) -> bool nee
     changed
 }
 
-priv fn sync_viewport(mut s: redspine_android_core.AppState, handle: u64) needs { ui.WindowHost } {
-    if handle == 0u64 { return }
-    let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
-    if ui.WindowHost.window_display(handle, mut slot) == 1u64 {
-        let fr = slot[0u64].frame_rect()
-        let wf = ui.Rect.right(fr)
-        let hf = ui.Rect.bottom(fr)
-        if std.f32.is_finite(wf) && std.f32.is_finite(hf) && wf >= 200.0 && hf >= 200.0 {
-            let w = std.f32.round(wf).to_u64()
-            let hh = std.f32.round(hf).to_u64()
-            if w != s.viewport_w || hh != s.viewport_h {
-                redspine_android_core.update(mut s, redspine_android_core.Msg.ViewportChanged(w, hh))
-            }
-        }
-    }
-}
-
 priv fn relayout_reader(mut h: AppHost) -> bool needs { std.sys.Fs } {
     if !h.state.want_relayout { return false }
     h.state.want_relayout = false
@@ -2139,6 +2124,9 @@ priv fn service_client_requests(mut h: AppHost) -> bool needs { std.sys.Net, std
     let guard = 0u64
     while guard < 16u64 {
         guard = guard + 1u64
+        if h.client.outbox.first.is_none() {
+            h.client.maybe_prefetch_options()
+        }
         let req_opt = h.client.outbox.take()
         let req = match req_opt {
             .Some(r) => r
@@ -2196,6 +2184,28 @@ priv fn sync_client_viewport(mut h: AppHost, handle: u64) needs { ui.WindowHost,
     ui.android.route(mut h.client_surface.inner.window, mut h.client, ev)
 }
 
+priv fn sync_native_viewport(mut h: AppHost, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 { return }
+    let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+    if ui.WindowHost.window_display(handle, mut slot) != 1u64 { return }
+    let fr = slot[0u64].frame_rect()
+    let wf = ui.Rect.right(fr)
+    let hf = ui.Rect.bottom(fr)
+    if !std.f32.is_finite(wf) || !std.f32.is_finite(hf) || wf <= 0.0 || hf <= 0.0 { return }
+    if wf >= 200.0 && hf >= 200.0 {
+        let w = std.f32.round(wf).to_u64()
+        let hh = std.f32.round(hf).to_u64()
+        if w != h.state.viewport_w || hh != h.state.viewport_h {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.ViewportChanged(w, hh))
+        }
+    }
+    if wf == h.native_view_w && hf == h.native_view_h { return }
+    h.native_view_w = wf
+    h.native_view_h = hf
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: (wf * 16.0).to_i32(), b: (hf * 16.0).to_i32(), t_ns: 0u64 }
+    ui.android.route(mut h.surface.inner.window, mut h.state, ev)
+}
+
 priv fn native_surface_requests(mut h: AppHost) -> u32 needs { ui.WindowHost } {
     let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
     let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
@@ -2213,6 +2223,7 @@ priv fn client_auth_lost(mut h: AppHost, handle: u64, message: str) -> u32 needs
     redspine_android_core.update(mut h.state, redspine_android_core.Msg.AuthLost(message.clone()))
     save_config(h.state)
     reset_client_session(mut h)
+    sync_native_viewport(mut h, handle)
     h.surface.inner.window.invalidate()
     h.surface.frame(h.state, handle)
     native_surface_requests(mut h) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
@@ -2223,13 +2234,21 @@ priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.Win
     if h.client.read_request_id.len() > 0u64 {
         let id = h.client.read_request_id.clone()
         h.client.read_request_id = ""
-        sync_viewport(mut h.state, handle)
+        sync_native_viewport(mut h, handle)
         redspine_android_core.update(mut h.state, redspine_android_core.Msg.OpenBook(id))
         process_pending(mut h.state)
         let pdf_changed = pdf_sync(mut h, handle)
         if pdf_changed {
             save_outbox(mut h.state)
             write_status(h.state)
+        }
+        if h.state.want_relayout {
+            let _ = relayout_reader(mut h)
+        }
+        if sync_reader_images(mut h, handle, 2u64) {
+            h.images_busy = true
+        } else {
+            h.images_busy = false
         }
         h.surface.inner.window.invalidate()
         h.surface.frame(h.state, handle)
@@ -2244,6 +2263,7 @@ priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.Win
         redspine_android_core.update(mut h.state, redspine_android_core.Msg.Forget)
         process_pending(mut h.state)
         reset_client_session(mut h)
+        sync_native_viewport(mut h, handle)
         h.surface.inner.window.invalidate()
         h.surface.frame(h.state, handle)
         return native_surface_requests(mut h) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
@@ -2354,6 +2374,8 @@ pub fn android_open(snapshot: [u8]) -> u64 {
         client_started: false,
         client_view_w: 0.0,
         client_view_h: 0.0,
+        native_view_w: 0.0,
+        native_view_h: 0.0,
         client_cover_tried: Vec.new<str>(),
         client_cover_slots: Vec.new<str>(),
         platform_loaded: false,
@@ -2445,10 +2467,14 @@ pub fn android_event(
                 let is_scroll_input = kind == ui.engine.EV_MOVE || kind == ui.engine.EV_SCROLL
                 let is_tick = kind == ui.engine.EV_TICK
                 let is_frame_only = is_scroll_input || is_tick
-                if !is_frame_only { sync_viewport(mut h.state, handle) }
+                if !is_frame_only { sync_native_viewport(mut h, handle) }
                 if is_scroll_input { h.last_scroll_ns = now_ns }
                 let page_before = h.state.reader_page
                 ui.android.route(mut h.surface.inner.window, mut h.state, ev)
+                if kind == ui.engine.EV_RESIZE && a > 0 && b > 0 {
+                    h.native_view_w = a.to_f32() / 16.0
+                    h.native_view_h = b.to_f32() / 16.0
+                }
                 h.state.now_ns = now_ns
 
                 if h.state.want_relayout {

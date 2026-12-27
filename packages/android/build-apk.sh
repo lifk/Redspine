@@ -54,17 +54,13 @@ javac -source 8 -target 8 -encoding UTF-8 -Xlint:-options \
   -d build/apk/classes android/java/dev/luis/redspine/app/RedspineActivity.java
 d8 --release --min-api 28 --lib "$SDK/platforms/android-35/android.jar" \
   --output build/apk/dex $(find build/apk/classes -name '*.class' | sort)
-VERSION_CODE="${REDSPINE_VERSION_CODE:-}"
-if [ -z "$VERSION_CODE" ]; then
-  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    COMMIT_COUNT="$(git rev-list --count HEAD 2>/dev/null || echo 0)"
-    if ! [ "$COMMIT_COUNT" -ge 1 ] 2>/dev/null; then COMMIT_COUNT=1; fi
-    VERSION_CODE=$((1000 + COMMIT_COUNT))
-  else
-    VERSION_CODE=1001
-  fi
+COMMIT_COUNT=1
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  COMMIT_COUNT="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
+  if ! [ "$COMMIT_COUNT" -ge 1 ] 2>/dev/null; then COMMIT_COUNT=1; fi
 fi
-VERSION_NAME="${REDSPINE_VERSION_NAME:-0.2.0}"
+VERSION_CODE="${REDSPINE_VERSION_CODE:-$((1000 + COMMIT_COUNT))}"
+VERSION_NAME="${REDSPINE_VERSION_NAME:-0.2.${COMMIT_COUNT}}"
 echo "versionCode=$VERSION_CODE versionName=$VERSION_NAME"
 aapt2 compile --dir android/res -o build/apk/res.zip
 aapt2 link -o build/apk/base.apk -I "$SDK/platforms/android-35/android.jar" \

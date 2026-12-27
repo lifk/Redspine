@@ -1680,9 +1680,10 @@ test "web options saves provider keys without exposing them" {
     assert model.opt_googlebooks_key == "" && model.opt_hardcover_key == ""
 }
 test "web organization filters, facets and collection actions" {
-    let p = redspine_client.model.works_path_filtered("dune", "lib1", "shelf1", "Frank Herbert", "Dune Chronicles", "Science Fiction", "4.0", "rating", false)
+    let p = redspine_client.model.works_path_filtered("dune", "lib1", "shelf1", "Frank Herbert", "Dune Chronicles", "Science Fiction", "4.0", "rating", false, false)
     assert p == "/api/v1/works?q=dune&limit=200&library=lib1&collection=shelf1&author=Frank%20Herbert&series=Dune%20Chronicles&genre=Science%20Fiction&min_rating=4.0&sort=rating"
-    assert redspine_client.model.works_path_filtered("", "", "", "", "", "", "", "", true) == "/api/v1/works?q=&limit=200&has_file=1"
+    assert redspine_client.model.works_path_filtered("", "", "", "", "", "", "", "", true, false) == "/api/v1/works?q=&limit=200&has_file=1"
+    assert redspine_client.model.works_path_filtered("", "", "", "", "", "", "", "", false, true) == "/api/v1/works?q=&limit=200&physical=1"
 
     let body = "{\"items\":[{\"id\":\"w1\",\"title\":\"Dune\",\"authors\":[\"Frank Herbert\"],\"revision\":1,\"series_name\":\"Dune Chronicles\",\"genres\":[\"Science Fiction\"],\"rating\":4.55,\"rating_count\":2000}],\"next_cursor\":null,\"facets\":{\"authors\":[{\"name\":\"Frank Herbert\",\"count\":1}],\"series\":[{\"name\":\"Dune Chronicles\",\"count\":1}],\"genres\":[{\"name\":\"Science Fiction\",\"count\":1},{\"name\":\"Fantasy\",\"count\":2}],\"libraries\":[{\"id\":\"lib1\",\"kind\":\"library\",\"name\":\"My Library\",\"description\":\"\",\"sort_order\":0,\"work_count\":1,\"work_ids\":[\"w1\"]}],\"collections\":[{\"id\":\"shelf1\",\"kind\":\"collection\",\"name\":\"Favorites\",\"description\":\"\",\"sort_order\":0,\"work_count\":0,\"work_ids\":[]}]}}"
     let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c", works_loaded: true }
@@ -2343,5 +2344,53 @@ test "app reader theme supports 5 themes and typeface selection clamps cleanly" 
     assert !m.app_reader_two_col
     m.app_reader_reset()
     assert m.app_reader_font_family == 0u64 && m.app_reader_two_col
+}
+
+test "physical copy filter, work shelves sheet, options prefetch, and request book sheet" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, works_loaded: true }
+    assert !m.filter_physical_only
+    m.toggle_physical_only_filter()
+    assert m.filter_physical_only
+    assert redspine_client.model.Model.active_filter_count(m.clone()) == 1u64
+    assert redspine_client.model.Model.has_active_filters(m.clone())
+    let freq = unwrap_req(move m.outbox.take())
+    assert freq.path == "/api/v1/works?q=&limit=200&physical=1"
+    m.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    m.clear_catalog_filters()
+    assert !m.filter_physical_only
+    let creq = unwrap_req(move m.outbox.take())
+    assert creq.path == "/api/v1/works?q=&limit=200"
+
+    m.open_work("w1")
+    let _ = unwrap_req(move m.outbox.take())
+    m.work_shelves_open = true
+    assert m.handle_back()
+    assert !m.work_shelves_open && m.screen == redspine_client.model.Screen.WorkDetail
+    m.work_shelves_open = true
+    m.close_all_overlays()
+    assert !m.work_shelves_open
+    m.work_shelves_open = true
+    m.open_work("w2")
+    assert !m.work_shelves_open
+
+    let pm = redspine_client.model.Model { screen: redspine_client.model.Screen.Dashboard, works_loaded: true }
+    pm.maybe_prefetch_options()
+    assert pm.options_prefetched && pm.options_loading
+    let oreq = unwrap_req(move pm.outbox.take())
+    assert oreq.kind == redspine_client.model.Await.OptionsGet && oreq.path == "/api/v1/options"
+    // Silent failure when off Options screen keeps options_error empty.
+    pm.on_response(500u32, "{\"detail\":\"boom\"}")
+    assert pm.options_error == ""
+    // Prefetch runs only once per session.
+    pm.maybe_prefetch_options()
+    assert pm.outbox.take() is .None
+
+    let rm = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, works_loaded: true, opt_acq_enabled: true }
+    rm.open_request_book("  Dune  ")
+    assert rm.request_sheet_open && rm.acq_query == "Dune"
+    let rreq = unwrap_req(move rm.outbox.take())
+    assert rreq.kind == redspine_client.model.Await.AcqList
+    assert rm.handle_back()
+    assert !rm.request_sheet_open
 }
 

@@ -613,6 +613,8 @@ pub struct Model {
     /// Active work-detail tab: 0 Overview, 1 Reading, 2 Copies, 3 Metadata & cover.
     pub work_tab: u8 = 0u8
     pub work_actions_open: bool = false
+    pub work_shelves_open: bool = false
+    pub request_sheet_open: bool = false
     /// Catalog card quick-actions sheet target work id (empty when closed).
     pub quick_actions_work_id: str = ""
     /// Device awaiting destructive revoke confirmation (phone/desktop confirm sheet).
@@ -796,6 +798,7 @@ pub struct Model {
     pub acq_busy_id: str = ""
     pub options_loading: bool = false
     pub options_loaded: bool = false
+    pub options_prefetched: bool = false
     pub options_error: str = ""
     pub options_notice: str = ""
     pub options_busy: bool = false
@@ -848,6 +851,7 @@ pub struct Model {
     pub filter_genre: str = ""
     pub filter_min_rating: str = ""
     pub filter_has_file: bool = false
+    pub filter_physical_only: bool = false
     pub catalog_sort: str = ""
     pub organize_panel_open: bool = false
     pub new_collection_name: str = ""
@@ -1073,10 +1077,10 @@ pub fn reject_body(reason: str) -> str {
 }
 
 pub fn works_path(q: str) -> str {
-    works_path_filtered(q, "", "", "", "", "", "", "", false)
+    works_path_filtered(q, "", "", "", "", "", "", "", false, false)
 }
 
-pub fn works_path_filtered(q: str, library_id: str, collection_id: str, author: str, series: str, genre: str, min_rating: str, sort: str, has_file: bool) -> str {
+pub fn works_path_filtered(q: str, library_id: str, collection_id: str, author: str, series: str, genre: str, min_rating: str, sort: str, has_file: bool, physical_only: bool) -> str {
     let s = "/api/v1/works?q="
     s.push(encode_query(q))
     s.push("&limit=200")
@@ -1110,6 +1114,9 @@ pub fn works_path_filtered(q: str, library_id: str, collection_id: str, author: 
     }
     if has_file {
         s.push("&has_file=1")
+    }
+    if physical_only {
+        s.push("&physical=1")
     }
     s
 }
@@ -1814,6 +1821,7 @@ pub fn Model.active_filter_count(m: Model) -> u64 {
     if m.filter_min_rating.len() > 0u64 { n += 1u64 }
     if m.media_kind_filter.len() > 0u64 { n += 1u64 }
     if m.filter_has_file { n += 1u64 }
+    if m.filter_physical_only { n += 1u64 }
     n
 }
 
@@ -1822,7 +1830,7 @@ pub fn Model.has_active_filters(m: Model) -> bool {
         || m.filter_author.len() > 0u64 || m.filter_series.len() > 0u64
         || m.filter_genre.len() > 0u64 || m.filter_min_rating.len() > 0u64
         || m.media_kind_filter.len() > 0u64
-        || m.filter_has_file || m.catalog_sort.len() > 0u64
+        || m.filter_has_file || m.filter_physical_only || m.catalog_sort.len() > 0u64
 }
 
 /// Truthful reading-status summary derived from WorkReading assets and reading_states.
@@ -2895,12 +2903,16 @@ pub fn Model.restore_session(mut m: Model, info: LoginInfo) {
     m.filter_genre = ""
     m.filter_min_rating = ""
     m.filter_has_file = false
+    m.filter_physical_only = false
+    m.options_prefetched = false
+    m.work_shelves_open = false
+    m.request_sheet_open = false
     m.catalog_sort = ""
     m.organize_error = ""
     m.organize_notice = ""
     m.organize_busy = false
     m.new_collection_name = ""
-    let path = works_path_filtered(m.search_query, m.filter_library_id.clone(), m.filter_collection_id.clone(), m.filter_author.clone(), m.filter_series.clone(), m.filter_genre.clone(), m.filter_min_rating.clone(), m.catalog_sort.clone(), m.filter_has_file)
+    let path = works_path_filtered(m.search_query, m.filter_library_id.clone(), m.filter_collection_id.clone(), m.filter_author.clone(), m.filter_series.clone(), m.filter_genre.clone(), m.filter_min_rating.clone(), m.catalog_sort.clone(), m.filter_has_file, m.filter_physical_only)
     let id = m.outbox.enqueue("GET", path, "", "", .Works)
     if id == 0u64 {
         m.works_loading = false
@@ -3155,6 +3167,23 @@ pub fn Model.select_acquisition(mut m: Model, id: str, index: u64) {
     }
 }
 
+pub fn Model.open_request_book(mut m: Model, prefill: str) {
+    m.close_all_overlays()
+    m.request_sheet_open = true
+    m.acq_action_error = ""
+    let q = prefill.trim().clone()
+    if q.len() > 0u64 {
+        m.acq_query = q
+    }
+    if !m.acq_list_loading {
+        m.refresh_acquisitions()
+    }
+}
+
+pub fn Model.close_request_book(mut m: Model) {
+    m.request_sheet_open = false
+}
+
 pub fn Model.enter_options(mut m: Model) {
     m.more_open = false
     m.palette_open = false
@@ -3176,6 +3205,15 @@ pub fn Model.load_options(mut m: Model) {
         m.options_loading = false
         m.options_error = "A request is already in progress".clone()
     }
+}
+
+pub fn Model.maybe_prefetch_options(mut m: Model) {
+    if m.options_loaded || m.options_loading || m.options_prefetched { return }
+    if !m.works_loaded { return }
+    if m.screen == .Boot || m.screen == .Setup || m.screen == .Login { return }
+    if m.outbox.active_id != 0u64 || m.outbox.first.is_some() || m.outbox.second.is_some() { return }
+    m.options_prefetched = true
+    m.load_options()
 }
 
 fn options_u64(raw: str, fallback: u64) -> u64 {
@@ -3304,6 +3342,7 @@ pub fn Model.refresh_works(mut m: Model) {
         m.filter_min_rating.clone(),
         m.catalog_sort.clone(),
         m.filter_has_file,
+        m.filter_physical_only,
     )
     let id = m.outbox.enqueue("GET", path, "", "", .Works)
     if id == 0u64 {
@@ -3446,6 +3485,7 @@ pub fn Model.clear_catalog_filters(mut m: Model) {
     m.filter_min_rating = ""
     m.media_kind_filter = ""
     m.filter_has_file = false
+    m.filter_physical_only = false
     m.catalog_sort = ""
     m.catalog_page = 0u64
     m.refresh_works()
@@ -3475,6 +3515,8 @@ pub fn Model.enter_explore(mut m: Model) {
     m.palette_open = false
     m.quick_actions_work_id = ""
     m.work_actions_open = false
+    m.work_shelves_open = false
+    m.request_sheet_open = false
     m.work_edit_open = false
     m.options_edit_open = false
     m.screen = .Explore
@@ -3484,6 +3526,12 @@ pub fn Model.enter_explore(mut m: Model) {
 
 pub fn Model.toggle_has_file_filter(mut m: Model) {
     m.filter_has_file = !m.filter_has_file
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.toggle_physical_only_filter(mut m: Model) {
+    m.filter_physical_only = !m.filter_physical_only
     m.catalog_page = 0u64
     m.refresh_works()
 }
@@ -3756,6 +3804,8 @@ pub fn Model.enter_dashboard(mut m: Model) {
     m.more_open = false
     m.palette_open = false
     m.quick_actions_work_id = ""
+    m.work_shelves_open = false
+    m.request_sheet_open = false
     m.screen = .Dashboard
     m.work_edit_open = false
     m.search_query = ""
@@ -3823,6 +3873,8 @@ pub fn Model.enter_catalog(mut m: Model) {
     m.more_open = false
     m.palette_open = false
     m.quick_actions_work_id = ""
+    m.work_shelves_open = false
+    m.request_sheet_open = false
     m.screen = .Catalog
     m.work_edit_open = false
     m.catalog_page = 0u64
@@ -4290,6 +4342,7 @@ pub fn Model.open_work(mut m: Model, id: str) {
     m.palette_open = false
     m.quick_actions_work_id = ""
     m.work_actions_open = false
+    m.work_shelves_open = false
     m.work_edit_open = false
     m.selected_copy_id = ""
     m.download_asset_id = ""
@@ -4876,6 +4929,7 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.acq_busy_id = ""
     m.options_loading = false
     m.options_loaded = false
+    m.options_prefetched = false
     m.options_error = ""
     m.options_notice = ""
     m.options_busy = false
@@ -4907,6 +4961,9 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.filter_genre = ""
     m.filter_min_rating = ""
     m.filter_has_file = false
+    m.filter_physical_only = false
+    m.work_shelves_open = false
+    m.request_sheet_open = false
     m.catalog_sort = ""
     m.organize_panel_open = false
     m.new_collection_name = ""
@@ -4925,6 +4982,10 @@ pub fn Model.clear_session(mut m: Model, message: str) {
 /// Handles Android Back within the shared shell. Returns false on root screens so the
 /// host can let the system handle Back/exit.
 pub fn Model.handle_back(mut m: Model) -> bool {
+    if m.request_sheet_open {
+        m.request_sheet_open = false
+        return true
+    }
     if m.quick_actions_work_id.len() > 0u64 {
         m.quick_actions_work_id = ""
         return true
@@ -4943,6 +5004,10 @@ pub fn Model.handle_back(mut m: Model) -> bool {
     }
     if m.organize_panel_open {
         m.organize_panel_open = false
+        return true
+    }
+    if m.screen == .WorkDetail && m.work_shelves_open {
+        m.work_shelves_open = false
         return true
     }
     if m.screen == .WorkDetail && m.work_actions_open {
@@ -5131,12 +5196,14 @@ priv fn Model.on_login(mut m: Model, status: u32, body: str) {
                 m.filter_series = ""
                 m.filter_genre = ""
                 m.filter_min_rating = ""
+                m.filter_physical_only = false
+                m.options_prefetched = false
                 m.catalog_sort = ""
                 m.organize_error = ""
                 m.organize_notice = ""
                 m.organize_busy = false
                 m.new_collection_name = ""
-                let path = works_path_filtered(m.search_query, m.filter_library_id.clone(), m.filter_collection_id.clone(), m.filter_author.clone(), m.filter_series.clone(), m.filter_genre.clone(), m.filter_min_rating.clone(), m.catalog_sort.clone(), m.filter_has_file)
+                let path = works_path_filtered(m.search_query, m.filter_library_id.clone(), m.filter_collection_id.clone(), m.filter_author.clone(), m.filter_series.clone(), m.filter_genre.clone(), m.filter_min_rating.clone(), m.catalog_sort.clone(), m.filter_has_file, m.filter_physical_only)
                 let id = m.outbox.enqueue("GET", path, "", "", .Works)
                 if id == 0u64 {
                     m.works_loading = false
@@ -5882,6 +5949,8 @@ pub fn Model.close_all_overlays(mut m: Model) {
     m.more_open = false
     m.quick_actions_work_id = ""
     m.work_actions_open = false
+    m.work_shelves_open = false
+    m.request_sheet_open = false
     m.delete_confirm = false
     m.bulk_confirm_delete = false
     m.revoke_confirm_id = ""
@@ -6287,7 +6356,9 @@ priv fn Model.on_options_get(mut m: Model, status: u32, body: str) {
         m.clear_session("Session expired. Please sign in again.")
         return
     }
-    m.options_error = problem_message(status, body, "Could not load options")
+    if m.screen == .Options {
+        m.options_error = problem_message(status, body, "Could not load options")
+    }
 }
 
 priv fn Model.on_options_save(mut m: Model, status: u32, body: str) {
