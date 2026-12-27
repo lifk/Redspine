@@ -28,6 +28,11 @@ if [ "${BLOOD_BIN#*/}" != "$BLOOD_BIN" ]; then
   export PATH="$(cd "$(dirname "$BLOOD_BIN")" && pwd):$PATH"
 fi
 export BLOOD_BIN
+if [ -z "${REDSPINE_VERSION_NAME:-}" ]; then
+  REDSPINE_VERSION_NAME="$(bash "$ROOT/scripts/version.sh" --name)"
+  export REDSPINE_VERSION_NAME
+fi
+export REDSPINE_COMMIT_COUNT="${REDSPINE_COMMIT_COUNT:-}"
 
 BIN_DIR="${REDSPINE_BIN_DIR:-${TMPDIR:-/tmp}}"
 mkdir -p "$BIN_DIR"
@@ -66,7 +71,7 @@ run_step sync_store_tests blood test packages/sync-store
 run_step server_tests blood test packages/server
 run_step egress_check bash -c "cd packages/egress && blood check ."
 run_step egress_tests bash -c "cd packages/egress && blood test ."
-run_step build_server blood build --release redspine_server.main -o "$SERVER_BIN"
+run_step build_server bash scripts/build-server.sh --release redspine_server.main -o "$SERVER_BIN"
 run_step build_web_wasm bash -c "cd packages/web && blood build redspine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm"
 run_step web_model_tests bash -c "cd packages/client && blood test src/model_tests.blood --engine vm"
 run_step build_egress_cli blood build redspine_egress.main -o "$EGRESS_BIN"

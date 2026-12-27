@@ -51,7 +51,7 @@ else
     fi
     echo "Building redspine-server (release)…" >&2
     mkdir -p "$(dirname "$SERVER_BIN")"
-    ( cd "$ROOT" && "$BLOOD" build --release redspine_server.main -o "$SERVER_BIN" ) >&2
+    ( cd "$ROOT" && BLOOD_BIN="$BLOOD" bash "$ROOT/scripts/build-server.sh" --release redspine_server.main -o "$SERVER_BIN" ) >&2
   fi
   if [ ! -f "$WEB_DIR/index.html" ] || [ ! -f "$WEB_DIR/surface.wasm" ]; then
     echo "WebView assets missing at $WEB_DIR" >&2

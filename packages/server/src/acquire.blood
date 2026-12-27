@@ -627,7 +627,18 @@ fn acq_allowed_formats() -> Vec<str> {
     v
 }
 
-fn acq_join_channel(cfg: AcqConfig, stream: redspine_egress.TlsStream) -> (AcqTlsBuf, NamesTracker) needs { redspine_egress.TlsNative, std.sys.Clock } fails { AcqError } {
+const ACQ_JOIN_SETTLE_DEFAULT_MS: u64 = 8_000u64
+
+/// IRCHighway silently drops channel messages sent within ~5s of JOIN/NAMES completion
+/// (seen on fresh connections after 2026-11), so wait briefly before sending @search or a
+/// result echo. Override with REDSPINE_IRC_JOIN_DELAY_MS (0..60000).
+fn acq_join_delay_ms() -> u64 needs { std.sys.Env } {
+    let raw = acq_env_or("REDSPINE_IRC_JOIN_DELAY_MS".clone(), "8000".clone())
+    let parsed = std.num.parse_u64(raw.trim().clone()) catch { _ => ACQ_JOIN_SETTLE_DEFAULT_MS }
+    if parsed > 60_000u64 { 60_000u64 } else { parsed }
+}
+
+fn acq_join_channel(cfg: AcqConfig, stream: redspine_egress.TlsStream) -> (AcqTlsBuf, NamesTracker) needs { redspine_egress.TlsNative, std.sys.Clock, std.sys.Env } fails { AcqError } {
     let lb = acq_tls_buf_new()
     let tracker = NamesTracker.new()
     acq_tls_send(stream, "NICK ${cfg.nick}\r\nUSER ${cfg.nick} 0 * :Redspine ${ACQ_IRC_VERSION}\r\n")?
@@ -648,6 +659,10 @@ fn acq_join_channel(cfg: AcqConfig, stream: redspine_egress.TlsStream) -> (AcqTl
         if acq_handle_control_lines(stream, line)? { continue }
         let _ = tracker.feed(line)
     }
+    let settle_ms = acq_join_delay_ms()
+    if settle_ms > 0u64 {
+        std.time.sleep(std.time.millis(settle_ms.to_i64()))
+    }
     (lb, tracker)
 }
 
@@ -657,7 +672,7 @@ fn acq_search_results(
     policy: DccPolicy,
     stream: redspine_egress.TlsStream,
     now_ms: i64,
-) -> Vec<SearchResult> needs { redspine_egress.TlsNative, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { AcqError } {
+) -> Vec<SearchResult> needs { redspine_egress.TlsNative, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Env } fails { AcqError } {
     let _ = now_ms
     let joined = acq_join_channel(cfg.clone(), stream)?
     let lb = joined.0
@@ -703,7 +718,7 @@ fn acq_download_selected(
     policy: DccPolicy,
     stream: redspine_egress.TlsStream,
     selected: AcqSelectedView,
-) -> AcqFileData needs { redspine_egress.TlsNative, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, ServerEnv } fails { AcqError } {
+) -> AcqFileData needs { redspine_egress.TlsNative, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Env, ServerEnv } fails { AcqError } {
     if selected.raw.len() == 0u64 { fail AcqError.Protocol { reason: "selected result is missing" } }
     let joined = acq_join_channel(cfg.clone(), stream)?
     let lb = joined.0

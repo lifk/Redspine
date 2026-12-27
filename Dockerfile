@@ -11,12 +11,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV BLOOD_CC=clang-22
 WORKDIR /src
 COPY . .
+ARG REDSPINE_VERSION_NAME=
+ARG REDSPINE_COMMIT_COUNT=
 RUN BLOOD_VERSION="$(cat .blood-version)" \
     && curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install-blood.sh \
     && sh /tmp/install-blood.sh --version "$BLOOD_VERSION" --root /opt/blood \
     && /opt/blood/bin/blood --version \
     && /opt/blood/bin/blood pkg fetch \
-    && /opt/blood/bin/blood build --release redspine_server.main -o /out/redspine-server
+    && REDSPINE_VERSION_NAME="${REDSPINE_VERSION_NAME}" REDSPINE_COMMIT_COUNT="${REDSPINE_COMMIT_COUNT}" BLOOD_BIN=/opt/blood/bin/blood bash scripts/build-server.sh --release redspine_server.main -o /out/redspine-server
 
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive

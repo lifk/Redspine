@@ -9,7 +9,7 @@ BLOOD="${BLOOD:-blood}"
 OUT_DIR="${BENCH_OUT_DIR:-docs/benchmarks}"
 mkdir -p "$OUT_DIR" build/bench
 if [ "${BENCH_SKIP_BUILD:-0}" != "1" ]; then
-  "$BLOOD" build --release redspine_server.main -o build/bench/redspine-server
+  BLOOD_BIN="$BLOOD" bash scripts/build-server.sh --release redspine_server.main -o build/bench/redspine-server
   (cd packages/web && "$BLOOD" build redspine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm)
 fi
 "$BLOOD" --version >/dev/null 2>&1 || true

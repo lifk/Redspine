@@ -45,6 +45,9 @@
 #define BLOOD_ANDROID_MAX_SNAPSHOT_BYTES    (512u * 1024u)
 #define BLOOD_ANDROID_MAX_CONFIGURE_REPLAYS 4u
 #define BLOOD_ANDROID_DRAG_SLOP_DP          7.0f
+// Private EV_SCROLL mods bit (unused by ui wheel phase/momentum/precise bits 16..22)
+// marking direct-touch scrolls so the ABI can suppress hover re-picking for them.
+#define BLOOD_ANDROID_EV_SCROLL_TOUCH        0x00800000u
 #define BLOOD_ANDROID_WHEEL_NOTCH_DP        24.0f
 #define BLOOD_ANDROID_MIN_SCALE             0.5f
 #define BLOOD_ANDROID_MAX_SCALE             8.0f
@@ -991,7 +994,7 @@ static void blood_android_on_frame_ns(int64_t frame_time_ns, void *data) {
             }
             if (dy != 0) {
                 if (!blood_android_dispatch_pinned(
-                        host, BLOOD_ANDROID_EV_SCROLL, 0u, 0, dy, now_ns, NULL, 0, false)) {
+                        host, BLOOD_ANDROID_EV_SCROLL, BLOOD_ANDROID_EV_SCROLL_TOUCH, 0, dy, now_ns, NULL, 0, false)) {
                     (void)blood_android_unpin(host);
                     return;
                 }
@@ -1689,7 +1692,7 @@ static bool blood_android_track_touch(
         }
         if (dy != 0) {
             if (!blood_android_dispatch_pinned(
-                    host, BLOOD_ANDROID_EV_SCROLL, 0u, 0, dy, now_ns, NULL, 0, false)) {
+                    host, BLOOD_ANDROID_EV_SCROLL, BLOOD_ANDROID_EV_SCROLL_TOUCH, 0, dy, now_ns, NULL, 0, false)) {
                 return false;
             }
         }

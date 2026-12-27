@@ -101,7 +101,7 @@ def main():
                    REDSPINE_IRC_HOST="127.0.0.1", REDSPINE_IRC_PORT=str(mock_port),
                    REDSPINE_IRC_CHANNEL="#ebooks", REDSPINE_IRC_BOT="search", REDSPINE_IRC_NICK="Redspine",
                    REDSPINE_IRC_CA_FILE=str(certs / "ca.crt"), REDSPINE_IRC_ALLOW_LOOPBACK="1",
-                   REDSPINE_IRC_TIMEOUT_MS="5000")
+                   REDSPINE_IRC_TIMEOUT_MS="5000", REDSPINE_IRC_JOIN_DELAY_MS="50")
         lf = open(tmp / "server.log", "wb")
         srv = subprocess.Popen([a.binary, "--port", str(a.port)], env=env, stdout=lf, stderr=subprocess.STDOUT)
         if not wait_health(a.port):
@@ -182,7 +182,9 @@ def main():
         check("retry completed acquisition -> 409", st == 409, f"status={st}")
 
         st, _, _, text, opts = req(a.port, "GET", "/api/v1/options", headers=cookie_h)
-        check("options GET reports env-enabled IRC acquisition", st == 200 and opts.get("server_version") == "0.2.0" and opts.get("acquisition_enabled") is True and opts.get("acquisition_source") == "environment" and opts.get("irc_host") == "127.0.0.1" and opts.get("irc_port") == mock_port and opts.get("metadata_openlibrary") is True, f"status={st} {text[:260]}")
+        expected_version = os.environ.get("REDSPINE_VERSION_NAME", "")
+        version_ok = str(opts.get("server_version", "")) == expected_version if expected_version else str(opts.get("server_version", "")).startswith("0.2.")
+        check("options GET reports env-enabled IRC acquisition", st == 200 and version_ok and opts.get("acquisition_enabled") is True and opts.get("acquisition_source") == "environment" and opts.get("irc_host") == "127.0.0.1" and opts.get("irc_port") == mock_port and opts.get("metadata_openlibrary") is True, f"status={st} {text[:260]}")
         st, _, _, text, _ = req(a.port, "PUT", "/api/v1/options", {"acquisition_enabled": True, "irc_host": "irc.example", "irc_port": 6697, "irc_channel": "#ebooks", "irc_bot": "search", "irc_nick": "Redspine", "irc_ca_file": "", "irc_timeout_ms": 15000}, headers=cookie_h)
         check("options PUT without CSRF -> 403", st == 403, f"status={st} {text[:160]}")
         st, _, _, text, _ = req(a.port, "PUT", "/api/v1/options", {"acquisition_enabled": True, "irc_host": "irc.example", "irc_port": 0, "irc_channel": "#ebooks", "irc_bot": "search", "irc_nick": "Redspine", "irc_ca_file": "", "irc_timeout_ms": 15000}, headers=web)

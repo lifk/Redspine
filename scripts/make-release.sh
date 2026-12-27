@@ -19,7 +19,7 @@ mkdir -p "$OUT_DIR"
 SERVER_STAGE="$WORK/redspine-server"
 mkdir -p "$SERVER_STAGE/web" "$SERVER_STAGE/scripts"
 echo "Building redspine-server (release)…" >&2
-( cd "$ROOT" && "$BLOOD" build --release redspine_server.main -o "$SERVER_STAGE/redspine-server" ) >&2
+( cd "$ROOT" && BLOOD_BIN="$BLOOD" bash "$ROOT/scripts/build-server.sh" --release redspine_server.main -o "$SERVER_STAGE/redspine-server" ) >&2
 mkdir -p "$SERVER_STAGE/lib"
 ldd "$SERVER_STAGE/redspine-server" 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i ~ /^\//) print $i}' | while read -r lib; do
   base="$(basename "$lib")"

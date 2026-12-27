@@ -59,10 +59,10 @@ From the repository root, with Docker installed:
 
 ```bash
 cp .env.example .env        # optional: edit port/IRC settings
-docker compose up --build -d
+bash scripts/docker-up.sh   # passes the shared commit-count version into the image build
 ```
 
-Open <http://127.0.0.1:8080/view/> and create the owner account on the first visit. Everything is in one container: the Blood server, the JSON API and the embedded WebView. Data persists in the `redspine-data` named volume (`/data`); the image builds the server with the pinned Blood toolchain, so Docker is the only host requirement.
+Open <http://127.0.0.1:8080/view/> and create the owner account on the first visit. Everything is in one container: the Blood server, the JSON API and the embedded WebView. Data persists in the `redspine-data` named volume (`/data`); the image builds the server with the pinned Blood toolchain, so Docker is the only host requirement. The server reports the same `0.2.<commit_count>` version as the Android APK; `scripts/docker-up.sh` computes that from git (or set `REDSPINE_VERSION_NAME` / `REDSPINE_COMMIT_COUNT` yourself, e.g. `REDSPINE_COMMIT_COUNT="$(git rev-list --count HEAD)" docker compose build`).
 
 ```bash
 docker compose logs -f redspine   # follow logs
@@ -161,6 +161,7 @@ For HTTPS, use a certificate trusted by Android or supply a CA file in the app. 
 | `REDSPINE_IRC_NICK` | `Redspine` | Client nick |
 | `REDSPINE_IRC_CA_FILE` | system trust | Optional explicit CA bundle for private/test CAs |
 | `REDSPINE_IRC_TIMEOUT_MS` | `15000` | Connect/offer timeout in milliseconds |
+| `REDSPINE_IRC_JOIN_DELAY_MS` | `8000` | Wait after channel NAMES before sending `@search`/result echo (IRC Highway drops messages sent <~5s after JOIN) |
 | `REDSPINE_IRC_ALLOW_LOOPBACK=1` | off | Allow loopback DCC peers for local mock testing only |
 | `GOOGLE_BOOKS_API_KEY` | unset | Optional Google Books API key (can also be saved in Options; without it lookups fall back to Open Library when Google rate-limits) |
 | `HARDCOVER_API_KEY` | unset | Optional Hardcover GraphQL API token (can also be saved in Options; adds editions, series, genres, pages and covers) |

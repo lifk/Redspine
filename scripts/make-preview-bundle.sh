@@ -16,7 +16,7 @@ mkdir -p "$DIST_DIR"
 rm -rf "$OUT"
 mkdir -p "$OUT/web" "$OUT/scripts" "$OUT/fixtures"
 echo "Building redspine-server…" >&2
-( cd "$ROOT" && "$BLOOD" build --release redspine_server.main -o "$OUT/redspine-server" ) >&2
+( cd "$ROOT" && BLOOD_BIN="$BLOOD" bash "$ROOT/scripts/build-server.sh" --release redspine_server.main -o "$OUT/redspine-server" ) >&2
 mkdir -p "$OUT/lib"
 ldd "$OUT/redspine-server" 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i ~ /^\//) print $i}' | while read -r lib; do
   base="$(basename "$lib")"

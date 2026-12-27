@@ -396,7 +396,7 @@ def main():
         "REDSPINE_IRC_HOST": "127.0.0.1", "REDSPINE_IRC_PORT": str(acq_port),
         "REDSPINE_IRC_CHANNEL": "#ebooks", "REDSPINE_IRC_BOT": "search", "REDSPINE_IRC_NICK": "Redspine",
         "REDSPINE_IRC_CA_FILE": "packages/egress/fixtures/tls/ca.crt", "REDSPINE_IRC_ALLOW_LOOPBACK": "1",
-        "REDSPINE_IRC_TIMEOUT_MS": "5000",
+        "REDSPINE_IRC_TIMEOUT_MS": "5000", "REDSPINE_IRC_JOIN_DELAY_MS": "50",
     })
     srv_log = open(os.path.join(tmp, "server.log"), "wb")
     srv = subprocess.Popen([SERVER, "--port", str(port)], env=env, cwd=str(REPO), stdout=srv_log, stderr=subprocess.STDOUT)

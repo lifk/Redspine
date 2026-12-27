@@ -53,7 +53,15 @@ struct AppHost {
     pdf_image: ui.ImageId
     images_busy: bool
     last_scroll_ns: u64
+    last_touch_a: i32
+    last_touch_b: i32
 }
+
+// Matches BLOOD_ANDROID_EV_SCROLL_TOUCH in host/pkg/ui/android/host/native_activity.c:
+// direct-touch drag/fling scrolls need the pointer anchored for scroll targeting but must not
+// re-pick a hovered control when the frame commits.
+const EV_SCROLL_TOUCH_MOD: u32 = 0x00800000u32
+const EV_SCROLL_TOUCH_CLEAR: u32 = 0xFF7FFFFFu32
 
 struct HttpReply {
     connected: bool
@@ -2371,7 +2379,23 @@ priv fn handle_client_event(mut h: AppHost, handle: u64, ev: ui.engine.HostEvent
         }
         return 0u32
     }
-    ui.android.route(mut h.client_surface.inner.window, mut h.client, ev)
+    let touch_scroll = kind == ui.engine.EV_SCROLL && (ev.mods & EV_SCROLL_TOUCH_MOD) != 0u32
+    if touch_scroll {
+        // Anchor the pointer at the touch-down point so the scroll targets the same container,
+        // then clear hover before the frame commits (see EV_SCROLL_TOUCH_MOD).
+        let restore = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: h.last_touch_a, b: h.last_touch_b, t_ns: ev.t_ns }
+        ui.android.route(mut h.client_surface.inner.window, mut h.client, restore)
+    }
+    let routed_ev = if touch_scroll {
+        ui.engine.HostEvent { kind: ev.kind, mods: ev.mods & EV_SCROLL_TOUCH_CLEAR, a: ev.a, b: ev.b, t_ns: ev.t_ns }
+    } else {
+        ev
+    }
+    ui.android.route(mut h.client_surface.inner.window, mut h.client, routed_ev)
+    if touch_scroll {
+        let clear = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: -16, b: -16, t_ns: ev.t_ns }
+        ui.android.route(mut h.client_surface.inner.window, mut h.client, clear)
+    }
     let switched = handle_client_actions(mut h, handle)
     if switched != 0u32 { return switched }
     h.client_surface.inner.window.invalidate()
@@ -2423,6 +2447,8 @@ pub fn android_open(snapshot: [u8]) -> u64 {
         pdf_image: ui.ImageId.none(),
         images_busy: false,
         last_scroll_ns: 0u64,
+        last_touch_a: 0i32,
+        last_touch_b: 0i32,
     }
     match std.hot.try_box_new<AppHost>(move host) {
         .Ok(handle) => handle
@@ -2473,6 +2499,10 @@ pub fn android_event(
                     h.client_surface.inner.window.prefer(.Reduced)
                 }
                 h.state.now_ns = now_ns
+                if kind == ui.engine.EV_DOWN {
+                    h.last_touch_a = a
+                    h.last_touch_b = b
+                }
                 bootstrap(mut h.state)
                 let reader_mode = h.state.screen == redspine_android_core.Screen.Reader
                 let pairing_mode = !h.state.paired || h.state.token.len == 0u64 || h.state.screen == redspine_android_core.Screen.Pairing
@@ -2490,7 +2520,21 @@ pub fn android_event(
                 if !is_frame_only { sync_native_viewport(mut h, handle) }
                 if is_scroll_input { h.last_scroll_ns = now_ns }
                 let page_before = h.state.reader_page
-                ui.android.route(mut h.surface.inner.window, mut h.state, ev)
+                let touch_scroll = kind == ui.engine.EV_SCROLL && (mods & EV_SCROLL_TOUCH_MOD) != 0u32
+                if touch_scroll {
+                    let restore = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: h.last_touch_a, b: h.last_touch_b, t_ns: now_ns }
+                    ui.android.route(mut h.surface.inner.window, mut h.state, restore)
+                }
+                let routed_ev = if touch_scroll {
+                    ui.engine.HostEvent { kind: ev.kind, mods: ev.mods & EV_SCROLL_TOUCH_CLEAR, a: ev.a, b: ev.b, t_ns: ev.t_ns }
+                } else {
+                    ev
+                }
+                ui.android.route(mut h.surface.inner.window, mut h.state, routed_ev)
+                if touch_scroll {
+                    let clear = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: -16, b: -16, t_ns: now_ns }
+                    ui.android.route(mut h.surface.inner.window, mut h.state, clear)
+                }
                 if kind == ui.engine.EV_RESIZE && a > 0 && b > 0 {
                     h.native_view_w = a.to_f32() / 16.0
                     h.native_view_h = b.to_f32() / 16.0

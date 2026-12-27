@@ -21,6 +21,14 @@ import tempfile
 import time
 import urllib.parse
 
+
+def version_ok(value):
+    expected = os.environ.get("REDSPINE_VERSION_NAME", "")
+    if expected:
+        return value == expected
+    return isinstance(value, str) and value.startswith("0.2.") and value[4:].isdigit()
+
+
 TESTS = []
 PASS = 0
 FAIL = 0
@@ -144,7 +152,7 @@ def run_flow(client, state, start_owned, restart=None):
     # --- health + security headers ---
     st, h, raw = client.get("/healthz")
     obj = jbody(raw)
-    check("healthz 200 json", st == 200 and obj == {"status": "ok", "service": "redspine", "version": "0.2.0"}, f"{st} {raw!r}")
+    check("healthz 200 json", st == 200 and isinstance(obj, dict) and obj.get("status") == "ok" and obj.get("service") == "redspine" and version_ok(obj.get("version")), f"{st} {raw!r}")
     check("healthz security headers", header(h, "x-content-type-options") == "nosniff"
           and header(h, "x-frame-options") == "DENY"
           and header(h, "referrer-policy") == "no-referrer"
@@ -152,7 +160,7 @@ def run_flow(client, state, start_owned, restart=None):
           and header(h, "content-security-policy") == "default-src 'none'; frame-ancestors 'none'",
           str({k: h.get(k) for k in ("x-content-type-options", "cache-control", "content-security-policy")}))
     st2, _, raw2 = client.get("/api/v1/healthz")
-    check("api healthz 200", st2 == 200 and jbody(raw2) == {"status": "ok", "service": "redspine", "version": "0.2.0"}, f"{st2} {raw2!r}")
+    check("api healthz 200", st2 == 200 and isinstance(jbody(raw2), dict) and jbody(raw2).get("status") == "ok" and jbody(raw2).get("service") == "redspine" and version_ok(jbody(raw2).get("version")), f"{st2} {raw2!r}")
 
     # --- setup status / setup ---
     st, h, raw = client.get("/api/v1/setup/status")
