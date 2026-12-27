@@ -56,6 +56,8 @@ struct AppHost {
     last_client_scroll_ns: u64
     last_touch_a: i32
     last_touch_b: i32
+    covers_dirty: bool
+    last_status_tick_ns: u64
 }
 
 // Matches BLOOD_ANDROID_EV_SCROLL_TOUCH in host/pkg/ui/android/host/native_activity.c:
@@ -1346,8 +1348,8 @@ priv fn desired_cover_key(desired_slots: Vec<u32>, desired_urls: Vec<str>, slot:
 }
 
 // Returns true when cover work remains or slot content changed, so the host schedules another frame.
-priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> bool needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode } {
-    if !h.client_started { return false }
+priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool, bool) needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode } {
+    if !h.client_started { return (false, false) }
     let payload = redspine_client.ui.covers_payload(h.client)
     let desired_slots = Vec.new<u32>()
     let desired_urls = Vec.new<str>()
@@ -1423,7 +1425,7 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> bool 
             }
         }
     }
-    pending || changed
+    (changed, pending)
 }
 
 priv fn bytes_to_text(body: [u8]) -> str {
@@ -2083,6 +2085,8 @@ priv fn start_client_session(mut h: AppHost) needs { AndroidPlatform } {
     h.client_cover_tried.clear()
     h.client_cover_slots.clear()
     h.last_status = ""
+    h.covers_dirty = true
+    h.last_status_tick_ns = 0u64
     h.state.want_refresh = false
     h.state.want_status = false
     h.state.want_overview = false
@@ -2098,6 +2102,8 @@ priv fn reset_client_session(mut h: AppHost) {
     h.client_view_w = 0.0
     h.client_view_h = 0.0
     h.last_status = ""
+    h.covers_dirty = true
+    h.last_status_tick_ns = 0u64
 }
 
 priv fn apply_client_reader_prefs(mut h: AppHost) needs { std.sys.Fs, AndroidKeystore } {
@@ -2307,6 +2313,7 @@ priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.Win
         do_check_update(mut h.state)
         sync_client_platform_fields(mut h)
         write_status(h.state)
+        h.client_surface.inner.window.invalidate()
     }
     if h.client.want_app_update_open {
         h.client.want_app_update_open = false
@@ -2329,6 +2336,7 @@ priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.Win
             let title_b: [u8] = title
             if AndroidPlatform.share_download(uri_b, mime_b, title_b) == 0u64 {
                 h.client.download_error = "Could not open the share sheet".clone()
+                h.client_surface.inner.window.invalidate()
             }
         }
     }
@@ -2339,38 +2347,71 @@ priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.Win
     0u32
 }
 
-priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: bool, quiet_scroll: bool) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode } {
+priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: bool, quiet_scroll: bool, kind: u32) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode } {
     sync_client_viewport(mut h, handle)
     if quiet_scroll {
         // During an active drag/fling, only paint the scroll frame. Defer network,
         // cover decoding, media polling and status serialization until scrolling
         // has been idle for a beat; keep one trailing tick alive to settle that work.
-        h.client_surface.frame(h.client, handle)
+        h.client_surface.step(h.client, handle)
+        h.client_surface.show(handle)
         return client_surface_requests(mut h) | ui.android.REQ_WANTS_FRAME
     }
     sync_client_platform_fields(mut h)
-    let media_changed = advance_client_media(mut h)
-    let serviced_changed = service_client_requests(mut h)
-    if serviced_changed && h.state.paired && h.state.token.len > 0u64 && h.state.outbox.len() > 0u64 && !h.state.want_sync {
-        // Shared shell activity (for example its Refresh action) is also a natural retry point
-        // for reading progress queued by the native reader while offline.
-        h.state.want_sync = true
+    // Paint this event's own state change first (navigation, press, sheet open/close)
+    // so input feedback never waits behind socket I/O or cover decoding.
+    h.client_surface.step(h.client, handle)
+    h.client_surface.show(handle)
+    let is_tick = kind == ui.engine.EV_TICK
+    let still_moving = ui.Scene.wants_frame_now(h.client_surface.inner.window)
+    let media_active = h.media_stage != MediaStage.None
+    if is_tick && still_moving && !media_active {
+        // Animation frames only advance motion: skip network, covers, media and status work.
+        return client_surface_requests(mut h)
     }
-    if h.state.want_sync {
-        process_pending(mut h.state)
-        write_status(h.state)
+    let changed = false
+    if media_active {
+        if advance_client_media(mut h) { changed = true }
     }
-    let changed = media_changed || serviced_changed
+    if !is_tick || !still_moving {
+        let serviced = service_client_requests(mut h)
+        if serviced {
+            changed = true
+            if h.state.paired && h.state.token.len > 0u64 && h.state.outbox.len() > 0u64 && !h.state.want_sync {
+                // Shared shell activity (for example its Refresh action) is also a natural retry point
+                // for reading progress queued by the native reader while offline.
+                h.state.want_sync = true
+            }
+        }
+        if h.state.want_sync {
+            process_pending(mut h.state)
+            write_status(h.state)
+            changed = true
+        }
+    }
     if h.client.screen == redspine_client.model.Screen.Login || h.client.screen == redspine_client.model.Screen.Setup {
         let msg: str = if h.client.login_error.len() > 0u64 { h.client.login_error.clone() } else { "Session expired. Pair this device again.".clone() }
         return client_auth_lost(mut h, handle, msg)
     }
-    write_shared_status_if_changed(mut h)
+    if !is_tick { h.covers_dirty = true }
+    let cover_pending = false
+    if allow_covers && h.covers_dirty && !still_moving {
+        let cover_res = sync_client_covers(mut h, handle, if is_tick { 1u64 } else { 2u64 })
+        if cover_res.0 { changed = true }
+        cover_pending = cover_res.1
+        h.covers_dirty = cover_pending
+    }
+    let now_ns = h.state.now_ns
+    let do_status = !is_tick || changed || now_ns >= h.last_status_tick_ns + 100_000_000u64
+    if do_status {
+        write_shared_status_if_changed(mut h)
+        if is_tick { h.last_status_tick_ns = now_ns }
+    }
     if changed { h.client_surface.inner.window.invalidate() }
-    let extra: u32 = if allow_covers && sync_client_covers(mut h, handle, 2u64) { ui.android.REQ_WANTS_FRAME } else { 0u32 }
-    h.client_surface.frame(h.client, handle)
-    let media_active = h.media_stage != MediaStage.None
-    client_surface_requests(mut h) | extra | (if media_active { ui.android.REQ_WANTS_FRAME } else { 0u32 })
+    let out_req = client_surface_requests(mut h)
+    if changed || cover_pending { out_req = out_req | ui.android.REQ_WANTS_FRAME }
+    if h.media_stage != MediaStage.None { out_req = out_req | ui.android.REQ_WANTS_FRAME }
+    out_req
 }
 
 priv fn open_shared_main(mut h: AppHost, handle: u64, allow_covers: bool) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode } {
@@ -2383,15 +2424,23 @@ priv fn open_shared_main(mut h: AppHost, handle: u64, allow_covers: bool) -> u32
         process_pending(mut h.state)
     }
     sync_client_platform_fields(mut h)
+    if h.state.now_ns > 0u64 {
+        let tick_ev = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0, b: 0, t_ns: h.state.now_ns }
+        ui.android.route(mut h.client_surface.inner.window, mut h.client, tick_ev)
+    }
     h.client_surface.inner.window.invalidate()
-    client_frame_and_requests(mut h, handle, allow_covers, false)
+    client_frame_and_requests(mut h, handle, allow_covers, false, 0u32)
 }
 
 priv fn handle_client_event(mut h: AppHost, handle: u64, ev: ui.engine.HostEvent, kind: u32, a: i32) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, Pdfium } {
     if kind == ui.engine.EV_KEY && a == 27i32 {
+        // Advance the scene clock to this key event before mutating the model outside App.on,
+        // so enter/exit tracks start at the press time instead of a stale frame timestamp.
+        let tick_ev = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0, b: 0, t_ns: ev.t_ns }
+        ui.android.route(mut h.client_surface.inner.window, mut h.client, tick_ev)
         if h.client.handle_back() {
             h.client_surface.inner.window.invalidate()
-            return client_frame_and_requests(mut h, handle, true, false) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
+            return client_frame_and_requests(mut h, handle, true, false, ui.engine.EV_KEY) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
         }
         return 0u32
     }
@@ -2424,9 +2473,8 @@ priv fn handle_client_event(mut h: AppHost, handle: u64, ev: ui.engine.HostEvent
     }
     let quiet_scroll = kind == ui.engine.EV_TICK && h.last_client_scroll_ns > 0u64 &&
         ev.t_ns >= h.last_client_scroll_ns && ev.t_ns - h.last_client_scroll_ns < 140_000_000u64
-    if !quiet_scroll { h.client_surface.inner.window.invalidate() }
     let allow_covers = !quiet_scroll && kind != ui.engine.EV_MOVE && kind != ui.engine.EV_SCROLL && kind != ui.engine.EV_DOWN
-    client_frame_and_requests(mut h, handle, allow_covers, quiet_scroll)
+    client_frame_and_requests(mut h, handle, allow_covers, quiet_scroll, kind)
 }
 
 @export("blood_android_open")
@@ -2476,6 +2524,8 @@ pub fn android_open(snapshot: [u8]) -> u64 {
         last_client_scroll_ns: 0u64,
         last_touch_a: 0i32,
         last_touch_b: 0i32,
+        covers_dirty: true,
+        last_status_tick_ns: 0u64,
     }
     match std.hot.try_box_new<AppHost>(move host) {
         .Ok(handle) => handle

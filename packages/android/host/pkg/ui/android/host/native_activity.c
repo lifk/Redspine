@@ -2067,10 +2067,9 @@ static int blood_android_handle_back(BloodAndroidHost *host, const AInputEvent *
     }
     if (action != AKEY_EVENT_ACTION_UP) return 0;
     if (host->back_captured) {
+        // The DOWN was handled before the engine saw an Escape press, so don't dispatch a
+        // lone key-up (it would force a redundant repaint while the transition is animating).
         host->back_captured = false;
-        if (deliver) {
-            blood_android_dispatch_key(host, ev, BLOOD_ANDROID_EV_KEY_UP, UI_KEY_ESCAPE);
-        }
         return 1;
     }
     // System Back may dismiss the IME while focus remains (API 33+ predictive
@@ -2693,16 +2692,7 @@ static jboolean blood_android_jni_back_pressed(JNIEnv *env, jobject thiz) {
                 0,
                 false);
             if (alive && host->key_handled && !host->trapped) {
-                (void)blood_android_dispatch_pinned(
-                    host,
-                    BLOOD_ANDROID_EV_KEY_UP,
-                    0u,
-                    UI_KEY_ESCAPE,
-                    0,
-                    blood_android_mono_ns(),
-                    NULL,
-                    0,
-                    false);
+                // Back navigation is handled on the key press; skip a synthetic key-up repaint.
                 handled = JNI_TRUE;
                 (void)blood_android_unpin(host);
                 break;

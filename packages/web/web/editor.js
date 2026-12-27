@@ -59,17 +59,25 @@ export function bindEditor(b, id, commit, onCompositionSettled = null) {
     e.inputType === 'insertCompositionText' || e.inputType === 'deleteCompositionText' ||
     e.inputType === 'insertFromComposition' || e.inputType === 'deleteByComposition')
   const applySync = (value, focused, nextRev, nextAnchor, nextCaret, updateSelection = true) => {
+    const valueChanged = b.value !== value
+    const revChanged = nextRev !== rev
     current = value
-    if (b.value !== current) b.value = current
+    if (valueChanged) b.value = current
     rev = nextRev
     if (!focused) return
     anchor = nextAnchor
     caret = nextCaret
     if (!updateSelection || b.readOnly) return
     const a = unitsTo(current, anchor), z = unitsTo(current, caret)
-    if (b.selectionStart !== Math.min(a, z) || b.selectionEnd !== Math.max(a, z) ||
+    const lo = Math.min(a, z), hi = Math.max(a, z)
+    // A local selection change (for example after a transition frame) can reach
+    // the DOM before its selectionchange event reaches Blood. Keep that selection
+    // when the synced value and revision did not change, so frames never reset it.
+    if (!valueChanged && !revChanged &&
+        (b.selectionStart !== lo || b.selectionEnd !== hi)) return
+    if (b.selectionStart !== lo || b.selectionEnd !== hi ||
         (a !== z && (b.selectionDirection === 'backward') !== (a > z))) {
-      b.setSelectionRange(Math.min(a, z), Math.max(a, z), a > z ? 'backward' : 'forward')
+      b.setSelectionRange(lo, hi, a > z ? 'backward' : 'forward')
     }
   }
   const flushPending = (updateSelection = true) => {

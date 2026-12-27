@@ -250,6 +250,16 @@ def wait_text(m, needle, direction=1, timeout=30.0):
 
 def click_label(m, label, direction=1, index=0):
     r = bring_control(m, label, direction, index=index)
+    # Wait for scroll motion and screen/menu transitions to settle before clicking.
+    for _ in range(8):
+        time.sleep(0.05)
+        cur = control_rect(m, label, index)
+        if not cur:
+            break
+        stable = abs(cur["x"] - r["x"]) < 0.5 and abs(cur["y"] - r["y"]) < 0.5
+        r = cur
+        if stable:
+            break
     m.pointer_click(r["x"], r["y"])
     time.sleep(0.08)
 
