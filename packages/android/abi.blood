@@ -3,6 +3,17 @@
 /// lives in redspine_android_core.
 namespace redspine_android
 
+@derive(Copy, Eq)
+enum MediaStage {
+    None
+    PickingBook
+    UploadingBook
+    CompletingBook
+    AnalyzingBook
+    PickingCover
+    UploadingCover
+}
+
 struct AppHost {
     surface: ui.android.Surface<redspine_android_core.Msg>
     state: redspine_android_core.AppState
@@ -12,15 +23,31 @@ struct AppHost {
     client_view_w: f32
     client_view_h: f32
     client_cover_tried: Vec<str>
+    client_cover_slots: Vec<str>
     platform_loaded: bool
     app_version: str
     app_version_code: u64
     last_status: str
+    media_stage: MediaStage
+    upload_name: str
+    upload_mime: str
+    upload_data: Vec<u8>
+    upload_total: u64
+    upload_offset: u64
+    upload_id: str
+    upload_chunk_size: u64
+    upload_complete_body: str
+    upload_complete_text: str
+    upload_stage_id: str
+    upload_analyze_attempts: u64
+    upload_analyze_next_ns: u64
+    cover_path: str
+    cover_data: Vec<u8>
+    cover_name: str
+    cover_mime: str
     pdf_doc: Option<std.ffi.MutPtr<u8>>
     pdf_doc_path: str
     pdf_image: ui.ImageId
-    cover_tried: Vec<str>
-    covers_busy: bool
     images_busy: bool
     last_scroll_ns: u64
 }
@@ -53,7 +80,7 @@ pub shareable extern service Pdfium {
 
 /// Android platform HTTPS via HttpsURLConnection (system trust + optional explicit CA file).
 pub shareable extern service AndroidHttps {
-    priv fn request(method: [u8], url: [u8], bearer: [u8], body: [u8], timeout_ms: u32, ca_file: [u8]) -> Option<std.ffi.MutPtr<u8>> = "redspine_android_https_request";
+    priv fn request(method: [u8], url: [u8], bearer: [u8], body: [u8], timeout_ms: u32, ca_file: [u8], content_type: [u8], extra_headers: [u8]) -> Option<std.ffi.MutPtr<u8>> = "redspine_android_https_request";
     priv fn status(handle: std.ffi.MutPtr<u8>) -> i64 = "redspine_android_https_status";
     priv fn error(handle: std.ffi.MutPtr<u8>, mut out: [u8]) -> i64 = "redspine_android_https_error";
     priv fn body_len(handle: std.ffi.MutPtr<u8>) -> u64 = "redspine_android_https_body_len";
@@ -71,6 +98,37 @@ pub shareable extern service AndroidPlatform {
     priv fn version_code() -> u64 = "redspine_android_platform_version_code";
     priv fn version_name(mut out: [u8]) -> u64 = "redspine_android_platform_version_name";
     priv fn open_url(url: [u8]) -> u64 = "redspine_android_platform_open_url";
+    priv fn pick_document(kind: [u8]) -> u64 = "redspine_android_platform_pick_document";
+    priv fn pick_poll() -> u64 = "redspine_android_platform_pick_poll";
+    priv fn pick_clear() -> u64 = "redspine_android_platform_pick_clear";
+    priv fn save_download(name: [u8], mime: [u8], src: [u8], mut out: [u8]) -> u64 = "redspine_android_platform_save_download";
+    priv fn share_download(uri: [u8], mime: [u8], title: [u8]) -> u64 = "redspine_android_platform_share_download";
+}
+
+@derive(std.Json)
+struct UploadCreateBody {
+    filename: str
+    byte_size: u64
+}
+
+@derive(std.Json)
+struct DownloadSavedBody {
+    name: str
+    uri: str
+}
+
+@derive(std.Json)
+struct MediaProblem {
+    code: str
+    detail: str
+}
+
+@derive(std.Json)
+struct CompletePollBody {
+    staged_import_id: str
+    state: str
+    error_code: str
+    job_id: str
 }
 
 /// Android Keystore AES-256-GCM token encryption (key alias redspine_token_v1).
@@ -252,14 +310,15 @@ priv fn bootstrap(mut s: redspine_android_core.AppState) needs { std.sys.Fs, And
 // HTTP/1.1 client over std.sys.Net TCP (plain HTTP only; no TLS on Android yet)
 // ---------------------------------------------------------------------------
 
-priv fn https_request(method: str, url: str, path: str, bearer: str, body: str, ca_file: str) -> HttpReply needs { AndroidHttps } {
+priv fn https_request_bytes(method: str, url: str, path: str, bearer: str, body: [u8], content_type: str, extra_headers: str, ca_file: str) -> HttpReply needs { AndroidHttps } {
     let full_url = "${url}${path}"
     let method_b: [u8] = method
     let url_b: [u8] = full_url
     let bearer_b: [u8] = bearer
-    let body_b: [u8] = body
     let ca_b: [u8] = ca_file
-    let handle = match AndroidHttps.request(method_b, url_b, bearer_b, body_b, 15000u32, ca_b) {
+    let ct_b: [u8] = content_type
+    let ex_b: [u8] = extra_headers
+    let handle = match AndroidHttps.request(method_b, url_b, bearer_b, body, 15000u32, ca_b, ct_b, ex_b) {
         .Some(h) => h
         .None => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "HTTPS request failed: TLS unavailable".clone() }
     }
@@ -286,6 +345,89 @@ priv fn https_request(method: str, url: str, path: str, bearer: str, body: str, 
     let body_view = body_buf.view_of()
     for k in 0..blen { out.push(body_view[k]) }
     HttpReply { connected: true, status: status_i.to_u16(), body: out, error: "".clone() }
+}
+
+priv fn https_request(method: str, url: str, path: str, bearer: str, body: str, ca_file: str) -> HttpReply needs { AndroidHttps } {
+    let body_b: [u8] = body
+    https_request_bytes(method, url, path, bearer, body_b, "", "", ca_file)
+}
+
+priv fn http_request_bytes(method: str, url: str, path: str, bearer: str, body: [u8], content_type: str, extra_headers: str, ca_file: str) -> HttpReply needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    let parsed = match redspine_android_core.parse_server_url(url) {
+        .Some(a) => a
+        .None => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Invalid server URL".clone() }
+    }
+    if parsed.tls {
+        return https_request_bytes(method, url, path, bearer, body, content_type, extra_headers, ca_file)
+    }
+    let host_header = "${parsed.host}:${parsed.port}"
+    let addr: std.sys.SocketAddr = if parsed.host == "localhost" {
+        std.sys.SocketAddr.localhost(parsed.port)
+    } else {
+        let addr_opt: Option<std.sys.SocketAddr> = try { Option.Some(std.sys.SocketAddr.parse_ip(parsed.host, parsed.port)?) } catch { _ => Option.None }
+        match addr_opt {
+            .Some(a) => a
+            .None => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Invalid server host".clone() }
+        }
+    }
+    let deadline = std.os.Timespec { sec: 5, nsec: 0 }
+    let connect_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect(addr, Option.Some(deadline))?)
+    } catch {
+        e => .Err(e)
+    }
+    let fd: std.os.Fd = match connect_res {
+        .Ok(f) => f
+        .Err(e) => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Connection failed: ${e}" }
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let auth = if bearer.len > 0u64 { "Authorization: Bearer ${bearer}\r\n" } else { "" }
+    let head = "${method} ${path} HTTP/1.1\r\nHost: ${host_header}\r\nAccept: application/json\r\n"
+    head.push(auth)
+    if body.len() > 0u64 {
+        let ct = if content_type.len() > 0u64 { content_type.clone() } else { "application/json".clone() }
+        head.push("Content-Type: ${ct}\r\n")
+        head.push("Content-Length: ${body.len()}\r\n")
+    }
+    if extra_headers.len() > 0u64 {
+        head.push(extra_headers)
+        if !std.text.ends_with(extra_headers.clone(), "\n") { head.push("\r\n") }
+    }
+    head.push("Connection: close\r\n\r\n")
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(head)
+    wire.push_bytes(body)
+    let send_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(fd, wire.view_of())?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match send_res {
+        .Ok(_) => {}
+        .Err(e) => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Send failed: ${e}" }
+    }
+    let rx = std.bytes.Bytes.new()
+    let done = false
+    let read_err = ""
+    while !done {
+        let rr: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv(fd, mut rx)?)
+        } catch {
+            e => .Err(e)
+        }
+        match rr {
+            .Ok(n) => { if n == 0u64 { done = true } }
+            .Err(e) => { read_err = "Read failed: ${e}"; done = true }
+        }
+    }
+    if read_err.len() > 0u64 {
+        return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: move read_err }
+    }
+    match redspine_android_core.parse_http_response(rx.view_of()) {
+        .Some(resp) => HttpReply { connected: true, status: resp.status, body: move resp.body, error: "".clone() }
+        .None => HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Malformed HTTP response".clone() }
+    }
 }
 
 priv fn http_request(method: str, url: str, path: str, bearer: str, body: str, ca_file: str) -> HttpReply needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
@@ -927,54 +1069,6 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
     changed
 }
 
-priv fn cover_known(h: AppHost, book_id: str) -> bool {
-    for i in 0..h.state.covers.len() {
-        if h.state.covers[i].book_id == book_id { return true }
-    }
-    for i in 0..h.cover_tried.len() {
-        if h.cover_tried[i] == book_id { return true }
-    }
-    false
-}
-
-priv fn sync_covers(mut h: AppHost, handle: u64, budget_in: u64) -> bool needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode } {
-    if !(h.state.screen is redspine_android_core.Screen.Catalog) || !h.state.paired || h.state.token.len == 0u64 { return false }
-    let changed = false
-    let budget: u64 = budget_in
-    while budget > 0u64 {
-        let books_n = h.state.books.len()
-        let idx: i64 = -1i64
-        let url: str = ""
-        for i in 0..books_n {
-            let b = h.state.books[i]
-            if b.cover_thumb_url.len == 0u64 && b.cover_url.len == 0u64 { continue }
-            if cover_known(h, b.id.clone()) { continue }
-            idx = i.to_i64()
-            url = if b.cover_thumb_url.len > 0u64 { b.cover_thumb_url.clone() } else { b.cover_url.clone() }
-            break
-        }
-        if idx < 0i64 { break }
-        let book_id = h.state.books[idx.to_u64()].id.clone()
-        h.cover_tried.push(book_id.clone())
-        let reply = http_request("GET", h.state.server_url.clone(), url, h.state.token.clone(), "", h.state.ca_file.clone())
-        changed = true
-        budget -= 1u64
-        if !reply.connected || reply.status != 200u16 || reply.body.len() == 0u64 { continue }
-        let max_dim: u32 = 144u32
-        let max_bytes: u64 = 144u64 * 144u64 * 4u64
-        let rgba = std.bytes.Bytes.zeroed(max_bytes)
-        let packed = AndroidImageDecode.decode(reply.body.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim)
-        if packed == 0u64 { continue }
-        let w: u64 = (packed >> 32u64) & 0xFFFFFFFFu64
-        let hh: u64 = packed & 0xFFFFFFFFu64
-        if w == 0u64 || hh == 0u64 || w * hh * 4u64 > max_bytes { continue }
-        let img = pdf_upload_image(handle, ui.ImageId.none(), rgba.view_of()[0..w * hh * 4u64], w, hh)
-        if ui.ImageId.is_none(img) { continue }
-        redspine_android_core.update(mut h.state, redspine_android_core.Msg.CoverLoaded(book_id, img, w, hh))
-    }
-    changed
-}
-
 fn reader_image_known(s: redspine_android_core.AppState, src: str) -> bool {
     for i in 0..s.reader_images.len() {
         if s.reader_images[i].src == src { return true }
@@ -1175,6 +1269,47 @@ priv fn str_list_contains(items: Vec<str>, needle: str) -> bool {
     false
 }
 
+priv fn remove_list_prefix(items: Vec<str>, prefix: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..items.len() {
+        let it = items[i].clone()
+        if !it.starts_with(prefix.clone()) { out.push(it) }
+    }
+    out
+}
+
+priv fn cover_slot_key(slot: u32, url: str) -> str {
+    let out = ""
+    out.push_u64(slot.to_u64())
+    out.push("|")
+    out.push(url)
+    out
+}
+
+priv fn cover_slot_url(h: AppHost, slot: u32) -> str {
+    let prefix = ""
+    prefix.push_u64(slot.to_u64())
+    prefix.push("|")
+    for i in 0..h.client_cover_slots.len() {
+        let e = h.client_cover_slots[i]
+        if e.starts_with(prefix.clone()) { return e.clone() }
+    }
+    "".clone()
+}
+
+priv fn cover_slot_set(mut h: AppHost, slot: u32, url: str) {
+    let prefix = ""
+    prefix.push_u64(slot.to_u64())
+    prefix.push("|")
+    let out = Vec.new<str>()
+    for i in 0..h.client_cover_slots.len() {
+        let e = h.client_cover_slots[i].clone()
+        if !e.starts_with(prefix.clone()) { out.push(e) }
+    }
+    if url.len() > 0u64 { out.push(cover_slot_key(slot, url)) }
+    h.client_cover_slots = move out
+}
+
 priv fn upload_client_external(handle: u64, slot_raw: u32, rgba: [u8], w: u64, h: u64) -> bool needs { ui.WindowHost } {
     match ui.ExternalSlot.new(slot_raw) {
         .Some(slot) => {
@@ -1189,12 +1324,32 @@ priv fn upload_client_external(handle: u64, slot_raw: u32, rgba: [u8], w: u64, h
     }
 }
 
-// Returns true when more cover slots remain than this call's budget fetched.
+priv fn clear_client_external(handle: u64, slot_raw: u32) needs { ui.WindowHost } {
+    match ui.ExternalSlot.new(slot_raw) {
+        .Some(slot) => {
+            let win = ui.Window.adopt(handle, ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+            if ui.Window.is_open(win) {
+                ui.Window.clear_external(mut win, slot)
+            }
+            let _ = ui.Window.detach(move win)
+        }
+        .None => {}
+    }
+}
+
+priv fn desired_cover_key(desired_slots: Vec<u32>, desired_urls: Vec<str>, slot: u32) -> str {
+    for j in 0..desired_slots.len() {
+        if desired_slots[j] == slot { return cover_slot_key(slot, desired_urls[j].clone()) }
+    }
+    "".clone()
+}
+
+// Returns true when cover work remains or slot content changed, so the host schedules another frame.
 priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> bool needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode } {
     if !h.client_started { return false }
     let payload = redspine_client.ui.covers_payload(h.client)
-    let budget = budget_in
-    let mut_pending = false
+    let desired_slots = Vec.new<u32>()
+    let desired_urls = Vec.new<str>()
     let i = 0u64
     while i < payload.len {
         let end = i
@@ -1207,35 +1362,474 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> bool 
                 let slot = parse_slot_u32(entry[0..k])
                 let url = entry[k + 1u64..entry.len].trim().clone()
                 if slot > 0u32 && slot <= 64u32 && url.len > 0u64 && !std.text.ends_with(url.clone(), ".svg") {
-                    let key = "${slot}|${url}"
-                    if !str_list_contains(h.client_cover_tried.clone(), key.clone()) {
-                        if budget == 0u64 {
-                            mut_pending = true
-                            break
-                        }
-                        h.client_cover_tried.push(key)
-                        budget = budget - 1u64
-                        let reply = http_request("GET", h.state.server_url.clone(), url, h.state.token.clone(), "", h.state.ca_file.clone())
-                        if reply.connected && reply.status == 200u16 && reply.body.len() > 0u64 {
-                            let max_dim: u32 = 256u32
-                            let max_bytes: u64 = 256u64 * 256u64 * 4u64
-                            let rgba = std.bytes.Bytes.zeroed(max_bytes)
-                            let packed = AndroidImageDecode.decode(reply.body.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim)
-                            if packed != 0u64 {
-                                let w: u64 = (packed >> 32u64) & 0xFFFFFFFFu64
-                                let hh: u64 = packed & 0xFFFFFFFFu64
-                                if w > 0u64 && hh > 0u64 && w * hh * 4u64 <= max_bytes {
-                                    let _ = upload_client_external(handle, slot, rgba.view_of()[0..w * hh * 4u64], w, hh)
-                                }
-                            }
-                        }
-                    }
+                    desired_slots.push(slot)
+                    desired_urls.push(url)
                 }
             }
         }
         i = if end < payload.len { end + 1u64 } else { payload.len }
     }
-    mut_pending
+    let changed = false
+    // Drop slots that left the screen or point at a different URL, clearing their GPU texture
+    // and retry state so returning to a screen fetches and paints the right cover again.
+    let kept = Vec.new<str>()
+    for i in 0..h.client_cover_slots.len() {
+        let entry = h.client_cover_slots[i].clone()
+        let bar = entry.find("|") ?? 0u64
+        let slot = parse_slot_u32(entry[0..bar])
+        let want_key = desired_cover_key(desired_slots.clone(), desired_urls.clone(), slot)
+        if want_key.len() > 0u64 && entry == want_key {
+            kept.push(entry)
+        } else {
+            clear_client_external(handle, slot)
+            let prefix = ""
+            prefix.push_u64(slot.to_u64())
+            prefix.push("|")
+            h.client_cover_tried = remove_list_prefix(h.client_cover_tried.clone(), prefix)
+            changed = true
+        }
+    }
+    h.client_cover_slots = move kept
+    let budget = budget_in
+    let pending = false
+    for j in 0..desired_slots.len() {
+        let slot = desired_slots[j]
+        let url = desired_urls[j].clone()
+        let key = cover_slot_key(slot, url.clone())
+        if cover_slot_url(h, slot) == key { continue }
+        if str_list_contains(h.client_cover_tried.clone(), key.clone()) { continue }
+        if budget == 0u64 {
+            pending = true
+            break
+        }
+        budget = budget - 1u64
+        h.client_cover_tried.push(key.clone())
+        let reply = http_request("GET", h.state.server_url.clone(), url, h.state.token.clone(), "", h.state.ca_file.clone())
+        if reply.connected && reply.status == 200u16 && reply.body.len() > 0u64 {
+            let max_dim: u32 = 256u32
+            let max_bytes: u64 = 256u64 * 256u64 * 4u64
+            let rgba = std.bytes.Bytes.zeroed(max_bytes)
+            let packed = AndroidImageDecode.decode(reply.body.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim)
+            if packed != 0u64 {
+                let w: u64 = (packed >> 32u64) & 0xFFFFFFFFu64
+                let hh: u64 = packed & 0xFFFFFFFFu64
+                if w > 0u64 && hh > 0u64 && w * hh * 4u64 <= max_bytes {
+                    if upload_client_external(handle, slot, rgba.view_of()[0..w * hh * 4u64], w, hh) {
+                        cover_slot_set(mut h, slot, url)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    pending || changed
+}
+
+priv fn bytes_to_text(body: [u8]) -> str {
+    if body.len() == 0u64 { return "".clone() }
+    try { std.bytes.to_str(body)? } catch { _ => "".clone() }
+}
+
+priv fn media_problem_body(code: str, detail: str) -> str {
+    std.json.encode(MediaProblem { code: code.clone(), detail: detail.clone() })
+}
+
+priv fn clear_media_task(mut h: AppHost) {
+    h.media_stage = MediaStage.None
+    h.upload_name = ""
+    h.upload_mime = ""
+    h.upload_data.clear()
+    h.upload_total = 0u64
+    h.upload_offset = 0u64
+    h.upload_id = ""
+    h.upload_chunk_size = 0u64
+    h.upload_complete_body = ""
+    h.upload_complete_text = ""
+    h.upload_stage_id = ""
+    h.upload_analyze_attempts = 0u64
+    h.upload_analyze_next_ns = 0u64
+    h.cover_path = ""
+    h.cover_data.clear()
+    h.cover_name = ""
+    h.cover_mime = ""
+}
+
+priv fn media_finish(mut h: AppHost, status: u32, body: str) {
+    let stage = h.media_stage
+    let was_upload = stage == .PickingBook || stage == .UploadingBook || stage == .CompletingBook || stage == .AnalyzingBook
+    clear_media_task(mut h)
+    if was_upload {
+        h.client.upload_progress = 0u64
+        h.client.upload_phase = ""
+        h.client.upload_filename = ""
+        h.client.want_cancel_upload = false
+    } else {
+        h.client.cover_phase = ""
+    }
+    h.client.on_response(status, body)
+}
+
+priv fn cancel_remote_upload(h: AppHost, upload_id: str) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    if upload_id.len() == 0u64 { return }
+    let path = "/api/v1/uploads/${upload_id}"
+    let _ = http_request("DELETE", h.state.server_url.clone(), path, h.state.token.clone(), "", h.state.ca_file.clone())
+}
+
+priv fn start_upload_pick(mut h: AppHost, complete_body: str) needs { AndroidPlatform } {
+    clear_media_task(mut h)
+    h.upload_complete_body = complete_body.clone()
+    h.client.upload_progress = 0u64
+    h.client.upload_phase = "Choosing file…".clone()
+    h.client.upload_filename = ""
+    h.client.want_cancel_upload = false
+    let kind_text = "book"
+    let kind_b: [u8] = kind_text
+    if AndroidPlatform.pick_document(kind_b) == 0u64 {
+        media_finish(mut h, 422u32, media_problem_body("picker_unavailable".clone(), "No file picker is available".clone()))
+        return
+    }
+    h.media_stage = MediaStage.PickingBook
+}
+
+priv fn start_cover_pick(mut h: AppHost, path: str) needs { AndroidPlatform } {
+    clear_media_task(mut h)
+    h.cover_path = path.clone()
+    h.client.cover_phase = "Choosing cover image…".clone()
+    let kind_text = "cover"
+    let kind_b: [u8] = kind_text
+    if AndroidPlatform.pick_document(kind_b) == 0u64 {
+        media_finish(mut h, 422u32, media_problem_body("picker_unavailable".clone(), "No file picker is available".clone()))
+        return
+    }
+    h.media_stage = MediaStage.PickingCover
+}
+
+priv fn poll_pick_result(mut h: AppHost) -> bool needs { std.sys.Fs, AndroidPlatform } {
+    if AndroidPlatform.pick_poll() == 0u64 { return false }
+    let meta_path = "${redspine_android_core.FILES_DIR}/bridge_pick.txt"
+    let bin_path = "${redspine_android_core.FILES_DIR}/bridge_pick.bin"
+    let meta = match read_text_path(meta_path) {
+        .Some(text) => text
+        .None => "".clone()
+    }
+    let status = "".clone()
+    let name = "".clone()
+    let mime = "".clone()
+    let detail = "".clone()
+    let lines = std.text.split(meta, "\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim().clone()
+        if line.len() == 0u64 { continue }
+        let eq_opt: Option<u64> = try { Option.Some(line.find("=")?) } catch { _ => Option.None }
+        let eq = match eq_opt {
+            .Some(pos) => pos
+            .None => continue
+        }
+        let key = line[0..eq].trim()
+        let value = line[eq + 1u64..line.len].trim().clone()
+        if key == "status" { status = value }
+        else if key == "name" { name = value }
+        else if key == "mime" { mime = value }
+        else if key == "detail" { detail = value }
+    }
+    let data = if status == "ok" {
+        let bytes_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(bin_path.clone())?) } catch { _ => Option.None }
+        match bytes_opt {
+            .Some(bytes) => bytes
+            .None => Vec.new<u8>()
+        }
+    } else {
+        Vec.new<u8>()
+    }
+    let _ = AndroidPlatform.pick_clear()
+    if status != "ok" {
+        let message = if detail.len() > 0u64 {
+            detail.clone()
+        } else if status == "canceled" {
+            "File selection canceled".clone()
+        } else {
+            "Could not read selected file".clone()
+        }
+        media_finish(mut h, 422u32, media_problem_body(status.clone(), message))
+        return true
+    }
+    if data.len() == 0u64 {
+        media_finish(mut h, 422u32, media_problem_body("empty_file".clone(), "The selected file is empty".clone()))
+        return true
+    }
+    if h.media_stage == MediaStage.PickingBook {
+        if data.len() > 33554432u64 {
+            media_finish(mut h, 422u32, media_problem_body("too_large".clone(), "File is larger than 32 MiB".clone()))
+            return true
+        }
+        h.upload_name = name
+        h.upload_mime = mime
+        h.upload_data = move data
+        h.upload_total = h.upload_data.len()
+        h.upload_offset = 0u64
+        h.upload_id = ""
+        h.upload_chunk_size = 0u64
+        h.client.upload_filename = h.upload_name.clone()
+        h.client.upload_progress = 0u64
+        h.client.upload_phase = "Uploading…".clone()
+        h.media_stage = MediaStage.UploadingBook
+        return true
+    }
+    if h.media_stage == MediaStage.PickingCover {
+        if data.len() > 2000000u64 {
+            media_finish(mut h, 422u32, media_problem_body("too_large".clone(), "Cover image is larger than 2 MiB".clone()))
+            return true
+        }
+        h.cover_name = name
+        h.cover_mime = mime
+        h.cover_data = move data
+        h.client.cover_phase = "Uploading cover…".clone()
+        h.media_stage = MediaStage.UploadingCover
+        return true
+    }
+    false
+}
+
+priv fn advance_upload_book(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    if h.client.want_cancel_upload {
+        let uid = h.upload_id.clone()
+        cancel_remote_upload(h, uid)
+        media_finish(mut h, 422u32, media_problem_body("upload_canceled".clone(), "Upload canceled".clone()))
+        return true
+    }
+    if h.upload_id.len() == 0u64 {
+        let create_body = std.json.encode(UploadCreateBody { filename: h.upload_name.clone(), byte_size: h.upload_total })
+        let reply = http_request("POST", h.state.server_url.clone(), "/api/v1/uploads", h.state.token.clone(), create_body, h.state.ca_file.clone())
+        let text = bytes_to_text(reply.body.view_of())
+        if !reply.connected {
+            media_finish(mut h, 0u32, media_problem_body("network_error".clone(), "Upload failed: ${reply.error}".clone()))
+            return true
+        }
+        if reply.status != 201u16 {
+            media_finish(mut h, reply.status.to_u32(), text)
+            return true
+        }
+        let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(text.clone())?) } catch { _ => Option.None }
+        let parsed = match parsed_opt {
+            .Some(v) => v
+            .None => {
+                media_finish(mut h, 500u32, media_problem_body("bad_response".clone(), "Upload create response was invalid".clone()))
+                return true
+            }
+        }
+        let uid = redspine_client.model.field_str(parsed.clone(), "upload_id")
+        if uid.len() == 0u64 {
+            media_finish(mut h, 500u32, media_problem_body("bad_response".clone(), "Upload create response had no upload_id".clone()))
+            return true
+        }
+        let chunk = redspine_client.model.field_u64(parsed.clone(), "chunk_size")
+        if chunk == 0u64 || chunk > 524288u64 { chunk = 524288u64 }
+        h.upload_id = uid
+        h.upload_chunk_size = chunk
+        h.upload_offset = 0u64
+        h.client.upload_progress = 0u64
+        h.client.upload_phase = "Uploading 0%".clone()
+        return true
+    }
+    let chunk_size = if h.upload_chunk_size == 0u64 { 524288u64 } else { h.upload_chunk_size }
+    let start = h.upload_offset
+    let end = std.num.min<u64>(start + chunk_size, h.upload_total)
+    let range = "Content-Range: bytes ${start}-${end - 1u64}/${h.upload_total}\r\n"
+    let path = "/api/v1/uploads/${h.upload_id}"
+    let reply = http_request_bytes("PUT", h.state.server_url.clone(), path, h.state.token.clone(), h.upload_data.view_of()[start..end], "", range, h.state.ca_file.clone())
+    let text = bytes_to_text(reply.body.view_of())
+    if !reply.connected {
+        let uid = h.upload_id.clone()
+        cancel_remote_upload(h, uid)
+        media_finish(mut h, 0u32, media_problem_body("network_error".clone(), "Upload failed: ${reply.error}".clone()))
+        return true
+    }
+    if reply.status != 200u16 {
+        let uid = h.upload_id.clone()
+        cancel_remote_upload(h, uid)
+        media_finish(mut h, reply.status.to_u32(), text)
+        return true
+    }
+    let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(text.clone())?) } catch { _ => Option.None }
+    let next_opt: Option<u64> = match parsed_opt {
+        .Some(v) => {
+            let next = redspine_client.model.field_u64(v.clone(), "next_offset")
+            if next > start && next <= h.upload_total { Option.Some(next) } else { Option.None }
+        }
+        .None => Option.None
+    }
+    let next = match next_opt {
+        .Some(n) => n
+        .None => {
+            let uid = h.upload_id.clone()
+            cancel_remote_upload(h, uid)
+            media_finish(mut h, 0u32, media_problem_body("upload_stalled".clone(), "Upload did not advance past offset ${start}".clone()))
+            return true
+        }
+    }
+    h.upload_offset = next
+    let pct = next * 100u64 / h.upload_total
+    if pct > 100u64 { pct = 100u64 }
+    h.client.upload_progress = pct
+    if next >= h.upload_total {
+        h.client.upload_phase = "Finalizing…".clone()
+        h.media_stage = MediaStage.CompletingBook
+    } else {
+        h.client.upload_phase = "Uploading ${pct}%".clone()
+    }
+    true
+}
+
+priv fn advance_complete_book(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    if h.client.want_cancel_upload {
+        let uid = h.upload_id.clone()
+        cancel_remote_upload(h, uid)
+        media_finish(mut h, 422u32, media_problem_body("upload_canceled".clone(), "Upload canceled".clone()))
+        return true
+    }
+    let path = "/api/v1/uploads/${h.upload_id}/complete"
+    let reply = http_request("POST", h.state.server_url.clone(), path, h.state.token.clone(), h.upload_complete_body.clone(), h.state.ca_file.clone())
+    let text = bytes_to_text(reply.body.view_of())
+    if !reply.connected {
+        media_finish(mut h, 0u32, media_problem_body("network_error".clone(), "Upload failed: ${reply.error}".clone()))
+        return true
+    }
+    if reply.status != 201u16 {
+        media_finish(mut h, reply.status.to_u32(), text)
+        return true
+    }
+    let res_opt = redspine_client.model.parse_complete(text.clone())
+    match res_opt {
+        .Some(res) => {
+            if res.state == "awaiting_analysis" && res.staged_import_id.len() > 0u64 {
+                h.upload_stage_id = res.staged_import_id.clone()
+                h.upload_complete_text = text
+                h.upload_analyze_attempts = 0u64
+                h.upload_analyze_next_ns = h.state.now_ns + 250_000_000u64
+                h.client.upload_progress = 100u64
+                h.client.upload_phase = "Analyzing…".clone()
+                h.media_stage = MediaStage.AnalyzingBook
+                return true
+            }
+            media_finish(mut h, 201u32, text)
+            return true
+        }
+        .None => {
+            media_finish(mut h, 201u32, text)
+            return true
+        }
+    }
+}
+
+priv fn advance_analyze_book(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    if h.client.want_cancel_upload {
+        h.client.want_cancel_upload = false
+        h.client.upload_phase = "Analyzing…".clone()
+    }
+    if h.state.now_ns < h.upload_analyze_next_ns { return false }
+    if h.upload_analyze_attempts >= 80u64 {
+        let text = h.upload_complete_text.clone()
+        media_finish(mut h, 201u32, text)
+        return true
+    }
+    h.upload_analyze_attempts = h.upload_analyze_attempts + 1u64
+    h.upload_analyze_next_ns = h.state.now_ns + 250_000_000u64
+    let path = "/api/v1/imports/${h.upload_stage_id}"
+    let reply = http_request("GET", h.state.server_url.clone(), path, h.state.token.clone(), "", h.state.ca_file.clone())
+    if reply.connected && reply.status == 200u16 {
+        let text = bytes_to_text(reply.body.view_of())
+        let detail_opt = redspine_client.model.parse_single_import(text)
+        match detail_opt {
+            .Some(detail) => {
+                if detail.state.len() > 0u64 && detail.state != "awaiting_analysis" {
+                    let body = std.json.encode(CompletePollBody {
+                        staged_import_id: h.upload_stage_id.clone()
+                        state: detail.state.clone()
+                        error_code: detail.error_code.clone()
+                        job_id: detail.job_id.clone()
+                    })
+                    media_finish(mut h, 201u32, body)
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn advance_cover_upload(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    let path = h.cover_path.clone()
+    let reply = http_request_bytes("POST", h.state.server_url.clone(), path, h.state.token.clone(), h.cover_data.view_of(), h.cover_mime.clone(), "", h.state.ca_file.clone())
+    let text = bytes_to_text(reply.body.view_of())
+    if !reply.connected {
+        media_finish(mut h, 0u32, media_problem_body("network_error".clone(), "Cover upload failed: ${reply.error}".clone()))
+        return true
+    }
+    media_finish(mut h, reply.status.to_u32(), text)
+    true
+}
+
+priv fn advance_client_media(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidPlatform } {
+    match h.media_stage {
+        .None => false,
+        .PickingBook => poll_pick_result(mut h),
+        .PickingCover => poll_pick_result(mut h),
+        .UploadingBook => advance_upload_book(mut h),
+        .CompletingBook => advance_complete_book(mut h),
+        .AnalyzingBook => advance_analyze_book(mut h),
+        .UploadingCover => advance_cover_upload(mut h)
+    }
+}
+
+priv fn handle_download_request(mut h: AppHost, path: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidPlatform } {
+    let name = if h.client.download_asset_name.len() > 0u64 { h.client.download_asset_name.clone() } else { "redspine-download.bin".clone() }
+    let mime = if h.client.download_asset_mime.len() > 0u64 { h.client.download_asset_mime.clone() } else { "application/octet-stream".clone() }
+    let reply = http_request("GET", h.state.server_url.clone(), path, h.state.token.clone(), "", h.state.ca_file.clone())
+    if !reply.connected {
+        h.client.on_response(0u32, media_problem_body("network_error".clone(), "Download failed: ${reply.error}".clone()))
+        return
+    }
+    if reply.status != 200u16 {
+        h.client.on_response(reply.status.to_u32(), bytes_to_text(reply.body.view_of()))
+        return
+    }
+    if reply.body.len() == 0u64 {
+        h.client.on_response(500u32, media_problem_body("download_failed".clone(), "Server returned an empty download".clone()))
+        return
+    }
+    ensure_files_dir()
+    let local = "${redspine_android_core.FILES_DIR}/bridge_download.bin"
+    let _ = try {
+        std.sys.Fs.write(local.clone(), reply.body.clone())?
+        true
+    } catch { _ => false }
+    let cached_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(local.clone())?) } catch { _ => Option.None }
+    let cached_ok = match cached_opt {
+        .Some(bytes) => bytes.len() == reply.body.len()
+        .None => false
+    }
+    if !cached_ok {
+        h.client.on_response(500u32, media_problem_body("download_failed".clone(), "Could not cache the download".clone()))
+        return
+    }
+    let name_b: [u8] = name.clone()
+    let mime_b: [u8] = mime.clone()
+    let local_b: [u8] = local.clone()
+    let uri_buf = std.bytes.Bytes.zeroed(1024u64)
+    let n = AndroidPlatform.save_download(name_b, mime_b, local_b, mut uri_buf.slice_mut(0u64, 1024u64))
+    let _ = try { std.sys.Fs.remove(local.clone())?; true } catch { _ => false }
+    if n == 0u64 || n > 1024u64 {
+        h.client.on_response(500u32, media_problem_body("save_failed".clone(), "Could not save the download".clone()))
+        return
+    }
+    let uri = try { std.bytes.to_str(uri_buf.view_of()[0..n])? } catch { _ => "".clone() }
+    if uri.len() == 0u64 {
+        h.client.on_response(500u32, media_problem_body("save_failed".clone(), "Could not save the download".clone()))
+        return
+    }
+    let body = std.json.encode(DownloadSavedBody { name: name.clone(), uri: uri.clone() })
+    h.client.on_response(200u32, body)
 }
 
 priv fn app_version_name() -> str needs { AndroidPlatform } {
@@ -1296,11 +1890,51 @@ priv fn shared_status_text(h: AppHost) -> str {
     }
     out.push("shared_work_detail_title=${redspine_android_core.one_line(wd_title)}\n")
     out.push("shared_work_detail_error=${redspine_android_core.one_line(h.client.work_detail_error.clone())}\n")
+    out.push("shared_work_edit_open=${if h.client.work_edit_open { "1" } else { "0" }}\n")
+    out.push("shared_delete_confirm=${if h.client.delete_confirm { "1" } else { "0" }}\n")
+    out.push("shared_delete_busy=${if h.client.delete_busy { "1" } else { "0" }}\n")
+    out.push("shared_delete_error=${redspine_android_core.one_line(h.client.delete_error.clone())}\n")
+    let meta_fields = 0u64
+    let meta_claims = 0u64
+    let meta_locked = 0u64
+    match h.client.work_metadata.clone() {
+        .Some(mr) => {
+            meta_fields = mr.fields.len()
+            for mi in 0..mr.fields.len() {
+                let mf = mr.fields[mi].clone()
+                meta_claims = meta_claims + mf.claims.len()
+                if mf.locked { meta_locked = meta_locked + 1u64 }
+            }
+        }
+        .None => {}
+    }
+    out.push("shared_metadata_loaded=${if h.client.work_metadata_loaded { "1" } else { "0" }}\n")
+    out.push("shared_metadata_loading=${if h.client.work_metadata_loading { "1" } else { "0" }}\n")
+    out.push("shared_metadata_fields=${meta_fields}\n")
+    out.push("shared_metadata_claims=${meta_claims}\n")
+    out.push("shared_metadata_locked=${meta_locked}\n")
+    out.push("shared_metadata_busy=${if h.client.metadata_action_busy { "1" } else { "0" }}\n")
+    out.push("shared_metadata_error=${redspine_android_core.one_line(h.client.work_metadata_error.clone())}\n")
+    out.push("shared_metadata_notice=${redspine_android_core.one_line(h.client.work_metadata_notice.clone())}\n")
     out.push("shared_options_loaded=${if h.client.options_loaded { "1" } else { "0" }}\n")
     out.push("shared_options_error=${redspine_android_core.one_line(h.client.options_error.clone())}\n")
+    out.push("shared_options_notice=${redspine_android_core.one_line(h.client.options_notice.clone())}\n")
+    out.push("shared_options_busy=${if h.client.options_busy { "1" } else { "0" }}\n")
+    out.push("shared_options_edit_open=${if h.client.options_edit_open { "1" } else { "0" }}\n")
     out.push("shared_options_server_version=${h.client.opt_server_version}\n")
+    out.push("shared_opt_acq_enabled=${if h.client.opt_acq_enabled { "1" } else { "0" }}\n")
+    out.push("shared_opt_gb_configured=${if h.client.opt_meta_googlebooks { "1" } else { "0" }}\n")
+    out.push("shared_opt_amazon=${if h.client.opt_meta_amazon { "1" } else { "0" }}\n")
+    out.push("shared_opt_goodreads=${if h.client.opt_meta_goodreads { "1" } else { "0" }}\n")
     out.push("shared_devices=${h.client.devices.len()}\n")
     out.push("shared_devices_loaded=${if h.client.devices_loaded { "1" } else { "0" }}\n")
+    out.push("shared_devices_error=${redspine_android_core.one_line(h.client.devices_error.clone())}\n")
+    out.push("shared_devices_notice=${redspine_android_core.one_line(h.client.devices_notice.clone())}\n")
+    out.push("shared_revoke_busy_id=${h.client.revoke_busy_id}\n")
+    out.push("shared_sync_loaded=${if h.client.sync_loaded { "1" } else { "0" }}\n")
+    out.push("shared_sync_notice=${redspine_android_core.one_line(h.client.sync_notice.clone())}\n")
+    out.push("shared_sync_error=${redspine_android_core.one_line(h.client.sync_error.clone())}\n")
+    out.push("shared_sync_compact_busy=${if h.client.sync_compact_busy { "1" } else { "0" }}\n")
     out.push("shared_pairing_busy=${if h.client.pairing_busy { "1" } else { "0" }}\n")
     out.push("shared_pairing_code=${h.client.pairing_code}\n")
     out.push("shared_pairing_error=${redspine_android_core.one_line(h.client.pairing_error.clone())}\n")
@@ -1312,6 +1946,47 @@ priv fn shared_status_text(h: AppHost) -> str {
     out.push("shared_app_update_error=${redspine_android_core.one_line(h.client.app_update_error.clone())}\n")
     out.push("shared_reader_theme=${h.client.app_reader_theme}\n")
     out.push("shared_reader_font=${h.client.app_reader_font}\n")
+    out.push("shared_upload_busy=${if h.client.upload_busy { "1" } else { "0" }}\n")
+    out.push("shared_upload_progress=${h.client.upload_progress}\n")
+    out.push("shared_upload_phase=${redspine_android_core.one_line(h.client.upload_phase.clone())}\n")
+    out.push("shared_upload_filename=${redspine_android_core.one_line(h.client.upload_filename.clone())}\n")
+    out.push("shared_upload_error=${redspine_android_core.one_line(h.client.upload_error.clone())}\n")
+    out.push("shared_upload_notice=${redspine_android_core.one_line(h.client.upload_notice.clone())}\n")
+    out.push("shared_cover_busy=${if h.client.cover_action_busy { "1" } else { "0" }}\n")
+    out.push("shared_cover_phase=${redspine_android_core.one_line(h.client.cover_phase.clone())}\n")
+    out.push("shared_cover_error=${redspine_android_core.one_line(h.client.cover_error.clone())}\n")
+    out.push("shared_cover_notice=${redspine_android_core.one_line(h.client.cover_notice.clone())}\n")
+    out.push("shared_download_asset_id=${h.client.download_asset_id}\n")
+    out.push("shared_download_busy=${if h.client.download_busy { "1" } else { "0" }}\n")
+    out.push("shared_download_error=${redspine_android_core.one_line(h.client.download_error.clone())}\n")
+    out.push("shared_download_notice=${redspine_android_core.one_line(h.client.download_notice.clone())}\n")
+    out.push("shared_download_saved_name=${redspine_android_core.one_line(h.client.download_saved_name.clone())}\n")
+    out.push("shared_download_saved_uri=${redspine_android_core.one_line(h.client.download_saved_uri.clone())}\n")
+    out.push("shared_imports=${h.client.imports.len()}\n")
+    out.push("shared_imports_loaded=${if h.client.imports_loaded { "1" } else { "0" }}\n")
+    out.push("shared_imports_error=${redspine_android_core.one_line(h.client.imports_error.clone())}\n")
+    out.push("shared_import_notice=${redspine_android_core.one_line(h.client.import_notice.clone())}\n")
+    out.push("shared_selected_import_id=${h.client.selected_import_id}\n")
+    out.push("shared_import_detail_loaded=${if h.client.selected_import.is_some() { "1" } else { "0" }}\n")
+    out.push("shared_acq_list_loaded=${if h.client.acq_list_loaded { "1" } else { "0" }}\n")
+    out.push("shared_acq_list_error=${redspine_android_core.one_line(h.client.acq_list_error.clone())}\n")
+    out.push("shared_acq_notice=${redspine_android_core.one_line(h.client.acq_notice.clone())}\n")
+    out.push("shared_acq_action_error=${redspine_android_core.one_line(h.client.acq_action_error.clone())}\n")
+    out.push("shared_acq_requests=${h.client.acq_requests.len()}\n")
+    let acq_state = ""
+    let acq_results = 0u64
+    let acq_import = ""
+    if h.client.acq_requests.len() > 0u64 {
+        let ar = h.client.acq_requests[0u64].clone()
+        acq_state = ar.state.clone()
+        acq_results = ar.results.len()
+        acq_import = ar.staged_import_id.clone()
+    }
+    out.push("shared_acq_state=${acq_state}\n")
+    out.push("shared_acq_results=${acq_results}\n")
+    out.push("shared_acq_staged_import=${acq_import}\n")
+    out.push("shared_jobs=${h.client.jobs.len()}\n")
+    out.push("shared_jobs_loaded=${if h.client.jobs_loaded { "1" } else { "0" }}\n")
     out
 }
 
@@ -1360,6 +2035,7 @@ priv fn start_client_session(mut h: AppHost) needs { AndroidPlatform } {
     h.client.app_reader_para_milli = h.state.reader_prefs.paragraph_gap_milli
     h.client.app_reader_continuous = h.state.reader_prefs.continuous
     h.client_cover_tried.clear()
+    h.client_cover_slots.clear()
     h.last_status = ""
     h.state.want_refresh = false
     h.state.want_status = false
@@ -1368,9 +2044,11 @@ priv fn start_client_session(mut h: AppHost) needs { AndroidPlatform } {
 }
 
 priv fn reset_client_session(mut h: AppHost) {
+    clear_media_task(mut h)
     h.client = redspine_client.model.Model {}
     h.client_started = false
     h.client_cover_tried.clear()
+    h.client_cover_slots.clear()
     h.client_view_w = 0.0
     h.client_view_h = 0.0
     h.last_status = ""
@@ -1408,8 +2086,9 @@ priv fn apply_client_reader_prefs(mut h: AppHost) needs { std.sys.Fs, AndroidKey
     }
 }
 
-priv fn service_client_requests(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+priv fn service_client_requests(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidPlatform } {
     if !h.client_started { return false }
+    if h.media_stage != MediaStage.None { return false }
     let changed = false
     let guard = 0u64
     while guard < 16u64 {
@@ -1421,18 +2100,24 @@ priv fn service_client_requests(mut h: AppHost) -> bool needs { std.sys.Net, std
         }
         let method = req.method.clone()
         let path = req.path.clone()
+        if method == "UPLOAD" {
+            start_upload_pick(mut h, req.body.clone())
+            changed = true
+            break
+        }
+        if method == "COVER_UPLOAD" {
+            start_cover_pick(mut h, path.clone())
+            changed = true
+            break
+        }
+        if method == "DOWNLOAD" {
+            handle_download_request(mut h, path.clone())
+            changed = true
+            continue
+        }
         let body_text: str = ""
         let status: u16 = 0u16
-        if method == "UPLOAD" {
-            status = 422u16
-            body_text = "{\"code\":\"unsupported\",\"detail\":\"File upload is not available in the Android app yet\"}".clone()
-        } else if method == "COVER_UPLOAD" {
-            status = 422u16
-            body_text = "{\"code\":\"unsupported\",\"detail\":\"Cover upload is not available in the Android app yet\"}".clone()
-        } else if method == "DOWNLOAD" {
-            status = 422u16
-            body_text = "{\"code\":\"unsupported\",\"detail\":\"Asset download is not available in the Android app yet\"}".clone()
-        } else if path == "/api/v1/auth/web-logout" {
+        if path == "/api/v1/auth/web-logout" {
             status = 204u16
             body_text = "".clone()
         } else {
@@ -1443,7 +2128,6 @@ priv fn service_client_requests(mut h: AppHost) -> bool needs { std.sys.Net, std
             }
         }
         h.client.on_response(status.to_u32(), body_text)
-        changed = true
         if h.client.screen == redspine_client.model.Screen.Login || h.client.screen == redspine_client.model.Screen.Setup {
             break
         }
@@ -1506,6 +2190,10 @@ priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.Win
     }
     if h.client.want_unpair {
         h.client.want_unpair = false
+        if h.upload_id.len() > 0u64 {
+            let uid = h.upload_id.clone()
+            cancel_remote_upload(h, uid)
+        }
         redspine_android_core.update(mut h.state, redspine_android_core.Msg.Forget)
         process_pending(mut h.state)
         reset_client_session(mut h)
@@ -1529,6 +2217,20 @@ priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.Win
             }
         }
     }
+    if h.client.want_share_download {
+        h.client.want_share_download = false
+        let uri = h.client.download_saved_uri.clone()
+        if uri.len() > 0u64 {
+            let mime = if h.client.download_asset_mime.len() > 0u64 { h.client.download_asset_mime.clone() } else { "application/octet-stream".clone() }
+            let title = if h.client.download_saved_name.len() > 0u64 { h.client.download_saved_name.clone() } else { "Redspine download".clone() }
+            let uri_b: [u8] = uri
+            let mime_b: [u8] = mime
+            let title_b: [u8] = title
+            if AndroidPlatform.share_download(uri_b, mime_b, title_b) == 0u64 {
+                h.client.download_error = "Could not open the share sheet".clone()
+            }
+        }
+    }
     if h.client.screen == redspine_client.model.Screen.Login || h.client.screen == redspine_client.model.Screen.Setup {
         let msg: str = if h.client.login_error.len() > 0u64 { h.client.login_error.clone() } else { "Session expired. Pair this device again.".clone() }
         return client_auth_lost(mut h, handle, msg)
@@ -1539,7 +2241,18 @@ priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.Win
 priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: bool) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode } {
     sync_client_platform_fields(mut h)
     sync_client_viewport(mut h, handle)
-    let changed = service_client_requests(mut h)
+    let media_changed = advance_client_media(mut h)
+    let serviced_changed = service_client_requests(mut h)
+    if serviced_changed && h.state.paired && h.state.token.len > 0u64 && h.state.outbox.len() > 0u64 && !h.state.want_sync {
+        // Shared shell activity (for example its Refresh action) is also a natural retry point
+        // for reading progress queued by the native reader while offline.
+        h.state.want_sync = true
+    }
+    if h.state.want_sync {
+        process_pending(mut h.state)
+        write_status(h.state)
+    }
+    let changed = media_changed || serviced_changed
     if h.client.screen == redspine_client.model.Screen.Login || h.client.screen == redspine_client.model.Screen.Setup {
         let msg: str = if h.client.login_error.len() > 0u64 { h.client.login_error.clone() } else { "Session expired. Pair this device again.".clone() }
         return client_auth_lost(mut h, handle, msg)
@@ -1548,7 +2261,8 @@ priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: boo
     if changed { h.client_surface.inner.window.invalidate() }
     let extra: u32 = if allow_covers && sync_client_covers(mut h, handle, 2u64) { ui.android.REQ_WANTS_FRAME } else { 0u32 }
     h.client_surface.frame(h.client, handle)
-    client_surface_requests(mut h) | extra
+    let media_active = h.media_stage != MediaStage.None
+    client_surface_requests(mut h) | extra | (if media_active { ui.android.REQ_WANTS_FRAME } else { 0u32 })
 }
 
 priv fn open_shared_main(mut h: AppHost, handle: u64, allow_covers: bool) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode } {
@@ -1594,15 +2308,31 @@ pub fn android_open(snapshot: [u8]) -> u64 {
         client_view_w: 0.0,
         client_view_h: 0.0,
         client_cover_tried: Vec.new<str>(),
+        client_cover_slots: Vec.new<str>(),
         platform_loaded: false,
         app_version: "".clone(),
         app_version_code: 0u64,
         last_status: "".clone(),
+        media_stage: MediaStage.None,
+        upload_name: "".clone(),
+        upload_mime: "".clone(),
+        upload_data: Vec.new<u8>(),
+        upload_total: 0u64,
+        upload_offset: 0u64,
+        upload_id: "".clone(),
+        upload_chunk_size: 0u64,
+        upload_complete_body: "".clone(),
+        upload_complete_text: "".clone(),
+        upload_stage_id: "".clone(),
+        upload_analyze_attempts: 0u64,
+        upload_analyze_next_ns: 0u64,
+        cover_path: "".clone(),
+        cover_data: Vec.new<u8>(),
+        cover_name: "".clone(),
+        cover_mime: "".clone(),
         pdf_doc: Option.None,
         pdf_doc_path: "".clone(),
         pdf_image: ui.ImageId.none(),
-        cover_tried: Vec.new<str>(),
-        covers_busy: false,
         images_busy: false,
         last_scroll_ns: 0u64,
     }
@@ -1693,13 +2423,6 @@ pub fn android_event(
                     // cannot block an active scroll gesture.
                     let scrolling = h.last_scroll_ns > 0u64 && now_ns > h.last_scroll_ns &&
                         now_ns - h.last_scroll_ns < 120_000_000u64
-                    if h.covers_busy && !scrolling {
-                        if sync_covers(mut h, handle, 1u64) {
-                            h.surface.inner.window.invalidate()
-                        } else {
-                            h.covers_busy = false
-                        }
-                    }
                     if h.images_busy {
                         if sync_reader_images(mut h, handle, 1u64) {
                             h.surface.inner.window.invalidate()
@@ -1731,12 +2454,6 @@ pub fn android_event(
                     if h.state.want_sync {
                         process_pending(mut h.state)
                         h.surface.inner.window.invalidate()
-                    }
-                    if sync_covers(mut h, handle, 4u64) {
-                        h.surface.inner.window.invalidate()
-                        h.covers_busy = true
-                    } else {
-                        h.covers_busy = false
                     }
                     if sync_reader_images(mut h, handle, 2u64) {
                         h.surface.inner.window.invalidate()

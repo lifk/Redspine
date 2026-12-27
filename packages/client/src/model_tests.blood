@@ -2023,3 +2023,81 @@ test "handle_back closes panels and screens before root" {
     let home = redspine_client.model.Model { screen: redspine_client.model.Screen.Dashboard }
     assert !home.handle_back()
 }
+
+test "android upload progress and cancel state adapt to platform" {
+    let web = redspine_client.model.Model {}
+    web.cancel_upload()
+    assert !web.want_cancel_upload
+    let app = redspine_client.model.Model { platform: redspine_client.model.Platform.AndroidApp, screen: redspine_client.model.Screen.Imports }
+    app.submit_upload()
+    assert app.upload_busy
+    let req = unwrap_req(app.outbox.take())
+    assert req.method == "UPLOAD" && req.path == "/api/v1/uploads"
+    app.upload_progress = 40u64
+    app.upload_phase = "Uploading 40%".clone()
+    app.upload_filename = "book.epub".clone()
+    app.cancel_upload()
+    assert app.want_cancel_upload && app.upload_phase == "Canceling…"
+    app.on_response(422u32, "{\"code\":\"upload_canceled\",\"detail\":\"Upload canceled\"}")
+    assert !app.upload_busy && !app.want_cancel_upload
+    assert app.upload_error == "Upload canceled"
+    assert app.upload_progress == 0u64 && app.upload_phase == "" && app.upload_filename == ""
+    app.work_detail_id = "w1".clone()
+    app.upload_work_cover_file()
+    assert app.cover_action_busy
+    let cover_req = unwrap_req(app.outbox.take())
+    assert cover_req.method == "COVER_UPLOAD" && cover_req.path == "/api/v1/works/w1/cover/upload"
+    app.cover_phase = "Uploading cover…".clone()
+    app.on_response(200u32, "not-json")
+    assert !app.cover_action_busy && app.cover_phase == ""
+}
+
+test "asset download resolves filename and mime and app save/share state" {
+    let asset = redspine_client.model.DetailAsset {
+        id: "a1".clone(), format: "epub".clone(), media_type: "application/epub+zip".clone(),
+        original_filename: "quiet.epub".clone(), state: "ready".clone(), byte_size: 3076u64
+    }
+    let copy = redspine_client.model.DetailCopy {
+        id: "c1".clone(), kind: "digital".clone(), assets: [asset]
+    }
+    let edition = redspine_client.model.DetailEdition {
+        id: "e1".clone(), title: "The Quiet River".clone(), copies: [copy]
+    }
+    let work = redspine_client.model.WorkInfo {
+        id: "w1".clone(), title: "The Quiet River".clone(), editions: [edition]
+    }
+    let app = redspine_client.model.Model {
+        platform: redspine_client.model.Platform.AndroidApp,
+        screen: redspine_client.model.Screen.WorkDetail,
+        work_detail_id: "w1".clone(),
+        work_detail: .Some(work)
+    }
+    app.download_asset("a1".clone())
+    assert app.download_busy && app.download_asset_id == "a1"
+    assert app.download_asset_name == "quiet.epub" && app.download_asset_mime == "application/epub+zip"
+    let req = unwrap_req(app.outbox.take())
+    assert req.method == "DOWNLOAD" && req.path == "/api/v1/assets/a1/file"
+    app.on_response(200u32, "{\"name\":\"quiet.epub\",\"uri\":\"content://downloads/1\"}")
+    assert !app.download_busy && app.download_saved_name == "quiet.epub"
+    assert app.download_saved_uri == "content://downloads/1"
+    assert app.download_notice == "Saved quiet.epub to Downloads"
+    app.share_download()
+    assert app.want_share_download
+    app.want_share_download = false
+    app.download_asset("a1".clone())
+    let req2 = unwrap_req(app.outbox.take())
+    assert req2.method == "DOWNLOAD"
+    app.on_response(500u32, "{\"detail\":\"save failed\"}")
+    assert app.download_error == "save failed" && app.download_saved_uri == ""
+
+    let web = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone() }
+    web.download_asset("missing".clone())
+    assert web.download_asset_name == "missing" && web.download_asset_mime == "application/octet-stream"
+    let req3 = unwrap_req(web.outbox.take())
+    assert req3.method == "DOWNLOAD"
+    web.on_response(200u32, "{}")
+    assert web.download_notice == "Download started — check your browser downloads."
+    assert web.download_saved_uri == ""
+    web.share_download()
+    assert !web.want_share_download
+}

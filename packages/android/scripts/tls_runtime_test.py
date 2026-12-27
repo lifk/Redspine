@@ -40,7 +40,7 @@ SERVER_BIN = Path(os.environ.get("REDSPINE_SERVER", str(TMP_ROOT / "redspine-ser
 APK = ROOT / "artifacts" / "redspine-android-debug.apk"
 MINI_EPUB = ROOT.parent.parent / "spikes" / "s1-s2-reader" / "fixtures" / "mini.epub"
 PKG = "dev.luis.redspine.app"
-ACT = PKG + "/android.app.NativeActivity"
+ACT = PKG + "/.RedspineActivity"
 FILES = "/data/user/0/dev.luis.redspine.app/files"
 CONF = FILES + "/redspine.conf"
 STATUS = FILES + "/status.txt"
@@ -54,9 +54,12 @@ RUN_DIR = Path(os.environ.get("TLS_RUNTIME_DIR", str(TMP_ROOT / "redspine-androi
 EVIDENCE = ROOT / "evidence" / "tls"
 SHOTS = EVIDENCE / "shots"
 
-TAP_READ_FIRST = (540, 820)
+NAV_Y = 2288
+NAV_OPTIONS_X = 960
+SHELL_NAV_LIBRARY_2 = 810
+SHELL_BOOK_FIRST = (275, 1200)
+SHELL_READ_BOOK = (500, 280)
 TAP_NEXT = (794, 2305)
-TAP_FORGET = (794, 498)
 
 log_lines = []
 checks = []
@@ -130,6 +133,69 @@ def wait_status(pred, desc, timeout=25.0):
             return st, txt
         time.sleep(0.25)
     raise AssertionError(f"timed out waiting for {desc}; last status:\n{last}")
+
+
+def swipe(x1, y1, x2, y2, wait=1.0):
+    adb_shell("input", "motionevent", "DOWN", x1, y1)
+    steps = 8
+    for i in range(1, steps + 1):
+        xi = x1 + (x2 - x1) * i // steps
+        yi = y1 + (y2 - y1) * i // steps
+        adb_shell("input", "motionevent", "MOVE", xi, yi)
+        time.sleep(0.03)
+    time.sleep(0.2)
+    adb_shell("input", "motionevent", "UP", x2, y2)
+    time.sleep(wait)
+
+
+def shell_nav_library():
+    st, _ = get_status()
+    if st and st.get("shared_screen") == "catalog" and st.get("shared_works_loaded") == "1":
+        return st
+    x = 270 if st and st.get("shared_manage_mode") == "1" else SHELL_NAV_LIBRARY_2
+    adb_shell("input", "tap", x, NAV_Y)
+    st, _ = wait_status(lambda v: v.get("shared_screen") == "catalog" and v.get("shared_works_loaded") == "1",
+                        "shared Library", timeout=12.0)
+    return st
+
+
+def shell_open_work_detail():
+    st, _ = get_status()
+    if not (st and st.get("shared_screen") == "work" and st.get("shared_work_detail_loaded") == "1"):
+        shell_nav_library()
+        adb_shell("input", "tap", *SHELL_BOOK_FIRST)
+        st, _ = wait_status(lambda v: v.get("shared_screen") == "work" and v.get("shared_work_detail_loaded") == "1",
+                            "shared work detail", timeout=12.0)
+    return st
+
+
+def open_reader_with_retries(pred, desc, timeout=12.0):
+    shell_open_work_detail()
+    last = None
+    for _ in range(4):
+        st, _ = get_status()
+        if not (st and st.get("screen") == "reader"):
+            adb_shell("input", "tap", *SHELL_READ_BOOK)
+        try:
+            return wait_status(pred, desc, timeout=timeout)
+        except AssertionError as e:
+            last = e
+            time.sleep(0.4)
+    raise last
+
+
+def unpair_via_shared_shell():
+    st, _ = get_status()
+    if st and st.get("shared_manage_mode") != "1":
+        adb_shell("input", "tap", 965, 145)
+        wait_status(lambda v: v.get("shared_manage_mode") == "1", "manage mode for unpair", timeout=10.0)
+    adb_shell("input", "tap", NAV_OPTIONS_X, NAV_Y)
+    wait_status(lambda v: v.get("shared_screen") == "options" and v.get("shared_options_loaded") == "1",
+                "Options before unpair", timeout=15.0)
+    swipe(540, 1800, 540, 900)
+    adb_shell("input", "tap", 540, 1541)
+    return wait_status(lambda v: v.get("state") == "pairing" and v.get("screen") == "pairing",
+                       "Unpair returns to native pairing", timeout=15.0)
 
 
 def launch_app():
@@ -465,6 +531,14 @@ class Api:
         if s != 201:
             raise RuntimeError(f"upload complete failed {s}: {b!r}")
         sid = json.loads(b)["staged_import_id"]
+        state = json.loads(b).get("state")
+        for _ in range(100):
+            if state != "awaiting_analysis":
+                break
+            time.sleep(0.1)
+            s2, _, b2 = self.req("GET", f"/api/v1/imports/{sid}")
+            if s2 == 200:
+                state = json.loads(b2).get("state")
         s, _, b = self.req("PATCH", f"/api/v1/imports/{sid}", {"authors": ["Ursula K. Le Guin"]})
         if s != 200:
             raise RuntimeError(f"import patch failed {s}: {b!r}")
@@ -484,7 +558,7 @@ def db_rows(db, sql):
 
 
 def write_config(url, pair_code, device_name="Android Reader", ca_file=None, extra=""):
-    text = f"server_url={url}\npair_code={pair_code}\ndevice_name={device_name}\ntoken=\ndevice_id=\n"
+    text = f"server_url={url}\npair_code={pair_code}\ndevice_name={device_name}\ntoken=\ndevice_id=\nreader_continuous=0\n"
     if ca_file:
         text += f"ca_file={ca_file}\n"
     text += extra
@@ -552,13 +626,13 @@ def main():
         stop_app()
         launch_app()
         st, status_txt = wait_status(
-            lambda x: x.get("state") == "paired" and x.get("screen") == "catalog" and x.get("books") == "1"
-            and x.get("sync_valid") == "1" and x.get("loading") == "0"
-            and "The Quiet River" in x.get("titles", ""),
-            "HTTPS auto-pair catalog")
+            lambda x: x.get("state") == "paired" and x.get("shared_active") == "1"
+            and x.get("shared_screen") == "home" and x.get("shared_works_loaded") == "1"
+            and x.get("shared_works") == "1",
+            "HTTPS auto-pair shared shell")
         (EVIDENCE / "status-https-paired.txt").write_text(status_txt)
         log("--- files/status.txt after HTTPS pair ---\n" + status_txt.strip())
-        check("HTTPS pair loads catalog over TLS", st.get("server_url") == f"https://127.0.0.1:{HTTPS_GOOD_PORT}",
+        check("HTTPS pair loads shared shell over TLS", st.get("server_url") == f"https://127.0.0.1:{HTTPS_GOOD_PORT}",
               st.get("server_url"))
         check("status reports configured ca_file", st.get("ca_file") == CA_GOOD, st.get("ca_file"))
         cfg, cfg_raw = read_config()
@@ -579,29 +653,21 @@ def main():
             reqs = list(proxies[0].requests)
         versions = sorted(set(r["version"] for r in reqs))
         log(f"HTTPS good proxy requests: {[(r['request'], r['version'], r['cipher']) for r in reqs]}")
-        check("app made multiple HTTPS requests through TLS proxy (pair/catalog/status)",
+        check("app made multiple HTTPS requests through TLS proxy (pair/works/overview)",
               len(reqs) >= 3 and any(r["request"].startswith("POST /api/v1/auth/pair") for r in reqs)
               and any("/api/v1/works" in r["request"] for r in reqs)
-              and any("/api/v1/sync/status" in r["request"] for r in reqs),
+              and any("/api/v1/reading/overview" in r["request"] for r in reqs),
               f"count={len(reqs)}")
         check("all verified TLS connections used TLS 1.2+",
               len(versions) > 0 and all(v in ("TLSv1.2", "TLSv1.3") for v in versions), str(versions))
         screenshot("01-https-catalog.png")
 
         # --- Read EPUB + sync progress over HTTPS ------------------------------
-        opened = False
-        for _ in range(4):
-            adb_shell("input", "tap", *TAP_READ_FIRST)
-            try:
-                st, status_txt = wait_status(
-                    lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
-                    and x.get("loading") == "0" and x.get("reader_page_count") == "4",
-                    "EPUB reader opened over HTTPS", timeout=12.0)
-                opened = True
-                break
-            except AssertionError:
-                pass
-        check("EPUB download/parse over HTTPS opens reader", opened)
+        st, status_txt = open_reader_with_retries(
+            lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
+            and x.get("loading") == "0" and x.get("reader_page_count") == "4",
+            "EPUB reader opened over HTTPS", timeout=14.0)
+        check("EPUB download/parse over HTTPS opens reader", True)
         with proxies[0].lock:
             reqs = list(proxies[0].requests)
         check("asset binary download and reading GET went over HTTPS",
@@ -642,8 +708,9 @@ def main():
         stop_app()
         launch_app()
         st, status_txt = wait_status(
-            lambda x: x.get("state") == "paired" and x.get("screen") == "catalog" and x.get("books") == "1"
-            and x.get("sync_valid") == "1" and x.get("loading") == "0",
+            lambda x: x.get("state") == "paired" and x.get("shared_active") == "1"
+            and x.get("shared_screen") == "home" and x.get("shared_works_loaded") == "1"
+            and x.get("shared_works") == "1",
             "relaunch with Keystore-decrypted token")
         (EVIDENCE / "status-relaunch-paired.txt").write_text(status_txt)
         cfg_after, cfg_after_raw = read_config()
@@ -655,9 +722,7 @@ def main():
         check("relaunch did not rewrite config with plaintext", "sng_" not in cfg_after_raw and cfg_after_raw == cfg_before_relaunch_raw)
 
         # --- Forget deletes config + Keystore key ------------------------------
-        adb_shell("input", "tap", *TAP_FORGET)
-        st, status_txt = wait_status(lambda x: x.get("state") == "pairing" and x.get("screen") == "pairing"
-                                     and x.get("loading") == "0", "Forget device to Pairing")
+        st, status_txt = unpair_via_shared_shell()
         (EVIDENCE / "status-after-forget.txt").write_text(status_txt)
         check("Forget removes config and Keystore-encrypted token", not config_exists() and st.get("state") == "pairing")
         screenshot("03-after-forget.png")
@@ -723,8 +788,9 @@ def main():
         stop_app()
         launch_app()
         st, status_txt = wait_status(
-            lambda x: x.get("state") == "paired" and x.get("screen") == "catalog" and x.get("books") == "1"
-            and x.get("sync_valid") == "1" and x.get("loading") == "0",
+            lambda x: x.get("state") == "paired" and x.get("shared_active") == "1"
+            and x.get("shared_screen") == "home" and x.get("shared_works_loaded") == "1"
+            and x.get("shared_works") == "1",
             "recovery HTTPS pairing with fresh Keystore key")
         (EVIDENCE / "status-recovery-paired.txt").write_text(status_txt)
         cfg2, cfg2_raw = read_config()
@@ -755,8 +821,9 @@ def main():
         stop_app()
         launch_app()
         st, status_txt = wait_status(
-            lambda x: x.get("state") == "paired" and x.get("screen") == "catalog" and x.get("books") == "1"
-            and x.get("sync_valid") == "1" and x.get("loading") == "0",
+            lambda x: x.get("state") == "paired" and x.get("shared_active") == "1"
+            and x.get("shared_screen") == "home" and x.get("shared_works_loaded") == "1"
+            and x.get("shared_works") == "1",
             "restored current ciphertext decrypts")
         check("current ciphertext still decrypts after restoring config", st.get("device_id") == device2)
 

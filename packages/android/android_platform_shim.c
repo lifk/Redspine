@@ -341,13 +341,58 @@ done:
     return factory;
 }
 
+static bool rp_set_extra_headers(JNIEnv *env, jobject conn, jmethodID set_prop,
+                               const uint8_t *ptr, size_t len) {
+    if (ptr == NULL || len == 0u) return true;
+    size_t pos = 0u;
+    while (pos < len) {
+        size_t end = pos;
+        while (end < len && ptr[end] != (uint8_t)'\n') end++;
+        size_t line_end = end;
+        if (line_end > pos && ptr[line_end - 1u] == (uint8_t)'\r') line_end--;
+        if (line_end > pos) {
+            size_t colon = pos;
+            while (colon < line_end && ptr[colon] != (uint8_t)':') colon++;
+            if (colon > pos && colon + 1u < line_end) {
+                size_t ns = pos, ne = colon;
+                while (ns < ne && (ptr[ns] == ' ' || ptr[ns] == '\t')) ns++;
+                while (ne > ns && (ptr[ne - 1u] == ' ' || ptr[ne - 1u] == '\t')) ne--;
+                size_t vs = colon + 1u, ve = line_end;
+                while (vs < ve && (ptr[vs] == ' ' || ptr[vs] == '\t')) vs++;
+                while (ve > vs && (ptr[ve - 1u] == ' ' || ptr[ve - 1u] == '\t')) ve--;
+                if (ne > ns && ve > vs && ne - ns < 128u && ve - vs < 768u) {
+                    char nbuf[128];
+                    char vbuf[768];
+                    size_t nl = ne - ns, vl = ve - vs;
+                    memcpy(nbuf, ptr + ns, nl);
+                    nbuf[nl] = '\0';
+                    memcpy(vbuf, ptr + vs, vl);
+                    vbuf[vl] = '\0';
+                    jstring jn = (*env)->NewStringUTF(env, nbuf);
+                    jstring jv = (*env)->NewStringUTF(env, vbuf);
+                    if (jn != NULL && jv != NULL) {
+                        (*env)->CallVoidMethod(env, conn, set_prop, jn, jv);
+                        if (rp_exc_text(env, NULL, 0u, NULL)) return false;
+                    }
+                    if (jn != NULL) (*env)->DeleteLocalRef(env, jn);
+                    if (jv != NULL) (*env)->DeleteLocalRef(env, jv);
+                }
+            }
+        }
+        pos = end < len ? end + 1u : len;
+    }
+    return true;
+}
+
 static void *rp_https_request_do(
     const uint8_t *method_ptr, size_t method_len,
     const uint8_t *url_ptr, size_t url_len,
     const uint8_t *bearer_ptr, size_t bearer_len,
     const uint8_t *body_ptr, size_t body_len,
     uint32_t timeout_ms,
-    const uint8_t *ca_file_ptr, size_t ca_file_len) {
+    const uint8_t *ca_file_ptr, size_t ca_file_len,
+    const uint8_t *content_type_ptr, size_t content_type_len,
+    const uint8_t *extra_headers_ptr, size_t extra_headers_len) {
     RpHttpResult *res = calloc(1u, sizeof(*res));
     if (res == NULL) return NULL;
     res->status = -1;
@@ -485,8 +530,19 @@ static void *rp_https_request_do(
     (*env)->CallVoidMethod(env, conn, set_prop, (*env)->NewStringUTF(env, "User-Agent"),
         (*env)->NewStringUTF(env, "Redspine-Android"));
     if (body_len > 0u) {
-        (*env)->CallVoidMethod(env, conn, set_prop, (*env)->NewStringUTF(env, "Content-Type"),
-            (*env)->NewStringUTF(env, "application/json"));
+        jstring jct = NULL;
+        if (content_type_ptr != NULL && content_type_len > 0u) {
+            jct = rp_new_jstring(env, content_type_ptr, content_type_len);
+        } else {
+            jct = (*env)->NewStringUTF(env, "application/json");
+        }
+        if (jct == NULL) { rp_http_set_err(res, "Invalid Content-Type"); goto done; }
+        (*env)->CallVoidMethod(env, conn, set_prop, (*env)->NewStringUTF(env, "Content-Type"), jct);
+        (*env)->DeleteLocalRef(env, jct);
+    }
+    if (!rp_set_extra_headers(env, conn, set_prop, extra_headers_ptr, extra_headers_len)) {
+        rp_http_set_err(res, "HTTPS extra headers failed");
+        goto done;
     }
     if (bearer_len > 0u) {
         const char *prefix = "Bearer ";
@@ -609,6 +665,8 @@ typedef struct RpHttpsJob {
     const uint8_t *body_ptr; size_t body_len;
     uint32_t timeout_ms;
     const uint8_t *ca_file_ptr; size_t ca_file_len;
+    const uint8_t *content_type_ptr; size_t content_type_len;
+    const uint8_t *extra_headers_ptr; size_t extra_headers_len;
     void *res;
 } RpHttpsJob;
 
@@ -617,7 +675,9 @@ static void *rp_https_job_main(void *arg) {
     j->res = rp_https_request_do(
         j->method_ptr, j->method_len, j->url_ptr, j->url_len,
         j->bearer_ptr, j->bearer_len, j->body_ptr, j->body_len,
-        j->timeout_ms, j->ca_file_ptr, j->ca_file_len);
+        j->timeout_ms, j->ca_file_ptr, j->ca_file_len,
+        j->content_type_ptr, j->content_type_len,
+        j->extra_headers_ptr, j->extra_headers_len);
     return NULL;
 }
 
@@ -627,7 +687,9 @@ void *redspine_android_https_request(
     const uint8_t *bearer_ptr, size_t bearer_len,
     const uint8_t *body_ptr, size_t body_len,
     uint32_t timeout_ms,
-    const uint8_t *ca_file_ptr, size_t ca_file_len) {
+    const uint8_t *ca_file_ptr, size_t ca_file_len,
+    const uint8_t *content_type_ptr, size_t content_type_len,
+    const uint8_t *extra_headers_ptr, size_t extra_headers_len) {
     RpHttpsJob job = {
         .method_ptr = method_ptr, .method_len = method_len,
         .url_ptr = url_ptr, .url_len = url_len,
@@ -635,6 +697,8 @@ void *redspine_android_https_request(
         .body_ptr = body_ptr, .body_len = body_len,
         .timeout_ms = timeout_ms,
         .ca_file_ptr = ca_file_ptr, .ca_file_len = ca_file_len,
+        .content_type_ptr = content_type_ptr, .content_type_len = content_type_len,
+        .extra_headers_ptr = extra_headers_ptr, .extra_headers_len = extra_headers_len,
         .res = NULL,
     };
     pthread_t th;
@@ -1127,6 +1191,160 @@ uint64_t redspine_android_platform_open_url(const uint8_t *url_ptr, size_t url_l
                 (void)(*env)->CallVoidMethod(env, activity, start_activity, intent);
                 if (!rp_exc_text(env, NULL, 0u, NULL)) ok = 1u;
             }
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ok;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Activity-result picker, download save/share bridge (RedspineActivity)     */
+/* ------------------------------------------------------------------------- */
+
+static uint64_t rp_platform_pick_call(
+    const uint8_t *kind_ptr, size_t kind_len, const char *method, const char *sig) {
+    uint64_t ok = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 64) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, method, sig);
+            if (mid != NULL) {
+                jstring jkind = rp_new_jstring(env, kind_ptr != NULL ? kind_ptr : (const uint8_t *)"book",
+                                               kind_ptr != NULL ? kind_len : 4u);
+                if (jkind != NULL) {
+                    jboolean launched = (*env)->CallBooleanMethod(env, activity, mid, jkind);
+                    if (!rp_exc_text(env, NULL, 0u, NULL) && launched == JNI_TRUE) ok = 1u;
+                }
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ok;
+}
+
+uint64_t redspine_android_platform_pick_document(const uint8_t *kind_ptr, size_t kind_len) {
+    return rp_platform_pick_call(kind_ptr, kind_len, "rpPickDocument", "(Ljava/lang/String;)Z");
+}
+
+uint64_t redspine_android_platform_pick_poll(void) {
+    uint64_t ready = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpPickReady", "()Z");
+            if (mid != NULL) {
+                jboolean value = (*env)->CallBooleanMethod(env, activity, mid);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && value == JNI_TRUE) ready = 1u;
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ready;
+}
+
+uint64_t redspine_android_platform_pick_clear(void) {
+    uint64_t ok = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpPickClear", "()V");
+            if (mid != NULL) {
+                (*env)->CallVoidMethod(env, activity, mid);
+                if (!rp_exc_text(env, NULL, 0u, NULL)) ok = 1u;
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ok;
+}
+
+uint64_t redspine_android_platform_save_download(
+    const uint8_t *name_ptr, size_t name_len,
+    const uint8_t *mime_ptr, size_t mime_len,
+    const uint8_t *src_ptr, size_t src_len,
+    uint8_t *out, size_t out_cap) {
+    uint64_t need = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 64) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpSaveDownload",
+                                   "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+            jstring jname = rp_new_jstring(env, name_ptr, name_len);
+            jstring jmime = rp_new_jstring(env, mime_ptr, mime_len);
+            jstring jsrc = rp_new_jstring(env, src_ptr, src_len);
+            if (mid != NULL && jname != NULL && jmime != NULL && jsrc != NULL) {
+                jstring result = (jstring)(*env)->CallObjectMethod(env, activity, mid, jname, jmime, jsrc);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && result != NULL) {
+                    const char *utf = (*env)->GetStringUTFChars(env, result, NULL);
+                    if (utf != NULL) {
+                        size_t n = strlen(utf);
+                        need = (uint64_t)n;
+                        if (out != NULL && out_cap > 0u) {
+                            size_t copy = n < out_cap ? n : out_cap;
+                            memcpy(out, utf, copy);
+                        }
+                        (*env)->ReleaseStringUTFChars(env, result, utf);
+                    }
+                }
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return need;
+}
+
+uint64_t redspine_android_platform_share_download(
+    const uint8_t *uri_ptr, size_t uri_len,
+    const uint8_t *mime_ptr, size_t mime_len,
+    const uint8_t *title_ptr, size_t title_len) {
+    uint64_t ok = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 64) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpShareDownload",
+                                   "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z");
+            jstring juri = rp_new_jstring(env, uri_ptr, uri_len);
+            jstring jmime = rp_new_jstring(env, mime_ptr, mime_len);
+            jstring jtitle = rp_new_jstring(env, title_ptr, title_len);
+            if (mid != NULL && juri != NULL && jmime != NULL && jtitle != NULL) {
+                jboolean value = (*env)->CallBooleanMethod(env, activity, mid, juri, jmime, jtitle);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && value == JNI_TRUE) ok = 1u;
+            }
+            (*env)->DeleteLocalRef(env, cls);
         }
     }
     (void)(*env)->PopLocalFrame(env, NULL);

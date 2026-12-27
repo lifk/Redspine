@@ -634,6 +634,10 @@ pub struct Model {
     pub upload_error: str = ""
     pub upload_notice: str = ""
     pub upload_state: str = ""
+    pub upload_progress: u64 = 0u64
+    pub upload_phase: str = ""
+    pub upload_filename: str = ""
+    pub want_cancel_upload: bool = false
     pub auto_approve_uploads: bool = false
     pub all_works: Vec<Work> = []
     pub all_works_loading: bool = false
@@ -670,6 +674,11 @@ pub struct Model {
     pub copy_error: str = ""
     pub copy_notice: str = ""
     pub download_asset_id: str = ""
+    pub download_asset_name: str = ""
+    pub download_asset_mime: str = ""
+    pub download_saved_name: str = ""
+    pub download_saved_uri: str = ""
+    pub want_share_download: bool = false
     pub download_busy: bool = false
     pub download_error: str = ""
     pub download_notice: str = ""
@@ -719,6 +728,7 @@ pub struct Model {
     pub cover_action_busy: bool = false
     pub cover_error: str = ""
     pub cover_notice: str = ""
+    pub cover_phase: str = ""
     pub jobs: Vec<JobItem> = []
     pub jobs_loading: bool = false
     pub jobs_loaded: bool = false
@@ -2871,6 +2881,7 @@ pub fn Model.replace_work_cover_from_url(mut m: Model) {
     m.cover_action_busy = true
     m.cover_error = ""
     m.cover_notice = ""
+    m.cover_phase = ""
     let path = work_cover_path(m.work_detail_id)
     let body = cover_url_body(url)
     let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .WorkCoverReplace)
@@ -2885,6 +2896,7 @@ pub fn Model.fetch_work_cover_from_provider(mut m: Model) {
     m.cover_action_busy = true
     m.cover_error = ""
     m.cover_notice = ""
+    m.cover_phase = ""
     let path = work_cover_path(m.work_detail_id)
     let body = cover_provider_body()
     let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .WorkCoverReplace)
@@ -2899,6 +2911,7 @@ pub fn Model.upload_work_cover_file(mut m: Model) {
     m.cover_action_busy = true
     m.cover_error = ""
     m.cover_notice = ""
+    m.cover_phase = ""
     let path = "${work_cover_path(m.work_detail_id)}/upload"
     let req_id = m.outbox.enqueue("COVER_UPLOAD", path, "", m.csrf, .WorkCoverUpload)
     if req_id == 0u64 {
@@ -2912,6 +2925,7 @@ pub fn Model.remove_work_cover(mut m: Model) {
     m.cover_action_busy = true
     m.cover_error = ""
     m.cover_notice = ""
+    m.cover_phase = ""
     let path = work_cover_path(m.work_detail_id)
     let req_id = m.outbox.enqueue("DELETE", path, "", m.csrf, .WorkCoverRemove)
     if req_id == 0u64 {
@@ -3450,11 +3464,17 @@ pub fn Model.enter_dashboard(mut m: Model) {
     m.copy_error = ""
     m.copy_notice = ""
     m.download_asset_id = ""
+    m.download_asset_name = ""
+    m.download_asset_mime = ""
+    m.download_saved_name = ""
+    m.download_saved_uri = ""
+    m.want_share_download = false
     m.download_busy = false
     m.download_error = ""
     m.download_notice = ""
     m.work_cover_url = ""
     m.cover_action_busy = false
+    m.cover_phase = ""
     m.cover_error = ""
     m.cover_notice = ""
     m.refresh_works()
@@ -3498,6 +3518,7 @@ pub fn Model.enter_catalog(mut m: Model) {
     m.work_meta_author = ""
     m.work_cover_url = ""
     m.cover_action_busy = false
+    m.cover_phase = ""
     m.cover_error = ""
     m.cover_notice = ""
     m.refresh_works()
@@ -3768,11 +3789,21 @@ pub fn Model.toggle_auto_approve(mut m: Model) {
     m.auto_approve_uploads = !m.auto_approve_uploads
 }
 
+pub fn Model.cancel_upload(mut m: Model) {
+    if !m.upload_busy || m.platform != .AndroidApp { return }
+    m.want_cancel_upload = true
+    m.upload_phase = "Canceling…".clone()
+}
+
 pub fn Model.submit_upload(mut m: Model) {
     if m.upload_busy { return }
     m.upload_error = ""
     m.upload_notice = ""
     m.upload_state = ""
+    m.upload_progress = 0u64
+    m.upload_phase = ""
+    m.upload_filename = ""
+    m.want_cancel_upload = false
     m.upload_busy = true
     let body: str = if m.auto_approve_uploads {
         let o = std.json.object()
@@ -3939,9 +3970,58 @@ pub fn Model.open_work(mut m: Model, id: str) {
 pub fn Model.download_asset(mut m: Model, asset_id: str) {
     if m.download_busy || asset_id.len() == 0 { return }
     m.download_asset_id = asset_id.clone()
+    m.download_saved_name = ""
+    m.download_saved_uri = ""
+    m.want_share_download = false
     m.download_busy = true
     m.download_error = ""
     m.download_notice = ""
+    let name = ""
+    let mime = ""
+    match m.work_detail.clone() {
+        .Some(wd) => {
+            let en = wd.editions.len()
+            for ei in 0..en {
+                let ed = wd.editions[ei].clone()
+                let cn = ed.copies.len()
+                for ci in 0..cn {
+                    let cp = ed.copies[ci].clone()
+                    let an = cp.assets.len()
+                    for ai in 0..an {
+                        let a = cp.assets[ai].clone()
+                        if a.id == asset_id {
+                            if a.original_filename.len() > 0u64 {
+                                name = a.original_filename.clone()
+                            } else {
+                                let fallback = if wd.title.len() > 0u64 { wd.title.clone() } else { asset_id.clone() }
+                                fallback.push(".")
+                                fallback.push(if a.format.len() > 0u64 { a.format.clone() } else { "bin".clone() })
+                                name = move fallback
+                            }
+                            if a.media_type.len() > 0u64 {
+                                mime = a.media_type.clone()
+                            } else if a.format == "epub" {
+                                mime = "application/epub+zip".clone()
+                            } else if a.format == "pdf" {
+                                mime = "application/pdf".clone()
+                            } else if a.format == "cbz" {
+                                mime = "application/vnd.comicbook+zip".clone()
+                            } else if a.format == "zip" {
+                                mime = "application/zip".clone()
+                            } else {
+                                mime = "application/octet-stream".clone()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    if name.len() == 0u64 { name = asset_id.clone() }
+    if mime.len() == 0u64 { mime = "application/octet-stream".clone() }
+    m.download_asset_name = move name
+    m.download_asset_mime = move mime
     let path = "/api/v1/assets/${asset_id}/file"
     let req_id = m.outbox.enqueue("DOWNLOAD", path, "", "", .Download)
     if req_id == 0u64 {
@@ -3950,14 +4030,43 @@ pub fn Model.download_asset(mut m: Model, asset_id: str) {
     }
 }
 
+pub fn Model.share_download(mut m: Model) {
+    if m.platform != .AndroidApp { return }
+    if m.download_saved_uri.len() == 0u64 { return }
+    m.download_error = ""
+    m.want_share_download = true
+}
+
 priv fn Model.on_download(mut m: Model, status: u32, body: str) {
     m.download_busy = false
+    m.want_share_download = false
     if status == 200u32 {
-        m.download_notice = "Download started — check your browser downloads."
+        let saved_name = ""
+        let saved_uri = ""
+        let parsed = try { std.json.Value.parse(body)? } catch { _ => std.json.Value.Null }
+        if parsed is .Object {
+            saved_name = field_str(parsed, "name")
+            saved_uri = field_str(parsed, "uri")
+        }
+        if saved_uri.len() > 0u64 {
+            m.download_saved_name = saved_name.clone()
+            m.download_saved_uri = saved_uri.clone()
+            if saved_name.len() > 0u64 {
+                m.download_notice = "Saved ${saved_name} to Downloads"
+            } else {
+                m.download_notice = "Saved to Downloads"
+            }
+        } else {
+            m.download_saved_name = ""
+            m.download_saved_uri = ""
+            m.download_notice = "Download started — check your browser downloads."
+        }
         m.download_error = ""
         return
     }
     m.download_notice = ""
+    m.download_saved_name = ""
+    m.download_saved_uri = ""
     m.download_error = problem_message(status, body, "Could not start the download")
 }
 
@@ -4275,6 +4384,10 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.upload_error = ""
     m.upload_notice = ""
     m.upload_state = ""
+    m.upload_progress = 0u64
+    m.upload_phase = ""
+    m.upload_filename = ""
+    m.want_cancel_upload = false
     m.all_works.clear()
     m.all_works_loading = false
     m.all_works_loaded = false
@@ -4347,8 +4460,18 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.work_meta_author = ""
     m.work_cover_url = ""
     m.cover_action_busy = false
+    m.cover_phase = ""
     m.cover_error = ""
     m.cover_notice = ""
+    m.download_asset_id = ""
+    m.download_asset_name = ""
+    m.download_asset_mime = ""
+    m.download_saved_name = ""
+    m.download_saved_uri = ""
+    m.want_share_download = false
+    m.download_busy = false
+    m.download_error = ""
+    m.download_notice = ""
     m.jobs.clear()
     m.jobs_loading = false
     m.jobs_loaded = false
@@ -4837,6 +4960,10 @@ priv fn Model.on_import_reject(mut m: Model, status: u32, body: str) {
 
 priv fn Model.on_upload(mut m: Model, status: u32, body: str) {
     m.upload_busy = false
+    m.upload_progress = 0u64
+    m.upload_phase = ""
+    m.upload_filename = ""
+    m.want_cancel_upload = false
     if status == 201u32 {
         match parse_complete(body) {
             .Some(res) => {
@@ -5332,6 +5459,7 @@ priv fn Model.on_metadata_lock(mut m: Model, status: u32, body: str) {
 
 priv fn Model.on_work_cover(mut m: Model, status: u32, body: str, replaced: bool, uploaded: bool) {
     m.cover_action_busy = false
+    m.cover_phase = ""
     if status == 200u32 {
         match parse_work_info(body) {
             .Some(d) => {

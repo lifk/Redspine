@@ -3,10 +3,11 @@
 
 Starts the real Blood server on a temp SQLite DB (port 18090 by default), boots the
 redspine35x Android 15 emulator headless if needed, installs artifacts/redspine-android-debug.apk,
-and drives the app through: config auto-pair, real catalog/sync fetch, token hash DB checks,
-refresh after a server-side work add, relaunch token reuse, landscape rotation, search filter,
-Forget device, manual Pair-button pairing via typed fields (printable-key bridge), a 401
-re-pair failure, and recovery with a fresh code. Evidence lands in packages/android/evidence/.
+and drives the app through: config auto-pair into the shared client shell, shared Library/work
+detail title fetch and overview, token hash DB checks, shared Refresh after a server-side work
+add, relaunch token reuse, landscape rotation, shared Library check, shared Options Unpair,
+manual Pair-button pairing via typed native fields (printable-key bridge), a 401 re-pair failure,
+and recovery with a fresh code. Evidence lands in packages/android/evidence/.
 
 Assumes the official 1080x2400 @ 420dpi AVD 'redspine35x' (x86_64 image with ARM64
 translation). Tap coordinates below are for that screen.
@@ -37,7 +38,7 @@ AVD = os.environ.get("AVD", "redspine35x")
 SERVER_BIN = Path(os.environ.get("REDSPINE_SERVER", str(TMP_ROOT / "redspine-server")))
 APK = ROOT / "artifacts" / "redspine-android-debug.apk"
 PKG = "dev.luis.redspine.app"
-ACT = PKG + "/android.app.NativeActivity"
+ACT = PKG + "/.RedspineActivity"
 FILES = "/data/user/0/dev.luis.redspine.app/files"
 CONF = FILES + "/redspine.conf"
 STATUS = FILES + "/status.txt"
@@ -47,9 +48,11 @@ EVIDENCE = ROOT / "evidence"
 SHOTS = EVIDENCE / "screenshots"
 
 # Tap targets for 1080x2400 @ 420dpi (portrait).
-TAP_REFRESH = (284, 498)
-TAP_FORGET = (794, 498)
-TAP_SEARCH = (540, 298)
+NAV_Y = 2288
+NAV_OPTIONS_X = 960
+SHELL_TOP_REFRESH = (770, 145)
+SHELL_NAV_LIBRARY_2 = 810
+SHELL_BOOK_FIRST = (275, 1200)
 TAP_SERVER_URL = (540, 358)
 TAP_PAIR_CODE = (540, 516)
 TAP_PAIR_BUTTON = (540, 834)
@@ -143,6 +146,44 @@ def read_config():
 def config_exists():
     out = adb_shell("run-as", PKG, "cat", CONF, check_rc=False)
     return "token=" in out
+
+
+def swipe(x1, y1, x2, y2, wait=1.0):
+    adb_shell("input", "motionevent", "DOWN", x1, y1)
+    steps = 8
+    for i in range(1, steps + 1):
+        xi = x1 + (x2 - x1) * i // steps
+        yi = y1 + (y2 - y1) * i // steps
+        adb_shell("input", "motionevent", "MOVE", xi, yi)
+        time.sleep(0.03)
+    time.sleep(0.2)
+    adb_shell("input", "motionevent", "UP", x2, y2)
+    time.sleep(wait)
+
+
+def shell_nav_library():
+    st, _ = get_status()
+    if st and st.get("shared_screen") == "catalog" and st.get("shared_works_loaded") == "1":
+        return st
+    x = 270 if st and st.get("shared_manage_mode") == "1" else SHELL_NAV_LIBRARY_2
+    adb_shell("input", "tap", x, NAV_Y)
+    st, _ = wait_status(lambda v: v.get("shared_screen") == "catalog" and v.get("shared_works_loaded") == "1",
+                        "shared Library")
+    return st
+
+
+def unpair_via_shared_shell():
+    st, _ = get_status()
+    if st and st.get("shared_manage_mode") != "1":
+        adb_shell("input", "tap", 965, 145)
+        wait_status(lambda v: v.get("shared_manage_mode") == "1", "manage mode for unpair")
+    adb_shell("input", "tap", NAV_OPTIONS_X, NAV_Y)
+    wait_status(lambda v: v.get("shared_screen") == "options" and v.get("shared_options_loaded") == "1",
+                "Options before unpair")
+    swipe(540, 1800, 540, 900)
+    adb_shell("input", "tap", 540, 1541)
+    return wait_status(lambda v: v.get("state") == "pairing" and v.get("screen") == "pairing",
+                       "Unpair returns to native pairing", timeout=15.0)
 
 
 def launch_app():
@@ -369,17 +410,24 @@ def main():
         stop_app()
         ms, _ = launch_app()
         st, status_txt = wait_status(
-            lambda x: x.get("state") == "paired" and x.get("screen") == "catalog" and x.get("books") == "2"
-            and x.get("sync_valid") == "1" and x.get("loading") == "0",
-            "auto-pair catalog with 2 books and sync status")
+            lambda x: x.get("state") == "paired" and x.get("shared_active") == "1"
+            and x.get("shared_screen") == "home" and x.get("shared_works_loaded") == "1"
+            and x.get("shared_works") == "2",
+            "auto-pair shared shell with 2 books")
         log(f"cold launch/auto-pair total: {ms} ms")
         check("cold launch under 2 s", 0 < ms < 2000, f"{ms} ms")
         log("--- files/status.txt after auto-pair ---\n" + status_txt.strip())
         (EVIDENCE / "status-after-pair.txt").write_text(status_txt)
-        check("status shows paired catalog", st["state"] == "paired" and st["screen"] == "catalog")
-        check("catalog has both real server titles",
-              "The Left Hand of Darkness" in st["titles"] and "Piranesi" in st["titles"], st["titles"])
-        check("sync status populated", st["sync_valid"] == "1" and st["epoch"] not in ("", "-"), f"epoch={st['epoch']} seq={st['sync_seq']}")
+        check("status shows paired shared shell", st["state"] == "paired" and st["shared_active"] == "1" and st["shared_screen"] == "home")
+        check("shared shell loaded both server works", st.get("shared_works") == "2", st.get("shared_works", ""))
+        st_lib = shell_nav_library()
+        adb_shell("input", "tap", *SHELL_BOOK_FIRST)
+        st_detail, _ = wait_status(
+            lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1",
+            "shared work detail")
+        check("shared Library shows a real server title", st_detail.get("shared_work_detail_title", "") in ("The Left Hand of Darkness", "Piranesi"), st_detail.get("shared_work_detail_title", ""))
+        adb_shell("input", "keyevent", "4")
+        wait_status(lambda x: x.get("shared_screen") == "catalog", "Back to shared Library")
         w, h = screenshot("01-catalog-auto-pair.png")
         check("catalog screenshot is portrait", h > w, f"{w}x{h}")
 
@@ -410,27 +458,23 @@ def main():
         check("pairing code marked single-use", len(used) == 1 and used[0][0] is not None, str(used))
         log(f"DB device: id={did} name={dname} platform={dplat} app_version={dver} token_hash={thash[:16]}… (len {len(thash)})")
 
-        # /sync/status was really fetched: app values match server epoch/catalog seq.
+        # Shared shell loads works + reading overview over the device bearer session.
         srv_sync = api.sync_status("")
-        check("app sync epoch matches server /sync/status",
-              st["epoch"] == srv_sync["log_epoch"].split("-")[0], f"app={st['epoch']} server={srv_sync['log_epoch']}")
-        check("app sync seq/catalog match server",
-              int(st["sync_seq"]) == srv_sync["personal_seq"] and int(st["catalog_seq"]) == srv_sync["catalog_seq"],
-              f"app={st['sync_seq']}/{st['catalog_seq']} server={srv_sync['personal_seq']}/{srv_sync['catalog_seq']}")
-        check("app wrote server_time/server_hlc from sync status", len(st["server_time"]) > 0 and len(st["server_hlc"]) > 0,
-              f"{st['server_time']} {st['server_hlc']}")
         log(f"server /sync/status: personal_seq={srv_sync['personal_seq']} catalog_seq={srv_sync['catalog_seq']} epoch={srv_sync['log_epoch']} server_time={srv_sync['server_time']}")
+        check("shared shell reachable with device bearer session", st.get("shared_active") == "1" and st.get("shared_overview_loaded") == "1",
+              f"active={st.get('shared_active')} overview={st.get('shared_overview_loaded')}")
 
         # --- Refresh picks up a third work added via API -----------------------
         api.create_work("Kindred", ["Octavia E. Butler"])
         log("added work via API: Kindred / Octavia E. Butler")
         st, status_txt = tap_until(
-            *TAP_REFRESH,
-            lambda x: x.get("books") == "3" and "Kindred" in x.get("titles", "") and x.get("loading") == "0",
-            "Refresh button to pick up third work")
+            *SHELL_TOP_REFRESH,
+            lambda x: x.get("shared_screen") == "catalog" and x.get("shared_works") == "3"
+            and x.get("shared_works_loaded") == "1",
+            "shared Refresh to pick up third work")
         log("--- files/status.txt after Refresh ---\n" + status_txt.strip())
         (EVIDENCE / "status-after-refresh.txt").write_text(status_txt)
-        check("refresh button fetched third work", st["books"] == "3" and "Kindred" in st["titles"], st["titles"])
+        check("shared Refresh fetched third work", st.get("shared_works") == "3", st.get("shared_works", ""))
         check("devices still one row after refresh", len(db_rows(db_path, "select id from devices")) == 1)
         screenshot("02-catalog-refresh-three-books.png")
 
@@ -438,14 +482,15 @@ def main():
         stop_app()
         ms2, _ = launch_app()
         st, status_txt = wait_status(
-            lambda x: x.get("state") == "paired" and x.get("books") == "3" and x.get("sync_valid") == "1"
-            and x.get("loading") == "0", "relaunch with saved token")
+            lambda x: x.get("state") == "paired" and x.get("shared_active") == "1"
+            and x.get("shared_screen") == "home" and x.get("shared_works_loaded") == "1"
+            and x.get("shared_works") == "3", "relaunch with saved token")
         (EVIDENCE / "status-after-relaunch.txt").write_text(status_txt)
         cfg2, _ = read_config()
         rows2 = db_rows(db_path, "select id,token_hash from devices")
         check("relaunch reuses saved encrypted token", cfg2.get("token_enc") == enc1 and cfg2.get("device_id") == device1)
         check("relaunch creates no new device row", len(rows2) == 1 and rows2[0][0] == device1, f"rows={len(rows2)}")
-        check("relaunch shows catalog without re-pairing", st["device_id"] == device1 and st["books"] == "3")
+        check("relaunch shows shared shell without re-pairing", st["device_id"] == device1 and st.get("shared_works") == "3")
         log(f"relaunch launch total: {ms2} ms; device rows still 1")
         check("pairing code rows still used once", db_rows(db_path, "select count(*) from pairing_code where used_at is not null")[0][0] == 1)
         screenshot("03-catalog-relaunch.png")
@@ -458,31 +503,20 @@ def main():
         check("landscape screenshot is rotated", w > h, f"{w}x{h}")
         check("process alive after rotation", pid_of() != "")
         st_rot, _ = get_status()
-        check("state retained across rotation", st_rot["state"] == "paired" and st_rot["books"] == "3")
+        check("state retained across rotation", st_rot["state"] == "paired" and st_rot.get("shared_active") == "1" and st_rot.get("shared_works") == "3")
         adb_shell("settings", "put", "system", "user_rotation", "0")
         time.sleep(1.5)
 
-        # --- Search filter over loaded books + printable-key bridge ------------
-        adb_shell("input", "tap", *TAP_SEARCH)
-        time.sleep(0.3)
-        adb_shell("input", "text", "kindred")
-        st, status_txt = wait_status(lambda x: x.get("query") == "kindred" and x.get("visible") == "1",
-                                     "search filter over loaded books")
-        check("search filter shows 1 of 3 books", st["visible"] == "1" and st["books"] == "3", f"query={st['query']} visible={st['visible']}")
-        screenshot("05-search-filter.png")
-        adb_shell("input", "keyevent", *([67] * 7))
-        wait_status(lambda x: x.get("query") == "" and x.get("visible") == "3", "clear search filter")
-        check("clearing search restores 3 visible books", True)
+        # --- Shared Library after rotation -------------------------------------
+        st_lib = shell_nav_library()
+        check("shared Library shows three works after rotation", st_lib.get("shared_screen") == "catalog" and st_lib.get("shared_works") == "3", st_lib.get("shared_works", ""))
+        screenshot("05-library-three-books.png")
 
-        # --- Forget device clears config and returns to Pairing ----------------
-        st, status_txt = tap_until(
-            *TAP_FORGET,
-            lambda x: x.get("state") == "pairing" and x.get("screen") == "pairing"
-            and x.get("books") == "0" and x.get("loading") == "0",
-            "Forget device to return to Pairing")
+        # --- Unpair device clears config and returns to Pairing ----------------
+        st, status_txt = unpair_via_shared_shell()
         (EVIDENCE / "status-after-forget.txt").write_text(status_txt)
-        check("Forget removes app-private config", not config_exists())
-        check("catalog cleared from state", st["books"] == "0" and st["titles"] == "")
+        check("Unpair removes app-private config", not config_exists())
+        check("shared shell cleared after Unpair", st.get("state") == "pairing" and st.get("screen") == "pairing")
         screenshot("06-pairing-after-forget.png")
 
         # --- Manual Pair button via typed fields -------------------------------
@@ -501,9 +535,10 @@ def main():
         screenshot("07-pairing-manual-entry.png")
         st, status_txt = tap_until(
             *TAP_PAIR_BUTTON,
-            lambda x: x.get("state") == "paired" and x.get("books") == "3"
-            and x.get("sync_valid") == "1" and x.get("loading") == "0",
-            "manual Pair button to pair and load catalog")
+            lambda x: x.get("state") == "paired" and x.get("shared_active") == "1"
+            and x.get("shared_screen") == "home" and x.get("shared_works_loaded") == "1"
+            and x.get("shared_works") == "3",
+            "manual Pair button to pair and load shared shell")
         (EVIDENCE / "status-after-manual-pair.txt").write_text(status_txt)
         cfg3, cfg3_raw = read_config()
         enc2 = cfg3.get("token_enc", "")
@@ -521,10 +556,7 @@ def main():
         screenshot("08-catalog-after-manual-pair.png")
 
         # --- 401 re-pair error (used code) then recovery ----------------------
-        tap_until(
-            *TAP_FORGET,
-            lambda x: x.get("state") == "pairing" and x.get("screen") == "pairing" and x.get("books") == "0",
-            "Forget device before 401 test")
+        unpair_via_shared_shell()
         write_config(f"http://127.0.0.1:{PORT}", code2, "Android Reader")  # code2 already used
         stop_app()
         launch_app()
@@ -543,8 +575,9 @@ def main():
         write_config(f"http://127.0.0.1:{PORT}", code3, "Android Reader")
         stop_app()
         launch_app()
-        st, status_txt = wait_status(lambda x: x.get("state") == "paired" and x.get("books") == "3"
-                                     and x.get("sync_valid") == "1" and x.get("loading") == "0",
+        st, status_txt = wait_status(lambda x: x.get("state") == "paired" and x.get("shared_active") == "1"
+                                     and x.get("shared_screen") == "home" and x.get("shared_works_loaded") == "1"
+                                     and x.get("shared_works") == "3",
                                      "recovery pairing with fresh code")
         (EVIDENCE / "status-after-recovery.txt").write_text(status_txt)
         cfg4, cfg4_raw = read_config()
@@ -577,8 +610,8 @@ def main():
         (EVIDENCE / "server.log").write_text(server_log)
         check("server log contains no token/ciphertext/password",
               all(t not in server_log for t in [enc1, enc2, enc3, "sng_"]) and "correct-horse-battery" not in server_log)
-        # Final status sanity: recovery state paired with 3 books.
-        check("final state is paired catalog with 3 books", st["state"] == "paired" and st["books"] == "3")
+        # Final status sanity: recovery state paired with shared shell and 3 works.
+        check("final state is paired shared shell with 3 works", st["state"] == "paired" and st.get("shared_active") == "1" and st.get("shared_works") == "3")
 
         passed = sum(1 for _, ok, _ in checks if ok)
         log("")

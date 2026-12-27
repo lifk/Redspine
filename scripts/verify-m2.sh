@@ -5,6 +5,7 @@
 # Public-network checks (public TLS endpoints, OpenLibrary lookup, web metadata lookup) run by
 # default; set REDSPINE_SKIP_PUBLIC=1 + TLS_LOCAL_ONLY=1 for an offline-only CI gate.
 # Android on-device runtime tests are separate (need an emulator/device):
+#   python3 packages/android/scripts/ux_runtime_test.py
 #   python3 packages/android/scripts/runtime_test.py
 #   python3 packages/android/scripts/reader_runtime_test.py
 #   python3 packages/android/scripts/pdf_runtime_test.py

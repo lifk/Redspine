@@ -17,6 +17,35 @@ pure core has **20 native tests** (13 existing + 7 new), `scripts/reader_runtime
 passes **47/47 checks** against the real server + emulator, and the legacy
 `scripts/runtime_test.py` still passes **56/56 checks**. Details are in the final section.
 
+## Phases 4–5 addendum — native media bridges and native UI retirement (2026-12-27)
+
+- **Host bridge:** `android/java/dev/luis/redspine/app/RedspineActivity.java` (tiny `NativeActivity`
+  subclass compiled to `classes.dex`, no Java UI) forwards SAF document/cover picker results,
+  saves downloads to MediaStore `Downloads/Redspine` (API 29+) with app-external fallback, and
+  opens the system share chooser with `ClipData` URI grant. Manifest uses `.RedspineActivity`
+  and `hasCode="true"`; `build-apk.sh` runs `javac -source 8 -target 8` + `d8`.
+- **Shared client/ABI:** `redspine_client` adds upload phase/progress/file/Cancel state, cover
+  phase, download name/MIME/saved URI/Share action, mobile Read/Download/Share asset actions
+  and audit/status fields; `abi.blood` implements a media state machine (document picker →
+  chunked `POST/PUT/complete` upload with progress and cancel `DELETE /uploads/{id}`; cover
+  picker upload; async import poll), download cache + MediaStore save + share, cover slot URL
+  lifecycle, HTTPS extra headers/content-type, and shared-activity retry of queued native
+  reading outbox ops.
+- **Phase 5 cleanup:** removed native Catalog/Reading/Settings draw branches and superseded UI
+  helpers; native `Screen` is `Pairing/Main/Reader`; retained only native pairing, EPUB/PDF
+  reader, sync/outbox and platform bridges. Older emulator scripts gained shared-shell
+  Library/work-detail entry, shared Refresh retry, shared Unpair and analysis polling (their
+  pre-M28 native reader-chrome coordinates remain legacy outside the verified UX suite).
+- **Tests:** full offline + Android gate **PASS=22 FAIL=0** (server **23/23**, shared client
+  **56/56**, Android core **45/45**, live contract **78/78**, sync **84/84**, ingest **90/90**,
+  acquire **31/31**, TLS **21/21**, backup **22**, Calibre **18**, Web real smoke OK); emulator
+  `ux_runtime_test.py` **75/75** covering shared shell/reader, upload/cancel, cover upload,
+  download/share chooser, metadata claims/locks, Options keys/toggles, two-step delete,
+  acquisition selection/staged import, sync compact, device revoke and Unpair; evidence
+  `evidence/ux/shots/01..35`, docs [M38](../../docs/measurements/M38-android-bridges-retirement.md).
+- **Artifact:** signed arm64 debug APK versionCode **1082**, SHA-256
+  `ef7fd6f69728439ba04cd7782a39ba9bcd86308e84fac2a44540443b526a0d98`.
+
 ## M28 UX review + immersive reader addendum (2026-12-24)
 
 - Bottom navigation **Library / Reading / Settings**, pairing onboarding, 3-column cover-forward library with search/filter/sort chips, Reading overview/continue hero, Settings server version (from `/api/v1/healthz`) + app version + reader prefs.

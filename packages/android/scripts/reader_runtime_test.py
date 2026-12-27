@@ -32,7 +32,7 @@ SERVER_BIN = Path(os.environ.get("REDSPINE_SERVER", str(TMP_ROOT / "redspine-ser
 APK = ROOT / "artifacts" / "redspine-android-debug.apk"
 MINI_EPUB = ROOT.parent.parent / "spikes" / "s1-s2-reader" / "fixtures" / "mini.epub"
 PKG = "dev.luis.redspine.app"
-ACT = PKG + "/android.app.NativeActivity"
+ACT = PKG + "/.RedspineActivity"
 FILES = "/data/user/0/dev.luis.redspine.app/files"
 CONF = FILES + "/redspine.conf"
 STATUS = FILES + "/status.txt"
@@ -64,6 +64,11 @@ TAP_BOOKMARK_ADD = (949, 292)
 TAP_BOOKMARK_JUMP = (290, 2110)
 TAP_BOOKMARK_DELETE = (790, 2110)
 LINE_TAP_YS = [900, 960, 980, 994, 1000, 1020, 1050, 1080, 1110, 1140, 1170, 1200, 1230, 1260]
+NAV_Y = 2288
+SHELL_NAV_LIBRARY_2 = 810
+SHELL_BOOK_FIRST = (275, 1200)
+SHELL_READ_BOOK = (500, 280)
+SHELL_TOP_REFRESH = (770, 145)
 
 log_lines = []
 checks = []
@@ -139,6 +144,42 @@ def wait_status(pred, desc, timeout=25.0):
     raise AssertionError(f"timed out waiting for {desc}; last status:\n{last}")
 
 
+def shell_nav_library():
+    st, _ = get_status()
+    if st and st.get("shared_screen") == "catalog" and st.get("shared_works_loaded") == "1":
+        return st
+    x = 270 if st and st.get("shared_manage_mode") == "1" else SHELL_NAV_LIBRARY_2
+    adb_shell("input", "tap", x, NAV_Y)
+    st, _ = wait_status(lambda x: x.get("shared_screen") == "catalog" and x.get("shared_works_loaded") == "1",
+                        "shared Library", timeout=12.0)
+    return st
+
+
+def shell_open_work_detail():
+    st, _ = get_status()
+    if not (st and st.get("shared_screen") == "work" and st.get("shared_work_detail_loaded") == "1"):
+        shell_nav_library()
+        adb_shell("input", "tap", *SHELL_BOOK_FIRST)
+        st, _ = wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1",
+                            "shared work detail", timeout=12.0)
+    return st
+
+
+def open_reader_with_retries(pred, desc, timeout=10.0):
+    shell_open_work_detail()
+    last = None
+    for _ in range(4):
+        st, _ = get_status()
+        if not (st and st.get("screen") == "reader"):
+            adb_shell("input", "tap", *SHELL_READ_BOOK)
+        try:
+            return wait_status(pred, desc, timeout=timeout)
+        except AssertionError as e:
+            last = e
+            time.sleep(0.4)
+    raise last
+
+
 def launch_app():
     adb("logcat", "-c", check_rc=False)
     out = adb_shell("am", "start", "-W", "-n", ACT, timeout=60)
@@ -212,13 +253,15 @@ def stop_emulator():
         log(f"emulator stop note: {e}")
 
 
-def start_server():
+def start_server(extra_env=None):
     if RUN_DIR.exists():
         shutil.rmtree(RUN_DIR)
     RUN_DIR.mkdir(parents=True)
     env = os.environ.copy()
     env["REDSPINE_DB"] = str(RUN_DIR / "redspine.db")
     env["REDSPINE_WEB_DIR"] = str(RUN_DIR / "no-web-assets")
+    if extra_env:
+        env.update(extra_env)
     logf = open(RUN_DIR / "server.log", "wb")
     proc = subprocess.Popen([str(SERVER_BIN), "--port", str(PORT)], stdout=logf, stderr=subprocess.STDOUT,
                             env=env, start_new_session=True)
@@ -306,7 +349,15 @@ class Api:
             raise RuntimeError(f"upload complete failed {s}: {b!r}")
         comp = json.loads(b)
         sid = comp["staged_import_id"]
-        log(f"uploaded mini.epub ({size} bytes sha256 {sha[:12]}…) -> import {sid} state={comp.get('state')}")
+        state = comp.get("state")
+        for _ in range(100):
+            if state != "awaiting_analysis":
+                break
+            time.sleep(0.1)
+            s, _, b = self.req("GET", f"/api/v1/imports/{sid}")
+            if s == 200:
+                state = json.loads(b).get("state")
+        log(f"uploaded mini.epub ({size} bytes sha256 {sha[:12]}…) -> import {sid} state={state}")
         s, _, b = self.req("PATCH", f"/api/v1/imports/{sid}", {"authors": ["Ursula K. Le Guin"]})
         if s != 200:
             raise RuntimeError(f"import patch failed {s}: {b!r}")
@@ -368,15 +419,16 @@ def main():
         adb_shell("pm", "clear", PKG, check_rc=False)
         adb_shell("run-as", PKG, "mkdir", "-p", FILES)
         adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}")
-        conf_text = f"server_url=http://127.0.0.1:{PORT}\npair_code={code}\ndevice_name=Android Reader\ntoken=\ndevice_id=\n"
+        conf_text = f"server_url=http://127.0.0.1:{PORT}\npair_code={code}\ndevice_name=Android Reader\ntoken=\ndevice_id=\nreader_continuous=0\n"
         adb_shell(f"run-as {PKG} sh -c 'cat > {CONF}'", input_bytes=conf_text.encode())
         log("wrote files/redspine.conf with server_url + pair_code (no token); adb reverse active")
         stop_app()
         launch_app()
         st, status_txt = wait_status(
-            lambda x: x.get("state") == "paired" and x.get("screen") == "catalog" and x.get("books") == "1"
-            and x.get("sync_valid") == "1" and x.get("loading") == "0" and "The Quiet River" in x.get("titles", ""),
-            "paired catalog with The Quiet River")
+            lambda x: x.get("state") == "paired" and x.get("shared_active") == "1"
+            and x.get("shared_screen") == "home" and x.get("shared_works_loaded") == "1"
+            and x.get("shared_works") == "1",
+            "paired shared shell with The Quiet River")
         (EVIDENCE / "status-after-pair.txt").write_text(status_txt)
         cfg_txt = adb_shell("run-as", PKG, "cat", CONF)
         cfg = parse_kv(cfg_txt)
@@ -385,25 +437,17 @@ def main():
         device_id = cfg.get("device_id", "")
         check("app paired and saved encrypted token/device_id", enc.startswith("v1:") and cfg.get("token") is None and "sng_" not in cfg_txt and len(device_id) > 0,
               f"enc_len={len(enc)} device={device_id[:13]}…")
-        check("catalog shows uploaded work The Quiet River", "The Quiet River" in st["titles"], st["titles"])
+        st_detail = shell_open_work_detail()
+        check("shared work detail shows uploaded work The Quiet River", "The Quiet River" in st_detail.get("shared_work_detail_title", ""), st_detail.get("shared_work_detail_title", ""))
         check("status.txt never contains token/ciphertext", enc not in status_txt and "sng_" not in status_txt)
         screenshot("01-catalog-quiet-river.png")
 
         # --- Open book -> download/paginate -> reader screen -------------------
-        # The only book card is first; its Read button center from the rendered catalog layout.
-        tap_until_done = False
-        for _ in range(4):
-            adb_shell("input", "tap", *TAP_READ_FIRST)
-            try:
-                st, status_txt = wait_status(
-                    lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
-                    and x.get("reader_page_count", "0") != "0" and x.get("loading") == "0",
-                    "reader screen with pages", timeout=8.0)
-                tap_until_done = True
-                break
-            except AssertionError:
-                pass
-        check("tapping Read opens the EPUB reader", tap_until_done)
+        st, status_txt = open_reader_with_retries(
+            lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
+            and x.get("reader_page_count", "0") != "0" and x.get("loading") == "0",
+            "reader screen with pages", timeout=10.0)
+        check("tapping Read book opens the EPUB reader", True, st.get("reader_title", ""))
         (EVIDENCE / "status-reader-open.txt").write_text(status_txt)
         log("--- files/status.txt on reader open ---\n" + status_txt.strip())
         check("reader loaded correct work/asset", st["reader_work_id"] == work_id and st["reader_asset_id"] == asset_id)
@@ -521,29 +565,26 @@ def main():
             return None
         wait_server(pos_page2_again, "position page 2 before leaving reader", timeout=5.0)
         adb_shell("input", "tap", *TAP_LIBRARY)
-        st, status_txt = wait_status(lambda x: x.get("screen") == "catalog" and x.get("loading") == "0",
-                                     "Back to library")
+        st, status_txt = wait_status(
+            lambda x: x.get("shared_active") == "1" and x.get("shared_screen") == "work"
+            and x.get("shared_work_detail_loaded") == "1",
+            "shared work detail after reader")
         (EVIDENCE / "status-back-library.txt").write_text(status_txt)
-        check("Library button returns to catalog", st["screen"] == "catalog" and st["books"] == "1")
+        check("Library button returns to shared work detail", st.get("shared_screen") == "work")
         screenshot("05-catalog-after-back.png")
 
         stop_app()
         ms, _ = launch_app()
         st, status_txt = wait_status(
-            lambda x: x.get("state") == "paired" and x.get("screen") == "catalog" and x.get("books") == "1"
-            and x.get("loading") == "0" and x.get("sync_valid") == "1",
-            "relaunch catalog")
-        log(f"relaunch catalog loaded in {ms} ms")
-        for _ in range(4):
-            adb_shell("input", "tap", *TAP_READ_FIRST)
-            try:
-                st, status_txt = wait_status(
-                    lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
-                    and x.get("loading") == "0" and x.get("reader_page") == "2",
-                    "resumed reader page 2", timeout=8.0)
-                break
-            except AssertionError:
-                pass
+            lambda x: x.get("state") == "paired" and x.get("shared_active") == "1"
+            and x.get("shared_screen") == "home" and x.get("shared_works_loaded") == "1"
+            and x.get("shared_works") == "1",
+            "relaunch shared shell")
+        log(f"relaunch shared shell loaded in {ms} ms")
+        st, status_txt = open_reader_with_retries(
+            lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
+            and x.get("loading") == "0" and x.get("reader_page") == "2",
+            "resumed reader page 2", timeout=12.0)
         check("reopen resumes at server-saved page 2 offset 302",
               st["screen"] == "reader" and st["reader_page"] == "2" and st["reader_resumed"] == "1"
               and st["reader_range_start"] == "302" and st["reader_range_end"] == "537",
@@ -588,17 +629,20 @@ def main():
         screenshot("07-reader-offline-page3.png")
         # Back to library (short dwell), restore network, Refresh retries outbox.
         adb_shell("input", "tap", *TAP_LIBRARY)
-        st, status_txt = wait_status(lambda x: x.get("screen") == "catalog" and x.get("loading") == "0",
-                                     "catalog while still offline")
+        st, status_txt = wait_status(
+            lambda x: x.get("shared_active") == "1" and x.get("shared_screen") == "work"
+            and x.get("shared_work_detail_loaded") == "1",
+            "shared work detail while still offline")
         check("offline outbox survives leaving reader", int(st["outbox"]) >= 2 and st["sync_offline"] == "1")
         adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}")
-        log("restored adb reverse; tapping Refresh to retry outbox + catalog")
+        log("restored adb reverse; tapping shared Refresh to retry outbox + shell")
         for _ in range(4):
-            adb_shell("input", "tap", *TAP_REFRESH)
+            adb_shell("input", "tap", *SHELL_TOP_REFRESH)
             try:
                 st, status_txt = wait_status(
-                    lambda x: x.get("screen") == "catalog" and x.get("outbox") == "0"
-                    and x.get("loading") == "0" and x.get("sync_valid") == "1" and x.get("sync_offline") == "0",
+                    lambda x: x.get("shared_active") == "1" and x.get("shared_screen") == "work"
+                    and x.get("outbox") == "0" and x.get("sync_valid") == "1"
+                    and x.get("sync_offline") == "0",
                     "Refresh flushes outbox", timeout=10.0)
                 break
             except AssertionError:
@@ -628,19 +672,12 @@ def main():
 
         # --- Highlight / note annotations with sync ---------------------------
         log("--- highlight/note annotation flow ---")
-        log(f"catalog screen before highlight flow: {st.get('screen')}")
-        opened_hl = False
-        for _ in range(4):
-            adb_shell("input", "tap", *TAP_READ_FIRST)
-            try:
-                st, status_txt = wait_status(
-                    lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
-                    and x.get("loading") == "0" and x.get("highlights") == "0",
-                    "reader reopened for highlight flow", timeout=8.0)
-                opened_hl = True
-                break
-            except AssertionError:
-                pass
+        log(f"shared shell before highlight flow: {st.get('shared_screen')}")
+        st, status_txt = open_reader_with_retries(
+            lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
+            and x.get("loading") == "0" and x.get("highlights") == "0",
+            "reader reopened for highlight flow", timeout=10.0)
+        opened_hl = True
         check("reopen reader for highlight flow", opened_hl,
               f"page={st.get('reader_page')} range={st.get('reader_range_start')}..{st.get('reader_range_end')}")
         if st.get("reader_page") == "3":
@@ -756,21 +793,16 @@ def main():
 
         # Navigate away/back: reopen reader and verify annotation loaded from /reading.
         adb_shell("input", "tap", *TAP_LIBRARY)
-        st, status_txt = wait_status(lambda x: x.get("screen") == "catalog" and x.get("loading") == "0",
-                                     "catalog after highlight")
-        reopened = False
-        for _ in range(4):
-            adb_shell("input", "tap", *TAP_READ_FIRST)
-            try:
-                st, status_txt = wait_status(
-                    lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
-                    and x.get("loading") == "0" and x.get("highlights") == "1"
-                    and x.get("highlights_on_page") == "1",
-                    "highlight reloaded from server reading", timeout=8.0)
-                reopened = True
-                break
-            except AssertionError:
-                pass
+        st, status_txt = wait_status(
+            lambda x: x.get("shared_active") == "1" and x.get("shared_screen") == "work"
+            and x.get("shared_work_detail_loaded") == "1",
+            "shared work detail after highlight")
+        st, status_txt = open_reader_with_retries(
+            lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
+            and x.get("loading") == "0" and x.get("highlights") == "1"
+            and x.get("highlights_on_page") == "1",
+            "highlight reloaded from server reading", timeout=10.0)
+        reopened = True
         (EVIDENCE / "status-highlight-reloaded.txt").write_text(status_txt)
         log("--- files/status.txt after Library + reopen (highlight reloaded) ---\n" + status_txt.strip())
         check("highlight persists across Library + reopen (loaded from /reading)",
@@ -951,21 +983,16 @@ def main():
 
         # Reopen the reader: bookmark is loaded from /reading and stays distinct from highlights.
         adb_shell("input", "tap", *TAP_LIBRARY)
-        st, status_txt = wait_status(lambda x: x.get("screen") == "catalog" and x.get("loading") == "0",
-                                     "catalog after bookmark")
-        reopened = False
-        for _ in range(4):
-            adb_shell("input", "tap", *TAP_READ_FIRST)
-            try:
-                st, status_txt = wait_status(
-                    lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
-                    and x.get("loading") == "0" and x.get("bookmarks") == "1"
-                    and bm_id in x.get("bookmark_list", "") and x.get("highlights") == "0",
-                    "bookmark reloaded from server reading", timeout=8.0)
-                reopened = True
-                break
-            except AssertionError:
-                pass
+        st, status_txt = wait_status(
+            lambda x: x.get("shared_active") == "1" and x.get("shared_screen") == "work"
+            and x.get("shared_work_detail_loaded") == "1",
+            "shared work detail after bookmark")
+        st, status_txt = open_reader_with_retries(
+            lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
+            and x.get("loading") == "0" and x.get("bookmarks") == "1"
+            and bm_id in x.get("bookmark_list", "") and x.get("highlights") == "0",
+            "bookmark reloaded from server reading", timeout=10.0)
+        reopened = True
         (EVIDENCE / "status-bookmark-reloaded.txt").write_text(status_txt)
         check("bookmark persists across Library + reopen and is not counted as a highlight",
               reopened and st.get("bookmarks") == "1" and st.get("highlights") == "0"

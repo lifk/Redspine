@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Build the Redspine Reader Blood ui.android cdylib, package a debug-signed NativeActivity APK,
-# and record verification logs under artifacts/.
+# Build the Redspine Reader Blood ui.android cdylib, package a debug-signed NativeActivity APK
+# (with a tiny Java bridge class for platform activity results/MediaStore), and record
+# verification logs under artifacts/.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -z "${BLOOD_BIN:-}" ]; then
@@ -43,9 +44,16 @@ fi
 echo "[1/6] Blood cdylib (target android-arm64)"
 "$BLOOD_BIN" build redspine_android --target android-arm64 --emit cdylib -o build/libredspine_android.so
 
-echo "[2/6] NativeActivity manifest/resources + native libs"
+echo "[2/6] NativeActivity manifest/resources + native libs + host bridge DEX"
 cp build/libredspine_android.so build/apk/staging/lib/arm64-v8a/libredspine_android.so
 cp "$PDFIUM_LIB" build/apk/staging/lib/arm64-v8a/libpdfium.so
+rm -rf build/apk/classes build/apk/dex
+mkdir -p build/apk/classes build/apk/dex
+javac -source 8 -target 8 -encoding UTF-8 -Xlint:-options \
+  -classpath "$SDK/platforms/android-35/android.jar" \
+  -d build/apk/classes android/java/dev/luis/redspine/app/RedspineActivity.java
+d8 --release --min-api 28 --lib "$SDK/platforms/android-35/android.jar" \
+  --output build/apk/dex $(find build/apk/classes -name '*.class' | sort)
 VERSION_CODE="${REDSPINE_VERSION_CODE:-}"
 if [ -z "$VERSION_CODE" ]; then
   if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -63,13 +71,14 @@ aapt2 link -o build/apk/base.apk -I "$SDK/platforms/android-35/android.jar" \
   --manifest android/AndroidManifest.xml \
   --min-sdk-version 28 --target-sdk-version 35 \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" build/apk/res.zip
-python3 - "$ROOT/build/apk/base.apk" "$ROOT/build/apk/unaligned.apk" "$ROOT/build/apk/staging/lib/arm64-v8a/libredspine_android.so" "$ROOT/build/apk/staging/lib/arm64-v8a/libpdfium.so" <<'PY'
+python3 - "$ROOT/build/apk/base.apk" "$ROOT/build/apk/unaligned.apk" "$ROOT/build/apk/staging/lib/arm64-v8a/libredspine_android.so" "$ROOT/build/apk/staging/lib/arm64-v8a/libpdfium.so" "$ROOT/build/apk/dex/classes.dex" <<'PY'
 import sys, zipfile
-src, dst, so, pdfium = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+src, dst, so, pdfium, dex = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, 'w') as zout:
     for item in zin.infolist():
         zout.writestr(item, zin.read(item.filename))
     for name, path, method in [
+        ('classes.dex', dex, zipfile.ZIP_DEFLATED),
         ('lib/arm64-v8a/libredspine_android.so', so, zipfile.ZIP_STORED),
         ('lib/arm64-v8a/libpdfium.so', pdfium, zipfile.ZIP_DEFLATED),
     ]:

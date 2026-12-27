@@ -3,12 +3,16 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
 import urllib.request
+import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -18,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SDK = Path(os.environ.get("ANDROID_HOME", "/tmp/opencode/android-sdk"))
 ADB = Path(os.environ.get("ADB", str(SDK / "platform-tools" / "adb")))
 PKG = "dev.luis.redspine.app"
-ACT = PKG + "/android.app.NativeActivity"
+ACT = PKG + "/.RedspineActivity"
 FILES = "/data/user/0/dev.luis.redspine.app/files"
 CONF = FILES + "/redspine.conf"
 STATUS = FILES + "/status.txt"
@@ -34,6 +38,7 @@ NAV2_HOME_X = 270
 NAV2_LIBRARY_X = 810
 NAV_HOME_X = 105
 NAV_LIBRARY_X = 270
+NAV_IMPORTS_X = 431
 NAV_DEVICES_X = 785
 NAV_OPTIONS_X = 960
 
@@ -182,6 +187,127 @@ def upload(api, path, authors):
     return d
 
 
+def ui_nodes():
+    adb_shell("uiautomator", "dump", "/sdcard/redspine-ui.xml", check_rc=False, timeout=20)
+    raw = adb_shell("cat", "/sdcard/redspine-ui.xml", check_rc=False)
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return []
+    return [n.attrib for n in root.iter("node")]
+
+
+def wait_focus_contains(needles, desc, timeout=12.0):
+    deadline = time.time() + timeout
+    last = ""
+    while time.time() < deadline:
+        last = adb_shell("dumpsys", "window", "windows", check_rc=False)
+        if any(n in last for n in needles):
+            return last
+        time.sleep(0.25)
+    raise AssertionError(f"timed out waiting for {desc}; focus dump tail:\n{last[-1200:]}")
+
+
+def pick_document(filename, tries=10):
+    for _ in range(tries):
+        nodes = ui_nodes()
+        for a in nodes:
+            desc = a.get("content-desc", "")
+            named = a.get("text", "") == filename or desc.startswith(filename + ",") or desc.startswith(filename + " ")
+            if not named or a.get("enabled") != "true":
+                continue
+            m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", a.get("bounds", ""))
+            if not m:
+                continue
+            x1, y1, x2, y2 = map(int, m.groups())
+            if y1 < 250 or y2 > 2300:
+                continue
+            tap((x1 + x2) // 2, (y1 + y2) // 2, wait=0.4)
+            return True
+        swipe(540, 1700, 540, 700, wait=0.5)
+    return False
+
+
+def scroll_to_top(swipes=10):
+    for _ in range(swipes):
+        swipe(540, 700, 540, 1800, wait=0.15)
+
+
+def scroll_to_bottom(swipes=14):
+    for _ in range(swipes):
+        swipe(540, 1700, 540, 700, wait=0.15)
+
+
+def write_cover_png(path):
+    w, h = 240, 360
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        for x in range(w):
+            if x < 30:
+                r, g, b = 150, 36, 52
+            elif x in (30, 31) or y in (20, 21, h - 22, h - 21):
+                r, g, b = 223, 173, 94
+            else:
+                r, g, b = 22, 94, 108
+            raw += bytes((r, g, b))
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+           + chunk(b"IEND", b""))
+    Path(path).write_bytes(png)
+
+
+def start_mock_irc():
+    mock_dir = TMP_ROOT / f"redspine-ux-mock-{os.getpid()}"
+    if mock_dir.exists():
+        shutil.rmtree(mock_dir)
+    mock_dir.mkdir(parents=True)
+    certs = ROOT.parent / "egress" / "fixtures" / "tls"
+    if not (certs / "server.crt").exists() or not (certs / "ca.crt").exists():
+        subprocess.run(["bash", str(ROOT.parent / "egress" / "scripts" / "gen_fixtures.sh")], check=True, stdout=subprocess.DEVNULL)
+    book = (ROOT.parent.parent / "spikes" / "s1-s2-reader" / "fixtures" / "mini.epub").read_bytes()
+    results_path = mock_dir / "results.txt"
+    book_path = mock_dir / "book.epub"
+    book_path.write_bytes(book)
+    expected_echo = f"!bookserver %hash42% Test Author - The Quiet River.epub ::INFO:: {len(book)}"
+    results_path.write_text(
+        "!helper Someone - Skip Me.exe ::INFO:: 123\n"
+        + expected_echo + "\n"
+        + "!bookserver Other - Another Book.pdf ::INFO:: 9999\n"
+    )
+    port_file = mock_dir / "mock.port"
+    mock_log_path = mock_dir / "mock.log"
+    mock_log = open(mock_log_path, "wb")
+    mock = subprocess.Popen([
+        sys.executable, str(ROOT.parent / "server" / "mock_irc_tls.py"),
+        "--port-file", str(port_file), "--results", str(results_path), "--book", str(book_path),
+        "--cert", str(certs / "server.crt"), "--key", str(certs / "server.key"),
+        "--query", "the quiet river", "--expected-echo", expected_echo,
+    ], stdout=mock_log, stderr=subprocess.STDOUT)
+    deadline = time.time() + 10
+    while not port_file.exists() and time.time() < deadline:
+        time.sleep(0.05)
+    if not port_file.exists():
+        mock.terminate()
+        raise RuntimeError("mock IRC server did not write port file: " + mock_log_path.read_text(errors="replace"))
+    mock_port = int(port_file.read_text().strip())
+    env = {
+        "REDSPINE_METADATA_FIXTURE": "1",
+        "REDSPINE_IRC_HOST": "127.0.0.1",
+        "REDSPINE_IRC_PORT": str(mock_port),
+        "REDSPINE_IRC_CHANNEL": "#ebooks",
+        "REDSPINE_IRC_BOT": "search",
+        "REDSPINE_IRC_NICK": "Redspine",
+        "REDSPINE_IRC_CA_FILE": str(certs / "ca.crt"),
+        "REDSPINE_IRC_ALLOW_LOOPBACK": "1",
+        "REDSPINE_IRC_TIMEOUT_MS": "5000",
+    }
+    return mock, mock_log, mock_log_path, env
+
+
 def main():
     EVIDENCE.mkdir(parents=True, exist_ok=True)
     SHOTS.mkdir(parents=True, exist_ok=True)
@@ -193,7 +319,8 @@ def main():
     rt.PORT = PORT
     rt.RUN_DIR = RUN_DIR
     rt.EVIDENCE = EVIDENCE
-    server = rt.start_server()
+    mock, mock_log, mock_log_path, extra_env = start_mock_irc()
+    server = rt.start_server(extra_env=extra_env)
     try:
         api = rt.Api(PORT)
         s, _, b = api.req("POST", "/api/v1/setup", {"username": "owner", "password": "correct-horse-battery", "server_name": "Android Reader Test Library", "library_name": "Reader Test"})
@@ -208,6 +335,18 @@ def main():
         adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}")
         adb("install", "-r", str(APK), timeout=180)
         log("installed APK")
+        mini_src = ROOT.parent.parent / "spikes" / "s1-s2-reader" / "fixtures" / "mini.epub"
+        mini_bytes = mini_src.read_bytes()
+        large_path = RUN_DIR / "parity-large.epub"
+        large_path.write_bytes(mini_bytes + b"\0" * (31 * 1024 * 1024 - len(mini_bytes)))
+        adb("push", str(mini_src), "/sdcard/Download/mini.epub")
+        adb("push", str(ROOT / "core" / "fixtures" / "medium.epub"), "/sdcard/Download/medium.epub")
+        cover_test = RUN_DIR / "parity-cover.png"
+        write_cover_png(cover_test)
+        adb("push", str(cover_test), "/sdcard/Download/parity-cover.png")
+        adb("push", str(large_path), "/sdcard/Download/parity-large.epub")
+        adb_shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file:///sdcard/Download/parity-cover.png", check_rc=False)
+        log("pushed upload/cover/size-cancel fixtures to /sdcard/Download")
 
         # Native pairing screen opens directly when no token is saved.
         adb_shell("run-as", PKG, "rm", "-f", CONF, check_rc=False)
@@ -368,6 +507,284 @@ def main():
         check("shared Devices creates pairing code with device bearer", after_codes == before_codes + 1, f"{before_codes}->{after_codes}")
         screenshot("22-pairing-code.png")
 
+        # --- Phase 4/5: management safety audit, native bridges and parity ----
+        # Compact sync log, then revoke a seeded second device.
+        scroll_to_bottom(8)
+        tap(831, 1667, 1.5)
+        st, _ = wait_status(lambda x: "Sync log compacted" in x.get("shared_sync_notice", ""), "shared Compact sync log")
+        check("shared Compact sync log reports archived baseline", st.get("shared_sync_compact_busy") == "0", st.get("shared_sync_notice", ""))
+        code2 = api.pairing_code()
+        st_pair, _, b_pair = api.req("POST", "/api/v1/auth/pair", {"code": code2, "device": {"name": "Second Device", "platform": "android", "app_version": "0.2.0"}})
+        check("server pairs seeded second device", st_pair == 200, f"status={st_pair}")
+        second = json.loads(b_pair)
+        second_token = second.get("token", "")
+        second_id = second.get("device_id", "")
+        tap(770, 145, 1.2)
+        st, _ = wait_status(lambda x: x.get("shared_devices") == "2" and x.get("shared_devices_loaded") == "1", "Devices refresh shows second device")
+        check("Devices refresh shows two paired devices", st["shared_devices"] == "2", st.get("shared_devices", ""))
+        scroll_to_bottom(8)
+        tap(822, 1812, 1.5)
+        st, _ = wait_status(lambda x: x.get("shared_devices_notice") == "Device revoked", "device revoke")
+        s_dev, _, b_dev = api.req("GET", "/api/v1/devices")
+        devs = json.loads(b_dev).get("items", [])
+        revoked = [d for d in devs if d.get("id") == second_id]
+        check("Revoke device revokes the seeded second device", revoked and revoked[0].get("revoked_at"), str(revoked)[:200])
+        s_rev, _, _ = api.req("GET", "/api/v1/sync/status", bearer=second_token)
+        check("revoked device bearer token is rejected", s_rev == 401, f"status={s_rev}")
+        screenshot("24-device-revoked.png")
+
+        # Options keys: disable Amazon, save Google Books key, verify secret handling.
+        tap(NAV_OPTIONS_X, NAV_Y, 1.2)
+        st, _ = wait_status(lambda x: x.get("shared_screen") == "options" and x.get("shared_options_loaded") == "1", "Options for server settings")
+        if st.get("shared_options_edit_open") == "1":
+            back(0.6)
+            wait_status(lambda x: x.get("shared_options_edit_open") == "0", "Options edit closed before server settings")
+        swipe(540, 1800, 540, 900, wait=0.4)
+        swipe(540, 1800, 540, 900, wait=0.4)
+        tap(936, 1214, 1.0)
+        st, _ = wait_status(lambda x: x.get("shared_options_edit_open") == "1", "Options edit settings")
+        scroll_to_bottom(12)
+        tap(431, 797, 0.9)
+        st, _ = wait_status(lambda x: x.get("shared_opt_amazon") == "0", "Amazon provider toggle")
+        check("Options toggles Amazon provider metadata setting", st["shared_opt_amazon"] == "0")
+        tap(540, 1251, 0.6)
+        adb_shell("input", "text", "ux-google-key-123")
+        time.sleep(0.5)
+        screenshot("25-options-edit-keys.png")
+        # Save options sits just above the metadata provider panel.
+        swipe(540, 900, 540, 1750, wait=0.5)
+        tap(215, 500, 1.5)
+        try:
+            st, _ = wait_status(lambda x: x.get("shared_options_notice") == "Options saved", "Options save", timeout=8.0)
+        except AssertionError:
+            # Depending on scroll extent, save button may sit ~one swipe higher/lower.
+            for _ in range(3):
+                swipe(540, 900, 540, 1750, wait=0.4)
+                tap(215, 500, 1.0)
+                st, _ = status()
+                if st and st.get("shared_options_notice") == "Options saved":
+                    break
+        check("shared Options saves provider settings", st.get("shared_options_notice") == "Options saved", st.get("shared_options_notice", ""))
+        s_opt, _, b_opt = api.req("GET", "/api/v1/options")
+        opt = json.loads(b_opt)
+        check("saved options update Amazon and Google Books key on server", opt.get("metadata_amazon_enabled") is False and opt.get("metadata_googlebooks_configured") is True, str({k: opt.get(k) for k in ("metadata_amazon_enabled", "metadata_googlebooks_configured")}))
+        status_raw = adb_shell("run-as", PKG, "cat", STATUS, check_rc=False)
+        check("provider API key is not exposed in status.txt or options response", "ux-google-key-123" not in status_raw and b"ux-google-key-123" not in b_opt)
+        screenshot("26-options-saved.png")
+
+        # Upload via the Android document picker into shared Imports.
+        tap(NAV_IMPORTS_X, NAV_Y, 1.2)
+        st, _ = wait_status(lambda x: x.get("shared_screen") == "imports" and x.get("shared_imports_loaded") == "1", "Imports screen")
+        time.sleep(0.5)
+        imports_before = int(st.get("shared_imports", "0"))
+        tap(230, 643, 0.8)
+        wait_focus_contains(["documentsui", "DocumentsUI"], "document picker open")
+        check("Upload file opens Android document picker", True)
+        check("document picker selects medium.epub", pick_document("medium.epub"))
+        st, _ = wait_status(lambda x: x.get("shared_upload_busy") == "0" and "Uploaded" in x.get("shared_upload_notice", ""), "book upload completion", timeout=40.0)
+        check("picked EPUB uploads into shared Imports", "needs review" in st.get("shared_upload_notice", "") or "Uploaded" in st.get("shared_upload_notice", ""), st.get("shared_upload_notice", ""))
+        st, _ = wait_status(lambda x: int(x.get("shared_imports", "0")) >= imports_before + 1, "import list includes uploaded EPUB", timeout=20.0)
+        s_imp, _, b_imp = api.req("GET", "/api/v1/imports")
+        imps = json.loads(b_imp).get("items", [])
+        picked_imp = [i for i in imps if i.get("filename") == "medium.epub" and i.get("state") == "needs_review"]
+        check("uploaded EPUB appears as needs_review import on server", len(picked_imp) >= 1, str([(i.get("filename"), i.get("state")) for i in imps])[:240])
+        screenshot("27-upload-complete.png")
+
+        # Cover upload through the shared work edit panel.
+        tap(NAV_LIBRARY_X, NAV_Y, 1.2)
+        st, _ = wait_status(lambda x: x.get("shared_screen") == "catalog" and x.get("shared_works_loaded") == "1", "Library before cover upload")
+        tap(275, 1200, 1.2)
+        st, _ = wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1" and "Quiet River" in x.get("shared_work_detail_title", ""), "Quiet River work detail for cover")
+        if st.get("shared_manage_mode") != "1":
+            tap(965, 145, 1.0)
+            st, _ = wait_status(lambda x: x.get("shared_manage_mode") == "1", "manage mode before cover edit")
+        s_wd, _, b_wd = api.req("GET", f"/api/v1/works/{epub_work['work_id']}")
+        cover_before = json.loads(b_wd).get("cover_image_id", "")
+        tap(978, 278, 1.0)
+        st, _ = wait_status(lambda x: x.get("shared_work_edit_open") == "1" and x.get("shared_metadata_loaded") == "1", "work edit for cover")
+        scroll_to_bottom(14)
+        tap(540, 1779, 0.8)
+        wait_focus_contains(["documentsui", "DocumentsUI"], "cover document picker open")
+        check("Upload cover file opens Android document picker", True)
+        check("document picker selects parity-cover.png", pick_document("parity-cover.png"))
+        st, _ = wait_status(lambda x: x.get("shared_cover_busy") == "0" and x.get("shared_cover_notice") == "Cover uploaded", "cover upload completion", timeout=30.0)
+        check("picked cover image uploads from work edit", st["shared_cover_notice"] == "Cover uploaded")
+        s_cov, _, b_cov = api.req("GET", f"/api/v1/works/{epub_work['work_id']}")
+        cover_after = json.loads(b_cov).get("cover_image_id", "")
+        check("server work cover changes after upload", cover_after != "" and cover_after != cover_before, f"{cover_before[:8]}->{cover_after[:8]}")
+        screenshot("28-cover-uploaded.png")
+        back(1.0)
+        wait_status(lambda x: x.get("shared_work_edit_open") == "0", "Back closes work edit")
+
+        # Download/save/share bridge from the shared work detail.
+        tap(NAV_LIBRARY_X, NAV_Y, 1.2)
+        wait_status(lambda x: x.get("shared_screen") == "catalog" and x.get("shared_works_loaded") == "1", "Library before download")
+        tap(275, 1200, 1.2)
+        wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1", "work detail before download")
+        tap(848, 1756, 1.0)
+        st, _ = wait_status(lambda x: x.get("shared_download_busy") == "0" and "Saved" in x.get("shared_download_notice", ""), "download saves to Downloads", timeout=30.0)
+        check("shared Download saves EPUB through MediaStore", st.get("shared_download_saved_name") == "mini.epub" and st.get("shared_download_saved_uri", "").startswith("content://media/"), f"{st.get('shared_download_saved_name')} {st.get('shared_download_saved_uri')}")
+        saved_uri = st.get("shared_download_saved_uri", "")
+        saved_raw = subprocess.run([str(ADB), "exec-out", "content", "read", "--uri", saved_uri], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30).stdout if saved_uri else b""
+        saved_md5 = hashlib.md5(saved_raw).hexdigest() if saved_raw else ""
+        check("saved EPUB bytes match uploaded fixture", saved_md5 == hashlib.md5((ROOT.parent.parent / "spikes" / "s1-s2-reader" / "fixtures" / "mini.epub").read_bytes()).hexdigest(), saved_md5)
+        screenshot("29-download-saved.png")
+        tap(848, 1856, 0.8)
+        wait_focus_contains(["intentresolver", "ChooserActivity", "ResolverActivity"], "Android share chooser")
+        check("Share opens Android share chooser for the saved EPUB", True)
+        screenshot("30-share-chooser.png")
+        back(0.8)
+
+        # Metadata claims/locks through shared work edit; metadata fixture provides claims.
+        tap(NAV_LIBRARY_X, NAV_Y, 1.2)
+        wait_status(lambda x: x.get("shared_screen") == "catalog" and x.get("shared_works_loaded") == "1", "Library before metadata audit")
+        tap(275, 1200, 1.2)
+        st, _ = wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1", "work detail before metadata audit")
+        if st.get("shared_work_edit_open") != "1":
+            tap(978, 278, 1.0)
+            st, _ = wait_status(lambda x: x.get("shared_work_edit_open") == "1" and x.get("shared_metadata_loaded") == "1", "work edit for metadata")
+        time.sleep(0.6)
+        claims_before = int(st.get("shared_metadata_claims", "0"))
+        for _ in range(3):
+            swipe(540, 1700, 540, 700, wait=0.45)
+        tap(330, 1490, 1.2)
+        st, _ = wait_status(lambda x: x.get("shared_metadata_busy") == "0" and "Metadata enriched" in x.get("shared_metadata_notice", ""), "metadata enrich review", timeout=25.0)
+        check("Re-enrich populates provider metadata claims", int(st.get("shared_metadata_claims", "0")) > claims_before, f"{claims_before}->{st.get('shared_metadata_claims')}")
+        for _ in range(3):
+            swipe(540, 1700, 540, 600, wait=0.4)
+        tap(261, 1524, 1.2)
+        st, _ = wait_status(lambda x: x.get("shared_metadata_busy") == "0" and x.get("shared_metadata_notice") == "Metadata claim accepted and field locked", "Accept claim", timeout=15.0)
+        check("Accept claim locks the accepted metadata field", int(st.get("shared_metadata_locked", "0")) >= 1, st.get("shared_metadata_notice", ""))
+        s_meta, _, b_meta = api.req("GET", f"/api/v1/works/{epub_work['work_id']}/metadata")
+        fp = [f for f in json.loads(b_meta).get("fields", []) if f.get("field") == "first_published"]
+        check("server metadata first_published is locked after Accept claim", fp and fp[0].get("locked") is True and fp[0].get("needs_review") is False, str(fp)[:200])
+        screenshot("31-metadata-accepted.png")
+        tap(233, 1180, 1.2)
+        st, _ = wait_status(lambda x: x.get("shared_metadata_busy") == "0" and x.get("shared_metadata_notice") == "Metadata lock updated", "metadata unlock", timeout=15.0)
+        s_meta2, _, b_meta2 = api.req("GET", f"/api/v1/works/{epub_work['work_id']}/metadata")
+        fp2 = [f for f in json.loads(b_meta2).get("fields", []) if f.get("field") == "first_published"]
+        check("Unlock field updates server metadata lock", fp2 and fp2[0].get("locked") is False, str(fp2)[:200])
+        back(0.8)
+        wait_status(lambda x: x.get("shared_work_edit_open") == "0", "metadata edit closed")
+
+        # Destructive delete requires a two-step confirmation (delete the PDF work).
+        tap(NAV_LIBRARY_X, NAV_Y, 1.2)
+        wait_status(lambda x: x.get("shared_screen") == "catalog" and x.get("shared_works_loaded") == "1", "Library before delete")
+        tap(805, 1200, 1.2)
+        st, _ = wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1", "PDF work detail for delete")
+        s_works, _, b_works = api.req("GET", "/api/v1/works")
+        works_before = json.loads(b_works).get("items", [])
+        pdf_work = [w for w in works_before if w.get("id") != epub_work["work_id"]]
+        pdf_id = pdf_work[0]["id"] if pdf_work else ""
+        if st.get("shared_manage_mode") != "1":
+            tap(965, 145, 1.0)
+            st, _ = wait_status(lambda x: x.get("shared_manage_mode") == "1", "manage mode before delete")
+        tap(978, 278, 1.0)
+        wait_status(lambda x: x.get("shared_work_edit_open") == "1", "edit open before delete")
+        scroll_to_bottom(14)
+        tap(191, 2077, 1.0)
+        st, _ = wait_status(lambda x: x.get("shared_delete_confirm") == "1", "delete confirmation step")
+        s_keep, _, _ = api.req("GET", f"/api/v1/works/{pdf_id}")
+        check("Delete book first asks for confirmation without deleting", st["shared_delete_confirm"] == "1" and s_keep == 200, f"status={s_keep}")
+        screenshot("32-delete-confirm.png")
+        tap(501, 2123, 0.8)
+        st, _ = wait_status(lambda x: x.get("shared_delete_confirm") == "0", "Cancel delete")
+        check("Cancel delete leaves the book intact", st.get("shared_screen") == "work")
+        tap(191, 2077, 1.0)
+        wait_status(lambda x: x.get("shared_delete_confirm") == "1", "delete confirmation again")
+        tap(211, 2123, 1.2)
+        st, _ = wait_status(lambda x: x.get("shared_screen") == "catalog" and x.get("shared_delete_busy") == "0" and int(x.get("shared_works", "0")) == len(works_before) - 1, "confirmed delete returns to catalog", timeout=20.0)
+        s_gone, _, _ = api.req("GET", f"/api/v1/works/{pdf_id}")
+        check("Confirm delete removes the work on server", s_gone == 404, f"status={s_gone}")
+
+        # Upload progress + Cancel through native picker (large file).
+        tap(NAV_IMPORTS_X, NAV_Y, 1.2)
+        wait_status(lambda x: x.get("shared_screen") == "imports" and x.get("shared_imports_loaded") == "1", "Imports for cancel upload")
+        time.sleep(0.5)
+        tap(230, 643, 0.8)
+        wait_focus_contains(["documentsui", "DocumentsUI"], "document picker open for cancel")
+        check("document picker selects parity-large.epub", pick_document("parity-large.epub"))
+        deadline = time.time() + 12.0
+        st = None
+        while time.time() < deadline:
+            st, _ = status()
+            if st and st.get("shared_upload_busy") == "1" and int(st.get("shared_upload_progress", "0")) > 0 and int(st.get("shared_upload_progress", "0")) < 100:
+                break
+            time.sleep(0.05)
+        check("large upload shows progress before completion", st is not None and st.get("shared_upload_busy") == "1" and 0 < int(st.get("shared_upload_progress", "0")) < 100, str({k: st.get(k) for k in ("shared_upload_busy", "shared_upload_progress", "shared_upload_phase")}) if st else "no status")
+        screenshot("33-upload-progress.png", wait=0.1)
+        tap(914, 770, 0.1)
+        st, _ = wait_status(lambda x: x.get("shared_upload_busy") == "0" and x.get("shared_upload_error") == "Upload canceled", "upload cancel", timeout=15.0)
+        check("Cancel upload reports cancellation and stops upload", st["shared_upload_error"] == "Upload canceled", st.get("shared_upload_error", ""))
+        con = sqlite3.connect(str(RUN_DIR / "redspine.db"), timeout=5)
+        try:
+            canceled_rows = con.execute("select count(*) from upload_session where filename like 'parity-large.epub' and canceled_at is not null").fetchone()[0]
+        finally:
+            con.close()
+        check("server upload session is marked canceled", canceled_rows >= 1, f"canceled={canceled_rows}")
+
+        # Acquisition search, result selection and staged import via mock IRC.
+        scroll_to_bottom(12)
+        time.sleep(0.4)
+        tap(540, 1767, 0.6)
+        adb_shell("input", "text", "the%squiet%sriver")
+        time.sleep(0.5)
+        back(0.7)
+        scroll_to_bottom(12)
+        time.sleep(0.4)
+        tap(246, 2035, 1.0)
+        try:
+            st, _ = wait_status(lambda x: x.get("shared_acq_requests") != "0", "acquisition request queued", timeout=15.0)
+        except AssertionError:
+            st, _ = status()
+        check("shared Request book queues an acquisition", st and st.get("shared_acq_requests") not in ("", "0") and st.get("shared_acq_state") == "queued", str({k: st.get(k) for k in ("shared_acq_requests", "shared_acq_state", "shared_acq_action_error", "shared_acq_notice")} if st else ""))
+        items = []
+        for _ in range(200):
+            s_list, _, b_list = api.req("GET", "/api/v1/acquisition/requests")
+            items = json.loads(b_list).get("items", [])
+            if items and items[0].get("state") == "awaiting_selection":
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("acquisition search did not reach awaiting_selection: " + str(items[:1]))
+        # Refresh requests to load results in shared UI.
+        scroll_to_bottom(12)
+        time.sleep(0.4)
+        tap(552, 1632, 1.0)
+        st, _ = wait_status(lambda x: x.get("shared_acq_state") == "awaiting_selection" and int(x.get("shared_acq_results", "0")) >= 2, "acquisition results in shared UI", timeout=20.0)
+        check("acquisition search shows selectable results", st["shared_acq_state"] == "awaiting_selection" and int(st["shared_acq_results"]) >= 2, str({k: st.get(k) for k in ("shared_acq_state", "shared_acq_results")}))
+        scroll_to_bottom(12)
+        time.sleep(0.4)
+        screenshot("34-acquisition-results.png")
+        tap(766, 1734, 1.0)
+        staged_acq = ""
+        final_req = {}
+        for _ in range(200):
+            s_list, _, b_list = api.req("GET", "/api/v1/acquisition/requests")
+            items = json.loads(b_list).get("items", [])
+            if items and items[0].get("state") == "import_queued":
+                final_req = items[0]
+                staged_acq = final_req.get("staged_import_id", "")
+                break
+            if items and items[0].get("state") == "failed":
+                raise AssertionError("acquisition failed after select: " + str(items[0]))
+            time.sleep(0.1)
+        else:
+            raise AssertionError("acquisition did not reach import_queued: " + str(items[:1]))
+        check("Selecting an acquisition result downloads and queues the book import", bool(staged_acq) and final_req.get("selected_title") == "The Quiet River", str({k: final_req.get(k) for k in ("state", "selected_title", "staged_import_id")}))
+        scroll_to_bottom(12)
+        time.sleep(0.4)
+        tap(552, 1643, 1.0)
+        st, _ = wait_status(lambda x: x.get("shared_acq_state") == "import_queued" and x.get("shared_acq_staged_import", "") != "", "acquisition staged import in shared UI", timeout=20.0)
+        check("shared acquisition card shows staged import after refresh", st.get("shared_acq_staged_import", "") == staged_acq, st.get("shared_acq_staged_import", ""))
+        s_ai, _, b_ai = api.req("GET", f"/api/v1/imports/{staged_acq}")
+        a_imp = json.loads(b_ai) if s_ai == 200 else {}
+        check("acquired book lands as staged needs_review import", s_ai == 200 and a_imp.get("state") == "needs_review" and a_imp.get("filename") == "The Quiet River.epub", str(a_imp)[:240])
+        screenshot("35-acquisition-staged.png")
+        mock.wait(timeout=15)
+        mock_out = mock_log_path.read_text(errors="replace")
+        check("mock TLS IRC/DCC server verified search/echo/download", mock.returncode == 0 and "MOCK_OK" in mock_out, mock_out[-400:])
+
         # Unpair from the app Options panel returns to native pairing.
         tap(NAV_OPTIONS_X, NAV_Y)
         wait_status(lambda x: x.get("shared_screen") == "options", "Options before unpair")
@@ -385,6 +802,19 @@ def main():
     finally:
         try:
             server.terminate()
+        except Exception:
+            pass
+        try:
+            if mock.poll() is None:
+                mock.terminate()
+            mock.wait(timeout=5)
+        except Exception:
+            try:
+                mock.kill()
+            except Exception:
+                pass
+        try:
+            mock_log.close()
         except Exception:
             pass
 

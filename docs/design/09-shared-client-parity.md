@@ -1,6 +1,6 @@
 # 09 — Shared Web/Android client and feature parity
 
-**Status:** accepted direction; **Phases 1–3 implemented and verified (2026-12-26)**; Phases 4–5 planned
+**Status:** accepted direction; **Phases 1–5 implemented and verified (2026-12-27)**
 **Decision owner:** Redspine maintainer (2026-12-26)
 
 ## 1. Goal and product decisions
@@ -36,9 +36,11 @@ packages/web     (redspine_web, wasm host)
 
 packages/android (redspine_android + redspine_android_core + redspine_client)
   host/...          C23 NativeActivity + Vulkan + JNI platform bridges
+  android/java/...  RedspineActivity (tiny Activity host, no UI) for SAF picker results,
+                    MediaStore download save and share chooser
   core/ + abi.blood native pairing, reader, offline reading outbox/sync, PDFium, Keystore
   Android host      drains shared client Outbox via AndroidHttps with bearer token,
-                    renders shared UI via ui.android, launches native reader
+                    renders shared UI via ui.android, launches native reader/media bridges
 ```
 
 ### Shared client contract
@@ -179,43 +181,69 @@ Devices bearer pairing code, manage nav and Unpair → native pairing; evidence
 **Deferred:** Phase 4 native picker/download bridges; Phase 5 retirement of dead native
 Catalog/Reading/Settings UI and dynamic inset/IME/touch-target polish.
 
-### Phase 4 — Native file/media bridges
+### Phase 4 — Native file/media bridges (done 2026-12-27)
 
-- Add Android document picker/upload bridge (JNI `ACTION_OPEN_DOCUMENT`/`GET_CONTENT` or
-  equivalent), including chunked upload progress/cancel and cover upload; wire into shared
-  client upload/cover-upload messages.
-- Refine the cover image cache/slot lifecycle and add the download/save/share bridge;
-  respect app storage and permissions.
-- Audit every Web action (including destructive confirmations, metadata claims/locks, option
-  keys, acquisition selection, device revoke, sync compact) on Android and add emulator tests.
+**Implemented and verified:**
 
-### Phase 5 — Cleanup, parity verification and retirement
+- **Document/cover picker and chunked upload:** `RedspineActivity extends NativeActivity`
+  (compiled to `classes.dex`, no Java UI; `hasCode=true`) handles `ACTION_OPEN_DOCUMENT` with
+  `ACTION_GET_CONTENT` fallback, size/type checks and copies the selected URI to
+  `files/bridge_pick.bin` + metadata polled over JNI by `abi.blood`. Book uploads are validated
+  against the 32 MiB limit and sent in server chunks (`POST /uploads`, `PUT` with
+  `Content-Range`, `POST /complete`, async import polling) with progress phase/percent and a
+  Cancel action that deletes the remote upload session. Cover picks (2 MiB limit) upload through
+  the shared work cover panel and refresh the cover preview.
+- **Download/save/share:** shared `DOWNLOAD` fetches the asset with the device bearer token
+  into app-private cache, then `RedspineActivity.rpSaveDownload` writes it to MediaStore
+  `Downloads/Redspine` (API 29+) or app external downloads fallback and returns the content URI;
+  `Share` launches the system chooser with `ACTION_SEND`, MIME type and `ClipData` grant.
+  Extra HTTPS request headers/content-type support was added to the platform shim for upload PUT bodies.
+- **Cover slot lifecycle:** `client_cover_slots` tracks slot URL; slots no longer desired or
+  with changed URLs clear the external texture and retry marker, so covers re-fetch cleanly
+  instead of sticking on stale/failed images.
+- **Management action audit:** shared UI/Android host exercises metadata claims/locks
+  (Re-enrich → Accept claim → Unlock against fixture provider claims), option keys/toggles
+  (Amazon disable + Google Books API key saved, key not echoed in status/API), destructive
+  delete two-step confirm/cancel + confirmed delete, device revoke (revoked bearer rejected),
+  sync log compact, acquisition search → result selection → staged import via mock TLS IRC/DCC,
+  upload/cover/download/share and native cancel. Back/panel behavior and reader handoff remain
+  intact.
 
-- Remove superseded native Android catalog/settings UI code once shared screens pass all checks;
-  keep only pairing, reader, sync/outbox and platform bridges.
-- Keep optional offline management cache out of scope unless requested; reader/offline progress
-  remains the offline path.
-- Verify with the full gate (`scripts/verify-m2.sh`), Android core tests, emulator UX runtime
-  (including Back, pairing, reader, upload/download and management screens), Web real smoke and
-  targeted visual checks; update README/docs/evidence.
+### Phase 5 — Cleanup, parity verification and retirement (done 2026-12-27)
+
+**Implemented and verified:**
+
+- Removed the superseded native Android Catalog/Reading/Settings draw branches and UI helpers;
+  native `Screen` is now `Pairing/Main/Reader` and Android keeps only pairing, the native
+  EPUB/PDF reader, reading sync/outbox and platform/ABI bridges. Shared-shell activity is also a
+  retry point for queued native reading outbox ops (for example shared Refresh).
+- Kept offline management cache out of scope; management screens fail gracefully offline while
+  native reader/outbox remain offline-capable.
+- Updated the older emulator scripts (`runtime_test.py`, `reader_runtime_test.py`,
+  `pdf_runtime_test.py`, `tls_runtime_test.py`) to enter the shared shell Library/work detail
+  for reading and use shared Unpair/Refresh instead of retired native catalog buttons, and
+  extended `ux_runtime_test.py` with the Phase 4/5 audit and bridge checks.
+- Updated README, design docs, AGENTS, Blood reference, Android RESULTS and measurements (M38);
+  verified full gate, core/client tests, emulator UX runtime, Web real smoke and visual checks.
 
 ## 5. Verification matrix
 
-| Layer | Verified through Phase 3 | Later phases add |
-|---|---|---|
-| Shared model/UI | `cd packages/client && blood test src/model_tests.blood --engine vm` (**54/54**); platform adaptation, app prefs/update/read/unpair, Back tests | upload/download bridge tests |
-| Web host | wasm build, `web_real_smoke` OK, full offline gate PASS=22 (platform `.Web`) | shared client screen parity checks |
-| Android | `run-tests.sh` core tests (**45/45**), APK versionCode 1081, emulator UX runtime (**38/38**) | upload/download picker and share tests |
-| Server | unit tests **23/23**, live contract **78/78**, sync **84/84**, ingest **90/90**, acquire **31/31** green | live upload/import bearer audit |
+| Layer | Verified through Phase 5 (2026-12-27) |
+|---|---|
+| Shared model/UI | `cd packages/client && blood test src/model_tests.blood --engine vm` (**56/56**); platform adaptation, app prefs/update/read/unpair, upload progress/cancel, cover phase, download/share actions, Back tests |
+| Web host | wasm build, `web_real_smoke` OK, full offline gate **PASS=22 FAIL=0** (platform `.Web`) |
+| Android | `run-tests.sh` core tests (**45/45**), APK versionCode **1082**, emulator UX runtime **75/75** (shared Home/Library/reader, picker upload/cancel, cover upload, MediaStore download/share chooser, metadata claims/locks, options keys, delete confirm, acquisition selection, device revoke, sync compact, Unpair, Back) |
+| Server | unit tests **23/23**, live contract **78/78**, sync **84/84**, ingest **90/90**, acquire **31/31**, local TLS **21/21**, backup **22**, Calibre **18** green |
+| Evidence | `packages/android/evidence/ux/shots/01..35`, `ux-runtime-test.txt`; [M38](../measurements/M38-android-bridges-retirement.md) |
 
 ## 6. Risks and mitigations
 
 - **Cover image path (verified):** Web uses `ExternalSlot`/<img> overlays; Android maps
-  external slots to reserved image lanes 961–1024 and uploads decoded covers. Verified on the
-  emulator; keep an eye on slot/cache lifecycle if many covers scroll in/out.
-- **Uploads/downloads:** shared `UPLOAD`/`COVER_UPLOAD`/`DOWNLOAD` currently return explicit 422
-  problem messages on Android; native picker/download bridge is Phase 4 and must be completed
-  before claiming full Web parity.
+  external slots to reserved image lanes 961–1024 and uploads decoded covers. Slot URLs are
+  tracked so removed/changed slots clear textures and retry state and re-fetch cleanly.
+- **Uploads/downloads (verified):** shared `UPLOAD`/`COVER_UPLOAD`/`DOWNLOAD` use the Android
+  SAF picker/MediaStore/share host bridge with chunked progress and Cancel; emulator tests cover
+  upload, cancel, cover upload, MediaStore save byte equality and the share chooser.
 - **Offline expectation:** management screens will fail gracefully when offline; native reader
   and reading-progress sync stay offline. If offline browsing becomes required, add a bounded
   response cache later.

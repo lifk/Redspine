@@ -1,0 +1,265 @@
+package dev.luis.redspine.app;
+
+import android.app.NativeActivity;
+import android.content.ClipData;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Intent;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * Tiny host bridge for Android platform actions that require an Activity result or
+ * MediaStore access. All UI and state remain in Blood; this class only forwards
+ * ACTION_OPEN_DOCUMENT selections and saves/shares downloaded files.
+ */
+public class RedspineActivity extends NativeActivity {
+    private static final int RP_REQ_PICK = 4201;
+    private static final long RP_BOOK_MAX = 32L * 1024L * 1024L;
+    private static final long RP_COVER_MAX = 2L * 1024L * 1024L;
+
+    private volatile boolean rpPickReady = false;
+    private volatile String rpPickKind = "book";
+
+    private File rpMetaFile() {
+        return new File(getFilesDir(), "bridge_pick.txt");
+    }
+
+    private File rpBinFile() {
+        return new File(getFilesDir(), "bridge_pick.bin");
+    }
+
+    private static String metaLine(String s) {
+        if (s == null) return "";
+        return s.replace('\n', ' ').replace('\r', ' ').replace('\t', ' ');
+    }
+
+    private static String safeFileName(String raw, String fallback) {
+        String s = raw == null ? "" : raw.trim();
+        if (s.isEmpty()) s = fallback;
+        s = s.replace('/', '_').replace('\\', '_').replace('\n', ' ').replace('\r', ' ');
+        if (s.isEmpty() || s.equals(".") || s.equals("..")) s = fallback;
+        return s;
+    }
+
+    private void writePickResult(String status, String name, String mime, long size, String detail) {
+        try {
+            File meta = rpMetaFile();
+            String text = "status=" + metaLine(status) + "\n"
+                    + "name=" + metaLine(name) + "\n"
+                    + "mime=" + metaLine(mime) + "\n"
+                    + "size=" + size + "\n"
+                    + "detail=" + metaLine(detail) + "\n";
+            try (FileOutputStream out = new FileOutputStream(meta, false)) {
+                out.write(text.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+            if (!"ok".equals(status)) rpBinFile().delete();
+        } catch (Exception ignored) {
+        }
+        rpPickReady = true;
+    }
+
+    public boolean rpPickReady() {
+        return rpPickReady;
+    }
+
+    public boolean rpPickDocument(String kind) {
+        if (rpPickReady) return false;
+        rpPickKind = "cover".equals(kind) ? "cover" : "book";
+        rpBinFile().delete();
+        rpMetaFile().delete();
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        if ("cover".equals(rpPickKind)) {
+            intent.setType("image/*");
+        } else {
+            intent.setType("*/*");
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                    "application/epub+zip", "application/pdf", "application/octet-stream"
+            });
+        }
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivityForResult(intent, RP_REQ_PICK);
+            return true;
+        } catch (Exception first) {
+            try {
+                Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
+                fallback.addCategory(Intent.CATEGORY_OPENABLE);
+                fallback.setType("cover".equals(rpPickKind) ? "image/*" : "*/*");
+                fallback.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivityForResult(Intent.createChooser(fallback, "Choose file"), RP_REQ_PICK);
+                return true;
+            } catch (Exception second) {
+                writePickResult("error", "", "", 0, "No file picker available");
+                return false;
+            }
+        }
+    }
+
+    public void rpPickClear() {
+        rpPickReady = false;
+        rpMetaFile().delete();
+        rpBinFile().delete();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != RP_REQ_PICK) return;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            writePickResult("canceled", "", "", 0, "No file selected");
+            return;
+        }
+        Uri uri = data.getData();
+        ContentResolver cr = getContentResolver();
+        String name = "";
+        long declaredSize = 0;
+        Cursor c = null;
+        try {
+            c = cr.query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null);
+            if (c != null && c.moveToFirst()) {
+                int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (ni >= 0 && !c.isNull(ni)) name = c.getString(ni);
+                int si = c.getColumnIndex(OpenableColumns.SIZE);
+                if (si >= 0 && !c.isNull(si)) declaredSize = c.getLong(si);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        if (name == null || name.trim().isEmpty()) {
+            String last = uri.getLastPathSegment();
+            name = last != null ? last : "selected-file";
+        }
+        name = metaLine(name).trim();
+        String mime = cr.getType(uri);
+        if (mime == null || mime.trim().isEmpty()) mime = "application/octet-stream";
+        long limit = "cover".equals(rpPickKind) ? RP_COVER_MAX : RP_BOOK_MAX;
+        if (declaredSize > limit) {
+            writePickResult("too_large", name, mime, declaredSize,
+                    "File is larger than " + (limit / (1024L * 1024L)) + " MiB");
+            return;
+        }
+        File bin = rpBinFile();
+        long total = 0;
+        InputStream in = null;
+        FileOutputStream out = null;
+        try {
+            in = cr.openInputStream(uri);
+            if (in == null) throw new Exception("Could not open picked file");
+            out = new FileOutputStream(bin, false);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > limit) {
+                    try { out.close(); } catch (Exception ignored) {}
+                    out = null;
+                    bin.delete();
+                    writePickResult("too_large", name, mime, total,
+                            "File is larger than " + (limit / (1024L * 1024L)) + " MiB");
+                    return;
+                }
+                out.write(buf, 0, n);
+            }
+            out.flush();
+            out.close();
+            out = null;
+            in.close();
+            in = null;
+            if (total <= 0) {
+                bin.delete();
+                writePickResult("empty", name, mime, 0, "Selected file is empty");
+                return;
+            }
+            writePickResult("ok", name, mime, total, "");
+        } catch (Exception e) {
+            try { if (out != null) out.close(); } catch (Exception ignored) {}
+            try { if (in != null) in.close(); } catch (Exception ignored) {}
+            bin.delete();
+            writePickResult("error", name, mime, total, "Could not read selected file");
+        }
+    }
+
+    public String rpSaveDownload(String name, String mime, String srcPath) {
+        File src = new File(srcPath == null ? "" : srcPath);
+        if (!src.exists() || src.length() == 0) return "";
+        String safeName = safeFileName(name, "redspine-download.bin");
+        String safeMime = (mime == null || mime.trim().isEmpty()) ? "application/octet-stream" : mime.trim();
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentResolver cr = getContentResolver();
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                values.put(MediaStore.Downloads.MIME_TYPE, safeMime);
+                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Redspine");
+                values.put(MediaStore.Downloads.IS_PENDING, 1);
+                Uri item = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (item == null) return "";
+                try (InputStream in = new FileInputStream(src);
+                     OutputStream out = cr.openOutputStream(item)) {
+                    if (out == null) {
+                        cr.delete(item, null, null);
+                        return "";
+                    }
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    out.flush();
+                }
+                values.clear();
+                values.put(MediaStore.Downloads.IS_PENDING, 0);
+                cr.update(item, values, null, null);
+                return item.toString();
+            }
+            File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+            if (dir == null) dir = new File(getFilesDir(), "downloads");
+            if (!dir.exists()) dir.mkdirs();
+            File dst = new File(dir, safeName);
+            try (InputStream in = new FileInputStream(src);
+                 OutputStream out = new FileOutputStream(dst, false)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            return Uri.fromFile(dst).toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    public boolean rpShareDownload(String uriText, String mime, String title) {
+        if (uriText == null || !uriText.startsWith("content://")) return false;
+        try {
+            Uri uri = Uri.parse(uriText);
+            String type = (mime == null || mime.trim().isEmpty()) ? "application/octet-stream" : mime.trim();
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType(type);
+            send.putExtra(Intent.EXTRA_STREAM, uri);
+            if (title != null && !title.isEmpty()) {
+                send.putExtra(Intent.EXTRA_SUBJECT, title);
+                send.putExtra(Intent.EXTRA_TITLE, title);
+            }
+            String clipLabel = (title != null && !title.isEmpty()) ? title : "Redspine download";
+            send.setClipData(ClipData.newUri(getContentResolver(), clipLabel, uri));
+            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(send, "Share download"));
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+}

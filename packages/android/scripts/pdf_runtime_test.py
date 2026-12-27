@@ -33,7 +33,7 @@ SERVER_BIN = Path(os.environ.get("REDSPINE_SERVER", str(TMP_ROOT / "redspine-ser
 APK = ROOT / "artifacts" / "redspine-android-debug.apk"
 PDF_FIXTURE = ROOT / "core" / "fixtures" / "pdf_outline_2page.pdf"
 PKG = "dev.luis.redspine.app"
-ACT = PKG + "/android.app.NativeActivity"
+ACT = PKG + "/.RedspineActivity"
 FILES = "/data/user/0/dev.luis.redspine.app/files"
 CONF = FILES + "/redspine.conf"
 STATUS = FILES + "/status.txt"
@@ -44,6 +44,10 @@ EVIDENCE = ROOT / "evidence" / "pdf"
 SHOTS = EVIDENCE / "shots"
 
 # Tap coordinates for 1080x2400 @ 420dpi portrait.
+NAV_Y = 2288
+SHELL_NAV_LIBRARY_2 = 810
+SHELL_BOOK_FIRST = (275, 1200)
+SHELL_READ_BOOK = (500, 280)
 TAP_READ_FIRST = (270, 1190)
 TAP_PREV = (284, 2305)
 TAP_NEXT = (794, 2305)
@@ -133,6 +137,42 @@ def wait_status(pred, desc, timeout=25.0):
             return st, txt
         time.sleep(0.25)
     raise AssertionError(f"timed out waiting for {desc}; last status:\n{last}")
+
+
+def shell_nav_library():
+    st, _ = get_status()
+    if st and st.get("shared_screen") == "catalog" and st.get("shared_works_loaded") == "1":
+        return st
+    x = 270 if st and st.get("shared_manage_mode") == "1" else SHELL_NAV_LIBRARY_2
+    adb_shell("input", "tap", x, NAV_Y)
+    st, _ = wait_status(lambda v: v.get("shared_screen") == "catalog" and v.get("shared_works_loaded") == "1",
+                        "shared Library", timeout=12.0)
+    return st
+
+
+def shell_open_work_detail():
+    st, _ = get_status()
+    if not (st and st.get("shared_screen") == "work" and st.get("shared_work_detail_loaded") == "1"):
+        shell_nav_library()
+        adb_shell("input", "tap", *SHELL_BOOK_FIRST)
+        st, _ = wait_status(lambda v: v.get("shared_screen") == "work" and v.get("shared_work_detail_loaded") == "1",
+                            "shared work detail", timeout=12.0)
+    return st
+
+
+def open_reader_with_retries(pred, desc, timeout=12.0):
+    shell_open_work_detail()
+    last = None
+    for _ in range(4):
+        st, _ = get_status()
+        if not (st and st.get("screen") == "reader"):
+            adb_shell("input", "tap", *SHELL_READ_BOOK)
+        try:
+            return wait_status(pred, desc, timeout=timeout)
+        except AssertionError as e:
+            last = e
+            time.sleep(0.4)
+    raise last
 
 
 def launch_app():
@@ -375,14 +415,15 @@ def main():
         adb_shell("pm", "clear", PKG, check_rc=False)
         adb_shell("run-as", PKG, "mkdir", "-p", FILES)
         adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}")
-        conf_text = f"server_url=http://127.0.0.1:{PORT}\npair_code={code}\ndevice_name=Android Reader\ntoken=\ndevice_id=\n"
+        conf_text = f"server_url=http://127.0.0.1:{PORT}\npair_code={code}\ndevice_name=Android Reader\ntoken=\ndevice_id=\nreader_continuous=0\n"
         adb_shell(f"run-as {PKG} sh -c 'cat > {CONF}'", input_bytes=conf_text.encode())
         stop_app()
         launch_app()
         st, status_txt = wait_status(
-            lambda x: x.get("state") == "paired" and x.get("screen") == "catalog" and x.get("books") == "1"
-            and x.get("sync_valid") == "1" and x.get("loading") == "0",
-            "paired catalog with uploaded PDF")
+            lambda x: x.get("state") == "paired" and x.get("shared_active") == "1"
+            and x.get("shared_screen") == "home" and x.get("shared_works_loaded") == "1"
+            and x.get("shared_works") == "1",
+            "paired shared shell with uploaded PDF")
         (EVIDENCE / "status-after-pair.txt").write_text(status_txt)
         cfg_txt = adb_shell("run-as", PKG, "cat", CONF)
         cfg = parse_kv(cfg_txt)
@@ -391,7 +432,8 @@ def main():
         device_id = cfg.get("device_id", "")
         check("app paired and saved encrypted token/device_id", enc.startswith("v1:") and cfg.get("token") is None and "sng_" not in cfg_txt and len(device_id) > 0,
               f"enc_len={len(enc)} device={device_id[:13]}…")
-        check("catalog shows the uploaded PDF work", st.get("titles", "").strip() != "", st.get("titles"))
+        st_detail = shell_open_work_detail()
+        check("shared work detail shows the uploaded PDF work", st_detail.get("shared_work_detail_title", "").strip() != "", st_detail.get("shared_work_detail_title", ""))
         screenshot("01-catalog.png")
 
         # Verify server fixed_pages asset metadata and download headers.
@@ -407,20 +449,12 @@ def main():
               f"status={s} bytes={len(fbytes)} etag={hdr.get('ETag','')}")
 
         # --- Open PDF -> download/cache, PDFium page count validation + raster ---
-        opened = False
-        for _ in range(4):
-            adb_shell("input", "tap", *TAP_READ_FIRST)
-            try:
-                st, status_txt = wait_status(
-                    lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
-                    and x.get("reader_kind") == "pdf" and x.get("loading") == "0"
-                    and x.get("pdf_image_ready") == "1",
-                    "PDF reader with rasterized first page", timeout=12.0)
-                opened = True
-                break
-            except AssertionError:
-                pass
-        check("tapping Read opens the PDF reader with a rendered page image", opened)
+        st, status_txt = open_reader_with_retries(
+            lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1"
+            and x.get("reader_kind") == "pdf" and x.get("loading") == "0"
+            and x.get("pdf_image_ready") == "1",
+            "PDF reader with rasterized first page", timeout=12.0)
+        check("tapping Read book opens the PDF reader with a rendered page image", True)
         (EVIDENCE / "status-pdf-open.txt").write_text(status_txt)
         log("--- files/status.txt on PDF open ---\n" + status_txt.strip())
         check("PDF reader loaded two fixed pages", st.get("reader_page_count") == "2" and st.get("reader_page") == "1",
@@ -546,33 +580,29 @@ def main():
             return None
         wait_server(pos_page2_again, "PDF page 2 position before leaving", timeout=5.0)
         adb_shell("input", "tap", *TAP_LIBRARY)
-        st, status_txt = wait_status(lambda x: x.get("screen") == "catalog" and x.get("loading") == "0",
-                                     "catalog after PDF reader")
+        st, status_txt = wait_status(
+            lambda x: x.get("shared_active") == "1" and x.get("shared_screen") == "work"
+            and x.get("shared_work_detail_loaded") == "1",
+            "shared work detail after PDF reader")
         (EVIDENCE / "status-back-library.txt").write_text(status_txt)
-        check("Library returns to catalog and clears PDF reader state",
-              st.get("screen") == "catalog" and st.get("books") == "1" and st.get("reader_kind") == "epub"
-              and st.get("pdf_image_ready") == "0", f"kind={st.get('reader_kind')} image={st.get('pdf_image_ready')}")
+        check("Library returns to shared work detail and clears PDF reader state",
+              st.get("shared_screen") == "work" and st.get("reader_kind") == "epub"
+              and st.get("pdf_image_ready") == "0", f"shell={st.get('shared_screen')} kind={st.get('reader_kind')} image={st.get('pdf_image_ready')}")
         screenshot("05-catalog-after-back.png")
 
         stop_app()
         launch_app()
         st, status_txt = wait_status(
-            lambda x: x.get("state") == "paired" and x.get("screen") == "catalog" and x.get("books") == "1"
-            and x.get("loading") == "0" and x.get("sync_valid") == "1",
-            "relaunch catalog")
-        resumed = False
-        for _ in range(4):
-            adb_shell("input", "tap", *TAP_READ_FIRST)
-            try:
-                st, status_txt = wait_status(
-                    lambda x: x.get("screen") == "reader" and x.get("reader_kind") == "pdf"
-                    and x.get("reader_loaded") == "1" and x.get("loading") == "0"
-                    and x.get("reader_page") == "2" and x.get("pdf_image_ready") == "1",
-                    "resumed PDF page 2", timeout=12.0)
-                resumed = True
-                break
-            except AssertionError:
-                pass
+            lambda x: x.get("state") == "paired" and x.get("shared_active") == "1"
+            and x.get("shared_screen") == "home" and x.get("shared_works_loaded") == "1"
+            and x.get("shared_works") == "1",
+            "relaunch shared shell")
+        st, status_txt = open_reader_with_retries(
+            lambda x: x.get("screen") == "reader" and x.get("reader_kind") == "pdf"
+            and x.get("reader_loaded") == "1" and x.get("loading") == "0"
+            and x.get("reader_page") == "2" and x.get("pdf_image_ready") == "1",
+            "resumed PDF page 2", timeout=12.0)
+        resumed = True
         check("reopen resumes PDF at server-saved page 2 (offset 1)",
               resumed and st.get("reader_resumed") == "1" and st.get("reader_range_start") == "1"
               and st.get("reader_range_end") == "2" and st.get("reader_progression") == "500",
