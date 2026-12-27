@@ -50,6 +50,7 @@
 | Web wasm build | **ok** (v0.0.25) |
 | Web real-browser smoke | **WEB REAL SMOKE OK** with `REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1` |
 | Android emulator UX runtime | **90/90** (`UX_RUNTIME_OK checks=90 passed=90`, upgraded APK) |
+| Package install smoke | **PACKAGE_SMOKE_OK packages=4** on pushed commit `8382f87` (`redspine_android_core`, `redspine_sync_store`, `redspine_web`, `redspine_android`; app external check skipped by design) |
 | APK | signed arm64 debug, versionCode **1087** (Blood v0.0.25), SHA-256 `9e84a17557448a364c0ef13c09f721a9a1f384496fe5b79c62d2b10742e799e5` |
 
 ## Evidence
@@ -61,6 +62,6 @@
 
 ## Known limits / follow-ups
 
-- Re-run `scripts/package_smoke.py` / Blood Bank after pushing to confirm `redspine_sync_store` now passes on 0.0.25 and `redspine_android_core`/`client`/`web` remain indexed; the known `redspine_android` external `Pdfium` `.Unsafe` capability failure is unchanged (local signed APK build does not exercise external package checking).
+- Package smoke passed **4/4** on pushed commit `8382f87`; Blood Bank re-index is asynchronous, so confirm `redspine_sync_store` moves from fails to works on the next Bank index. The known `redspine_android` external `Pdfium` `.Unsafe` capability failure is unchanged (package smoke skips the app's external check by design; local signed APK build does not exercise it).
 - Existing `blood lint` warnings (pre-existing needless clones, silent catch arms, unused needs) were not mass-fixed in this upgrade; `blood check` and `blood test` are the required gates.
 - The full offline `verify-m2.sh` gate was not rerun end-to-end for M41; focused upgrade tests, Web wasm/real-browser smoke and the Android emulator UX suite were run instead (the prior full M38 gate remains PASS=22).
