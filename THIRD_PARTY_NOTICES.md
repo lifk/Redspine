@@ -6,7 +6,7 @@ software and services:
 
 | Component | Use | License / terms | Location in repo |
 |---|---|---|---|
-| **Blood** compiler/runtime/stdlib/packages (`github.com/anomalyco/blood`, pinned v0.0.23; release archive includes its own `LICENSE` and `THIRD-PARTY-NOTICES.md`) | Compiler, stdlib, `pkg/http`, `pkg/ui`, `pkg/zip`, `pkg/xml`, `pkg/pdf`, `sql`/`bsqlite` | See upstream Blood `LICENSE` / `THIRD-PARTY-NOTICES.md` | Toolchain install (`tools/install/install.sh`, `.blood-version`); package locks pin Blood packages |
+| **Blood** compiler/runtime/stdlib/packages (`github.com/anomalyco/blood`, pinned v0.0.25; release archive includes its own `LICENSE` and `THIRD-PARTY-NOTICES.md`) | Compiler, stdlib, `pkg/http`, `pkg/ui`, `pkg/zip`, `pkg/xml`, `pkg/pdf`, `sql`/`bsqlite` | See upstream Blood `LICENSE` / `THIRD-PARTY-NOTICES.md` | Toolchain install (`tools/install/install.sh`, `.blood-version`); package locks pin Blood packages |
 | **`adonm/blood-web` `pkg/html`** (`github.com/adonm/blood-web`, v0.11.0, package version 0.9.0) | Tolerant WHATWG HTML5 parser / flat-arena DOM for EPUB XHTML content, vendored as the `blood_html` workspace package under `packages/android/vendor/blood_html` (originally `adonm/blood-html` v0.3.0) | Apache-2.0 (license text in `packages/android/vendor/blood_html/LICENSE`) | Vendored source with local namespace rename `html` → `blood_html`; no runtime network dependency |
 | **OpenSSL** (system `libssl`/`libcrypto`) | Audited native TLS for `packages/egress` on Linux x86-64 | Apache-2.0 (OpenSSL 3+/4.x) | Linked dynamically by `packages/egress`; not vendored |
 | **libsodium** (system `libsodium`) | Argon2id password hashing in `packages/server` | ISC | Linked dynamically by `packages/server`; not vendored |
