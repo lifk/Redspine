@@ -73,7 +73,7 @@ def main():
         st = ws.wait_for(m, lambda s: "Server version" in s["screenText"] and "Book requests" in s["screenText"], "phone options")
         capture(m, 390, 844, "options")
         m.click("button[aria-label='Library']")
-        st = ws.wait_for(m, lambda s: "Books, novels, manga and webtoons" in s["screenText"] and "Piranesi" in s["screenText"], "phone library")
+        st = ws.wait_for(m, lambda s: "Filters" in s["screenText"] and "Piranesi" in s["screenText"], "phone library")
         capture(m, 390, 844, "library")
         capture(m, 344, 882, "library")
         capture(m, 360, 740, "library")

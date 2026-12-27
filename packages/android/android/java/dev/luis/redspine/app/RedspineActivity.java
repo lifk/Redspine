@@ -46,6 +46,7 @@ public class RedspineActivity extends NativeActivity {
     private boolean rpInsetsValid = false;
 
     private native void rpNativeInsetsChanged();
+    private native boolean rpNativeBackPressed();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -100,6 +101,20 @@ public class RedspineActivity extends NativeActivity {
             rpNativeInsetsChanged();
         } catch (Throwable ignored) {
         }
+    }
+
+    // Android routes Back to the activity when the raw key is not consumed (for example
+    // while a resize is in flight). Give the shared/native UI the same chance to handle it
+    // before the activity finishes.
+    @Override
+    public void onBackPressed() {
+        try {
+            if (rpNativeBackPressed()) {
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        super.onBackPressed();
     }
 
     private long rpPackInsets(WindowInsets wi) {

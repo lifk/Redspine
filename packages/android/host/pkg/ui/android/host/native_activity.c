@@ -2639,6 +2639,62 @@ static void blood_android_jni_insets_changed(JNIEnv *env, jobject thiz) {
     blood_android_notify_insets_changed();
 }
 
+// JNI fallback for Back delivered through Activity.onBackPressed(), e.g. when the native
+// key path was busy during a resize/configuration or the raw key was not consumed. Dispatch
+// it as the same Escape key press the native input path uses and report whether the app took it.
+static jboolean blood_android_jni_back_pressed(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    uint64_t tokens[UI_MAX_WINDOWS];
+    uint32_t n = 0u;
+    pthread_mutex_lock(&g_slot_mu);
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        if (g_host_slots[i].host != NULL && g_host_slots[i].gen != 0u) {
+            tokens[n++] = ((uint64_t)g_host_slots[i].gen << 32) | (uint64_t)(i + 1u);
+        }
+    }
+    pthread_mutex_unlock(&g_slot_mu);
+    jboolean handled = JNI_FALSE;
+    for (uint32_t i = 0u; i < n; i++) {
+        BloodAndroidHost *host = blood_android_host_from_token(tokens[i]);
+        if (host == NULL) continue;
+        blood_android_pin(host);
+        if (!host->destroyed && !host->stopped && !host->trapped && host->configured &&
+            !host->paused && host->window != NULL && host->handle != 0uLL &&
+            !host->event_in_flight && !host->configure_in_flight &&
+            !host->draining_retired) {
+            host->key_handled = false;
+            bool alive = blood_android_dispatch_pinned(
+                host,
+                BLOOD_ANDROID_EV_KEY,
+                0u,
+                UI_KEY_ESCAPE,
+                0,
+                blood_android_mono_ns(),
+                NULL,
+                0,
+                false);
+            if (alive && host->key_handled && !host->trapped) {
+                (void)blood_android_dispatch_pinned(
+                    host,
+                    BLOOD_ANDROID_EV_KEY_UP,
+                    0u,
+                    UI_KEY_ESCAPE,
+                    0,
+                    blood_android_mono_ns(),
+                    NULL,
+                    0,
+                    false);
+                handled = JNI_TRUE;
+                (void)blood_android_unpin(host);
+                break;
+            }
+        }
+        (void)blood_android_unpin(host);
+    }
+    return handled;
+}
+
 extern void redspine_android_platform_set_vm(JavaVM *vm);
 extern void redspine_android_platform_set_activity(JNIEnv *env, jobject activity);
 
@@ -2652,12 +2708,13 @@ BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
         // register the inset-listener callback explicitly against this Activity class.
         jclass activity_cls = (*activity->env)->GetObjectClass(activity->env, activity->clazz);
         if (activity_cls != NULL) {
-            JNINativeMethod inset_method = {
-                (char *)"rpNativeInsetsChanged",
-                (char *)"()V",
-                (void *)blood_android_jni_insets_changed
+            JNINativeMethod inset_methods[2] = {
+                { (char *)"rpNativeInsetsChanged", (char *)"()V", (void *)blood_android_jni_insets_changed },
+                { (char *)"rpNativeBackPressed", (char *)"()Z", (void *)blood_android_jni_back_pressed }
             };
-            if ((*activity->env)->RegisterNatives(activity->env, activity_cls, &inset_method, 1) != JNI_OK) {
+            if ((*activity->env)->RegisterNatives(activity->env, activity_cls, inset_methods, 2) != JNI_OK) {
+                __android_log_print(ANDROID_LOG_ERROR, BLOOD_ANDROID_LOG_TAG,
+                    "RegisterNatives failed for RedspineActivity callbacks");
                 (*activity->env)->ExceptionClear(activity->env);
             }
             (*activity->env)->DeleteLocalRef(activity->env, activity_cls);
