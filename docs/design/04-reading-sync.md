@@ -16,7 +16,7 @@ Eight quantities are kept distinct. Only three kinds of facts are stored; everyt
 
 | Quantity | Definition | Stored or derived? |
 |---|---|---|
-| **Position** | Where one device last was in an asset's canonical coordinates, with a format locator for resume and a `reason` (`page_turn`, `jump`, `manual`, `import`, `open`). | Stored, **per device**. |
+| **Position** | Where one device last was in an asset's canonical coordinates, with a format locator for resume and a `reason` (`page_turn`, `jump`, `manual`, `import`, `open`; legacy `scroll` is accepted as a backward-compatible alias, while current Android continuous scroll emits `page_turn`). | Stored, **per device**. |
 | **Resume point** | The HLC-newest position across the user's devices. | Derived. |
 | **Max visited** | The furthest coordinate ever reported as a position, including jumps. Diagnostic only. | Derived. |
 | **Coverage / read set** | The set of canonical units the user actually had visible, long enough to qualify, minus explicit unread/reset masks, plus anything re-read after the mask. | Derived from stored evidence + masks. |
@@ -142,7 +142,7 @@ Blood UI tasks/inbox supply the clock and UI events; no file I/O or database acc
 
 ### 4.2 Algorithm (paginated mode)
 
-1. On page settle, set `visible = V` (the page's canonical ranges from layout), reset `visibleSince = now`; emit no evidence yet. Send the `position.update` (`page_turn` or `jump`) for the new settled position.
+1. On page settle, set `visible = V` (the page's canonical ranges from layout), reset `visibleSince = now`; emit no evidence yet. Send the `position.update` (`page_turn` or `jump`) for the new settled position. Continuous-scroll page transitions use `page_turn` too; rejected position reasons are dropped by the client outbox, so every reason emitted must be in the server's accepted set (Android core + sync-server tests cover this).
 2. After `dwell_ms` of uninterrupted visibility, the units in `V` qualify. For a fully visible page, `V` is the page's complete canonical ranges; for partially visible content (scroll viewport edge), only the runs/code points actually intersecting the viewport accumulate.
 3. On leaving the page (page turn, jump, close, hide), flush qualified units as one `read.evidence` op with the ranges and `session_id`; discard unqualified exposure and start the next page's timer. The evidence is layout-independent canonical ranges.
 4. On a **layout change**, discard unqualified exposure for the old layout. Units that already qualified may have been flushed (their canonical ranges do not change with layout). Start the new layout unqualified; the user must dwell on the new page before it adds evidence. A reflow of content already qualified adds no units unless the new page exposes units that were not visible before.

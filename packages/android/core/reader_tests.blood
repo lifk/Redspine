@@ -255,9 +255,13 @@ test "reading JSON parsing, work detail EPUB selection and reader draw" {
     let epub_detail = "{\"id\":\"w1\",\"title\":\"The Quiet River\",\"authors\":[\"Ursula K. Le Guin\"],\"subtitle\":null,\"description\":null,\"revision\":1,\"editions\":[{\"id\":\"e1\",\"title\":\"The Quiet River\",\"binding\":\"ebook\",\"page_count\":null,\"copies\":[{\"id\":\"c1\",\"kind\":\"digital\",\"ownership_status\":\"owned\",\"condition\":\"unknown\",\"location\":null,\"assets\":[{\"id\":\"pdf1\",\"sha256\":\"aa\",\"byte_size\":10,\"format\":\"pdf\",\"media_type\":\"application/pdf\",\"original_filename\":\"x.pdf\",\"state\":\"ready\",\"coord_space\":\"fixed_pages\",\"coord_total\":5,\"coord_version\":\"fixed_pages\"},{\"id\":\"ep1\",\"sha256\":\"bb\",\"byte_size\":3076,\"format\":\"epub\",\"media_type\":\"application/epub+zip\",\"original_filename\":\"mini.epub\",\"state\":\"ready\",\"coord_space\":\"epub_text\",\"coord_total\":704,\"coord_version\":\"epub_text_v1\"}]}]}]}"
     let db = std.bytes.of_str(epub_detail)
     let detail = match redspine_android_core.parse_work_detail(db.view_of()) { .Some(v) => v, .None => { assert false; redspine_android_core.WorkDetail { id: "".clone(), title: "".clone(), authors: [], subtitle: .None, description: .None, revision: 0u64, editions: [] } } }
-    let picked = match redspine_android_core.find_ready_epub(detail) { .Some(a) => a, .None => { assert false; redspine_android_core.AssetDetail { id: "".clone(), sha256: "".clone(), byte_size: 0u64, format: "".clone(), media_type: "".clone(), original_filename: "".clone(), state: "".clone(), coord_space: .None, coord_total: .None, coord_version: .None } } }
+    let picked = match redspine_android_core.find_ready_epub(detail.clone()) { .Some(a) => a, .None => { assert false; redspine_android_core.AssetDetail { id: "".clone(), sha256: "".clone(), byte_size: 0u64, format: "".clone(), media_type: "".clone(), original_filename: "".clone(), state: "".clone(), coord_space: .None, coord_total: .None, coord_version: .None } } }
     assert picked.id == "ep1"
     assert picked.coord_total is .Some(704u64)
+    // Preferred-asset selection can pick the PDF even when an EPUB exists first.
+    let by_id = match redspine_android_core.find_ready_asset_by_id(detail.clone(), "pdf1".clone()) { .Some(a) => a, .None => { assert false; picked.clone() } }
+    assert by_id.id == "pdf1" && by_id.format == "pdf"
+    assert redspine_android_core.find_ready_asset_by_id(detail, "missing".clone()) is .None
 
     let pdf_only = "{\"id\":\"w2\",\"title\":\"Only PDF\",\"authors\":[\"A\"],\"subtitle\":null,\"description\":null,\"revision\":1,\"editions\":[{\"id\":\"e1\",\"title\":\"Only PDF\",\"binding\":\"ebook\",\"page_count\":5,\"copies\":[{\"id\":\"c1\",\"kind\":\"digital\",\"ownership_status\":\"owned\",\"condition\":\"unknown\",\"location\":null,\"assets\":[{\"id\":\"pdf1\",\"sha256\":\"aa\",\"byte_size\":10,\"format\":\"pdf\",\"media_type\":\"application/pdf\",\"original_filename\":\"x.pdf\",\"state\":\"ready\",\"coord_space\":\"fixed_pages\",\"coord_total\":5,\"coord_version\":\"fixed_pages\"}]}]}]}"
     let pb = std.bytes.of_str(pdf_only)
@@ -939,6 +943,17 @@ test "reader reflows to the live viewport and maps continuous scroll to pages" {
         redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderScrollBy(100000.0, 300.0))
         let max_scroll = s.reader_scroll_y
         assert max_scroll > 0.0 && s.reader_page > 0u64
+        // Every scroll position update uses a server-accepted reason (not "scroll").
+        let saw_scroll_pos = false
+        let saw_bad_reason = false
+        for oi in 0..s.outbox.len() {
+            let oj = s.outbox[oi].json.clone()
+            if std.text.contains(oj.clone(), "\"type\":\"position.update\"") {
+                if std.text.contains(oj.clone(), "\"reason\":\"page_turn\"") { saw_scroll_pos = true }
+                if std.text.contains(oj.clone(), "\"reason\":\"scroll\"") { saw_bad_reason = true }
+            }
+        }
+        assert saw_scroll_pos && !saw_bad_reason
         redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderScrollBy(100000.0, 300.0))
         assert s.reader_scroll_y == max_scroll
         let st = redspine_android_core.status_summary(s)
