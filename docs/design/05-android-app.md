@@ -1,8 +1,10 @@
 # 05 — Android app (Redspine Reader: Blood + Blood UI)
 
-**Status:** working draft · 2026-12-22  
+**Status:** living Android client contract · updated 2026-12-27 (originally drafted 2026-12-22; current implementation is the shared client shell + native pairing/reader described below and in [design 13](13-screen-catalog.md))  
 **Depends on:** [01-product](01-product.md), [04-reading-sync](04-reading-sync.md), [07-api-contract](07-api-contract.md), [03-server-architecture](03-server-architecture.md).  
-**Research input:** [07-blood-v0.0.19-release](../research/07-blood-v0.0.19-release.md), [06-rune-platform](../research/06-rune-platform.md) (fallback/donor only), [02-android-readers](../research/02-android-readers.md) (reader UX evidence), [04-sync-and-progress](../research/04-sync-and-progress.md).
+**Research input:** [07-blood-v0.0.19-release](../research/07-blood-v0.0.19-release.md) (historical v0.0.19 evaluation), [15-blood-ecosystem-2026-12-27](../research/15-blood-ecosystem-2026-12-27.md) and [M41](../measurements/M41-blood-0.0.25-upgrade.md) (current v0.0.25 upgrade), [06-rune-platform](../research/06-rune-platform.md) (fallback/donor only), [02-android-readers](../research/02-android-readers.md) (reader UX evidence), [04-sync-and-progress](../research/04-sync-and-progress.md).
+
+**As-built status (2026-12-27):** the app is built and verified with **Blood v0.0.25** (upgraded 2026-12-27; originally v0.0.19). The **shared `redspine_client` shell is the Android main shell** (Home/Library/Explore/More at phone, 72pt fold rail at 640–979, sidebar-style workbench where applicable; see [design 13](13-screen-catalog.md)) with online-only management screens and platform-adapted Read/Continue, app options, Unpair, and native media bridges. **Native Android keeps**: Pairing (unpaired/auth lost), Keystore token + HTTPS/CA, the native EPUB/PDF reader with offline reading, reading-progress outbox/sync, and the tiny Java `RedspineActivity` bridge for SAF/MediaStore/share. The earlier full native Catalog/Reading/Settings screens are retired. Dedicated barcode-scanner/Review-scans, a full local bsqlite catalog mirror, share-intent intake, and a separate Stats screen are **not implemented** in the current slice (see §5/§7/§11 notes); management browsing requires a connection, while downloaded books read/record offline. APK build/signing is scripted (`build-apk.sh`, current artifact `0.2.100`/versionCode `1100`).
 
 ---
 
@@ -12,30 +14,32 @@ Redspine Reader is a **Blood-written Android app** using Blood's own UI stack (`
 
 | Choice | Decision | Why / caveat |
 |---|---|---|
-| Language / UI | **Blood v0.0.19** (pinned) + **`pkg/ui`** retained GPU UI + **`ui.android`** surface driver + C23/Vulkan/JNI `NativeActivity` host | Project purpose is testing Blood; Blood's own UI now targets Android (research 07). Host is manually compiled with the NDK and packaging is a spike (S4). |
+| Language / UI | **Blood v0.0.25** (pinned) + **`pkg/ui`** retained GPU UI + **`ui.android`** surface driver + C23/Vulkan/JNI `NativeActivity` host + shared **`redspine_client`** shell | Project purpose is testing Blood; current code runs the shared client UI for app screens and native Blood UI for pairing/reader. Host is compiled with the NDK; APK build/signing is scripted and verified (S4 completed). |
 | Android host | `pkg/ui/android/host/*.c` (native_activity, Vulkan renderer, JNI text, text atlas, bootstrap) + Blood `cdylib` entry + tiny Java `RedspineActivity extends NativeActivity` host bridge | The Java bridge has no UI; it only forwards SAF document-picker results, saves downloads to MediaStore Downloads and opens the share chooser/Browser. Build, signing and install are scripted (`build-apk.sh`). |
-| Reader engine | **`redspine-reader`** Blood package: reflowable EPUB 2/3 subset + rasterized PDF pages | No Readium/WebView; Blood has no book engine. Owning layout gives exact canonical ranges for truthful progress (doc 04 §2.2). |
+| Reader engine | **`redspine_android_core`** (`packages/android/core`): reflowable EPUB 2/3 subset + rasterized PDF pages | No Readium/WebView; Blood has no book engine. Owning layout gives exact canonical ranges for truthful progress (doc 04 §2.2). No separate `redspine-reader` package exists. |
 | EPUB parsing | `pkg/zip` + `pkg/xml` (tokens) + **`redspine-xhtml`** parser/CSS subset (Blood; port/build) | XHTML tree building/CSS is a registered gap (G-XHTML); spike S1. |
-| PDF | `pkg/pdf` for page count/structure + **`PageRasterizer`** (PDFium via FFI, or platform `PdfRenderer` via JNI) | No Blood PDF rasterizer; S3 chooses the backend. |
-| Local data | **`bsqlite` + `sql` + `sql.sqlite`** file DB in app-private storage; `std.SecureMap` where needed | Same pure-Blood SQL engine as server; SQL subset limits; `synchronous=FULL`, FK ON, explicit clock. |
+| PDF | `pkg/pdf` for page count/structure on the server + **PDFium via FFI** on Android (`chromium/8218`, `pdfium_shim.c`) | Implemented backend choice (S3 complete): page count/raster/outline/text search; PDF rotation/pinch zoom and annotations remain open. |
+| Local data | Native reader state/outbox in app-private storage; **no full local catalog DB mirror** in the current slice | Management/catalog browsing is online-only through the shared client; downloaded books and reading progress/anchor data work offline. The original local bsqlite mirror plan is deferred. |
 | Networking | `pkg/http` client + **native TLS egress layer via FFI** (BoringSSL/OpenSSL; Android system/user CA store) | `pkg/http/tls` is unaudited Blood TLS; production uses native TLS. Resumable downloads/uploads; no Rust/reqwest. |
 | Token storage | Android Keystore through a thin JNI/Java shim or FFI-backed credential helper | No Blood Keystore API; platform shell gap; never plain prefs. |
 | Background work | `std.tasks` while the process lives; resumable uploads/sync on return; no background scheduler in v1 | Android host has no WorkManager/scheduler bridge; a minimal platform service is a later gap/port. |
-| Scanner | Blood scan queue/review UI + thin Android camera/barcode platform bridge (NDK Camera2/JNI or vetted native decoder; Java only if an API has no NDK path) | No Blood camera/barcode package; keep the bridge minimal and tracked in gap register. |
+| Scanner | **Deferred / not implemented** — no camera barcode bridge or offline scan queue in the current slice | Original plan retained for a later add-book/capture phase; current add flow is shared Library Add with metadata lookup/manual fields; Android document upload uses the native SAF picker. |
 | Blood UI text | `pkg/ui` text shaping/measurement/rendering; extend/port Rune/other text-layout ideas into `packages/reader` if public UI text primitives are insufficient | S1/S2 validate long-form text layout, pagination, selection and highlights. |
 | Fallback | If S4 (or S1) proves Blood's Android/web UI cannot meet the bar, an explicit owner decision may keep Blood for server/core/reader and use **Rune** only for the UI shell (ADR-016) | No silent fallback; donor/fallback only. |
 
-**Placeholders:** package `dev.luis.redspine`, pinned Blood version, Android target SDK/NDK versions are fixed in M0/M1 and recorded in `docs/versions.md`.
+**Current identifiers:** package `dev.luis.redspine.app` (placeholder), pinned Blood version in `.blood-version`/`workspace.blood` (currently v0.0.25), Android compile/target SDK 35 and minSdk 28 (see `packages/android/artifacts/` and `build-apk.sh`).
 
 ---
 
 ## 2. Packages touching the app
 
+**As-built package mapping (2026-12-27):** the workspace does not have separate `core/text/api/store/xhtml/reader/ui/cli` packages; their responsibilities live in `packages/server` (API, SQL, ingest/parsing, sync endpoints, jobs), `packages/sync-store` (op codec/replay/archive), `packages/client` (shared model/UI/theme), `packages/web` (wasm host) and `packages/android` (core reader/outbox, `abi.blood` host, C23/Vulkan/JNI host, vendored HTML parser, Java bridge). The table below preserves the original responsibility sketch:
+
 | Blood package / folder | Responsibility | Notes |
 |---|---|---|
 | `core` | Domain types, UUIDv7 helpers, HLC, interval/mask algebra, coverage/frontier math, ReaderLocator, tracking state machine | Pure Blood, `caps: []`, property tests, native + wasm |
 | `text` | `epub_text_v1` normalization/manifest/hash | Shared server ingest + reader; manifest verified on device before tracking |
-| `api` | DTOs, error codes, sync op types, auth payloads, client contracts | Shared server, app, WebView |
+| `api` | DTOs, error codes, sync op types, auth payloads, client contracts | Shared server/client; current `packages/client/src/model.blood` + server DTOs, no separate `packages/api` directory |
 | `xhtml` | Tolerant XHTML + CSS-subset parser → flow tree with canonical ranges | Built/ported in Blood; gap G-XHTML; fuzz/corpus tests |
 | `reader` | EPUB layout/pagination with Blood UI text primitives, page index, selection/hit-testing/highlight geometry, PDF page model, `PageRasterizer` trait, bounded caches | No webview; pure parts testable headlessly with `pkg/ui` headless hosts |
 | `ui` | Shared Blood UI theme, tokens, formatting, book card, progress strip, forms, sheets, dialogs, empty/error states | Shared with `web` admin; `ui.kit` where suitable |
@@ -49,7 +53,9 @@ Redspine Reader is a **Blood-written Android app** using Blood's own UI stack (`
 
 ## 3. Local storage and offline model
 
-### 3.1 Local bsqlite mirror
+> **As-built status (2026-12-27):** the full local bsqlite catalog mirror, offline local search and pending-scan tables described in §3.1–§3.2 are **not implemented** in the current Android slice. Shared catalog/management screens are online-only; native pairing/reader, downloaded/opened book files, reading progress/annotations and the outbox/sync work offline. Treat §3 as the target offline architecture, not current behavior.
+
+### 3.1 Local bsqlite mirror (target / deferred)
 
 - Local SQLite file (`app files/redspine.db`) via `sql.sqlite.Open` with WAL, **`synchronous=FULL`** on the writer, `foreign_keys=ON`, `busy_ms=5000`, `readers=0` or 1 (phone is single-writer/single-reader mostly), `scratch` in app cache, explicit wall clock.
 - Tables mirror server shapes where practical: `works`, `editions`, `copies`, `assets` (coord fields + manifest), `contributors`/credits, `series`, `identifiers`, `genres`/`work_genres`, `tags`/`work_tags`, `collections`/`collection_items`, image refs, `work_card` projections; personal: `reading_state`, `reading_position` (all known devices), `asset_progress`, `read_interval`, `annotations` (+ conflict copies), `reading_sessions`; sync: `pending_ops`, `sync_meta` (`device_id`, `ops_cursor`, `catalog_cursor`, `min_retained_seq`, `genres_revision`, `log_epoch`, timestamps, `needs_snapshot`), `pending_scans`, `local_uploads`; local-only: UI state, reader prefs, layout cache (bounded), download queue.
@@ -57,9 +63,9 @@ Redspine Reader is a **Blood-written Android app** using Blood's own UI stack (`
 - **Migrations:** numbered SQL migrations embedded in `store`/`android` packages, applied in a transaction; fixture DB migration tests + bsqlite ACID harness on desktop; never discard pending ops/scans without exporting first.
 - **SQL subset:** avoid recursive CTE, RIGHT/FULL/NATURAL joins, GLOB/REGEXP/MATCH, custom collations, other virtual tables, UTF-16, general correlated subqueries, virtual columns. Local search uses FTS5 external-content `unicode61` + Blood-side ranking (G-FTS-RANK), with simple `LIKE`/identifier-index fallback for ISBN/short queries.
 
-### 3.2 Files and caches
+### 3.2 Files and caches (current behavior)
 
-- Downloaded assets: app-private `files/library/<asset_id>/<safe_filename>`; write `.part`, hash while downloading (SHA-256), verify size/hash, atomic rename. Mismatch deletes part and retries once; second failure surfaced.
+- Current Android stores opened/downloaded reading files in app-private storage and exposes native reader/outbox state; shared Download saves to MediaStore Downloads and Share uses the chooser. The original local mirror/cache schema (`files/library/...`, local pending_scans, local_uploads) is target architecture; verify exact native storage paths in `packages/android/core` before relying on them.
 - Resumable downloads via `HEAD` ETag + `Range` (Blood `pkg/http` handler support built as needed); ETag change restarts.
 - Covers/images decoded through `pkg/image` (PNG/JPEG/GIF/WebP/BMP/QOI/PPM) with pixel/byte caps and a bounded cache; layout/chapter caches bounded by bytes/entries; evict on memory pressure/background (platform callback).
 - Removing a download deletes only local file; progress/annotations remain. No automatic eviction in v1; Settings shows storage.
@@ -94,19 +100,16 @@ All file, DB, and network work runs on worker tasks (not the UI frame); results 
 - The app is a `pkg/ui` application (`ui.App<Msg>`/`Window`/`ui.Scene` + `ui.android.Surface` via `AndroidApp.h` ABI; no Java/Kotlin UI screens). State lives in one app model with pure selectors/memos; `ui.VList`/virtual rows for long lists; theme tokens/components from `packages/ui` shared with WebView.
 - **Layout/shell:** edge-to-edge, safe area/insets, soft keyboard inset (host toggles keyboard), scroll/fling/touch from `ui` input events; Android Back mapped to closing sheets/pages first; configuration/rotation and background/resume handled by the C23 `ANativeActivity` host (state/snapshot round-trip). Exact lifecycle/insets/IME behavior is validated in S4.
 - **Screens:**
-  - **Shared client parity (2026-12-27):** the Android app's **main shell is the shared `redspine_client` UI** for Home/Library/imports/metadata/devices/jobs/options/acquisition (management online-only), with the same sidebar/mobile bottom-nav skeleton as Web; platform detection adapts Read/Continue reader handoff, WorkDetail Read, Unpair and an app-only Options panel (reader appearance, app updates, device info). The native document picker/upload/cover/cancel, MediaStore download/save and share chooser bridges are wired through the shared client actions. Pairing (unpaired), the native EPUB/PDF reader and reading-progress sync stay Android-native; the superseded native Catalog/Reading/Settings UI is retired. **Phases 1–5 are complete and verified** (see [M36](../measurements/M36-shared-client-android.md), [M37](../measurements/M37-merged-app-shell.md) and [M38](../measurements/M38-android-bridges-retirement.md)). See [09 — Shared Web/Android client and feature parity](09-shared-client-parity.md).
-  - **Library (home):** top bar with sync/offline indicator + search; filter chips/sheet (genre tree descendants, tags, collection, format, ownership, reading status, downloaded); sort; grid/list; "Continue reading" row (cover, title, covered-fraction strip, resume point with device/format if remote); all books with cover/title/authors/ownership/format badges + two-tone read strip; long-press quick actions; empty state offers Scan ISBN / Import file.
-  - **Search:** local bsqlite FTS5 + Blood ranking, instantly; server refresh when online; ISBN identifiers direct; result opens detail.
-  - **Book detail:** cover header, title/subtitle/authors, status + rating, progress panel (covered %, resume point, furthest read, read map, "Mark as finished" confirmation when coverage low), primary Continue/Read (downloads first), overflow (edit metadata, add copy/format, add collection, download/remove, delete), sections: About, Copies (physical copies with location/condition/loan/ownership; digital copies with assets/formats/sizes), Genres & tags, Highlights & notes, Metadata sources (claims/conflicts, accept, lock/unlock).
-  - **Reader:** §6. **Add hub / Scan:** §7. **Imports:** uploads + server staged imports with state (Uploading, Analyzing, Needs review, Duplicate, Approved, Rejected, Failed), review screen (embedded metadata, candidates, choose existing/new, editable fields, approve/reject).
-  - **Acquire:** query/results (title, author, format, size, filename), request, queue state incl. waiting-remote, completed downloads linking to imports; disabled-module banner; no IRC config in app v1.
-  - **Stats:** books finished, active time, fixed-page pages read, canonical units/time for reflowable EPUB, sessions, per-book read map, calendar heatmap; units labelled honestly, never mixing rendered EPUB pages with PDF pages.
-  - **Settings:** server URL/account/device, pairing, sync now + diagnostics, downloads/storage, reader defaults (theme/font/margins, dwell threshold in advanced), import preferences, theme, about/version, sign out/revoke this device.
+  - **Shared client shell (current main UI):** the Android app shows the shared `redspine_client` screens documented in [design 13](13-screen-catalog.md): Boot/session handling, Home, Library (+ fold split inspector when wide), Explore, Imports, Activity, Devices, Options, acquisition sheets, and Book Detail (About/Reading/Copies/Metadata). Online management uses the same API as Web; platform detection adapts Read/Continue reader handoff, WorkDetail Read/Download/Share, Unpair, and an Android-only Options app panel (reader appearance, update check/open download, Unpair, device info). The native SAF picker/upload/cancel, cover upload, MediaStore download/save and outbound share chooser bridges are wired through shared client actions.
+  - **Native Pairing:** shown before the shared shell when unpaired/auth lost; vector emblem/tagline, Server URL, 8-char single-use code, Device name, Pair device, inline errors, help steps and version footer.
+  - **Native Reader:** §6 (EPUB and PDF). Offline reading and the reading-progress outbox/sync remain native; returning to the shared shell refreshes overview.
+  - **Original native screens retired/deferred:** the early native Catalog/Reading/Settings screens are retired in favor of the shared shell; a dedicated local-mirror Library/Search, offline scan queue, and standalone Stats/heatmap screen are not part of the current slice. Home/reading overview counts, activity bars and Work Detail Reading cover the current read-state views.
+  - **Imports / Acquire:** handled by the shared Imports, acquisition request sheet, and Explore/Library request actions (see design 13 §3.5–3.6); no separate native Stats/Settings screens remain besides the app options panel inside shared Options.
 - **Accessibility (gap):** `pkg/ui` has accessibility diffing and some platform bridges; Android `NativeActivity` host TalkBack integration is not documented as built-in — S4/S7 must validate and, if missing, build/port Android `AccessibilityNodeProvider`/semantics in the host or use JNI helpers. Every control gets labels/roles/states; reader custom actions (next/previous page); progress strips have textual descriptions; 200% font/display scale, contrast, reduced motion, focus order; written TalkBack script before v1.
 
 ---
 
-## 6. Blood-native reader (`redspine-reader`)
+## 6. Blood-native reader (`redspine_android_core`, as built)
 
 ### 6.1 Why Blood-native
 
@@ -121,7 +124,7 @@ All file, DB, and network work runs on worker tasks (not the UI frame); results 
 - CSS subset: font family/size/weight/style, colour, limited background, text alignment, line-height, margins/padding, text-indent, list style/indent, basic borders, image width/max-width/height, `page-break-*`/`break-*`, `display:none` (hidden elements stay in canonical model but aren't laid out visible). Ignored with documented fallback: floats, absolute/fixed positioning, transforms, animations, multi-column, grid/flex page layout, generated content, remote fonts. User theme/typography overrides win where appropriate.
 - **No scripts, no remote resources, no iframes/forms/audio/video** in v1; remote images blocked with placeholder; unsupported items ignored safely, never executed.
 
-**Not in v1:** fixed-layout EPUB, CBZ/CBR/comics, MOBI/AZW3, PDF reflow/annotations/search/TTS. **PDF v1:** page-faithful rasterized pages, fit-width/fit-page, pinch zoom/pan, rotation, paginated/continuous, page slider, TOC/bookmarks if extractable, page-exact progress; no text selection/highlights/search/TTS.
+**Not in v1:** fixed-layout EPUB, CBZ/CBR/comics, MOBI/AZW3, PDF reflow/annotations/TTS. **PDF current implementation:** page-faithful PDFium-rasterized pages with fit/zoom (+/- controls)/pan, outline/TOC and text search, page-exact progress and bookmarks; **still open** are rotation/pinch zoom and PDF highlights/notes. No text selection/annotations/TTS in PDF yet.
 
 ### 6.3 Layout and rendering pipeline
 
@@ -132,59 +135,55 @@ All file, DB, and network work runs on worker tasks (not the UI frame); results 
 5. **Caches:** bounded LRU of laid-out chapters/pages keyed by asset hash + style hash + viewport/font metrics; image cache bounded by bytes; evict on memory pressure/background. Layout invalidation on font/theme metrics/margins/orientation/mode re-runs step 3 from the flow tree.
 6. **Performance targets:** parse/layout off the UI/frame thread; first page visible ≤ 300 ms [target] after opening a typical chapter; page turn ≤ 16 ms [target] for laid-out pages; measured in S1/S7.
 
-### 6.4 Reader chrome and controls
+### 6.4 Reader chrome and controls (current)
 
-- **Top bar (auto-hide):** back, chapter/title, TOC, search, overflow.
-- **Bottom bar:** label + scrubber with coverage track (covered darker, gaps lighter, current/resume marker); drag previews destination; release is a jump. PDF: "Page 120 of 320"; EPUB: derived label ("37% · chapter 5"), never a fake fixed page count.
-- **Navigation:** tap zones (previous/next/toggle chrome, configurable), swipe in paginated mode; optional volume-key page turns if host forwards key events; all page turns use page-turn path; TOC/search/links/footnotes/bookmarks/scrubber/initial open use jump. No sequential gap filling — evidence comes only from layout exposure.
-- **Typography (EPUB reflow):** bundled/system fonts (as available through Android text host; custom font files via `pkg/ui` if supported, else gap), size, line height, margins, paragraph spacing, alignment, hyphenation if text engine supports (otherwise off), publisher style toggle; persisted per app + per book.
-- **Themes:** light, sepia, dark, true-black OLED + custom text/background; in-reader brightness overlay; keep-screen-on via host window flag; image dimming off by default.
-- **TOC/bookmarks:** nav/NCX TOC; bookmark current canonical locator/range; list with chapter/excerpt; tap = jump.
-- **In-book search (EPUB):** search normalized text model locally (optionally server-cached); results chapter + excerpt; select maps canonical offset → page/scroll and jumps. PDF search out.
-- **Highlights and notes (EPUB v1):** long-press + drag selection over laid-out runs; action bar Highlight (colour) / Note / Copy / Share; highlights paint as run background/underline; tap opens edit/delete; notes list per book/global. Anchors = canonical ranges + ReaderLocator hints + quote/context (doc 04 §5.3); conflict copies marked. This is S2.
-- **PDF controls:** fit width/page, pinch zoom, pan, rotation, paginated/continuous, page slider, TOC/bookmarks, page-exact progress; no text operations in v1.
-- **Unsupported books:** detail labels format; opening DRM/unsupported explains why and offers no-op/delete; never crashes.
-- **TTS/dictionaries/translation/FXL/CBZ:** not v1; selection menu leaves room.
+- **Floating HUD:** center tap toggles translucent top/bottom HUD overlays over the reading canvas; no permanent top/bottom chrome. Back returns to shared shell (Library), title/authors, `Marks N` toggle and `Aa` display sheet are in the HUD.
+- **Progress/navigation:** progress label + 11-segment scrubber (10% jump segments; drag/release jumps), `Prev/Next` shown in Pages mode, tools `Contents / Search / Highlight / Bookmark` laid out as a 2×2 grid below 380pt width and a row otherwise. All page turns/jumps use position + zero evidence except dwell-qualified visibility.
+- **Display sheet:** five reading themes **Dark / Sepia / Paper / OLED / Warm**, typeface **Serif / Sans / Mono**, font size, line spacing, margins and paragraph gap steppers, Scroll/Pages flow, and **1/2 columns** when `vw >= 640 && !continuous` (two-column spreads use a 44pt center hinge gutter). Current reader does not expose custom color pickers, alignment/hyphenation/publisher-style toggles, or an in-reader brightness slider beyond the PDF dim veil.
+- **TOC/bookmarks/search/highlights:** nav/NCX TOC; bookmark current locator with list jump/delete; EPUB in-book search over normalized text plus **PDF text-layer search** (scanned-page fallback message) with results/excerpts and jump; highlights/notes list with delete; EPUB highlight mode supports selection controls, optional note, Save highlight/Cancel. Highlight/annotation conflict rows are kept per doc 04.
+- **Native Back stack:** highlight mode → display sheet → marks sheet → search sheet → TOC → HUD chrome → shared shell (refresh overview on return). Android system Back is handled natively inside the reader and by `Model.handle_back` in the shared shell.
+- **PDF controls:** fit/zoom (+/-) controls, pan above 100% zoom, page progress/scrubber, outline/TOC and text search, Dim/Bright veil, page-exact progress. Pinch zoom and rotation are still open; PDF text selection/highlights/notes/TTS are not implemented.
+- **Unsupported/DRM/error books:** opening explains unsupported/DRM failure with a clear state and back action; never crashes. TTS, dictionaries, translation, fixed-layout EPUB, CBZ/CBR are not v1.
 
-### 6.5 Tracking controller
+### 6.5 Tracking controller (current: `redspine_android_core`)
 
-`TrackingController` lives in Blood `core`/`reader` and implements doc 04 §4:
+`TrackingController` lives in `packages/android/core` (`redspine_android_core`) and implements doc 04 §4 with these as-built details:
 
 1. **Inputs:** reader visible (foreground, unobscured), page/row layout index (canonical ranges of visible runs), settled position + `page_turn`/`jump` reason, layout-changed, flush requests.
-2. **Exposure:** accumulate visible time per canonical unit while visible; qualify at `dwell_ms` (default 1000 ms [target]; advanced 500/1000/2000). Backgrounding, screen-off, dialogs, page change or layout change ends accumulation; reflow starts unqualified. Scroll uses periodic exposure sampling; fast flings do not qualify.
-3. **Emit:** qualified-but-unflushed units → one `read.evidence` op (`source=page_view`, ranges, session ID, layout fingerprint) on page leave/hide/flush (at least every 2 s while pending [target]). Settled navigation → `position.update` with reason. Jump adds a position and zero evidence until destination dwells.
-4. **Local state:** local bsqlite state + outbox in one transaction; UI reads local derived state immediately/offline. No automatic `finished`; only derived `suggested_finish` drives a confirmation prompt.
+2. **Exposure:** accumulate visible time per canonical unit while visible; qualify at `PAGE_DWELL_NS = 2_000_000_000` (**2000 ms fixed in the current reader**; the 1000 ms default and 500 ms/1 s/2 s advanced setting remain design targets). Backgrounding, screen-off, dialogs, page change or layout change ends accumulation; reflow starts unqualified. Scroll uses periodic exposure sampling; fast flings do not qualify.
+3. **Emit:** qualified-but-unflushed units become one `read.evidence` op (`source=page_view`, ranges, session ID, layout fingerprint) on page leave/hide/flush (at least every 2 s while pending [target]). Settled navigation emits `position.update` with reason; jumps add position and zero evidence until the destination dwells. Foldable 2-column spreads step two pages and emit ranges for both visible pages.
+4. **Local state:** native reader state/outbox persist locally and sync through the shared API; offline progress/annotations survive and retry via the outbox. No automatic `finished`; only derived `suggested_finish` may suggest confirmation.
 5. **Mismatch:** text-model manifest or PDF page-count mismatch disables evidence for that asset with a diagnostic + notice; reading/display works; never guess.
 
-Tests: shared golden vectors, jump-to-end invariants, reflow equivalence, outbox crashes, multi-device convergence (doc 04 §8–§9), headless Blood tests + device instrumentation.
+Tests: Android core tests include reader tracking/spread/PDF suites (`run-tests.sh` **51/51** at latest verification), server sync live suite 84 checks and client model tests 67/67 cover sync/outlier paths; convergence/outbox crash matrices and golden vectors remain part of the verification gate (see [DEVELOPMENT](../DEVELOPMENT.md)).
 
-### 6.6 Selection, highlights and notes (EPUB)
+### 6.6 Selection, highlights and notes (EPUB, implemented)
 
-- Selection uses current page/row layout: pointer down starts a run/code-point offset, drag extends, long-press selects word/sentence (locale-aware basic rules); selection handles + floating action bar are Blood UI/canvas (port Rune's selection UX ideas if helpful). 
-- Highlights split styled runs at canonical boundaries and set background/underline tokens; multi-page highlights resolve by canonical range on paint. Notes attach to same range/locator. Copy uses host clipboard via platform bridge.
-- Canonical range refers to immutable asset text, so no quote re-matching is needed; quote/context are stored for export/readability. S2 validates selection feel, cross-page highlight painting, CJK/RTL/combining-mark mapping, performance (60 fps drag [target]) and exact canonical ranges (no grapheme off-by-one, stable across font/rotation changes).
+- Selection uses the current page/row layout: pointer down starts a run/code-point offset, drag extends, long-press selects word/sentence; selection controls/highlight mode are Blood UI/canvas with optional note entry and Save highlight/Cancel.
+- Highlights split styled runs at canonical boundaries and paint backgrounds/underlines; multi-page highlights resolve by canonical range on paint. Notes attach to the same range/locator; the marks sheet lists bookmarks/highlights with jump/delete; Copy uses the host clipboard bridge.
+- Canonical ranges refer to immutable asset text, so no quote re-matching is needed; quote/context are stored for export/readability. Cross-page selection/note edit is a known open test-discovered gap; performance/CJK/RTL targets are tracked in measurements/evidence rather than claimed as complete.
 
-### 6.7 PDF page pipeline
+### 6.7 PDF page pipeline (PDFium implemented)
 
-- `PageRasterizer`: `page_count()`, `render_page(page, scale, rotation) -> RGBA bitmap + dimensions`, optional TOC extraction. Candidate backends: **PDFium via Blood FFI** (prebuilt PDFium for Android ABIs, wrapped in `ffi`), **Android framework `PdfRenderer` via JNI** (minimal platform shim), or a ported/pure PDF renderer if one becomes available. S3 compares build/package size, ABI support, memory, speed, encrypted PDF handling, max document size; chosen backend isolated.
-- Render off UI thread; bounded page cache (current ±1 + thumbnails [target]) under a configured RGBA ceiling; display page bitmap through Blood UI/image; gestures via Blood UI pointer/scale events (zoom/pan live values where possible). Page turns update position/coverage after dwell; page count validated against `coord_total` before enabling evidence.
-- If no backend passes S3 at agreed max PDF size, lower documented limits or defer PDF to v1.1; EPUB work continues.
+- **Chosen backend:** PDFium via Blood FFI (prebuilt `chromium/8218`; `packages/android/pdfium_shim.c`), exposing page count, rasterized RGBA page rendering, outline/TOC extraction and text-layer search. The original S3 comparison with Android `PdfRenderer` JNI or a pure port is historical.
+- Render off the UI thread; bounded page cache under a configured RGBA ceiling; display via the Blood UI image/Vulkan pass; gestures/cached fit/zoom/pan through Blood UI. Page turns update position/coverage after dwell; page count is validated against `coord_total` before enabling evidence.
+- **Current PDF features:** dynamic fit, zoom +/- controls, pan above 100%, page slider/Prev-Next, outline/TOC, text search with scanned-page fallback message, Dim/Bright veil, page-exact progress. **Open:** pinch zoom, rotation, PDF text selection/highlights/notes, TTS. Current PDF limits/failures are covered by Android core tests/live evidence.
 
 ---
 
 ## 7. Fast add: scanner, imports and share
 
-### 7.1 ISBN scanner
+### 7.1 ISBN scanner (original design — currently deferred, not implemented)
 
 - Blood UI opens Add → Scan; a **platform scanner bridge** (minimal C/JNI service, or vetted native barcode library) provides CameraX/NDK camera preview + EAN-13 decoding with continuous mode, 2 s duplicate debounce, torch toggle, haptic/beep, Cancel, returning ISBN strings to Blood. All queue/review UI in Blood. No Play Services dependency preferred; if a vetted decoder is wrapped, record it in the gap register.
 - Blood controller normalizes ISBNs (ISBN-10/13, check digits, 10→13 matching), checks local bsqlite identifier index instantly, shows "Already in your library — N copies" with Add another copy (local pending scan) or Skip. Unknown scans queue as `pending_scans` offline or resolve online via `POST /scans/resolve`.
 - Outcomes map to doc 07 §5: `created` saved quietly; `copy_added` saved; `already_owned` → Review scans (Add copy / Different edition / Skip), never auto-creates a copy; `ambiguous` candidate picker; `not_found` manual title/author or explicit ISBN-only; `invalid_isbn` re-enter; provider failure keeps pending. Batches ≤50 on reconnect; `scan_id` idempotent 24 h+.
 - Camera permission requested by the platform bridge; denial leaves manual ISBN entry. Camera not held open outside scan flow.
 
-### 7.2 Import, share and open-with
+### 7.2 Import, share and open-with (current slice)
 
-- **Platform bridge (small JNI/Java or C):** receives `ACTION_SEND`/`ACTION_VIEW` for EPUB/PDF MIME types + extensions, forwards URI/fd/name/size to Blood; Blood copies to cache, hashes, uploads. (Blood `pkg/ui` Android host does not provide ebook share-in natively; gap.)
-- **File picker:** platform SAF bridge (JNI) returning fd/name/size; Blood hashes/uploads without extra copies where possible; fallback manual path not exposed.
+- **Implemented:** shared Imports `Upload file` uses the native SAF document picker (`RedspineActivity` Java bridge), chunked upload with visible progress/Cancel, EPUB/PDF analysis, staged review, auto-approve toggle, and shared Book Detail asset Download → MediaStore Downloads + outbound Share chooser. Cover files use the native picker/upload bridge. Inbound `ACTION_SEND`/`ACTION_VIEW` share-intent intake and background upload resumption remain deferred from the original design.
+- **File picker:** platform SAF bridge (JNI/Java) returning URI/fd/name/size to Blood; shared client streams chunks through the host bridge.
 - **Upload:** create session → contiguous chunks from worker task with UI progress → complete → server returns approved / needs-review / duplicate. Resumable from recorded offset after interruption/app return; cancel removes local part + server session.
 - **Auto-approve:** only when server says embedded metadata is complete, no duplicate/conflict, and user kept preference; otherwise Imports → Review (proposed metadata, candidates, choose existing/new, approve/reject). Share flow deep-links to import/book.
 - Uploads run while app process lives; leaving/resuming resumes. No WorkManager/background upload v1.
@@ -194,7 +193,7 @@ Tests: shared golden vectors, jump-to-end invariants, reflow equivalence, outbox
 ## 8. Security, privacy and data ownership
 
 - No analytics/crash reporting/ads/third-party telemetry. Network calls only to configured server; provider keys stay server-side.
-- **Transport:** HTTPS with **native TLS egress (BoringSSL/OpenSSL via FFI)** loading Android system + user CAs via platform bridge; QR pairing carries certificate fingerprint and warns on mismatch. Cleartext HTTP requires explicit confirmation + persistent warning; never silently downgrade.
+- **Transport:** HTTPS with **native TLS egress (OpenSSL via FFI)** loading Android system/configured CA; cleartext HTTP is development/loopback only and production requires HTTPS (no silent downgrade). The shared Devices screen displays pairing code + server URL for manual entry in native Pairing; QR/fingerprint display is not rendered in the current UI.
 - **Token storage:** Android Keystore-backed key via minimal JNI shim/FFI; token never in plain prefs/logs/backups (Auto Backup exclusion for app secrets/prefs); re-pair if Keystore data can't decrypt after restore.
 - App-private storage for downloads/cache/DB; exported components only where Android requires (launcher, share/view filters) with strict MIME/type filtering; validate all incoming intents/fds.
 - Deleting app removes local data; server untouched. Removing download never deletes server data; "Delete everywhere" explicit owner confirmation. Screenshot blocking in reader not v1 unless host exposes a supported flag.
@@ -216,7 +215,7 @@ Tests: shared golden vectors, jump-to-end invariants, reflow equivalence, outbox
 | Accessibility | TalkBack script, font/display scale, contrast, focus order, reduced motion; manual device sign-off (Android a11y bridge may need building/porting — S4/S7). |
 | Security/build | No secrets in logs/backups/exports; TLS failure/fingerprint paths; release APK not debuggable; dependency/gap-register review; pinned compiler + `package.lock`; `blood check`/`lint` clean. |
 
-**Quality gates:** `blood check` + `blood lint` clean; Blood tests green; Android APK builds/installs; WebView builds (doc 03/08); instrumented/device suite green; no open P0/P1 crash/data-loss bug; budgets measured or explicitly flagged.
+**Quality gates (current):** `blood check` + `blood test` suites green; Web wasm builds; Android core tests and APK build/install pass; shared Web real smoke/phone evidence pass; no open P0/P1 crash/data-loss bug; budgets measured or explicitly flagged. (`blood lint` warnings are tracked, not blocking; older scanner/share-intent instrumented tests do not exist until those features land.)
 
 ---
 

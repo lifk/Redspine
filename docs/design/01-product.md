@@ -1,8 +1,10 @@
 # 01 — Product definition
 
-**Status:** working draft · 2026-12-22  
+**Status:** living product contract · updated 2026-12-27 (originally drafted 2026-12-22; current as-built screens in [13 — screen catalog](13-screen-catalog.md), architecture/verification in [DEVELOPMENT](../DEVELOPMENT.md))  
 **Working title:** Redspine (provisional; server + Android reader)  
 **Depends on:** nothing. **Feeds:** every other design doc.
+
+**Current implementation status (2026-12-27):** server, shared Web/Android client, native Android pairing/reader, sync, uploads/ingest, metadata, covers, acquisition, backup/restore and Calibre import are implemented and verified in the Blood v0.0.25 workspace (latest gate **PASS=22 FAIL=0**; see [DEVELOPMENT](../DEVELOPMENT.md)). Current phone shell is four tabs **Home · Library · Explore · More**; Book Detail has four tabs **About · Reading · Copies · Metadata**; no global Manage/Done mode; **Up Next** and streaks are deliberately deferred; media-kind selection is not yet a server catalog partition. Still planned/deferred from this definition: continuous barcode/CameraX ISBN scanning and offline scan queue, a full on-device bsqlite catalog mirror, watched server inbox/background share-intent intake, Duplicate Center/work merge, normalized genre-tree/tag admin, separate acquire-worker process, PDF annotations/TTS and multi-format CBZ/CBR/Manga/Webtoon readers. “WebView” below means the shared Web client; “Acquire tab/screen” is now Explore requests + the Request a book sheet + Imports/Options.
 
 ---
 
@@ -10,18 +12,19 @@
 
 A personal, self-hosted **library of record** for every book you own or read — printed and digital — with a fast cataloging workflow, metadata that arrives by itself, and an Android reader that knows what you have actually read.
 
-Two programs, one product:
+One product with three parts:
 
 - **Redspine server** — the authority for the catalog, files, metadata, reading history and acquisition jobs. Small, fast, runs on a home server, no cloud dependency.
-- **Redspine Reader (Android)** — a first-class offline reader and the fastest way to add a physical book (scan its ISBN) or an ebook (share/upload). It can browse, read, annotate and sync the whole library without a connection.
+- **Shared client (`redspine_client`)** — the Blood UI/model package used by the **Web client** (`packages/web`, a `pkg/ui` wasm host) and as the **Android app's main shell** (Home, Library, Explore, More/More sheet, Imports, Activity, Devices, Options and Book Detail; management is online-only and desktop Web adds workbench views).
+- **Redspine Reader (Android)** — native Blood pairing, Keystore/TLS, offline EPUB/PDF reader, reading-progress outbox/sync and thin media bridges. It reads downloaded books and records/annotates/syncs offline; catalog browsing and management need a server connection in the current slice.
 
-The server also ships a **minimal WebView** for bulk work that is miserable on a phone (merging duplicates, fixing metadata, reviewing imports, configuring acquisition). It is a viewing-first WebView, not a second reader; editing and configuration stay behind Manage/Edit toggles.
+The server also ships the **Blood Web client** for bulk work that is miserable on a phone (catalog browsing, fixing metadata, reviewing imports, configuring acquisition). It is a viewing-first Web shell, not a second reader; management sections are always available (the earlier global Manage/Done toggle was retired — see [design 11](11-visual-revamp-obsidian-crimson.md)), with contextual Edit book / Edit settings controls.
 
-**Reference implementation: Blood-first.** Redspine exists to test Blood, so the server, WebView, Android app, reader and shared packages are written in **Blood** (pinned initially to v0.0.19): `pkg/http` + `bsqlite`/`sql.sqlite` on the server, `pkg/ui` web for the admin, `pkg/ui`/`ui.android` + C23/Vulkan/JNI NDK host for Android, and a Blood-native reader. Whatever Blood lacks is **built in Blood or ported** from Rust/other languages; audited native libraries are wrapped via FFI only where necessary. Rust and Rune are donor/fallback only, not a runtime baseline (ADR-005/014/016). v1 reads reflowable EPUB 2/3 (documented style subset) and rasterized PDF pages; fixed-layout EPUB and comics follow later.
+**Reference implementation: Blood-first.** Redspine exists to test Blood, so the server, Web client, Android app, reader and shared packages are written in **Blood** (currently pinned to **v0.0.25** in `.blood-version`/`workspace.blood`, upgraded 2026-12-27 — see [M41](../measurements/M41-blood-0.0.25-upgrade.md); originally started on v0.0.19): `pkg/http` + `bsqlite`/`sql.sqlite` on the server, shared `redspine_client` + `pkg/ui`/`ui.web` for Web and Android, `pkg/ui`/`ui.android` + C23/Vulkan/JNI NDK host for Android, and a Blood-native reader. Whatever Blood lacks is **built in Blood or ported** from Rust/other languages; audited native libraries are wrapped via FFI only where necessary. Rust and Rune are donor/fallback only, not a runtime baseline (ADR-005/014/016). v1 reads reflowable EPUB 2/3 (documented style subset) and rasterized PDF pages; fixed-layout EPUB and comics follow later.
 
 ### The three claims v1 must make true
 
-1. **Adding is faster than not cataloging.** A physical book goes from barcode to saved copy in one scan and one confirmation. An ebook dropped in the inbox is deduplicated, parsed, enriched and readable without manual data entry.
+1. **Adding is faster than not cataloging.** A physical book goes from barcode (planned scanner; current UI offers manual/ISBN lookup) to saved copy in one scan and one confirmation. An ebook uploaded through the Web/Android picker is deduplicated, parsed, enriched and readable without manual data entry (inbox watcher/share-intent intake are future additions).
 2. **The catalog matches reality.** Physical copies are first-class objects, not fake ebook records. A work can have several editions, several copies, and several files; owning the same book as paperback and EPUB is normal, not a duplicate.
 3. **Read means read.** Reading progress is **evidence of what was actually visible in the reader**, not the furthest place reached. A jump from page 10 to page 300 records the new position but adds no read pages; content counts only after it has stayed visible long enough. PDF and comics use pages; reflowable EPUB uses a layout-independent text model, because its rendered "pages" change with font and screen. Position, covered amount, furthest read and finished are separate facts.
 
@@ -83,24 +86,24 @@ The owner: a technical, self-hosting reader with hundreds to low thousands of bo
 | Reading | Explicit reading state and finished, append-only read evidence and unread/reset masks, materialized read set, per-device positions, sessions, annotations (highlights, notes, bookmarks) with conflict copies, derived coverage/frontier/furthest/suggestion, stats. |
 | Sync | Personal op log: batched idempotent push, per-user sequence cursors, snapshots and compaction, HLC merge, log epoch; shared catalog change log; per-field LWW for annotations and state. |
 | Acquisition | Optional OpenBooks-style IRC search and DCC download helper process with durable queue, rate limits, quarantine, extraction and hand-off to ingest. Network/channel/bot/nick are user-configured; the module is off by default. Search UI exposed through API and Android. |
-| Administration | One-owner setup, device pairing, token management, provider keys, inbox, jobs, backup/restore. WebView is a **Blood Web** console (`pkg/ui` web wasm, fallback Blood server-rendered HTML) served same-origin by the server; no Node toolchain, no Rune baseline. |
+| Administration | One-owner setup, device pairing, token management, provider keys, jobs, backup/restore scripts. The shared **Blood Web client** (`redspine_client` via `pkg/ui`/`ui.web`, with minimal server-rendered fallback) is served same-origin at `/view` (legacy `/admin` fallback); no Node toolchain, no Rune baseline. |
 | API | Versioned JSON over HTTPS, file download with range/ETag, cover endpoints. OpenAPI document generated from the contract. |
 
 **Android reader**
 
 | Area | v1 behaviour |
 |---|---|
-| Library | Search, filter (genre/tag/collection/format/ownership/status), sort, covers, book detail with editions/copies/files, continue-reading shelf. |
-| Reader | Blood-native UI (`pkg/ui` Android). Reflowable EPUB 2/3 with a documented supported-style subset (paragraphs, headings, emphasis, lists, blockquotes, basic tables, images, links/footnotes; arbitrary CSS layout/JS ignored), paginated and scroll modes, themes, typography, margins, brightness, TOC, in-book search, bookmarks, highlights/notes. PDF: page-faithful rasterized pages with fit/zoom/pan, paginated/continuous, TOC, bookmarks and page-exact progress; PDF text search/highlights/notes/TTS are later. Fixed-layout EPUB, CBZ and CBR/comics are post-v1. |
-| Tracking | Visibility sampling with dwell → canonical text/page evidence; navigation positions; local read set; durable outbox; sync; read map; sessions; stats. |
-| Quick add | Continuous ISBN barcode scanning, offline queue, confirm/add-another-copy flow, manual ISBN entry. |
-| Import | Share/open-with ebook file, upload from device, pick from Downloads (SAF); progress and failure surfaced. |
-| Acquire | Search IRC results, request download, watch server-side queue, approve import. |
-| Offline | Downloaded books, metadata, covers, progress, annotations all usable with no network; sync resumes automatically. |
+| Library + Work Detail | Shared online client: search, libraries/shelves/authors/series/genres/rating/physical/files filters, sort, covers, pagination, grid/list(/table on Web), foldable split inspector, and Book Detail with About/Reading/Copies/Metadata tabs. Management is online-only in the current slice. |
+| Reader | Native Blood reader. Reflowable EPUB 2/3 with a documented supported-style subset (paragraphs, headings, emphasis, lists, blockquotes, images, links, TOC/search), Scroll/Pages modes, five themes (Dark/Sepia/Paper/OLED/Warm), Serif/Sans/Mono, typography/margin/spacing controls, bookmarks, highlights/notes; foldable 2-column spread at `>=640` non-continuous with hinge gutter. PDF: PDFium-rasterized pages with fit/zoom, pan, outline/TOC, text search, dimmer and page-exact progress; PDF rotation/pinch zoom, PDF highlights/notes and TTS remain open, as do fixed-layout EPUB and CBZ/CBR/comics. |
+| Tracking | Fixed 2 s dwell in the current Android reader → canonical text/page evidence; navigation positions; read sets; durable outbox; sync; overview/activity readouts. Configurable dwell and a fuller stats/sessions screen are future work. |
+| Quick add | Planned/deferred continuous ISBN barcode scanning + offline queue; current add uses manual fields/metadata lookup by title/author/ISBN and physical-copy add/edit/lending. |
+| Import | Android SAF document picker + chunked upload/progress/Cancel, Web file upload, staged import review/edit/approve/reject and auto-approve toggle; outbound MediaStore save/share. Share/open-with intake is future. |
+| Acquire | Explore recent requests + Request a book sheet + Imports request panel/review + Options enablement; two-step search → choose result → download/import, disabled when unconfigured. |
+| Offline | Downloaded books, reading progress, annotations and the outbox work offline; catalog browsing, metadata/covers and management require a connection. Sync resumes on reconnect/open. |
 
 ### 4.2 Later (explicitly not v1)
 
-Fixed-layout EPUB, CBZ/CBR comics and other image-page formats; PDF text search/highlights/notes/TTS; EPUB TTS and dictionaries; audiobooks and audio sync; KOReader/Kobo device sync bridges; iOS/desktop clients; OCR of page images or spine text; automatic ebook conversion (MOBI/AZW3 → EPUB); dictionary packs; social features, recommendations, public reviews; multi-tenant sharing; lending reminders/notifications; smart collections with a rule builder; reading challenges; LCP/DRM support of any kind; DRM removal of any kind; global full-text index across the library.
+Fixed-layout EPUB, CBZ/CBR comics and other image-page formats; PDF highlights/notes/TTS (PDF text search is implemented); EPUB TTS and dictionaries; audiobooks and audio sync; KOReader/Kobo device sync bridges; iOS/desktop clients; OCR of page images or spine text; automatic ebook conversion (MOBI/AZW3 → EPUB); dictionary packs; social features, recommendations, public reviews; multi-tenant sharing; lending reminders/notifications; smart collections with a rule builder; reading challenges; LCP/DRM support of any kind; DRM removal of any kind; global full-text index across the library.
 
 ### 4.3 Non-goals (never or not our job)
 
@@ -116,7 +119,7 @@ Fixed-layout EPUB, CBZ/CBR comics and other image-page formats; PDF text search/
 
 ### F1 — Add a physical book in under 15 seconds [target]
 
-1. Library → **+** → Scan. Camera opens directly on the ISBN barcode.
+1. *(Planned scanner flow — not yet implemented)* Library → **+** → Scan. Camera opens directly on the ISBN barcode. Current add flow opens the Library Add panel with metadata lookup (title/author/ISBN) and manual fields.
 2. Scan EAN-13. Book stays in the scanner: a bottom sheet shows the top match (cover, title, author, year, ISBN) and "Save". Scanning the next barcode replaces the sheet after saving, so a stack of books is a rhythm: scan → Save → scan → Save.
 3. Save creates physical copy #1. If the work/edition already exists, the sheet says **"Already owned — add another copy?"** instead of creating a duplicate.
 4. Offline, scans queue locally (`Pending 3`). On reconnect the server resolves each ISBN: unambiguous new books are saved automatically; anything already owned or ambiguous waits in a one-tap review queue — the server never silently creates a duplicate copy.
@@ -124,14 +127,14 @@ Fixed-layout EPUB, CBZ/CBR comics and other image-page formats; PDF text search/
 
 ### F2 — Add an ebook without typing metadata
 
-1. Share a file from any app to **Redspine**, or drop it in the server inbox.
+1. Upload a file through the Web client or Android SAF file picker (share-intent intake and server inbox watcher are planned).
 2. Server sniffs the real type, computes SHA-256, rejects duplicates with a link to the existing asset, rejects DRM and unsupported types with a plain reason.
 3. Embedded OPF/XMP metadata seeds the edition; the enrichment job queries providers and proposes improvements. The book is readable immediately; metadata can settle in the background.
 4. Android downloads the asset on demand (or when "keep offline" is on) and it appears in Continue Reading / library.
 
 ### F3 — Search and acquire via IRC
 
-1. Acquire tab: query → server-side search worker sends the search to the configured IRC search bot; results list title, author, format, size, full filename.
+1. Request a book (from Explore, Library, Book Detail or More; or the Imports requests panel): query → the server's in-process `acquire.irc` job sends the search to the configured IRC search bot; results list title, author, format, size and filename for selection.
 2. User requests one result. Server queues a single download at a time, respects configured spacing between IRC commands, downloads via DCC into quarantine, verifies/extracts safely, sniffs the type.
 3. The result becomes a **staged import**: embedded metadata is shown with an editable match. User approves; normal ingest runs. Auto-approve can be enabled per format, but is off by default.
 4. Android can also upload an ebook file the user obtained elsewhere; acquisition is not required to use the library.
@@ -139,14 +142,14 @@ Fixed-layout EPUB, CBZ/CBR comics and other image-page formats; PDF text search/
 ### F4 — Read offline with truthful progress
 
 1. Download an EPUB. Open it offline. Read the first pages, then jump to the 90% mark and read to the end.
-2. The reader records every settled navigation as a **position** for this device. Separately, it samples the **visible canonical range** — code points in the server's EPUB text model, or pages in a PDF — and qualifies units only after about 1 s of continuous visibility in the foreground [target]. The slide/TOC/search jump adds **zero evidence**; only the destination page and what follows can qualify after it has dwelled.
+2. The reader records every settled navigation as a **position** for this device. Separately, it samples the **visible canonical range** — code points in the EPUB text model, or pages in a PDF — and qualifies units only after continuous visibility in the foreground (current Android reader uses a fixed **2 s** dwell; a configurable 500 ms/1 s/2 s setting is a future target). The slide/TOC/search jump adds **zero evidence**; only the destination page and what follows can qualify after it has dwelled.
 3. Local read set: early pages ∪ destination→end; the skipped range stays unread. The resume position is the end; covered fraction is roughly 10–12%, not 100%; a "mark as finished?" suggestion may appear but "finished" is unchanged.
 4. On reconnect, the outbox pushes position and evidence operations. The server appends them to the user's ops log, unions evidence into the read set, records the session, and returns `server_seq`/`server_hlc`. Another device pulls the ops and derives the same read set; its own older position is kept, and a differing resume point produces "continue here / jump to latest" instead of a silent jump.
 5. "Finished" is an explicit action, never inferred from position or coverage.
 
 ### F5 — Enrich and organize
 
-1. Scan returns an Open Library + Google Books + (optional) Hardcover result; the merge chooses title/author from the highest-trust complete source per field, shows the chosen cover, and records who supplied what.
+1. Lookup can draw on Open Library, Google Books, optional Hardcover, plus optional Amazon/Goodreads scraper toggles; the merge chooses title/author from the highest-trust complete source per field, shows the chosen cover, and records who supplied what.
 2. User changes the title or picks another cover → those fields become **locked** for this work/edition. Later jobs keep them.
 3. Add genre (hierarchy), tags, collection; reading status is separate from all three.
 4. Provider subjects appear as *suggestions* ("Hard Science Fiction → Science Fiction / Science Fiction") requiring acceptance, never silently applied as curated genres.
@@ -156,7 +159,7 @@ Fixed-layout EPUB, CBZ/CBR comics and other image-page formats; PDF text search/
 Normative details, merge rules and worked examples are in [doc 04](04-reading-sync.md). In brief, for every readable asset:
 
 - **Coordinate space.** `fixed_pages` (PDF in v1; CBZ/fixed-layout EPUB later): page `p` is `[p−1, p)` in `[0, N)`. `epub_text` (reflowable EPUB): units are Unicode code points of the server's deterministic `epub_text_v1` text model; rendered "pages" are never coordinates.
-- **Positions vs evidence.** TOC, slider, search, link, bookmark, initial open, restore, reflow and page turns produce a **position** for that device. They add **zero evidence**. Evidence is emitted only for canonical units that were visible in the foreground for at least the dwell threshold (default 1000 ms [target]) or when leaving content that was.
+- **Positions vs evidence.** TOC, slider, search, link, bookmark, initial open, restore, reflow and page turns produce a **position** for that device. They add **zero evidence**. Evidence is emitted only for canonical units that were visible in the foreground for at least the dwell threshold (current Android implementation: fixed **2 s**; configurable 500 ms/1 s/2 s setting is a future target) or when leaving content that was.
 - **Read set.** A point is covered iff evidence covering it has a key newer than every explicit unread/reset mask covering it. `readFraction = covered units / N`. `finished` is explicit and is never inferred from position, readFraction, or the derived suggestion.
 - **Jump-to-end.** Reading pages 1–10 of a 320-page PDF, jumping to page 289, dwelling there and reading through 320 yields `[0,10) ∪ [288,320)` = 42/320 = 13.1% covered; pages 11–287 are never added by the jump. Immediately after the jump, before dwell, coverage is still `[0,10)`.
 
@@ -179,21 +182,21 @@ Normative details, merge rules and worked examples are in [doc 04](04-reading-sy
 | SVR-09 | Asset, cover and thumbnail endpoints support ETag and range requests for resumable download. |
 | SVR-10 | Acquisition module: OpenBooks-style IRC search, queued DCC download, rate limiting, safe extraction, staged import; user-configured and disabled until configured. No hardcoded upstream network, channel, bot or nick. |
 | SVR-11 | Durable job queue for enrichment, ingest processing, covers and acquisition with retries, backoff, cancellation and observable state. |
-| SVR-12 | Auth: owner setup, one-time pairing codes, hashed device tokens, revoke device; WebView uses an HttpOnly session cookie + CSRF token; all non-health endpoints require auth. |
-| SVR-13 | Blood WebView covers inbox/import review, duplicate merge, metadata edit/lock, genre management, acquisition configuration and queue, device management, backup/jobs status. |
+| SVR-12 | Auth: owner setup, one-time pairing codes, hashed device tokens, revoke device; shared Web client uses an HttpOnly session cookie + CSRF token and Android shared shell uses bearer device auth; all non-health endpoints require auth. |
+| SVR-13 | Shared Web client covers catalog, imports/upload review, metadata edit/lock/claims, covers, libraries/shelves, acquisition configuration/queue, device management and jobs/activity; Duplicate Center/merge, explicit genre-tree/tag admin and backup status UI remain planned. |
 | SVR-14 | Backup produces a consistent SQLite snapshot + blob manifest; restore is documented and tested. |
 | SVR-15 | Import from a Calibre library or CSV/JSON as a migration path (read-only on the source; no Calibre DB writes). |
 
 | ID | Android requirement |
 |---|---|
 | AND-01 | Pair with server via URL + one-time code (QR or manual); store token in Keystore; support self-signed CA if the user installed it. |
-| AND-02 | Library browse/search/filter/sort and book detail work from an on-device bsqlite mirror (Blood, same schema ideas as the server); downloaded assets are readable with no network. |
+| AND-02 | Shared client uses the server API for library browse/search/filter/sort and Book Detail (online-only management); downloaded assets, the native reader, reading progress/annotations and outbox work offline. A full on-device bsqlite catalog mirror is not implemented. |
 | AND-03 | Open reflowable EPUB 2/3 (supported style subset) and PDF; fixed-layout EPUB/CBZ/CBR are post-v1 and fail with a clear "not supported yet" state. PDF v1 is page-faithful page rendering with fit/zoom/pan, TOC, bookmarks and page-exact progress; in-PDF search/highlights/notes/TTS are explicitly out. |
 | AND-04 | Reader (Blood UI): TOC, scrubber with read-coverage overlay, typography/theme/margins/brightness, paginated and scroll modes, bookmarks, highlights and notes (EPUB; PDF later), EPUB in-book search, notes list. |
-| AND-05 | Progress capture takes visible canonical ranges directly from the Blood-native reader layout (EPUB text offsets from `redspine-reader`; PDF pages from the page viewport), qualifies units after dwell, emits zero evidence for jumps/reflow, keeps positions per device, and flushes to a durable outbox; no loss across process death beyond the last flush window. |
-| AND-06 | Quick add: continuous barcode scan via a minimal Android platform bridge (C/JNI or vetted native decoder, Java only if an API has no NDK path), lookup, add copy/new, offline queue, manual ISBN. |
+| AND-05 | Progress capture takes visible canonical ranges directly from the Blood-native reader layout (EPUB text offsets from `redspine_android_core` in `packages/android/core`; PDF pages from the page viewport; note server ingest currently keeps its own `spike_reader` parser), qualifies units after dwell (currently fixed 2 s), emits zero evidence for jumps/reflow, keeps positions per device, and flushes to a durable outbox; no loss across process death beyond the last flush window. |
+| AND-06 | Quick add (planned/not yet implemented): continuous barcode scan via minimal Android platform bridge, lookup, add copy/new, offline queue, manual ISBN. Current Android/shared add uses manual metadata lookup and physical-copy add/edit. |
 | AND-07 | Import: share/open-with and SAF picker, chunked/resumable upload, visible progress, retry/cancel. |
-| AND-08 | Acquire screen: search, request, queue status, staged import approval. |
+| AND-08 | Acquisition surfaces (no separate Acquire tab/screen): Explore recent requests, Request a book sheet, Imports request panel and staged-import review, Options enablement/config; Explore/Library/Book Detail request CTAs. |
 | AND-09 | Stats: books finished, active time, pages for fixed-page assets, units/time for reflowable EPUB, sessions, per-book read map; all derived from synced evidence/sessions, never summing rendered pages across layouts. |
 | AND-10 | Accessibility: TalkBack labels, dynamic type where layout allows, contrast, reduced motion; no essential action behind a gesture only. |
 
@@ -210,7 +213,7 @@ All are **[target]** until a benchmark exists; measured numbers replace them in 
 | Metadata lookup | p95 ≤ 2.5 s with 3 providers, cached lookup ≤ 50 ms | Harness with recorded/replayed provider responses + live smoke test. |
 | Android cold start | Library first frame ≤ 800 ms on a mid-range device, cached data | Blood/Android timing instrumentation on reference device. |
 | Reader open | Previously opened local EPUB/PDF ready ≤ 1.5 s on a mid-range device | Blood/Android timing on reference device. |
-| WebView first interactive | ≤ 2.5 s on a desktop over LAN with warm cache; cold Wasm load and bundle sizes reported | Browser performance trace on reference desktop; `docs/measurements/M2-rune-web.md`. |
+| Web client first interactive | ≤ 2.5 s on a desktop over LAN with warm cache; cold Wasm load and bundle sizes reported | Browser performance trace on reference desktop; recorded in [measurements](../measurements/README.md) (e.g. [M2-product](../measurements/M2-product.md)). |
 | Page interaction | No disk/network/database work on the Blood UI frame thread; jank < 1% over 5 min read on reference device | Blood UI frame timing + Android profiling on reference device. |
 | Resilience | Kill app mid-read: ≤ 2 s of progress events lost; all previously flushed events survive | Fault-injection test. |
 | Scale | D1 = 5,000 works, 10,000 copies, 10,000 assets, 2,000,000 read-set intervals, 100k personal ops, 10 devices; D2 = 5× D1 for headroom | Generated fixtures, not assumptions. |
@@ -232,7 +235,7 @@ v1 is done when these pass on a real Android device against a real server:
 7. Add tags, a genre, and a collection on device A; device B sees them after sync; a manual metadata lock on the server survives a forced re-enrichment.
 8. Revoke device B; its next sync gets 401 and stops; device A is unaffected.
 9. Backup → wipe → restore reproduces catalog, files, coverage, annotations and job history (or documented job re-queue).
-10. WebView (Blood Web, wasm) loads in a supported desktop browser over HTTPS, logs in through the HttpOnly session + CSRF flow, completes import review and metadata edit, and survives reload/login expiry without exposing device tokens.
+10. The shared Web client (`redspine_client` in wasm) loads in a supported desktop browser over HTTPS, logs in through the HttpOnly session + CSRF flow, completes import review and metadata edit, and survives reload/login expiry without exposing device tokens.
 11. Every non-functional budget in §6.2 has either a passing measurement or an explicit "not yet met" note in `docs/measurements/`.
 
 ---
@@ -245,8 +248,8 @@ These do not block design; defaults are given so implementation can proceed, and
 |---|---|---|
 | Q1 | Final product/repo name and app ID | `Redspine`, `dev.luis.redspine` (placeholder; rename before release) |
 | Q2 | Single owner or household accounts in v1? | Data model supports many users; UI ships single-owner setup, additional users via admin later. |
-| Q3 | WebView stack | Blood Web (`pkg/ui` web wasm) served same-origin by the Blood server; fallback Blood server-rendered HTML + minimal JS; no Rune/Node baseline, no web reader. |
-| Q4 | Reference implementation language | **Blood-first, owner-directed 2026-12-22**: Blood server, WebView, Android app and reader; gaps built/ported, audited FFI only where necessary; Rust/Rune donor/fallback only. |
+| Q3 | Web client stack | Shared `redspine_client` UI via `pkg/ui`/`ui.web` wasm host served same-origin by the Blood server (also used as Android main shell); minimal Blood server-rendered fallback HTML/JS; no Rune/Node baseline, no web reader. |
+| Q4 | Reference implementation language | **Blood-first, owner-directed 2026-12-22**: Blood server, shared client, Android app and native reader; gaps built/ported, audited FFI only where necessary; Rust/Rune donor/fallback only. |
 | Q5 | IRC downloads: always manual review? | Manual staged import by default; per-format auto-approve opt-in. |
 | Q6 | Formats in v1 | Reflowable EPUB 2/3 (documented style subset) + PDF. Fixed-layout EPUB, CBZ/CBR, MOBI/AZW3 show a clear "not supported yet/in v1" state and are post-v1. |
 | Q7 | Reading stats detail and retention | Sessions kept indefinitely (small); analytics computed locally/server-side; no telemetry leaves server. |

@@ -1,381 +1,314 @@
-# 07 — API contract
+# 07 — API contract (as built)
 
-**Status:** working draft · 2026-12-22  
-**Depends on:** [02-domain-model](02-domain-model.md), [04-reading-sync](04-reading-sync.md), [06-cataloging-acquisition](06-cataloging-and-acquisition.md).  
-**Purpose:** this is the language-neutral boundary between server and clients. The Blood reference server, the Blood WebView, the Blood Android app and any donor/port implementation are all written against it. A generated OpenAPI document must match it; when they differ, this document and the conformance tests decide, then the spec is regenerated.
+**Status:** living API contract · updated 2026-12-27 to match the Blood v0.0.25 reference server (originally drafted 2026-12-22)  
+**Depends on:** [02-domain-model](02-domain-model.md), [04-reading-sync](04-reading-sync.md), [06-cataloging-and-acquisition](06-cataloging-and-acquisition.md).  
+**Purpose:** language-neutral boundary between server and clients. The authoritative route table is `packages/server/src/api.blood:296–373`; when this document and the server differ, the server + conformance tests decide and this document must be corrected. Items still labelled **planned/not implemented** are future contract, not live routes.
 
 ---
 
-## 1. Conventions
+## 1. Conventions (current implementation)
 
 | Topic | Rule |
 |---|---|
-| Base path | `/api/v1`. Breaking changes go to `/api/v2`; additive fields are allowed in v1. |
-| Format | JSON (`application/json; charset=utf-8`) except binary uploads/downloads. Field names `snake_case`. Unknown response fields must be ignored by clients; unknown request fields are rejected with `422`. |
-| IDs | UUIDv7 strings. Server-generated unless stated (annotations, scan IDs and operation IDs are client-generated). |
-| Timestamps | UTC RFC 3339 with milliseconds (`2026-12-22T09:30:00.000Z`). Partial **dates** are strings `YYYY`, `YYYY-MM` or `YYYY-MM-DD`. |
-| Auth | Android: `Authorization: Bearer <device-token>` (256-bit random, shown once, hash stored server-side). Blood WebView: HttpOnly `redspine_admin` session cookie + in-memory CSRF token (`X-CSRF-Token` on unsafe methods). Unauthenticated: `/healthz`, `/auth/login`, `/auth/pair`, `/auth/web-login`, `/setup` (only while uninitialized), and static `/view` assets. No device token is ever accepted from browser storage. |
-| Transport | HTTPS recommended via reverse proxy. Plain HTTP is allowed only with explicit `allow_insecure_http` server config; pairing payload marks it. No HSTS/CORS assumptions. |
-| Compression | Server compresses JSON and text with gzip or br when `Accept-Encoding` allows. Sync pull responses over 16 KiB must be compressed. |
-| Concurrency | Catalog REST edits use `If-Match: "<revision>"` (or `base_revision` in the body for scan convenience). Mismatch → `409 conflict` with current representation. Missing header on an update → `428 precondition_required`. Personal reading data is **not** edited with If-Match: all its writes go through `/sync/ops` and merge by the rules in doc 04. |
-| Idempotency | Every POST that creates something accepts `Idempotency-Key: <uuid>`; replay with the same key and same body returns the original response. Scan resolution is additionally idempotent per `scan_id`; sync operations per `op_id`. |
-| Pagination | List endpoints take `limit` (default 50, max 200) and an opaque `cursor`; responses carry `next_cursor` (null at end). No numeric offset pagination. |
-| Errors | RFC 9457 `application/problem+json`: `{ "type": "https://redspine.dev/problems/validation", "title": "...", "status": 422, "code": "validation_failed", "detail": "...", "fields": {"isbn": "invalid check digit"} }`. `code` is the stable machine-readable part. |
-| Rate limits | `429` with `Retry-After`; login/pair endpoints are strictly limited per IP and username. |
-| Size limits | JSON request bodies ≤ 1 MiB except sync push (≤ 4 MiB) and batch operations (≤ 2 MiB). Uploads declared by client and capped by server config (default 2 GiB). |
-| Version negotiation | Response header `X-Redspine-Api: v1`. A client below the server's `min_client_version` gets `426` with `code: client_upgrade_required`. |
-| Time | Server clock is authoritative for `server_seq` and receive time; clients send HLC and wall-clock hints, never trust for auth. |
+| Base path | `/api/v1`. Static Web client is served outside it at `/view` (legacy `/admin` alias/fallback). |
+| Format | JSON (`application/json; charset=utf-8`) except raw binary upload/download bodies (cover upload is raw PNG/JPEG/WebP, not multipart). Field names `snake_case`. Unknown request fields are rejected (`422 unknown request field` or malformed JSON errors); clients ignore unknown response fields. |
+| IDs | UUIDv7 strings generated server-side unless stated; annotations/sync ops use client UUIDv7s. |
+| Timestamps | Mixed by resource: RFC 3339 strings for pairing/upload/import/devices/auth/sync server times; **integer epoch milliseconds** for jobs, acquisition requests, collections, metadata `fetched_at`, and sync numeric cursors/times where documented. Partial dates are strings `YYYY`, `YYYY-MM`, `YYYY-MM-DD`. |
+| Auth | Device: `Authorization: Bearer sng_<hex>` (256-bit secret shown once, hash stored). Web/shared shell via cookie: HttpOnly `redspine_admin` session cookie + `X-CSRF-Token` on unsafe methods. `POST /auth/login` and `POST /auth/web-login` are the same handler (cookie session); there is no separate device-password login. Writes require an authenticated user; the single-owner server does not currently enforce an owner-role distinction beyond authentication. |
+| Unauthenticated routes | `GET /healthz`, `GET /api/v1/healthz`, `GET /api/v1/setup/status`, `POST /api/v1/setup` (only while uninitialized), `POST /api/v1/auth/login`, `POST /api/v1/auth/web-login`, `POST /api/v1/auth/pair`, static `/view`/`/admin` files. |
+| Compression | Reverse proxy may compress; sync/large responses are expected to benefit, but server-side gzip/br negotiation is not implemented as a generic handler feature. |
+| Preconditions / Idempotency | **Not implemented as generic features:** no catalog `If-Match`/`428`/`base_revision`, no `Idempotency-Key` replay store, and no `426` min-client negotiation. `revision` is still returned in Work responses. Idempotency is per feature: sync per `op_id`, pairing codes single-use, upload session/complete state, acquisition request state. |
+| Pagination | No cursors yet: `GET /works` and `/imports` accept `limit` and return `next_cursor: null`; `/annotations` likewise; sync pull/archive use numeric `after`/`next_cursor`; jobs/acquisition lists return recent items (acquisition limit 50). |
+| Errors | RFC 9457 `application/problem+json`: `{type:"https://redspine.dev/problems/<code>", title, status, code, detail}`. The `fields` map shown in early drafts is not emitted. Stable `code` is the machine-readable part; sync batch-level errors use the codec's problem shape (see §9). |
+| Rate limits | Login failures only: in-memory counter, **10 failed attempts / 60 s per trimmed username**, returns `429 rate_limited` + `Retry-After: 60`. No per-IP or pairing limiter yet. |
+| Size limits | Global HTTP body cap 4 MiB (sync push and some endpoints allow up to 4–8 MiB as coded); auth bodies 4 KiB, logout 1 KiB, pairing 4 KiB, catalog work writes 32 KiB, organize/import writes 8 KiB; chunk size **512 KiB**, upload max **32 MiB**, upload session TTL **24 h**. |
+| Transport / versioning | HTTPS expected behind Caddy/nginx; loopback/dev plain HTTP allowed. Responses include `X-Redspine-Api: v1`; no client-version negotiation header. |
 
-### Common error codes
+### Common error codes (implemented set)
 
-| HTTP | `code` | Meaning |
+| HTTP | `code` examples | Meaning |
 |---|---|---|
-| 400 | `malformed_request` | Unparseable JSON/headers. |
-| 401 | `unauthenticated` | Missing/expired/revoked token. Client stops syncing and prompts re-pair. |
-| 403 | `forbidden` | Authenticated but not allowed (admin endpoint as non-admin). |
-| 404 | `not_found` | Unknown or soft-deleted entity. |
-| 409 | `conflict`, `duplicate_asset`, `edition_exists`, `already_owned` | State conflict; body includes enough data to resolve (see examples). |
-| 409 | `epoch_mismatch` | Server log was restored/replaced (`log_epoch` changed); client must install a fresh snapshot while keeping its outbox. |
-| 410 | `cursor_expired` | Sync cursor older than the server's compaction horizon; snapshot resync required. |
-| 412 | `precondition_failed` | `If-None-Match` on download does not match. |
-| 413 | `payload_too_large` | Body/upload limit exceeded. |
-| 415 | `unsupported_media_type` | Upload sniffed as unsupported or DRM-protected. |
-| 422 | `validation_failed`, `hash_mismatch`, `invalid_isbn` | Semantically invalid. |
-| 428 | `precondition_required` | Update without required revision precondition. |
-| 413 | `batch_too_large` | Sync batch exceeds the op count or byte limit; split and resend. |
-| 426 | `client_upgrade_required` | Client too old for this server. |
+| 400 | `malformed_request`, `malformed_json`, `missing_content_range`, `invalid_content_range` | Unparseable body/header/range. |
+| 401 | `unauthenticated`, `invalid_credentials` | Missing/expired/revoked auth or wrong login. |
+| 403 | `csrf_failed` | Cookie-auth write missing/mismatched CSRF token. |
+| 404 | `not_found`, `cover_not_found`, `acquisition request not found` | Unknown/soft-deleted resource. |
+| 409 | `already_initialized`, `upload_offset_mismatch` (+ `next_offset`), `upload_closed`, `upload_incomplete`, `import_not_editable`, `import_not_approvable`, `import_already_approved`, `collection_name_conflict`, `epoch_mismatch`, `acquisition_not_awaiting_selection`, `acquisition_not_cancelable`, `acquisition_not_retryable` | State/offset/epoch conflict. |
+| 410 | `upload_expired`, `cursor_expired` | Upload/session or sync cursor expired. |
+| 412/416 | Range preconditions | Asset `If-Range` / Range/416 handling; cover ETag uses 304. |
+| 413 | size limit codes, `batch_too_large` | Body/batch/upload too large. |
+| 415 | `unsupported_media_type` | Wrong content type. |
+| 422 | `validation_failed`, `unknown request field`, `invalid_isbn`, `invalid_query`, `checksum_mismatch`, `invalid content range total/length`, `cover_invalid_url`, `collection_last_library` (`422`) | Semantically invalid request/body. |
 | 429 | `rate_limited` | Back off per `Retry-After`. |
-| 503 | `provider_unavailable` | Only on explicit provider-only endpoints; general catalog reads never depend on providers. |
+| 502 | `provider_unavailable`, `provider_error`, `cover_fetch_unavailable` | Outbound provider/cover failure (Cover write can still accept URL/fetch fallback behavior as documented in code). |
+| 503 | `acquisition_not_configured` | Acquisition disabled/missing required config. |
 
 ---
 
 ## 2. Authentication and devices
 
-### 2.1 First-run setup
+### 2.1 Setup
 
-`POST /api/v1/setup` is available only while no owner exists; afterwards it returns `409 already_initialized`.
+- `GET /api/v1/setup/status` → `200 { "initialized": bool }`; the shared client boots through this endpoint.
+- `POST /api/v1/setup` (only before an owner exists) body `{username, password, server_name?, library_name?}` (strict: unknown fields rejected; username ≤64 chars, password 12–256 chars) → `201 { "user": {id, username, role:"owner"} }`. Creates the default personal library. If already initialized → `409 already_initialized`. Password hashing uses libsodium Argon2id FFI; failures return 500 `internal_error` if the KDF is unavailable.
 
-Request: `{ "username": "luis", "password": "...", "server_name": "library", "library_name": "Luis's library" }`  
-Response `201`: `{ "user": {id, username, role: "owner"}, "next": "login" }`. Password checked against a documented policy (length ≥ 12, no absurd composition rules); hashed with Argon2id (audited native FFI in production; `std.crypto.Argon2` layer for tests/dev) with tuned parameters. The Blood WebView's first-run screen calls this endpoint when `GET /api/v1/auth/me` reports `initialized: false`, then logs in through `/auth/web-login`. Setup closes permanently once the owner exists; set the server up before exposing it to untrusted networks.
+### 2.2 Web login / session cookie
 
-### 2.2 Device login (no browser needed)
+`POST /api/v1/auth/login` (alias `/api/v1/auth/web-login`) body `{username, password}` → `200` with `Set-Cookie: redspine_admin=<opaque>; HttpOnly; Secure(conditionally); SameSite=Strict; Path=/; Max-Age=2592000` and body `{user:{id,username,role}, csrf_token, expires_at}`. Cookie is `Secure` when `REDSPINE_SECURE_COOKIE=1` or `X-Forwarded-Proto: https`. Each login creates a new 30-day session (no rotation/device-login token); failures are uniformly `401 invalid_credentials`; rate limit as above.
 
-`POST /api/v1/auth/login`
+- `GET /api/v1/auth/me` (cookie or Bearer) → `{user, auth:"web_session"|"device", expires_at, csrf_token}` (`csrf_token` is empty for device auth). No device object/bootstrap payload.
+- `POST /api/v1/auth/web-logout` requires cookie + `X-CSRF-Token`; revokes session and clears cookie (`204`). There is no device-token logout endpoint; revoke the device instead.
+- Unsafe cookie requests require `X-CSRF-Token`; Bearer requests ignore cookies and CSRF. Sessions are stored hashed server-side; no session list/admin rotation endpoint yet. Use `POST /auth/web-logout` to end web sessions.
 
-Request: `{ "username": "...", "password": "...", "device": { "name": "Pixel 9", "platform": "android", "app_version": "0.1.0" } }`  
-Response `200`:
+### 2.3 Pairing (device onboarding)
 
-```json
-{
-  "token": "sng_...",
-  "device_id": "019b...",
-  "user": { "id": "019b...", "username": "luis", "role": "owner" }
-}
-```
+1. `POST /api/v1/devices/pairing-codes` (authenticated owner via cookie or Bearer; optional body `{ttl_seconds?}`, default/max 600 s) → `200 {code, expires_at, qr_payload}`. Codes are single-use 8-character tokens, hashed at rest. `qr_payload` is a `redspine://pair?url=...&code=...` string; current shared/native UIs display the code and server URL directly (no QR image or certificate fingerprint field is rendered).
+2. `POST /api/v1/auth/pair` body `{ "code": "...", "device": { "name": "...", "platform": "android", "app_version": "..." } }` (strict unknown-field rejection) → `200 { "token": "sng_...", "device_id": "...", "user": {id,username,role} }`. Token is shown once; code consumed; invalid/expired code → `401`/`invalid_pairing_code` (or validation errors).
+3. `GET /api/v1/devices` → `{ "items": [DeviceView] }` where `DeviceView {id, name, platform?, created_at, last_seen_at?, revoked_at?}` (no `app_version` in DeviceView currently even though stored).
+4. `DELETE /api/v1/devices/{id}` revokes immediately (`204`); revoked bearer tokens get `401`.
 
-The token is returned exactly once. Login failure is uniform (`invalid_credentials`) and rate-limited. Optional TOTP is a server-admin setting, not required for v1.
+### 2.4 Static Web client
 
-### 2.3 Pairing code (owner already signed in on web/another device)
-
-1. `POST /api/v1/devices/pairing-codes` (owner) body `{ "ttl_seconds": 300 }` → `{ "code": "K7QM-4PXA", "expires_at": "...", "qr_payload": "redspine://pair?url=https%3A%2F%2Flibrary.example&code=K7QM-4PXA&fp=sha256%3A..." }`. One active code per user by default; codes are single-use, 10-minute max TTL, hashed at rest.
-2. Android scans the QR or receives code+URL manually, then `POST /api/v1/auth/pair` with `{ "code": "K7QM-4PXA", "device": { ... } }` → same response shape as login. No password crosses the QR flow.
-3. `GET /api/v1/auth/me` → `{ "user": ..., "device": { "id", "name", "created_at", "last_seen_at" } }`.
-4. `POST /api/v1/auth/logout` revokes the calling device token (`204`).
-5. Owner: `GET /api/v1/devices` lists devices with `last_seen_at`, `app_version`; `DELETE /api/v1/devices/{id}` revokes immediately.
-
-Pairing QR carries the certificate fingerprint when TLS is used; the app shows it during manual pairing and refuses a changed fingerprint without explicit confirmation.
-
-### 2.4 WebView login (Blood Web)
-
-`POST /api/v1/auth/web-login`
-
-Request: `{ "username": "luis", "password": "..." }`  
-Response `200` with `Set-Cookie: redspine_admin=<opaque>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=2592000` and body `{ "user": { "id", "username", "role" }, "csrf_token": "...", "expires_at": "..." }`.
-
-- The session ID is a 256-bit random value stored hashed server-side; the cookie is HttpOnly (unreadable by wasm), Secure when served over HTTPS, SameSite=Strict. The CSRF token is returned in the body to the Blood Web app and kept only in wasm/app memory.
-- Every unsafe request (`POST`/`PATCH`/`PUT`/`DELETE`) authenticated by the cookie must include `X-CSRF-Token: <csrf_token>`; missing/mismatched token → `403 csrf_failed`. Requests with `Authorization: Bearer` are device requests and ignore cookies.
-- `GET /api/v1/auth/me` with a cookie returns `{ "user", "auth": "web_session", "expires_at" }` (with a Bearer token it returns the device shape above).
-- `POST /api/v1/auth/web-logout` revokes the session and clears the cookie (`204`). Logout is CSRF-protected as an unsafe request.
-- Max session lifetime 30 days [target] (persistent web sessions); login is rate-limited; a new login rotates the session ID. Sessions are listed/revoked in admin device/session management.
-- The Blood Web bundle is static and same-origin, so no CORS is required. `/view` never receives device tokens; opening the admin in a browser logs in separately.
+`GET /view`, `/view/`, `/admin`, `/admin/` and allowlisted single-segment asset names (JS/wasm/wgsl/css/png/svg) are served from `REDSPINE_WEB_DIR` (default `packages/web/web`) with strict CSP and fallback HTML/JS that boots via `/api/v1/setup/status` and `/api/v1/auth/web-login`. No library data is embedded; device tokens never reach browser storage.
 
 ---
 
 ## 3. Catalog reads
 
-### 3.1 Work card and detail
+### 3.1 `GET /api/v1/works`
 
-`GET /api/v1/works` query parameters: `q` (title/author/series/ISBN text), `library`/`library_id` and `collection`/`collection_id` (personal library/shelf membership), `author`, `series`, `genre` (name or id, includes one-level descendants), `min_rating` (0–5), `sort` (`recent|title|author|rating`, default recent), `limit` (1–200, default 50), plus future catalog filters `format`, `ownership`, `status`, `tag`. Returns `{ "items": [WorkCard...], "next_cursor": ..., "facets": { authors, series, genres, libraries, collections } }`. Work cards include `series_name`, `genres`, and persisted best-provider `rating`/`rating_count`.`
+Query parameters (unknown ones ignored): `q` (title/author/series/ISBN text via FTS), `author`, `series`, `genre` (string/genre name; no genre tree), `library`/`library_id`, `collection`/`collection_id`, `min_rating`, `sort` (`recent|title|author|rating`, default recent), `limit` (1–200, default 50), `has_file`/`files_only`, `physical`/`is_physical`/`physical_only`. There is no cursor/offset pagination beyond `limit`; response always includes `next_cursor: null` and `facets`. Filters `format`, ownership, media-kind partitioning, tags are not live query filters yet.
 
-`WorkCard` is what lists and search render:
+Response: `{ "items": [WorkView], "next_cursor": null, "facets": { authors:[FacetCount], series:[FacetCount], genres:[FacetCount], libraries:[CollectionView], collections:[CollectionView] } }` with `FacetCount {name, count}`.
+
+`WorkView` (list/search item; mirrors `packages/client/src/model.blood` `Work`):
 
 ```json
 {
-  "id": "019b5c1e-...",
+  "id": "019b...",
   "title": "The Left Hand of Darkness",
-  "subtitle": null,
-  "authors": [{ "id": "...", "name": "Ursula K. Le Guin", "role": "author" }],
-  "series": { "id": "...", "name": "Hainish Cycle", "position": 4, "position_label": "4" },
-  "primary_genre": { "id": "...", "name": "Science Fiction" },
-  "cover": { "url": "/api/v1/images/019b.../cover?size=medium", "width": 400, "height": 600, "etag": "\"sha256:...\"" },
-  "owned": { "physical_copies": 2, "digital_copies": 1, "formats": ["epub", "pdf"] },
-  "reading": { "status": "reading", "covered_fraction": 0.131, "resume_label": "p. 320", "finished_at": null, "suggested_finish": true },
-  "revision": 7
+  "authors": ["Ursula K. Le Guin"],
+  "revision": 3,
+  "cover_image_id": "019b...",
+  "cover_url": "/api/v1/images/019b.../cover",
+  "cover_thumb_url": "/api/v1/images/019b.../cover?variant=thumb",
+  "cover_large_url": "/api/v1/images/019b.../cover?variant=large",
+  "series_name": "Hainish Cycle",
+  "genres": ["Science Fiction"],
+  "rating": 4.4,
+  "rating_count": 1200,
+  "has_file": true,
+  "formats": ["epub", "pdf"],
+  "is_physical": true,
+  "read_status": "read"
 }
 ```
 
-`GET /api/v1/works/{id}` returns the full aggregate: work fields, `contributors` (with roles and edition scoping), `series`, `identifiers`, `genres` (`[{genre, is_primary}]`), `tags`, `collections` (ids), `editions` each with `copies` and their `assets` (metadata only, no bytes), `metadata_review` (fields with conflicting claims, sources, current value), `cover` variants, and the caller's `reading` summary. `reading` and private annotations are always the authenticated user's; there is no endpoint in v1 to read another user's reading state.
+`is_physical` means at least one physical copy exists; `has_file`/`formats` are computed on the list endpoint from ready assets; `read_status` comes from the manual `work_read_status` table (`read|unread|""`) and is not a per-user reading fraction. Series/genre/authors are flat strings/arrays (no contributor objects or series IDs yet).
 
-### 3.2 Images and download
+### 3.2 `GET /api/v1/works/{id}` — WorkDetail aggregate
 
-- `GET /api/v1/images/{image_id}/{variant}` where variant is `cover` (selected size negotiation via `?size=small|medium|large`) — authenticated, cacheable, returns ETag derived from image SHA-256; supports `If-None-Match` → `304`.
-- Cover URLs in payloads point at the edition's selected image; when selection changes the URL's image id changes, so HTTP caching is safe.
-- `GET /api/v1/assets/{asset_id}/file` returns original bytes. Supports `HEAD`, `Range: bytes=start-end` → `206` with `Content-Range`, `If-Range`/ETag (SHA-256), `Accept-Ranges: bytes`. `401/403` never leak file existence. `Content-Disposition` uses a sanitized display filename; path is never derived from it.
-- Quarantined or deleted assets return `404` to non-admin clients.
+Returns work fields + editions/copies/assets metadata (no bytes):
+`{id, title, authors:[str], subtitle?, description?, first_published?, series_name?, series_position?, genres:[str], revision, cover_image_id, cover_url, cover_thumb_url, cover_large_url, rating, rating_count, editions:[EditionDetail]}`.
+
+- `EditionDetail {id, title, binding, page_count?, publisher?, publication_date?, language?, isbn10?, isbn13?, copies:[CopyDetail]}`.
+- `CopyDetail {id, kind:"physical"|"digital", ownership_status, condition, location?, notes?, lent_to?, assets:[AssetDetail]}`.
+- `AssetDetail {id, sha256, byte_size, format, media_type, original_filename, state, coord_space?, coord_total?, coord_version?}`.
+
+Related reads are separate endpoints: `GET /works/{id}/metadata` (claims/locks), `GET /works/{id}/reading` (derived reading/annotations), `GET /annotations` (caller's annotations). Metadata review, reading and annotations are not embedded in WorkDetail.
+
+### 3.3 Covers, images and asset files
+
+- `GET /api/v1/images/{id}/cover` (authenticated) serves the cover master; `?variant=thumb|large` serves derived variants. ETag `"sha256:<hex>"` / `"sha256:<hex>-thumb"`; `If-None-Match` → `304`; `Cache-Control: private, max-age=86400`; other variants/sizes are not negotiated with `?size=`.
+- `GET /api/v1/assets/{id}/file` (and `HEAD`) serves original bytes with `Content-Disposition: inline; filename="..."`, `Content-Type`, `Accept-Ranges: bytes`, quoted hex SHA-256 ETag, `If-None-Match` → `304`, `Range` (including suffix ranges) → `206` + `Content-Range`, invalid/out-of-range → `416 Content-Range: bytes */total`, `If-Range` exact ETag, `Cache-Control: private, no-cache`. `401/403` never reveal file existence; missing/deleted assets return `404`.
+
+### 3.4 `GET /api/v1/metadata/lookup` (lookup only; creates nothing)
+
+Query `q` or `title`, optional `author`, optional `isbn`, `limit` (default 5, max 10). Response `{ "candidates": [MetadataCandidateView] }` with fields `source, source_ref, title, subtitle, authors:[str], description, publish_year?, published_date, publishers:[str], language, page_count?, isbn10?, isbn13?, genres:[str], series_name, series_position, rating, rating_count, cover_id?, cover_url`. Invalid ISBN → `422 invalid_isbn`; bad query → `422 invalid_query`; upstream failures → `502 provider_unavailable`/`provider_error`. Implemented providers: Open Library, Google Books (key optional), Hardcover (token optional), optional Amazon/Goodreads scrapers.
 
 ---
 
 ## 4. Catalog writes
 
-All catalog writes are online operations (offline capture is limited to scans and imports, which are queued and resolved here). Every response returns the updated resource and its new `revision`/ETag in the body; clients update their cache from the response or the next sync pull.
+All catalog writes are authenticated and online. Current write routes:
 
-| Method & path | Purpose | Notes |
-|---|---|---|
-| `POST /works` | Create work, optionally with first edition/contributors/copy in one transaction | Body is a nested `WorkCreate`. `Idempotency-Key` supported. |
-| `PATCH /works/{id}` | Edit work fields | `If-Match`; fields not sent are unchanged; `null` clears (unless locked; user edit sets lock). |
-| `DELETE /works/{id}` | Soft delete work and its editions/copies (assets become unavailable) | Owner only; 30-day restore window via admin; emits tombstones. |
-| `POST /works/{id}/merge` | Merge another work into this one | Body `{ "source_work_id": "...", "keep": {"title": "target"\|"source"} }`; reassigns editions, contributions, series links, genres, tags, collection items, reading states; writes redirect. Admin/owner. |
-| `POST /works/{id}/editions` | Add an edition | Edition fields + identifiers + contributions. |
-| `PATCH /editions/{id}`, `DELETE /editions/{id}` | Edit / delete (only if no copies, else 409) | `If-Match`. |
-| `POST /editions/{id}/copies` | Add physical or digital copy | Digital copy creation without an asset is allowed only as part of an import; public API creates physical copies and clones existing digital copies via admin. |
-| `PATCH /copies/{id}`, `DELETE /copies/{id}` | Edit ownership fields / delete | Deleting a digital copy deletes its assets after confirm; blobs garbage-collected when unreferenced. |
-| `PUT /works/{id}/genres` | Replace genre assignments | Body `{ "genres": [{ "genre_id": "...", "is_primary": true }, ...] }`; at most one primary; validates hierarchy. |
-| `PUT /works/{id}/tags` | Replace tags | Body `{ "tags": ["signed", "sci-fi"] }`; names are normalized/upserted; returns resolved tag objects. |
-| `POST /works/{id}/enrich` | Queue metadata refresh | Body `{ "providers": ["openlibrary","googlebooks"], "force": false }`; returns job id. Locked fields never change. |
-| `POST /works/{id}/fields/{field}/accept` | Accept a provider claim for a field | Records the claim's value and sets a lock; body `{ "source_kind": "provider", "source_name": "openlibrary" }`. |
-| `DELETE /works/{id}/fields/{field}/lock` | Unlock a field | Future enrichment may then propose; current value stays until changed. |
-
-Genres admin: `GET /genres` (tree), `POST /genres` `{name, parent_id?}`, `PATCH /genres/{id}`, `DELETE /genres/{id}?strategy=reparent|clear` (owner). Tags admin: `GET /tags?q=`, `POST /tags/{id}/merge` `{target_tag_id}`. Personal libraries and shelves/collections are private to the owner: `GET/POST /api/v1/libraries`, `PATCH/DELETE /api/v1/libraries/{id}`, `POST /api/v1/libraries/{id}/items` (`{work_id, present}`), and the equivalent `/api/v1/collections` routes manage sets of works; `GET /api/v1/catalog/facets` returns automatic author/series/genre facets plus the caller's libraries/shelves. The sync ops (`collection.upsert`, `collection.delete`, `collection.item.set`) remain available for offline clients. Metadata score claims are persisted by enrichment into `work_metadata_score`; the list card uses the rating from the provider with the highest `rating_count`, and `min_rating`/rating sort operate on that score.
-
-### 4.1 Creating from a lookup candidate
-
-`POST /works` accepts either typed fields or a chosen candidate:
-
-```json
-{
-  "title": "The Left Hand of Darkness",
-  "contributors": [{ "name": "Ursula K. Le Guin", "role": "author" }],
-  "edition": {
-    "title": null, "publisher": "Ace Books", "publication_date": "2019",
-    "language": "en", "binding": "paperback", "page_count": 320,
-    "identifiers": [{ "scheme": "isbn13", "value": "9780441478125" }]
-  },
-  "copy": { "kind": "physical", "location": "Office B2", "condition": "good" }
-}
-```
-
-If the edition already exists by identifier, `409 edition_exists` with the existing work/edition lets the client switch to "add copy". Provider claims may be echoed back as `claims` to persist provenance; otherwise the server fetches/records claims itself. Clients do not set IDs or provenance fields directly.
-
----
-
-## 5. Quick add: barcode scans
-
-`POST /api/v1/scans/resolve` accepts one or more scans captured online or offline. It is the only write path the Android scanner needs.
-
-```json
-{
-  "scans": [
-    {
-      "scan_id": "019b5c20-...",
-      "isbn": "9780441478125",
-      "scanned_at": "2026-12-22T09:31:02.000Z",
-      "confirm_add_copy": false,
-      "edition_id": null
-    }
-  ]
-}
-```
-
-Response `200` (order preserved):
-
-```json
-{
-  "results": [
-    {
-      "scan_id": "019b5c20-...",
-      "outcome": "already_owned",
-      "work": { "id": "...", "title": "The Left Hand of Darkness" },
-      "edition": { "id": "...", "binding": "paperback", "page_count": 320 },
-      "existing_copy_count": 1,
-      "existing_copy_ids": ["..."],
-      "actions": ["add_copy", "choose_other_edition", "skip"]
-    }
-  ]
-}
-```
-
-Outcomes:
-
-| Outcome | HTTP-effect | Meaning / next action |
-|---|---|---|
-| `created` | Created a work (if new), edition, and physical copy | Done. Happens when lookup yields one unambiguous candidate. |
-| `already_owned` | No write | Same ISBN already in catalog. To add another copy, resend with `"confirm_add_copy": true, "edition_id": "..."` → `copy_added`. |
-| `copy_added` | Created physical copy | Done. |
-| `ambiguous` | No write | Provider lookup or catalog has multiple candidate editions; client shows `candidates` and resends with chosen data (or creates a manual record). |
-| `not_found` | No write | Valid ISBN, no provider hit and not in catalog. App offers manual title/author or "Save with ISBN only" (`POST /works` with placeholder title and an explicit `incomplete: true` flag). |
-| `invalid_isbn` | No write | Check digit/length invalid; app highlights and lets user re-enter. |
-| `provider_unavailable` | No write | Retry later; scan stays pending locally. Never blocks other scans in the same batch. |
-
-Batch resolution must process scans independently: one provider failure does not fail the batch. Each item is idempotent by `scan_id` for at least 24 hours. Creating from `not_found` with ISBN-only is never automatic; it requires the explicit flag so the library does not fill with untitled rows.
-
-### 5.1 Title/author lookup (manual add)
-
-`GET /api/v1/metadata/lookup?q=left+hand+darkness&author=le+guin&limit=5` and `?isbn=...` → candidates with normalized fields, source names, covers, subjects, identifiers and `existing` matches. See doc 06 for ranking and provider behaviour. Lookup is cached; the endpoint does not create anything.
-
----
-
-## 6. Uploads and imports
-
-### 6.1 Resumable upload
-
-1. `POST /api/v1/uploads` → `{ "upload_id", "chunk_size": 8388608, "expires_at", "existing_asset": AssetRef | null }`. If `sha256` was supplied and matches an existing asset, `existing_asset` is non-null and the client may skip uploading and show "already in library".
-2. `PUT /api/v1/uploads/{upload_id}` with `Content-Range: bytes <start>-<end>/<total>` and raw bytes. Server enforces contiguous offsets, returns `200 { "received_bytes": N, "next_offset": N }`. Wrong offset → `409 upload_offset_mismatch` with current offset. Parallel chunks are not supported in v1; one connection per upload.
-3. `POST /api/v1/uploads/{upload_id}/complete` → computes SHA-256, verifies optional expected hash, creates blob + `staged_import`; response `201 { "staged_import_id", "state": "awaiting_analysis" | "duplicate", "duplicate_asset": AssetRef | null }`. Upload session is then closed.
-4. `DELETE /api/v1/uploads/{upload_id}` cancels; partial data is removed. Unfinished uploads expire after 24 h [target].
-
-### 6.2 Staged imports
-
-| Endpoint | Purpose |
+| Method & path | Purpose / body / response |
 |---|---|
-| `GET /api/v1/imports?state=needs_review&limit=&cursor=` | List staged imports for the admin/import inbox. |
-| `GET /api/v1/imports/{id}` | Full detail: sniffed format, embedded metadata, proposed metadata with sources, match candidates, dedupe status, analysis job. |
-| `PATCH /api/v1/imports/{id}` | Correct the proposal (title, authors, chosen work/edition, language, etc.) without approving. |
-| `POST /api/v1/imports/{id}/approve` | Body `{ "mode": "existing" \| "new", "work_id"?, "edition_id"?, "edition"?: {...}, "copy"?: {...}, "lock_fields"?: ["title", ...] }`. Atomically creates or attaches the digital copy/asset, records claims, emits changes, marks approved. Returns `{ "work_id", "edition_id", "copy_id", "asset_id" }`. |
-| `POST /api/v1/imports/{id}/reject` | Body `{ "reason"?: "not_a_book" \| "duplicate" \| "wrong_file" \| "other" }`; frees unreferenced blob. |
+| `POST /api/v1/works` | Create work (+ optional first edition/copy) from flat `WorkCreate`: `{title, authors:[str], subtitle?, description?, publisher?, published_date?, language?, page_count?, isbn10?, isbn13?, series_name?, series_position?, genres?}` (strict unknown fields; no nested edition/claims object). Returns `201 WorkView` + `Location`; no If-Match/duplicate-ISBN conflict logic beyond basic validation. |
+| `PATCH /api/v1/works/{id}` | Edit only `title?, subtitle?, description?, authors?` (strict); empty string clears subtitle/description; returns `200 WorkDetail`. No conditional request/428 requirement. |
+| `DELETE /api/v1/works/{id}` | Soft-deletes the work and descendants, appends catalog delete log; returns `204`. There is no 30-day restore endpoint/UI yet. |
+| `POST /api/v1/works/{id}/copies` | Body `{edition_id?, binding?, location?, ownership_status?, condition?, notes?, lent_to?}`; adds an edition if `edition_id` absent, adds physical copy; returns `201 WorkDetail`. Ownership values `owned/lent/borrowed/sold/lost`; condition `new/like_new/very_good/good/fair/poor/unknown`; binding `hardcover/paperback/mass_market/board_book/other/unknown`. |
+| `PATCH /api/v1/copies/{id}` | Edit `ownership_status?, condition?, location?, notes?, lent_to?`; returns `200 WorkDetail`. No `DELETE /copies/{id}` route currently. |
+| `POST /api/v1/works/{id}/cover` | Body `{url? or from_provider?: true}`; returns `200 WorkDetail`; invalid URL `422 cover_invalid_url`, missing/failed provider fetch `404/502 cover_*` (may schedule `cover.fetch` on provider unavailability). |
+| `POST /api/v1/works/{id}/cover/upload` | Raw PNG/JPEG/WebP body (≤2 MiB, not multipart); returns `200 WorkDetail`. |
+| `DELETE /api/v1/works/{id}/cover` | Remove cover; returns `200 WorkDetail`. |
+| `GET /api/v1/works/{id}/metadata` | Metadata review: `{work_id, fields:[{field, current_value, locked, needs_review, claims:[{source_kind, source_name, source_ref, value_json, confidence (0..1), fetched_at (ms)}]}]}` for `title, subtitle, authors, description, first_published`; `value_json` is a JSON-encoded string. |
+| `POST /api/v1/works/{id}/metadata/enrich` | Body `{isbn?, q?, author?}` (strict); enqueues and runs a `metadata.enrich` job, returns `200 {job, metadata}` (same metadata review shape). |
+| `POST /api/v1/works/{id}/metadata/accept` | Body `{field, source_kind, source_name}`; returns updated metadata review;`404` if claim not found, `422` unsupported field. |
+| `POST /api/v1/works/{id}/metadata/lock` | Body `{field, locked: bool}`; returns updated metadata review. (No separate DELETE lock route; use `locked:false`.) |
 
-Embedded metadata never auto-creates a work without review unless the user enabled "trust embedded metadata" for inbox imports; provider conflicts and unmatched files always require review. Uploads from the Android share sheet default to **auto-approve if embedded metadata is complete and no duplicate exists**, configurable in app settings; otherwise they land in review and the app shows the state.
+**Planned/not-implemented write endpoints from earlier drafts:** `POST /works/{id}/merge`, `POST /works/{id}/editions`, `PATCH/DELETE /editions/{id}`, `DELETE /copies/{id}`, `PUT /works/{id}/genres`, `PUT /works/{id}/tags`, genre/tag CRUD and merge, `POST /works/{id}/fields/{field}/accept`, `DELETE /works/{id}/fields/{field}/lock`. They are not present in the server route table.
+
+### 4.1 Personal libraries, shelves and facets
+
+Collections are stored in `personal_collection`/`personal_collection_item`, separate from sync-state collections. Owner-scoped REST (cookie or Bearer):
+
+| Method & path | Behavior |
+|---|---|
+| `GET /api/v1/libraries` / `GET /api/v1/collections` | `200 {items:[CollectionView]}` |
+| `POST /api/v1/libraries` / `POST /api/v1/collections` | Body `{name, description?, sort_order?}` → `201 CollectionView`; duplicate name `409 collection_name_conflict`. |
+| `PATCH /api/v1/libraries/{id}` / `PATCH /api/v1/collections/{id}` | Partial `{name?, description?, sort_order?}` → `200 CollectionView`. |
+| `DELETE /api/v1/libraries/{id}` / `DELETE /api/v1/collections/{id}` | `204`; deleting the last library returns `422`. |
+| `POST /api/v1/libraries/{id}/items` / `POST /api/v1/collections/{id}/items` | Body `{work_id, present: bool}` → `200 CollectionView`; sets membership. |
+| `GET /api/v1/catalog/facets` | `200 {authors, series, genres, libraries, collections}` for automatic facets + caller's collections. |
+
+`CollectionView {id, kind:"library"|"collection", name, description, sort_order, work_count, created_at (ms), updated_at (ms), work_ids:[str]}`. Sync ops `collection.upsert/delete/item.set` remain supported for offline clients as described in [04](04-reading-sync.md).
 
 ---
 
-## 7. Reading, annotations and sync
+## 5. Uploads and imports
 
-**Personal reading data is written only through sync ops** (`POST /api/v1/sync/ops`). There are no REST write endpoints for positions, evidence, masks, reading status or annotations; the WebView submits the same operations to the same service. This gives online and offline clients a single merge path. Personal libraries/shelves additionally have owner-scoped REST CRUD endpoints for online management (noted in §4), while collection sync ops remain supported for offline clients. The read endpoints below are derived views. Normative op types, merge rules, range encodings and cursors are in [04-reading-sync](04-reading-sync.md) §5–§6.
+### 5.1 Resumable upload
 
-| Method & path | Purpose |
+Constants: `chunk_size = 524288` (512 KiB), max bytes `33554432` (32 MiB), TTL 24 h.
+
+1. `POST /api/v1/uploads` body `{filename, byte_size?, sha256?}` → `201 {upload_id, chunk_size:524288, expires_at, existing_asset?: AssetRefView}`; `AssetRefView {id, sha256, byte_size, format, media_type, state}`. `existing_asset` is a duplicate hint only — the session is still created.
+2. `PUT /api/v1/uploads/{upload_id}` with `Content-Range: bytes <start>-<end>/<total>` and raw bytes. Errors: missing/invalid range → `400 missing_content_range`/`invalid_content_range`; wrong total/length → `422`; >32 MiB → `413`; offset mismatch → `409 upload_offset_mismatch` with `next_offset` in problem body; closed → `409 upload_closed`; expired → `410 upload_expired`. Success `200 {received_bytes, next_offset}`. Single connection, no parallel chunks.
+3. `POST /api/v1/uploads/{upload_id}/complete` optional body `{auto_approve?: bool}` (≤1 KiB, strict) → `201 {staged_import_id, state:"awaiting_analysis"|"duplicate", duplicate_asset, error_code, job_id}`. Hash mismatch `422 checksum_mismatch`; incomplete `409 upload_incomplete`; closed/expired as above. Analysis runs asynchronously in a durable `ingest.analyze` job; clients poll `GET /imports/{id}` until state leaves `awaiting_analysis`.
+4. `DELETE /api/v1/uploads/{upload_id}` cancels and removes partial data (`204`); PUT on canceled upload → `409 upload_closed`. Auto-approve behavior is described in §5.2/06.
+
+### 5.2 Staged imports
+
+Current table `ingest_stage` (plus compatibility `staged_import` shape). List response `{items:[ImportDetail], next_cursor:null}`.
+
+`ImportDetail {id, state, error_code?, filename, media_type, sniffed_format, byte_size, sha256, title, authors:[str], language, publisher, identifiers:[str], format, coord_space, coord_total, coord_version, spine_count?, page_count?, text_model_hash, duplicate_asset_id?, work_id?, edition_id?, copy_id?, asset_id?, job_id, job_state, job_error, job_progress, created_at, updated_at}` (timestamps RFC3339).
+
+States: `awaiting_analysis`, `needs_review`, `duplicate`, `failed`, `approved`, `rejected`. Error codes include `unsupported_format`, `unsupported_fixed_layout`, `drm_protected`, `text_model_failed`, `pdf_unreadable`, `archive_unsafe`, `too_large`.
+
+| Endpoint | Behavior |
 |---|---|
-| `GET /api/v1/reading/overview` | Counts, currently-reading list and continue-reading entries (resume point per work) for the caller. |
-| `GET /api/v1/works/{id}/reading` | Derived per-user view: explicit reading state, physical-only `read_status` (`read`/`unread`), per-asset `asset_progress` (covered units/fraction, frontier, furthest read, max visited, suggested finish), canonical read-set intervals, masks, and per-device positions. Never accepts writes. |
-| `PATCH /api/v1/works/{id}/read-status` | Mark a physical/fileless work `read` or `unread` (`{"status":"read"}` or `{"status":"unread"}`); manual physical reads count toward `reading/overview` finished totals. |
-| `GET /api/v1/annotations?work_id=&asset_id=&kind=&cursor=` | Caller's current annotations and conflict copies (no raw history). Paginated. |
-| `GET /api/v1/collections` | Caller's current collections with items. |
-| `POST /api/v1/sync/ops` | Push a batch of idempotent personal operations (doc 04 §6.3). |
-| `GET /api/v1/sync/ops?after=<seq>&limit=&types=` | Pull personal ops after a cursor in ascending per-user `seq` order (doc 04 §6.4). |
-| `GET /api/v1/sync/snapshot` | Full consistent baseline: catalog works + genres + personal state + read sets + positions + annotations + collections + stats, with `snapshot_seq`, `catalog_seq`, `min_retained_seq`, `log_epoch`; ETag supported. |
-| `GET /api/v1/sync/catalog?after=<catalog_seq>&limit=` | Shared catalog changes (work upserts/deletes, `genres_revision`) since a catalog cursor. |
-| `GET /api/v1/sync/status` | Latest personal/catalog seq, compaction floors, `log_epoch`, server time and HLC hint. |
+| `GET /api/v1/imports?state=&limit=` | Caller-scoped list; default limit 50 max 200; response `{items, next_cursor:null}`. |
+| `GET /api/v1/imports/{id}` | `200 ImportDetail`. |
+| `PATCH /api/v1/imports/{id}` | Strict body `{title?, authors?, language?, publisher?}`, only when `state=="needs_review"` (else `409 import_not_editable`); returns `200 ImportDetail`. |
+| `POST /api/v1/imports/{id}/approve` | Strict body `{mode?:"new"|"existing", work_id? (required for existing), lock_fields?}` (lock_fields accepted but ignored currently); only `needs_review` (else `409 import_already_approved`/`import_not_approvable`); creates/attaches a new edition/copy/asset and returns `200 {work_id, edition_id, copy_id, asset_id}`. No edition/copy overrides in this endpoint. |
+| `POST /api/v1/imports/{id}/reject` | Optional `{reason?}` (currently ignored); `204`; approved imports cannot be rejected (`409 import_already_approved`); unreferenced blob cleanup where safe. |
 
-Catalog writes (§4) append catalog changes; their responses return the updated work aggregate. A client can update from the response or pick it up via `/sync/catalog`. Reading summaries embedded in `WorkCard`/`WorkDetail` are computed for the caller on the server; sync snapshot/pull clients derive the same values locally from ops so offline and online views agree.
-## 8. Acquisition (IRC module)
-
-Disabled until the owner configures it. Configuration secrets are write-only: responses never echo credentials; `configured: false` until required fields are present.
-
-| Method & path | Purpose |
-|---|---|
-| `GET /api/v1/acquisition/status` | `{ "enabled", "configured", "connection": "disconnected"\|"connecting"\|"online"\|"error", "queue": {...}, "limits": {...}, "last_error"? }`. |
-| `PUT /api/v1/acquisition/config` | Owner only. Sets network/channel/nick/search-bot/rate limits; validates and stores; reconnect is explicit (`POST .../reconnect`). |
-| `POST /api/v1/acquisition/searches` | Body `{ "query": "..." }` → `201 { "search_id", "state": "queued" }`. One in-flight search per user by default. |
-| `GET /api/v1/acquisition/searches/{id}` | `{ "state": "queued"\|"searching"\|"done"\|"failed"\|"expired", "results": [{ "result_id", "title", "author", "format", "size_bytes", "filename", "source", "score"? }], "error"? }`. Result IDs are opaque and expire with the search (1 h [target]). |
-| `POST /api/v1/acquisition/requests` | Body `{ "search_id", "result_id" }` → `202 { "request_id", "state": "queued", "position": N }`. Requires a non-expired result. |
-| `GET /api/v1/acquisition/requests/{id}` | State machine: `queued → connecting → downloading → extracting → awaiting_review → imported` (or `failed`/`canceled`/`expired`), bytes progress, `staged_import_id` when available, error code. |
-| `POST /api/v1/acquisition/requests/{id}/cancel` | Cancels queued/downloading request where the protocol allows; deletes partial data. |
-| `POST /api/v1/acquisition/reconnect` | Drops and re-establishes the IRC session after config changes. |
-
-Security and etiquette limits are enforced server-side, not just in the UI: command spacing, one download at a time, maximum result count, queue depth, allowed formats, and quarantine before any file is offered to ingest. Download results are never streamed directly into the library.
+**Auto-approve (server-side):** upload complete request `auto_approve:true` or env `REDSPINE_INGEST_AUTO_APPROVE=1` enables it; default off. It only applies to EPUB with `embedded_complete` (valid title + authors), valid nonempty title/authors, and no existing non-deleted work with same lowercased title + first-author substring; creates a new work/edition(ebook)/digital copy/asset and stores state `approved`. PDFs/duplicates/incomplete metadata always wait in review. Android share-intent flows and inbox watching are not implemented.
 
 ---
 
-## 9. Jobs, admin and health
+## 6. Reading, annotations and sync endpoints
 
-| Endpoint | Purpose |
+Personal reading data is written through `POST /api/v1/sync/ops` **except** the manual read-status endpoint below. Derived read endpoints:
+
+| Method & path | Response/behavior |
 |---|---|
-| `GET /api/v1/jobs?state=&kind=&cursor=` | Durable queue view (owner). |
-| `GET /api/v1/jobs/{id}` | Job detail with progress and sanitized errors. |
-| `POST /api/v1/jobs/{id}/retry`, `.../cancel` | Manual control; retry resets attempts for the same logical job. |
-| `GET /api/v1/healthz` | Unauthenticated liveness: `{ "status": "ok", "version": "..." }`. No library data. |
-| `GET /view` (legacy alias `GET /admin`) | Blood WebView static app (not under `/api/v1`): `pkg/ui` web wasm + JS host, or the server-rendered HTML fallback. The client checks session state through `/api/v1/auth/me` and shows its login screen; no library data is embedded in the HTML/JS bundle. |
-| `GET /api/v1/view/status` | Authenticated readiness: DB integrity, disk free, blob count, queue depth, provider status, last backup time. |
-| `GET /api/v1/view/export` | Export catalog + user data as JSON Lines/CSV bundle (not blobs) for portability. |
-| `GET /api/v1/view/backup` info + `POST /api/v1/view/backup` | Trigger a consistent backup; docs 03 defines on-disk layout. |
-| WebView | Static Blood Web bundle served at `/view`: `index.html`, JS host, hashed `.wasm`/assets, unsupported-browser fallback page, strict CSP (`script-src 'self' 'wasm-unsafe-eval'` as required by the wasm host; no remote scripts). Fallback is Blood server-rendered HTML + minimal JS with the same session cookie + CSRF flow (§2.4). Not part of `/api/v1`. |
+| `GET /api/v1/reading/overview` | `{counts:{unread, reading, finished, with_progress}, entries:[{work_id, title, authors:[str], asset_id, format, coord_total, coord_version, status, rating, covered_units, annotation_count, resume_device_id, resume_page, resume_global_offset, resume_progression_milli, resume_seq}]}`. Counts include physical-only work read status; `entries` only works with a ready asset (latest asset). |
+| `GET /api/v1/works/{id}/reading` | `WorkReadingView {work_id, read_status, assets:[{asset_id, coord_total, coord_version, covered_units, ranges:[{start,end}], contiguous_frontier_end, furthest_read_end, max_visited_end, suggested_finish, positions:[{device_id, kind, page, global_offset, progression_milli, reason, seq}]}], reading_states:[{asset_id, status, rating, notes, started_at, finished_at?, physical_page}], annotations:[AnnotationView]}`. Never accepts writes; drops masks (use snapshot for masks). |
+| `PATCH /api/v1/works/{id}/read-status` | Strict body `{status:"read"|"unread"}`; `200 {work_id, status}`. Any existing work accepts it (not restricted to physical/fileless in code). |
+| `GET /api/v1/annotations?work_id=&asset_id=&kind=` | `{items:[AnnotationView], next_cursor:null}` of caller's non-deleted annotations; `AnnotationView {annotation_id, asset_id, kind, anchor (string), quote, note, style, chapter_title, range:{start,end}|null, deleted:false, conflict_of}`; no raw history. |
+| `POST /api/v1/sync/ops` | Push batched idempotent personal ops (the 11 doc 04 op types) — see §9. |
+| `GET /api/v1/sync/ops?after=<seq>&limit=&types=` | Pull personal ops after numeric cursor; see §9. |
+| `GET /api/v1/sync/snapshot` | Full consistent baseline (see §9) with `snapshot_seq`, `catalog_seq`, `min_retained_seq`, `log_epoch`; ETag/304 supported. |
+| `GET /api/v1/sync/catalog?after=<catalog_seq>&limit=` | Catalog changes since cursor (work upserts/deletes). |
+| `GET /api/v1/sync/status` | `{personal_seq, snapshot_seq, catalog_seq, min_retained_seq, min_retained_catalog_seq, log_epoch, server_time, server_hlc, active_ops, archived_ops}`. |
+| `POST /api/v1/sync/compact` | Cookie+CSRF/Bearer; optional `{through_seq?}`; archives personal ops and returns `SyncCompactView` (archive stats/snapshot info). |
+| `GET /api/v1/sync/archive?after=&limit=` | Archive stats + `items` with `payload_json`/`archived_at` etc. |
+
+Catalog writes append catalog changes; `GET /works`/`work detail` responses stay the primary client read path. Op payload details and merge semantics live in [04-reading-sync](04-reading-sync.md) with the as-built deltas note there.
 
 ---
 
-## 10. Sync wire summary
+## 7. Acquisition and server Options
 
-The full semantics, payloads, merge rules and compaction are normative in [04-reading-sync](04-reading-sync.md) §6. This is the shape clients code against.
+### 7.1 Options (`GET/PUT /api/v1/options`)
 
-```http
-POST /api/v1/sync/ops
-Authorization: Bearer <device-token>
-Content-Type: application/json
-Idempotency-Key: 019b5c40-0000-7000-8000-000000000000
+Authenticated. `GET` returns `SettingsView`:
+`{server_version, acquisition_enabled, acquisition_ready, acquisition_source:"options"|"environment"|"disabled", irc_host, irc_port, irc_channel, irc_bot, irc_nick, irc_ca_file, irc_verify_tls, irc_timeout_ms, metadata_openlibrary, metadata_googlebooks_configured, metadata_hardcover_configured, metadata_amazon_enabled, metadata_goodreads_enabled, metadata_fixture}`. Secrets are never echoed (only configured booleans). Defaults are prefilled editable public IRC settings; config persists in DB `app_setting` with environment fallback.
 
-{
-  "device_id": "019b5c30-1111-7000-8000-000000000001",
-  "log_epoch": "8f1c2d9e-6a4b-4f0e-9f3d-2c1b0a998877",
-  "ops": [
-    {
-      "op_id": "019b5c31-2222-7000-8000-000000000010",
-      "type": "position.update",
-      "asset_id": "019b5c2a-3333-7000-8000-000000000020",
-      "hlc": "1797932400123-0000-019b5c30",
-      "base_seq": 412,
-      "payload": { "locator": { "v": 1, "kind": "epub_flow", "href": "OEBPS/ch05.xhtml", "spine_index": 4, "local_offset": 2140, "global_offset": 61120, "progression": 0.337 }, "reason": "page_turn" }
-    }
-  ]
-}
-```
+`PUT /api/v1/options` strict body requires `acquisition_enabled, irc_host, irc_port, irc_channel, irc_bot, irc_nick, irc_ca_file, irc_timeout_ms`; optional `irc_verify_tls, google_books_api_key, hardcover_api_key, amazon_enabled, goodreads_enabled`; validates and returns `200 SettingsView`. No separate acquisition config endpoint.
 
+### 7.2 Acquisition requests
+
+Acquisition is disabled/unconfigured by default; search/download runs as an in-process durable `acquire.irc` job (see [06 §7.2](06-cataloging-and-acquisition.md)). All endpoints authenticated, owner-scoped.
+
+| Method & path | Behavior |
+|---|---|
+| `POST /api/v1/acquisition/requests` | Strict body `{query, author?}`; unconfigured/disabled → `503 acquisition_not_configured`; invalid query → `422`; enqueues job and returns `201 AcquisitionView` with `state:"queued"`. |
+| `GET /api/v1/acquisition/requests` | Caller's recent requests `{items:[AcquisitionView]}` (latest first, limit 50). |
+| `GET /api/v1/acquisition/requests/{id}` | `200 AcquisitionView` or 404. |
+| `POST /api/v1/acquisition/requests/{id}/select` | Strict body `{index}`; only `awaiting_selection` (else `409 acquisition_not_awaiting_selection`); results missing/out of range → `409 acquisition_results_missing`/`422`; stores selection, queues download job, returns updated view (state progresses `downloading`). |
+| `POST /api/v1/acquisition/requests/{id}/cancel` | Allowed only `queued/searching/awaiting_selection/downloading` (else `409 acquisition_not_cancelable`); cancels request/job, deletes partial data, returns updated view. |
+| `POST /api/v1/acquisition/requests/{id}/retry` | Allowed only `failed/canceled` (else `409 acquisition_not_retryable`); resets selection/results/staged id, queues new job, returns updated view. |
+
+`AcquisitionView {id, state, query, author, channel, server_host, server_port, searchbot, selected_title, selected_author, selected_ext, selected_size, results:[{index, server, author, title, ext, size}], filename, sha256, byte_size, staged_import_id, job_id, error, created_at, updated_at}` (timestamps integer ms). States: `queued`, `searching`, `awaiting_selection`, `downloading`, `import_queued`, `failed`, `canceled`. Submission does not return an immediate result; clients refresh/list to observe `awaiting_selection` and results, then call `select`, then refresh until `import_queued` and open the staged import.
+
+There are **no** `/acquisition/status`, `/acquisition/searches`, `/acquisition/config`, or `/acquisition/reconnect` routes; use `/options` and requests. Timeout env `REDSPINE_IRC_TIMEOUT_MS` (default 15000); JOIN settle delay `REDSPINE_IRC_JOIN_DELAY_MS` (default 8000); result formats epub/pdf/cbz with ingest support limited to EPUB/PDF; result list cap 40; multi-file archives fail rather than stage; default review (no auto-import).
+
+---
+
+## 8. Jobs, static hosting, health and releases
+
+### 8.1 Jobs
+
+- `GET /api/v1/jobs?state=&limit=` → `200 {items:[JobView]}`; `JobView {id, kind, state, payload_json, result_json, error, attempts, max_attempts, dedupe_key, priority, progress, run_after, lease_until, cancel_requested, created_at, updated_at, started_at, finished_at}` (timestamps integer ms).
+- `POST /api/v1/jobs/run` → processes queued jobs (`JobRunResponse {processed,...}`).
+- `POST /api/v1/jobs/{id}/cancel`, `POST /api/v1/jobs/{id}/retry` → updated job/error. There is no `GET /jobs/{id}` detail route.
+- Job kinds: `ingest.analyze`, `metadata.enrich`, `cover.fetch`, `acquire.irc`. States: `queued`, `running`, `succeeded`, `failed`, `canceled`, `waiting_retry` (no `waiting_remote`).
+
+### 8.2 Static Web, health, update manifest
+
+- `GET /view`, `/view/`, `/view/{allowlisted-file}` serve the shared Blood Web bundle; `/admin` and `/admin/` are legacy aliases/fallback; allowlisted extensions: js, wasm, wgsl, css, png, svg (plus index.html); strict CSP `script-src 'self' 'wasm-unsafe-eval'`. Fallback page boots via `/api/v1/setup/status`.
+- `GET /healthz` and `GET /api/v1/healthz` (unauthenticated) → `{status:"ok", service:"redspine", version:"0.2.<commit_count>"}`. Version is embedded by `scripts/build-server.sh` via `scripts/version.sh`.
+- `GET /api/v1/setup/status` as above.
+- **Not implemented:** `GET /api/v1/view/status`, `/api/v1/view/export`, `/api/v1/view/backup`; backups are run via `scripts/backup.py`.
+- **`update.json`** is not a server endpoint: release workflow publishes it as a GitHub release asset for `edge`/tags with `{version_name, version_code, commit, apk_url, sha256}`; Android fetches/comparses `version_code` to offer app updates.
+
+---
+
+## 9. Sync wire summary
+
+The 11 op types are listed in [04-reading-sync](04-reading-sync.md) §6.2. Current codec details:
+
+### 9.1 Push `POST /api/v1/sync/ops`
+
+Body strict shape: `{device_id, log_epoch, ops:[Op]}`; max **500 ops**. Each op allows `op_id, device_id, type, hlc, base_seq, asset_id, collection_id, annotation_id, session_id, payload`; ID fields (`asset_id`, etc.) may be at top level or inside `payload` (`payload` fallback supported). Payload requirements: `position.update` requires `locator` and `reason` (locator accepts `kind`, `page`, `global_offset`, `progression_milli`, or `progression` float converted to milli, plus ignored/forward locator hints like `v`, `href`, `spine_index`, `local_offset`, `progression`, `excerpt`, `zoom`, `scroll`); `read.evidence` `{ranges:[[start,end]], source, session_id?, layout_fingerprint?}`; `read.mask` `{ranges?, whole, kind}`; `annotation.create` fields `annotation_id, kind, anchor, range?:[s,e], quote, note, style, chapter_title, conflict_of`; `annotation.patch` `{annotation_id, fields:{note, style, anchor, quote, range, chapter_title}, base_seq?}`; `annotation.delete` `{annotation_id, base_seq?}`; `reading_state.patch` `{asset_id?, fields:{status, rating, notes, started_at, finished_at, physical_page}}`; `collection.upsert` `{collection_id, name?, description?, sort_order?}`; `collection.delete` `{collection_id}`; `collection.item.set` `{collection_id, work_id, present, position?}`; `session.record` `{session_id, asset_id, started_at, ended_at, active_ms, units_seen?, layout_fingerprint?, start_tz_offset_minutes?, end_tz_offset_minutes?}`.
+
+Successful `200` shape: `{accepted:[{op_id, seq}], duplicates:[...], rejected:[{op_id, code, retryable, detail?}], conflict_copies:[...], server_seq, server_hlc, server_time, log_epoch}` (accepted and duplicates clear outbox; rejected entries are per-op; permanent rejects go to visible dead-letter, retryable stay queued). Batch-level failures use problem shape `{status, code, error_code, server_seq, server_hlc, server_time, log_epoch, max_ops}` for `409 epoch_mismatch`, `413 batch_too_large`, etc.; `401 unauthenticated`, `429 rate_limited`. There is no `Idempotency-Key` header requirement (idempotency is `op_id` itself). HLC wire format is `{physical_utc_ms}-{counter_4_hex}-{device_id_first_8_hex}`; clients merge `server_hlc` and reset on retryable `clock_out_of_range`.
+
+### 9.2 Pull `GET /api/v1/sync/ops?after=<seq>&limit=&types=`
+
+Default limit 100, max 500. Response:
 ```json
-200 OK
 {
-  "accepted":  [{ "op_id": "019b5c31-2222-7000-8000-000000000010", "seq": 413 }],
-  "duplicates": [],
-  "rejected": [],
-  "conflict_copies": [],
-  "server_seq": 413,
-  "server_hlc": "1797932400500-0000-00000000",
-  "server_time": "2026-12-22T10:20:00.500Z",
-  "log_epoch": "8f1c2d9e-6a4b-4f0e-9f3d-2c1b0a998877"
-}
-```
-
-- Op types (doc 04 §6.2): `position.update`, `read.evidence`, `read.mask`, `annotation.create`, `annotation.patch`, `annotation.delete`, `reading_state.patch`, `collection.upsert`, `collection.delete`, `collection.item.set`, `session.record`.
-- `accepted` and `duplicates` are both removed from the outbox. `rejected` entries carry `{op_id, code, retryable, detail?}`; permanent rejects go to a visible dead-letter list, retryable ones stay queued. A rejected progress op never invalidates accepted evidence.
-- Batch-level failures use problem+json: `401 unauthenticated`, `409 epoch_mismatch` (resnapshot, keep outbox, then re-push), `413 batch_too_large`, `429 rate_limited`. Per-op validation failures are HTTP 200 with entries in `rejected`.
-- HLC wire format is `{physical_utc_ms}-{counter_4_hex}-{device_id_first_8_hex}` (opaque to clients except their HLC library); clients merge `server_hlc` on every response and reset to `server_time` when they receive retryable `clock_out_of_range`.
-
-**Pull:** `GET /api/v1/sync/ops?after=<seq>&limit=200` →
-
-```json
-{
-  "ops": [{ "seq": 414, "op_id": "...", "type": "read.evidence", "asset_id": "...", "hlc": "...", "base_seq": 412, "payload": { "ranges": [[61120, 62810]], "source": "page_view" }, "server_received_at": "..." }],
+  "device_id": "the caller device or empty",
+  "ops": [{ "seq": 414, "op_id": "...", "type": "read.evidence", "asset_id": "...", "collection_id": "", "annotation_id": "", "session_id": "", "hlc": "...", "base_seq": 412, "payload": { "ranges": [[61120, 62810]], "source": "page_view" }, "server_received_at": "2026-12-22T10:20:00.500Z" }],
   "next_cursor": 414,
   "has_more": false,
   "min_retained_seq": 1,
+  "snapshot_seq": 413,
   "log_epoch": "8f1c2d9e-6a4b-4f0e-9f3d-2c1b0a998877",
   "server_hlc": "...",
   "server_time": "..."
 }
 ```
+Numeric cursors; `next_cursor` advances over contiguous ops; if `after` below retained range → `410 cursor_expired` (install snapshot, keep outbox, push, resume); epoch mismatch → `409 epoch_mismatch` same resnapshot flow.
 
-- `next_cursor` advances only over the contiguous ops returned. If `after` is below `min_retained_seq - 1` the server returns `410 cursor_expired`; the client installs `/sync/snapshot`, keeps its outbox, pushes, then resumes pulling. A different `log_epoch` (restored server) gets `409 epoch_mismatch` and the same resnapshot procedure.
-- **Snapshot:** `GET /api/v1/sync/snapshot` returns `{log_epoch, snapshot_seq, catalog_seq, min_retained_seq, server_time, server_hlc, catalog:{works, genres, genres_revision}, personal:{reading_states, positions, read_state, annotations, annotation_conflicts, collections, sessions, daily_stats}}`. Install is one transaction; cursors become `snapshot_seq`/`catalog_seq`.
-- **Catalog deltas:** `GET /api/v1/sync/catalog?after=<catalog_seq>&limit=200` → `{changes:[{catalog_seq, type:"work", id, op:"upsert"|"delete", revision, data}], next_cursor, has_more, min_retained_catalog_seq, genres_revision, log_epoch}`. When `genres_revision` changes, fetch `GET /genres`.
-## 11. Compatibility rules
+### 9.3 Snapshot `GET /api/v1/sync/snapshot`
 
-1. Additive fields and new optional request fields are non-breaking. Removing/renaming a field, changing its meaning, or making an optional request field required is breaking.
-2. Enum values may be added; clients must render unknown enum values with a neutral fallback and preserve them when echoing.
-3. Clients must ignore unknown JSON fields; servers reject unknown request fields to catch typos early, except in sync `data` payloads where forward-compatible unknown fields are preserved or ignored per doc 04.
-4. Every endpoint in this document gets at least one contract test that runs against both the reference server and any port. Contract fixtures live in `contracts/` and are the source of truth for examples.
-5. Timestamps, HLC and cursor are opaque strings/integers to clients; never parse a cursor or derive ordering by comparing HLC strings across devices.
+Returns `{snapshot_seq, catalog_seq, min_retained_seq, log_epoch, server_time, server_hlc, catalog:{works, genres, genres_revision, total_works}, assets:[{asset_id, coord_total, coord_version, deleted}], personal:{reading_states, positions, read_state, annotations, annotation_conflicts, collections, sessions, daily_stats}}`. Snapshot catalog works are `WorkView` summaries capped at 1000; genres array is empty and `genres_revision: 0` currently. `read_state` includes ranges/masks and progress fields; `GET /works/{id}/reading` omits masks. `If-None-Match` → `304`. Installing snapshot is one transaction: replace local mirror, set cursors to `snapshot_seq`/`catalog_seq`, preserve outbox.
+
+### 9.4 Catalog deltas and compaction
+
+- `GET /api/v1/sync/catalog?after=<catalog_seq>&limit=` → `{changes:[{catalog_seq, type:"work", id, op:"upsert"|"delete", revision, data}], next_cursor, has_more, min_retained_catalog_seq:0, genres_revision:0, log_epoch}`; `data` is `WorkView` (not WorkDetail). Do not call `GET /genres`; there is no genres endpoint.
+- `POST /api/v1/sync/compact` compacts personal ops (optional `through_seq`) into the materialized snapshot; response `SyncCompactView` includes archive/compaction stats. `GET /api/v1/sync/archive?after=&limit=` returns archive stats + archived items (`payload_json`, etc.).
+- `GET /api/v1/sync/status` fields as in §6.
+
+---
+
+## 10. Compatibility, tests and planned contract items
+
+1. Additive fields and new optional request fields are non-breaking. Removing/renaming a field, changing meaning, or making an optional request field required is breaking. Enum values may be added; clients must render unknown values with a neutral fallback.
+2. Clients ignore unknown response fields; requests reject unknown fields in strict DTOs (server `deny_unknown_fields`), except sync payload hint fields documented above. There is no generated OpenAPI bundle currently; this document + server route table + client DTOs are the contract.
+3. Current conformance coverage: `packages/server/src/api_tests.blood` (23 server tests incl. cache), live contract/sync/ingest/acquire scripts in `scripts/verify-m2.sh` (78/84/90/31 checks), client `packages/client/src/model_tests.blood` (67/67), Web smoke/phone shots and Android core tests. Contract fixtures live under package test fixtures + `packages/server/mock_irc_tls.py` + `spikes/` (no root `contracts/` directory).
+4. **Planned/future contract items (not live):** catalog If-Match/428 and generic Idempotency-Key replay, scan endpoints `/scans/resolve` + pending scans, editions CRUD / work merge / Duplicate Center, genre-tree/tag admin, `/auth/logout` device route, `/view/status|export|backup`, provider rate-limit state endpoints, media-kind/series filters, multi-format CBZ/CBR readers, QR/fingerprint pairing payload fields. Do not build clients against them until implemented.
+

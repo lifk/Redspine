@@ -1,16 +1,18 @@
 # 04 — Reading, progress and sync
 
-**Status:** working draft · 2026-12-22  
+**Status:** living normative contract · updated 2026-12-27 (originally drafted 2026-12-22; implementation status noted below and in [DEVELOPMENT](../DEVELOPMENT.md))  
 **Depends on:** [01-product](01-product.md), [02-domain-model](02-domain-model.md), [07-api-contract](07-api-contract.md).  
 **Research input:** [04-sync-and-progress](../research/04-sync-and-progress.md), [02-android-readers](../research/02-android-readers.md).
 
 This document is normative for anything that answers "what has been read?", "where am I?" and "how do two devices agree?". If another doc uses *current position*, *coverage*, *read set*, *finished* or *sync cursor* differently, this document wins.
 
+**Implementation deltas / as-built notes (2026-12-27):** sync codec, replay/conflict, snapshots and archive/compaction live in `packages/sync-store`; server endpoints in `packages/server/src/sync_api.blood` and reading/annotations in `reading_api.blood`; Android tracking/outbox in `packages/android/core`. Key differences from the original target below: (1) Android reader uses a fixed **2000 ms** dwell (`PAGE_DWELL_NS`), not the 1000 ms default or configurable 500 ms/1 s/2 s setting; (2) `epub_text_v1` currently validates UTF-8 and collapses ASCII whitespace **without NFC normalization** (Blood std lacks normalization tables); (3) server ingest uses `spike_reader` (`spikes/s1-s2-reader`) while Android uses `redspine_android_core` in `packages/android/core` — they were copied from the spike rather than being one shared package, so consolidation remains a gap; (4) PDF text search and foldable/wide two-column spreads are implemented (single-page remains reference mode); PDF highlights/notes/TTS are not; PDF rasterization uses PDFium FFI (prebuilt `chromium/8218`); (5) `reading_state.patch` and sync state are keyed per asset (`asset_id`), with `work_read_status` for manual physical/fileless read/unread; (6) snapshot/API field details differ slightly from the illustrative example below — treat `packages/sync-store/src/snapshot.blood` and [07](07-api-contract.md) as exact.
+
 ---
 
 ## 1. What "read" means
 
-Six quantities are kept distinct. Only three kinds of facts are stored; everything else is derived.
+Eight quantities are kept distinct. Only three kinds of facts are stored; everything else is derived.
 
 | Quantity | Definition | Stored or derived? |
 |---|---|---|
@@ -35,34 +37,34 @@ This is stronger than "do not derive coverage from furthest position": even a pa
 
 ## 2. Canonical coordinate spaces
 
-Every readable asset gets one coordinate space at ingest. Intervals are **half-open integer ranges `[start, end)` in `[0, coord_total)`**, serialized as two-element arrays `[start, end]`. Coordinates are 0-based; page numbers in UI are 1-based and converted at the boundary. The Android reader is Blood-native (`pkg/ui` + `redspine-reader`): it lays out books itself, so visible canonical ranges come directly from our own layout (no WebView, DOM, JS bridge or third-party position scheme).
+Every readable asset gets one coordinate space at ingest. Intervals are **half-open integer ranges `[start, end)` in `[0, coord_total)`**, serialized as two-element arrays `[start, end]`. Coordinates are 0-based; page numbers in UI are 1-based and converted at the boundary. The Android reader is Blood-native (`pkg/ui` + `redspine_android_core` in `packages/android/core`): it lays out books itself, so visible canonical ranges come directly from our own layout (no WebView, DOM, JS bridge or third-party position scheme).
 
 ### 2.1 `fixed_pages` — PDF in v1 (CBZ and fixed-layout EPUB later)
 
 - **Unit:** one page. `coord_total` is the page count from the server's PDF parser. `coord_version = pdf_pages_v1`. CBZ and fixed-layout EPUB will get their own page-based coordinate versions when those formats are supported; they are not readable v1 assets.
 - **Mapping:** PDF page `p` ↔ unit `[p−1, p)`. The reader's page viewport has a 1-based `page`; it sets `ReaderLocator { kind: "fixed_pages", page }` and reports visible canonical range `[p−1, p)`. The rasterizer's page count is validated against `coord_total` when the asset is first opened; a mismatch disables evidence for that asset with a `page_count_mismatch` diagnostic rather than silently counting the wrong pages.
-- **Counting policy:** a page qualifies when it has been the reader's current, at least 50%-visible page for `dwell_ms` (default 1000 ms [target]) while the reader is foreground. Two-page spreads are disabled in v1; zoom, pan and rotation do not change page identity. Partial visibility while scrolling counts only once the page passes the visibility threshold.
-- **Limits:** PDF text search, highlights, notes and TTS are not in v1. Page bookmarks are supported. PDF rasterization goes through a `PageRasterizer` abstraction: primary candidate is PDFium through Blood FFI, with a thin Android `PdfRenderer` JNI bridge as fallback; the choice is made by spike S3 (doc 05 §10). Neither affects sync or the domain.
+- **Counting policy:** a page qualifies when it has been the reader's current, at least 50%-visible page for `dwell_ms` (current Android implementation: fixed **2000 ms**; 500 ms/1 s/2 s setting and 1 s target are future) while the reader is foreground. Two-column spreads are supported on foldable/wide layouts (`>=640` non-continuous; 44pt hinge gutter); zoom, pan and rotation do not change page identity. Partial visibility while scrolling counts only once the page passes the visibility threshold.
+- **Limits:** PDF text search is implemented (PDFium outline/text extraction + reader search UI); PDF highlights, notes and TTS are not in v1. Page bookmarks are supported. PDF rasterization uses **PDFium through Blood FFI** (prebuilt `chromium/8218`); the earlier `PdfRenderer` JNI fallback/spike S3 choice is historical. Neither affects sync or the domain.
 
 ### 2.2 `epub_text` — reflowable EPUB
 
 A reflowable EPUB has no stable pages: the same text is 240 "pages" at one font size and 410 at another. The canonical unit is therefore a **Unicode code point in a deterministic text model of the spine**, `coord_version = epub_text_v1`.
 
-**Text model (`epub_text_v1`) — built by the server at ingest and reproduced by the app's Blood parser/renderer (`redspine-reader`):**
+**Text model (`epub_text_v1`) — built by the server at ingest (`spike_reader`) and reproduced by the app's Blood parser/renderer (`redspine_android_core` in `packages/android/core`):**
 
 1. Follow the OPF spine in reading order. For each spine item, parse its XHTML document and traverse the `<body>` text nodes in tree order, skipping text inside `script`, `style`, `noscript` and `template` elements. (Hidden text, footnotes, ruby annotations and generated CSS content are *included* if they are DOM text nodes; see limitations in §10.)
-2. Normalize each text node independently: NFC Unicode normalization, then collapse every run of ASCII whitespace (space, tab, CR, LF, FF, vertical tab) to one U+0020 space. Do not trim inside a node; do not insert separators between nodes. (The normalization is applied to text nodes, not to rendered layout.)
+2. Normalize each text node independently: validate UTF-8, then collapse every run of ASCII whitespace (space, tab, CR, LF, FF, vertical tab) to one U+0020 space. **NFC normalization is a design target not applied in the current implementation** (Blood std has no Unicode normalization tables; decomposed sequences remain distinct). Do not trim inside a node; do not insert separators between nodes. (The normalization is applied to text nodes, not to rendered layout.)
 3. Encode the node's text as Unicode scalar values (code points, not UTF-16 code units, not UTF-8 bytes). The spine item's **weight** is `max(1, number of code points)`. A spine item with no text after normalization gets weight 1 as a synthetic image/blank page; its single unit is `[0, 1)` in local coordinates.
 4. Concatenate spine items in reading order. The asset's `coord_total` is the sum of weights. Global offset of local code point `i` in spine item `s` is `cumulative_weight[s] + i`.
 5. Build a **manifest**: `{ "version": "epub_text_v1", "spine": [{ "index": s, "href": "...", "weight": w, "cumulative": c }], "total": N, "text_model_hash": "sha256:..." }`. The hash covers the version, each spine href and weight, and the SHA-256 of each spine item's normalized text. The server stores the manifest and exposes it in asset metadata; clients never upload a model.
 
-The same normalization and manifest logic lives in the shared Blood `text` package used by both server ingest and the app, so there is one implementation rather than a cross-language port. The server remains authoritative: the app recomputes each spine item's weight/hash from the downloaded EPUB and compares it with the manifest before tracking.
+The original design called for one shared Blood `text` package used by both server ingest and the app. In the current implementation the server uses `spike_reader` while Android uses `redspine_android_core` (copied from the spike); consolidating them into one shared package remains a gap. The server remains authoritative: the app recomputes each spine item's weight/hash from the downloaded EPUB and compares it with the manifest before tracking.
 
 **A read range is `[global_start, global_end)` over those code points.** Example: a 300-page novel might have `coord_total ≈ 180,000` code points; one rendered page covers 1,500–2,500 contiguous units; skipping 200 pages leaves a 100,000-unit gap.
 
 **How the Blood-native reader obtains visible ranges (no DOM, no JS):**
 
-1. `redspine-reader` parses the EPUB container/OPF/spine/XHTML with the same `epub_text_v1` normalization and checks every spine item's weight against the server manifest. On any mismatch it **disables evidence for that asset**, records `text_model_mismatch` (href, local vs manifest), shows a one-time notice, and continues in read-only display mode without corrupting progress.
+1. `redspine_android_core` (in `packages/android/core`) parses the EPUB container/OPF/spine/XHTML with the same `epub_text_v1` normalization and checks every spine item's weight against the server manifest. On any mismatch it **disables evidence for that asset**, records `text_model_mismatch` (href, local vs manifest), shows a one-time notice, and continues in read-only display mode without corrupting progress.
 2. It builds a styled flow tree for the current spine item (paragraphs, headings, inline spans, lists, blockquotes, images, links, basic tables from the supported style subset; doc 05 §6) where every text run carries its local canonical `[start, end)` range. Layout with Blood's `pkg/ui` text shaping/measurement/line-breaking primitives (porting missing shaping or justification logic from Rune-text/Parley ideas into `reader` if required) at the current viewport width, font, size and spacing produces pages (paginated mode) or positioned flow rows (scroll mode).
 3. Every laid-out text run therefore knows its exact local and global canonical range. A page's visible range is the union of its visible runs (plus a spine item's synthetic unit if it is an image-only item); in scroll mode the visible range is the union of runs intersecting the viewport. There is no heuristic, DOM query, text-quote lookup or toolkit position involved.
 4. Reflow (font size, margins, theme metrics, rotation, window size, pagination/scroll switch) discards the layout and re-lays out the same flow tree. The canonical ranges of the text have not changed; only which runs share a rendered page has changed.
@@ -93,13 +95,13 @@ If any model step fails, the asset is **not** given a coordinate space and canno
 
 The reader exposes a tracking controller (§4) that samples the visible canonical range `V(t)` while the reader screen is in the foreground and its content is actually displayed (not covered by a modal or a full-screen system dialog).
 
-- A reflowable **code point** accumulates visible time while it is inside `V(t)`. It qualifies once its accumulated visible time reaches `dwell_ms` (default 1000 ms [target]); qualifying units are emitted as evidence ranges. Time while the reader is backgrounded or the screen is off does not accumulate. A reflow/layout change **resets the current viewport's accumulation** because visibility has changed; it does not itself emit evidence.
+- A reflowable **code point** accumulates visible time while it is inside `V(t)`. It qualifies once its accumulated visible time reaches `dwell_ms` (current Android reader: fixed **2000 ms**; 1000 ms default and configurable 500 ms/1 s/2 s setting are design targets); qualifying units are emitted as evidence ranges. Time while the reader is backgrounded or the screen is off does not accumulate. A reflow/layout change **resets the current viewport's accumulation** because visibility has changed; it does not itself emit evidence.
 - For **fixed pages**, the current page qualifies after `dwell_ms` of being at least 50% visible (or the navigator's settled current page in single-page mode). Emit `[p−1, p)`. A page that is merely traversed in a fling for less than `dwell_ms` does not qualify.
 - **Position updates** are sent on every settled navigation (page turn, jump, TOC, search, initial restore) with reason `page_turn` or `jump` (etc.), regardless of evidence. They contain no ranges.
 - **Opening, restoring, programmatic goto, font/theme/rotation changes, and re-layout** never emit evidence directly. After reflow, the user must dwell on the new viewport for its units to qualify.
 - A `page_view` evidence op may be held in memory until the page is left, the reader becomes hidden, or a flush interval elapses; evidence survives process death only after it has been written to the local SQLite outbox. The controller flushes at least every 2 s after a qualification [target] and on pause/stop.
 
-The dwell threshold is a policy, not metaphysical truth. It is exposed as an advanced reader setting (500 ms / 1 s / 2 s) and recorded in diagnostics; changing it affects future evidence only. Fast skimming may under-count; accidental long stays may over-count. Coverage is evidence, not a claim of comprehension.
+The dwell threshold is a policy, not metaphysical truth. The original design exposes it as an advanced reader setting (500 ms / 1 s / 2 s); the current Android reader uses a fixed 2000 ms threshold (making it configurable remains future work). Changing it affects future evidence only. Fast skimming may under-count; accidental long stays may over-count. Coverage is evidence, not a claim of comprehension.
 
 ### 3.3 Worked examples (normative)
 
@@ -132,7 +134,7 @@ The tracking controller lives in shared Blood packages (`core`/`reader`) and is 
 
 1. `ReaderVisible(active)` — reader screen visible, app foreground, content unobscured; pauses accumulation when the app is backgrounded, the screen is off, or a full-screen dialog covers content.
 2. `ReaderPosition(locator, reason)` — from the reader controller when navigation settles: `page_turn` for next/previous actions, `jump` for TOC, search results, scrubber, links, footnotes, bookmarks, history, initial open and resume. It emits a `position.update` and nothing else.
-3. `VisibleUnits(ranges, spine_index, layout_fingerprint)` — canonical ranges of the text runs/images actually intersecting the current page or scroll viewport, produced by `redspine-reader`'s layout. For PDF, the page range `[p−1, p)` when the page is at least 50% visible.
+3. `VisibleUnits(ranges, spine_index, layout_fingerprint)` — canonical ranges of the text runs/images actually intersecting the current page or scroll viewport, produced by `redspine_android_core`'s layout (`packages/android/core`). For PDF, the page range `[p−1, p)` when the page is at least 50% visible.
 4. `LayoutChanged` — font, margins, theme metrics, orientation, viewport size, pagination/scroll mode; the old layout's accumulators end; the new layout's runs start unqualified.
 5. `Flush(reason)` — page boundary, pause, reader hidden, periodic timer.
 
@@ -146,11 +148,11 @@ Blood UI tasks/inbox supply the clock and UI events; no file I/O or database acc
 4. On a **layout change**, discard unqualified exposure for the old layout. Units that already qualified may have been flushed (their canonical ranges do not change with layout). Start the new layout unqualified; the user must dwell on the new page before it adds evidence. A reflow of content already qualified adds no units unless the new page exposes units that were not visible before.
 5. On `Flush`, emit qualified-but-unflushed ranges.
 
-**Scroll mode:** the same exposure rule applies continuously. `redspine-reader` reports the canonical ranges of runs intersecting the viewport on scroll frames; the controller samples at 250 ms [target] intervals (or on scroll idle) and accumulates visible time per canonical unit. Units reaching `dwell_ms` join the pending qualified set, flushed at chapter/page boundaries, scroll idle, pause, or the 2 s timer. Fast flings do not dwell. Reflow during scroll resets accumulation. Scroll tracking is conservative and is validated in S1; paginated mode is the reference mode.
+**Scroll mode:** the same exposure rule applies continuously. `redspine_android_core` reports the canonical ranges of runs intersecting the viewport on scroll frames; the controller samples at 250 ms [target] intervals (or on scroll idle) and accumulates visible time per canonical unit. Units reaching `dwell_ms` join the pending qualified set, flushed at chapter/page boundaries, scroll idle, pause, or the 2 s timer. Fast flings do not dwell. Reflow during scroll resets accumulation. Scroll tracking is conservative and is validated in S1; paginated mode is the reference mode.
 
 ### 4.3 Blood-native layout pipeline (Android app)
 
-- **Parse once, normalize identically.** `redspine-reader` uses the shared Blood `text` package to parse the EPUB container/OPF/spine/XHTML, builds the `epub_text_v1` text runs, and compares each spine item's weight/hash with the server manifest at open. A mismatch disables evidence (diagnostic + notice) and never guesses. No book JavaScript runs: EPUB scripts are stripped/ignored by the parser; CSS is reduced to the supported style subset.
+- **Parse once, normalize identically (target) / current split.** `redspine_android_core` parses the EPUB container/OPF/spine/XHTML, builds the `epub_text_v1` text runs, and compares each spine item's weight/hash with the server manifest at open. The original design assumed one shared Blood `text` package with server ingest; currently server uses `spike_reader` and Android has its own copy, so consolidation remains a gap. A mismatch disables evidence (diagnostic + notice) and never guesses. No book JavaScript runs: EPUB scripts are stripped/ignored by the parser; CSS is reduced to the supported style subset.
 - **Flow tree.** XHTML + CSS become a flow tree: blocks (paragraphs, headings, lists, blockquotes, preformatted text, basic tables, image blocks, horizontal rules), inline spans (emphasis, strong, code, links, superscript/subscript, ruby fallback), and attributes (font size, weight, italic, colour, alignment, margins/indents, line-height). Every text run carries its canonical local/global range and original text.
 - **Layout.** Blood's `pkg/ui` text shaping/measurement/line-breaking primitives (or the extended `reader` layout code with ported Rune-text/Parley-style logic) lay out runs for the current style and viewport; paginated mode splits the flow into pages that fit the content area; scroll mode keeps one flow with row positions. Images are decoded through `pkg/image` with a bounded, byte-counted cache; missing/unsupported media shows a placeholder. The layout result is a page/row index over runs with their canonical ranges, which feeds both painting and tracking.
 - **Chrome and selection.** Reader chrome, page turns, scrubber, TOC, search and selection overlays are Blood UI elements/canvas. Selection uses the layout's run geometry to map a touch/long-press range to canonical offsets; highlights are painted per run (split runs at highlight boundaries). No DOM, WebView or JS bridge is involved.
@@ -235,7 +237,7 @@ Rules:
 | `annotation.create` | `annotation_id`, fields (`kind`, `anchor`, `range?`, `quote?`, `note?`, `style?`, `chapter_title?`) | Creates if unseen; duplicate create with same op_id is idempotent; colliding annotation ID from a different op is rejected as `annotation_id_conflict`. |
 | `annotation.patch` | `annotation_id`, `fields` (only changed fields), `base_seq` | Per-field LWW; tombstone conflict-copy rule (§5.3). |
 | `annotation.delete` | `annotation_id`, `base_seq` | Sets tombstone; concurrent edits become conflict copies. |
-| `reading_state.patch` | fields (`status?`, `rating?`, `notes?`, `started_at?`, `finished_at?`, `physical_page?`) | Per-field LWW; server applies finished/finished_at coherence. |
+| `reading_state.patch` | `asset_id`, `fields` (`status?`, `rating?`, `notes?`, `started_at?`, `finished_at?`, `physical_page?`) | Per-field LWW keyed per `(user, asset_id)`; `work_read_status` handles manual `read`/`unread` for physical-only works; server applies finished/finished_at coherence. |
 | `collection.upsert` / `collection.delete` | `collection_id`, fields | Collection metadata LWW; delete sets tombstone. |
 | `collection.item.set` | `collection_id`, `work_id`, `present`, `position?` | Per-item LWW; ignored if collection is deleted with a newer tombstone. |
 | `session.record` | `session_id`, `asset_id`, `started_at`, `ended_at`, `active_ms`, `units_seen?`, `layout_fingerprint?`, timezone offsets | Append-only idempotent by `session_id`; flagged anomalies kept. |
@@ -301,7 +303,7 @@ Response `200`:
 - Returns `{ "ops": [{ "seq", "op_id", "type", "asset_id?", "collection_id?", "annotation_id?", "session_id?", "hlc", "base_seq", "payload", "server_received_at" }], "next_cursor", "has_more", "min_retained_seq", "log_epoch", "server_hlc", "server_time" }` in ascending `seq` order, only ops with `seq > after`.
 - `next_cursor` is the last returned `seq` (or `after` when empty). It advances only over a contiguous returned range; new ops written during pagination have higher seqs and appear later.
 - If `after < min_retained_seq - 1` (i.e., some op after the client's cursor was compacted away), return `410 cursor_expired` with `{ "code": "cursor_expired", "snapshot_seq": S, "min_retained_seq": S+1 }`. The client installs a snapshot and replays its outbox; it never guesses missing ops. (With no compaction, `S = 0`, `min_retained_seq = 1`, and `after = 0` is valid.)
-- `types` optionally filters returned ops (e.g. only `read.*`), but cursor semantics are unchanged: the client must not advance `next_cursor` past filtered-out ops unless it does not need them. In v1 Android pulls all types; the filter is for diagnostics/WebView.
+- `types` optionally filters returned ops (e.g. only `read.*`), but cursor semantics are unchanged: the client must not advance `next_cursor` past filtered-out ops unless it does not need them. In v1 Android pulls all types; the filter is for diagnostics / the shared Web client.
 
 **`GET /api/v1/sync/snapshot`** (personal + catalog baseline, `ETag` supported)
 
@@ -329,7 +331,9 @@ Returns one consistent database snapshot at `snapshot_seq` (personal) and `catal
 }
 ```
 
-- Installing a snapshot replaces local mirror state in **one SQLite transaction**, sets `ops_cursor = snapshot_seq`, `catalog_cursor = catalog_seq`, `min_retained_seq` and `log_epoch`, and preserves the outbox and pending scans. The client then pushes its outbox (dedupe safe) and pulls ops/catalog after the cursors.
+The snapshot example above is abridged/illustrative; exact current fields are emitted by `packages/sync-store/src/snapshot.blood` (for example positions omit `hlc`, masks carry `ranges`/`whole`/`kind`, `read_state` includes `coord_total`/`coord_version`/`suggested_finish`, and `reading_states` include `asset_id` plus HLC registers). See [07](07-api-contract.md) for the current wire summary.
+
+- Installing a snapshot replaces local mirror state in **one SQLite transaction**, sets `ops_cursor = snapshot_seq`, `catalog_cursor = catalog_seq`, `min_retained_seq` and `log_epoch`, and preserves the outbox and pending local mutations. The client then pushes its outbox (dedupe safe) and pulls ops/catalog after the cursors.
 - Large-library compression is mandatory; JSON is gzip/br. If measurements show snapshots too large, the endpoint can add paginated sections without changing cursor semantics (not needed at D1 by estimation; measure in M3).
 - `If-None-Match` returns `304` when nothing changed for that user and catalog.
 
@@ -341,9 +345,9 @@ Shared catalog changes since a catalog cursor: `{ "changes": [{ "catalog_seq", "
 
 **Derived read-only views** (not write paths):
 
-- `GET /api/v1/works/{work_id}/reading` → per-user reading state, derived coverage summary, per-asset read state and per-device positions for the app/WebView.
+- `GET /api/v1/works/{work_id}/reading` → per-user reading state, derived coverage summary, per-asset read state and per-device positions for the app / shared Web client.
 - `GET /api/v1/annotations?asset_id=&work_id=&kind=&cursor=` → current annotations (no history) for the caller.
-- There is no `PATCH reading` REST endpoint in v1: all personal writes use `POST /sync/ops`, including the WebView (which calls the same service). This keeps one merge path.
+- There is no `PATCH reading` REST endpoint in v1: all personal writes use `POST /sync/ops`, including the Web client and Android shared shell (which call the same service). This keeps one merge path.
 
 ### 6.5 Catalog log
 
@@ -397,7 +401,7 @@ KOSync (KOReader), Kobo sync and OPDS Progression are **position-only** protocol
 | Cursor algebra | Concurrent writes during pagination deliver each op exactly once; `next_cursor` never skips; 410 iff ops after cursor are compacted; snapshot-at-S + ops > S equals full replay at every S, including while compaction runs; epoch mismatch forces resnapshot. |
 | Reflow equivalence | Same passage read under ≥ 6 layouts (font sizes, line heights, two screen sizes, portrait/landscape, one/two columns, mid-page font change): canonical covered ranges and coverage percentage identical; rendered turns may differ; reflow itself adds zero evidence. |
 | Range algebra fuzz | Random valid/invalid/reversed/zero-length/adjacent/out-of-bounds ranges, Unicode code points, CJK, combining marks, emoji surrogate pairs, range at last code point, zero-text spine items; union/mask equals reference implementation; never splits a scalar; invalid op rejected, never clamped. |
-| Text model parity | The shared Blood `text` package (used by server ingest and `redspine-reader` parsing/layout) produces one manifest per asset; a deliberately mismatched client build/asset disables evidence with a diagnostic; corpus of 50+ EPUBs (entities, inline markup, ruby, whitespace-heavy HTML, image-only spines, malformed/unsupported files) is covered. |
+| Text model parity | The Blood text implementation (server `spike_reader` ingest and `redspine_android_core` parsing/layout; consolidation into one shared package is an open gap) produces one manifest per asset; a deliberately mismatched client build/asset disables evidence with a diagnostic; corpus of 50+ EPUBs (entities, inline markup, ruby, whitespace-heavy HTML, image-only spines, malformed/unsupported files) is covered. |
 | Selection / highlight anchors | Selection over Blood-laid-out runs maps to exact canonical ranges; highlights painted by splitting runs at canonical boundaries; font/theme/rotation/pagination changes keep highlights on the same text; repeated phrases resolve independently by position; 100-way edit/delete concurrency preserved. |
 | Layout/toolkit migration | Upgrade Blood and change reader layout code: canonical read sets, locators' `global_offset` and annotation ranges stay valid; only rendered page placement changes. PDF page numbers stay fixed for the immutable file. |
 | PDF pages | Jump 1→500, read 500–505: read set exactly 500–505; zoom/pan/rotation and scroll mode do not change page identity; first/last page; visibility threshold respected; corrupt/encrypted PDF rejected at ingest; page-count mismatch disables evidence. |
@@ -426,6 +430,6 @@ Golden vectors for skip, reflow, range algebra and convergence are checked into 
 | Raw evidence growth | DB size | Compaction folds old ops into snapshot segments; archive retention configurable; D1 budget allows 2M intervals. |
 | Two assets of the same work read on two devices | Resume may point to another format | Resume prefers the asset currently opened; show device+format label when offering a remote resume point. |
 | PDF page-count mismatch between server parser and rasterizer | Wrong page units | Validate on first open; disable evidence with a diagnostic; fix parser/rasterizer mapping; PDFs are immutable so re-processing is deterministic. |
-| Blood pre-alpha API churn | Compiler/UI/reader build breakage on version bumps | Pin Blood v0.0.19; upgrade in dedicated commits with server + wasm + Android builds, golden-suite and benchmark re-runs. |
+| Blood pre-alpha API churn | Compiler/UI/reader build breakage on version bumps | Pin Blood (currently v0.0.25 since 2026-12-27; originally v0.0.19); upgrade in dedicated commits with server + wasm + Android builds, golden-suite and benchmark re-runs. |
 
 **Spike S1 is the design's load-bearing experiment.** The canonical text-offset model is now native to the renderer: if the Blood-native EPUB renderer cannot meet S1's correctness/performance criteria, the response is to narrow the supported EPUB style/format scope or invest in the renderer before M3 — never to fall back to "furthest page reached" or a Kotlin/Rust WebView reader.

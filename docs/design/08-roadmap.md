@@ -1,9 +1,19 @@
 # 08 — Roadmap and verification plan (Blood-first)
 
-**Status:** working draft · 2026-12-22  
+**Status:** living roadmap/verification plan · updated 2026-12-27 (originally drafted 2026-12-22; current implementation/verification snapshot below and in [DEVELOPMENT](../DEVELOPMENT.md))  
 **Depends on:** all design docs. **Purpose:** test Blood by building the real product in it, while retiring the risky unknowns (Android/web UI hosts, reader engine, bsqlite fit, native security boundaries) before committing to full feature work.
 
 No calendar dates are promised. Milestones are ordered by dependency and risk. Effort labels are relative (S/M/L), not estimates in weeks. The reference stack is **Blood-first** (ADR-005/006/009/013/014/015/016); Rust/Rune are donor/fallback only.
+
+### Current status (2026-12-27)
+
+The original milestone plan below is kept as the ordering/rationale record; the product has progressed through **M0–M6** plus follow-up phases:
+
+- **Toolchain:** Blood **v0.0.25** pinned in `.blood-version`/`workspace.blood`, upgraded 2026-12-27 ([M41](../measurements/M41-blood-0.0.25-upgrade.md)); root/nested locks refreshed, vendored Android host updated, checks green.
+- **Server + storage:** root Blood workspace with `packages/server`, `client`, `web`, `sync-store`, `egress`, `metadata`, `android`; `sql.sqlite` WAL + FTS5, Argon2id/OpenSSL egress FFI, durable in-process jobs, resumable uploads/ingest, staged imports/auto-approve, covers, metadata providers (Open Library/Google Books/Hardcover + optional Amazon/Goodreads), reading/annotations/sync + archive compaction, libraries/shelves/facets/ratings, IRC acquisition, options, `/view` + `/admin`, backup/restore and Calibre import scripts.
+- **Shared client + Android:** `redspine_client` shared UI is the Android main shell and Web UI (Phases 1–5 of [design 09](09-shared-client-parity.md)); native Android keeps pairing, offline EPUB/PDF reader (PDFium FFI), Keystore/TLS, reading outbox/sync and media bridges. Design 10 phases A–D and design 11 phases 1–4 are verified; design 12 professional polish pass is implemented/verified and documented in [design 13](13-screen-catalog.md).
+- **Latest verification (polish pass):** root `blood check` ok; shared client **67/67**; server **23/23**; Android core **51/51**; sync-store 11/11, egress 3/3, metadata 8/8; Web wasm build ok; phone/fold/desktop visual evidence OK (`web_phone_shots.py`); real-server smoke OK; full offline gate **PASS=22 FAIL=0** (contract 78, sync 84, ingest 90, acquire 31, TLS 21, backup 22, Calibre OK); APK build ok (`0.2.100`/versionCode 1100); emulator install/launch/navigation sanity OK.
+- **Still open / post-v1:** multi-format ingestion/readers (CBZ/CBR/Manga/Webtoon, Light Novel lightbox; design 11 Phase 5), camera ISBN scan queue and full offline catalog mirror, dedicated reading-stats/sessions surfaces, PDF rotation/pinch zoom and PDF annotations/highlights, Duplicate Center/merge/admin genre-tree & tag management, separate acquisition worker isolation/extra public-domain sources, and hardware/device release testing. See [DEVELOPMENT](../DEVELOPMENT.md) "Still open" and [design 13 §6](13-screen-catalog.md#6-deliberate-deferrals-and-current-limits).
 
 ---
 
@@ -24,7 +34,7 @@ M1 Platform & feasibility spikes (timeboxed, parallel)
 M2 Blood server foundation ─► M3 Core client + sync + Blood Web admin + reader ─► M4 Catalog, metadata & capture ─► M5 IRC helper ─► M6 Polish & v1
 ```
 
-- **M1 is spike-heavy on purpose.** Blood v0.0.19 has the pieces, but Android/web UI hosts, the reader, bsqlite fit and native security boundaries are unproven for Redspine.
+- **M1 was spike-heavy on purpose.** Blood v0.0.19 (the initial pin; now v0.0.25) had the pieces, but Android/web UI hosts, the reader, bsqlite fit and native security boundaries were unproven for Redspine; the feasibility spikes have since completed and the stack is built/verified.
 - **M2** can start on the pure core/store while M1 UI/reader spikes finish; **M3** starts only after S4/S5/S1/S3 have go/no-go decisions.
 - **M4/M5/M6** follow the same order as before, implemented in Blood.
 - Rust/Rune appear only in donor/adapter roles or as an explicit owner-approved fallback UI after a failed spike (ADR-016).
@@ -50,7 +60,7 @@ M2 Blood server foundation ─► M3 Core client + sync + Blood Web admin + read
 **Already settled by owner direction (2026-12-22):** Blood is the first choice for server, web admin and Android app; missing pieces are built in Blood or ported from Rust/other languages; Rust/Rune are donor/fallback only.
 
 **Decisions to record**
-- Pin Blood **v0.0.19** now (or a later tag if M0 happens later) in `docs/versions.md`; installation via checksum-verified archive or self-build; no auto-update.
+- Pin Blood in `.blood-version`/`workspace.blood` (M0 pinned **v0.0.19**; current pin is **v0.0.25** after M41, upgraded 2026-12-27); installation via checksum-verified archive or self-build; no auto-update.
 - Product scope: Q1 name/IDs (`Redspine`, `dev.luis.redspine` placeholder); reader v1 = reflowable EPUB 2/3 (documented style subset) + rasterized PDF; fixed-layout EPUB, CBZ/CBR, PDF text annotations/search/TTS and TTS/dictionaries post-v1; manual staged import from IRC default; Calibre importer in v1; provider keys (Google Books key, optional Hardcover token).
 - Security boundary: reverse-proxy TLS (Caddy/nginx); inbound/outbound TLS and KDF via audited native libraries through FFI (`std.crypto.Argon2` layer for tests); no Blood TLS in production paths; per-FFI ADR.
 - UI fallback policy (ADR-016): Blood `pkg/ui` web/Android first; Rune fallback only after a failed spike and explicit owner approval, and only for the UI shell while server/core/reader stay Blood.
@@ -78,7 +88,7 @@ Build a minimal `pkg/ui` web app (wasm + `pkg/ui/web` JS host), serve it same-or
 **If it fails:** fall back to Blood `pkg/http` server-rendered HTML + small progressive JS, still Blood-first; keep Blood Web as an experimental path.
 
 ### S1 — Blood-native EPUB flow renderer + tracking
-Build `redspine-xhtml` (XHTML + CSS subset → flow tree with canonical ranges), `redspine-reader` layout/pagination using `pkg/ui` text primitives (port Rune-text/Parley-style layout ideas into Blood if the public UI API is insufficient), headless `pkg/ui` tests, and the tracking controller. Run a 10-book reflowable EPUB corpus with jumps/TOC/search/links/backward, font/rotation/scroll changes, process kill, large chapter, images/table.
+(Historical spike names; as built the parser/layout live in `packages/android/core`/vendored `blood_html` and server ingest uses `spike_reader`.) Build `redspine-xhtml` (XHTML + CSS subset → flow tree with canonical ranges), `redspine-reader` layout/pagination using `pkg/ui` text primitives (port Rune-text/Parley-style layout ideas into Blood if the public UI API is insufficient), headless `pkg/ui` tests, and the tracking controller. Run a 10-book reflowable EPUB corpus with jumps/TOC/search/links/backward, font/rotation/scroll changes, process kill, large chapter, images/table.
 
 **Pass:** golden invariants (jump to 90% adds zero evidence until dwell; reflow adds none; same passage under ≥6 layouts gives identical covered code points; no sequential holes), corpus pages render correctly within supported styles, first page ≤300 ms [target], page turn ≤16 ms [target], bounded memory.
 **If it fails:** narrow the supported-style contract, optimize/port text layout, or revisit format scope with the owner; no Kotlin/Rust WebView reader.
@@ -119,7 +129,7 @@ Mock IRC + DCC servers; Blood IRC parser/search/results/DCC logic; OpenSSL FFI f
 - Blood workspace/packages (`core`, `api`, `store`, `text`, `xhtml`, `metadata` skeleton, `server`, `cli`, `ffi`), pinned Blood + `package.lock`; build scripts for server/web/Android.
 - `store`: bsqlite/sql.sqlite schema + migrations (user, device, pairing, web_session, catalog, identifiers, claims/locks, images, jobs, idempotency, server_meta), `synchronous=FULL`, FK ON, clock set, reader pool, FTS5 + triggers; backup/restore/check commands; ACID/WAL tests.
 - `pkg/http` API: setup/login/pairing/web-login/logout, auth middleware (Bearer + cookie/CSRF), catalog CRUD (works/editions/copies/contributors/series/identifiers/genres/tags), images/blob endpoints with Range/ETag, cursor pagination, idempotency keys, problem+json errors; `/admin` static hosting; `/healthz` + admin status.
-- Durable jobs queue (dispatcher, workers, leases, retries, dedupe, cancel) built on Blood tasks/channels/schedule; `redspine serve|acquire-worker|backup|restore|check|admin`.
+- Durable jobs queue (dispatcher, workers, leases, retries, dedupe, cancel) built on Blood tasks/channels/schedule; original CLI sketch `redspine serve|acquire-worker|backup|restore|check|admin` (as built: single `redspine_server` binary + `scripts/backup.py`, `scripts/calibre_import.py`; no separate acquire-worker/check CLI).
 - Search: FTS5 query builder + Blood BM25/weighted ranking + filters (genre/tag/collection/status/format/ownership) within bsqlite SQL subset.
 - Minimal Blood Web admin shell (login + catalog list/edit) if S5 passed; otherwise Blood server-rendered admin fallback.
 - Contract fixture harness + generated OpenAPI; D1 dataset + benchmarks; first `docs/measurements/M2-foundation.md`; Blood-native tests (`blood test`, property tests, deterministic layers); CI (`blood check/lint/test`, builds, benchmark).
@@ -127,13 +137,13 @@ Mock IRC + DCC servers; Blood IRC parser/search/results/DCC logic; OpenSSL FFI f
 
 **Out of M2 (original plan):** reading/sync ops, uploads/ingest, metadata providers, acquisition, Android app UI.
 
-**Status 2026-12-23:** M2 foundation and durable personal sync routes are implemented and verified early in `packages/server` + `packages/sync-store` + `packages/web` + `packages/egress` (`bash scripts/verify-m2.sh` → PASS=20 FAIL=0; see `docs/measurements/M2-product.md`). Also wired early: `packages/metadata` OpenLibrary lookup over TLS egress and `packages/android` pairing/auth/catalog/sync-status against the real server (56/56 emulator runtime checks; plain HTTP dev only, no TLS/Keystore/IME yet). Basic upload/ingest-to-asset is now wired and verified early (`docs/measurements/M3-ingest.md`; 47/47 ingest checks, sync suite 59/59 on a real uploaded EPUB). Now also wired: derived reading/annotations/overview APIs, work detail/delete, asset Range/HEAD/304, Android EPUB reader with dwell-gated evidence/position sync/resume/outbox (`47/47` reader runtime), and Web admin upload/import review/approve/reject/work detail/metadata lookup. Android PDF fixed-pages reading is now also wired (PDFium raster + Vulkan image pass, fixed-pages evidence/position sync/resume; 37/37 emulator checks, 2026-12-23). Android HTTPS/TLS egress and Keystore-encrypted token storage are wired and verified (41/41 TLS runtime, 2026-12-23); EPUB contents/search (72/72 runtime) and the Web admin Devices & pairing screen (real browser smoke OK) are now also done. PDF remains MVP. Remaining: ingest job queue/cover extraction/auto-approve/broader metadata, metadata claims/cache/jobs, acquisition worker, Android PDF zoom/pan/TOC/search + soft-IME polish, and the original M2 search-filter breadth and backup/restore jobs.
+**Historical status snapshot 2026-12-23 (superseded by §Current status above):** M2 foundation and durable personal sync routes are implemented and verified early in `packages/server` + `packages/sync-store` + `packages/web` + `packages/egress` (`bash scripts/verify-m2.sh` → PASS=20 FAIL=0; see `docs/measurements/M2-product.md`). Also wired early: `packages/metadata` OpenLibrary lookup over TLS egress and `packages/android` pairing/auth/catalog/sync-status against the real server (56/56 emulator runtime checks; plain HTTP dev only, no TLS/Keystore/IME yet). Basic upload/ingest-to-asset is now wired and verified early (`docs/measurements/M3-ingest.md`; 47/47 ingest checks, sync suite 59/59 on a real uploaded EPUB). Now also wired: derived reading/annotations/overview APIs, work detail/delete, asset Range/HEAD/304, Android EPUB reader with dwell-gated evidence/position sync/resume/outbox (`47/47` reader runtime), and Web admin upload/import review/approve/reject/work detail/metadata lookup. Android PDF fixed-pages reading is now also wired (PDFium raster + Vulkan image pass, fixed-pages evidence/position sync/resume; 37/37 emulator checks, 2026-12-23). Android HTTPS/TLS egress and Keystore-encrypted token storage are wired and verified (41/41 TLS runtime, 2026-12-23); EPUB contents/search (72/72 runtime) and the Web admin Devices & pairing screen (real browser smoke OK) are now also done. PDF remains MVP. Remaining: ingest job queue/cover extraction/auto-approve/broader metadata, metadata claims/cache/jobs, acquisition worker, Android PDF zoom/pan/TOC/search + soft-IME polish, and the original M2 search-filter breadth and backup/restore jobs.
 
 **Exit criteria**
 - Auth (device + web cookie/CSRF), catalog, images, search, merge contract tests pass on Blood.
 - Work + edition + copies + genres/tags/collections round-trip with FTS filters and cursor pagination correct.
 - D1 budgets that apply (cold start, search/list p50/p95, idle RSS, op apply, backup/restore) measured on Blood and recorded; misses have cause/plan.
-- Backup → wipe → restore reproduces DB + blobs; `redspine check` catches missing/corrupt blob and FTS drift in fault tests.
+- Backup → wipe → restore reproduces DB + blobs; `scripts/backup.py` verification catches missing/corrupt blob and checksum faults in fault tests (no `redspine check` CLI).
 - Release binary builds from pinned Blood toolchain and `package.lock`; no Rust/Rune runtime dependency.
 
 **Stop/go:** if bsqlite or pkg/http shows a blocking defect for core flows, fix/patch upstream or implement the missing piece in Blood; only an explicit ADR may wrap native SQLite/HTTP for that gap.
@@ -143,6 +153,8 @@ Mock IRC + DCC servers; Blood IRC parser/search/results/DCC logic; OpenSSL FFI f
 ## 5. M3 — Core client, sync, web admin and reader
 
 **Goal:** the first genuinely useful product: Blood Android app with library, Blood-native EPUB/PDF reader, annotations and truthful multi-device sync; working Blood Web admin for catalog chores.
+
+**Status 2026-12-27: delivered (with documented deviations).** Server `/api/v1/sync/*` (ops/snapshot/catalog/compact/archive) + `packages/sync-store` verified; native Android EPUB/PDF reader, outbox/sync, Keystore/TLS verified; shared `redspine_client` shell is both Web and Android main UI (design 09 Phases 1–5, design 10–13). Remaining: PDF rotation/pinch zoom and PDF annotations/highlights, cross-page selection/note edit, physical-device testing, older emulator scripts still targeting retired UI.
 
 **Scope**
 - **Server reading + sync:** per-user ops log, `sync_op`/`processed_op`/`sync_snapshot`, all doc 04 §6.2 op types, HLC/clock checks, per-device positions, evidence/mask range algebra + materialized read state, annotations with per-field merge/tombstones/conflict copies, collections, sessions, log epoch; snapshots, ops pull, compaction, catalog log + `/sync/catalog`; derived views.
@@ -165,6 +177,8 @@ Mock IRC + DCC servers; Blood IRC parser/search/results/DCC logic; OpenSSL FFI f
 
 **Goal:** deliver fast add and enrichment: scan a stack of books, share ebooks, get good metadata, import Calibre — all in Blood.
 
+**Status 2026-12-27: delivered / partial.** Delivered: chunked uploads/EPUB-PDF analysis, staged imports/approve/reject/edit/auto-approve toggle, embedded covers + cover fetch/upload/variants, metadata lookup/re-enrich/claims/locks (Open Library, Google Books, Hardcover, optional Amazon/Goodreads scrapers), libraries/shelves/facets/ratings, physical copies/lending, backup script, Calibre script, sync compaction. Not delivered yet: camera ISBN scanner/scan queue/Review scans, watched inbox, Duplicate Center/merge, provider token-bucket persistence, CSV/JSON export, normalized genre-tree/tag admin; the scanner/offline mirror items in the scope below remain future work.
+
 **Scope**
 - **Ingest:** upload sessions (Blood HTTP handlers streaming to temp/blob), inbox watcher (`pkg/watch`/polling), staged imports, sniffing/hardening, analysis job (EPUB `redspine-text` model via `pkg/zip` + `redspine-xhtml`; PDF via `pkg/pdf`; DRM/fixed-layout/CBZ rejection), approval/rejection, blob GC; auto-approve eligibility/states.
 - **Metadata:** Blood provider adapters over `pkg/http` + native TLS egress (Open Library, Google Books with key, Hardcover optional, Internet Archive public-domain metadata later/optional); embedded extractors; normalization, candidates, ranking/merge, claims/locks, needs_review; cover pipeline via `pkg/image` + native TLS fetch; token buckets/cache/backoff using `pkg/ratelimit`/`pkg/schedule`; batch enrichment.
@@ -186,10 +200,12 @@ Mock IRC + DCC servers; Blood IRC parser/search/results/DCC logic; OpenSSL FFI f
 
 **Goal:** add OpenBooks-style search/download safely as an optional Blood helper, without risking the core.
 
+**Status 2026-12-27: delivered as an in-process job deviation.** Implemented `acquire.irc` durable job inside `packages/server` (not the separate `redspine acquire-worker` RPC process), config via Options/DB/env with editable prefilled defaults, two-step search → result selection (`awaiting_selection`) → DCC download → safe extraction → `ingest.analyze` staged import for review, DCC policy, mock TLS IRC/DCC suite + live smoke (`server_live_acquire` 31 checks). JOIN settle delay default 8000 ms (`REDSPINE_IRC_JOIN_DELAY_MS`) and CP1252/BOM result decoding are implemented. Remaining: separate-worker isolation/least-privilege security, enforcing IRC TLS verification by default, cleanup/retention policy, richer queue limits/config UI. The scope below is the original plan.
+
 **Precondition:** establish upstream acceptance/format with the target IRC network using a non-OpenBooks client identity. If not accepted, M5 doesn't ship as working; output is the finding plus the module disabled.
 
 **Scope**
-- `redspine acquire-worker` (Blood package/binary, separate process): JSON-line/local RPC with per-spawn token, no DB access, quarantine-only workspace; IRC TLS via OpenSSL FFI, honest CTCP VERSION, NAMES tracking, PING/PONG, search send/receive, result DCC receive/parse, download request, DCC policy (nick/IP/port/size/deadline), safe single-file archive extraction (`pkg/zip` + `std.compress`), hashing, cleanup on cancel.
+- Original plan: `redspine acquire-worker` (separate process, JSON-line/local RPC, per-spawn token, no DB access, quarantine-only workspace). **As built:** `acquire.irc` durable job inside `redspine_server` (`packages/server/src/acquire.blood` + protocol/extract modules), IRC TLS via `packages/egress`, honest CTCP VERSION, NAMES tracking, PING/PONG, search send/receive, DCC result receive/parse, two-step result selection, download request, DCC policy (nick/IP/port/size/deadline), safe single-file extraction, hashing, cleanup on cancel; separate process isolation remains future hardening.
 - Server orchestration: config (write-only secrets), enable/disable, search/request tables + TTL, jobs with waiting-remote sub-state, queue/spacing limits, helper supervision/restart, quarantine hand-off to staged import (unverified-external marker, manual review default).
 - Web admin: acquisition config/status/queue + legal/etiquette notice. Android Acquire screen: search, results, request, queue/status, staged import link, disabled/error states.
 - Tests: mock IRC + mock DCC servers covering happy path, malformed results, timeouts, private/wrong IP, disallowed port/nick, oversized files, archive traversal/bomb, multi-file archive kept, cancel, helper crash/restart, upstream refusal; no live-channel test in CI; optional manual live smoke behind a flag.
@@ -206,13 +222,15 @@ Mock IRC + DCC servers; Blood IRC parser/search/results/DCC logic; OpenSSL FFI f
 
 **Goal:** everything v1 needs to be trustworthy, comfortable and supportable.
 
+**Status 2026-12-27: partial / ongoing.** Delivered: shared-client parity and polish (designs 09–12), dark phone UI phases A–D, Obsidian & Crimson phases 1–4, design 12 polish with design 13 screen catalog, CI/preview/release workflows (`update.json` on edge/tags), Docker/release bundles/preview smoke, full offline gate PASS=22 FAIL=0, APK 0.2.100/1100 build + emulator sanity. Still open: full v1 acceptance matrix on hardware devices, written TalkBack script/sign-off, final security review incl. IRC TLS verification/defaults, Phase 5 multi-format readers, PDF polish, scanner, older emulator UX script refresh, and the budgets/acceptance items below.
+
 **Scope**
 - **Android polish:** Blood UI design pass (themes/empty/error/loading, tablet, onboarding), accessibility fixes + written TalkBack script, 30-minute reading soak, storage management, release signing instructions, APK size/perf report; native bridge hardenings.
 - **Web admin polish:** remaining screens, keyboard/a11y pass, wasm size optimisation, unsupported-browser fallback, CSP/security headers behind documented proxy.
 - **Security review:** auth/pairing/tokens, web cookie+CSRF/CSP, native KDF/TLS/FFI boundaries, upload/archive/XHTML/PDF/DCC boundaries, secret handling, rate limits, dependency/gap-register audit, HTTPS/self-signed setup docs, no secrets in logs/backups.
 - **Ops docs:** README quick start (Blood toolchain install), systemd/Docker deployment, reverse-proxy TLS example, backup/restore runbook, upgrade notes (Blood version bumps, schema migrations), privacy/no-telemetry statement, provider setup, IRC legal/etiquette notice, troubleshooting/health checks, gap register status.
 - **Verification:** every acceptance scenario on real device(s) + clean server + supported browser; all doc 01 §6.2 budgets on D1 (spot-check D2); `docs/measurements/M6-v1.md`; migration tests from M2/M3 schema and Android DB upgrade; Blood version upgrade dry-run.
-- **Release artifacts:** tagged Blood source workspace + `package.lock` + pinned compiler version, Linux server binary, Android APK, embedded web bundle (build id reported), OpenAPI snapshot, checksums, `docs/versions.md`, `docs/gap-register.md` final for v1.
+- **Release artifacts:** tagged Blood source workspace + `package.lock` + pinned compiler version (`.blood-version`/`workspace.blood`), Linux server binary, Android APK, Web wasm bundle, `update.json`/checksums, `docs/gap-register.md` final for v1 (no `docs/versions.md`; toolchain version lives in the pin files).
 
 **Exit criteria**
 - All eleven v1 acceptance scenarios in doc 01 §7 pass, or any unavoidable external blocker (e.g. IRC upstream refusal) is recorded with the affected scenario marked blocked, not passed.
@@ -225,7 +243,7 @@ Mock IRC + DCC servers; Blood IRC parser/search/results/DCC logic; OpenSSL FFI f
 ## 9. Cross-cutting tracks
 
 ### 9.1 Blood toolchain tracking
-- Pin the compiler version; upgrade only in dedicated commits with `blood check`/`test`/`lint`, server/web/Android builds, golden vectors, benchmarks, and `UPGRADE.md` review. Since 0.x has no backward compatibility, budget upgrade work each release.
+- Pin the compiler version (currently **v0.0.25** in `.blood-version`/`workspace.blood`, upgraded 2026-12-27/M41; earlier upgrades M25/M35 recorded in measurements/research); upgrade only in dedicated commits with `blood check`/tests, server/web/Android builds, fixtures and measurements review. Since 0.x has no backward compatibility, budget upgrade work each release.
 - Report compiler/stdlib/UI bugs upstream through GitHub issues; keep Redspine workarounds in `gap-register` with removal triggers rather than forking Blood. Keep an eye on `std.crypto`/TLS audits, ownership-checker soundness, bsqlite FTS5/SQL coverage, `pkg/ui` Android/web maturity.
 - Releases are checksum-verified archives; for reproducible release builds, self-build the pinned compiler from tagged source if needed.
 
@@ -234,7 +252,7 @@ Mock IRC + DCC servers; Blood IRC parser/search/results/DCC logic; OpenSSL FFI f
 - Donor code from Rust (html5ever-style parsing, Rune/Parley text layout ideas, npm-free utilities) is ported with attribution and differential fixtures; donor code never ships as a runtime dependency in the Blood baseline.
 
 ### 9.3 Verification assets from day one
-- `contracts/` fixtures: API request/response, reading golden vectors, sync op schedules, metadata provider fixtures, ingest corpus, Calibre fixture, mock IRC/DCC.
+- Fixtures/golden vectors live in package fixtures (`packages/*/fixtures`, `spikes/*`, `packages/server/mock_irc_tls.py`, server/client test suites and live-test scripts); there is no root `contracts/` directory. Coverage includes API request/response, reading/sync schedules, metadata provider fixtures, ingest corpus, Calibre fixture and mock IRC/DCC.
 - `docs/measurements/`: one file per milestone/spike with dataset, tool, date, numbers and pass/fail; docs cite measured values.
 - Fault-injection harness: deterministic clock/tasks layers, worker/helper kill, crash between commit and flush, missing/corrupt blobs, provider 429/500/timeouts, upload interruption, outbox crash matrix, bsqlite crash/ACID harness.
 

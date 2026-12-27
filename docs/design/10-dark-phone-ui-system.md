@@ -1,6 +1,6 @@
 # 10 — Dark and phone UI system
 
-**Status:** Phases A–D implemented and verified (2026-12-27); **dark only, phone first**  
+**Status:** Historical system specification — Phases A–D implemented and verified (2026-12-27); visual/token/component details are superseded by [design 11](11-visual-revamp-obsidian-crimson.md), [design 12](12-professional-polish-plan.md) and [design 13](13-screen-catalog.md)  
 **Decision owner:** Redspine maintainer (2026-12-26)  
 **Related:** [design 09 — shared Web/Android client parity](09-shared-client-parity.md), [research 14 — Blood UI patterns on GitHub](../research/14-blood-ui-patterns-2026-12-26.md), [research 12 — Blood UI design survey](../research/12-blood-ui-design-survey-2026-12-25.md)
 
@@ -43,11 +43,12 @@ covers the dark experience now and designs every screen from a **390 × 844 pt p
 **Explicitly out of scope for this doc**
 
 - **Themes:** light/paper modes, OS colour-scheme following, and user-selectable palettes. The
-  shared UI stays dark; the native Android reader's existing Dark/Sepia/Light reading themes are
-  untouched. A shared light/paper theme is deferred to a later design (research 14 §3.1).
+  shared UI stays dark; the native Android reader keeps its five reading themes (Dark / Sepia / Paper / OLED / Warm). A shared light/paper theme is deferred (research 14 §3.1).
 - **Keyboard UX:** command palette, shortcut sheets, global shortcuts, keyboard selection/grid
-  navigation, and help overlays. Focus-visible ring styling remains part of accessibility
-  regardless of input device.
+  navigation, and help overlays. *Later update:* the `Cmd/Ctrl+K` command palette (query/real work
+  matches/go-to actions/desktop Grid-Table switch) shipped in the design 11 follow-up; shortcut
+  sheets, extra global shortcuts and keyboard grid navigation remain out of scope. Focus-visible
+  ring styling remains part of accessibility regardless of input device.
 - New reader features, upload/download native bridges and reader handoff beyond their entry-point
   placement (owned by design 09 Phases 3–4).
 
@@ -70,7 +71,9 @@ covers the dark experience now and designs every screen from a **390 × 844 pt p
 
 ---
 
-## 2. Tokens (dark)
+## 2. Tokens (historical dark palette; current theme is Obsidian & Crimson)
+
+> **Supersession note:** the palette below is the original Phase A dark token set. The current palette and semantic helpers live in `packages/client/src/theme.blood` and are documented in [design 11 §4](11-visual-revamp-obsidian-crimson.md) and [design 13 §8](13-screen-catalog.md); theme.blood + contrast tests are the source of truth. Keep this table as design history only.
 
 Tokens live in one shared Blood module (`packages/client/src/theme.blood`) and are mirrored as
 CSS custom properties in `packages/web/web/admin.css` for host chrome. Screens consume semantic
@@ -222,7 +225,7 @@ Rules:
 ### 4.1 Buttons and action rows
 
 - **Primary:** one per view (Add a book, Save, Approve, Confirm delete). Fill `accent`, text `ink`,
-  radius 8, 44pt phone / 36pt desktop. Disabled 40%.
+  radius 10 (`RADIUS_CONTROL`), 44pt phone / 36pt desktop. Disabled 40%.
 - **Secondary:** `bg.raised`, `line` border, text `ink.soft`; 44pt phone.
 - **Ghost/text:** transparent, `ink.muted` → `ink` hover; used for Back, Cancel, row links; still
   44pt hit box on phone.
@@ -235,7 +238,7 @@ Rules:
 
 ### 4.2 Fields and forms
 
-- Field: `bg.canvas`, 1pt `line` border (hover `line.strong`, focus `focus` ring), radius 8,
+- Field: `bg.canvas`, 1pt `line` border (hover `line.strong`, focus `focus` ring), radius 10,
   pad `12 × 12`, 44pt tall on phone / 38pt desktop, text `ink`, placeholder `ink.faint`.
 - Labels above fields, 12.5pt medium, gap 6; optional hint beneath label or field in
   `ink.faint`; never placeholder-only labels.
@@ -247,7 +250,7 @@ Rules:
 
 ### 4.3 Chips, toggles and segmented controls
 
-- **Filter/chip:** idle `bg.raised`, `line`, radius 8, label `ink.soft`; selected
+- **Filter/chip:** idle `bg.raised`, `line`, radius 10, label `ink.soft`; selected
   `bg.wash-strong` + 1pt `line.accent` + 13pt semibold + leading check glyph. Selected state is
   marked in accessibility flags (`aria-pressed`/selected), not colour alone.
 - **Toggle-style buttons** ("Files only", grid/list, auto-approve): render with the toolkit's
@@ -260,8 +263,8 @@ Rules:
 
 ### 4.4 Cards, book cards and list rows
 
-- **Panel/card:** `bg.card`, radius 10, 1pt `line`, pad 14 phone / 18 desktop, gap 12.
-- **Book card (grid):** cover 140×210 desktop / ~150×225 on phone 2-col; cover radius 4 with
+- **Panel/card:** `bg.card`, radius 14, 1pt `line`, pad 14 phone / 18 desktop, gap 12.
+- **Book card (grid):** cover sized by available width; cover radius 8 with
   subtle shadow; title 14pt semibold (2 lines max), author 11.5pt `ink.muted`, format/status row
   with status word + icon when space allows. Card padding 6; hover only decorative.
   **Quick actions on phone:** visible overflow button (⋮, 44pt hit) at card top-right or long-press
@@ -304,7 +307,7 @@ Rules:
   count when more wait. Field-level validation errors stay inline at the field, never in the rail.
 - **Placement:** desktop: bottom-left of the content area (not over the sidebar or right edge);
   phone: bottom above local nav/action bar with safe-area padding, max-width
-  `calc(100% - 32pt)`. Floating `bg.raised`, 1pt `line.strong` or status hairline, radius 12,
+  `calc(100% - 32pt)`. Floating `bg.raised`, 1pt `line.strong` or status hairline, radius 16,
   shadow; never shifts layout.
 - **Content:** one sentence + optional single action button (Undo/Retry) + optional dismiss ×;
   severity glyph in `danger`/`warn`/`success` or `ink.muted`. Countdown bar 2pt along the
@@ -329,9 +332,9 @@ Rules:
 One shared overlay building block with two presentations:
 
 - **Desktop modal:** centered card 420–480pt wide, `bg.raised` (or `bg.card` with `line.strong`),
-  radius 14, pad 20, `scrim` backdrop, shadow. Title 17pt semibold, body 13.5pt `ink.soft`,
+  radius 16, pad 20, `scrim` backdrop, shadow. Title 17pt semibold, body 13.5pt `ink.soft`,
   actions right-aligned (Cancel secondary, confirm danger/primary).
-- **Phone bottom sheet:** full-width panel anchored bottom, top radius 16, `bg.raised`, grabber
+- **Phone bottom sheet:** full-width panel anchored bottom, top radius 20, `bg.raised`, grabber
   bar 36×4pt `line.strong`, header with title + close (44pt hit), scrollable body with
   `max_h: 85% viewport`, sticky footer actions, bottom padding safe-area + 16pt. Slides with
   `ui.motion.GLIDE`; scrim fades. Drag-to-dismiss is optional; tap-scrim and Back close.
@@ -411,38 +414,32 @@ Phone design target: **390 × 844 pt**, test also 360 × 740, 344 × 882 and 712
 
 ### 5.2 Phone shell
 
-- **Top app bar (48–56pt + top safe inset):** brand mark/logo + current screen title or page
-  context; sync/connection status pill on the right (`danger`/`warn`/`success` dot + word);
-  overflow `⋮` or screen-specific action only where needed. On pushed screens (work detail,
-  import review) show Back (44pt) + title + overflow; no giant greeting hiding content.
+- **Top app bar (48–56pt + top safe inset):** current phone top bar is brand logo + `Redspine`, Refresh icon button and primary `+` Add button (44pt hits) on all screens except Book Detail; Library carries its own scroll header with title/count/Grid-List. There is no persistent sync/connection status pill in the current UI (errors appear inline on the affected panel). Book Detail uses its own Back (44pt) + short title + ⋯ More top bar.
 - **Bottom navigation (56pt + bottom safe inset):** four tabs:
   **Home, Library, Explore, More**. Each tab: 20pt icon above 11pt label, 44pt
   minimum hit, active = icon + label `ink` + `bg.wash` pill/band + crimson marker;
   inactive = `ink.muted`. **More** opens a bottom sheet listing Request a book (when enabled),
   Imports, Activity, Devices, Options, Account/Sign out; it is not a new screen. All routes
   remain reachable.
-- **No bottom nav on pushed detail screens** (work detail, import review, edit/metadata forms):
-  replace with Back top bar and a sticky bottom action bar (primary action + secondary/overflow,
-  padding-bottom safe inset + 8pt). This gives content the full height.
+- **Bottom nav visibility:** Book Detail hides bottom nav and uses a back top bar plus a contextual sticky bottom action bar on Android app shell (Read/Continue), when requesting a missing ebook, or while editing (Cancel/Save); it is hidden on Web when no action applies. Imports/Activity/Devices/Options remain shared screens with bottom nav; their review/edit forms are inline panels.
 - **Content:** single column, 16pt side gutters, 12–16pt vertical gaps, scrollable content
   between app bar and nav/action bar. Never place an inline expanded form above a grid on phone
   without scrolling into view; open filters/add flows as sheets or pushed screens.
-- **Status/connection:** a missing connection is shown as a persistent status pill in the app bar
-  (e.g., "Offline" / "Reconnecting"), not a temporary toast.
+- **Status/connection:** current shared UI surfaces request/sync failures inline in the panel that owns them (plus operation notices), rather than a persistent app-bar connectivity pill; a global connectivity pill remains a future enhancement.
 
 ### 5.3 Screen-by-screen phone structure
 
 | Screen | Phone structure |
 |---|---|
 | **Setup / Login / Boot** | Single column card, brand at top, max width 430, 44pt fields/button; no hero side panel below 920 already; keep helper text and error inline; safe-area padding |
-| **Home / Dashboard** | Greeting + trust line; 2×2 stat cards with tabular numbers; quick actions 2-col grid (Add a book primary, Upload a file, Pair a reader, View activity); Continue reading card (cover left, title/progress/Resume action; hidden/empty state with Browse library); Recently added 2-col grid with "View all books" row action; optional reading activity bars |
-| **Library / Catalog** | Toolbar: search field + search action (full width), row of compact chips/wrapping: Filters (with active count), Files only, Sort, Grid/List; active filter chips row with removable ×. Manage-mode: Add book row primary above; Add panel opens as pushed screen or sheet (not expanded inline); Filters opens bottom sheet. Grid 2 columns (3 on wider phone/landscape, 1 at <300pt); list rows 72pt |
+| **Home / Dashboard** | Greeting (app shell falls back to `Your library`) + library name; Continue reading block first (real cards or calm empty state + Browse library); quick format chips (All books / Physical / E-books); phone summary strip Books/Reading/Finished/Shelves; Recently added grid + View all books; reading activity when present. On `vw >= 680` two-column layout adds Collection Overview + Shelves & Libraries rail; desktop Web adds Server & Curation actions. No Up Next/streak |
+| **Library / Catalog** | Phone scroll stream: compact Library title + count + Grid/List; search field + Search button; Filters (active count) / Sort / Physical / Request row; All/Books/Novels/Manga/Webtoons strip; active chips; additions open inline Add panel; Filters opens bottom sheet (Files only lives there). Grid 2 columns on phone; fold grid splits with 240pt inspector; desktop Web adds List/Table, selection and optional >=1360 inspector |
 | **Work detail** | Pushed screen: Back top bar + ⋯ More menu (Request ebook when enabled, Edit book, Refresh, Delete). Hero (cover, title, subtitle, authors, chips) then **tabs**: About / Reading / Copies / Metadata. About shows Physical/Digital status cards, Manage copies/Reading details and synopsis/shelves. Sticky bottom action bar appears on Android Read/Continue, when requesting a missing ebook, or while editing (Cancel/Save); it is hidden on Web when no action applies |
-| **Imports** | List of staged imports (title, format, state badge, timestamp) → tap opens pushed Import review screen (Back, metadata fields stacked, edit/approve/reject actions, auto-approve toggle). Upload file panel/button prominent from empty state or header; upload progress/cancel stays visible |
+| **Imports** | Upload panel (Upload file, auto-approve toggle, progress/Cancel on Android), staged imports list, and inline Import review below (metadata edit, approve new/existing, reject). Request panel/sheet handles acquisition; review is not a separate pushed screen |
 | **Activity (Jobs)** | Single column cards: kind, state badge, progress/attempts, error expandable, Cancel/Retry actions 44pt; empty state with guidance; refresh shows quiet inline status |
-| **Devices** | Pair a reader panel first: URL, code card (mono), Create pairing code primary, hint; paired devices cards with platform/last seen/status + Revoke (confirm sheet); reading sync log summary + Compact sync (confirm if compact destructive/disruptive); Devices is also reached from More |
-| **Options** | Sections as cards: Server version, Book requests (IRC), Metadata providers, Account/Sign out; fields stack; Save per section or sticky footer; no two-column phone fields |
-| **Add book / Metadata lookup** | Pushed/sheet flow with fields stacked, 44pt; lookup results list cards with select; Save/Cancel sticky footer; loading/empty state includes retry/guidance |
+| **Devices** | Pair a reader panel first: Create pairing code, code card (mono), server URL, hint/expiry; reading sync log summary + Compact sync log; paired device cards with platform/last seen/status + Revoke (confirm sheet). Compact sync executes directly; Devices is also reached from More |
+| **Options** | Sections as cards: Android app options panel (app shell: reader appearance, update check/open download, Unpair) above server panels; Server version; Book requests (IRC) with Edit settings; Metadata providers; Account/Sign out on phone. Fields stack on narrow widths |
+| **Add book / Metadata lookup** | Inline Library Add panel (`Add a book` / phone `+`): metadata lookup (title, author, ISBN) → result cards with `Use result`, manual fields, add/save button; fields stack on narrow widths; loading/empty guidance |
 
 ### 5.4 Fixing sidebar and filters
 
@@ -461,9 +458,7 @@ Phone design target: **390 × 844 pt**, test also 360 × 740, 344 × 882 and 712
 
 ### 5.5 Dashboard readouts and chart
 
-- **Stat row:** 2×2 cards on phone (4 across desktop) with label (overline), tabular value,
-  caption that says what it counts ("in your library", "in progress", "completed", "up next").
-  Use existing overview data; do not invent metrics.
+- **Stat row:** phone summary strip shows real Books / Reading / Finished / Shelves; two-column Home uses the Collection Overview 2×2 tiles using the same real counts; desktop adds real Server & Curation actions. Use existing overview/works/facets data; do not invent metrics or `up next`.
 - **Readout strip (second row or inside hero):** available facts only: formats split
   (EPUB/PDF/Print), shelves count, annotations count, storage/assets count if present, last sync
   age. Use tabular numerals and explicit labels; source/trust line in 11.5pt `ink.faint`
@@ -572,8 +567,7 @@ Order keeps each step reviewable and shippable.
 2. Refactor style helpers in `ui.blood` to use tokens (replace hardcoded colours in helpers
    first; then screen-level palette literals incrementally). Delete `#84767a` hint colour;
    standardize `ink.faint`.
-3. Phone shell: 5-tab bottom nav (Home/Library/Imports/Activity/More) with More sheet; app bar
-   with status pill; pushed-screen Back/top bar; safe-area CSS (Web) and JNI WindowInsets
+3. Phone shell (historical phase note, current design 13): **4-tab** bottom nav (Home/Library/Explore/More) with More sheet holding Imports/Activity/Devices/Options/Account (revised from the initial 5-tab plan); app bar; pushed-screen Back/top bar; safe-area CSS (Web) and live JNI WindowInsets
    (Android); remove hardcoded 36–38pt top padding; 44pt hit boxes for controls/chips/fields.
 4. Add contrast model test; add phone viewport smoke screenshots (390×844) before/after.
 
@@ -602,7 +596,7 @@ Play/emulator check of TalkBack announcements if available.
 
 ### Phase C — Work detail tabs, catalog/filters sheet, motion and dashboard
 
-1. Work detail: tabs Overview / Reading / Copies / Metadata & cover; phone Back top bar; sticky
+1. Work detail: tabs About / Reading / Copies / Metadata; phone Back top bar; sticky
    bottom action bar; Edit/Save/Cancel flow; More menu with Delete confirm sheet.
 2. Phone filter sheet + active filter chips + sidebar "+N more" expand; consolidate phone
    toolbar layout; catalog quick-action sheet on cards/rows.
@@ -633,23 +627,23 @@ suites updated and green.
 
 ## 9. Risks, constraints and open questions
 
-- **Toolkit support:** `pkg/ui` v0.0.23 exposes springs, transitions, overlays and canvas, but the
+- **Toolkit support:** `pkg/ui` (current pin Blood v0.0.25; v0.0.23 when this plan was written) exposes springs, transitions, overlays and canvas, but the
   Web renderer currently paints only quads and text; Android Vulkan paints strokes/tris/icons.
   Verify every new overlay/motion/icon path on both hosts early in Phase B; if the Web painter
   slips, use shared image icons first.
 - **Undo is capability-limited:** only offer Undo where an inverse request exists and succeeds;
   otherwise use a consequence-confirming sheet. Test server errors during Undo (notice should
   report failure and keep state truthful).
-- **Bottom nav change:** replacing 6 inline nav items with 5 tabs + More sheet changes navigation
-  tests and habits; keep all routes and update UX scripts in the same change; confirm "More" is
-  discoverable and list Imports/Devices/Options/Account in it.
+- **Bottom nav change:** replacing inline nav items with four tabs (Home/Library/Explore/More)
+  plus the More sheet changes navigation tests and habits; keep all routes reachable and update
+  UX scripts in the same change (the current `ux_runtime_test.py` still has old tab coordinates and
+  needs refresh); confirm "More" lists Request a book when enabled, Imports, Activity, Devices,
+  Options and Account/Sign out.
 - **Edge-to-edge Android:** WindowInsets acquisition must work on API 28–35 and with gesture and
   button navigation; reuse native host's JNI bridge and add an emulator test before removing the
   fixed top pad.
 - **Shared dark-only vs native reader themes:** shared management screens stay dark while native
-  reader keeps Dark/Sepia/Light; the transition between Work detail (dark) and Reader (user
-  theme) should be clean, not flashing an opposite theme. A shared light/paper theme is a future
-  design, not this one.
+  reader keeps Dark/Sepia/Paper/OLED/Warm themes and Serif/Sans/Mono typeface; the transition between Work detail (dark) and Reader (selected theme) should be clean, not flashing an opposite theme. A shared light/paper theme is a future design, not this one.
 - **Density vs touch:** enlarging controls to 44pt will make some desktop/phone panels taller;
   keep visual chrome compact inside 44pt hit boxes and verify no phone screen requires excessive
   scrolling. Avoid shrinking text below the type scale to compensate.
@@ -661,7 +655,7 @@ suites updated and green.
 ## 10. Non-goals checklist for reviewers
 
 - [ ] No light/paper theme, no theme picker in shared UI.
-- [ ] No command palette, shortcut sheet, global keyboard shortcuts or keyboard grid navigation.
+- [ ] No shortcut sheet, extra global keyboard shortcuts or keyboard grid navigation. *(The `Cmd/Ctrl+K` command palette shipped later in the design 11 follow-up and is documented in design 13.)*
 - [ ] No glass/blur/glow over content; no gradients on chrome; no second accent colour.
 - [ ] No hover-only actions; every phone target >=44pt with safe-area/inset handling.
 - [ ] No raw colour literals in new screen code after Phase A; tokens + contrast test only.

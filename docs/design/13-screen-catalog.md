@@ -248,6 +248,7 @@ These are product decisions from the mockup review, not accidental omissions:
 7. **Typography/formatting identity remains** warm serif for brand/titles/editorial and sans for controls/body/metadata; no wholesale all-sans rewrite.
 8. **Offline/native boundary**: shared management screens require a live authenticated session; native Android pairing, reader and reading-progress outbox remain platform-native. Shared shell Android media actions go through the host bridge.
 9. **Legacy/mockup extras not built**: notification bell/avatar menu, full series/chapter detail screens, drag-and-drop anywhere on Web, and a review/ratings UI.
+10. **Original product items not yet built in this slice:** camera/ISBN barcode scanner + offline scan queue, a full local bsqlite catalog mirror/offline management browsing, watched server inbox/share-intent intake, Duplicate Center/work merge, normalized genre-tree/tag admin, a dedicated Stats/sessions screen, PDF rotation/pinch zoom and PDF highlights/notes, and multi-format CBZ/CBR/Manga/Webtoon readers. See designs 01/05/06/08 and [DEVELOPMENT](../DEVELOPMENT.md) for their planned status.
 
 ---
 

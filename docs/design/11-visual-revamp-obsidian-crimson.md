@@ -83,6 +83,8 @@ Tokens live in `packages/client/src/theme.blood` and are mirrored verbatim (no s
 
 ### 4.1 Color tokens and measured contrast (WCAG 2.1)
 
+> **Exact current tokens:** see `packages/client/src/theme.blood` and its contrast tests. Current semantic ink ladder is `INK #F4EFEA`, `INK_SOFT #D8D2CE`, `INK_MUTED #B5B0AD`, `INK_FAINT #948E8C`; washes are solid `BG_WASH`/`BG_WASH_STRONG` tokens. The table below records the design-time palette/roles and measured contrast; where names/values differ, `theme.blood` wins.
+
 | Token | Value | Role | Measured contrast |
 |---|---|---|---|
 | `bg.void` | `#09090B` | Recessed search wells, input interiors, deep troughs | — |
@@ -133,7 +135,7 @@ Tokens live in `packages/client/src/theme.blood` and are mirrored verbatim (no s
   - *Reader Prose (EPUB & Light Novel default):* Serif reading face (§9.5), selectable `Serif / Sans / Mono`.
 - **Spacing & radii (4pt grid, concentric):**
   - Spacing: `4, 8, 12, 16, 20, 24, 32`.
-  - Radii: `16` mobile bottom-sheet top corners, `12` modals/toasts/floating HUD, `10` grouped panels/cards, `8` controls/inputs/pills, `6` book & series covers, `4` inner nested elements (`inner = outer - inset`).
+  - Radii (current tokens): `RADIUS_CONTROL=10` (controls/inputs/chips), `RADIUS_CARD=14` (cards/panels), `RADIUS_INNER=8` (nested rows/inner boxes), `RADIUS_FLOATING=16` (modals/toasts/floating), `RADIUS_SHEET=20` (phone bottom sheets), `RADIUS_COVER=8` (covers), `RADIUS_BADGE=999` (pills/dots).
 - **Touch targets:** Minimum `44 × 44 pt` hit box for every interactive touch element on phone/foldable, while keeping visual icons crisp (`18–22pt`) and visual pills compact (`32–36pt` desktop, `36–40pt` visual inside `44pt` hit row on phone).
 - **Icons & brand mark:** Keep `packages/client/src/icons.blood` (`24×24` grid, `1.8pt` round stroke) and add missing glyphs: `explore`/`compass`, `series`/`layers`, `manga`/`grid-panels`, `webtoon`/`scroll-vertical`, `light-novel`, `filter`, `sort`, `grid`, `list`, `sliders`/`aa`, `table`, `check-square`, `command`, `logo-redspine` (vector fallback mark matching `assets/redspine-logo.svg` for instant rendering on both hosts while Android also binds bitmap/slot 30).
 - **Motion:** Interruptible `120–240ms` utility transitions (`ui.motion.LEAD`/`TRAIL` for active spine bar and tab underline springs, `180ms` fade for floating reader HUD and cover loads, `GLIDE` for sheets). Honor `prefers-reduced-motion` (Web) and `reduce_motion` (Android) by collapsing travel/scale to instant cuts. Zero looping glows or pulses.
@@ -225,7 +227,7 @@ DESKTOP WEB (≥980dp) — 240pt Left Sidebar (full management workbench)
 ```
 
 - **Phone bottom bar tabs (4 tabs, max 1-word labels):**
-  1. **`Home`** — Continue Reading (across Books/LN/Manga/Webtoons), Up Next in Series (next unread chapter/volume), Recently Added.
+  1. **`Home`** — Continue Reading (across Books/LN/Manga/Webtoons), Recently Added; Up Next in Series is deferred (design 13 §6).
   2. **`Library`** — Search + Media Type strip + quick filter pills + Cover Grid/List.
   3. **`Explore`** — Shelves, Series index (essential for Manga/Webtoons/LN), Authors, Genres, and (if enabled) Requests—elevating discovery to 1 tap instead of hiding it inside a filter sheet.
   4. **`More`** — Secondary management hub (clean bottom sheet or pushed list): `Imports` (amber pending badge), `Activity` (running/failed dot), `Devices & Sync`, `Options & Reader Settings`, `Account`, plus quick `+ Add book / Upload file`.
@@ -293,9 +295,9 @@ Building on Redspine's live `ViewportChanged` and `reader_layout_viewport` pipel
 |---|---|---|
 | **Primary job** | Read and explore effortlessly; quick triage on the go | Curate, catalog, enrich, troubleshoot and manage the library of record |
 | **Navigation** | 4-tab bottom bar (`Home · Library · Explore · More`) or 72pt foldable rail; `Imports`/`Activity`/`Devices`/`Options` inside `More` | Full `240pt` sidebar: `BROWSE`, `MEDIA`, `LIBRARIES`, always-visible `MANAGE`, `⌘K` search trigger, `Currently Reading` mini-bar |
-| **Home** | **Reading Hub:** Continue Reading hero above the fold, Up Next in Series, Recently Added covers, compact single-line count strip | **Hub + Server Health:** Continue Reading + Recently Added **plus** a compact **Server & Curation Strip** (pending imports link, running/failed jobs, format/storage breakdown, last reader sync age) |
+| **Home** | **Reading Hub:** Continue Reading hero above the fold, Recently Added covers, compact real count strip (Up Next deferred; current layout per design 13 §3.2) | **Hub + Server Health:** Continue Reading + Recently Added **plus** a compact **Server & Curation Strip** (pending imports link, running/failed jobs, format/storage breakdown, last reader sync age) |
 | **Library** | Cover Grid (default) + List; Media Type strip; quick filter pills; `⋯` / long-press quick sheet; `+` upload/add | Grid + List + **Dense Management Table** (sortable columns: Title, Series, Media, Format, Status, Rating, Copies, Added); **Multi-select Bulk Actions bar** (Shelf, Library, Re-enrich, Mark read, Delete); collapsible **Right Inspector Pane** (`≥1360pt`); `⌘K` & `j/k/Enter/Esc` roving cursor |
-| **Book / Series Detail** | Atmospheric hero, primary `Read / Continue` CTA, 4-icon strip (`Shelf`, `Download`, `Share`, `Edit`), `About · Reading · Copies · Metadata` (or `Chapters · About · Copies · Metadata`); 2-pane when unfolded | Same calm hero **plus** inline **Side-by-Side Metadata Claims & Lock Diff** (provider comparison with 1-click Accept & Lock), **Editions/Copies/Lending/Asset Inspector** (SHA-256, byte size, `coord_space`/`coord_version`, replace cover, download), and quick edit forms without nested sheets |
+| **Book / Series Detail** | Current built Book Detail: shared hero, `Read/Continue` handoff, About/Reading/Copies/Metadata tabs, Physical/Digital cards, contextual bottom bar (design 13 §3.4); 4-icon strip/Series Detail with Chapters tab remain target/future | Same calm hero **plus** inline **Side-by-Side Metadata Claims & Lock Diff** (provider comparison with 1-click Accept & Lock), **Editions/Copies/Lending/Asset Inspector** (SHA-256, byte size, `coord_space`/`coord_version`, replace cover, download), and quick edit forms without nested sheets |
 | **Imports & Acquisition** | Clean staged list inside `More → Imports`; tap to inspect/approve/reject; SAF upload picker with progress/Cancel | **Drag-and-drop anywhere on window**; split **List + Review Workbench** with inline metadata edit, duplicate warning comparison, `Approve` / `Reject` actions, auto-approve toggle, and IRC acquisition request panel |
 | **Devices, Sync & Options** | Compact reader appearance defaults, app update check (`update.json`), paired device status & unpair | Full device management table, pairing code/URL card, sync log position/archive & compaction controls, IRC & metadata provider keys/toggles |
 | **Keyboard vs. Touch** | `44pt` touch targets, long-press/swipe-friendly sheets, Back stack handling, haptics on toggles | `:focus-visible` `2pt` ring, `⌘/Ctrl+K` palette, `/` search, `?` shortcut help, `j/k` selection, `Enter` open, `Esc` close |
@@ -306,16 +308,17 @@ Building on Redspine's live `ViewportChanged` and `reader_layout_viewport` pipel
 
 ## 9. Screen-by-screen visual and component specifications
 
+> **Target-spec note (2026-12-27):** §6–§9 preserve the original revamp target and visual rationale; where they conflict with the built UI, [design 13 §3](13-screen-catalog.md#3-screen-catalog) is current (e.g. four-tab shell, Home/detail layouts, Explore order, no Series Detail or Up Next yet, radii/inspector thresholds above). Key inline deltas are noted below.
+
 ### 9.1 Home
 
-- **Greeting:** Always greet with the signed-in account display name (`Good evening, luis`)—never the device label (`Android Review`).
-- **Single-line measured summary strip** directly under the greeting (tabular numerals, clickable segments that filter Library):
-  `48 items · 3 reading · 12 finished · 14 notes`
+- **Greeting:** Current built UI greets with `Welcome back, <account name>`; on Android app shell it falls back to `Your library` when the account label is a device/generic reader name — never shows `Android Review`. (`Good evening, luis` was a mockup example, not current copy.)
+- **Summary strip:** Current phone (<680) shows a real four-part strip **Books · Reading · Finished · Shelves**; two-column layouts show Collection Overview + Shelves rail instead. The early target's `14 notes` metric is not shown because it was not a real overview count.
 - **Hero — Continue Reading (above the fold on phone, foldable and Web):**
   - Flat `bg.surface` card (no outer wireframe border) with a subtle dark-crimson left-edge tint fading into `#1A1A20`.
   - `2:3` cover, Serif title, author/series/chapter subtitle (`Ch. 42 · 43% · 128 pages left`), `4pt` `red.signal` progress bar, and one solid `red.primary` **`Resume Reading`** button (direct native reader launch on Android).
   - If multiple works/series are in progress, show secondary cards beside/scroll horizontally on wider screens.
-- **Up Next in Series (appears once Series/Manga/Webtoons/LN exist):** Horizontal cover row for the next unread volume/chapter of active series.
+- **Up Next in Series — deferred / not rendered:** horizontal cover row for the next unread volume/chapter remains future work until real chapter/series progress data exists (design 13 §6). Do not add placeholder Up Next rows.
 - **Recently Added:** Fluid cover row/grid with ghost `View all →` link.
 - **Web-only Server & Curation Strip:** Compact horizontal strip (`2 imports need review →`, `0 failed jobs`, `EPUB 41 · PDF 7 · CBZ 0`, `Last sync 4m ago`).
 - **Reading Progress Breakdown (replaces broken full-width red bar):** Labeled horizontal mini-rows (`max 5`), each showing `short title` · fixed-height `4pt` `red.signal` track bar · right-aligned tabular `%`. Hide the section cleanly when empty instead of stacking empty boxes.
@@ -324,11 +327,11 @@ Building on Redspine's live `ViewportChanged` and `reader_layout_viewport` pipel
 ### 9.2 Library and redesigned book / series cards
 
 - **Unified borderless toolbar:**
-  - Recessed `bg.void` search field (leading `search` icon, inline `×` clear, live/Enter submit—drop separate `Search` button).
+  - Recessed `bg.void` search field (leading search icon, clear action, Enter/submit) **plus the current explicit `Search` button** (the mockup's “drop Search button” was not adopted).
   - Trailing compact icon controls (`Filter` with crimson count dot, `Sort`, `Grid/List[/Table]`, crimson `+` Add/Upload button—**identical crimson style on phone and desktop**).
   - Directly underneath: single-row scrollable **Media Type strip** (`All · Books · Light Novels · Manga · Webtoons`), followed by quick filter pills (`Reading`, `Unread`, `Group by series`, plus removable active filter chips).
 - **Book Card (`ui_book_card`, built with `v.stack`):**
-  - `2:3` cover container (`radius: 6`, `clip_children: true`, soft shadow, subtle `1px line.strong` inner rim):
+  - `2:3` cover container (`RADIUS_COVER=8`, `clip_children: true`, soft shadow, subtle inner rim):
     - *Real cover:* clean aspect-ratio fit matted gracefully on `bg.rail` (no harsh white borders peeking around transparent PNGs).
     - *Procedural hardcover fallback:* cloth-bound texture tiers with `8pt` darker spine crease + highlight groove, subtle top/bottom foil hairlines, centered Serif title and muted author.
     - *On-cover overlays:*
@@ -343,7 +346,8 @@ Building on Redspine's live `ViewportChanged` and `reader_layout_viewport` pipel
 
 ### 9.3 Explore (new phone & foldable primary tab)
 
-- Gives discovery a dedicated 1-tap surface instead of hiding Shelves/Series/Authors/Genres inside a filter popup.
+- **Current built Explore (design 13 §3.5):** `Browse by format` 2×2 vector-art media tiles (Books/Light Novels/Manga/Webtoons), conditional recent Book requests queue with actions, Libraries & shelves rows with real counts, Series rows, Authors/Genres grids (max 8 each); always single-column stacked cards. Media-kind selection is not yet a server catalog partition.
+- Original target: gives discovery a dedicated 1-tap surface instead of hiding Shelves/Series/Authors/Genres inside a filter popup.
 - Flat grouped sections on `bg.base`:
   - **Series** — horizontal cover shelf / grid filterable by media kind (critical for Manga/Webtoons/Light Novels).
   - **Shelves & Libraries** — clean hairline-separated rows with stacked mini-covers and right-aligned tabular counts, plus `+ New shelf`.
@@ -352,6 +356,8 @@ Building on Redspine's live `ViewportChanged` and `reader_layout_viewport` pipel
 - On Desktop Web, these same destinations live directly under `BROWSE` (`Series`, `Shelves`) and `LIBRARIES` in the persistent sidebar.
 
 ### 9.4 Book Detail and Series Detail
+
+> **Current built detail (design 13 §3.4):** Phone has a pushed Back + short title + ⋯ More top bar and a contextual sticky bottom action bar on Android (Read/Continue), missing-ebook Request, or editing Cancel/Save; no 4-icon action row and no separate Series Detail page (Series tab/Chapters mode is future). About contains Physical/Digital status cards, Manage copies/Reading details, synopsis/facts and shelves; tabs are About/Reading/Copies/Metadata; fold layout uses a 248pt identity pane. The bullets below are the original target for unresolved/adjacent work.
 
 - **Single top bar:** `←` back icon (`44pt` hit), truncated title on scroll, `⋯` overflow menu (`Refresh`, `Edit metadata`, `Delete`). No second top bar; no duplicate bottom `More`.
 - **Atmospheric borderless hero:** Subtle dark-crimson (or darkened cover-derived) vertical gradient fading seamlessly into `bg.base`.
@@ -413,7 +419,7 @@ All reader modes share the same non-reflowing **`v.stack` floating HUD** archite
 
 1. **Phone & foldable navigation — Locked:** **4-tab bottom bar (`Home · Library · Explore · More`)** when phone is closed (`<640dp`); **small `72pt` left sidebar navigation rail** when unfolded (`640–979dp`); **`240pt` full sidebar** on desktop Web (`≥980dp`).
 2. **Web desktop workbench extras — Locked:** Include Dense Table view, collapsible Right Inspector pane, Multi-select Bulk Actions, and `⌘K` Command Palette in **Phase 3**.
-3. **Android EPUB serif font — Locked:** Bundle an open-source reading serif (**Literata** or **Source Serif 4** subset, ~150–300 KB) in **Phase 4** for consistent warm book typography across devices.
+3. **Android EPUB serif font — superseded implementation:** bundle an open-source reading serif (Literata/Source Serif 4) was never implemented; current Android reader uses the platform `Typeface.SERIF` with regular weight 400 (`text_android.c` slot 5), plus Serif/Sans/Mono typeface picker. Bundling a font remains optional future polish.
 4. **Library series grouping default — Locked:** **Auto-group by Series for Manga, Webtoons and Light Novels**, with a 1-tap toggle for Books.
 
 ---
@@ -423,15 +429,16 @@ All reader modes share the same non-reflowing **`v.stack` floating HUD** archite
 - **Completed:**
   - **Phase 1 — Bug fixes & rendering hygiene:** Fixed 8 cyclic CSS vars in `packages/web/web/admin.css`, removed horizontal glyph squishing in `packages/web/web/render.js`, fixed cover `<img>` occlusion on Web by placing metadata/actions below covers in `ui_book_card`, replaced `Android Review` greeting, added `ui_icon_button` helper for labeled icon-only controls (`aria-label`), fixed Android status-bar edge-to-edge/cutout config in `RedspineActivity.java`, and centered table `STATUS`/`RATING` + `⋯` controls.
   - **Phase 2 — Obsidian & Crimson tokens + adaptive shell:** Full Obsidian & Crimson palette + contrast checks in `packages/client/src/theme.blood` and `admin.css`, vector icons/logo in `icons.blood`, retired global `Manage`/`Done` toggle, 4-tab phone bottom bar (`<640dp`), `72pt` foldable left rail (`640–979dp`), and `240pt` desktop Web sidebar (`≥980dp`).
-  - **Phase 3 — Reading-first Home, Library, Explore, Detail & Web workbench:** Reading-first Home with single-line tabular summary strip and Web-only `SERVER & CURATION` strip, `Explore` tab, atmospheric Work Detail with single-word tabs and foldable `2`-pane split (`712×840`), desktop `Grid | List | Table` switcher, multi-select bulk actions (collection/delete), collapsible `340pt` Right Inspector (`≥1360pt`), and `⌘/Ctrl+K` command palette.
+  - **Phase 3 — Reading-first Home, Library, Explore, Detail & Web workbench:** Reading-first Home with single-line tabular summary strip and Web-only `SERVER & CURATION` strip, `Explore` tab, atmospheric Work Detail with single-word tabs and foldable `2`-pane split (`712×840`), desktop `Grid | List | Table` switcher, multi-select bulk actions (collection/delete), collapsible Right Inspector (`≥1360pt`; implemented at **320pt**), and `⌘/Ctrl+K` command palette.
   - **Phase 4 — Native Android reader sanctuary & foldable spreads:** Obsidian & Crimson palette + vector Redspine emblem on Pairing screen (`packages/android/core/app.blood`), regular Serif weight 400 (`text_android.c` slot 5), semantic `block_kind`/`is_bold`/`is_italic` propagation (`layout.blood` → `reader.blood` → styled headings/crimson-ruled blockquotes/code/lists), 5 reading themes (`0=Dark`, `1=Sepia`, `2=Paper`, `3=OLED`, `4=Warm`) + `Serif/Sans/Mono` typeface picker synced across `redspine_client` Options and `abi.blood`, zero-reflow `v.stack` floating HUD + interactive 11-segment crimson progress scrubber + mutually exclusive bottom sheets, dynamic viewport PDF fit + Night dimmer veil, and foldable `≥640dp` 2-column spread with `44pt` center hinge gutter + 2-page stepping and dual-page dwell evidence.
-- **Verified checks (Blood v0.0.25):**
+- **Latest re-verification after design 12 polish (2026-12-27, commit `6895768`):** root `blood check` **ok**; shared client **67/67**; server **23/23**; Android core **51/51**; Web wasm build **ok**; `web_phone_shots.py` **PHONE SHOTS OK** (344×882–1440×900); `web_real_smoke.py` **WEB REAL SMOKE OK**; full offline gate **PASS=22 FAIL=0**; APK build **ok** (`0.2.100`/versionCode 1100); emulator install/launch and Home → Library → More → Back sanity passed without crash/FATAL/JNI errors. Polish details in [design 12 §Implementation status](12-professional-polish-plan.md#implementation-status-2026-12-27) and [design 13](13-screen-catalog.md).
+- **Phase 1–4 verification at original revamp time (Blood v0.0.25; historical counts):**
   - `blood check` (root workspace) → **`ok: check`**
-  - `packages/client` `model_tests.blood --engine vm` → **`66/66 passed`**
-  - `packages/android/run-tests.sh` (native Android core) → **`49/49 passed`**
+  - `packages/client` `model_tests.blood --engine vm` → **`66/66 passed`** (now 67/67)
+  - `packages/android/run-tests.sh` (native Android core) → **`49/49 passed`** (now 51/51)
   - `blood test packages/server` → **`23/23 passed`**
   - `packages/web` `surface.wasm` build → **`ok: built`**
   - `python3 packages/web/scripts/web_phone_shots.py` → **`PHONE SHOTS OK`** (`344×882`, `360×740`, `390×844`, `712×840`, `1280×800`, `1440×900`)
   - `REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 python3 packages/web/scripts/web_real_smoke.py` → **`WEB REAL SMOKE OK`**
   - Visual inspections confirmed crisp labels, centered icon buttons, un-occluded cover cards (`phone-real-library.png`), atmospheric Work Detail (`phone-real-work-detail.png`), foldable 2-pane split (`phone-712x840-work.png`), `344×882` Home (`phone-344x882-home.png`), and desktop Table + Inspector (`phone-1440x900-library-table.png`).
-- **Environment limit:** Android APK build (`packages/android/build-apk.sh`) and emulator UX/reader suites were **not run** in this shell because `ANDROID_HOME`/JDK/ADB are not installed or on `PATH`.
+- **Environment note (historical):** at the original revamp-time check the Android APK build/emulator suites were not run in that shell; they were subsequently configured and run (see latest re-verification above and [DEVELOPMENT](../DEVELOPMENT.md)).

@@ -1,10 +1,12 @@
 # 06 — Cataloging, metadata and acquisition
 
-**Status:** working draft · 2026-12-22  
+**Status:** living cataloging/acquisition contract · updated 2026-12-27 (originally drafted 2026-12-22; current implementation status below and in [DEVELOPMENT](../DEVELOPMENT.md))  
 **Depends on:** [01-product](01-product.md), [02-domain-model](02-domain-model.md), [03-server-architecture](03-server-architecture.md), [07-api-contract](07-api-contract.md).  
 **Research input:** [01-library-managers](../research/01-library-managers.md), [03-acquisition-and-metadata](../research/03-acquisition-and-metadata.md).
 
 This document defines how books get into the library, how metadata is fetched and resolved, and how the optional OpenBooks-style IRC acquisition module works. The domain model is doc 02; wire shapes are doc 07.
+
+**As-built status (2026-12-27):** implemented in the Blood packages: resumable uploads + EPUB/PDF analysis/dedupe + staged imports (list/detail/edit/approve new/existing/reject), auto-approve toggle with conservative complete-EPUB auto-approve, cover pipeline (provider fetch, URL replace, local upload, remove, stored thumb/large variants), metadata lookup/re-enrich/claims/accept/lock with **Open Library, Google Books, Hardcover** adapters and optional **Amazon/Goodreads** scraper toggles, Calibre import script, backup/restore scripts, and IRC acquisition as a durable in-process `acquire.irc` job (native TLS egress, DCC result list → selection → DCC file → safe extraction → staged import for review; JOIN settle delay `REDSPINE_IRC_JOIN_DELAY_MS` default 8000 ms and CP1252/Latin-1 result decoding are implemented). Acquisition is configured through `/api/v1/options`, not a separate worker process. **Not implemented in the current slice:** camera ISBN scanning / offline scan queue / `/scans/resolve`, watched server inbox folder, web batch-ISBN entry, normalized genre-tree/tag admin and duplicate-merge center, OPDS/public-domain feeds, and the extra providers marked "later"/"optional" below. Library add currently uses shared Library Add (metadata lookup + manual fields) and Android SAF file upload; see [design 13](13-screen-catalog.md) for current UI.
 
 ---
 
@@ -15,15 +17,17 @@ This document defines how books get into the library, how metadata is fetched an
 3. **Stage before commit.** No incoming file — upload, inbox drop or IRC download — becomes a readable asset without analysis. Untrusted files go to quarantine, then a staged import; approval creates the digital copy/asset in one transaction.
 4. **Dedupe at the right level.** Bytes dedupe by SHA-256; bibliographic identity by identifier; fuzzy duplicates are candidates for review, never auto-merges. Re-scanned owned books offer "add another copy".
 5. **Providers are adapters with quotas and exit paths.** No core flow depends on one provider. Open Library is the free backbone; Google Books and Hardcover are optional configured providers; paid sources are opt-in.
-6. **Acquisition is optional and user-configured.** The IRC module runs in a separate helper process, off by default, with no hardcoded network, channel, bot or nick. Redspine hosts no content, does not impersonate OpenBooks, and does not remove DRM.
+6. **Acquisition is optional and user-configured.** The IRC module runs as a durable in-process server job, off by default, with editable default host/channel/bot/nick prefilled in Options and overridable via environment (originally planned as a separate helper process with no defaults; that isolation is not implemented). Redspine hosts no content, does not impersonate OpenBooks, and does not remove DRM.
 
 ---
 
 ## 2. Adding books
 
-### 2.1 Physical books — offline scan queue
+### 2.1 Physical books — offline scan queue (planned / not implemented)
 
-**Phone flow (normative for Android; API in doc 07 §5).** Scanner opens directly from Library **+** → *Scan ISBN*. CameraX + ZXing reads EAN-13; the same barcode is debounced for 2 seconds. For each decode the app normalizes the ISBN (strip hyphens/spaces; ISBN-10 checksum allows X; convert ISBN-10 to ISBN-13 for matching while keeping the original).
+> **As-built status:** no camera/barcode scanner, `/scans/resolve` endpoint, `pending_scan` queue, Review scans screen, or Web batch-ISBN flow exists. The current app adds books through shared Library Add (metadata lookup by title/author/ISBN + manual fields), adds physical copies via `POST /works/{id}/copies` / `PATCH /copies/{id}`, and supports condition/location/ownership/lending fields in Book Detail Copies. The scan flow below remains the target design for a later capture phase.
+
+**Phone flow (original target; API in doc 07 §5 — not implemented).** Scanner opens directly from Library **+** → *Scan ISBN*. CameraX + ZXing reads EAN-13; the same barcode is debounced for 2 seconds. For each decode the app normalizes the ISBN (strip hyphens/spaces; ISBN-10 checksum allows X; convert ISBN-10 to ISBN-13 for matching while keeping the original).
 
 1. **Local check first.** Look up the normalized ISBN in the local SQLite identifier index. If present, show "Already in your library: *title* — N copies" immediately, with *Add another copy* (creates a local pending scan with `confirm_add_copy` intent) or *Skip*. This works offline.
 2. **Online resolve.** If online and not locally known, send `POST /scans/resolve` immediately (single scan). If offline or the request fails, store a `pending_scan(scan_id, isbn, scanned_at, state=pending, result=NULL)` and show "Pending — will resolve when online".
@@ -47,13 +51,13 @@ This document defines how books get into the library, how metadata is fetched an
 
 ### 2.2 Ebooks — upload, share and inbox
 
-**Sources (v1):** Android share/open-with (`ACTION_SEND`/`ACTION_VIEW`), in-app file picker, WebView upload, watched `inbox/` folder, and approved IRC downloads. OPDS catalogs and public-domain feed browsing are listed as later additions (§7.3), not v1 requirements.
+**Sources (current):** Web upload, Android SAF in-app file picker/chunked upload, and IRC downloads staged into imports. Planned/deferred: Android share/open-with (`ACTION_SEND`/`ACTION_VIEW`) intake, watched `inbox/` folder, OPDS/public-domain feeds (§7.3).
 
 **Upload path:** client computes SHA-256 + size (optional but enables early duplicate detection), creates an upload session, sends contiguous chunks (`Content-Range`), completes it; server re-hashes while streaming and verifies. Unfinished uploads expire after 24 h. Unsupported/over-limit types are rejected before storage; duplicates return the existing asset and create no copy.
 
-**Inbox path:** the server watches `$REDSPINE_HOME/inbox/` (debounced + periodic sweep); a file is considered only after its size and mtime are stable for one poll interval and it has no `.part`/`.tmp` suffix. Files are moved (same filesystem) or copied into ingestion, never deleted from inbox until analysis has durably stored the blob + staged import. Network shares/NFS are not recommended for the inbox; the docs warn (SQLite itself must live on local disk).
+**Inbox path (planned / not implemented):** the original design watched `$REDSPINE_HOME/inbox/` after size/mtime stabilization. No inbox watcher exists in the current server; files enter through upload or IRC staging only.
 
-**Analysis and staging pipeline:** all parsing lives in Blood (`ingest` + `text` + `xhtml` packages, `pkg/zip`, `pkg/pdf`); the same `text` package is used by `reader` on Android, so ingest and app layout share one `epub_text_v1` implementation.
+**Analysis and staging pipeline (as built):** parsing lives in Blood under `packages/server/src/uploads.blood` + `spike_reader` (server ingest) and `pkg/zip`/`pkg/pdf`; Android's native reader/text model lives in `packages/android/core` (`redspine_android_core`) with a vendored HTML parser. The server/Android text implementations were copied from the same spike but are currently separate packages (consolidation gap). Staged imports use the `ingest_stage` table (the older `staged_import` table remains a legacy/compatibility shape). Provider lookup runs separately from upload analysis.
 
 ```text
 receive bytes
@@ -75,12 +79,12 @@ receive bytes
 
 **Analysis states:** `awaiting_analysis → needs_review | duplicate | approved | rejected | failed`. `failed` carries a stable code (`unsupported_format`, `unsupported_fixed_layout`, `drm_protected`, `text_model_failed`, `pdf_unreadable`, `archive_unsafe`, `too_large`). A failed file is kept in quarantine/review for inspection but never becomes an asset.
 
-**Auto-approve eligibility.** Android share imports may default to auto-approve when **all** hold: valid format + coordinate model built; embedded title and at least one contributor present; no provider conflict on title/authors/publisher; no existing edition with the same identifier or same normalized title+author+language+binding; file hash not duplicate. Settings expose "Auto-add shared files when metadata is complete" (default on for share intent, off for inbox/IRC). Everything else lands in **Imports → Review**, with the proposed match and provider evidence. The API returns `state` so the app knows which screen to show.
+**Auto-approve eligibility (current implementation).** Auto-approve is opt-in: the Imports toggle sends `auto_approve: true` on upload complete, or the server env `REDSPINE_INGEST_AUTO_APPROVE=1` sets the default (default **off**). It applies only when the file is EPUB with `embedded_complete` (valid title + authors), the title/authors pass validation, and no existing non-deleted work has the same lowercased title + first-author substring; it creates a new work/edition/digital copy/asset only (no attach/update). PDFs (`embedded_complete=false`), duplicates, and anything incomplete land in **Imports → Review**. Provider-conflict/identifier-binding/language checks from the original design are not part of current eligibility.
 
 **Embedded metadata expectations (kept as claims; not authoritative):**
 - **EPUB 3.3 OPF:** `dc:identifier`, `dc:title`, `dc:language`, `dc:creator`/`dc:contributor` (with roles), `dc:publisher`, `dc:date`, `dc:subject`, `dc:description`; `belongs-to-collection` + `group-position` for series; Calibre extension meta (`calibre:series`, `calibre:series_index`) if present. The package document is in the ZIP container; spine items are hashed/normalized for the text model.
 - **PDF:** XMP and DocInfo (`dc:title`, `dc:creator`, `dc:description`, `dc:subject`, `pdf:Keywords`) are often missing or stale; treat as low-confidence hints. Page count is required. No page rendering during ingest; embedded JavaScript/attachments are never executed.
-- **Fixed-layout EPUB / CBZ / CBR:** not supported in v1; rejected at ingest with `unsupported_fixed_layout` or `unsupported_format`, and never listed as readable. They are post-v1 formats.
+- **Fixed-layout EPUB / CBZ / CBR:** not readable in current v1; fixed-layout EPUB markers are rejected and CBZ/CBR are not ingested as readable assets (CBZ may be downloaded by acquisition but ingest rejects it as unsupported). They remain post-v1 formats.
 - **DRM:** Adobe ADEPT (EPUB encryption.xml/rights), Kindle/AZW, Readium LCP markers (`META-INF/license.lcpl`) are detected and rejected with `drm_protected`; Redspine never strips DRM. MOBI/AZW3 are rejected as `unsupported_format` in v1 (listed as "not supported/not in v1" in the UI, not silently ignored).
 
 **Archive hardening:** entry count, uncompressed-size and compression-ratio caps; no absolute/traversal paths; no symlinks/hardlinks; extraction only of allowlisted files to a fresh temp directory; normalized filenames; the original blob is never modified.
@@ -94,7 +98,7 @@ receive bytes
 | Work | Normalized title + ordered authors (+ language/year/publisher as corroboration; Calibre/CWA-style) | Candidate duplicate requiring user confirmation; admin Duplicate Center shows side-by-side and merge; never auto-merge fuzzy matches. |
 | Existing library on scan | Local SQLite check / server `existing_copy_count` | Immediate "already owned" feedback with add-copy/skip choice. |
 
-Merging two works (admin or owner) reassigns editions, contributions, series links, genres, tags, personal collections, reading states and annotations' `work_id`; reading evidence/positions remain keyed to their assets (which move with their editions). Losing work ID gets `merged_into_id`; operation is logged and reversible by an admin restore window where feasible (at minimum an undo toast/short window).
+**Planned / not implemented:** work merging and the Duplicate Center. The target is that merging reassigns editions/links/collections/reading state while evidence/positions remain asset-keyed, with `merged_into_id` redirects and a logged restore window; current code only implements SHA-256 duplicate detection and staged-import review against existing works.
 
 **Different formats are not duplicates.** An owned paperback, an EPUB and a PDF of the same work are separate copies/assets under one work; a matching ISBN between print and ebook editions is handled by Edition rules, not by collapsing them.
 
@@ -104,19 +108,20 @@ Merging two works (admin or owner) reassigns editions, contributions, series lin
 
 ### 3.1 Provider set for v1
 
-Limits are as documented on 2026-12-22 and must be re-verified before release; adapters store rate-limit state so changes are configuration, not code rewrites.
+Implemented provider set (2026-12-27): **Open Library**, **Google Books** (key optional; falls back gracefully), **Hardcover** (optional bearer token), plus optional scraped **Amazon** and **Goodreads** adapters (toggles in Options, default on, graceful failure). Other rows in the table are future candidates with no adapter implemented. Limits were checked 2026-12-22 and still need periodic re-verification; current adapters use `metadata_cache` and per-call timeouts rather than persisted rate-limit buckets (see §3.5).
 
-| Provider | Role in v1 | Identifiers accepted | Auth / quota (checked 2026-12-22) | Strengths / caveats |
+| Provider | Role in current/planned set | Identifiers accepted | Auth / quota (checked 2026-12-22 / notes) | Strengths / caveats |
 |---|---|---|---|---|
 | **File-embedded** (OPF, XMP, DocInfo, ComicInfo) | Always first, always free | Internal | None | Exact for this file's edition identifiers/title/language; often incomplete; PDF metadata low-confidence. |
 | **Open Library** | Primary free backbone | ISBN-10/13, OCLC, LCCN, OLID; `search.json` exposes many IDs | No auth. 1 req/s default, **3 req/s** with a descriptive `User-Agent` naming Redspine + contact email. API not intended as a bulk backend: cache, no crawling. | Broad editions/identifiers/subjects/covers; trade metadata uneven; subjects are uncontrolled and multilingual — never auto-promote to genres. |
-| **Google Books** | Secondary for in-print descriptions, categories, covers | Volume ID, ISBN via `q=isbn:`, other industry identifiers | **API key required in practice** (keyless probe returned 429 quota exceeded). Per-project quota read in Cloud console; configure key in secrets; attribution/link terms; no charging users without agreement. | Huge catalogue, good descriptions/categories/cover links; no reliable series field; ghost/duplicate records; categories inconsistent. |
-| **Hardcover** | Optional strong source for series, editions (ISBN/ASIN), reader genres/moods, covers | HC book/edition IDs, ISBN-10/13, ASIN | Bearer PAT or OAuth. Beta. Free tier **5,000 requests/day, burst 10, 60/min**; Supporter 50k/day. Each top-level GraphQL field counts; honor `Retry-After`/rate headers; 30 s query timeout. | Best free series/genre/cover data; community-maintained, API may change; commercial/public use restrictions (personal self-hosted app is the v1 target; use OAuth for a wider release). |
+| **Google Books** | Implemented secondary for in-print descriptions, categories, covers | Volume ID, ISBN via `q=isbn:`, other industry identifiers | **API key optional in code** (`GOOGLE_BOOKS_API_KEY`/`REDSPINE_GOOGLEBOOKS_KEY` or Options); keyless calls may hit 429 and Open Library is used as fallback. Per-project quota/terms still apply. | Huge catalogue, good descriptions/categories/cover links; no reliable series field; ghost/duplicate records; categories inconsistent. |
+| **Hardcover** | Implemented optional strong source for series, editions (ISBN/ASIN), reader genres/moods, covers | HC book/edition IDs, ISBN-10/13, ASIN | Optional bearer token via `HARDCOVER_API_TOKEN`/`REDSPINE_HARDCOVER_KEY` or Options. Beta; honor documented quotas/headers. | Best free series/genre/cover data; community-maintained, API may change; commercial/public use restrictions (personal self-hosted app is the v1 target; use OAuth for a wider release). |
+| **Amazon** | Implemented optional scraped adapter | ISBN/query via public product/search HTML | No key; Options toggle `metadata_amazon_enabled` (default on in server settings); bounded requests/graceful failure; respect terms/rate limits. | Extra covers/descriptions/prices sometimes; HTML can change or block; low confidence, treat as fallback. |
 | **Internet Archive** | Metadata + public-domain scans; never lending files | IA identifier, ISBN, OCLC, LCCN | No auth for metadata; descriptive UA, backoff, prefer bulk; honor 429. | Useful identifiers/dates/subjects; quality varies by scan; access-restricted items must be skipped (no ACS/LCP fetching). |
 | **ISBNdb** | Optional paid enrichment (not default) | ISBN-10/13 | Paid plans from $14.99/mo; per-result quotas; API key. | Thema/synopsis/dimensions; skip unless quality gap justifies cost and terms are reviewed. |
 | **Comic Vine** | Later, comics only | Comic Vine resource IDs | Free key; non-commercial; 200 req/resource/hour; link-back. | Volumes/issues/characters; no ISBN on issue records. Not needed for book v1. |
 | **LibraryThing `thingISBN`** | Optional later edition clustering | ISBN | Token; non-commercial; 1 req/s; revocable. | No general bibliographic API. |
-| **Goodreads** | Do not integrate | (IDs as cross-references only) | No new API keys since 2020. | Scraping not supported; keep Goodreads IDs found in Open Library/Hardcover as identifiers. |
+| **Goodreads** | Implemented optional scraped adapter (public autocomplete JSON) | Query/ISBN via public autocomplete | No API key; Options toggle `metadata_goodreads_enabled` (default on in server settings); bounded requests/graceful failure; no official API since 2020, respect site terms/rate limits. | Series/rating/pages/clean descriptions when available; unofficial HTML/JSON can change; treat as lower-confidence claim with source provenance. Keep Goodreads IDs from other providers as identifiers. |
 
 **Provider visibility:** unconfigured providers are not shown. The admin page shows provider status (configured?, last success/error, remaining daily budget if known, paused-until). Provider API keys live only in the server secrets file.
 
@@ -169,9 +174,8 @@ Every provider/embedded value is stored as a `metadata_claim` (entity, field, JS
 
 ### 3.5 Provider quota and cache behavior
 
-- One token bucket per provider persisted in `provider_cache`/`provider_state`: Open Library 1 req/s (3 with contact UA), Hardcover burst 10 + 60/min + daily 5k/50k, Google per-project quota (default conservative 1 req/s, pause on 429/quota errors), IA ≥ 1 req/s with backoff, ISBNdb per plan. Honor `Retry-After` and pause the whole provider queue; never work around a 429 by rotating keys/IPs.
-- Requests per scan/lookup: embedded first, then configured providers in parallel with a per-provider timeout (e.g. 2.5 s [target]); the overall synchronous lookup path caps at ~4 s and returns partial results with per-provider status (`ok`, `timeout`, `rate_limited`, `not_configured`, `error`). Background enrichment has no 4 s cap beyond per-call timeouts.
-- Cache negative results and failures distinctly; a failed provider does not poison a successful provider's cache.
+- **Current implementation:** `metadata_cache` stores per-normalized-query outcomes with TTL; provider calls run sequentially per lookup with a per-call timeout (10 s in the current adapter helper). Missing Google/Hardcover credentials simply skip/fallback; cached negative results are stored distinctly so one failed provider does not block others.
+- **Planned from original target:** one persisted token bucket per provider (`provider_state`/`provider_cache`), daily Hardcover budget, parallel provider fan-out with 2.5 s per-provider/4 s total budget, pause-on-`Retry-After` queues, and persisted per-provider status/rate-limit state in Options. These are not implemented yet; never rotate keys/IPs to evade limits when added.
 - Attribution: UI detail shows "Metadata sources" and links/provider names where terms require (Google Books, Hardcover aggregate, Comic Vine link-back later). API keys and provider payloads are never sent to Android except normalized candidate fields.
 
 ---
@@ -182,7 +186,7 @@ Every provider/embedded value is stored as a `metadata_claim` (entity, field, JS
 - **Provider subjects as suggestions:** after enrichment, the work detail shows "Suggested genres" with the raw term, scheme and mapped candidate (explicit mapping table or admin rule). Accepting adds a curated genre; "apply to all with this subject" is an explicit bulk rule. Noisy Open Library subjects (people, places, "Interviews") are never auto-applied.
 - **Tags:** free-form, normalized, user-created; inline create from book detail; admin tag merge/unused cleanup. Good for "signed", "shelf-talker", "spanish", "to reread". Do not use tags as the canonical genre system.
 - **Collections and libraries:** personal, curated, ordered sets of works, stored in personal_collection/personal_collection_item (no cross-user sharing); "Currently reading", "Finished", etc. are reading states, not collections. Automatic classification facets group works by author, series and genre; persisted provider ratings (metadata_score) power minimum-rating filters and rating sort.
-- **Reading status** is a per-user state machine: `unread`, `reading`, `paused`, `finished`, `dnf`; `finished` explicit; rating/notes optional.
+- **Reading status:** the shared client/server uses explicit physical/fileless `work_read_status` (`read`/`unread`) plus per-asset `reading_state` (`unread/reading/paused/finished/dnf`, rating/notes) derived from reader progress; finished remains explicit. The full work-level state machine in this line is the design target.
 
 ---
 
@@ -190,21 +194,21 @@ Every provider/embedded value is stored as a `metadata_claim` (entity, field, JS
 
 - **Book detail (Blood Android app / Blood WebView):** "Metadata sources" panel lists field → current value (source) → alternatives; buttons accept/lock; "Re-enrich" queues `metadata.enrich`; "Unlock" allows future proposals.
 - **Imports → Review:** cover, filename, format, size, hash, embedded metadata, proposed new work/edition and existing match candidates with reasons; editable fields; *Approve as new / Attach to existing / Reject*. Approving uses doc 07 §6.2; edits are saved as user claims and locks before the import is created.
-- **Duplicate Center (WebView):** groups by identifier, hash and fuzzy title/author candidates; side-by-side merge with keep choices; dismiss pair to avoid repeated suggestions.
-- **Jobs page:** enrichment, analysis, covers, backups, GC and acquisition with progress, retries, cancel, sanitized errors.
-- **Undo/restore:** soft-deleted works/copies/imports are recoverable for 30 days [target] unless the user explicitly purges; import rejection frees unowned blobs immediately.
+- **Duplicate Center (planned / not implemented):** target groups by identifier, hash and fuzzy title/author candidates with side-by-side merge; current app handles duplicates through SHA-256 duplicate results and staged-import review/attach.
+- **Jobs page (Activity, implemented):** covers `ingest.analyze`, `metadata.enrich`, `cover.fetch`, `acquire.irc` with progress/attempts/cancel/retry and sanitized errors; backup/GC/calibre/sync jobs are scripts or endpoints, not job kinds.
+- **Undo/restore:** a 30-day soft-delete recovery UI/window is not implemented; import rejection frees unowned blobs where safe, and deleting a book sets a soft-delete timestamp for API tombstone/log purposes.
 
 ---
 
 ## 6. Migration and export
 
-**Calibre import (v1 requirement SVR-15):**
+**Calibre import (implemented as standalone script `scripts/calibre_import.py` via the public API with an idempotency journal; not a server job and no dry-run admin UI yet):**
 - Source is read-only: open `metadata.db` read-only or copy the DB + library files to a temp staging directory; never write to the Calibre library or `.opf` files. `calibredb` is not required.
 - Map Calibre books → Work + Edition + Copy + Assets: title/authors/publisher/date/language/ISBN/series/tags/comments/cover; formats become assets on a digital copy (or physical copy if no files); custom columns mapped to tags/notes/extra where straightforward, otherwise reported as unmapped.
 - Dry-run first: report counts, unmapped fields, duplicates, missing files, unsupported formats (MOBI/AZW3 etc. listed, not silently dropped); then import as a resumable job with a manifest of source → Redspine IDs. Re-running is idempotent by Calibre UUID stored as an identifier. Reading progress from Calibre is not imported as evidence (positions/status could be mapped explicitly by the user as manual marks).
 - Never call Calibre or write its DB in normal operation; Redspine does not run Calibre conversions in v1.
 
-**CSV/JSON import/export:** CSV for catalogue fields/copies; JSONL for full-fidelity export; blobs exported by original filename in a manifest. Admin export includes all shared catalog + personal state (versioned JSON schema) so leaving Redspine is always possible.
+**CSV/JSON import/export (planned / not implemented):** the target is CSV for catalogue fields/copies and versioned JSONL export including shared catalog + personal state; currently only database/blob backup (`scripts/backup.py`) and the Calibre script exist.
 
 ---
 
@@ -221,46 +225,29 @@ OpenBooks (evan-buss/openbooks, MIT; v4.5.0 release 2023-01-08, last commit 2025
 
 **Always reuse (with attribution):** result-line grammar, single-file archive rule, channel/event vocabulary, the insight that DCC result parsing is substring-fragile and needs fixtures. **Never reuse as-is:** disabled TLS verification, arbitrary DCC IP/port connections, unsanitized archive paths, no deadlines/retries, no state, no auth, single-browser-client coupling, or impersonating an allow-listed client version. Redspine's module is a clean design using the protocol lessons, not a copy of the code.
 
-### 7.2 Redspine acquisition module
+### 7.2 Redspine acquisition module (as built, 2026-12-27)
 
-**Configuration.** Disabled by default. The owner enters: IRC host, port, TLS on/off, channel, search bot nick, client nick (non-anonymous, per upstream rules), optional fallback search bot, allowed formats, max result count, search spacing (minimum 10 s enforced), max concurrent downloads (1 in v1), max file bytes, DCC port policy, quarantine retention. There is no default network/channel/bot/nick in code. The admin page shows upstream rules/etiquette and a legal notice: the operator is responsible for what they download and for following the network's rules.
+**Configuration.** Acquisition is disabled by default and configured through Shared **Options** (`GET/PUT /api/v1/options`, stored in DB `app_setting`, with environment fallback). The UI prefills editable defaults — IRC host `irc.irchighway.net`, port `6697`, channel `#ebooks`, search bot `search`, client nick `Redspine` — and exposes enable, host, port, channel, bot, nick, optional CA file, TLS certificate verification toggle and timeout (default `REDSPINE_IRC_TIMEOUT_MS=15000`; offer wait `timeout+4 s`). The original “no defaults anywhere” rule is superseded by editable prefilled defaults; no other upstream is bundled. `acquisition_source` reports `options`/`environment`/`disabled` and readiness requires enabled + valid host/port/channel. The Options/Imports copy carries the etiquette/ownership notice (operator is responsible for downloads and network rules).
 
-**Process boundary.** `redspine acquire-worker` is a separate process with no database or API-token access. It is spawned on demand by the server when the module is enabled and configured, and communicates over stdin/stdout JSON lines (or a private Unix socket) authenticated with a per-spawn random token. Commands: `search`, `download`, `cancel`, `status`, `shutdown`. Events: state changes, results, bytes progress, completion with the quarantined file path/size/sha256, errors. The worker works only inside `quarantine/<request_id>/` and may read no other data directory. It exits when idle if the server requests it; the server restarts it with backoff on crash.
+**Worker/process boundary.** Acquisition runs **inside `redspine_server`** as the durable job kind `acquire.irc` (implemented in `packages/server/src/acquire.blood`, `acquire_protocol.blood`, `acquire_extract.blood`), with direct access to the server DB and blob directory; the original separate `redspine acquire-worker` process with RPC/no-DB isolation was never shipped and remains a possible future hardening step. IRC TLS uses `packages/egress`; DCC policy and extraction are bounded in-process. A per-process search pacer enforces the minimum 10 s spacing; one download at a time; results are capped (40).
 
-**Server-side job flow:**
+**Two-step request flow and API:**
 
-| Stage | Owner | Behaviour |
-|---|---|---|
-| Search requested | Server | `POST /acquisition/searches` only on explicit user query; one active search per server by default; no background suggestions. |
-| Connect / send query | Worker | Lazy IRC session; honest client identity (CTCP VERSION = "Redspine <version>"); send query once; never re-send automatically. |
-| Wait for results | Worker → server | Results offered by DCC (small file/result list) are received with the same DCC policy as books and parsed; search job state `waiting_remote` with a bounded timeout (e.g. 90 s [target]); no automatic re-send or polling — after a timeout the user may retry manually. |
-| Results stored | Server | `acquisition_search.results` with opaque `result_id`s; TTL 1 h [target]; Android polls the search endpoint. |
-| Download requested | Server | `POST /acquisition/requests` validates result ID/TTL; queue depth cap; one download at a time in v1; spacing between commands. |
-| Request sent | Worker | Echoes the selected result line exactly as returned; waits for DCC offer with timeout; captures offered filename/IP/port/size. |
-| DCC receive | Worker | Policy checks (below), reads exactly `size` bytes to a `.part` file with connect/read deadlines and byte cap, hashes while writing; cancels on user request or deadline. |
-| Extraction | Worker | In the request directory: if a single-file archive, extract the single allowed ebook to a new file with traversal/bomb protections; if multiple files, keep the archive as a staged item (never serve executable content). Record hashes for original and extracted files. |
-| Hand-off | Server | Copies the completed file(s) from quarantine to the blob store, runs its own sniff/hash/size checks, creates a `staged_import` (source `irc`, unverified-external marker) and queues `ingest.analyze`; request state `awaiting_review` or `failed`. Never auto-imported by default. |
-| Cleanup | Server | Quarantine files deleted after 7 days [target] or on rejection/expiry; partial downloads removed on cancel/error. |
+| Step | Endpoint / behavior |
+|---|---|
+| Create/search | `POST /api/v1/acquisition/requests` body `{query, author?}` → `201 AcquisitionView` with `state=queued`, a durable `acquire.irc` job id, request id/timestamps; unconfigured → `503 acquisition_not_configured`; empty/invalid query → `422`. |
+| List/detail | `GET /api/v1/acquisition/requests` returns caller's latest requests `{items:[AcquisitionView]}`; `GET /requests/{id}` returns one. |
+| Search state | Job registers IRC, joins channel, waits the JOIN settle delay (`REDSPINE_IRC_JOIN_DELAY_MS`, default **8000 ms** — fixed after live IRCHighway dropped messages sent within ~5 s of JOIN), sends the search, receives the result list via DCC, decodes text as UTF-8 (optional BOM) then Windows-1252/Latin-1 fallback, parses/filters allowed formats and stores up to 40 results; request state becomes `searching` → `awaiting_selection`. |
+| Choose result | `POST /api/v1/acquisition/requests/{id}/select` body `{index}` allowed in `awaiting_selection`; stores selection and queues the download job; request enters `downloading` (via queued/running job). |
+| Download/extract/stage | Job echoes the selected result line, waits for DCC offer, applies public/unicast/port/byte/deadline policy, receives exactly the offered size under `blobs/acquire-tmp/<request_id>/`, validates/extracts safely. Multi-file archives fail with a clear error (they are **not** kept as staged archives); allowed ebook formats are checked. The extracted file is written to the blob store, a new `ingest_stage` row is created with `auto_approve=0` and `ingest.analyze` is enqueued; request state becomes `import_queued` with `staged_import_id`. Never auto-imported/auto-approved. |
+| Cancel/retry | `POST /requests/{id}/cancel` allowed only in `queued/searching/awaiting_selection/downloading` (else `409 acquisition_not_cancelable`); `POST /requests/{id}/retry` allowed only in `failed/canceled` (else `409 acquisition_not_retryable`), resetting selection/results and queueing a new job. |
+| Response shape | `AcquisitionView {id, state, query, author, channel, server_host, server_port, searchbot, selected_title, selected_author, selected_ext, selected_size, results:[{index, server, author, title, ext, size}], filename, sha256, byte_size, staged_import_id, job_id, error, created_at, updated_at}`; states `queued/searching/awaiting_selection/downloading/import_queued/failed/canceled`. |
 
-**DCC and helper security policy:**
-- Accept an offer only from a nickname that is in the channel and marked as a server/operator/elevated (`~ & @ % +` from NAMES, or an explicit allow-list configured by the owner) AND whose advertised IP is a public unicast address. Reject loopback, private (RFC 1918), link-local, multicast, broadcast, unspecified, carrier-grade NAT (100.64/10) and IPv6 unique-local/link-local/multicast addresses. If the DCC IP differs from the sender's resolved host, require it to be in the configured/observed server allow-list; never connect to an IP taken from a result line or filename.
-- Port allow-list: non-privileged ports (e.g. 1024–65535, configurable); reject 0/blocked. Enforce connect timeout (10 s [target]), idle/read timeout (30 s [target]), total timeout (configurable by cap/throughput), hard byte cap, and no parallel DCC connections. DCC is plain TCP by protocol; integrity comes from the server-side hash + sniff + analysis, not from trust in the sender.
-- IP/host policy runs before any socket connect, preventing SSRF into the server's LAN. The worker has no DB/API credentials, so even a compromise cannot read the library catalog; it does have network reachability and its quarantine directory, so run it as an unprivileged user with the smallest writable set.
-- Filename handling: basename only; strip control chars and path separators; cap length; never use the offered name as a filesystem path segment directly (use request ID directory + generated name; store the offered name as metadata).
+The old design’s separate `/acquisition/status`, `/searches`, `/config`, `/reconnect` endpoints, `waiting_remote` state, 1 h result TTL, and 90 s timeout were not implemented; use `/options` + the request endpoints above. Request timeouts use `REDSPINE_IRC_TIMEOUT_MS` (default 15 s) plus offer slack. Offsets/timestamps are integer epoch ms in JSON.
 
-**State machines:**
+**DCC and helper security policy (implemented):** accept offers only from channel-listed/elevated senders and public unicast addresses (reject loopback/private/link-local/multicast/CGNAT/etc. unless explicit loopback test mode env), port allowlist, connect timeout 10 s, idle timeout 30 s, total timeout 300 s by default, byte cap, basename-only filenames, no path traversal, bounded single-file extraction. TLS verification is configurable (`irc_verify_tls` + optional CA file); current code/settings can run with verification disabled for IRC, which is a known security deviation from the original “validation always on” target — enable verification and a CA in production. Because acquisition runs in-process it has server DB/blob reachability; run the server with least privilege and treat operator-configured IRC/DCC as trusted-ish input until process isolation is added.
 
-- Job (server): `queued → running → succeeded | failed | canceled | waiting_retry`; acquisition jobs also expose a sub-state `waiting_remote` while the worker waits for the bot/search results.
-- Search: `queued → searching → done | failed | canceled | expired`.
-- Request: `queued → connecting → waiting_offer → downloading → extracting → handed_off → imported` or `failed | canceled | expired`, where `handed_off` maps to a `staged_import` that may be `needs_review`, `approved` or `rejected`.
-- Retries: worker crash/network loss before any offer → job returns to `queued` with backoff; no duplicate search echo within the spacing window; repeated failures pause the module and surface the error. A request whose offer never arrives times out and remains failed with a clear message ("download server did not offer the file; try another result/server") — it never loops requests.
-
-**Etiquette and legal guardrails (enforced or prominently documented):**
-- User-initiated searches only; no automated bulk searching, no crawling, no queue of speculative queries. Show rate-limit waits honestly.
-- Minimum 10 s between searches (OpenBooks default/minimum), one active search, one download at a time, bounded queue, bounded result count. Do not auto-retry a query just because results are poor.
-- Honest client version; a non-anonymous nick; follow channel topic/operator instructions and upstream bot lists. If the network does not accept a non-OpenBooks client, the module documents that and remains unavailable — no impersonation of OpenBooks' allow-listed version string.
-- No bundled upstream defaults in UI beyond placeholder help text; no hosted service, no sharing of search results between installations; credentials/nicks stay local.
-- Redspine does not operate, host, index or curate a catalogue of copyrighted downloads. The module is a generic IRC/DCC client configured by the operator, who is responsible for copyright and network rules. This design was prepared without connecting to or testing the live channel; upstream acceptance and format stability are open questions (§9).
+**Guardrails kept:** user-initiated search only; no speculative bulk/crawl queue; ≥10 s search pacing; one download at a time; bounded queue/results/bytes/timeouts; honest CTCP VERSION reply (the current `ACQ_IRC_VERSION` string still says “0.19” and should track the server version); no impersonation of OpenBooks; credentials/nick stay local; Redspine hosts no content and does not remove DRM. Live smoke-level testing against a mock TLS IRC/DCC server plus a real-channel probe informed the JOIN-delay and CP1252 decoding fixes; upstream format/acceptance stability remains subject to change.
 
 ### 7.3 Public-domain and standards-based alternatives (later, preferred where available)
 
@@ -274,24 +261,30 @@ OpenBooks (evan-buss/openbooks, MIT; v4.5.0 release 2023-01-08, last commit 2025
 
 ## 8. Testing and verification
 
-| Area | Tests |
+**As-built coverage (2026-12-27):** the table below is the original target test matrix; implemented status is called out per row and summarized in the as-built verification note below.
+
+| Area | Tests (target + current status) |
 |---|---|
-| Scan flow | Normalize/validate ISBN-10/13 + check digits; batch outcomes (created, copy added, already owned, ambiguous, not found, invalid, provider unavailable); idempotent `scan_id`; offline pending→review transitions; no auto-copy for owned ISBN. |
-| Metadata normalizers/merge | Golden fixtures per provider; field-ranking cases; agreement vs material conflict; locked fields never overwritten; fuzzy candidates never auto-create; ISBN-10↔13; partial dates; Unicode titles/authors. |
-| Provider quotas | Fake clock token buckets; 429/Retry-After; daily Hardcover budget; cache hit/negative TTL; single-flight; partial lookup under timeouts. |
-| Ingest safety | Malformed/zip-bomb/traversal EPUBs; DRM stubs (ADE/LCP/Kindle markers); huge spine; PDF parse failures; MIME/extension mismatches; duplicate hash; image-only spine. |
-| Calibre import | Fixture `metadata.db` + files; dry-run report; idempotent re-run; source files untouched (hash before/after); unsupported formats reported. |
-| Acquisition | Mock IRC server + DCC sender (OpenBooks has one to model from) for: result parsing, single-file archive extraction, multi-file archive kept, DCC policy rejection matrix (private IP, bad port, non-server nick, oversized, timeout), cancellation, worker crash/restart, quarantine hand-off; no live-channel tests in CI. |
-| End-to-end | Android scan/upload/import review against reference server; acquisition staged import path tested with mock worker fixtures; all provider tests run from recorded fixtures. |
+| Scan flow | **Not implemented / no tests:** planned ISBN normalize/batch outcomes/`scan_id`/offline pending→review tests do not exist because no scanner route/UI exists. Current metadata/copy flows are covered by server/model tests + Web real smoke. |
+| Metadata normalizers/merge | Implemented fixtures/coverage in `packages/metadata` (8/8 tests), server metadata tests, claims/locks/re-enrich/accept/lock in live smoke; lock/claim scope is work-level. |
+| Provider quotas | **Partial:** `metadata_cache` hit/negative/TTL behavior is implemented; fake-clock token buckets/daily budget/single-flight tests are planned with the not-yet-implemented rate-limit state. |
+| Ingest safety | Implemented in `packages/server` uploads/ingest tests + live ingest suite (90 checks): sniff/hash/size/zip bounds/EPUB-PDF parsing/DRM/fixed-layout/unsupported/malformed paths; no CBZ/CBR ingest. |
+| Calibre import | Implemented script path is exercised by `scripts/calibre_import.py`/`calibre_test` in the offline gate (`CALIBRE_TEST_OK works=3 assets=3 covers=2 catalog_only=1`); admin dry-run UI/report remains planned. |
+| Acquisition | Implemented mock TLS IRC + DCC suite (`server_live_acquire` 31 checks) covering search/results decode (UTF-8/BOM/CP1252)/JOIN-delay flow, two-step select/download, single-file extraction, DCC policy rejections, cancel/retry, staged import handoff. Multi-file archives fail (not kept); no separate worker crash/restart test because acquisition is in-process; optional live probe was done manually, CI remains mock-only. |
+| End-to-end | Web real smoke (78 contract + UI flows), ingest/sync/acquire live suites, Android core tests and emulator sanity cover upload/import review/editing/approval, acquisition staged import and reading. Android scan E2E is not applicable (scanner unimplemented). |
 
 ---
 
 ## 9. Open questions and risks
 
 1. **IRC Highway acceptance and current format.** No live connection was made during research. Before shipping the module, establish with upstream whether a non-OpenBooks client/version is welcome and re-verify the current result-line grammar and bot names. If not accepted, the module cannot be offered as working.
-2. **Google Books key/quota.** Keyless requests already fail with 429; decide whether the owner will create a Google Cloud API key, and whether Hardcover (token) is preferred as the second provider.
+2. **Google Books key/quota.** Implemented key is optional and keyless 429s fall back to Open Library/other providers; an owner-provided key still improves quota/quality, and Hardcover/Amazon/Goodreads adapters are available as additional sources.
 3. **Hardcover API stability and terms.** Beta, per-field request accounting, OAuth recommendation for user-facing apps; re-check limits and policies near implementation. Personal single-user PAT is the v1 assumption.
 4. **Publisher/edition matching quality.** Open Library and Google records vary; keep conflicts visible and avoid auto-replacing non-empty fields. Sample 30 real books from the owner's shelves in M4 to tune precedence thresholds.
 5. **Text-model ingest rejection rate.** `text_model_failed` rejects malformed EPUBs; measure on a 50+ book corpus in M1/M2 and relax only with parity tests, never by silently dropping tracking.
 6. **Calibre edge cases.** Custom columns, multiple formats, missing files and very large libraries: dry-run and mapping report must be reviewed on the owner's actual library before calling SVR-15 done.
-7. **Legal review of the IRC module.** Operator responsibility notice and upstream rules must be visible in admin; no bundled defaults. If the module cannot be shipped responsibly, the rest of the product is unaffected.
+7. **Legal review of the IRC module.** Operator responsibility notice is shown in Options/Imports; editable public defaults are prefilled in Options (superseding the original “no bundled defaults” plan). Live IRC testing confirmed the JOIN-settle delay (8000 ms) and CP1252/Latin-1 results decoding fixes; upstream format/acceptance stability and an explicit operator legal review remain open, and the rest of the product is unaffected.
+
+### As-built verification (2026-12-27)
+
+`packages/server` covers uploads/imports/approve/reject/metadata/covers/acquisition in unit and live suites; `scripts/verify-m2.sh` passes mock TLS IRC/DCC acquisition (`server_live_acquire` 31 checks), ingest live checks 90, sync 84, contract 78, backup 22, Calibre import check; metadata package 8/8 and server 23/23. No tests exist for unimplemented scanner/provider-token-bucket/Duplicate-Center flows because those routes/features are not present; treat them as future design items, not current behavior.

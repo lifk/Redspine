@@ -1,7 +1,8 @@
 # 09 — Shared Web/Android client and feature parity
 
-**Status:** accepted direction; **Phases 1–5 implemented and verified (2026-12-27)**
+**Status:** accepted direction; **Phases 1–5 implemented and verified (2026-12-27)**; shared client UI polished and re-verified in commit `6895768` (design 12/13)
 **Decision owner:** Redspine maintainer (2026-12-26)
+**Current screen/interaction contract:** [design 13 — screen, view and interaction catalog](13-screen-catalog.md)
 
 ## 1. Goal and product decisions
 
@@ -15,9 +16,7 @@ Blood client package for the UI screens and state machine:
 - **Management requires a connection.** Catalog management, imports, metadata, devices, jobs,
   acquisition and options use the same online API as Web. The native Android reader and its
   reading-progress outbox/sync remain available offline.
-- The shared Web screens **are the Android app's main shell** (Phases 1–3 verified): native
-  Android keeps pairing (unpaired/auth lost), the EPUB/PDF reader, reading-progress sync/offline
-  outbox, PDFium/Keystore/JNI bridges and the reader/safe-area host handling.
+- The shared Web screens **are the Android app's main shell** (Phases 1–5 verified; current phone shell is **Home · Library · Explore · More**, fold rail 640–979, desktop sidebar >=980, book detail tabs About/Reading/Copies/Metadata): native Android keeps pairing (unpaired/auth lost), the EPUB/PDF reader, reading-progress sync/offline outbox, PDFium/Keystore/JNI bridges and the reader/safe-area host handling. See [design 13](13-screen-catalog.md).
 
 Web is a viewing-first/admin UI, not a second reader; Android remains the native reader.
 
@@ -26,8 +25,9 @@ Web is a viewing-first/admin UI, not a second reader; Android remains the native
 ```text
 packages/client  (redspine_client, pure Blood: no std host calls, no ui.web/ui.android deps)
   src/model.blood   state machine, request Outbox, DTO parsing, response handlers
-  src/ui.blood      all shared screens: setup/login, dashboard, catalog, work detail,
-                    imports, metadata, shelves/libraries, devices, jobs, options, acquisition
+  src/ui.blood      all shared screens: setup/login, Home dashboard, Library + fold inspector,
+                    Explore, Work Detail (About/Reading/Copies/Metadata), Imports, Activity,
+                    Devices, Options, acquisition/sheets/overlays
   src/model_tests.blood
 
 packages/web     (redspine_web, wasm host)
@@ -80,6 +80,8 @@ revocation immediately invalidates it, CSRF remains mandatory for cookie-authent
 and no plaintext token may be logged or exported.
 
 ## 4. Phased implementation plan
+
+> **Reading note:** Phases 1–5 below are chronological implementation records. Early-phase details such as a Manage-mode 6-item nav or fixed 32/20pt safe padding were later superseded by the four-tab shell/More sheet, live JNI WindowInsets and visual revamps in designs 10–13. Current screens/interactions are defined by [design 13](13-screen-catalog.md).
 
 ### Phase 1 — Workspace flattening and shared client extraction (done)
 
@@ -142,10 +144,12 @@ now-unreachable native Catalog/Reading/Settings UI code and broader touch/overfl
 
 - **Shared shell is the Android main view.** When a device is paired (saved token or fresh
   pairing), Android opens directly into the shared `redspine_client.ui` Home screen with the
-  same skeleton as Web (sidebar on wide screens, shared mobile top bar + bottom navigation on
-  phones). Library is a first-class main nav destination, not hidden under Manage library;
-  manage mode adds Imports/Activity/Devices/Options as on Web. Native screens remain only for
-  pairing (unpaired/auth lost) and the native EPUB/PDF reader.
+  same shell as Web (sidebar on wide screens, shared mobile top bar + bottom navigation on
+  phones; current four-tab shell Home/Library/Explore/More and fold rail). Library is a
+  first-class main nav destination; Imports/Activity/Devices/Options are under the More sheet
+  on phone/fold and under MANAGE on desktop sidebar. Native screens remain only for pairing
+  (unpaired/auth lost) and the native EPUB/PDF reader. (The early Manage-mode/6-item nav was
+  retired in designs 10/11.)
 - **App vs browser detection and adaptation.** `Model.platform: Platform` (`.Web` /
   `.AndroidApp`) is supplied by the host and `begin_device_session` marks app sessions.
   - App: Home/catalog Continue actions and work-detail **Read book / Read** buttons hand off
@@ -163,8 +167,9 @@ now-unreachable native Catalog/Reading/Settings UI code and broader touch/overfl
   shared outbox.
 - **Android Back and mobile layout.** Hardware Back closes shared editors/panels and pops
   Options/Devices/Imports/Activity → Home and WorkDetail → Library, while reader Back first
-  closes reader chrome and then returns to the shared shell. Shared shell reserves safe top and
-  bottom padding (32/20 pt) for Android system bars; page flow remains responsive.
+  closes reader chrome and then returns to the shared shell. Shared shell applies live JNI
+  WindowInsets (cached from an OnApplyWindowInsetsListener and re-read on every viewport sync;
+  the earlier fixed 32/20pt padding was replaced in follow-up ab1c975); page flow remains responsive.
 - **Host status/evidence.** Android `status.txt` exposes `shared_*` fields for emulator checks
   alongside native pairing/reader fields; shared outbox uses the paired device bearer token,
   external cover textures continue to work from the main shell.
@@ -228,13 +233,13 @@ Catalog/Reading/Settings UI and dynamic inset/IME/touch-target polish.
 
 ## 5. Verification matrix
 
-| Layer | Verified through Phase 5 (2026-12-27) |
+| Layer | Latest verified (2026-12-27 polish pass) |
 |---|---|
-| Shared model/UI | `cd packages/client && blood test src/model_tests.blood --engine vm` (**56/56**); platform adaptation, app prefs/update/read/unpair, upload progress/cancel, cover phase, download/share actions, Back tests |
-| Web host | wasm build, `web_real_smoke` OK, full offline gate **PASS=22 FAIL=0** (platform `.Web`) |
-| Android | `run-tests.sh` core tests (**45/45**), APK versionCode **1082**, emulator UX runtime **75/75** (shared Home/Library/reader, picker upload/cancel, cover upload, MediaStore download/share chooser, metadata claims/locks, options keys, delete confirm, acquisition selection, device revoke, sync compact, Unpair, Back) |
-| Server | unit tests **23/23**, live contract **78/78**, sync **84/84**, ingest **90/90**, acquire **31/31**, local TLS **21/21**, backup **22**, Calibre **18** green |
-| Evidence | `packages/android/evidence/ux/shots/01..35`, `ux-runtime-test.txt`; [M38](../measurements/M38-android-bridges-retirement.md) |
+| Shared model/UI | `cd packages/client && blood test src/model_tests.blood --engine vm` (**67/67**); shared screens, fold split inspector with cached `InspectorDetail`, platform adaptation, app prefs/update/read/unpair, upload progress/cancel, cover phase, download/share actions, Back tests; screen catalog in [design 13](13-screen-catalog.md) |
+| Web host | wasm build **ok**, `web_phone_shots.py` **PHONE SHOTS OK** (344×882–1440×900), `web_real_smoke.py` **WEB REAL SMOKE OK**, full offline gate **PASS=22 FAIL=0** (platform `.Web`) |
+| Android | `run-tests.sh` core tests **51/51**; APK build **ok** (`0.2.100` / versionCode **1100**); manual emulator install/launch and Home → Library → More → Back sanity OK with no crash/FATAL/JNI errors. The older emulator UX runtime script was last recorded **90/90** before the polish pass and still targets retired 5-tab/manage-mode details, so refresh it before relying on it again |
+| Server + packages | server unit tests **23/23**, live contract **78/78**, sync **84/84**, ingest **90/90**, acquire **31/31**, local TLS **21/21**, backup **22**, Calibre OK; sync-store **11/11**, egress **3/3**, metadata **8/8** |
+| Evidence | `packages/web/evidence/phone-*.png`, `phone-real-*.png`, `real-*.png`, `web-phone-shots.txt`, `web-real-smoke.txt`; `packages/android/artifacts/`; [M38](../measurements/M38-android-bridges-retirement.md), [M40](../measurements/M40-dark-phone-phases-bcd.md), [M41](../measurements/M41-blood-0.0.25-upgrade.md), [design 13](13-screen-catalog.md) |
 
 ## 6. Risks and mitigations
 

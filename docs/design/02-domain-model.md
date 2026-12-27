@@ -1,9 +1,11 @@
 # 02 — Domain model
 
-**Status:** working draft · 2026-12-22  
+**Status:** living domain contract · updated 2026-12-27 (originally drafted 2026-12-22; as-built schema notes in [DEVELOPMENT](../DEVELOPMENT.md) and API shapes in [07](07-api-contract.md))  
 **Depends on:** [01-product](01-product.md). **Refined by:** [04-reading-sync](04-reading-sync.md), [06-cataloging-acquisition](06-cataloging-and-acquisition.md).
 
 This document defines the nouns. If two docs disagree about what a copy, an asset or "read" is, this document wins.
+
+**Implementation deltas (2026-12-27):** the SQL schema lives in `packages/server/src/db.blood` and sync state in `packages/sync-store`; API DTOs/shapes are documented in [07](07-api-contract.md). Notable as-built differences from the original target below: (1) `reading_state` is keyed per **asset** `(user_id, asset_id)` in sync/reading APIs, with a separate `work_read_status` (`user_id, work_id, read|unread`) for manual physical/fileless status; (2) metadata locks use table `metadata_lock` (`entity_type, entity_id, field, locked_at`) and `metadata_claim` uniqueness includes `source_ref`, with current server enrichment work-level; (3) session fields are `start_tz_offset_minutes`/`end_tz_offset_minutes` and `flags`; (4) annotation persistence/API uses `annotation_id, asset_id, kind, anchor (string), range, quote, note, style, chapter_title, deleted, conflict_of, created_seq, created_at` with work derived from the asset; (5) some normalized target tables (separate contributor/genre/tag/edition tables, merge redirects) are simplified or not implemented yet — see [06](06-cataloging-and-acquisition.md) and [13](13-screen-catalog.md) for current scope. The noun model and invariants remain the contract.
 
 ---
 
@@ -17,7 +19,7 @@ Redspine separates four layers:
 Work      "The Left Hand of Darkness" (the book as an idea)
  └─ Edition    "Ace 2019 paperback", "Library of America 2017 ebook", ...
      └─ Copy        one owned object: my paperback on shelf B2, my EPUB file
-         └─ Asset       one file backing a digital copy: epub / pdf / cbz
+         └─ Asset       one file backing a digital copy: epub / pdf (CBZ/CBR reserved post-v1)
 ```
 
 Metadata attaches to the layer it describes: titles and authors primarily to the **Work**; publisher, date, language, ISBN, page count and translator credits to the **Edition**; condition, location, price, lending and acquisition source to the **Copy**; hash, format, byte size and reading coordinate space to the **Asset**.
@@ -35,6 +37,7 @@ Metadata attaches to the layer it describes: titles and authors primarily to the
 erDiagram
     USER ||--o{ DEVICE : owns
     USER ||--o{ READING_STATE : has
+    ASSET ||--o{ READING_STATE : "read as"
     USER ||--o{ READ_INTERVAL : covers
     USER ||--o{ ANNOTATION : writes
     USER ||--o{ COLLECTION : curates
@@ -46,7 +49,7 @@ erDiagram
     WORK ||--o{ WORK_TAG : "tagged with"
     WORK ||--o{ COLLECTION_ITEM : "appears in"
     WORK ||--o{ WORK_SERIES : "belongs to"
-    WORK ||--o{ READING_STATE : "read as"
+    WORK ||--o{ WORK_READ_STATUS : "manual read status"
 
     CONTRIBUTOR ||--o{ CONTRIBUTION : contributes
     SERIES ||--o{ WORK_SERIES : contains
@@ -236,15 +239,15 @@ Three things are kept apart: **what a source said**, **what Redspine currently s
 ### 4.1 Tables
 
 - Resolved values live in the ordinary entity columns (Work.title, Edition.publisher, …) and are what search and API clients read. A field absent from a source is never represented as the empty string.
-- `metadata_claim`: `id`, `entity_type`, `entity_id`, `field`, `value_json`, `source_kind` (`user`, `embedded`, `provider`, `import`, `inferred`), `source_name` (`openlibrary`, `googlebooks`, `hardcover`, `epub_opf`, `pdf_info`, …), `source_ref?` (provider record ID/URL), `confidence` REAL 0..1, `fetched_at`, `UNIQUE(entity_type, entity_id, field, source_kind, source_name)` (latest claim per source/field wins; history is not kept in v1 beyond job logs).
-- `field_lock`: `entity_type`, `entity_id`, `field`, `locked_at`, `locked_by`. Presence of a row means "never overwrite by automation". A user edit sets the field and the lock in one transaction; clearing the lock lets future enrichment propose changes again.
+- `metadata_claim`: `id`, `entity_type`, `entity_id`, `field`, `value_json`, `source_kind` (`user`, `embedded`, `provider`, `import`, `inferred`), `source_name` (`openlibrary`, `googlebooks`, `hardcover`, `epub_opf`, `pdf_info`, …), `source_ref?` (provider record ID/URL), `confidence` REAL 0..1, `fetched_at`, `UNIQUE(entity_type, entity_id, field, source_kind, source_name, source_ref)` (current server schema; latest claim per source/field wins; history is not kept in v1 beyond job logs).
+- `metadata_lock` (named `field_lock` in early drafts): `entity_type`, `entity_id`, `field`, `locked_at`. Presence of a row means "never overwrite by automation". A user edit sets the field and the lock in one transaction; clearing the lock lets future enrichment propose changes again. Current server enrichment locks/claims are work-level; `locked_by` is not stored.
 - `provider_record`: cached raw provider responses and normalized candidate records with TTL; not the source of truth.
 
 ### 4.2 Resolution rules
 
 1. A locked field always keeps its current value; enrichment may still record a conflicting claim for display as "provider suggests X".
 2. A field that is empty/nil is filled by the best-ranked claim for that field.
-3. For non-empty, unlocked fields, enrichment **does not silently replace** a value. It records claims and marks the field `needs_review` if a higher-ranked source disagrees materially. The WebView UI and Android detail show "3 sources · 2 agree" and let the user accept an alternative (one tap = set + lock).
+3. For non-empty, unlocked fields, enrichment **does not silently replace** a value. It records claims and marks the field `needs_review` if a higher-ranked source disagrees materially. The shared Web/Android client (Work Detail metadata panel) shows "3 sources · 2 agree" and let the user accept an alternative (one tap = set + lock).
 4. Field ranking is per field and configurable, not a single global provider order. Example starting point: embedded file metadata is strongest evidence for *this file's* edition statement/ISBN/language; Open Library is strong for editions/publishers/dates; Google Books is strong for descriptions/covers/volume metadata; Hardcover is strong for series/popular covers if configured. Exact order lives in [06-cataloging-acquisition](06-cataloging-and-acquisition.md).
 5. `needs_review` is derived (claims disagree), not a stored flag, so it disappears when claims are re-evaluated or the field is locked.
 6. Normalizers run before comparison: titles (trim/collapse whitespace, normalize Unicode NFC, keep punctuation), author lists (ordered, case-insensitive compare), descriptions (sanitized HTML → plain text/Markdown), dates (partial), languages (BCP-47 normalization), ISBNs (as above). Two values are "materially different" only after normalization.
@@ -257,10 +260,11 @@ Three things are kept apart: **what a source said**, **what Redspine currently s
 
 Reading is personal and spans formats, while evidence belongs to one asset's canonical coordinate space. The full semantics are normative in [doc 04](04-reading-sync.md); this is the entity view.
 
-**`reading_state`** — explicit user intent per work, UNIQUE(`user_id`, `work_id`):
+**`reading_state`** — explicit user intent. The original target was per work; the **current implementation keys it per asset**, UNIQUE(`user_id`, `asset_id`), matching the sync codec and `/works/{id}/reading`. A separate **`work_read_status`** table (`user_id`, `work_id`, `status` `read|unread`, `updated_at`) carries explicit manual physical/fileless status for work cards and overview counts; work-level reading status is derived from asset states plus this table.
 
 | Field | Notes |
 |---|---|
+| `asset_id` | asset the state describes (current key); work-level views aggregate across its assets plus `work_read_status` |
 | `status` | `unread` (default, row may not exist), `reading`, `paused`, `finished`, `dnf` (did not finish) |
 | `rating` | integer? 1..5 (half stars later) |
 | `notes` | private free text about the work |
@@ -301,9 +305,9 @@ Page numbers appearing in UI come from `fixed_pages` coordinates; for reflowable
 
 ### 5.2 Sessions, annotations and collections
 
-**`reading_session`:** `id` (client UUIDv7), `user_id`, `asset_id`, `device_id`, `started_at`, `ended_at`, `started_tz_offset_min`, `ended_tz_offset_min`, `active_ms`, `units_seen` (units that qualified in the session, informational), `layout_fingerprint?`, `flagged?`, `created_at`. Sessions are append-only, idempotent by ID, accepted late and independent of cursor order; anomalies (end before start, > 24 h, large overlap) are kept but flagged and excluded from totals (doc 04 §5.5). Stats use the captured local timezone.
+**`reading_session` (sync snapshot/codec field names):** `session_id`/`id`, `user_id`, `asset_id`, `device_id`, `started_at`, `ended_at`, `start_tz_offset_minutes`, `end_tz_offset_minutes`, `active_ms`, `units_seen` (informational), `layout_fingerprint?`, `flags` (anomaly markers). Sessions are append-only, idempotent by ID, accepted late and independent of cursor order; anomalies (end before start, > 24 h, large overlap) are kept but flagged and excluded from totals (doc 04 §5.5). Stats use the captured local timezone.
 
-**`annotation`:** `id` (client UUIDv7), `user_id`, `asset_id`, `work_id` (denormalized for library queries), `kind` (`highlight`, `note`, `bookmark`), `anchor` JSON (canonical range + chapter/href/quote/context; PDF page/rects later, doc 04 §5.3), `range_start`/`range_end` int? (canonical units, when applicable), `quote` text?, `note` text?, `style` (`yellow`, `green`, `blue`, `pink`, `purple`), `chapter_title` text?, `field_hlc` JSON (per-field LWW map for `note`, `style`, `anchor`, `deleted`), `deleted` bool + `deleted_hlc`?`, `base_seq`, `conflict_of` UUID? (set on conflict copies), `created_at`, `updated_at`, `revision`. Per-field LWW and the delete-vs-edit conflict-copy rule are specified in doc 04 §5.3. Annotations belong to a user and an immutable asset; a replacement file is a new asset and never silently inherits annotations.
+**`annotation` (current sync/API shape):** `annotation_id` (client UUIDv7), `user_id`, `asset_id`, `kind` (`highlight`, `note`, `bookmark`), `anchor` (string; canonical range + chapter/href/quote/context), `range` `{start,end}?` (canonical units), `quote`?, `note`?, `style` (`yellow`, `green`, `blue`, `pink`, `purple`), `chapter_title`?, `deleted` bool, `conflict_of` UUID? (set on conflict copies), `created_seq`, `created_at`. Work association is derived from the asset rather than stored as `work_id`; per-field LWW/tombstone state is held in the sync registers rather than a `field_hlc` API column. Per-field LWW and the delete-vs-edit conflict-copy rule are specified in doc 04 §5.3. Annotations belong to a user and an immutable asset; a replacement file is a new asset and never silently inherits annotations.
 
 **Collections (personal):** as in §3.8; membership and metadata merge per register (LWW with HLC), not by replacing the whole collection (doc 04 §5.4).
 
