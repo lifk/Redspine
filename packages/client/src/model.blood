@@ -9,6 +9,7 @@ pub enum Screen {
     Login
     Dashboard
     Catalog
+    Explore
     Imports
     WorkDetail
     Devices
@@ -74,6 +75,7 @@ pub enum Await {
     OptionsGet
     OptionsSave
     CollectionAction
+    BulkStep
     Download
 }
 
@@ -581,6 +583,8 @@ pub struct Model {
     pub want_unpair: bool = false
     pub read_request_id: str = ""
     pub app_reader_theme: u64 = 0u64
+    pub app_reader_font_family: u64 = 0u64
+    pub app_reader_two_col: bool = true
     pub app_reader_font: u64 = 16u64
     pub app_reader_line_milli: u64 = 1400u64
     pub app_reader_margin: u64 = 16u64
@@ -592,8 +596,12 @@ pub struct Model {
     pub inset_bottom: f32 = 0.0
     pub inset_left: f32 = 0.0
     pub inset_right: f32 = 0.0
-    /// Viewing-first mode: off by default; admin/edit actions and admin navigation stay hidden until enabled.
-    pub manage_mode: bool = false
+    /// Legacy manage-mode flag (retired in Design 11; always true so no nav or edits are gated).
+    pub manage_mode: bool = true
+    /// Multi-format library filter: "", "book", "light_novel", "manga", "webtoon".
+    pub media_kind_filter: str = ""
+    /// Group multi-volume/chapter series together in Library (auto-enabled for LN/Manga/Webtoon).
+    pub group_by_series: bool = false
     /// Phone shell "More" bottom-sheet state (Devices, Options, Account).
     pub more_open: bool = false
     /// Shared single-visible notice and waiting queue (+N), timed by host NoticeTick.
@@ -812,9 +820,23 @@ pub struct Model {
     pub opt_hardcover_key: str = ""
     /// Incremented on screen navigation / content-changing actions so scroll containers remount at top.
     pub view_rev: u64 = 0u64
-    /// Library browser state: page index, grid/list mode.
+    /// Library browser state: page index, view mode (0=Grid, 1=List, 2=Table).
     pub catalog_page: u64 = 0u64
     pub catalog_list_view: bool = false
+    pub catalog_view_mode: u8 = 0u8
+    /// Desktop workbench: multi-select bulk actions, right inspector pane, command palette.
+    pub selected_work_ids: Vec<str> = []
+    pub bulk_select_mode: bool = false
+    pub bulk_busy: bool = false
+    pub bulk_pending_ids: Vec<str> = []
+    pub bulk_action_kind: str = ""
+    pub bulk_target_id: str = ""
+    pub bulk_done_count: u64 = 0u64
+    pub bulk_confirm_delete: bool = false
+    pub inspector_work_id: str = ""
+    pub inspector_open: bool = true
+    pub palette_open: bool = false
+    pub palette_query: str = ""
     /// Personal libraries/shelves, automatic classification facets and catalog filters.
     pub facets: CatalogFacets = CatalogFacets {}
     pub facets_loaded: bool = false
@@ -1790,6 +1812,7 @@ pub fn Model.active_filter_count(m: Model) -> u64 {
     if m.filter_series.len() > 0u64 { n += 1u64 }
     if m.filter_genre.len() > 0u64 { n += 1u64 }
     if m.filter_min_rating.len() > 0u64 { n += 1u64 }
+    if m.media_kind_filter.len() > 0u64 { n += 1u64 }
     if m.filter_has_file { n += 1u64 }
     n
 }
@@ -1798,7 +1821,58 @@ pub fn Model.has_active_filters(m: Model) -> bool {
     m.filter_library_id.len() > 0u64 || m.filter_collection_id.len() > 0u64
         || m.filter_author.len() > 0u64 || m.filter_series.len() > 0u64
         || m.filter_genre.len() > 0u64 || m.filter_min_rating.len() > 0u64
+        || m.media_kind_filter.len() > 0u64
         || m.filter_has_file || m.catalog_sort.len() > 0u64
+}
+
+/// Truthful reading-status summary derived from WorkReading assets and reading_states.
+/// Returns `(label, badge_state, percent)` so hero/side badges never contradict active progress.
+pub fn work_reading_status_summary(r: WorkReading) -> (str, str, u64) {
+    let max_pct = 0u64
+    let any_covered = false
+    for i in 0..r.assets.len() {
+        let a = r.assets[i].clone()
+        if a.covered_units > 0u64 { any_covered = true }
+        let p = progress_percent(a.covered_units, a.coord_total)
+        if p > max_pct { max_pct = p }
+    }
+    let st_finished = false
+    let st_reading = false
+    for i in 0..r.reading_states.len() {
+        let st = r.reading_states[i].clone()
+        if st.status == "finished" || st.status == "read" { st_finished = true }
+        else if st.status == "reading" { st_reading = true }
+    }
+    if r.read_status == "read" || st_finished {
+        return ("Finished".clone(), "ready".clone(), 100u64)
+    }
+    if st_reading || any_covered {
+        if max_pct > 0u64 {
+            let lbl = "In progress · "
+            lbl.push_u64(max_pct)
+            lbl.push("%")
+            return (lbl, "pending".clone(), max_pct)
+        }
+        return ("In progress".clone(), "pending".clone(), 0u64)
+    }
+    ("Unread".clone(), "neutral".clone(), 0u64)
+}
+
+/// Looks up reading progress percent (0..100) for a catalog card overlay bar.
+pub fn work_progress_percent(ov: Option<ReadingOverview>, work_id: str) -> u64 {
+    match ov {
+        .Some(o) => {
+            for i in 0..o.entries.len() {
+                let e = o.entries[i].clone()
+                if e.work_id == work_id {
+                    if e.coord_total == 0u64 { return 0u64 }
+                    return progress_percent(e.covered_units, e.coord_total)
+                }
+            }
+            0u64
+        }
+        .None => 0u64
+    }
 }
 
 pub fn parse_single_collection(body: str) -> Option<PersonalCollection> {
@@ -3083,6 +3157,7 @@ pub fn Model.select_acquisition(mut m: Model, id: str, index: u64) {
 
 pub fn Model.enter_options(mut m: Model) {
     m.more_open = false
+    m.palette_open = false
     m.manage_mode = true
     m.options_edit_open = false
     m.screen = .Options
@@ -3166,6 +3241,7 @@ pub fn Model.refresh_jobs(mut m: Model) {
 
 pub fn Model.enter_jobs(mut m: Model) {
     m.more_open = false
+    m.palette_open = false
     m.manage_mode = true
     m.screen = .Jobs
     m.view_rev = m.view_rev + 1u64
@@ -3368,10 +3444,42 @@ pub fn Model.clear_catalog_filters(mut m: Model) {
     m.filter_series = ""
     m.filter_genre = ""
     m.filter_min_rating = ""
+    m.media_kind_filter = ""
     m.filter_has_file = false
     m.catalog_sort = ""
     m.catalog_page = 0u64
     m.refresh_works()
+}
+
+pub fn Model.set_media_kind_filter(mut m: Model, kind: str) {
+    let next = if kind.len() > 0u64 && m.media_kind_filter == kind { "".clone() } else { kind.clone() }
+    m.media_kind_filter = next.clone()
+    if next == "manga" || next == "webtoon" || next == "light_novel" {
+        m.group_by_series = true
+    }
+    m.catalog_page = 0u64
+    if m.screen != .Catalog {
+        m.enter_catalog()
+    } else {
+        m.view_rev = m.view_rev + 1u64
+    }
+}
+
+pub fn Model.toggle_group_by_series(mut m: Model) {
+    m.group_by_series = !m.group_by_series
+    m.catalog_page = 0u64
+}
+
+pub fn Model.enter_explore(mut m: Model) {
+    m.more_open = false
+    m.palette_open = false
+    m.quick_actions_work_id = ""
+    m.work_actions_open = false
+    m.work_edit_open = false
+    m.options_edit_open = false
+    m.screen = .Explore
+    m.view_rev = m.view_rev + 1u64
+    if !m.facets_loaded || !m.works_loaded { m.refresh_works() }
 }
 
 pub fn Model.toggle_has_file_filter(mut m: Model) {
@@ -3646,6 +3754,7 @@ pub fn Model.trigger_notice_action(mut m: Model) {
 
 pub fn Model.enter_dashboard(mut m: Model) {
     m.more_open = false
+    m.palette_open = false
     m.quick_actions_work_id = ""
     m.screen = .Dashboard
     m.work_edit_open = false
@@ -3712,12 +3821,13 @@ pub fn Model.enter_dashboard(mut m: Model) {
 
 pub fn Model.enter_catalog(mut m: Model) {
     m.more_open = false
+    m.palette_open = false
     m.quick_actions_work_id = ""
     m.screen = .Catalog
     m.work_edit_open = false
     m.catalog_page = 0u64
     m.view_rev = m.view_rev + 1u64
-    m.add_panel_open = m.manage_mode && m.works.len() == 0u64
+    m.add_panel_open = false
     m.import_notice = ""
     m.import_save_error = ""
     m.import_approve_error = ""
@@ -3780,6 +3890,7 @@ pub fn Model.refresh_all_works(mut m: Model) {
 
 pub fn Model.enter_imports(mut m: Model) {
     m.more_open = false
+    m.palette_open = false
     m.manage_mode = true
     m.screen = .Imports
     m.view_rev = m.view_rev + 1u64
@@ -3815,6 +3926,7 @@ pub fn Model.refresh_sync_archive(mut m: Model) {
 
 pub fn Model.enter_devices(mut m: Model) {
     m.more_open = false
+    m.palette_open = false
     m.manage_mode = true
     m.screen = .Devices
     m.view_rev = m.view_rev + 1u64
@@ -4089,28 +4201,23 @@ pub fn Model.lookup_metadata(mut m: Model) {
 }
 
 pub fn Model.toggle_add_panel(mut m: Model) {
-    if !m.manage_mode { return }
     m.add_panel_open = !m.add_panel_open
     if m.add_panel_open { m.view_rev = m.view_rev + 1u64 }
 }
 
+/// Compatibility helper retained after retiring the global Manage/Done gate in Design 11.
+/// Never locks out navigation; only closes open editors if invoked.
 pub fn Model.toggle_manage_mode(mut m: Model) {
-    m.manage_mode = !m.manage_mode
+    m.manage_mode = true
     m.work_actions_open = false
-    if !m.manage_mode {
-        m.add_panel_open = false
-        m.work_edit_open = false
-        m.options_edit_open = false
-        m.selected_copy_id = ""
-        m.delete_confirm = false
-        if m.screen == .Imports || m.screen == .Jobs || m.screen == .Devices || m.screen == .Options {
-            m.enter_dashboard()
-        }
-    }
+    m.add_panel_open = false
+    m.work_edit_open = false
+    m.options_edit_open = false
+    m.selected_copy_id = ""
+    m.delete_confirm = false
 }
 
 pub fn Model.toggle_work_edit(mut m: Model) {
-    if !m.manage_mode { return }
     m.work_edit_open = !m.work_edit_open
     m.work_actions_open = false
     if m.work_edit_open {
@@ -4124,7 +4231,6 @@ pub fn Model.toggle_work_edit(mut m: Model) {
 }
 
 pub fn Model.toggle_options_edit(mut m: Model) {
-    if !m.manage_mode { return }
     m.options_edit_open = !m.options_edit_open
 }
 
@@ -4181,6 +4287,7 @@ pub fn Model.open_work(mut m: Model, id: str) {
     if id.len() == 0 { return }
     m.screen = .WorkDetail
     m.work_tab = 0u8
+    m.palette_open = false
     m.quick_actions_work_id = ""
     m.work_actions_open = false
     m.work_edit_open = false
@@ -4514,9 +4621,22 @@ pub fn Model.open_app_update(mut m: Model) {
 }
 
 pub fn Model.app_set_reader_theme(mut m: Model, theme: u64) {
-    let next = if theme <= 2u64 { theme } else { 0u64 }
+    let next = if theme <= 4u64 { theme } else { 0u64 }
     if next == m.app_reader_theme { return }
     m.app_reader_theme = next
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.app_set_reader_font_family(mut m: Model, family: u64) {
+    let next = if family <= 2u64 { family } else { 0u64 }
+    if next == m.app_reader_font_family { return }
+    m.app_reader_font_family = next
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.app_set_reader_two_col(mut m: Model, two_col: bool) {
+    if m.app_reader_two_col == two_col { return }
+    m.app_reader_two_col = two_col
     m.app_reader_prefs_dirty = true
 }
 
@@ -4584,6 +4704,8 @@ pub fn Model.app_reader_continuous(mut m: Model, continuous: bool) {
 
 pub fn Model.app_reader_reset(mut m: Model) {
     m.app_reader_theme = 0u64
+    m.app_reader_font_family = 0u64
+    m.app_reader_two_col = true
     m.app_reader_font = 16u64
     m.app_reader_line_milli = 1400u64
     m.app_reader_margin = 16u64
@@ -4594,7 +4716,9 @@ pub fn Model.app_reader_reset(mut m: Model) {
 
 pub fn Model.clear_session(mut m: Model, message: str) {
     m.screen = .Login
-    m.manage_mode = false
+    m.manage_mode = true
+    m.media_kind_filter = ""
+    m.group_by_series = false
     m.work_edit_open = false
     m.options_edit_open = false
     m.add_panel_open = false
@@ -4845,7 +4969,7 @@ pub fn Model.handle_back(mut m: Model) -> bool {
         m.toggle_options_edit()
         return true
     }
-    if m.screen == .Imports || m.screen == .Jobs || m.screen == .Devices || m.screen == .Options {
+    if m.screen == .Explore || m.screen == .Imports || m.screen == .Jobs || m.screen == .Devices || m.screen == .Options {
         m.enter_dashboard()
         return true
     }
@@ -4904,6 +5028,7 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .OptionsGet => m.on_options_get(status, body)
         .OptionsSave => m.on_options_save(status, body)
         .CollectionAction => m.on_collection_action(status, body)
+        .BulkStep => m.on_bulk_step(status, body)
         .Download => m.on_download(status, body)
         .None => {}
     }
@@ -5523,6 +5648,264 @@ priv fn Model.on_delete_work(mut m: Model, status: u32, body: str) {
         return
     }
     m.delete_error = problem_message(status, body, "Could not delete the book")
+}
+
+// ---- Phase 3: Desktop workbench (view mode, bulk selection, inspector, command palette) ----
+
+pub fn Model.set_catalog_view_mode(mut m: Model, mode: u8) {
+    let clamped = if mode > 2u8 { 0u8 } else { mode }
+    m.catalog_view_mode = clamped
+    m.catalog_list_view = clamped == 1u8
+    m.view_rev = m.view_rev + 1u64
+}
+
+pub fn Model.is_work_selected(m: Model, id: str) -> bool {
+    let n = m.selected_work_ids.len()
+    for i in 0..n {
+        if m.selected_work_ids[i] == id { return true }
+    }
+    false
+}
+
+pub fn Model.toggle_select_work(mut m: Model, id: str) {
+    if id.len() == 0u64 { return }
+    let next: Vec<str> = Vec.new<str>()
+    let found = false
+    let n = m.selected_work_ids.len()
+    for i in 0..n {
+        if m.selected_work_ids[i] == id {
+            found = true
+        } else {
+            next.push(m.selected_work_ids[i].clone())
+        }
+    }
+    if !found {
+        next.push(id.clone())
+        m.inspector_work_id = id.clone()
+        m.inspector_open = true
+    }
+    m.selected_work_ids = move next
+    if m.selected_work_ids.len() == 0u64 { m.bulk_confirm_delete = false }
+}
+
+pub fn Model.toggle_bulk_select_mode(mut m: Model) {
+    m.bulk_select_mode = !m.bulk_select_mode
+    if !m.bulk_select_mode {
+        m.selected_work_ids = Vec.new<str>()
+        m.bulk_confirm_delete = false
+    }
+}
+
+pub fn Model.select_all_works_on_page(mut m: Model, page_size: u64) {
+    let total = m.works.len()
+    if total == 0u64 || page_size == 0u64 { return }
+    let pages = (total + page_size - 1u64) / page_size
+    let page = if m.catalog_page < pages { m.catalog_page } else { pages - 1u64 }
+    let start = page * page_size
+    let end = start + page_size
+    if end > total { end = total }
+    let all_selected = true
+    for i in start..end {
+        if !m.is_work_selected(m.works[i].id.clone()) {
+            all_selected = false
+        }
+    }
+    if all_selected {
+        let next: Vec<str> = Vec.new<str>()
+        let n = m.selected_work_ids.len()
+        for j in 0..n {
+            let sid = m.selected_work_ids[j].clone()
+            let on_page = false
+            for i in start..end {
+                if m.works[i].id == sid { on_page = true }
+            }
+            if !on_page { next.push(sid) }
+        }
+        m.selected_work_ids = move next
+        if m.selected_work_ids.len() == 0u64 { m.bulk_confirm_delete = false }
+        return
+    }
+    for i in start..end {
+        let wid = m.works[i].id.clone()
+        if !m.is_work_selected(wid.clone()) {
+            m.selected_work_ids.push(wid)
+        }
+    }
+}
+
+pub fn Model.clear_work_selection(mut m: Model) {
+    m.selected_work_ids = Vec.new<str>()
+    m.bulk_confirm_delete = false
+}
+
+pub fn Model.inspect_work(mut m: Model, id: str) {
+    if id.len() == 0u64 { return }
+    m.inspector_work_id = id.clone()
+    m.inspector_open = true
+}
+
+pub fn Model.toggle_inspector(mut m: Model) {
+    m.inspector_open = !m.inspector_open
+}
+
+pub fn Model.close_inspector(mut m: Model) {
+    m.inspector_work_id = ""
+    m.inspector_open = false
+}
+
+pub fn Model.start_bulk_collection(mut m: Model, kind: str, collection_id: str, present: bool) {
+    if m.bulk_busy || collection_id.len() == 0u64 || m.selected_work_ids.len() == 0u64 { return }
+    let pending: Vec<str> = Vec.new<str>()
+    let n = m.selected_work_ids.len()
+    for i in 0..n {
+        pending.push(m.selected_work_ids[i].clone())
+    }
+    m.bulk_pending_ids = move pending
+    m.bulk_action_kind = if kind == "library" { "add_library".clone() } else if present { "add_shelf".clone() } else { "remove_shelf".clone() }
+    m.bulk_target_id = collection_id.clone()
+    m.bulk_done_count = 0u64
+    m.bulk_busy = true
+    m.step_bulk_queue()
+}
+
+pub fn Model.arm_bulk_delete(mut m: Model) {
+    if m.bulk_busy || m.selected_work_ids.len() == 0u64 { return }
+    m.bulk_confirm_delete = true
+}
+
+pub fn Model.cancel_bulk_delete(mut m: Model) {
+    m.bulk_confirm_delete = false
+}
+
+pub fn Model.confirm_bulk_delete(mut m: Model) {
+    if m.bulk_busy || m.selected_work_ids.len() == 0u64 {
+        m.bulk_confirm_delete = false
+        return
+    }
+    let pending: Vec<str> = Vec.new<str>()
+    let n = m.selected_work_ids.len()
+    for i in 0..n {
+        pending.push(m.selected_work_ids[i].clone())
+    }
+    m.bulk_pending_ids = move pending
+    m.bulk_action_kind = "delete".clone()
+    m.bulk_target_id = ""
+    m.bulk_done_count = 0u64
+    m.bulk_confirm_delete = false
+    m.bulk_busy = true
+    m.step_bulk_queue()
+}
+
+pub fn Model.step_bulk_queue(mut m: Model) {
+    let wid_opt: Option<str> = try { Option.Some(m.bulk_pending_ids.pop()?) } catch { _ => Option.None }
+    let .Some(wid) = wid_opt else {
+        let count = m.bulk_done_count
+        let was_delete = m.bulk_action_kind == "delete"
+        m.bulk_busy = false
+        m.bulk_action_kind = ""
+        m.bulk_target_id = ""
+        m.bulk_done_count = 0u64
+        m.selected_work_ids = Vec.new<str>()
+        m.bulk_select_mode = false
+        let msg = if was_delete { "Deleted " } else { "Updated " }
+        msg.push_u64(count)
+        msg.push(if count == 1u64 { " book" } else { " books" })
+        m.notify_done(msg)
+        m.refresh_works()
+        return
+    }
+    let req_id = if m.bulk_action_kind == "delete" {
+        let path = work_detail_path(wid.clone())
+        m.outbox.enqueue("DELETE", path, "", m.csrf.clone(), .BulkStep)
+    } else {
+        let kind = if m.bulk_action_kind == "add_library" { "library".clone() } else { "collection".clone() }
+        let present = m.bulk_action_kind != "remove_shelf"
+        let path = collection_items_path(kind, m.bulk_target_id.clone())
+        let body = collection_item_body(wid.clone(), present)
+        m.outbox.enqueue("POST", path, body, m.csrf.clone(), .BulkStep)
+    }
+    if req_id == 0u64 {
+        // Put the item back and notify if outbox is momentarily full.
+        m.bulk_pending_ids.push(wid)
+        m.bulk_busy = false
+        m.notify_problem("Bulk action paused: another request is in progress")
+    }
+}
+
+priv fn Model.on_bulk_step(mut m: Model, status: u32, body: str) {
+    if status == 401u32 {
+        m.bulk_busy = false
+        m.bulk_pending_ids = Vec.new<str>()
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    if status >= 200u32 && status < 300u32 {
+        m.bulk_done_count = m.bulk_done_count + 1u64
+        m.step_bulk_queue()
+        return
+    }
+    m.bulk_busy = false
+    m.bulk_pending_ids = Vec.new<str>()
+    m.bulk_action_kind = ""
+    m.bulk_target_id = ""
+    m.notify_problem(problem_message(status, body, "Bulk action failed"))
+}
+
+pub fn Model.open_palette(mut m: Model) {
+    m.more_open = false
+    m.quick_actions_work_id = ""
+    m.work_actions_open = false
+    m.palette_open = true
+    m.palette_query = ""
+}
+
+pub fn Model.close_palette(mut m: Model) {
+    m.palette_open = false
+    m.palette_query = ""
+}
+
+pub fn Model.toggle_palette(mut m: Model) {
+    if m.palette_open {
+        m.close_palette()
+    } else {
+        m.open_palette()
+    }
+}
+
+pub fn Model.set_palette_query(mut m: Model, move q: str) {
+    m.palette_query = move q
+}
+
+pub fn Model.close_all_overlays(mut m: Model) {
+    m.palette_open = false
+    m.palette_query = ""
+    m.more_open = false
+    m.quick_actions_work_id = ""
+    m.work_actions_open = false
+    m.delete_confirm = false
+    m.bulk_confirm_delete = false
+    m.revoke_confirm_id = ""
+    m.organize_panel_open = false
+}
+
+pub fn Model.palette_matching_works(m: Model) -> Vec<Work> {
+    let out: Vec<Work> = Vec.new<Work>()
+    let q = std.text.lower(m.palette_query.trim().clone())
+    let n = m.works.len()
+    for i in 0..n {
+        if out.len() >= 6u64 { break }
+        let w = m.works[i].clone()
+        if q.len() == 0u64 {
+            out.push(w)
+        } else {
+            let t = std.text.lower(w.title.clone())
+            let a = std.text.lower(join_authors(w.authors.clone()))
+            if t.contains(q.clone()) || a.contains(q.clone()) {
+                out.push(w)
+            }
+        }
+    }
+    out
 }
 
 priv fn Model.on_overview(mut m: Model, status: u32, body: str) {

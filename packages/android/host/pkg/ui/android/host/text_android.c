@@ -40,7 +40,7 @@
 #define BLOOD_PAINT_LINEAR_TEXT_FLAG   64
 #define BLOOD_PAINT_SUBPIXEL_TEXT_FLAG 128
 
-static const jint k_face_weights[BLOOD_TEXT_FACE_SLOTS] = { 400, 500, 600, 700, 400, 300, 400 };
+static const jint k_face_weights[BLOOD_TEXT_FACE_SLOTS] = { 400, 500, 600, 700, 400, 400, 400 };
 
 // Widths that Android measured before. Every presented frame measures each visible line again, and
 // each of those is a call into Java. A full slot is replaced.

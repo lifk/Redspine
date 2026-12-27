@@ -195,10 +195,11 @@ export function createAnnouncer(politeEl, assertiveEl) {
   return { announce, destroy }
 }
 
-const AUTHENTICATED_SCREENS = new Set(['home', 'catalog', 'work', 'imports', 'jobs', 'devices', 'options', 'shell'])
+const AUTHENTICATED_SCREENS = new Set(['home', 'catalog', 'explore', 'work', 'imports', 'jobs', 'devices', 'options', 'shell'])
 const SHELL_SCREEN_META = {
   home: { label: 'Home', nav: 'Home' },
   catalog: { label: 'Library', nav: 'Library' },
+  explore: { label: 'Explore', nav: 'Explore' },
   work: { label: 'Book', nav: 'Library' },
   imports: { label: 'Add books', nav: 'Imports' },
   jobs: { label: 'Activity', nav: 'Activity' },
@@ -215,6 +216,7 @@ const NAV_LABELS = {
   home: 'Home',
   library: 'Library',
   catalog: 'Library',
+  explore: 'Explore',
   work: 'Library',
   imports: 'Imports',
   jobs: 'Jobs',
@@ -250,6 +252,7 @@ export function deriveShellState(frame, previousScreen = 'unknown') {
     const key = viewing.toLowerCase()
     if (key === 'home') screen = 'home'
     else if (key === 'library') screen = 'catalog'
+    else if (key === 'explore') screen = 'explore'
     else if (key === 'book details') screen = 'work'
     else if (key === 'imports') screen = 'imports'
     else if (key === 'jobs') screen = 'jobs'
@@ -267,6 +270,7 @@ export function deriveShellState(frame, previousScreen = 'unknown') {
     else if (names.has('Save options') || names.has('Enable IRC acquisition') || names.has('Disable IRC acquisition')) screen = 'options'
     else if (names.has('Upload file') || names.has('Request book')) screen = 'imports'
     else if (names.has('Resume reading') || names.has('Add a book')) screen = 'home'
+    else if (allText.includes('Browse by format')) screen = 'explore'
     else if (allText.includes('Upload files, request a title')) screen = 'imports'
     else if (allText.includes('Pair your reader and keep reading in sync')) screen = 'devices'
     else if (allText.includes('Book requests and metadata providers')) screen = 'options'
@@ -2383,6 +2387,12 @@ export async function start(opts = {}) {
     const inSurface = node => !!node && (surface.contains(node) || access.contains(node) || accessOverlay.contains(node))
     listen(window, 'keydown', e => {
       if (tornDown || ui.dead) return
+      if (!e.defaultPrevented && !e.isComposing && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey
+          && typeof e.key === 'string' && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        if (!e.repeat) send(ev.key, 1, 107)
+        return
+      }
       const noMod = !e.metaKey && !e.ctrlKey && !e.altKey
       let needKeyModeSync = false
       if (noMod && !e.isComposing && !e.defaultPrevented && (e.key === 'Tab' || (!isTextTarget(e.target) && isNavKey(e.key)))) {

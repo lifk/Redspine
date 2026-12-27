@@ -793,3 +793,68 @@ test "app update manifest parsing and check state transitions" {
     redspine_android_core.update(mut up, redspine_android_core.Msg.UpdateCheckFailed("offline".clone()))
     assert !up.update_checking && up.update_error == "offline" && !up.update_available
 }
+
+test "reader 5 themes, font family, two-col config roundtrip, scrubber, and pdf dim" {
+    let s = redspine_android_core.AppState {}
+    redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderTheme(3u64))
+    assert s.reader_prefs.theme == 3u64
+    redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderTheme(4u64))
+    assert s.reader_prefs.theme == 4u64
+    redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderTheme(9u64))
+    assert s.reader_prefs.theme == 0u64
+    redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFontFamily(1u64))
+    assert s.reader_prefs.font_family == 1u64
+    redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFontFamily(9u64))
+    assert s.reader_prefs.font_family == 0u64
+    redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderTwoColumn(false))
+    assert !s.reader_prefs.two_column && s.want_relayout
+    redspine_android_core.update(mut s, redspine_android_core.Msg.PdfToggleDim)
+    assert s.pdf_dim
+    redspine_android_core.update(mut s, redspine_android_core.Msg.PdfToggleDim)
+    assert !s.pdf_dim
+
+    let cfg = redspine_android_core.AppConfig {
+        reader_theme: 3u64,
+        reader_font_family: 2u64,
+        reader_two_col: false,
+        reader_continuous: false,
+    }
+    let parsed = redspine_android_core.parse_config(redspine_android_core.format_config(cfg))
+    assert parsed.reader_theme == 3u64 && parsed.reader_font_family == 2u64 && !parsed.reader_two_col && !parsed.reader_continuous
+}
+
+test "foldable two-column spread steps by 2 pages and records dwell evidence for both" {
+    let pages: Vec<redspine_android_core.reader.ReaderPage> = []
+    for idx in 0..4u64 {
+        let start = idx * 100u64
+        pages.push(redspine_android_core.reader.ReaderPage {
+            flow_index: 0u64, page_index: idx, flow_href: "ch1.xhtml".clone(),
+            global_start: start, global_end: start + 100u64, progression_milli: idx * 200u64,
+            ranges: [redspine_android_core.ranges.Range { start: start, end: start + 100u64 }],
+            lines: ["Page line".clone()],
+            line_ranges: [redspine_android_core.reader.ReaderLine { text: "Page line".clone(), start: start, end: start + 100u64 }],
+        })
+    }
+    let book = redspine_android_core.reader.ReaderBook {
+        work_id: "w1".clone(), asset_id: "a1".clone(), title: "Spread".clone(), authors: "A".clone(),
+        coord_total: 400u64, coord_version: "epub_text_v1".clone(), kind: "epub".clone(),
+        pages: pages,
+    }
+    let s = redspine_android_core.AppState {
+        paired: true, device_id: "d1".clone(), viewport_w: 712u64, viewport_h: 840u64,
+        reader_prefs: redspine_android_core.reader.ReaderPrefs { continuous: false, two_column: true },
+    }
+    s.now_ns = 1_000_000_000u64
+    redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderLoaded(book, 0u64, false, 0u64))
+    assert redspine_android_core.reader_spread_active(s)
+    s.now_ns = s.page_shown_ns + redspine_android_core.reader.PAGE_DWELL_NS + 1u64
+    let before_ops = s.outbox.len()
+    redspine_android_core.update(mut s, redspine_android_core.Msg.NextPage)
+    assert s.reader_page == 2u64
+    // Both visible pages (0 and 1) should emit dwell evidence plus position update for page 2.
+    assert s.outbox.len() >= before_ops + 3u64
+    redspine_android_core.update(mut s, redspine_android_core.Msg.PrevPage)
+    assert s.reader_page == 0u64
+    redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderJumpPercent(80u64))
+    assert s.reader_page == 2u64
+}

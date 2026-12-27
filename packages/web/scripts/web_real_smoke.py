@@ -195,7 +195,7 @@ def scroll_surface_top(m, steps=14):
     # Wheel to the top of the active scroll container so work-detail tabs are in view.
     for _ in range(steps):
         wheel_delta(m, -700)
-    time.sleep(0.12)
+    time.sleep(0.4)
 
 
 def bring_control(m, label, direction=1, max_steps=24, index=0):
@@ -208,26 +208,29 @@ if (s) {
   if (r.top < 8) window.scrollBy(0, Math.max(-200, r.top - 8));
 }
 return 1;""")
-    for _ in range(max_steps):
+    for step in range(max_steps):
         r = control_rect(m, label, index)
         if r and r["y"] > r["sTop"] + 8 and r["y"] < r["sBottom"] - 8 and r.get("h", 0) >= 8:
             return r
         if r:
             wheel_delta(m, -180 if r["y"] <= r["sTop"] + 8 else 180)
         else:
-            wheel_delta(m, direction * 180)
+            wheel_delta(m, direction * 180 if step < max_steps // 2 else -direction * 220)
         time.sleep(0.16)
     st = m.state()
     raise AssertionError(f"control {label!r} not visible; rect={control_rect(m, label)}; controls={st['controls'][-12:]}; screen={st['screenText'][-260:]!r}")
 
 
 def wait_control(m, label, direction=1, timeout=25.0, index=0):
-    deadline = time.time() + timeout
+    started = time.time()
+    deadline = started + timeout
+    half = started + timeout / 2.0
     consumed = []
     while time.time() < deadline:
         if control_rect(m, label, index):
             return bring_control(m, label, direction, index=index)
-        consumed.append(wheel_delta(m, direction * 180))
+        step_dir = direction if time.time() < half else -direction
+        consumed.append(wheel_delta(m, step_dir * 200))
         time.sleep(0.18)
     st = m.state()
     raise AssertionError(f"timeout waiting for control {label!r}; rect={control_rect(m, label)}; consumed={consumed[:8]}/{len(consumed)}; controls={st['controls']}; screen={st['screenText'][:400]!r}")
@@ -415,6 +418,7 @@ def main():
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         m = ws.Marionette(marionette_port)
+        m.cmd("WebDriver:SetWindowRect", {"width": 1280, "height": 900})
         m.cmd("WebDriver:Navigate", {"url": f"{base}/view"})
 
         # 1. First run -> Setup screen served from real /view bundle.
@@ -430,28 +434,24 @@ def main():
         ws.wait_for(m, lambda s: any(c == "input:Username=luis" for c in s["controls"]), "setup typed")
         m.click("button[aria-label='Create library']")
         st = ws.wait_for(m, lambda s: ws.control(s, "button:Sign out") and ws.control(s, "button:Refresh")
-                         and "Signed in as luis" in s["screenText"]
+                         and "Owner" in s["screenText"]
                          and "Welcome back, luis" in s["screenText"]
                          and "Recently added" in s["screenText"]
                          and "Loading library" not in s["screenText"], "dashboard after setup", timeout=25.0)
         assert "Luis Library" in st["screenText"], st["screenText"]
         assert "redspine_admin" not in st["cookie"], st["cookie"]
-        assert ws.control(st, "button:Manage") is not None, st["controls"]
-        assert ws.control(st, "button:Imports") is None, st["controls"]
+        assert ws.control(st, "button:Imports") is not None and ws.control(st, "button:Explore") is not None, st["controls"]
         m.shot(str(EVIDENCE / "real-dashboard-empty.png"))
-        log.append(f"setup+auto-login OK in viewing mode (Manage toggle present, admin nav hidden); dashboard text={st['screenText']!r}")
+        log.append(f"setup+auto-login OK (Manage gate retired; nav directly visible); dashboard text={st['screenText']!r}")
         m.click("button[aria-label='Library']")
-        st = ws.wait_for(m, lambda s: "Every book on your shelves" in s["screenText"]
+        st = ws.wait_for(m, lambda s: "Books, novels, manga and webtoons" in s["screenText"]
                          and "Loading catalog" not in s["screenText"], "empty library after setup", timeout=25.0)
         assert "No books yet" in st["screenText"], st["screenText"]
-        assert ws.control(st, "button:Add a book") is None and ws.control(st, "input:Title") is None, st["controls"]
         log.append(f"library empty state text={st['screenText']!r}")
         m.shot(str(EVIDENCE / "real-empty-catalog.png"))
-        m.click("button[aria-label='Manage']")
-        st = ws.wait_for(m, lambda s: ws.control(s, "button:Done") is not None
-                         and ws.control(s, "button:Imports") is not None, "manage mode enabled", timeout=10.0)
-        click_label(m, "Add a book", direction=1)
-        st = ws.wait_for(m, lambda s: ws.control(s, "input:Title") is not None, "add panel opened in manage mode", timeout=10.0)
+        if ws.control(st, "input:Title") is None:
+            click_label(m, "Add a book", direction=1)
+        st = ws.wait_for(m, lambda s: ws.control(s, "input:Title") is not None, "add panel opened", timeout=10.0)
 
         # 3. Add first book through the UI (CSRF POST /api/v1/works).
         m.type_into("input[aria-label='Title']", "The Left Hand of Darkness")
@@ -521,22 +521,19 @@ def main():
         log.append("re-login submits with Enter from the Password field")
         st = ws.wait_for(m, lambda s: "Piranesi" in s["screenText"]
                          and "The Left Hand of Darkness" in s["screenText"]
-                         and "Signed in as luis" in s["screenText"]
+                         and "Owner" in s["screenText"]
                          and "Welcome back, luis" in s["screenText"], "dashboard after re-login", timeout=25.0)
         assert "redspine_admin" not in st["cookie"], st["cookie"]
         storage = m.val(m.cmd("WebDriver:ExecuteScript", {
             "script": "return JSON.stringify({local: {...localStorage}, session: {...sessionStorage}})", "args": []}))
         assert storage == '{"local":{},"session":{}}', storage
-        assert ws.control(st, "button:Manage") is not None and ws.control(st, "button:Imports") is None, st["controls"]
+        assert ws.control(st, "button:Imports") is not None, st["controls"]
         m.shot(str(EVIDENCE / "real-login-again.png"))
-        log.append(f"re-login after reload shows viewing-mode dashboard with both books; cookie HttpOnly; web storage={storage}")
+        log.append(f"re-login after reload shows dashboard with both books; cookie HttpOnly; web storage={storage}")
 
         # 7. Library management: file upload via the Blood/host upload bridge.
         fixture = REPO / "spikes/s1-s2-reader/fixtures/mini.epub"
         assert fixture.is_file(), fixture
-        m.click("button[aria-label='Manage']")
-        ws.wait_for(m, lambda s: ws.control(s, "button:Done") is not None
-                    and ws.control(s, "button:Imports") is not None, "manage mode after re-login", timeout=10.0)
         m.click("button[aria-label='Imports']")
         st = ws.wait_for(m, lambda s: ws.control(s, "button:Upload file")
                          and "No staged imports yet" in s["screenText"]
@@ -657,12 +654,12 @@ def main():
             ("Copy lent to", "Sam"),
             ("Copy notes", "Borrowed by Sam"),
         ]:
-            bring_control(m, label, direction=-1)
+            bring_control(m, label, direction=1)
             css = f"input[aria-label='{label}']"
             exec_js(m, "const el = document.querySelector(arguments[0]); if (el) { el.focus(); el.setSelectionRange(0, el.value.length); } return 'ok';", [css])
             m.type_into(css, value)
             ws.wait_for(m, lambda s, label=label, value=value: any(c == f"input:{label}={value}" for c in s["controls"]), f"copy field {label} typed")
-        click_label(m, "Save copy", direction=-1)
+        click_label(m, "Save copy", direction=1)
         st = wait_text(m, "Copy updated", direction=-1, timeout=20.0)
         assert any("Print copy" in part and "Lent" in part and "Fair" in part and "Shelf C" in part and "Lent to Sam" in part for part in st["screenText"].split(" | ")), st["screenText"]
         assert "Copy notes: Borrowed by Sam" in st["screenText"], st["screenText"]
@@ -670,7 +667,7 @@ def main():
         log.append("work detail physical copy add + edit updated ownership=lent condition=fair location='Shelf C' notes='Borrowed by Sam'")
         # 9b. Metadata sources panel: lock/unlock a field and (offline fixture) re-enrich work.
         scroll_surface_top(m)
-        click_label(m, "Metadata & cover", direction=1)
+        click_label(m, "Metadata", direction=1)
         wait_text(m, "Import & update metadata", direction=1, timeout=15.0)
         click_label(m, "Lock current value", direction=1)
         st = wait_text(m, "Metadata lock updated", direction=-1, timeout=20.0)
@@ -679,7 +676,7 @@ def main():
         st = wait_text(m, "Metadata lock updated", direction=-1, timeout=20.0)
         assert any(c.startswith("button:Lock current value") for c in st["controls"]), st["controls"]
         if SKIP_PUBLIC:
-            type_label(m, "ISBN", "9780441013593", direction=1)
+            type_label(m, "ISBN", "9780441013593", direction=-1)
             click_label(m, "Re-enrich from providers", direction=1)
             st = wait_text(m, "Metadata enriched — review suggestions below", direction=-1, timeout=30.0)
             st = wait_text(m, "Built-in lookup", direction=1, timeout=20.0)
@@ -1061,6 +1058,7 @@ return 'installed';""")
         log.append("mock TLS IRC/DCC server verified PING/VERSION/search/echo/DCC transfer (MOCK_OK)")
         # Phone-first visual captures against the real populated server (390x844 surface).
         def phone_surface(w=390, h=844):
+            m.cmd("WebDriver:SetWindowRect", {"width": 1280, "height": max(h + 120, 960)})
             js = ("const s=document.getElementById('surface');"
                   f"s.style.width='{w}px';s.style.height='{h}px';s.style.margin='0';s.style.position='relative';"
                   f"document.querySelector('.app-shell').style.height='{h}px';document.body.style.overflow='hidden';")
@@ -1074,7 +1072,7 @@ return 'installed';""")
         st = ws.wait_for(m, lambda s: "Welcome back, luis" in s["screenText"] and "Continue reading" in s["screenText"], "phone home", timeout=20.0)
         phone_shot("home")
         m.click("button[aria-label='Library']")
-        st = ws.wait_for(m, lambda s: "Every book on your shelves" in s["screenText"] and "The Quiet River" in s["screenText"], "phone library", timeout=20.0)
+        st = ws.wait_for(m, lambda s: "Books, novels, manga and webtoons" in s["screenText"] and "The Quiet River" in s["screenText"], "phone library", timeout=20.0)
         phone_shot("library")
         click_label(m, "Filters", direction=1)
         st = ws.wait_for(m, lambda s: "Filters" in s["screenText"] and ws.control(s, "button:Clear all") is not None
@@ -1082,13 +1080,13 @@ return 'installed';""")
         phone_shot("filters")
         click_label(m, "Close", direction=1)
         ws.wait_for(m, lambda s: ws.control(s, "button:Clear all") is None and "Files only: off" in s["screenText"], "phone filter sheet closed", timeout=15.0)
-        click_label(m, "Actions", direction=1, index=0)
+        click_label(m, "Book actions", direction=1, index=0)
         st = ws.wait_for(m, lambda s: "Book actions" in s["screenText"] and ws.control(s, "button:Open details") is not None, "phone quick actions sheet", timeout=15.0)
         phone_shot("quick-actions")
         click_label(m, "Close", direction=1)
-        ws.wait_for(m, lambda s: "Book actions" not in s["screenText"], "phone quick actions closed", timeout=15.0)
+        ws.wait_for(m, lambda s: ws.control(s, "button:Open details") is None, "phone quick actions closed", timeout=15.0)
         m.click("button[aria-label='More']")
-        st = ws.wait_for(m, lambda s: ws.control(s, "button:Devices") and ws.control(s, "button:Options") and ws.control(s, "button:Sign out"), "phone More sheet", timeout=15.0)
+        st = ws.wait_for(m, lambda s: ws.control(s, "button:Imports") and ws.control(s, "button:Activity") and ws.control(s, "button:Devices") and ws.control(s, "button:Options") and ws.control(s, "button:Sign out"), "phone More sheet", timeout=15.0)
         phone_shot("more")
         m.click("button[aria-label='Devices']")
         st = ws.wait_for(m, lambda s: "Pair a reader" in s["screenText"] and "Paired devices" in s["screenText"], "phone devices", timeout=20.0)
@@ -1098,16 +1096,20 @@ return 'installed';""")
         m.click("button[aria-label='Options']")
         st = ws.wait_for(m, lambda s: "Server version" in s["screenText"] and "Book requests" in s["screenText"], "phone options", timeout=20.0)
         phone_shot("options")
+        m.click("button[aria-label='More']")
+        ws.wait_for(m, lambda s: ws.control(s, "button:Imports"), "phone More imports", timeout=15.0)
         m.click("button[aria-label='Imports']")
         st = ws.wait_for(m, lambda s: "Staged imports" in s["screenText"] and "Upload file" in s["screenText"], "phone imports", timeout=20.0)
         phone_shot("imports")
+        m.click("button[aria-label='More']")
+        ws.wait_for(m, lambda s: ws.control(s, "button:Activity"), "phone More activity", timeout=15.0)
         m.click("button[aria-label='Activity']")
         st = ws.wait_for(m, lambda s: "Background jobs" in s["screenText"], "phone activity", timeout=20.0)
         phone_shot("activity")
         m.click("button[aria-label='Library']")
-        st = ws.wait_for(m, lambda s: "Every book on your shelves" in s["screenText"] and "The Quiet River" in s["screenText"], "phone library for detail", timeout=20.0)
+        st = ws.wait_for(m, lambda s: "Books, novels, manga and webtoons" in s["screenText"] and "The Quiet River" in s["screenText"], "phone library for detail", timeout=20.0)
         m.click("button[aria-label^='The Quiet River']")
-        st = ws.wait_for(m, lambda s: "Back to library" in s["screenText"] and "The Quiet River" in s["screenText"], "phone work detail", timeout=20.0)
+        st = ws.wait_for(m, lambda s: "The Quiet River" in s["screenText"] and "Reading" in s["screenText"], "phone work detail", timeout=20.0)
         phone_shot("work-detail")
         scroll_surface_top(m)
         click_label(m, "Reading", direction=1)
@@ -1118,7 +1120,7 @@ return 'installed';""")
         ws.wait_for(m, lambda s: "Ebook edition" in s["screenText"] and ws.control(s, "button:Download") is not None, "phone work detail Copies tab", timeout=15.0)
         phone_shot("work-detail-copies")
         scroll_surface_top(m)
-        click_label(m, "Metadata & cover", direction=1)
+        click_label(m, "Metadata", direction=1)
         ws.wait_for(m, lambda s: "Metadata & cover" in s["screenText"] and ws.control(s, "button:Edit book") is not None, "phone work detail Metadata tab", timeout=15.0)
         phone_shot("work-detail-metadata")
         click_label(m, "Edit book", direction=1, index=0)

@@ -181,6 +181,59 @@ class Handler(BaseHTTPRequestHandler):
                 "entries": entries,
             })
             return
+        if path.startswith("/api/v1/works/") and path.endswith("/reading"):
+            _, sess = self._session()
+            if not sess:
+                self._problem(401, "unauthenticated", "Authentication required")
+                return
+            wid = path[len("/api/v1/works/"):-len("/reading")]
+            with self.state.lock:
+                w = next((item for item in self.state.works if item["id"] == wid), None)
+            if w is None:
+                self._problem(404, "not_found", "Work not found")
+                return
+            self._json(200, {
+                "work_id": w["id"],
+                "assets": [],
+                "reading_states": [{
+                    "asset_id": "",
+                    "status": "reading",
+                    "rating": 5,
+                    "notes": "A haunting labyrinth of statues and tides.",
+                }],
+                "annotations": [],
+            })
+            return
+        if path.startswith("/api/v1/works/") and "/" not in path[len("/api/v1/works/"):]:
+            _, sess = self._session()
+            if not sess:
+                self._problem(401, "unauthenticated", "Authentication required")
+                return
+            wid = path[len("/api/v1/works/"):]
+            with self.state.lock:
+                w = next((item for item in self.state.works if item["id"] == wid), None)
+            if w is None:
+                self._problem(404, "not_found", "Work not found")
+                return
+            self._json(200, {
+                "id": w["id"],
+                "title": w["title"],
+                "subtitle": w.get("subtitle") or "A novel of infinite halls",
+                "authors": list(w["authors"]),
+                "revision": w["revision"],
+                "description": "Inside the House, tides climb staircases and statues guard forgotten chambers.",
+                "published_year": 2020,
+                "language": "en",
+                "formats": ["epub"],
+                "has_file": True,
+                "assets": [],
+                "copies": [],
+                "collections": [],
+                "libraries": [],
+                "metadata_claims": [],
+                "metadata_locks": [],
+            })
+            return
         if path == "/api/v1/works":
             _, sess = self._session()
             if not sess:

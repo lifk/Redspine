@@ -979,6 +979,30 @@ export async function renderer(back, fail, overlay = null) {
   return ['Canvas 2D', draw, () => {}]
 }
 
+function truncateToWidth(ink, text, maxW) {
+  if (!(maxW > 12) || !text || text.length <= 2) return text
+  if (ink.measureText(text).width <= maxW + 0.5) return text
+  const ell = '…'
+  if (ink.measureText(ell).width > maxW) return ''
+  let lo = 1
+  let hi = text.length - 1
+  let best = ''
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    // Avoid slicing inside a UTF-16 surrogate pair.
+    const ch = text.charCodeAt(mid - 1)
+    const end = (ch >= 0xd800 && ch <= 0xdbff && mid > 1) ? mid - 1 : mid
+    const cand = text.slice(0, end).trimEnd() + ell
+    if (ink.measureText(cand).width <= maxW + 0.5) {
+      best = cand
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return best || ell
+}
+
 function paintRun(ink, r, scale) {
   const { text, face, size, align, ink: fill, x, y, w, h, bounds, radii } = r
   ink.save()
@@ -988,7 +1012,31 @@ function paintRun(ink, r, scale) {
     ink.font = (FACES[face] ?? FACES[0]).replace('{s}', String(size))
     ink.textAlign = ['left', 'center', 'right'][align] ?? 'left'
     ink.fillStyle = fill
-    ink.fillText(text, x + (align & 3) * w / 2, Math.round((y + h / 2) * scale) / scale, w)
+    const tx = x + (align & 3) * w / 2
+    const ty = Math.round((y + h / 2) * scale) / scale
+    const measured = ink.measureText(text).width
+    if (w < 110) {
+      const tolW = Math.max(w * 1.32, w + 16)
+      if (measured <= tolW) {
+        ink.fillText(text, tx, ty)
+      } else {
+        ink.beginPath()
+        ink.rect(x - 2, y - 2, w + 4, h + 4)
+        ink.clip()
+        const drawText = truncateToWidth(ink, text, w)
+        ink.fillText(drawText, tx, ty)
+      }
+    } else if (measured <= w + 2) {
+      ink.fillText(text, tx, ty)
+    } else if (measured <= w * 1.18) {
+      ink.fillText(text, tx, ty, w)
+    } else {
+      ink.beginPath()
+      ink.rect(x - 2, y - 2, w + 4, h + 4)
+      ink.clip()
+      const drawText = truncateToWidth(ink, text, w)
+      ink.fillText(drawText, tx, ty)
+    }
   } finally {
     ink.restore()
   }
