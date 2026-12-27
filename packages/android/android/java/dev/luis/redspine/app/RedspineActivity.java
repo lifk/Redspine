@@ -1,5 +1,6 @@
 package dev.luis.redspine.app;
 
+import android.animation.ValueAnimator;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.ContentResolver;
@@ -47,6 +48,14 @@ public class RedspineActivity extends NativeActivity {
 
     private native void rpNativeInsetsChanged();
     private native boolean rpNativeBackPressed();
+
+    public boolean rpReduceMotion() {
+        try {
+            return !ValueAnimator.areAnimatorsEnabled();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {

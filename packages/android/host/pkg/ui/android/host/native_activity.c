@@ -147,6 +147,7 @@ typedef struct BloodAndroidHost {
     bool                        frame_posted;
     bool                        retry;
     bool                        window_focused;
+    bool                        reduce_motion;
     bool                        wants_keyboard;
     bool                        keyboard_open;
     bool                        keyboard_dismissed;
@@ -700,6 +701,21 @@ static JNIEnv *blood_android_jni_env(ANativeActivity *activity, bool *attached) 
     return env;
 }
 
+static bool blood_android_read_reduce_motion(BloodAndroidHost *host) {
+    if (host == NULL || host->activity == NULL || host->activity->clazz == NULL) return false;
+    bool attached = false;
+    JNIEnv *env = blood_android_jni_env(host->activity, &attached);
+    if (env == NULL) return false;
+    bool reduced = false;
+    jmethodID method = blood_android_jni_method(env, host->activity->clazz, "rpReduceMotion", "()Z");
+    if (method != NULL) {
+        jboolean enabled = (*env)->CallBooleanMethod(env, host->activity->clazz, method);
+        if (!blood_android_jni_clear_exception(env)) reduced = (enabled == JNI_TRUE);
+    }
+    if (attached) (void)(*host->activity->vm)->DetachCurrentThread(host->activity->vm);
+    return reduced;
+}
+
 // NativeActivity's content view is not the input method's served view. Request the IME
 // on the window DecorView instead, and use its window token when hiding.
 static bool blood_android_jni_keyboard(ANativeActivity *activity, JNIEnv *env, bool show) {
@@ -858,7 +874,7 @@ static bool blood_android_dispatch_pinned(
     bool tap_was_sliding = host->tap_was_sliding;
     host->tap_was_sliding = false;
     host->event_in_flight = true;
-    uint32_t req = blood_android_event(handle, kind, mods, a, b, now_ns, false, text, text_len);
+    uint32_t req = blood_android_event(handle, kind, mods, a, b, now_ns, host->reduce_motion, text, text_len);
     blood_android_borrow_remove(slot, handle, host);
     host->event_in_flight = false;
 
@@ -2217,6 +2233,7 @@ static void blood_android_on_resume(ANativeActivity *activity) {
     blood_android_pin(host);
     bool was_paused = host->paused;
     host->paused = false;
+    host->reduce_motion = blood_android_read_reduce_motion(host);
     if (was_paused) {
         blood_android_bump_keyboard_show_seq(host);
     }
@@ -2442,6 +2459,7 @@ static void blood_android_on_window_focus_changed(ANativeActivity *activity, int
     } else {
         bool was_focused = host->window_focused;
         host->window_focused = true;
+        host->reduce_motion = blood_android_read_reduce_motion(host);
         host->blur_pending = false;
         if (!was_focused) {
             host->keyboard_dismissed = false;
@@ -2776,6 +2794,7 @@ BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
     host->scale = blood_android_read_scale(host->config);
 
     activity->instance = host;
+    host->reduce_motion = blood_android_read_reduce_motion(host);
     activity->callbacks->onStart = blood_android_on_start;
     activity->callbacks->onResume = blood_android_on_resume;
     activity->callbacks->onSaveInstanceState = blood_android_on_save_instance_state;
