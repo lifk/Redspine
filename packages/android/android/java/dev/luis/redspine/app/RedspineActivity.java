@@ -41,6 +41,11 @@ public class RedspineActivity extends NativeActivity {
     private volatile boolean rpPickReady = false;
     private volatile String rpPickKind = "book";
     private volatile boolean rpFullscreen = false;
+    private final Object rpInsetsLock = new Object();
+    private long rpInsetsPacked = 0L;
+    private boolean rpInsetsValid = false;
+
+    private native void rpNativeInsetsChanged();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -54,6 +59,7 @@ public class RedspineActivity extends NativeActivity {
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             win.setAttributes(lp);
         }
+        View decor = win.getDecorView();
         if (Build.VERSION.SDK_INT >= 30) {
             win.setDecorFitsSystemWindows(false);
             WindowInsetsController ctl = win.getInsetsController();
@@ -62,14 +68,69 @@ public class RedspineActivity extends NativeActivity {
                         WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                                 | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
             }
-        } else {
-            View decor = win.getDecorView();
-            if (decor != null) {
-                int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
-                decor.setSystemUiVisibility(flags);
+        } else if (decor != null) {
+            int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+            decor.setSystemUiVisibility(flags);
+        }
+        if (decor != null) {
+            decor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override
+                public WindowInsets onApplyWindowInsets(final View v, WindowInsets insets) {
+                    final long packed = rpPackInsets(insets);
+                    synchronized (rpInsetsLock) {
+                        rpInsetsPacked = packed;
+                        rpInsetsValid = true;
+                    }
+                    v.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            rpNotifyInsetsChanged();
+                        }
+                    });
+                    return v.onApplyWindowInsets(insets);
+                }
+            });
+        }
+    }
+
+    private void rpNotifyInsetsChanged() {
+        try {
+            rpNativeInsetsChanged();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private long rpPackInsets(WindowInsets wi) {
+        if (wi == null) return 0L;
+        try {
+            float density = getResources().getDisplayMetrics().density;
+            if (density <= 0f) density = 1f;
+            int top;
+            int bottom;
+            int left;
+            int right;
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets bars = wi.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                Insets ime = wi.getInsets(WindowInsets.Type.ime());
+                top = bars.top;
+                left = bars.left;
+                right = bars.right;
+                bottom = Math.max(bars.bottom, ime.bottom);
+            } else {
+                top = wi.getSystemWindowInsetTop();
+                bottom = wi.getSystemWindowInsetBottom();
+                left = wi.getSystemWindowInsetLeft();
+                right = wi.getSystemWindowInsetRight();
             }
+            long qTop = Math.min(65535L, Math.max(0L, Math.round(top / density * 4f)));
+            long qBottom = Math.min(65535L, Math.max(0L, Math.round(bottom / density * 4f)));
+            long qLeft = Math.min(65535L, Math.max(0L, Math.round(left / density * 4f)));
+            long qRight = Math.min(65535L, Math.max(0L, Math.round(right / density * 4f)));
+            return (qTop << 48) | (qBottom << 32) | (qLeft << 16) | qRight;
+        } catch (Exception e) {
+            return 0L;
         }
     }
 
@@ -187,33 +248,13 @@ public class RedspineActivity extends NativeActivity {
      * values: top << 48 | bottom << 32 | left << 16 | right. Zero before the window is attached.
      */
     public long rpWindowInsets() {
+        synchronized (rpInsetsLock) {
+            if (rpInsetsValid) return rpInsetsPacked;
+        }
         try {
             WindowInsets wi = getWindow().getDecorView().getRootWindowInsets();
             if (wi == null) return 0L;
-            float density = getResources().getDisplayMetrics().density;
-            if (density <= 0f) density = 1f;
-            int top;
-            int bottom;
-            int left;
-            int right;
-            if (Build.VERSION.SDK_INT >= 30) {
-                Insets bars = wi.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                Insets ime = wi.getInsets(WindowInsets.Type.ime());
-                top = bars.top;
-                left = bars.left;
-                right = bars.right;
-                bottom = Math.max(bars.bottom, ime.bottom);
-            } else {
-                top = wi.getSystemWindowInsetTop();
-                bottom = wi.getSystemWindowInsetBottom();
-                left = wi.getSystemWindowInsetLeft();
-                right = wi.getSystemWindowInsetRight();
-            }
-            long qTop = Math.min(65535L, Math.max(0L, Math.round(top / density * 4f)));
-            long qBottom = Math.min(65535L, Math.max(0L, Math.round(bottom / density * 4f)));
-            long qLeft = Math.min(65535L, Math.max(0L, Math.round(left / density * 4f)));
-            long qRight = Math.min(65535L, Math.max(0L, Math.round(right / density * 4f)));
-            return (qTop << 48) | (qBottom << 32) | (qLeft << 16) | qRight;
+            return rpPackInsets(wi);
         } catch (Exception e) {
             return 0L;
         }

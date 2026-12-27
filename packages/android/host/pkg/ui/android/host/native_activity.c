@@ -32,6 +32,7 @@
 #include <android/looper.h>
 #include <android/native_activity.h>
 #include <android/native_window.h>
+#include <jni.h>
 
 #include "../AndroidApp.h"
 #include "android_renderer.h"
@@ -2598,6 +2599,46 @@ static void blood_android_on_low_memory(ANativeActivity *activity) {
     (void)activity;
 }
 
+// JNI bridge called from RedspineActivity's OnApplyWindowInsetsListener (after a view
+// traversal) so Blood re-reads the cached insets even when the surface dimensions did not
+// change: keyboard/IME, system bars, cutout and fold/split-screen inset updates.
+static void blood_android_notify_insets_changed(void) {
+    uint64_t tokens[UI_MAX_WINDOWS];
+    uint32_t n = 0u;
+    pthread_mutex_lock(&g_slot_mu);
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        if (g_host_slots[i].host != NULL && g_host_slots[i].gen != 0u) {
+            tokens[n++] = ((uint64_t)g_host_slots[i].gen << 32) | (uint64_t)(i + 1u);
+        }
+    }
+    pthread_mutex_unlock(&g_slot_mu);
+    for (uint32_t i = 0u; i < n; i++) {
+        BloodAndroidHost *host = blood_android_host_from_token(tokens[i]);
+        if (host == NULL) continue;
+        blood_android_pin(host);
+        if (!host->destroyed && !host->stopped && !host->trapped && host->configured &&
+            !host->paused && host->window != NULL && !host->event_in_flight) {
+            (void)blood_android_dispatch_pinned(
+                host,
+                BLOOD_ANDROID_EV_TICK,
+                0u,
+                0,
+                0,
+                blood_android_mono_ns(),
+                NULL,
+                0,
+                false);
+        }
+        (void)blood_android_unpin(host);
+    }
+}
+
+static void blood_android_jni_insets_changed(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    blood_android_notify_insets_changed();
+}
+
 extern void redspine_android_platform_set_vm(JavaVM *vm);
 extern void redspine_android_platform_set_activity(JNIEnv *env, jobject activity);
 
@@ -2607,6 +2648,22 @@ BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
     if (activity->vm != NULL) redspine_android_platform_set_vm(activity->vm);
     if (activity->env != NULL && activity->clazz != NULL) {
         redspine_android_platform_set_activity(activity->env, activity->clazz);
+        // NativeActivity loads the shared library outside our subclass's class loader, so
+        // register the inset-listener callback explicitly against this Activity class.
+        jclass activity_cls = (*activity->env)->GetObjectClass(activity->env, activity->clazz);
+        if (activity_cls != NULL) {
+            JNINativeMethod inset_method = {
+                (char *)"rpNativeInsetsChanged",
+                (char *)"()V",
+                (void *)blood_android_jni_insets_changed
+            };
+            if ((*activity->env)->RegisterNatives(activity->env, activity_cls, &inset_method, 1) != JNI_OK) {
+                (*activity->env)->ExceptionClear(activity->env);
+            }
+            (*activity->env)->DeleteLocalRef(activity->env, activity_cls);
+        } else {
+            (*activity->env)->ExceptionClear(activity->env);
+        }
     }
 
     BloodAndroidHost *host = (BloodAndroidHost *)calloc(1, sizeof(*host));
