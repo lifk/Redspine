@@ -169,6 +169,7 @@ enum Msg {
     ToggleWorkShelves
     CloseWorkShelves
     OpenRequestBook(str)
+    OpenRequestBookFor(str, str)
     CloseRequestBook
     NewCollectionName(str)
     CreateLibrary
@@ -202,6 +203,7 @@ enum Msg {
     ToggleAmazonProvider
     ToggleGoodreadsProvider
     ToggleAcqEnabled
+    ToggleIrcVerifyTls
     SaveOptions
 }
 
@@ -3158,12 +3160,47 @@ priv fn ui_work_mobile_topbar(mut v: ui.View<Msg>, s: redspine_client.model.Mode
     })
 }
 
+priv fn ui_work_has_readable_asset(w: redspine_client.model.WorkInfo) -> bool {
+    let en = w.editions.len()
+    for ei in 0..en {
+        let e = w.editions[ei].clone()
+        let cn = e.copies.len()
+        for ci in 0..cn {
+            let c = e.copies[ci].clone()
+            let an = c.assets.len()
+            for ai in 0..an {
+                let a = c.assets[ai].clone()
+                if a.state == "ready" || (a.id.len() > 0u64 && (a.format == "epub" || a.format == "pdf")) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn ui_work_primary_author(w: redspine_client.model.WorkInfo) -> str {
+    if w.authors.len() > 0u64 { w.authors[0].clone() } else { "".clone() }
+}
+
 priv fn ui_work_action_bar(mut v: ui.View<Msg>, s: redspine_client.model.Model, compact: bool, narrow: bool) {
     let _ = compact
     let _ = narrow
     let app = ui_is_app(s)
-    // Reserve the sticky bottom bar ONLY for native Android Read/Continue or active editing.
-    if !app && !s.work_edit_open { return }
+    let has_readable = false
+    let req_title = "".clone()
+    let req_author = "".clone()
+    match s.work_detail.clone() {
+        .Some(w) => {
+            has_readable = ui_work_has_readable_asset(w.clone())
+            req_title = w.title.clone()
+            req_author = ui_work_primary_author(w)
+        }
+        .None => ()
+    }
+    let show_request = !has_readable && s.opt_acq_enabled && req_title.len() > 0u64
+    // Reserve the sticky bottom bar for native Android Read/Continue, Request ebook when missing, or active editing.
+    if !app && !s.work_edit_open && !show_request { return }
     let bar_st = v.style(ui.Style {
         bg: .Some(redspine_client.theme.bg_rail()),
         border_w: 1.0,
@@ -3178,6 +3215,8 @@ priv fn ui_work_action_bar(mut v: ui.View<Msg>, s: redspine_client.model.Model, 
                 v.button_box("work-action-cancel", "Cancel", .Fill, .Fixed { pt: 44.0 }, secondary_st, Msg.ToggleWorkEdit)
                 let save_lbl = if s.work_edit_busy { "Saving…".clone() } else { "Save work metadata".clone() }
                 v.button_box("work-action-save", save_lbl, .Fill, .Fixed { pt: 44.0 }, accent_st, Msg.SaveWorkEdit)
+            } else if show_request {
+                v.button_box("work-action-request", "Request ebook", .Fill, .Fixed { pt: 44.0 }, accent_st, Msg.OpenRequestBookFor(req_title, req_author))
             } else {
                 let read_label = "Read book".clone()
                 match s.work_reading.clone() {
@@ -3197,6 +3236,14 @@ priv fn ui_work_actions_sheet(mut v: ui.View<Msg>, s: redspine_client.model.Mode
     ui_overlay_sheet(mut v, s.clone(), "work-actions", "Book actions", mobile, Msg.CloseWorkActions, |mut v| {
         let secondary_st = ui_secondary_style(mut v)
         let danger_st = ui_danger_ghost_style(mut v)
+        if s.opt_acq_enabled {
+            match s.work_detail.clone() {
+                .Some(w) => {
+                    v.button_box("work-action-request-sheet", "Request ebook", .Fill, .Fixed { pt: 44.0 }, secondary_st, Msg.OpenRequestBookFor(w.title.clone(), ui_work_primary_author(w)))
+                }
+                .None => ()
+            }
+        }
         if s.work_edit_open {
             v.button_box("work-action-edit-sheet", "Done editing", .Fill, .Fixed { pt: 44.0 }, secondary_st, Msg.ToggleWorkEdit)
         } else {
@@ -5090,6 +5137,15 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                 }
                 v.button_box("work-detail-read", read_label, .Fill, .Fixed { pt: 40.0 }, accent_st, Msg.ReadWork(s.work_detail_id.clone()))
             }
+            if s.opt_acq_enabled {
+                match s.work_detail.clone() {
+                    .Some(w) => {
+                        let req_st = if !ui_work_has_readable_asset(w.clone()) && !app_shell { accent_st } else { secondary_st }
+                        v.button_box("work-detail-request", "Request ebook", .Fill, .Fixed { pt: 38.0 }, req_st, Msg.OpenRequestBookFor(w.title.clone(), ui_work_primary_author(w)))
+                    }
+                    .None => ()
+                }
+            }
             let edit_label = if s.work_edit_open { "Done editing" } else { "Edit book" }
             v.button_box("work-edit-toggle", edit_label, .Fill, .Fixed { pt: 38.0 }, if s.work_edit_open { accent_st } else { secondary_st }, Msg.ToggleWorkEdit)
             v.button_box("refresh", "Refresh", .Fill, .Fixed { pt: 36.0 }, secondary_icon_st, Msg.Refresh)
@@ -5109,6 +5165,15 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                         if rstate == "pending" { read_label = "Continue reading".clone() }
                     }
                     v.button_box("work-detail-read", read_label, .Hug, .Hug, accent_st, Msg.ReadWork(s.work_detail_id.clone()))
+                }
+                if s.opt_acq_enabled {
+                    match s.work_detail.clone() {
+                        .Some(w) => {
+                            let req_st = if !ui_work_has_readable_asset(w.clone()) && !app_shell { accent_st } else { secondary_st }
+                            v.button_box("work-detail-request", "Request ebook", .Hug, .Hug, req_st, Msg.OpenRequestBookFor(w.title.clone(), ui_work_primary_author(w)))
+                        }
+                        .None => ()
+                    }
                 }
                 v.spacer("work-topbar-spacer", .Fill, .Hug)
                 let edit_label = if s.work_edit_open { if narrow { "Done" } else { "Done editing" } } else { if narrow { "Edit" } else { "Edit book" } }
@@ -5197,6 +5262,9 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
             let wd = s.work_detail.clone()
             if wd is .Some(w) {
                 if s.work_tab == 2u8 {
+                if s.opt_acq_enabled && !ui_work_has_readable_asset(w.clone()) {
+                    v.button_box("work-copies-request", "Request ebook", .Fill, .Fixed { pt: 44.0 }, accent_st, Msg.OpenRequestBookFor(w.title.clone(), ui_work_primary_author(w)))
+                }
                 if w.editions.len() == 0u64 {
                     v.text("work-detail-empty", "No editions or assets recorded.", muted_st)
                 }
@@ -6716,6 +6784,8 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                                                     v.field("opt-nick", "Client nick", s.opt_irc_nick, ui.FieldSpec { style: field_st }, on_opt_nick)
                                                     v.text("opt-ca-label", "CA file (optional)", label_st)
                                                     v.field("opt-ca", "CA file (optional)", s.opt_irc_ca_file, ui.FieldSpec { style: field_st }, on_opt_ca_file)
+                                                    v.button_styled("opt-verify-tls-toggle", if s.opt_irc_verify_tls { "Verify IRC TLS cert: on" } else { "Verify IRC TLS cert: off" }, secondary_st, Msg.ToggleIrcVerifyTls)
+                                                    ui_para(mut v, "opt-verify-tls-hint", "Off by default for self-signed IRC servers like IRCHighway. Always verified when a CA file is set.", caption_st)
                                                     v.text("opt-timeout-label", "Timeout (ms)", label_st)
                                                     v.field("opt-timeout", "Timeout (ms)", s.opt_irc_timeout_ms, ui.FieldSpec { style: field_st }, on_opt_timeout)
                                                 })
@@ -6748,6 +6818,8 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                                                 })
                                                 v.text("opt-ca-label", "CA file (optional)", label_st)
                                                 v.field("opt-ca", "CA file (optional)", s.opt_irc_ca_file, ui.FieldSpec { style: field_st }, on_opt_ca_file)
+                                                v.button_styled("opt-verify-tls-toggle", if s.opt_irc_verify_tls { "Verify IRC TLS cert: on" } else { "Verify IRC TLS cert: off" }, secondary_st, Msg.ToggleIrcVerifyTls)
+                                                ui_para(mut v, "opt-verify-tls-hint", "Off by default for self-signed IRC servers like IRCHighway. Always verified when a CA file is set.", caption_st)
                                             }
                                         })
                                         if narrow {
@@ -7120,6 +7192,7 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.ToggleWorkShelves => { s.work_shelves_open = !s.work_shelves_open }
         Msg.CloseWorkShelves => { s.work_shelves_open = false }
         Msg.OpenRequestBook(prefill) => s.open_request_book(prefill)
+        Msg.OpenRequestBookFor(title, author) => s.open_request_book_for(title, author)
         Msg.CloseRequestBook => s.close_request_book()
         Msg.AskRevokeDevice(id) => s.ask_revoke_device(id)
         Msg.CancelRevokeDevice => s.cancel_revoke_device()
@@ -7395,6 +7468,11 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         }
         Msg.ToggleAcqEnabled => {
             s.opt_acq_enabled = !s.opt_acq_enabled
+            s.options_error = ""
+            s.options_notice = ""
+        }
+        Msg.ToggleIrcVerifyTls => {
+            s.opt_irc_verify_tls = !s.opt_irc_verify_tls
             s.options_error = ""
             s.options_notice = ""
         }

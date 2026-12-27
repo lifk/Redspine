@@ -196,14 +196,17 @@ static int tls_handshake(redspine_tls_conn *c, uint32_t timeout_ms, char *err_bu
 }
 
 /* host: UTF-8 bytes, port 1..65535, timeout_ms > 0, ca_file optional (empty = system trust store).
+ * When verify_peer == 0, TLS 1.2+ encryption and SNI are preserved while skipping certificate-chain
+ * and hostname checks (used only for opt-in self-signed IRC servers such as IRCHighway).
  * Returns opaque handle or NULL with err_code/err_buf set. */
-void *redspine_tls_connect(
+static void *redspine_tls_connect_impl(
     const uint8_t *host_ptr,
     size_t host_len,
     uint32_t port,
     uint32_t timeout_ms,
     const uint8_t *ca_file_ptr,
     size_t ca_file_len,
+    int verify_peer,
     int32_t *out_err_code,
     uint8_t *err_buf,
     size_t err_cap,
@@ -235,7 +238,7 @@ void *redspine_tls_connect(
     }
     char ca_file[1024];
     ca_file[0] = '\0';
-    if (ca_file_ptr && ca_file_len > 0) {
+    if (verify_peer && ca_file_ptr && ca_file_len > 0) {
         if (ca_file_len >= sizeof(ca_file)) {
             *out_err_code = TLSE_INVALID_ARG;
             set_err(err_buf, err_cap, err_len, "CA file path too long");
@@ -270,20 +273,24 @@ void *redspine_tls_connect(
      * Blood HTTP framing checks. */
     SSL_CTX_set_options(ctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
 #endif
-    /* Hostname verification is enforced by OpenSSL before handshake completes. */
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-    int load_ok;
-    if (ca_file[0]) {
-        load_ok = SSL_CTX_load_verify_locations(ctx, ca_file, NULL);
+    if (verify_peer) {
+        /* Hostname verification is enforced by OpenSSL before handshake completes. */
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+        int load_ok;
+        if (ca_file[0]) {
+            load_ok = SSL_CTX_load_verify_locations(ctx, ca_file, NULL);
+        } else {
+            load_ok = SSL_CTX_set_default_verify_paths(ctx);
+        }
+        if (load_ok != 1) {
+            SSL_CTX_free(ctx);
+            close(fd);
+            *out_err_code = TLSE_TLS_INIT;
+            set_openssl_err(err_buf, err_cap, err_len, "loading trust store failed");
+            return NULL;
+        }
     } else {
-        load_ok = SSL_CTX_set_default_verify_paths(ctx);
-    }
-    if (load_ok != 1) {
-        SSL_CTX_free(ctx);
-        close(fd);
-        *out_err_code = TLSE_TLS_INIT;
-        set_openssl_err(err_buf, err_cap, err_len, "loading trust store failed");
-        return NULL;
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
     }
     SSL *ssl = SSL_new(ctx);
     if (!ssl) {
@@ -298,14 +305,18 @@ void *redspine_tls_connect(
     struct in_addr v4;
     struct in6_addr v6;
     int is_ip = inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1;
-    X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
-    X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-    int hok;
-    if (is_ip) {
-        hok = X509_VERIFY_PARAM_set1_ip_asc(param, host);
-    } else {
-        hok = SSL_set_tlsext_host_name(ssl, host) == 1 && X509_VERIFY_PARAM_set1_host(param, host, 0) == 1;
-        /* SNI must not be sent for IP literals (RFC 6066). */
+    int hok = 1;
+    if (verify_peer) {
+        X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+        X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        if (is_ip) {
+            hok = X509_VERIFY_PARAM_set1_ip_asc(param, host);
+        } else {
+            hok = SSL_set_tlsext_host_name(ssl, host) == 1 && X509_VERIFY_PARAM_set1_host(param, host, 0) == 1;
+            /* SNI must not be sent for IP literals (RFC 6066). */
+        }
+    } else if (!is_ip) {
+        hok = SSL_set_tlsext_host_name(ssl, host) == 1;
     }
     if (!hok || SSL_set_fd(ssl, fd) != 1) {
         SSL_free(ssl);
@@ -345,6 +356,38 @@ void *redspine_tls_connect(
     conn->timed_out = 0;
     conn->timeout_ms = timeout_ms;
     return (void *)conn;
+}
+
+void *redspine_tls_connect(
+    const uint8_t *host_ptr,
+    size_t host_len,
+    uint32_t port,
+    uint32_t timeout_ms,
+    const uint8_t *ca_file_ptr,
+    size_t ca_file_len,
+    int32_t *out_err_code,
+    uint8_t *err_buf,
+    size_t err_cap,
+    size_t *err_len
+) {
+    return redspine_tls_connect_impl(
+        host_ptr, host_len, port, timeout_ms, ca_file_ptr, ca_file_len, 1, out_err_code, err_buf, err_cap, err_len
+    );
+}
+
+void *redspine_tls_connect_unverified(
+    const uint8_t *host_ptr,
+    size_t host_len,
+    uint32_t port,
+    uint32_t timeout_ms,
+    int32_t *out_err_code,
+    uint8_t *err_buf,
+    size_t err_cap,
+    size_t *err_len
+) {
+    return redspine_tls_connect_impl(
+        host_ptr, host_len, port, timeout_ms, NULL, 0u, 0, out_err_code, err_buf, err_cap, err_len
+    );
 }
 
 /* Writes all bytes (blocking with poll); returns bytes written >0 or negative error. */

@@ -81,6 +81,39 @@ pub fn connect(host: str, port: u32, timeout_ms: u32, ca_file: str) -> TlsStream
     TlsStream { handle: .Some(h), peer: peer }
 }
 
+/// Opens a TLS 1.2+ connection with SNI while skipping certificate-chain and hostname checks.
+/// Intended solely for opt-in self-signed IRC servers (such as IRCHighway); HTTPS egress must
+/// continue using `connect` with strict peer verification.
+pub fn connect_unverified(host: str, port: u32, timeout_ms: u32) -> TlsStream needs { TlsNative, std.mem.Arena } fails { EgressError } {
+    if host.len == 0u64 || host.len > 253u64 || port == 0u32 || port > 65535u32 || timeout_ms == 0u32 {
+        fail EgressError.InvalidRequest { detail: "invalid TLS connect arguments" }
+    }
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let err_len = std.ffi.CSize.from_u64(0u64)
+    let err_code: i32 = 0i32
+    let host_bytes: [u8] = host
+    let handle = TlsNative.connect_unverified(
+        host_bytes,
+        port,
+        timeout_ms,
+        mut err_code,
+        mut err_buf.slice_mut(0u64, 512u64),
+        mut err_len,
+    )
+    let .Some(h) = handle else {
+        let detail = err_bytes_to_str(err_buf.view_of(), err_len.to_u64(), "TLS connect failed")
+        fail connect_error(err_code, detail)
+    }
+    let summary_buf = std.bytes.Bytes.zeroed(200u64)
+    let n = TlsNative.peer_summary(h, mut summary_buf.slice_mut(0u64, 200u64))
+    let peer = if n > 0i64 {
+        err_bytes_to_str(summary_buf.view_of(), n.to_u64(), "TLS")
+    } else {
+        "TLS".clone()
+    }
+    TlsStream { handle: .Some(h), peer: peer }
+}
+
 /// Writes all bytes; fails on IO error or timeout.
 pub fn write_all(stream: TlsStream, data: [u8]) -> () needs { TlsNative } fails { EgressError } {
     let .Some(h) = stream.handle else { fail EgressError.InvalidRequest { detail: "stream is closed" } }

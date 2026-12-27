@@ -14,6 +14,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.view.DisplayCutout;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
@@ -39,6 +40,7 @@ public class RedspineActivity extends NativeActivity {
 
     private volatile boolean rpPickReady = false;
     private volatile String rpPickKind = "book";
+    private volatile boolean rpFullscreen = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -108,6 +110,72 @@ public class RedspineActivity extends NativeActivity {
         } catch (Exception ignored) {
         }
         rpPickReady = true;
+    }
+
+    private void applySystemBars() {
+        Window win = getWindow();
+        if (win == null) return;
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController ctl = win.getInsetsController();
+            if (ctl == null) return;
+            if (rpFullscreen) {
+                ctl.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                ctl.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+            } else {
+                ctl.show(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                ctl.setSystemBarsAppearance(0,
+                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+            }
+        } else {
+            View decor = win.getDecorView();
+            if (decor == null) return;
+            int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+            if (rpFullscreen) {
+                flags |= View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+            }
+            decor.setSystemUiVisibility(flags);
+        }
+    }
+
+    public void rpSetFullscreen(final boolean fullscreen) {
+        if (rpFullscreen == fullscreen) return;
+        rpFullscreen = fullscreen;
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                applySystemBars();
+            }
+        });
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            applySystemBars();
+        }
+    }
+
+    public int rpCutoutTopQuarterDp() {
+        try {
+            if (Build.VERSION.SDK_INT < 28) return 0;
+            WindowInsets wi = getWindow().getDecorView().getRootWindowInsets();
+            if (wi == null) return 0;
+            DisplayCutout dc = wi.getDisplayCutout();
+            if (dc == null) return 0;
+            int topPx = dc.getSafeInsetTop();
+            if (topPx <= 0) return 0;
+            float density = getResources().getDisplayMetrics().density;
+            if (density <= 0f) density = 1f;
+            return Math.min(65535, Math.max(0, Math.round(topPx / density * 4f)));
+        } catch (Exception e) {
+            return 0;
+        }
     }
 
     public boolean rpPickReady() {
