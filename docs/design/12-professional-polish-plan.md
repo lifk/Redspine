@@ -1,8 +1,22 @@
 # 12 — Professional polish plan from foldable & mobile mockups
 
-**Status:** Proposal for review (2026-12-27; UI code unchanged)  
+**Status:** Implemented and verified (2026-12-27; shared client + Web/Android evidence; remaining deferrals listed below and in [design 13](13-screen-catalog.md))  
 **Inputs reviewed:** four mockups from another agent — Unfolded Home Hub, Unfolded Library Split View, Unfolded Explore & Requests, Mobile 4-screen sheet (Home / Library / Explore & Request / Book Details).  
 **Baseline:** current shared `redspine_client` UI (Obsidian & Crimson, fold rail, phone 4-tab shell, Library grid/list/table, Explore format/requests/collections, Work Detail tabs, motion pass `753b7ef`/`f2f88a7`).
+
+
+### Implementation status (2026-12-27)
+
+The polish slice is implemented in `packages/client/src/{ui,model,theme}.blood` and documented as the current view/interaction contract in [design 13 — screen, view and interaction catalog](13-screen-catalog.md):
+
+- **Decisions locked:** keep **four** phone tabs (no fifth `Shelves` tab); keep the warm serif + sans identity; keep Work Detail's four tabs; keep shelves canonical in Explore (plus Library filters/sidebar/inspector/sheets); **defer `Up Next`** until real chapter/series progress exists; omit streaks/reviews/fake counts and stock photos.
+- **Layout thresholds:** Home becomes two-column at `vw >= 680`; Library split inspector opens for grid view at `640 <= vw < 980` (and Android app shell wider widths) with a 240/320pt pane; Web desktop inspector stays at `>= 1360`; phone stays single-column 4-tab shell. This resolves the plan's proposed 760pt split to the user's foldable phone width (712×840 evidence).
+- **Tokens/polish:** radii bumped to `CONTROL=10, CARD=14, INNER=8, FLOATING=16, SHEET=20, COVER=8`; badge warning tone maps queued/searching/awaiting_selection/downloading/needs_review/awaiting_analysis/duplicate/waiting_retry; selection/inspection rings and subdued card ellipsis; flat toolbar.
+- **Home:** Continue Reading empty/card state, quick format chips (`All books / Physical / E-books` → Library with filters reset), real Collection Overview + Shelves rail on two-column layouts, summary strip on phone, Recently Added grid, activity, loading/empty/error states; app-shell greeting uses `Your library` when the user label is a device/generic reader name.
+- **Library + inspector:** phone scroll header/toolbar/media/overview inside the scroll stream; split/fold and desktop inspector load real detail through `Await.InspectorDetail` (`GET /works/{id}`) into `inspector_detail*` without touching WorkDetail state; cover slots align with page grid slots; Physical/Digital cards use real `WorkInfo` counts/lines; primary acts as Continue/Read/Open full details; shelves toggles inline; loading/error states.
+- **Explore:** vector-art media tiles (no stock photos), recent request queue with status badges/errors and request/import actions when acquisition is on, themed Libraries & shelves rows with real counts, Series rows, Authors/Genres grids, single title (duplicate mobile Explore header removed).
+- **Book Detail:** centered compact hero, real chips, About Physical/Digital status cards + Manage copies/Reading details actions, synopsis/facts card, shelves summary; removed contradictory `At a Glance` block on compact/fold overview; tabs preserved and tab-switch no longer bumps `view_rev`.
+- **Deferred / known limits:** `Up Next` and streaks/reviews; media-kind tiles select the existing media-kind filter/series grouping and do not yet partition the server catalog by media kind; no fifth tab; full multi-format readers remain the separate Phase 5 track. Verification evidence is recorded in [DEVELOPMENT](../DEVELOPMENT.md) and [design 13 §9](13-screen-catalog.md#9-verification-pointers).
 
 ---
 

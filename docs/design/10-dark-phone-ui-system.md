@@ -6,17 +6,23 @@
 
 **Implementation progress (2026-12-27):** Phases A–D are implemented in the shared client and hosts (see M39/M40) —
 `theme.blood` tokens + contrast tests, tokenized style helpers and cover-fallback-only colour
-literals, dark CSS custom properties, phone five-tab bottom navigation with the More sheet
-(Devices/Options/Account), Android JNI `WindowInsets` safe-area padding, 44pt phone controls,
-shared stroke icons (`icons.blood` + Web stroke/triangle painter, CSS mask removal), the shared
-notice queue/rail with timed countdown, +N queue and real Undo actions, shared overlay sheets
-(delete/revoke/filter/work actions/quick actions/More menu) with safe areas and Back handling,
-shared empty states and copy pass, work-detail tabs (Overview / Reading / Copies / Metadata &
-cover) with sticky phone action bar and top bar, phone catalog filter sheet + active filter count
-+ sidebar expand/collapse, catalog card quick-actions sheet, motion fade/rise styles on
-overlays/notices with reduced-motion paths on both hosts, dashboard 2×2 stat cards/readouts/reading
-activity bars, and extended Web/Android QA evidence captures. Light/paper themes and the command
-palette remain explicit non-goals.
+literals, dark CSS custom properties, shared stroke icons (`icons.blood` + Web stroke/triangle
+painter, CSS mask removal), the shared notice queue/rail with timed countdown, +N queue and real
+Undo actions, shared overlay sheets (delete/revoke/filter/work actions/quick actions/More menu)
+with safe areas and Back handling, shared empty states and copy pass, work-detail tabs with sticky
+phone action bar and top bar, phone catalog filter sheet + active filter count + sidebar
+expand/collapse, catalog card quick-actions sheet, motion fade/rise styles on overlays/notices
+with reduced-motion paths on both hosts, dashboard stat cards/readouts/reading activity bars, and
+extended Web/Android QA evidence captures.
+
+**Superseding polish decisions (2026-12-27, design 11/12/13):** the phone shell is now the
+**four-tab** bar **Home · Library · Explore · More** (Imports and Activity live inside the More
+sheet; no fifth Shelves tab). Work Detail tabs are **About · Reading · Copies · Metadata**.
+Radii tokens are control 10 / card 14 / inner 8 / floating 16 / sheet 20 / cover 8. Breakpoints
+are <640 phone, 640–979 fold rail (72pt), ≥980 desktop sidebar (240pt), with compact <820 and
+narrow <460. The command palette (Cmd/Ctrl+K) and Web workbench were added later in design 11;
+light/paper themes remain out of scope. See [design 13](13-screen-catalog.md) for the current
+screen/interaction contract.
 
 ## 1. Purpose and scope
 
@@ -154,15 +160,16 @@ or detail view); sentence case for controls; overlines only for section grouping
 
 - **4pt grid:** `2, 4, 8, 12, 16, 20, 24, 32, 40`; gaps 8/12/16, panel padding 14–18, phone screen
   gutter 16, desktop content padding 32 (tablet 20).
-- **Radii:** controls/fields 8; cards/panels 10; inner rows 6; raised floating 14; phone bottom
-  sheet top corners 16; pills only badges/status (999); circle only avatars/dots.
-  Concentric rule: an inner radius = outer radius − inset (card 10 with 6 padding holds rows at 6).
+- **Radii:** controls/fields 10; cards/panels 14; inner rows 8; raised floating 16; phone bottom
+  sheet / large overlays 20; covers 8; pills only badges/status (999); circle only avatars/dots.
+  Concentric rule: an inner radius stays one step inside its parent radius (card 14 with 6 padding
+  holds rows at 8).
 - **Borders:** 1pt hairline, never thicker except focus/selected emphasis (selected chips 1pt
   accent border + wash, selected cards 1pt `line.accent`).
 - **Control heights:** phone/touch visual 44pt (minimum hit box 44×44); desktop visual 36pt;
   fields 44pt phone / 38pt desktop; nav items 44pt phone; chips 36pt visual with 44pt hit row.
-- **Layout:** desktop sidebar 236pt; content max width unconstrained for grids, 720–760pt for
-  reading/forms; phone single column, full width minus 16pt gutters.
+- **Layout:** desktop sidebar 240pt; fold rail 72pt; content max width unconstrained for grids,
+  720–760pt for reading/forms; phone single column, full width minus 12–16pt gutters.
 
 ### 2.4 States
 
@@ -394,13 +401,13 @@ One shared overlay building block with two presentations:
 
 | Range | Name | Shell |
 |---|---|---|
-| 0–699pt | Phone | Top app bar, single column, bottom nav, bottom sheets |
-| 700–979pt | Tablet/compact | Collapsed sidebar or top nav; 2–3 column grids; panels may expand inline |
-| 980pt+ | Desktop | Fixed 236pt sidebar + content column; side-by-side data/detail where useful |
+| <640pt | Phone | Top app bar (except Book Detail), single column, 4-tab bottom nav, bottom sheets |
+| 640–979pt | Foldable/tablet | 72pt left rail; two-column Home >=680; Library split inspector; 2–4 column grids |
+| >=980pt | Desktop | Fixed 240pt sidebar + content column; table/inspector workbench on Web |
 
-Use the shared `v.width()` breakpoints already present (`mobile < 700`, `compact < 820`,
-`narrow < 460`); replace ad hoc 560/640/920 checks where they conflict. Phone design target:
-**390 × 844 pt**, test also 360 × 740 and phone landscape.
+Use the shared `v.width()` breakpoints in `ui.blood`: `is_phone < 640`, `is_fold_rail 640–979`,
+`is_desktop >= 980`, `compact < 820`, `narrow < 460`; see [design 13 §1](13-screen-catalog.md#1-shells-breakpoints-and-layout-rules).
+Phone design target: **390 × 844 pt**, test also 360 × 740, 344 × 882 and 712 × 840 fold.
 
 ### 5.2 Phone shell
 
@@ -408,12 +415,12 @@ Use the shared `v.width()` breakpoints already present (`mobile < 700`, `compact
   context; sync/connection status pill on the right (`danger`/`warn`/`success` dot + word);
   overflow `⋮` or screen-specific action only where needed. On pushed screens (work detail,
   import review) show Back (44pt) + title + overflow; no giant greeting hiding content.
-- **Bottom navigation (56pt + bottom safe inset):** five tabs:
-  **Home, Library, Imports, Activity, More**. Each tab: 20pt icon above 11pt label, 44pt
-  minimum hit, active = icon + label `ink` + `bg.wash` pill/band + 3pt `accent.mark` marker;
-  inactive = `ink.muted`. Activity shows a small dot/count when jobs are running/failed.
-  **More** opens a bottom sheet listing **Devices, Options, Account** (signed-in user, role, Sign
-  out); it is not a new screen. All routes remain reachable.
+- **Bottom navigation (56pt + bottom safe inset):** four tabs:
+  **Home, Library, Explore, More**. Each tab: 20pt icon above 11pt label, 44pt
+  minimum hit, active = icon + label `ink` + `bg.wash` pill/band + crimson marker;
+  inactive = `ink.muted`. **More** opens a bottom sheet listing Request a book (when enabled),
+  Imports, Activity, Devices, Options, Account/Sign out; it is not a new screen. All routes
+  remain reachable.
 - **No bottom nav on pushed detail screens** (work detail, import review, edit/metadata forms):
   replace with Back top bar and a sticky bottom action bar (primary action + secondary/overflow,
   padding-bottom safe inset + 8pt). This gives content the full height.
@@ -430,7 +437,7 @@ Use the shared `v.width()` breakpoints already present (`mobile < 700`, `compact
 | **Setup / Login / Boot** | Single column card, brand at top, max width 430, 44pt fields/button; no hero side panel below 920 already; keep helper text and error inline; safe-area padding |
 | **Home / Dashboard** | Greeting + trust line; 2×2 stat cards with tabular numbers; quick actions 2-col grid (Add a book primary, Upload a file, Pair a reader, View activity); Continue reading card (cover left, title/progress/Resume action; hidden/empty state with Browse library); Recently added 2-col grid with "View all books" row action; optional reading activity bars |
 | **Library / Catalog** | Toolbar: search field + search action (full width), row of compact chips/wrapping: Filters (with active count), Files only, Sort, Grid/List; active filter chips row with removable ×. Manage-mode: Add book row primary above; Add panel opens as pushed screen or sheet (not expanded inline); Filters opens bottom sheet. Grid 2 columns (3 on wider phone/landscape, 1 at <300pt); list rows 72pt |
-| **Work detail** | Pushed screen: Back top bar + overflow (Edit, Manage if enabled, Refresh, Delete in More menu). Hero (cover, title, subtitle, authors, description, facts, shelf toggles) then **tabs**: Overview / Reading / Copies / Metadata & cover. Sticky bottom action bar: primary **Read / Continue** on Android (Phase 3 handoff; hidden on Web) or **Edit** in manage mode, plus Shelf shortcut/More; when editing, bottom bar shows Cancel/Save. Reading/Copies/Metadata panels moved into tabs instead of one long scroll |
+| **Work detail** | Pushed screen: Back top bar + ⋯ More menu (Request ebook when enabled, Edit book, Refresh, Delete). Hero (cover, title, subtitle, authors, chips) then **tabs**: About / Reading / Copies / Metadata. About shows Physical/Digital status cards, Manage copies/Reading details and synopsis/shelves. Sticky bottom action bar appears on Android Read/Continue, when requesting a missing ebook, or while editing (Cancel/Save); it is hidden on Web when no action applies |
 | **Imports** | List of staged imports (title, format, state badge, timestamp) → tap opens pushed Import review screen (Back, metadata fields stacked, edit/approve/reject actions, auto-approve toggle). Upload file panel/button prominent from empty state or header; upload progress/cancel stays visible |
 | **Activity (Jobs)** | Single column cards: kind, state badge, progress/attempts, error expandable, Cancel/Retry actions 44pt; empty state with guidance; refresh shows quiet inline status |
 | **Devices** | Pair a reader panel first: URL, code card (mono), Create pairing code primary, hint; paired devices cards with platform/last seen/status + Revoke (confirm sheet); reading sync log summary + Compact sync (confirm if compact destructive/disruptive); Devices is also reached from More |

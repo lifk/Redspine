@@ -79,6 +79,8 @@ def main():
         capture(m, 360, 740, "library")
         capture(m, 712, 840, "library")
         m.click("button[aria-label*='Piranesi']")
+        ws.wait_for(m, lambda s: "INSPECTOR" in s["screenText"] and "Open full details" in s["screenText"], "foldable split inspector")
+        m.click("button[aria-label='Open full details']")
         ws.wait_for(m, lambda s: "Back to library" in s["screenText"] and "Susanna Clarke" in s["screenText"], "foldable work detail")
         capture(m, 712, 840, "work")
         m.click("button[aria-label='Back to library']")

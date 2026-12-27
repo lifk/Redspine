@@ -44,6 +44,7 @@ pub enum Await {
     Upload
     Metadata
     WorkDetail
+    InspectorDetail
     SaveWork
     AddCopy
     SaveCopy
@@ -841,6 +842,10 @@ pub struct Model {
     pub bulk_confirm_delete: bool = false
     pub inspector_work_id: str = ""
     pub inspector_open: bool = true
+    pub inspector_detail: Option<WorkInfo> = .None
+    pub inspector_detail_id: str = ""
+    pub inspector_detail_loading: bool = false
+    pub inspector_detail_error: str = ""
     pub palette_open: bool = false
     pub palette_query: str = ""
     /// Personal libraries/shelves, automatic classification facets and catalog filters.
@@ -5101,6 +5106,7 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .Upload => m.on_upload(status, body)
         .Metadata => m.on_metadata(status, body)
         .WorkDetail => m.on_work_detail(status, body)
+        .InspectorDetail => m.on_inspector_detail(status, body)
         .SaveWork => m.on_save_work(status, body)
         .AddCopy => m.on_copy_action(status, body, true)
         .SaveCopy => m.on_copy_action(status, body, false)
@@ -5587,6 +5593,29 @@ priv fn Model.on_metadata(mut m: Model, status: u32, body: str) {
     }
 }
 
+priv fn Model.on_inspector_detail(mut m: Model, status: u32, body: str) {
+    m.inspector_detail_loading = false
+    if status == 200u32 {
+        match parse_work_info(body) {
+            .Some(d) => {
+                if d.id == m.inspector_detail_id || d.id == m.inspector_work_id {
+                    m.inspector_detail = .Some(move d)
+                    m.inspector_detail_error = ""
+                }
+            }
+            .None => {
+                m.inspector_detail_error = "Unexpected response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.inspector_detail_error = problem_message(status, body, "Could not load work details")
+}
+
 priv fn Model.on_work_detail(mut m: Model, status: u32, body: str) {
     m.work_detail_loading = false
     if status == 200u32 {
@@ -5847,8 +5876,19 @@ pub fn Model.clear_work_selection(mut m: Model) {
 
 pub fn Model.inspect_work(mut m: Model, id: str) {
     if id.len() == 0u64 { return }
+    let same = m.inspector_work_id == id && m.inspector_detail.is_some()
     m.inspector_work_id = id.clone()
     m.inspector_open = true
+    if same || m.inspector_detail_id == id && m.inspector_detail_loading { return }
+    m.inspector_detail = .None
+    m.inspector_detail_id = id.clone()
+    m.inspector_detail_loading = true
+    m.inspector_detail_error = ""
+    let req_id = m.outbox.enqueue("GET", work_detail_path(id), "", "", .InspectorDetail)
+    if req_id == 0u64 {
+        m.inspector_detail_loading = false
+        m.inspector_detail_error = "A request is already in progress"
+    }
 }
 
 pub fn Model.toggle_inspector(mut m: Model) {
@@ -5858,6 +5898,22 @@ pub fn Model.toggle_inspector(mut m: Model) {
 pub fn Model.close_inspector(mut m: Model) {
     m.inspector_work_id = ""
     m.inspector_open = false
+}
+
+pub fn Model.open_catalog_quick(mut m: Model, kind: u8) {
+    m.search_query = ""
+    m.filter_library_id = ""
+    m.filter_collection_id = ""
+    m.filter_author = ""
+    m.filter_series = ""
+    m.filter_genre = ""
+    m.filter_min_rating = ""
+    m.media_kind_filter = ""
+    m.catalog_sort = ""
+    m.catalog_page = 0u64
+    m.filter_physical_only = kind == 1u8
+    m.filter_has_file = kind == 2u8
+    m.enter_catalog()
 }
 
 pub fn Model.start_bulk_collection(mut m: Model, kind: str, collection_id: str, present: bool) {
