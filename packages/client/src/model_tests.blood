@@ -1754,7 +1754,7 @@ test "web organization filters, facets and collection actions" {
     let ib = parse_val(ireq.body)
     assert redspine_client.model.field_str(ib, "work_id") == "w1" && redspine_client.model.field_bool(ib, "present")
     detail.on_response(200u32, "{\"id\":\"shelf1\",\"kind\":\"collection\",\"name\":\"Favorites\",\"description\":\"\",\"sort_order\":0,\"work_count\":1,\"work_ids\":[\"w1\"]}")
-    assert detail.organize_notice == "Saved Favorites"
+    assert detail.organize_notice == "Added to shelf"
     assert redspine_client.model.collection_contains(detail.facets.collections[0].clone(), "w1")
     assert detail.outbox.first.is_none()
 
@@ -2133,6 +2133,88 @@ test "dark theme tokens meet measured contrast contract" {
     assert redspine_client.theme.BG_CANVAS.r < redspine_client.theme.BG_BASE.r && redspine_client.theme.BG_BASE.r < redspine_client.theme.BG_TRAY.r
     assert redspine_client.theme.BG_TRAY.r < redspine_client.theme.BG_CARD.r && redspine_client.theme.BG_CARD.r < redspine_client.theme.BG_RAISED.r
     assert redspine_client.theme.BG_RAISED.r < redspine_client.theme.BG_HOVER.r
+}
+
+
+test "shared notice queue orders, expires, counts, and undoes real shelf toggle" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), manage_mode: true, csrf: "c" }
+    m.push_notice(redspine_client.model.NOTICE_DONE, "Added to shelf".clone(), "Undo".clone(), redspine_client.model.NOTICE_ACTION_UNDO_COLLECTION, "collection".clone(), "shelf1".clone(), "w1".clone(), true, redspine_client.model.NOTICE_UNDO_MS)
+    assert m.notice is .Some
+    assert m.notice_remaining_ms == 5000u64
+    assert m.notice_has_undo()
+    m.tick_notice(1000u64)
+    assert m.notice_remaining_ms == 4000u64
+    // A different kind queues behind an active Undo notice.
+    m.push_notice(redspine_client.model.NOTICE_PROBLEM, "A problem".clone(), "".clone(), redspine_client.model.NOTICE_ACTION_NONE, "".clone(), "".clone(), "".clone(), false, redspine_client.model.NOTICE_PROBLEM_MS)
+    assert m.notice_queue_count() == 1u64
+    let cur_text = ""
+    match m.notice.clone() { .Some(n) => { cur_text = n.text.clone() }, .None => assert false }
+    assert cur_text == "Added to shelf"
+    m.tick_notice(4000u64)
+    assert m.notice_queue_count() == 0u64
+    let next_text = ""
+    match m.notice.clone() { .Some(n) => { next_text = n.text.clone() }, .None => assert false }
+    assert next_text == "A problem"
+    m.tick_notice(6000u64)
+    assert m.notice is .None
+    // Undo sends the inverse membership request instead of faking restoration.
+    let u = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), manage_mode: true, csrf: "c" }
+    u.push_notice(redspine_client.model.NOTICE_DONE, "Added to shelf".clone(), "Undo".clone(), redspine_client.model.NOTICE_ACTION_UNDO_COLLECTION, "collection".clone(), "shelf1".clone(), "w1".clone(), true, redspine_client.model.NOTICE_UNDO_MS)
+    u.trigger_notice_action()
+    assert u.notice is .None
+    let req = unwrap_req(move u.outbox.take())
+    assert req.method == "POST" && req.path == "/api/v1/collections/shelf1/items"
+    assert !redspine_client.model.field_bool(parse_val(req.body), "present")
+    // Same-kind replacement coalesces without queuing.
+    let r = redspine_client.model.Model {}
+    r.push_notice(redspine_client.model.NOTICE_DONE, "One".clone(), "".clone(), redspine_client.model.NOTICE_ACTION_NONE, "".clone(), "".clone(), "".clone(), false, 4000u64)
+    r.push_notice(redspine_client.model.NOTICE_DONE, "Two".clone(), "".clone(), redspine_client.model.NOTICE_ACTION_NONE, "".clone(), "".clone(), "".clone(), false, 4000u64)
+    assert r.notice_queue_count() == 0u64
+    let t = ""
+    match r.notice.clone() { .Some(n) => { t = n.text.clone() }, .None => assert false }
+    assert t == "Two"
+}
+
+test "work detail tabs and revoke confirmation gate destructive edit and revoke" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "c", manage_mode: true, work_detail_loaded: true }
+    m.work_tab = 2u8
+    m.toggle_work_edit()
+    assert m.work_edit_open && m.work_tab == 3u8
+    m.toggle_work_edit()
+    assert !m.work_edit_open && m.work_tab == 0u8
+    // Back closes delete confirm, work edit, then WorkDetail before leaving the app.
+    m.toggle_work_edit()
+    m.delete_confirm = true
+    assert m.handle_back() && !m.delete_confirm && m.work_edit_open
+    assert m.handle_back() && !m.work_edit_open
+    assert m.handle_back() && m.screen == redspine_client.model.Screen.Catalog
+    // Device revoke asks first; cancel sends nothing, confirm sends DELETE.
+    let d = redspine_client.model.Model { screen: redspine_client.model.Screen.Devices, csrf: "c", devices_loaded: true }
+    d.ask_revoke_device("d1")
+    assert d.revoke_confirm_id == "d1" && d.outbox.first.is_none()
+    d.cancel_revoke_device()
+    assert d.revoke_confirm_id == "" && d.outbox.first.is_none()
+    d.ask_revoke_device("d1")
+    d.confirm_revoke_device("d1")
+    assert d.revoke_confirm_id == "" && d.revoke_busy_id == "d1"
+    let req = unwrap_req(move d.outbox.take())
+    assert req.method == "DELETE" && req.path == "/api/v1/devices/d1" && req.kind == redspine_client.model.Await.RevokeDevice
+}
+
+test "catalog quick actions close on Back and send work-scoped shelf toggle" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c", works_loaded: true }
+    m.open_quick_actions("w1")
+    assert m.quick_actions_work_id == "w1" && !m.more_open
+    assert m.handle_back() && m.quick_actions_work_id == ""
+    m.open_quick_actions("w2")
+    m.close_quick_actions()
+    assert m.quick_actions_work_id == ""
+    let q = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c", works_loaded: true }
+    q.set_work_collection("collection".clone(), "shelf1".clone(), "w2".clone(), true)
+    let req = unwrap_req(move q.outbox.take())
+    assert req.method == "POST" && req.path == "/api/v1/collections/shelf1/items"
+    let body = parse_val(req.body)
+    assert redspine_client.model.field_str(body, "work_id") == "w2" && redspine_client.model.field_bool(body, "present")
 }
 
 test "phone More sheet state closes on Back and navigation" {

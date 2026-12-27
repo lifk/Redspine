@@ -42,6 +42,19 @@ NAV_MORE_X = 963
 MORE_DEVICES_Y = 1953
 MORE_OPTIONS_Y = 2095
 MORE_SIGNOUT_Y = 2237
+# Work detail bottom action bar and tab row on 1080x2400.
+WORK_READ_XY = (232, 2264)
+WORK_EDIT_XY = (670, 2264)
+WORK_MORE_XY = (983, 2264)
+WORK_TAB_Y = 1400
+WORK_TAB_OVERVIEW_X = 158
+WORK_TAB_READING_X = 412
+WORK_TAB_COPIES_X = 667
+WORK_TAB_METADATA_X = 926
+NOTICE_DISMISS_XY = (925, 2010)
+SHEET_CANCEL_X = 286
+SHEET_CONFIRM_X = 794
+SHEET_ACTION_Y = 2237
 
 log_lines = []
 checks = []
@@ -89,6 +102,34 @@ def open_more_item(y, screen, desc, timeout=12.0):
 def close_more_sheet():
     back(0.6)
     wait_status(lambda x: x.get("shared_more_open") == "0", "More sheet closed by Back")
+
+
+def clear_notice(timeout=8.0):
+    """Dismiss the shared notice rail when present, falling back to timer expiry."""
+    st, _ = status()
+    if not st or not st.get("shared_notice_text"):
+        return
+    tap(*NOTICE_DISMISS_XY, wait=0.5)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st, _ = status()
+        if st and not st.get("shared_notice_text"):
+            return
+        time.sleep(0.25)
+    st, _ = status()
+    raise AssertionError(f"notice rail did not clear: {st.get('shared_notice_text') if st else ''}")
+
+
+def tap_work_read(wait=1.5):
+    tap(*WORK_READ_XY, wait=wait)
+
+
+def tap_work_edit(wait=1.0):
+    tap(*WORK_EDIT_XY, wait=wait)
+
+
+def tap_work_back(wait=1.0):
+    tap(170, 385, wait=wait)
 
 
 def swipe(x1, y1, x2, y2, wait=1.0):
@@ -220,6 +261,19 @@ def wait_focus_contains(needles, desc, timeout=12.0):
             return last
         time.sleep(0.25)
     raise AssertionError(f"timed out waiting for {desc}; focus dump tail:\n{last[-1200:]}")
+
+
+def wait_focused_package(pkg, desc, timeout=12.0):
+    deadline = time.time() + timeout
+    last = ""
+    while time.time() < deadline:
+        focus = adb_shell("dumpsys window | grep mCurrentFocus", check_rc=False)
+        wins = adb_shell("dumpsys window windows | grep -ic documentsui", check_rc=False).strip()
+        last = f"{focus} windows_documentsui={wins}"
+        if pkg in focus and wins == "0":
+            return last
+        time.sleep(0.08)
+    raise AssertionError(f"timed out waiting for {desc}; focus={last[-600:]}")
 
 
 def pick_document(filename, tries=10):
@@ -394,12 +448,34 @@ def main():
         st, _ = wait_status(lambda x: x.get("shared_screen") == "catalog", "merged Library screen")
         check("Library opens from the main bottom navigation", st["shared_screen"] == "catalog" and st["shared_manage_mode"] == "0", st.get("shared_screen", ""))
         screenshot("03-merged-library.png")
+        tap(127, 661, 0.8)
+        st, _ = wait_status(lambda x: x.get("shared_organize_panel_open") == "1", "Catalog filter sheet")
+        check("Catalog Filters opens the shared phone filter sheet", st.get("shared_screen") == "catalog")
+        screenshot("03b-filters-sheet.png")
+        tap(SHEET_CONFIRM_X, SHEET_ACTION_Y, 0.8)
+        st, _ = wait_status(lambda x: x.get("shared_organize_panel_open") == "0", "Filter sheet Show closes")
+        check("Filter sheet Show button closes the sheet", st.get("shared_screen") == "catalog")
 
         # Work detail shows native platform Read actions and Back returns to Library.
         tap(275, 1200)
         st, _ = wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1", "work detail")
         check("tapping a book opens shared work detail", "Quiet River" in st.get("shared_work_detail_title", ""), st.get("shared_work_detail_title", ""))
         screenshot("04-work-detail.png")
+        tap(WORK_TAB_READING_X, WORK_TAB_Y, 0.7)
+        st, _ = wait_status(lambda x: x.get("shared_work_tab") == "1", "Work detail Reading tab")
+        check("Work detail opens Reading tab", st.get("shared_work_tab") == "1")
+        tap(WORK_TAB_COPIES_X, WORK_TAB_Y, 0.7)
+        st, _ = wait_status(lambda x: x.get("shared_work_tab") == "2", "Work detail Copies tab")
+        check("Work detail opens Copies tab", st.get("shared_work_tab") == "2")
+        tap(WORK_TAB_OVERVIEW_X, WORK_TAB_Y, 0.7)
+        st, _ = wait_status(lambda x: x.get("shared_work_tab") == "0", "Work detail Overview tab")
+        tap(965, 385, 0.8)
+        st, _ = wait_status(lambda x: x.get("shared_work_actions_open") == "1", "Work detail Book actions sheet")
+        check("Work detail More opens the shared Book actions sheet", st.get("shared_work_actions_open") == "1")
+        screenshot("04b-work-actions.png")
+        back(0.7)
+        st, _ = wait_status(lambda x: x.get("shared_work_actions_open") == "0", "Book actions sheet closed")
+        check("Hardware Back closes the Book actions sheet", st.get("shared_work_actions_open") == "0")
         back()
         st, _ = wait_status(lambda x: x.get("shared_screen") == "catalog", "Back returns to Library")
         check("hardware Back closes work detail to Library", st["shared_screen"] == "catalog")
@@ -407,7 +483,7 @@ def main():
         # Open EPUB through the shared work detail's Read action.
         tap(275, 1200)
         wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1", "work detail before reading")
-        tap(480, 340, 1.5)
+        tap_work_read(1.5)
         st, _ = wait_status(lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1" and x.get("reader_kind") == "epub", "EPUB reader", timeout=15.0)
         check("Read book launches the native EPUB reader", st["reader_loaded"] == "1" and st["reader_chrome_open"] == "0", f"chrome={st['reader_chrome_open']}")
         check("EPUB reader opened The Quiet River", "Quiet River" in st.get("reader_title", "") and st["reader_page_count"] == "4", st.get("reader_title", ""))
@@ -463,7 +539,7 @@ def main():
         st, _ = wait_status(lambda x: x.get("shared_screen") == "home" and x.get("shared_overview_reading") == "1", "Home continue reading")
         screenshot("14-home-continue.png")
         # Resume reading on the app dashboard opens the native reader directly.
-        tap(500, 1309, 1.5)
+        tap(505, 1855, 1.5)
         st, _ = wait_status(lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1" and x.get("reader_kind") == "epub", "resume reading opens native reader", timeout=15.0)
         check("Continue reading on Home opens the native reader", st["reader_title"].find("Quiet River") >= 0)
         back()
@@ -476,7 +552,7 @@ def main():
         tap(805, 1200)
         st, _ = wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1", "PDF work detail")
         check("PDF work detail opens from Library", "pdf_outline" in st.get("shared_work_detail_title", ""), st.get("shared_work_detail_title", ""))
-        tap(480, 340, 1.5)
+        tap_work_read(1.5)
         st, _ = wait_status(lambda x: x.get("screen") == "reader" and x.get("reader_loaded") == "1" and x.get("reader_kind") == "pdf", "PDF reader", timeout=15.0)
         check("Read launches native PDF reader", st["reader_kind"] == "pdf" and st["reader_chrome_open"] == "0")
         screenshot("15-pdf-immersive.png")
@@ -498,6 +574,8 @@ def main():
         st, _ = wait_status(lambda x: x.get("shared_manage_mode") == "1", "Manage toggled on")
         check("Manage toggles shared admin navigation", st["shared_manage_mode"] == "1")
         screenshot("17-manage-work-detail.png")
+        back()
+        wait_status(lambda x: x.get("shared_screen") == "catalog", "Back to Library before Options")
         st = open_more_item(MORE_OPTIONS_Y, "options", "merged Options screen")
         wait_status(lambda x: x.get("shared_options_loaded") == "1", "merged Options loaded")
         check("Options loads shared server settings with Android app panel", st["shared_options_server_version"] != "", st.get("shared_options_server_version", ""))
@@ -536,6 +614,7 @@ def main():
         tap(822, 1639, 1.5)
         st, _ = wait_status(lambda x: "Sync log compacted" in x.get("shared_sync_notice", ""), "shared Compact sync log")
         check("shared Compact sync log reports archived baseline", st.get("shared_sync_compact_busy") == "0", st.get("shared_sync_notice", ""))
+        clear_notice()
         code2 = api.pairing_code()
         st_pair, _, b_pair = api.req("POST", "/api/v1/auth/pair", {"code": code2, "device": {"name": "Second Device", "platform": "android", "app_version": "0.2.0"}})
         check("server pairs seeded second device", st_pair == 200, f"status={st_pair}")
@@ -546,8 +625,14 @@ def main():
         st, _ = wait_status(lambda x: x.get("shared_devices") == "2" and x.get("shared_devices_loaded") == "1", "Devices refresh shows second device")
         check("Devices refresh shows two paired devices", st["shared_devices"] == "2", st.get("shared_devices", ""))
         scroll_to_bottom(8)
-        tap(812, 1783, 1.5)
-        st, _ = wait_status(lambda x: x.get("shared_devices_notice") == "Device revoked", "device revoke")
+        tap(812, 1783, 1.0)
+        st, _ = wait_status(lambda x: x.get("shared_revoke_confirm") == "1", "revoke confirmation sheet")
+        s_pre, _, b_pre = api.req("GET", "/api/v1/devices")
+        pre_rev = [d for d in json.loads(b_pre).get("items", []) if d.get("id") == second_id]
+        check("Revoke device first asks for confirmation without revoking", bool(pre_rev) and not pre_rev[0].get("revoked_at"), str(pre_rev)[:200])
+        screenshot("23b-revoke-confirm.png")
+        tap(SHEET_CONFIRM_X, SHEET_ACTION_Y, 1.2)
+        st, _ = wait_status(lambda x: x.get("shared_devices_notice") == "Device revoked" and x.get("shared_revoke_confirm") == "0", "device revoke")
         s_dev, _, b_dev = api.req("GET", "/api/v1/devices")
         devs = json.loads(b_dev).get("items", [])
         revoked = [d for d in devs if d.get("id") == second_id]
@@ -558,13 +643,19 @@ def main():
 
         # Options keys: disable Amazon, save Google Books key, verify secret handling.
         st = open_more_item(MORE_OPTIONS_Y, "options", "Options for server settings")
-        wait_status(lambda x: x.get("shared_options_loaded") == "1", "Options loaded for server settings")
+        st, _ = wait_status(lambda x: x.get("shared_options_loaded") == "1", "Options loaded for server settings")
         if st.get("shared_options_edit_open") == "1":
             back(0.6)
             wait_status(lambda x: x.get("shared_options_edit_open") == "0", "Options edit closed before server settings")
-        swipe(540, 1800, 540, 900, wait=0.4)
-        swipe(540, 1800, 540, 900, wait=0.4)
-        tap(940, 1577, 1.0)
+            st, _ = wait_status(lambda x: x.get("shared_options_edit_open") == "0", "Options view before server settings")
+        if st.get("shared_app_update_available") == "1":
+            swipe(540, 1800, 540, 900, wait=0.4)
+            swipe(540, 1800, 540, 1200, wait=0.4)
+            tap(925, 2025, 1.0)
+        else:
+            swipe(540, 1800, 540, 900, wait=0.4)
+            swipe(540, 1800, 540, 900, wait=0.4)
+            tap(940, 1577, 1.0)
         st, _ = wait_status(lambda x: x.get("shared_options_edit_open") == "1", "Options edit settings")
         scroll_to_bottom(12)
         tap(450, 652, 0.9)
@@ -619,10 +710,10 @@ def main():
             st, _ = wait_status(lambda x: x.get("shared_manage_mode") == "1", "manage mode before cover edit")
         s_wd, _, b_wd = api.req("GET", f"/api/v1/works/{epub_work['work_id']}")
         cover_before = json.loads(b_wd).get("cover_image_id", "")
-        tap(965, 385, 1.0)
-        st, _ = wait_status(lambda x: x.get("shared_work_edit_open") == "1" and x.get("shared_metadata_loaded") == "1", "work edit for cover")
+        tap_work_edit(1.0)
+        st, _ = wait_status(lambda x: x.get("shared_work_edit_open") == "1" and x.get("shared_work_tab") == "3" and x.get("shared_metadata_loaded") == "1", "work edit for cover")
         scroll_to_bottom(14)
-        tap(540, 1672, 0.8)
+        tap(540, 1685, 0.8)
         wait_focus_contains(["documentsui", "DocumentsUI"], "cover document picker open")
         check("Upload cover file opens Android document picker", True)
         check("document picker selects parity-cover.png", pick_document("parity-cover.png"))
@@ -634,61 +725,71 @@ def main():
         screenshot("28-cover-uploaded.png")
         back(1.0)
         wait_status(lambda x: x.get("shared_work_edit_open") == "0", "Back closes work edit")
-
-        # Download/save/share bridge from the shared work detail.
-        tap(NAV_LIBRARY_X, NAV_Y, 1.2)
+        back(1.0)
         wait_status(lambda x: x.get("shared_screen") == "catalog" and x.get("shared_works_loaded") == "1", "Library before download")
+
+        # Download/save/share bridge from the shared work detail Copies tab.
         tap(275, 1200, 1.2)
         wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1", "work detail before download")
-        tap(848, 1942, 1.0)
+        tap(WORK_TAB_COPIES_X, WORK_TAB_Y, 1.0)
+        wait_status(lambda x: x.get("shared_work_tab") == "2", "Copies tab before download")
+        tap(850, 1887, 1.0)
         st, _ = wait_status(lambda x: x.get("shared_download_busy") == "0" and "Saved" in x.get("shared_download_notice", ""), "download saves to Downloads", timeout=30.0)
         check("shared Download saves EPUB through MediaStore", st.get("shared_download_saved_name") == "mini.epub" and st.get("shared_download_saved_uri", "").startswith("content://media/"), f"{st.get('shared_download_saved_name')} {st.get('shared_download_saved_uri')}")
+        check("shared notice rail reports the completed download", "Saved mini.epub to Downloads" in st.get("shared_notice_text", ""), st.get("shared_notice_text", ""))
         saved_uri = st.get("shared_download_saved_uri", "")
         saved_raw = subprocess.run([str(ADB), "exec-out", "content", "read", "--uri", saved_uri], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30).stdout if saved_uri else b""
         saved_md5 = hashlib.md5(saved_raw).hexdigest() if saved_raw else ""
         check("saved EPUB bytes match uploaded fixture", saved_md5 == hashlib.md5((ROOT.parent.parent / "spikes" / "s1-s2-reader" / "fixtures" / "mini.epub").read_bytes()).hexdigest(), saved_md5)
         screenshot("29-download-saved.png")
-        tap(848, 2074, 0.8)
+        st, _ = wait_status(lambda x: x.get("shared_notice_text", "") == "" and x.get("shared_notice_queue", "0") == "0", "notice auto-expires on Android timer", timeout=9.0)
+        check("shared notice auto-expires via Android timer", st.get("shared_notice_text", "") == "")
+        tap(850, 2018, 0.8)
         wait_focus_contains(["intentresolver", "ChooserActivity", "ResolverActivity"], "Android share chooser")
         check("Share opens Android share chooser for the saved EPUB", True)
         screenshot("30-share-chooser.png")
         back(0.8)
-
-        # Metadata claims/locks through shared work edit; metadata fixture provides claims.
-        tap(NAV_LIBRARY_X, NAV_Y, 1.2)
+        back(1.0)
         wait_status(lambda x: x.get("shared_screen") == "catalog" and x.get("shared_works_loaded") == "1", "Library before metadata audit")
         tap(275, 1200, 1.2)
         st, _ = wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1", "work detail before metadata audit")
         if st.get("shared_work_edit_open") != "1":
-            tap(965, 385, 1.0)
-            st, _ = wait_status(lambda x: x.get("shared_work_edit_open") == "1" and x.get("shared_metadata_loaded") == "1", "work edit for metadata")
+            if st.get("shared_manage_mode") != "1":
+                tap(965, 193, 1.0)
+                wait_status(lambda x: x.get("shared_manage_mode") == "1", "manage mode before metadata")
+            tap_work_edit(1.0)
+            st, _ = wait_status(lambda x: x.get("shared_work_edit_open") == "1" and x.get("shared_work_tab") == "3" and x.get("shared_metadata_loaded") == "1", "work edit for metadata")
         time.sleep(0.6)
         claims_before = int(st.get("shared_metadata_claims", "0"))
         for _ in range(3):
             swipe(540, 1700, 540, 700, wait=0.45)
-        tap(347, 1760, 1.2)
+        tap(347, 555, 1.2)
         st, _ = wait_status(lambda x: x.get("shared_metadata_busy") == "0" and "Metadata enriched" in x.get("shared_metadata_notice", ""), "metadata enrich review", timeout=25.0)
         check("Re-enrich populates provider metadata claims", int(st.get("shared_metadata_claims", "0")) > claims_before, f"{claims_before}->{st.get('shared_metadata_claims')}")
+        clear_notice()
+        scroll_to_bottom(14)
         for _ in range(3):
-            swipe(540, 1700, 540, 600, wait=0.4)
-        tap(272, 2017, 1.2)
+            swipe(540, 700, 540, 1300, wait=0.35)
+        tap(270, 1357, 1.2)
         st, _ = wait_status(lambda x: x.get("shared_metadata_busy") == "0" and x.get("shared_metadata_notice") == "Metadata claim accepted and field locked", "Accept claim", timeout=15.0)
         check("Accept claim locks the accepted metadata field", int(st.get("shared_metadata_locked", "0")) >= 1, st.get("shared_metadata_notice", ""))
         s_meta, _, b_meta = api.req("GET", f"/api/v1/works/{epub_work['work_id']}/metadata")
         fp = [f for f in json.loads(b_meta).get("fields", []) if f.get("field") == "first_published"]
         check("server metadata first_published is locked after Accept claim", fp and fp[0].get("locked") is True and fp[0].get("needs_review") is False, str(fp)[:200])
         screenshot("31-metadata-accepted.png")
-        tap(250, 1657, 1.2)
+        tap(290, 1005, 1.2)
         st, _ = wait_status(lambda x: x.get("shared_metadata_busy") == "0" and x.get("shared_metadata_notice") == "Metadata lock updated", "metadata unlock", timeout=15.0)
+        check("metadata lock notice offers Undo in the shared notice rail", st.get("shared_notice_action") == "Undo", str({k: st.get(k) for k in ("shared_notice_text", "shared_notice_action")}))
         s_meta2, _, b_meta2 = api.req("GET", f"/api/v1/works/{epub_work['work_id']}/metadata")
         fp2 = [f for f in json.loads(b_meta2).get("fields", []) if f.get("field") == "first_published"]
         check("Unlock field updates server metadata lock", fp2 and fp2[0].get("locked") is False, str(fp2)[:200])
         back(0.8)
         wait_status(lambda x: x.get("shared_work_edit_open") == "0", "metadata edit closed")
+        back(1.0)
+        wait_status(lambda x: x.get("shared_screen") == "catalog" and x.get("shared_works_loaded") == "1", "Library before delete")
+        clear_notice()
 
         # Destructive delete requires a two-step confirmation (delete the PDF work).
-        tap(NAV_LIBRARY_X, NAV_Y, 1.2)
-        wait_status(lambda x: x.get("shared_screen") == "catalog" and x.get("shared_works_loaded") == "1", "Library before delete")
         tap(805, 1200, 1.2)
         st, _ = wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1", "PDF work detail for delete")
         s_works, _, b_works = api.req("GET", "/api/v1/works")
@@ -698,20 +799,20 @@ def main():
         if st.get("shared_manage_mode") != "1":
             tap(965, 193, 1.0)
             st, _ = wait_status(lambda x: x.get("shared_manage_mode") == "1", "manage mode before delete")
-        tap(965, 385, 1.0)
-        wait_status(lambda x: x.get("shared_work_edit_open") == "1", "edit open before delete")
+        tap_work_edit(1.0)
+        wait_status(lambda x: x.get("shared_work_edit_open") == "1" and x.get("shared_work_tab") == "3", "edit open before delete")
         scroll_to_bottom(14)
-        tap(191, 2047, 1.0)
+        tap(200, 2050, 1.0)
         st, _ = wait_status(lambda x: x.get("shared_delete_confirm") == "1", "delete confirmation step")
         s_keep, _, _ = api.req("GET", f"/api/v1/works/{pdf_id}")
         check("Delete book first asks for confirmation without deleting", st["shared_delete_confirm"] == "1" and s_keep == 200, f"status={s_keep}")
         screenshot("32-delete-confirm.png")
-        tap(501, 2095, 0.8)
+        tap(SHEET_CANCEL_X, SHEET_ACTION_Y, 0.8)
         st, _ = wait_status(lambda x: x.get("shared_delete_confirm") == "0", "Cancel delete")
         check("Cancel delete leaves the book intact", st.get("shared_screen") == "work")
-        tap(191, 2047, 1.0)
+        tap(200, 2050, 1.0)
         wait_status(lambda x: x.get("shared_delete_confirm") == "1", "delete confirmation again")
-        tap(211, 2095, 1.2)
+        tap(SHEET_CONFIRM_X, SHEET_ACTION_Y, 1.2)
         st, _ = wait_status(lambda x: x.get("shared_screen") == "catalog" and x.get("shared_delete_busy") == "0" and int(x.get("shared_works", "0")) == len(works_before) - 1, "confirmed delete returns to catalog", timeout=20.0)
         s_gone, _, _ = api.req("GET", f"/api/v1/works/{pdf_id}")
         check("Confirm delete removes the work on server", s_gone == 404, f"status={s_gone}")
@@ -723,6 +824,7 @@ def main():
         tap(230, 744, 0.8)
         wait_focus_contains(["documentsui", "DocumentsUI"], "document picker open for cancel")
         check("document picker selects parity-large.epub", pick_document("parity-large.epub"))
+        wait_focused_package(PKG, "app focus after selecting large EPUB")
         deadline = time.time() + 12.0
         st = None
         while time.time() < deadline:
@@ -731,8 +833,8 @@ def main():
                 break
             time.sleep(0.05)
         check("large upload shows progress before completion", st is not None and st.get("shared_upload_busy") == "1" and 0 < int(st.get("shared_upload_progress", "0")) < 100, str({k: st.get(k) for k in ("shared_upload_busy", "shared_upload_progress", "shared_upload_phase")}) if st else "no status")
-        screenshot("33-upload-progress.png", wait=0.1)
-        tap(908, 903, 0.1)
+        screenshot("33-upload-progress.png", wait=0.05)
+        tap(908, 903, 0.05)
         st, _ = wait_status(lambda x: x.get("shared_upload_busy") == "0" and x.get("shared_upload_error") == "Upload canceled", "upload cancel", timeout=15.0)
         check("Cancel upload reports cancellation and stops upload", st["shared_upload_error"] == "Upload canceled", st.get("shared_upload_error", ""))
         con = sqlite3.connect(str(RUN_DIR / "redspine.db"), timeout=5)
@@ -769,9 +871,10 @@ def main():
         # Refresh requests to load results in shared UI.
         scroll_to_bottom(12)
         time.sleep(0.4)
-        tap(552, 1566, 1.0)
+        tap(590, 1578, 1.0)
         st, _ = wait_status(lambda x: x.get("shared_acq_state") == "awaiting_selection" and int(x.get("shared_acq_results", "0")) >= 2, "acquisition results in shared UI", timeout=20.0)
         check("acquisition search shows selectable results", st["shared_acq_state"] == "awaiting_selection" and int(st["shared_acq_results"]) >= 2, str({k: st.get(k) for k in ("shared_acq_state", "shared_acq_results")}))
+        clear_notice()
         scroll_to_bottom(12)
         time.sleep(0.4)
         screenshot("34-acquisition-results.png")
@@ -793,7 +896,7 @@ def main():
         check("Selecting an acquisition result downloads and queues the book import", bool(staged_acq) and final_req.get("selected_title") == "The Quiet River", str({k: final_req.get(k) for k in ("state", "selected_title", "staged_import_id")}))
         scroll_to_bottom(12)
         time.sleep(0.4)
-        tap(552, 1574, 1.0)
+        tap(590, 1578, 1.0)
         st, _ = wait_status(lambda x: x.get("shared_acq_state") == "import_queued" and x.get("shared_acq_staged_import", "") != "", "acquisition staged import in shared UI", timeout=20.0)
         check("shared acquisition card shows staged import after refresh", st.get("shared_acq_staged_import", "") == staged_acq, st.get("shared_acq_staged_import", ""))
         s_ai, _, b_ai = api.req("GET", f"/api/v1/imports/{staged_acq}")
@@ -804,7 +907,20 @@ def main():
         mock_out = mock_log_path.read_text(errors="replace")
         check("mock TLS IRC/DCC server verified search/echo/download", mock.returncode == 0 and "MOCK_OK" in mock_out, mock_out[-400:])
 
+        # Reduced-motion run: system animator scale 0 drives calm mode; sheets still open and close.
+        adb_shell("settings", "put", "global", "animator_duration_scale", "0")
+        time.sleep(0.3)
+        tap(NAV_MORE_X, NAV_Y, 0.8)
+        st, _ = wait_status(lambda x: x.get("shared_more_open") == "1", "More sheet under reduced motion")
+        check("Reduced-motion run opens More sheet", st.get("shared_more_open") == "1")
+        back(0.6)
+        st, _ = wait_status(lambda x: x.get("shared_more_open") == "0", "More sheet closed under reduced motion")
+        check("Reduced-motion run closes More sheet with Back", st.get("shared_more_open") == "0")
+        adb_shell("settings", "put", "global", "animator_duration_scale", "1")
+        time.sleep(0.2)
+
         # Unpair from the app Options panel returns to native pairing.
+        clear_notice()
         open_more_item(MORE_OPTIONS_Y, "options", "Options before unpair")
         swipe(540, 1800, 540, 900)
         tap(540, 1905, 1.5)

@@ -534,6 +534,32 @@ pub struct OptionsInfo {
     pub metadata_fixture: bool = false
 }
 
+pub const NOTICE_DONE: u8 = 0u8
+pub const NOTICE_PROBLEM: u8 = 1u8
+pub const NOTICE_TASK: u8 = 2u8
+pub const NOTICE_ACTION_NONE: u8 = 0u8
+pub const NOTICE_ACTION_UNDO_COLLECTION: u8 = 1u8
+pub const NOTICE_ACTION_UNDO_METADATA_LOCK: u8 = 2u8
+pub const NOTICE_PLAIN_MS: u64 = 4000u64
+pub const NOTICE_UNDO_MS: u64 = 5000u64
+pub const NOTICE_PROBLEM_MS: u64 = 6000u64
+
+/// One shared notice/toast. `action_kind` selects a real model action (never a fake Undo):
+/// 1 = undo a shelf/library membership toggle (a=kind, b=collection id, c=work id, flag=new present),
+/// 2 = undo a metadata lock toggle (a=work id, b=field, flag=new locked value).
+pub struct Notice {
+    pub kind: u8 = 0u8
+    pub text: str = ""
+    pub action_label: str = ""
+    pub action_kind: u8 = 0u8
+    pub action_a: str = ""
+    pub action_b: str = ""
+    pub action_c: str = ""
+    pub action_flag: bool = false
+    pub expires_ms: u64 = 0u64
+    pub created_seq: u64 = 0u64
+}
+
 pub struct Model {
     pub screen: Screen = .Boot
     /// Browser or native Android app; set by the host (device sessions are app mode).
@@ -570,6 +596,19 @@ pub struct Model {
     pub manage_mode: bool = false
     /// Phone shell "More" bottom-sheet state (Devices, Options, Account).
     pub more_open: bool = false
+    /// Shared single-visible notice and waiting queue (+N), timed by host NoticeTick.
+    pub notice: Option<Notice> = .None
+    pub notice_queue: Vec<Notice> = []
+    pub notice_remaining_ms: u64 = 0u64
+    pub notice_seq: u64 = 0u64
+    pub notice_tick_scheduled: bool = false
+    /// Active work-detail tab: 0 Overview, 1 Reading, 2 Copies, 3 Metadata & cover.
+    pub work_tab: u8 = 0u8
+    pub work_actions_open: bool = false
+    /// Catalog card quick-actions sheet target work id (empty when closed).
+    pub quick_actions_work_id: str = ""
+    /// Device awaiting destructive revoke confirmation (phone/desktop confirm sheet).
+    pub revoke_confirm_id: str = ""
     /// Contextual editor state for work detail (copy/edit/metadata/cover/delete panels).
     pub work_edit_open: bool = false
     /// Contextual editor state for server/provider settings.
@@ -795,6 +834,19 @@ pub struct Model {
     pub organize_notice: str = ""
     pub organize_pending_delete_kind: str = ""
     pub organize_pending_delete_id: str = ""
+    /// Desktop sidebar expanded "+N more" state.
+    pub side_libs_expanded: bool = false
+    pub side_shelves_expanded: bool = false
+    /// Pending shelf/library membership toggle for real Undo notices.
+    pub organize_toggle_pending: bool = false
+    pub organize_toggle_kind: str = ""
+    pub organize_toggle_id: str = ""
+    pub organize_toggle_work_id: str = ""
+    pub organize_toggle_present: bool = false
+    /// Pending metadata lock toggle for real Undo notices.
+    pub metadata_lock_work_id: str = ""
+    pub metadata_lock_field: str = ""
+    pub metadata_lock_locked: bool = false
 }
 
 /// Percent-encodes `q` for a URL query parameter (RFC 3986 unreserved kept, UTF-8 bytes escaped).
@@ -1728,6 +1780,18 @@ pub fn collection_contains(c: PersonalCollection, work_id: str) -> bool {
         if c.work_ids[i] == work_id { return true }
     }
     false
+}
+
+pub fn Model.active_filter_count(m: Model) -> u64 {
+    let n = 0u64
+    if m.filter_library_id.len() > 0u64 { n += 1u64 }
+    if m.filter_collection_id.len() > 0u64 { n += 1u64 }
+    if m.filter_author.len() > 0u64 { n += 1u64 }
+    if m.filter_series.len() > 0u64 { n += 1u64 }
+    if m.filter_genre.len() > 0u64 { n += 1u64 }
+    if m.filter_min_rating.len() > 0u64 { n += 1u64 }
+    if m.filter_has_file { n += 1u64 }
+    n
 }
 
 pub fn Model.has_active_filters(m: Model) -> bool {
@@ -2860,11 +2924,18 @@ pub fn Model.accept_claim(mut m: Model, field: str, source_kind: str, source_nam
 }
 
 pub fn Model.toggle_metadata_lock(mut m: Model, field: str, locked: bool) {
-    if m.metadata_action_busy || m.work_detail_id.len() == 0 { return }
+    m.toggle_metadata_lock_for(m.work_detail_id.clone(), field, locked)
+}
+
+pub fn Model.toggle_metadata_lock_for(mut m: Model, work_id: str, field: str, locked: bool) {
+    if m.metadata_action_busy || work_id.len() == 0 { return }
     m.metadata_action_busy = true
     m.work_metadata_error = ""
     m.work_metadata_notice = ""
-    let path = work_metadata_lock_path(m.work_detail_id)
+    m.metadata_lock_work_id = work_id.clone()
+    m.metadata_lock_field = field.clone()
+    m.metadata_lock_locked = locked
+    let path = work_metadata_lock_path(work_id)
     let body = metadata_lock_body(field, locked)
     let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .MetadataLock)
     if req_id == 0u64 {
@@ -3284,6 +3355,12 @@ pub fn Model.cycle_catalog_sort(mut m: Model) {
     m.refresh_works()
 }
 
+pub fn Model.clear_catalog_search(mut m: Model) {
+    m.search_query = ""
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
 pub fn Model.clear_catalog_filters(mut m: Model) {
     m.filter_library_id = ""
     m.filter_collection_id = ""
@@ -3317,6 +3394,7 @@ pub fn Model.set_new_collection_name(mut m: Model, value: str) {
 
 pub fn Model.create_personal_collection(mut m: Model, kind: str) {
     if m.organize_busy { return }
+    m.organize_toggle_pending = false
     let name: str = m.new_collection_name.trim().clone()
     if name.len() == 0u64 {
         m.organize_error = "Name is required".clone()
@@ -3337,6 +3415,7 @@ pub fn Model.create_personal_collection(mut m: Model, kind: str) {
 pub fn Model.delete_personal_collection(mut m: Model, kind: str, id: str) {
     if m.organize_busy || id.len() == 0u64 { return }
     m.organize_busy = true
+    m.organize_toggle_pending = false
     m.organize_error = ""
     m.organize_notice = ""
     let path = collection_path(kind.clone(), id.clone())
@@ -3362,11 +3441,17 @@ pub fn Model.set_work_collection(mut m: Model, kind: str, collection_id: str, wo
     m.organize_notice = ""
     m.organize_pending_delete_kind = ""
     m.organize_pending_delete_id = ""
+    m.organize_toggle_pending = true
+    m.organize_toggle_kind = kind.clone()
+    m.organize_toggle_id = collection_id.clone()
+    m.organize_toggle_work_id = work_id.clone()
+    m.organize_toggle_present = present
     let path = collection_items_path(kind, collection_id)
     let body = collection_item_body(work_id, present)
     let id = m.outbox.enqueue("POST", path, body, m.csrf.clone(), .CollectionAction)
     if id == 0u64 {
         m.organize_busy = false
+        m.organize_toggle_pending = false
         m.organize_error = "A request is already in progress".clone()
     }
 }
@@ -3421,6 +3506,16 @@ pub fn Model.sign_out(mut m: Model) {
     }
 }
 
+pub fn Model.open_quick_actions(mut m: Model, work_id: str) {
+    if work_id.len() == 0u64 { return }
+    m.more_open = false
+    m.quick_actions_work_id = work_id.clone()
+}
+
+pub fn Model.close_quick_actions(mut m: Model) {
+    m.quick_actions_work_id = ""
+}
+
 pub fn Model.toggle_more(mut m: Model) {
     m.more_open = !m.more_open
 }
@@ -3428,9 +3523,130 @@ pub fn Model.toggle_more(mut m: Model) {
 pub fn Model.close_more(mut m: Model) {
     m.more_open = false
 }
+pub fn Model.push_notice(
+    mut m: Model,
+    kind: u8,
+    text: str,
+    action_label: str,
+    action_kind: u8,
+    action_a: str,
+    action_b: str,
+    action_c: str,
+    action_flag: bool,
+    expires_ms: u64,
+) {
+    if text.len() == 0u64 { return }
+    m.notice_seq += 1u64
+    let n = Notice {
+        kind: kind
+        text: text.clone()
+        action_label: action_label.clone()
+        action_kind: action_kind
+        action_a: action_a.clone()
+        action_b: action_b.clone()
+        action_c: action_c.clone()
+        action_flag: action_flag
+        expires_ms: expires_ms
+        created_seq: m.notice_seq
+    }
+    match m.notice.clone() {
+        .None => {
+            m.notice = .Some(n)
+            m.notice_remaining_ms = expires_ms
+        }
+        .Some(cur) => {
+            if cur.text == n.text {
+                m.notice = .Some(n)
+                m.notice_remaining_ms = expires_ms
+            } else if cur.kind == n.kind {
+                m.notice = .Some(n)
+                m.notice_remaining_ms = expires_ms
+            } else if cur.action_kind != NOTICE_ACTION_NONE {
+                m.notice_queue.push(n)
+            } else {
+                m.notice = .Some(n)
+                m.notice_remaining_ms = expires_ms
+            }
+        }
+    }
+}
+
+pub fn Model.notify_done(mut m: Model, text: str) {
+    m.push_notice(NOTICE_DONE, text, "", NOTICE_ACTION_NONE, "", "", "", false, NOTICE_PLAIN_MS)
+}
+
+pub fn Model.notify_done_undo_collection(mut m: Model, text: str, kind: str, collection_id: str, work_id: str, present: bool) {
+    m.push_notice(NOTICE_DONE, text, "Undo", NOTICE_ACTION_UNDO_COLLECTION, kind, collection_id, work_id, present, NOTICE_UNDO_MS)
+}
+
+pub fn Model.notify_done_undo_metadata_lock(mut m: Model, work_id: str, field: str, locked: bool) {
+    m.push_notice(NOTICE_DONE, "Metadata lock updated", "Undo", NOTICE_ACTION_UNDO_METADATA_LOCK, work_id, field, "", locked, NOTICE_UNDO_MS)
+}
+
+pub fn Model.notify_problem(mut m: Model, text: str) {
+    m.push_notice(NOTICE_PROBLEM, text, "", NOTICE_ACTION_NONE, "", "", "", false, NOTICE_PROBLEM_MS)
+}
+
+pub fn Model.notify_task(mut m: Model, text: str) {
+    m.push_notice(NOTICE_TASK, text, "", NOTICE_ACTION_NONE, "", "", "", false, 0u64)
+}
+
+fn Model.show_next_notice(mut m: Model) {
+    let qn = m.notice_queue.len()
+    if qn > 0u64 {
+        let next = m.notice_queue[0u64].clone()
+        m.notice_queue = m.notice_queue.slice(1u64, qn)
+        m.notice_remaining_ms = next.expires_ms
+        m.notice = .Some(next)
+    } else {
+        m.notice = .None
+        m.notice_remaining_ms = 0u64
+    }
+}
+
+pub fn Model.dismiss_notice(mut m: Model) {
+    m.show_next_notice()
+}
+
+pub fn Model.tick_notice(mut m: Model, elapsed_ms: u64) {
+    if m.notice is .None { return }
+    if m.notice_remaining_ms == 0u64 { return }
+    if elapsed_ms >= m.notice_remaining_ms {
+        m.show_next_notice()
+    } else {
+        m.notice_remaining_ms = m.notice_remaining_ms - elapsed_ms
+    }
+}
+
+pub fn Model.notice_queue_count(m: Model) -> u64 {
+    m.notice_queue.len()
+}
+
+pub fn Model.notice_has_undo(m: Model) -> bool {
+    match m.notice.clone() {
+        .Some(n) => n.action_kind != NOTICE_ACTION_NONE && n.action_label.len() > 0u64,
+        .None => false,
+    }
+}
+
+pub fn Model.trigger_notice_action(mut m: Model) {
+    let n: Notice = match m.notice.clone() {
+        .Some(v) => v,
+        .None => return,
+    }
+    if n.action_kind == NOTICE_ACTION_UNDO_COLLECTION {
+        m.show_next_notice()
+        m.set_work_collection(n.action_a.clone(), n.action_b.clone(), n.action_c.clone(), !n.action_flag)
+    } else if n.action_kind == NOTICE_ACTION_UNDO_METADATA_LOCK {
+        m.show_next_notice()
+        m.toggle_metadata_lock_for(n.action_a.clone(), n.action_b.clone(), !n.action_flag)
+    }
+}
+
 
 pub fn Model.enter_dashboard(mut m: Model) {
     m.more_open = false
+    m.quick_actions_work_id = ""
     m.screen = .Dashboard
     m.work_edit_open = false
     m.search_query = ""
@@ -3496,6 +3712,7 @@ pub fn Model.enter_dashboard(mut m: Model) {
 
 pub fn Model.enter_catalog(mut m: Model) {
     m.more_open = false
+    m.quick_actions_work_id = ""
     m.screen = .Catalog
     m.work_edit_open = false
     m.catalog_page = 0u64
@@ -3639,7 +3856,22 @@ pub fn Model.create_pairing_code(mut m: Model) {
     }
 }
 
+pub fn Model.ask_revoke_device(mut m: Model, id: str) {
+    if id.len() == 0u64 || m.revoke_busy_id.len() > 0u64 { return }
+    m.revoke_confirm_id = id.clone()
+}
+
+pub fn Model.cancel_revoke_device(mut m: Model) {
+    m.revoke_confirm_id = ""
+}
+
+pub fn Model.confirm_revoke_device(mut m: Model, id: str) {
+    m.revoke_confirm_id = ""
+    m.revoke_device(id)
+}
+
 pub fn Model.revoke_device(mut m: Model, id: str) {
+    m.revoke_confirm_id = ""
     if id.len() == 0 || m.revoke_busy_id.len() > 0 { return }
     m.revoke_busy_id = id.clone()
     m.devices_error = ""
@@ -3864,6 +4096,7 @@ pub fn Model.toggle_add_panel(mut m: Model) {
 
 pub fn Model.toggle_manage_mode(mut m: Model) {
     m.manage_mode = !m.manage_mode
+    m.work_actions_open = false
     if !m.manage_mode {
         m.add_panel_open = false
         m.work_edit_open = false
@@ -3879,7 +4112,12 @@ pub fn Model.toggle_manage_mode(mut m: Model) {
 pub fn Model.toggle_work_edit(mut m: Model) {
     if !m.manage_mode { return }
     m.work_edit_open = !m.work_edit_open
-    if !m.work_edit_open {
+    m.work_actions_open = false
+    if m.work_edit_open {
+        m.work_tab = 3u8
+        m.view_rev = m.view_rev + 1u64
+    } else {
+        m.work_tab = 0u8
         m.selected_copy_id = ""
         m.delete_confirm = false
     }
@@ -3933,6 +4171,8 @@ pub fn Model.use_candidate(mut m: Model, ix: u64) {
         notice.push("metadata result")
     }
     m.lookup_notice = move notice
+    let lnotice = m.lookup_notice.clone()
+    m.notify_done(lnotice)
     m.lookup_candidates.clear()
     m.lookup_done = false
 }
@@ -3940,6 +4180,9 @@ pub fn Model.use_candidate(mut m: Model, ix: u64) {
 pub fn Model.open_work(mut m: Model, id: str) {
     if id.len() == 0 { return }
     m.screen = .WorkDetail
+    m.work_tab = 0u8
+    m.quick_actions_work_id = ""
+    m.work_actions_open = false
     m.work_edit_open = false
     m.selected_copy_id = ""
     m.download_asset_id = ""
@@ -4078,6 +4321,8 @@ priv fn Model.on_download(mut m: Model, status: u32, body: str) {
             m.download_notice = "Download started — check your browser downloads."
         }
         m.download_error = ""
+        let dnotice = m.download_notice.clone()
+        if dnotice.len() > 0u64 { m.notify_done(dnotice) }
         return
     }
     m.download_notice = ""
@@ -4201,6 +4446,7 @@ pub fn Model.set_physical_read_status(mut m: Model, status: str) {
 pub fn Model.arm_delete(mut m: Model) {
     if m.screen != .WorkDetail || m.work_detail_id.len() == 0 { return }
     if m.delete_busy { return }
+    m.work_actions_open = false
     m.delete_confirm = true
     m.delete_error = ""
 }
@@ -4555,8 +4801,28 @@ pub fn Model.clear_session(mut m: Model, message: str) {
 /// Handles Android Back within the shared shell. Returns false on root screens so the
 /// host can let the system handle Back/exit.
 pub fn Model.handle_back(mut m: Model) -> bool {
+    if m.quick_actions_work_id.len() > 0u64 {
+        m.quick_actions_work_id = ""
+        return true
+    }
     if m.more_open {
         m.more_open = false
+        return true
+    }
+    if m.revoke_confirm_id.len() > 0u64 {
+        m.revoke_confirm_id = ""
+        return true
+    }
+    if m.delete_confirm {
+        m.cancel_delete()
+        return true
+    }
+    if m.organize_panel_open {
+        m.organize_panel_open = false
+        return true
+    }
+    if m.screen == .WorkDetail && m.work_actions_open {
+        m.work_actions_open = false
         return true
     }
     if m.screen == .WorkDetail {
@@ -4905,6 +5171,7 @@ priv fn Model.on_import_save(mut m: Model, status: u32, body: str) {
                 m.selected_import = .Some(move imp)
                 m.import_save_error = ""
                 m.import_notice = "Saved import metadata"
+                m.notify_done("Saved import metadata")
                 m.view_rev = m.view_rev + 1u64
                 m.refresh_imports()
             }
@@ -4933,6 +5200,7 @@ priv fn Model.on_import_approve(mut m: Model, status: u32, body: str) {
                 let _ = res.work_id.len()
                 let _ = res.asset_id.len()
                 m.import_approve_error = ""
+                m.notify_done(msg.clone())
                 m.import_notice = move msg
                 m.upload_notice = ""
                 m.upload_state = ""
@@ -4962,6 +5230,7 @@ priv fn Model.on_import_reject(mut m: Model, status: u32, body: str) {
     if status == 204u32 || status == 200u32 {
         m.import_reject_error = ""
         m.import_notice = "Import rejected"
+        m.notify_done("Import rejected")
         m.upload_notice = ""
         m.upload_state = ""
         m.view_rev = m.view_rev + 1u64
@@ -5022,6 +5291,10 @@ priv fn Model.on_upload(mut m: Model, status: u32, body: str) {
                     other.push(res.state)
                     other.push(")")
                     m.upload_notice = move other
+                }
+                let unotice = m.upload_notice.clone()
+                if unotice.len() > 0u64 {
+                    if res.state == "failed" { m.notify_problem(unotice) } else { m.notify_done(unotice) }
                 }
                 if res.staged_import_id.len() > 0 {
                     m.selected_import_id = res.staged_import_id.clone()
@@ -5123,9 +5396,11 @@ priv fn Model.on_copy_action(mut m: Model, status: u32, body: str, added: bool) 
                 m.copy_error = ""
                 if added {
                     m.copy_notice = "Physical copy added"
+                    m.notify_done("Physical copy added")
                     m.selected_copy_id = ""
                 } else {
                     m.copy_notice = "Copy updated"
+                    m.notify_done("Copy updated")
                 }
             }
             .None => {
@@ -5155,6 +5430,7 @@ priv fn Model.on_save_work(mut m: Model, status: u32, body: str) {
                 m.work_detail_error = ""
                 m.work_edit_error = ""
                 m.work_edit_notice = "Work metadata saved"
+                m.notify_done("Work metadata saved")
                 m.request_work_metadata()
             }
             .None => {
@@ -5213,8 +5489,10 @@ priv fn Model.on_work_read_status(mut m: Model, status: u32, body: str) {
             m.physical_read_error = ""
             if st == "read" {
                 m.physical_read_notice = "Marked as read"
+                m.notify_done("Marked as read")
             } else {
                 m.physical_read_notice = "Marked as unread"
+                m.notify_done("Marked as unread")
             }
         } else {
             m.physical_read_error = "Unexpected read status response from server"
@@ -5237,6 +5515,7 @@ priv fn Model.on_delete_work(mut m: Model, status: u32, body: str) {
         m.overview_loading = false
         m.enter_catalog()
         m.catalog_notice = "Book deleted"
+        m.notify_done("Book deleted")
         return
     }
     if status == 401u32 {
@@ -5304,6 +5583,7 @@ priv fn Model.on_pairing_code(mut m: Model, status: u32, body: str) {
                 m.pairing_qr_payload = info.qr_payload
                 m.pairing_error = ""
                 m.pairing_notice = "Pairing code created — enter it in Redspine Reader with this server URL"
+                m.notify_done("Pairing code created — enter it in Redspine Reader with this server URL")
             }
             .None => {
                 m.pairing_error = "Unexpected response from server"
@@ -5322,6 +5602,7 @@ priv fn Model.on_revoke_device(mut m: Model, status: u32, body: str) {
     m.revoke_busy_id = ""
     if status == 204u32 || status == 200u32 {
         m.devices_notice = "Device revoked"
+        m.notify_done("Device revoked")
         m.devices_error = ""
         m.refresh_devices()
         return
@@ -5368,6 +5649,8 @@ priv fn Model.on_sync_compact(mut m: Model, status: u32, body: str) {
                 notice.push_u64(res.archived_this_run)
                 notice.push(" ops archived")
                 m.sync_notice = move notice
+                let sn = m.sync_notice.clone()
+                m.notify_done(sn)
                 m.sync_error = ""
                 m.refresh_sync_archive()
             }
@@ -5417,6 +5700,7 @@ priv fn Model.on_metadata_enrich(mut m: Model, status: u32, body: str) {
                 m.work_metadata_loaded = true
                 m.work_metadata_error = ""
                 m.work_metadata_notice = "Metadata enriched — review suggestions below"
+                m.notify_done("Metadata enriched — review suggestions below")
             }
             .None => {
                 m.work_metadata_error = "Unexpected enrich response from server"
@@ -5440,6 +5724,7 @@ priv fn Model.on_metadata_accept(mut m: Model, status: u32, body: str) {
                 m.work_metadata = .Some(move r)
                 m.work_metadata_error = ""
                 m.work_metadata_notice = "Metadata claim accepted and field locked"
+                m.notify_done("Metadata claim accepted and field locked")
             }
             .None => {
                 m.work_metadata_error = "Unexpected metadata response from server"
@@ -5463,6 +5748,10 @@ priv fn Model.on_metadata_lock(mut m: Model, status: u32, body: str) {
                 m.work_metadata = .Some(move r)
                 m.work_metadata_error = ""
                 m.work_metadata_notice = "Metadata lock updated"
+                let lw = m.metadata_lock_work_id.clone()
+                let lf = m.metadata_lock_field.clone()
+                let ll = m.metadata_lock_locked
+                m.notify_done_undo_metadata_lock(lw, lf, ll)
             }
             .None => {
                 m.work_metadata_error = "Unexpected metadata response from server"
@@ -5487,13 +5776,9 @@ priv fn Model.on_work_cover(mut m: Model, status: u32, body: str, replaced: bool
                 m.work_detail_loaded = true
                 m.work_detail_error = ""
                 m.cover_error = ""
-                if uploaded {
-                    m.cover_notice = "Cover uploaded"
-                } else if replaced {
-                    m.cover_notice = "Cover updated"
-                } else {
-                    m.cover_notice = "Cover removed"
-                }
+                let cover_msg: str = if uploaded { "Cover uploaded".clone() } else if replaced { "Cover updated".clone() } else { "Cover removed".clone() }
+                m.cover_notice = cover_msg.clone()
+                m.notify_done(cover_msg)
             }
             .None => {
                 m.cover_error = "Unexpected work response from server"
@@ -5538,6 +5823,7 @@ priv fn Model.on_acq_create(mut m: Model, status: u32, body: str) {
             .Some(r) => {
                 m.acq_action_error = ""
                 m.acq_notice = "Acquisition queued".clone()
+                m.notify_done("Acquisition queued")
                 m.acq_query = ""
                 m.acq_author = ""
                 m.acq_requests = Vec.new<AcqRequest>()
@@ -5561,6 +5847,7 @@ priv fn Model.on_acq_action(mut m: Model, status: u32, body: str, ok_notice: str
     m.acq_busy_id = ""
     if status == 200u32 {
         m.acq_action_error = ""
+        m.notify_done(ok_notice.clone())
         m.acq_notice = ok_notice.clone()
         m.refresh_acquisitions()
         return
@@ -5629,6 +5916,7 @@ priv fn Model.on_options_save(mut m: Model, status: u32, body: str) {
                 m.options_loaded = true
                 m.options_error = ""
                 m.options_notice = "Options saved".clone()
+                m.notify_done("Options saved")
             }
             .None => {
                 m.options_error = "Unexpected options response from server".clone()
@@ -5671,6 +5959,7 @@ priv fn Model.on_job_action(mut m: Model, status: u32, body: str, ok_notice: str
     m.job_busy_id = ""
     if status == 200u32 {
         m.jobs_error = ""
+        m.notify_done(ok_notice.clone())
         m.jobs_notice = ok_notice.clone()
         m.refresh_jobs()
         return
@@ -5732,7 +6021,9 @@ priv fn Model.on_logout(mut m: Model, status: u32, body: str) {
 
 priv fn Model.on_collection_action(mut m: Model, status: u32, body: str) {
     m.organize_busy = false
+    let was_toggle = m.organize_toggle_pending
     if status == 204u32 {
+        m.organize_toggle_pending = false
         let kind: str = m.organize_pending_delete_kind.clone()
         let id: str = m.organize_pending_delete_id.clone()
         if id.len() > 0u64 {
@@ -5756,6 +6047,7 @@ priv fn Model.on_collection_action(mut m: Model, status: u32, body: str) {
         m.organize_pending_delete_id = ""
         m.organize_error = ""
         m.organize_notice = "Collection deleted".clone()
+        m.notify_done("Collection deleted")
         if m.screen == .Catalog || m.screen == .Dashboard {
             m.refresh_works()
         }
@@ -5764,12 +6056,14 @@ priv fn Model.on_collection_action(mut m: Model, status: u32, body: str) {
     if status == 200u32 || status == 201u32 {
         m.organize_pending_delete_kind = ""
         m.organize_pending_delete_id = ""
+        m.organize_toggle_pending = false
         m.organize_error = ""
         match parse_single_collection(body) {
             .Some(c) => {
                 let label = "Saved "
                 label.push(c.name.clone())
-                m.organize_notice = move label
+                m.organize_notice = move label.clone()
+                if !was_toggle { m.notify_done(label) }
                 let old_libs: Vec<PersonalCollection> = m.facets.libraries.clone()
                 let old_cols: Vec<PersonalCollection> = m.facets.collections.clone()
                 let out: Vec<PersonalCollection> = []
@@ -5802,7 +6096,17 @@ priv fn Model.on_collection_action(mut m: Model, status: u32, body: str) {
             }
             .None => {
                 m.organize_notice = "Saved".clone()
+                if !was_toggle { m.notify_done("Saved") }
             }
+        }
+        if was_toggle {
+            let tk = m.organize_toggle_kind.clone()
+            let tid = m.organize_toggle_id.clone()
+            let tw = m.organize_toggle_work_id.clone()
+            let tp = m.organize_toggle_present
+            let txt = if tp { "Added to shelf".clone() } else { "Removed from shelf".clone() }
+            m.organize_notice = txt.clone()
+            m.notify_done_undo_collection(txt, tk, tid, tw, tp)
         }
         if m.screen == .Catalog || m.screen == .Dashboard {
             m.refresh_works()
@@ -5811,11 +6115,14 @@ priv fn Model.on_collection_action(mut m: Model, status: u32, body: str) {
     }
     m.organize_pending_delete_kind = ""
     m.organize_pending_delete_id = ""
+    m.organize_toggle_pending = false
     if status == 401u32 {
         m.clear_session("Session expired. Please sign in again.")
         return
     }
-    m.organize_error = problem_message(status, body, "Could not update library")
+    let msg = problem_message(status, body, "Could not update library")
+    m.organize_error = msg.clone()
+    m.notify_problem(msg)
 }
 
 /// Applies a search/refresh request when the user submits the catalog search field.

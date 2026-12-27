@@ -191,6 +191,13 @@ return e.defaultPrevented;"""
     return bool(exec_js(m, js, [dy]))
 
 
+def scroll_surface_top(m, steps=14):
+    # Wheel to the top of the active scroll container so work-detail tabs are in view.
+    for _ in range(steps):
+        wheel_delta(m, -700)
+    time.sleep(0.12)
+
+
 def bring_control(m, label, direction=1, max_steps=24, index=0):
     # Page-scroll so the fixed-height Blood surface fits inside the browser viewport.
     exec_js(m, """const s = document.getElementById('surface');
@@ -436,7 +443,7 @@ def main():
         m.click("button[aria-label='Library']")
         st = ws.wait_for(m, lambda s: "Every book on your shelves" in s["screenText"]
                          and "Loading catalog" not in s["screenText"], "empty library after setup", timeout=25.0)
-        assert "No books in the catalog yet." in st["screenText"], st["screenText"]
+        assert "No books yet" in st["screenText"], st["screenText"]
         assert ws.control(st, "button:Add a book") is None and ws.control(st, "input:Title") is None, st["controls"]
         log.append(f"library empty state text={st['screenText']!r}")
         m.shot(str(EVIDENCE / "real-empty-catalog.png"))
@@ -532,7 +539,7 @@ def main():
                     and ws.control(s, "button:Imports") is not None, "manage mode after re-login", timeout=10.0)
         m.click("button[aria-label='Imports']")
         st = ws.wait_for(m, lambda s: ws.control(s, "button:Upload file")
-                         and "No staged imports yet." in s["screenText"]
+                         and "No staged imports yet" in s["screenText"]
                          and "Loading imports" not in s["screenText"], "imports screen", timeout=20.0)
         label = set_file(m, "mini.epub", fixture.read_bytes(), "application/epub+zip")
         assert "mini.epub" in label and "3076" in label, label
@@ -604,23 +611,25 @@ def main():
                          and "Ursula K. Le Guin" in s["screenText"],
                          "work detail hero", timeout=25.0)
         m.shot(str(EVIDENCE / "real-work-detail.png"))
+        click_label(m, "Reading", direction=1)
         wait_text(m, "Reading progress", direction=1, timeout=20.0)
         st = wait_text(m, "43% read · 302 of 704", direction=1, timeout=20.0)
-        assert "EPUB" in st["screenText"] and "3.0 KB" in st["screenText"], st["screenText"]
-        assert "mini.epub" in st["screenText"], st["screenText"]
-        bring_control(m, "Download", direction=1, max_steps=30)
-        log.append(f"work detail exposes asset Download action for {approved_asset_id}")
         wait_text(m, "reading · rating 4", direction=1, timeout=15.0)
         wait_text(m, "Bookmark at page 2", direction=1, timeout=15.0)
         wait_text(m, "The river ran quietly", direction=1, timeout=15.0)
         st = wait_text(m, "Note · Opening line", direction=1, timeout=15.0)
         assert ws.control(st, "button:Delete book") is None and ws.control(st, "button:Edit book") is not None, st["controls"]
         m.shot(str(EVIDENCE / "real-work-detail-progress.png"))
+        click_label(m, "Copies", direction=1)
+        st = wait_text(m, "mini.epub", direction=1, timeout=15.0)
+        assert "EPUB" in st["screenText"] and "3.0 KB" in st["screenText"], st["screenText"]
+        bring_control(m, "Download", direction=1, max_steps=30)
+        log.append(f"work detail Copies tab exposes asset Download action for {approved_asset_id}")
         m.click("button[aria-label='Edit book']")
         st = ws.wait_for(m, lambda s: ws.control(s, "button:Done editing") is not None
-                         and ws.control(s, "button:Add physical copy") is not None, "work editor opened", timeout=15.0)
+                         and ws.control(s, "input:Work title") is not None, "work editor opened", timeout=15.0)
         wait_control(m, "Delete book", direction=1, timeout=20.0)
-        log.append(f"continue-reading click opened viewing-mode work detail: asset {approved_asset_id} 302 / 704 units 43%, status reading rating 4 notes 'Bookmark at page 2', position page 2 offset 302 progression 428, annotation highlight range 0-50 quote/note; Edit book toggle revealed editor controls")
+        log.append(f"continue-reading click opened viewing-mode work detail: Reading tab shows asset {approved_asset_id} 302 / 704 units 43%, status reading rating 4 notes 'Bookmark at page 2', position page 2 offset 302 progression 428, annotation highlight range 0-50 quote/note; Copies tab shows EPUB 3.0 KB mini.epub; Edit book opened Metadata & cover")
         # 9a. Manual work metadata edit: PATCH work with title/authors/subtitle and refresh detail.
         type_label(m, "Work subtitle", "River Edition", direction=-1)
         ws.wait_for(m, lambda s: any(c == "input:Work subtitle=River Edition" for c in s["controls"]), "work subtitle typed")
@@ -632,6 +641,9 @@ def main():
         m.shot(str(EVIDENCE / "real-work-metadata-edit.png"))
         log.append("work detail manual metadata edit saved subtitle 'River Edition' via PATCH /api/v1/works/{id}")
         # 9a2. Physical copy add + edit: POST /works/{id}/copies then PATCH /copies/{id}.
+        scroll_surface_top(m)
+        click_label(m, "Copies", direction=1)
+        wait_control(m, "Add physical copy", direction=1, timeout=15.0)
         click_label(m, "Add physical copy", direction=-1)
         st = wait_text(m, "Physical copy added", direction=-1, timeout=25.0)
         assert "Print copy" in st["screenText"], st["screenText"]
@@ -657,6 +669,9 @@ def main():
         m.shot(str(EVIDENCE / "real-work-copy-edited.png"))
         log.append("work detail physical copy add + edit updated ownership=lent condition=fair location='Shelf C' notes='Borrowed by Sam'")
         # 9b. Metadata sources panel: lock/unlock a field and (offline fixture) re-enrich work.
+        scroll_surface_top(m)
+        click_label(m, "Metadata & cover", direction=1)
+        wait_text(m, "Import & update metadata", direction=1, timeout=15.0)
         click_label(m, "Lock current value", direction=1)
         st = wait_text(m, "Metadata lock updated", direction=-1, timeout=20.0)
         assert any(c.startswith("button:Unlock field") for c in st["controls"]), st["controls"]
@@ -862,7 +877,7 @@ return 'installed';""")
         click_label(m, "Delete book", direction=1)
         wait_control(m, "Confirm delete", direction=1, timeout=15.0)
         wait_control(m, "Cancel delete", direction=1, timeout=15.0)
-        st = wait_text(m, "Delete this book and its editions, copies and assets?", direction=1, timeout=15.0)
+        st = wait_text(m, "This action cannot be undone.", direction=1, timeout=15.0)
         pre = json.loads(exec_js(m, "return JSON.stringify(window.__redspineFetchLog || [])"))
         assert not any(e["method"] == "DELETE" for e in pre), pre
         m.shot(str(EVIDENCE / "real-work-delete-confirm.png"))
@@ -933,6 +948,19 @@ return 'installed';""")
         assert codes_after == codes_before + 1, (codes_before, codes_after)
         log.append(f"devices screen: created pairing code (pairing_code rows {codes_before}->{codes_after}); screen text={st['screenText']!r}")
         m.click("button[aria-label='Revoke device']")
+        st = ws.wait_for(m, lambda s: ws.control(s, "button:Confirm revoke") is not None
+                         and "Revoke device?" in s["screenText"], "revoke confirmation sheet", timeout=15.0)
+        m.shot(str(EVIDENCE / "real-device-revoke-confirm.png"))
+        click_label(m, "Cancel", direction=1)
+        st = ws.wait_for(m, lambda s: ws.control(s, "button:Confirm revoke") is None
+                         and ws.control(s, "button:Revoke device") is not None, "revoke cancel closes sheet", timeout=15.0)
+        con = sqlite3.connect(db)
+        still_active = con.execute("SELECT COUNT(*) FROM devices WHERE revoked_at IS NULL AND name = 'smoke-reader'").fetchone()[0]
+        con.close()
+        assert still_active >= 1, still_active
+        m.click("button[aria-label='Revoke device']")
+        wait_control(m, "Confirm revoke", direction=1, timeout=15.0)
+        click_label(m, "Confirm revoke", direction=1)
         st = ws.wait_for(m, lambda s: "Device revoked" in s["screenText"] and "revoked" in s["screenText"], "device revoked")
         m.shot(str(EVIDENCE / "real-device-revoked.png"))
         con = sqlite3.connect(db)
@@ -1039,14 +1067,26 @@ return 'installed';""")
             m.val(m.cmd("WebDriver:ExecuteScript", {"script": js, "args": []}))
             time.sleep(0.45)
         def phone_shot(name):
+            time.sleep(0.3)
             m.shot_element("#surface", str(EVIDENCE / f"phone-real-{name}.png"))
         phone_surface()
         m.click("button[aria-label='Home']")
-        st = ws.wait_for(m, lambda s: "Welcome back, luis" in s["screenText"] and "Recently added" in s["screenText"], "phone home", timeout=20.0)
+        st = ws.wait_for(m, lambda s: "Welcome back, luis" in s["screenText"] and "Continue reading" in s["screenText"], "phone home", timeout=20.0)
         phone_shot("home")
         m.click("button[aria-label='Library']")
         st = ws.wait_for(m, lambda s: "Every book on your shelves" in s["screenText"] and "The Quiet River" in s["screenText"], "phone library", timeout=20.0)
         phone_shot("library")
+        click_label(m, "Filters", direction=1)
+        st = ws.wait_for(m, lambda s: "Filters" in s["screenText"] and ws.control(s, "button:Clear all") is not None
+                         and any(c.startswith("button:Show ") for c in s["controls"]), "phone filter sheet", timeout=15.0)
+        phone_shot("filters")
+        click_label(m, "Close", direction=1)
+        ws.wait_for(m, lambda s: ws.control(s, "button:Clear all") is None and "Files only: off" in s["screenText"], "phone filter sheet closed", timeout=15.0)
+        click_label(m, "Actions", direction=1, index=0)
+        st = ws.wait_for(m, lambda s: "Book actions" in s["screenText"] and ws.control(s, "button:Open details") is not None, "phone quick actions sheet", timeout=15.0)
+        phone_shot("quick-actions")
+        click_label(m, "Close", direction=1)
+        ws.wait_for(m, lambda s: "Book actions" not in s["screenText"], "phone quick actions closed", timeout=15.0)
         m.click("button[aria-label='More']")
         st = ws.wait_for(m, lambda s: ws.control(s, "button:Devices") and ws.control(s, "button:Options") and ws.control(s, "button:Sign out"), "phone More sheet", timeout=15.0)
         phone_shot("more")
@@ -1069,7 +1109,27 @@ return 'installed';""")
         m.click("button[aria-label^='The Quiet River']")
         st = ws.wait_for(m, lambda s: "Back to library" in s["screenText"] and "The Quiet River" in s["screenText"], "phone work detail", timeout=20.0)
         phone_shot("work-detail")
-        log.append("Phone-first real-server screenshots: home, 2-col library, More sheet, devices, options, imports, activity, work detail (390x844)")
+        scroll_surface_top(m)
+        click_label(m, "Reading", direction=1)
+        ws.wait_for(m, lambda s: "Reading progress" in s["screenText"] or "No reading progress" in s["screenText"], "phone work detail Reading tab", timeout=15.0)
+        phone_shot("work-detail-reading")
+        scroll_surface_top(m)
+        click_label(m, "Copies", direction=1)
+        ws.wait_for(m, lambda s: "Ebook edition" in s["screenText"] and ws.control(s, "button:Download") is not None, "phone work detail Copies tab", timeout=15.0)
+        phone_shot("work-detail-copies")
+        scroll_surface_top(m)
+        click_label(m, "Metadata & cover", direction=1)
+        ws.wait_for(m, lambda s: "Metadata & cover" in s["screenText"] and ws.control(s, "button:Edit book") is not None, "phone work detail Metadata tab", timeout=15.0)
+        phone_shot("work-detail-metadata")
+        click_label(m, "Edit book", direction=1, index=0)
+        ws.wait_for(m, lambda s: ws.control(s, "input:Work title") is not None and ws.control(s, "button:Save work metadata") is not None, "phone work metadata edit", timeout=15.0)
+        wait_control(m, "Delete book", direction=1, timeout=20.0)
+        click_label(m, "Delete book", direction=1)
+        ws.wait_for(m, lambda s: ws.control(s, "button:Confirm delete") is not None and "Delete book?" in s["screenText"], "phone delete confirm sheet", timeout=15.0)
+        phone_shot("delete-confirm")
+        click_label(m, "Cancel delete", direction=1)
+        ws.wait_for(m, lambda s: ws.control(s, "button:Confirm delete") is None and ws.control(s, "button:Delete book") is not None, "phone delete confirm closed", timeout=15.0)
+        log.append("Phone-first real-server screenshots: home, 2-col library, filter sheet, quick actions sheet, More sheet, devices, options, imports, activity, work detail Overview/Reading/Copies/Metadata, delete confirm (390x844)")
         log.append("WEB REAL SMOKE OK")
         report = "\n".join(log) + "\n"
         print(report)

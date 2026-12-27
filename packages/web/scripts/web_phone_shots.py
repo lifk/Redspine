@@ -58,7 +58,7 @@ def main():
         m.type_into("input[aria-label='Password']", "redspine-pass-123")
         m.type_into("input[aria-label='Library name']", "Luis Library")
         m.click("button[aria-label='Create library']")
-        ws.wait_for(m, lambda s: "Welcome back, luis" in s["screenText"] and "Piranesi" in s["screenText"], "home")
+        ws.wait_for(m, lambda s: "Welcome back, luis" in s["screenText"] and "Continue reading" in s["screenText"], "home")
         capture(m, 390, 844, "home")
         m.click("button[aria-label='More']")
         st = ws.wait_for(m, lambda s: ws.control(s, "button:Devices") and ws.control(s, "button:Options") and ws.control(s, "button:Sign out"), "more sheet")
