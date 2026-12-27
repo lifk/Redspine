@@ -1351,3 +1351,26 @@ uint64_t redspine_android_platform_share_download(
     rp_detach_env(attached);
     return ok;
 }
+
+uint64_t redspine_android_platform_window_insets(void) {
+    uint64_t packed = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpWindowInsets", "()J");
+            if (mid != NULL) {
+                jlong value = (*env)->CallLongMethod(env, activity, mid);
+                if (!rp_exc_text(env, NULL, 0u, NULL)) packed = (uint64_t)value;
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return packed;
+}

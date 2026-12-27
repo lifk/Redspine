@@ -138,6 +138,11 @@ class Marionette:
         with open(path, "wb") as f:
             f.write(base64.b64decode(self.val(r)))
 
+    def shot_element(self, css, path):
+        r = self.cmd("WebDriver:TakeScreenshot", {"id": self.find(css)})
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(self.val(r)))
+
 
 def wait_for(m, pred, desc, timeout=20.0):
     deadline = time.time() + timeout

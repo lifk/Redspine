@@ -6,11 +6,13 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.database.Cursor;
+import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.view.WindowInsets;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -73,6 +75,43 @@ public class RedspineActivity extends NativeActivity {
 
     public boolean rpPickReady() {
         return rpPickReady;
+    }
+
+    /**
+     * Returns system bar / display cutout / IME insets packed as four 16-bit quarter-dp
+     * values: top << 48 | bottom << 32 | left << 16 | right. Zero before the window is attached.
+     */
+    public long rpWindowInsets() {
+        try {
+            WindowInsets wi = getWindow().getDecorView().getRootWindowInsets();
+            if (wi == null) return 0L;
+            float density = getResources().getDisplayMetrics().density;
+            if (density <= 0f) density = 1f;
+            int top;
+            int bottom;
+            int left;
+            int right;
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets bars = wi.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                Insets ime = wi.getInsets(WindowInsets.Type.ime());
+                top = bars.top;
+                left = bars.left;
+                right = bars.right;
+                bottom = Math.max(bars.bottom, ime.bottom);
+            } else {
+                top = wi.getSystemWindowInsetTop();
+                bottom = wi.getSystemWindowInsetBottom();
+                left = wi.getSystemWindowInsetLeft();
+                right = wi.getSystemWindowInsetRight();
+            }
+            long qTop = Math.min(65535L, Math.max(0L, Math.round(top / density * 4f)));
+            long qBottom = Math.min(65535L, Math.max(0L, Math.round(bottom / density * 4f)));
+            long qLeft = Math.min(65535L, Math.max(0L, Math.round(left / density * 4f)));
+            long qRight = Math.min(65535L, Math.max(0L, Math.round(right / density * 4f)));
+            return (qTop << 48) | (qBottom << 32) | (qLeft << 16) | qRight;
+        } catch (Exception e) {
+            return 0L;
+        }
     }
 
     public boolean rpPickDocument(String kind) {
