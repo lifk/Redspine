@@ -598,21 +598,21 @@ def main():
         seed = seed_reading_state(port, approved_work_id, approved_asset_id)
         log.append(f"seeded reading on asset {approved_asset_id} via device {seed['device_id']}: position page 2 offset 302 progression 428, evidence 0-302, annotation 0-50, reading state rating 4; accepted={seed['accepted']}")
 
-        # 9. Catalog shows the approved work + continue-reading overview; clicking it opens
-        #    work detail which also fetches /works/{id}/reading and shows progress/annotations.
+        # 9. Catalog shows the approved work + reading-overview counts; opening its Library
+        #    card opens work detail which also fetches /works/{id}/reading and shows progress/annotations.
         m.click("button[aria-label='Library']")
         st = ws.wait_for(m, lambda s: "The Quiet River" in s["screenText"]
                          and "Ursula K. Le Guin" in s["screenText"]
-                         and "Continue reading: The Quiet River · 43%" in s["screenText"]
                          and "1 reading · 0 finished" in s["screenText"]
                          and "Loading catalog" not in s["screenText"]
                          and "Loading reading overview" not in s["screenText"],
-                         "catalog with continue reading overview", timeout=25.0)
-        assert ws.control(st, "button:Continue reading: The Quiet River · 43%") is not None, st["controls"]
+                         "catalog with reading overview counts", timeout=25.0)
+        quiet_card = ws.control(st, "button:The Quiet River")
+        assert quiet_card is not None, st["controls"]
         m.shot(str(EVIDENCE / "real-catalog-after-import.png"))
         m.shot(str(EVIDENCE / "real-overview-continue.png"))
-        log.append(f"catalog after approve shows The Quiet River by Ursula K. Le Guin and overview: {[x for x in st['screenText'].split(' | ') if 'Continue reading' in x or 'reading ·' in x][:3]!r}")
-        click_label(m, "Continue reading: The Quiet River · 43%", direction=-1)
+        log.append(f"catalog after approve shows The Quiet River by Ursula K. Le Guin and overview: {[x for x in st['screenText'].split(' | ') if 'reading ·' in x][:3]!r}")
+        click_label(m, quiet_card[7:].split("=", 1)[0], direction=-1)
         st = ws.wait_for(m, lambda s: "Back to library" in s["screenText"]
                          and "The Quiet River" in s["screenText"]
                          and "Ursula K. Le Guin" in s["screenText"],
@@ -744,8 +744,10 @@ def main():
             m.shot(str(EVIDENCE / "real-jobs.png"))
             log.append(f"metadata panel locked/unlocked field, fixture re-enrich added provider:fixture claims and Jobs screen showed succeeded metadata.enrich: {[x for x in st['screenText'].split(' | ') if 'Metadata enrichment' in x][:1]!r}")
             m.click("button[aria-label='Library']")
-            ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
-                         and "Loading catalog" not in s["screenText"], "catalog after metadata/jobs", timeout=25.0)
+            ws.wait_for(m, lambda s: "The Quiet River" in s["screenText"]
+                         and "1 reading · 0 finished" in s["screenText"]
+                         and "Loading catalog" not in s["screenText"]
+                         and "Loading reading overview" not in s["screenText"], "catalog after metadata/jobs", timeout=25.0)
             covers_lib = wait_cover_image(m, "library cover image")
             assert any("variant=thumb" in c["src"] for c in covers_lib), covers_lib
             m.shot(str(EVIDENCE / "real-library-cover.png"))
@@ -757,26 +759,24 @@ def main():
             assert any("variant=thumb" in c["src"] for c in covers_dash), covers_dash
             m.shot(str(EVIDENCE / "real-dashboard.png"))
             log.append(f"dashboard recently-added card rendered real cover thumbnail variant: {[c for c in covers_dash if c['src'].startswith('/api/v1/images/')][:2]!r}")
-            m.click("button[aria-label='Library']")
-            ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
-                         and "Loading catalog" not in s["screenText"], "catalog after dashboard", timeout=25.0)
-            click_label(m, "Continue reading: The Quiet River · 43%", direction=-1)
+            click_label(m, "Details", direction=1)
             ws.wait_for(m, lambda s: "Back to library" in s["screenText"] and "The Quiet River" in s["screenText"], "work detail after metadata/jobs", timeout=25.0)
         else:
             log.append("metadata panel lock/unlock OK; skipped fixture re-enrich in public network mode")
-        # Back to library: overview continue-reading banner remains available.
+        # Back to library: reading-overview summary counts remain available.
         m.click("button[aria-label='Library']")
-        st = ws.wait_for(m, lambda s: "Continue reading: The Quiet River · 43%" in s["screenText"]
+        st = ws.wait_for(m, lambda s: "The Quiet River" in s["screenText"]
+                         and "1 reading · 0 finished" in s["screenText"]
                          and "Loading catalog" not in s["screenText"]
                          and "Loading reading overview" not in s["screenText"], "catalog overview after reading view", timeout=25.0)
-        log.append("returned to catalog; continue-reading overview banner still shown")
+        log.append("returned to catalog; reading-overview summary still shown")
 
         if SKIP_PUBLIC:
             log.append("SKIP OpenLibrary metadata lookup (REDSPINE_SKIP_PUBLIC=1)")
         else:
             # 10. Metadata lookup in Catalog Add book; candidate click fills Title/Authors.
             m.click("button[aria-label='Library']")
-            st = ws.wait_for(m, lambda s: "Every book on your shelves" in s["screenText"] and "Loading catalog" not in s["screenText"], "catalog ready for lookup")
+            st = ws.wait_for(m, lambda s: "Books, novels, manga and webtoons" in s["screenText"] and "Loading catalog" not in s["screenText"], "catalog ready for lookup")
             if ws.control(st, "input:Lookup title") is None:
                 click_label(m, "Add a book", direction=1)
                 wait_control(m, "Lookup title", direction=1)

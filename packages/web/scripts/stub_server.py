@@ -215,13 +215,22 @@ class Handler(BaseHTTPRequestHandler):
             if w is None:
                 self._problem(404, "not_found", "Work not found")
                 return
+            is_piranesi = "piranesi" in (w.get("title") or "").lower()
+            default_sub = "A novel of infinite halls" if is_piranesi else ""
+            default_desc = (
+                "Inside the House, tides climb staircases and statues guard forgotten chambers."
+                if is_piranesi
+                else "An envoy is sent to the icy world of Gethen to invite its nations into an interstellar coalition."
+                if "left hand" in (w.get("title") or "").lower()
+                else ""
+            )
             self._json(200, {
                 "id": w["id"],
                 "title": w["title"],
-                "subtitle": w.get("subtitle") or "A novel of infinite halls",
+                "subtitle": w.get("subtitle") or default_sub,
                 "authors": list(w["authors"]),
                 "revision": w["revision"],
-                "description": "Inside the House, tides climb staircases and statues guard forgotten chambers.",
+                "description": w.get("description") or default_desc,
                 "published_year": 2020,
                 "language": "en",
                 "formats": ["epub"],
