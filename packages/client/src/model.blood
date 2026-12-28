@@ -83,6 +83,12 @@ pub enum Await {
     CollectionAction
     BulkStep
     Download
+    SourcesList
+    SourceInstall
+    SourceToggle
+    SourceDelete
+    SourceSearch
+    SourceChapters
 }
 
 pub struct Work {
@@ -568,6 +574,33 @@ pub struct OptionsInfo {
     pub metadata_fixture: bool = false
 }
 
+pub struct SourcePluginItem {
+    pub id: str = ""
+    pub name: str = ""
+    pub version: str = ""
+    pub media_kind: str = ""
+    pub language: str = ""
+    pub enabled: bool = false
+    pub allowed_hosts: Vec<str> = []
+}
+
+pub struct SourceSearchResult {
+    pub source_id: str = ""
+    pub remote_id: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub summary: str = ""
+    pub url: str = ""
+}
+
+pub struct SourceChapterResult {
+    pub source_id: str = ""
+    pub remote_id: str = ""
+    pub chapter_number: f64 = 0.0
+    pub chapter_label: str = ""
+    pub title: str = ""
+}
+
 pub const NOTICE_DONE: u8 = 0u8
 pub const NOTICE_PROBLEM: u8 = 1u8
 pub const NOTICE_TASK: u8 = 2u8
@@ -881,6 +914,24 @@ pub struct Model {
     pub opt_meta_fixture: bool = false
     pub opt_googlebooks_key: str = ""
     pub opt_hardcover_key: str = ""
+    /// Opt-in declarative source plugins (Phase 3B). Nothing bundled or enabled by default.
+    pub sources: Vec<SourcePluginItem> = []
+    pub sources_loading: bool = false
+    pub sources_loaded: bool = false
+    pub sources_error: str = ""
+    pub source_install_json: str = ""
+    pub source_install_open: bool = false
+    pub source_install_busy: bool = false
+    pub source_install_error: str = ""
+    pub source_active_id: str = ""
+    pub source_search_query: str = ""
+    pub source_results: Vec<SourceSearchResult> = []
+    pub source_chapters: Vec<SourceChapterResult> = []
+    pub source_browse_busy: bool = false
+    pub source_browse_error: str = ""
+    pub source_pending_toggle_id: str = ""
+    pub source_pending_toggle_enabled: bool = false
+    pub source_pending_delete_id: str = ""
     /// Incremented on screen navigation / content-changing actions so scroll containers remount at top.
     pub view_rev: u64 = 0u64
     /// Library browser state: page index, view mode (0=Grid, 1=List, 2=Table).
@@ -1304,6 +1355,46 @@ pub fn device_path(id: str) -> str {
     let out = "/api/v1/devices/"
     out.push(id)
     out
+}
+
+pub fn sources_path() -> str {
+    "/api/v1/sources"
+}
+
+pub fn source_path(id: str) -> str {
+    let out = "/api/v1/sources/"
+    out.push(encode_query(id))
+    out
+}
+
+pub fn source_search_path(id: str) -> str {
+    let out = source_path(id)
+    out.push("/search")
+    out
+}
+
+pub fn source_chapters_path(id: str) -> str {
+    let out = source_path(id)
+    out.push("/chapters")
+    out
+}
+
+pub fn source_toggle_body(enabled: bool) -> str {
+    let o = std.json.object()
+    o.push("enabled", std.json.Value.Bool { value: enabled })
+    o.finish().encode()
+}
+
+pub fn source_search_body(query: str) -> str {
+    let o = std.json.object()
+    o.push("query", json_str(query.trim()))
+    o.finish().encode()
+}
+
+pub fn source_chapters_body(remote_id: str) -> str {
+    let o = std.json.object()
+    o.push("remote_id", json_str(remote_id.trim()))
+    o.finish().encode()
 }
 
 pub fn work_detail_path(id: str) -> str {
@@ -1830,6 +1921,90 @@ pub fn parse_sync_compact(body: str) -> Option<SyncCompactResult> {
         state_json_bytes: field_u64(v, "state_json_bytes"),
         log_epoch: field_str(v, "log_epoch"),
     })
+}
+
+fn parse_source_plugin_value(v: std.json.Value) -> Option<SourcePluginItem> {
+    let id = field_str(v, "id")
+    if id.len() == 0u64 { return .None }
+    .Some(SourcePluginItem {
+        id: id,
+        name: field_str(v, "name"),
+        version: field_str(v, "version"),
+        media_kind: field_str(v, "media_kind"),
+        language: field_str(v, "language"),
+        enabled: field_bool(v, "enabled"),
+        allowed_hosts: field_list(v, "allowed_hosts"),
+    })
+}
+
+pub fn parse_single_source(body: str) -> Option<SourcePluginItem> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    parse_source_plugin_value(v)
+}
+
+pub fn parse_sources(body: str) -> Vec<SourcePluginItem> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return [] }
+    let items = match v.get_view("items") {
+        .Some(x) => x.clone(),
+        .None => return [],
+    }
+    if !(items is .List) { return [] }
+    let out: Vec<SourcePluginItem> = []
+    let n = items.len()
+    for i in 0..n {
+        let raw = items.at(i) ?? std.json.Value.Null
+        if parse_source_plugin_value(raw) is .Some(item) { out.push(item) }
+    }
+    out
+}
+
+pub fn parse_source_search(body: str) -> Vec<SourceSearchResult> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return [] }
+    let items = match v.get_view("items") {
+        .Some(x) => x.clone(),
+        .None => return [],
+    }
+    if !(items is .List) { return [] }
+    let out: Vec<SourceSearchResult> = []
+    let n = items.len()
+    for i in 0..n {
+        let raw = items.at(i) ?? std.json.Value.Null
+        let remote_id = field_str(raw, "remote_id")
+        if remote_id.len() == 0u64 { continue }
+        out.push(SourceSearchResult {
+            source_id: field_str(raw, "source_id"),
+            remote_id: remote_id,
+            title: field_str(raw, "title"),
+            author: field_str(raw, "author"),
+            summary: field_str(raw, "summary"),
+            url: field_str(raw, "url"),
+        })
+    }
+    out
+}
+
+pub fn parse_source_chapters(body: str) -> Vec<SourceChapterResult> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return [] }
+    let items = match v.get_view("chapters") {
+        .Some(x) => x.clone(),
+        .None => return [],
+    }
+    if !(items is .List) { return [] }
+    let out: Vec<SourceChapterResult> = []
+    let n = items.len()
+    for i in 0..n {
+        let raw = items.at(i) ?? std.json.Value.Null
+        let remote_id = field_str(raw, "remote_id")
+        if remote_id.len() == 0u64 { continue }
+        out.push(SourceChapterResult {
+            source_id: field_str(raw, "source_id"),
+            remote_id: remote_id,
+            chapter_number: field_f64(raw, "chapter_number"),
+            chapter_label: field_str(raw, "chapter_label"),
+            title: field_str(raw, "title"),
+        })
+    }
+    out
 }
 
 pub fn normalize_media_kind(kind: str) -> str {
@@ -3149,6 +3324,7 @@ pub fn Model.restore_session(mut m: Model, info: LoginInfo) {
     m.filter_has_file = false
     m.filter_physical_only = false
     m.options_prefetched = false
+    m.reset_sources_state()
     m.work_shelves_open = false
     m.request_sheet_open = false
     m.catalog_sort = ""
@@ -3444,6 +3620,7 @@ pub fn Model.enter_options(mut m: Model) {
     m.options_error = ""
     m.options_notice = ""
     if need_options { m.load_options() }
+    m.load_sources()
 }
 
 pub fn Model.load_options(mut m: Model) {
@@ -3464,6 +3641,245 @@ pub fn Model.maybe_prefetch_options(mut m: Model) {
     if m.outbox.active_id != 0u64 || m.outbox.first.is_some() || m.outbox.second.is_some() { return }
     m.options_prefetched = true
     m.load_options()
+}
+
+
+fn Model.reset_sources_state(mut m: Model) {
+    m.sources.clear()
+    m.sources_loading = false
+    m.sources_loaded = false
+    m.sources_error = ""
+    m.source_install_json = ""
+    m.source_install_open = false
+    m.source_install_busy = false
+    m.source_install_error = ""
+    m.source_active_id = ""
+    m.source_search_query = ""
+    m.source_results.clear()
+    m.source_chapters.clear()
+    m.source_browse_busy = false
+    m.source_browse_error = ""
+    m.source_pending_toggle_id = ""
+    m.source_pending_toggle_enabled = false
+    m.source_pending_delete_id = ""
+}
+
+priv fn Model.clear_source_browse(mut m: Model) {
+    m.source_active_id = ""
+    m.source_results.clear()
+    m.source_chapters.clear()
+    m.source_browse_error = ""
+}
+
+priv fn Model.apply_source_item(mut m: Model, item: SourcePluginItem) {
+    let n = m.sources.len()
+    let next: Vec<SourcePluginItem> = Vec.with_capacity<SourcePluginItem>(n + 1u64)
+    let found = false
+    for i in 0..n {
+        let cur = m.sources[i].clone()
+        if cur.id == item.id {
+            next.push(item.clone())
+            found = true
+        } else {
+            next.push(cur)
+        }
+    }
+    if !found { next.push(item.clone()) }
+    m.sources = move next
+    m.sources_loaded = true
+    if !item.enabled && m.source_active_id == item.id {
+        m.clear_source_browse()
+    }
+}
+
+priv fn Model.set_source_enabled_local(mut m: Model, id: str, enabled: bool) {
+    let n = m.sources.len()
+    let next: Vec<SourcePluginItem> = Vec.with_capacity<SourcePluginItem>(n)
+    for i in 0..n {
+        let cur = m.sources[i].clone()
+        if cur.id == id {
+            next.push(SourcePluginItem {
+                id: cur.id.clone(),
+                name: cur.name.clone(),
+                version: cur.version.clone(),
+                media_kind: cur.media_kind.clone(),
+                language: cur.language.clone(),
+                enabled: enabled,
+                allowed_hosts: cur.allowed_hosts.clone(),
+            })
+        } else {
+            next.push(cur)
+        }
+    }
+    m.sources = move next
+    if !enabled && m.source_active_id == id {
+        m.clear_source_browse()
+    }
+}
+
+priv fn Model.remove_source_local(mut m: Model, id: str) {
+    let n = m.sources.len()
+    let next: Vec<SourcePluginItem> = Vec.with_capacity<SourcePluginItem>(n)
+    for i in 0..n {
+        let cur = m.sources[i].clone()
+        if cur.id != id { next.push(cur) }
+    }
+    m.sources = move next
+    if m.source_active_id == id {
+        m.clear_source_browse()
+    }
+}
+
+priv fn Model.reconcile_source_active(mut m: Model) {
+    if m.source_active_id.len() == 0u64 { return }
+    let active = m.source_active_id.clone()
+    let n = m.sources.len()
+    for i in 0..n {
+        if m.sources[i].id == active && m.sources[i].enabled { return }
+    }
+    m.clear_source_browse()
+}
+
+pub fn Model.load_sources(mut m: Model) {
+    if m.sources_loading { return }
+    m.sources_loading = true
+    m.sources_error = ""
+    let req_id = m.outbox.enqueue("GET", sources_path(), "", "", .SourcesList)
+    if req_id == 0u64 {
+        m.sources_loading = false
+        m.sources_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.install_source(mut m: Model) {
+    if m.source_install_busy { return }
+    let raw = m.source_install_json.trim().clone()
+    if raw.len() == 0u64 {
+        m.source_install_error = "Paste a source descriptor JSON to install"
+        return
+    }
+    let parsed: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(raw.clone())?) } catch { _ => Option.None }
+    match parsed {
+        .Some(v) => {
+            if !(v is .Object) {
+                m.source_install_error = "Source descriptor must be a JSON object"
+                return
+            }
+        }
+        .None => {
+            m.source_install_error = "Source descriptor must be valid JSON"
+            return
+        }
+    }
+    m.source_install_error = ""
+    m.source_install_busy = true
+    let req_id = m.outbox.enqueue("POST", sources_path(), raw, m.csrf.clone(), .SourceInstall)
+    if req_id == 0u64 {
+        m.source_install_busy = false
+        m.source_install_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.toggle_source_enabled(mut m: Model, id: str, enabled: bool) {
+    let sid = id.trim().clone()
+    if sid.len() == 0u64 { return }
+    m.sources_error = ""
+    let body = source_toggle_body(enabled)
+    let path = source_path(sid.clone())
+    let req_id = m.outbox.enqueue("PATCH", path, body, m.csrf.clone(), .SourceToggle)
+    if req_id == 0u64 {
+        m.sources_error = "A request is already in progress"
+        return
+    }
+    m.source_pending_toggle_id = sid
+    m.source_pending_toggle_enabled = enabled
+}
+
+pub fn Model.delete_source(mut m: Model, id: str) {
+    let sid = id.trim().clone()
+    if sid.len() == 0u64 { return }
+    m.sources_error = ""
+    let path = source_path(sid.clone())
+    let req_id = m.outbox.enqueue("DELETE", path, "", m.csrf.clone(), .SourceDelete)
+    if req_id == 0u64 {
+        m.sources_error = "A request is already in progress"
+        return
+    }
+    m.source_pending_delete_id = sid
+}
+
+pub fn Model.open_source_search(mut m: Model, id: str) {
+    let sid = id.trim().clone()
+    let n = m.sources.len()
+    let enabled = false
+    for i in 0..n {
+        if m.sources[i].id == sid && m.sources[i].enabled { enabled = true }
+    }
+    if sid.len() == 0u64 || !enabled {
+        m.source_browse_error = "Enable this source before searching"
+        return
+    }
+    if m.source_active_id != sid {
+        m.source_search_query = ""
+        m.source_results.clear()
+        m.source_chapters.clear()
+    }
+    m.source_active_id = sid
+    m.source_browse_error = ""
+}
+
+pub fn Model.close_source_search(mut m: Model) {
+    m.clear_source_browse()
+    m.source_browse_busy = false
+}
+
+pub fn Model.search_source(mut m: Model) {
+    if m.source_browse_busy { return }
+    let sid = m.source_active_id.trim().clone()
+    if sid.len() == 0u64 {
+        m.source_browse_error = "Open a source first"
+        return
+    }
+    let query = m.source_search_query.trim().clone()
+    if query.len() == 0u64 {
+        m.source_browse_error = "Enter a search query"
+        return
+    }
+    m.source_browse_busy = true
+    m.source_browse_error = ""
+    m.source_results.clear()
+    m.source_chapters.clear()
+    let body = source_search_body(query)
+    let path = source_search_path(sid)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf.clone(), .SourceSearch)
+    if req_id == 0u64 {
+        m.source_browse_busy = false
+        m.source_browse_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.fetch_source_chapters(mut m: Model, remote_id: str) {
+    if m.source_browse_busy { return }
+    let sid = m.source_active_id.trim().clone()
+    if sid.len() == 0u64 {
+        m.source_browse_error = "Open a source first"
+        return
+    }
+    let rid = remote_id.trim().clone()
+    if rid.len() == 0u64 {
+        m.source_browse_error = "Choose a search result first"
+        return
+    }
+    m.source_browse_busy = true
+    m.source_browse_error = ""
+    m.source_chapters.clear()
+    let body = source_chapters_body(rid)
+    let path = source_chapters_path(sid)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf.clone(), .SourceChapters)
+    if req_id == 0u64 {
+        m.source_browse_busy = false
+        m.source_browse_error = "A request is already in progress"
+    }
 }
 
 fn options_u64(raw: str, fallback: u64) -> u64 {
@@ -3781,6 +4197,7 @@ pub fn Model.enter_explore(mut m: Model) {
     m.screen = .Explore
     m.view_rev = m.view_rev + 1u64
     if !m.facets_loaded || !m.works_loaded { m.refresh_works() }
+    m.load_sources()
 }
 
 pub fn Model.toggle_has_file_filter(mut m: Model) {
@@ -5563,6 +5980,7 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.opt_meta_fixture = false
     m.opt_googlebooks_key = ""
     m.opt_hardcover_key = ""
+    m.reset_sources_state()
     m.facets = CatalogFacets {}
     m.facets_loaded = false
     m.facets_error = ""
@@ -5725,6 +6143,12 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .CollectionAction => m.on_collection_action(status, body)
         .BulkStep => m.on_bulk_step(status, body)
         .Download => m.on_download(status, body)
+        .SourcesList => m.on_sources(status, body)
+        .SourceInstall => m.on_source_install(status, body)
+        .SourceToggle => m.on_source_toggle(status, body)
+        .SourceDelete => m.on_source_delete(status, body)
+        .SourceSearch => m.on_source_search(status, body)
+        .SourceChapters => m.on_source_chapters(status, body)
         .None => {}
     }
 }
@@ -7225,6 +7649,125 @@ priv fn Model.on_options_save(mut m: Model, status: u32, body: str) {
         return
     }
     m.options_error = problem_message(status, body, "Could not save options")
+}
+
+
+priv fn Model.on_sources(mut m: Model, status: u32, body: str) {
+    m.sources_loading = false
+    if status == 200u32 {
+        m.sources = parse_sources(body)
+        m.sources_loaded = true
+        m.sources_error = ""
+        m.reconcile_source_active()
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.sources_loaded = true
+    m.sources_error = problem_message(status, body, "Could not load sources")
+}
+
+priv fn Model.on_source_install(mut m: Model, status: u32, body: str) {
+    m.source_install_busy = false
+    if status == 201u32 || status == 200u32 {
+        match parse_single_source(body) {
+            .Some(item) => {
+                m.apply_source_item(item)
+                m.source_install_json = ""
+                m.source_install_open = false
+                m.source_install_error = ""
+                m.sources_error = ""
+                m.notify_done("Source installed")
+            }
+            .None => {
+                m.source_install_error = "Unexpected response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.source_install_error = problem_message(status, body, "Could not install source")
+}
+
+priv fn Model.on_source_toggle(mut m: Model, status: u32, body: str) {
+    let pid = m.source_pending_toggle_id.clone()
+    let pen = m.source_pending_toggle_enabled
+    m.source_pending_toggle_id = ""
+    m.source_pending_toggle_enabled = false
+    if status == 200u32 {
+        match parse_single_source(body) {
+            .Some(item) => {
+                m.apply_source_item(item)
+                m.sources_error = ""
+            }
+            .None => {
+                if pid.len() > 0u64 { m.set_source_enabled_local(pid, pen) }
+                m.sources_error = ""
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.sources_error = problem_message(status, body, "Could not update source")
+}
+
+priv fn Model.on_source_delete(mut m: Model, status: u32, body: str) {
+    let did = m.source_pending_delete_id.clone()
+    m.source_pending_delete_id = ""
+    if status == 204u32 || status == 200u32 || status == 404u32 {
+        if did.len() > 0u64 { m.remove_source_local(did) }
+        m.sources_error = ""
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.sources_error = problem_message(status, body, "Could not remove source")
+}
+
+priv fn Model.on_source_search(mut m: Model, status: u32, body: str) {
+    m.source_browse_busy = false
+    if status == 200u32 {
+        if m.source_active_id.len() == 0u64 {
+            m.source_results.clear()
+            return
+        }
+        m.source_results = parse_source_search(body)
+        m.source_browse_error = ""
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.source_browse_error = problem_message(status, body, "Source search failed")
+}
+
+priv fn Model.on_source_chapters(mut m: Model, status: u32, body: str) {
+    m.source_browse_busy = false
+    if status == 200u32 {
+        if m.source_active_id.len() == 0u64 {
+            m.source_chapters.clear()
+            return
+        }
+        m.source_chapters = parse_source_chapters(body)
+        m.source_browse_error = ""
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.source_browse_error = problem_message(status, body, "Could not load source chapters")
 }
 
 priv fn Model.on_jobs(mut m: Model, status: u32, body: str) {

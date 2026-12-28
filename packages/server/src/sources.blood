@@ -1,0 +1,1015 @@
+/// Server-first declarative source plugins: manifest/descriptor DTOs, security guardrails,
+/// pure URL-template and JSON-path execution, recorded-fixture parsing and the plugin DB store.
+namespace redspine_server
+
+pub const SOURCE_FETCH_MAX_BYTES: u64 = 2_097_152u64
+pub const SOURCE_FETCH_TIMEOUT_MS: u32 = 10_000u32
+pub const SOURCE_DESCRIPTOR_BODY_MAX: u64 = 65_536u64
+
+/// Manifest DTO exposed by the API (descriptor_type is "json" for v1 plugins).
+@derive(std.Json)
+pub struct SourceManifest {
+    pub id: str,
+    pub name: str,
+    pub version: str,
+    pub media_kind: str,
+    pub language: str,
+    pub allowed_hosts: Vec<str>,
+    pub descriptor_type: str,
+}
+
+/// Manifest section inside a declarative descriptor document.
+@derive(std.Json)
+pub struct SourceManifestSpec {
+    pub id: str,
+    pub name: str,
+    pub version: str = "",
+    pub media_kind: str,
+    pub language: str = "",
+    pub allowed_hosts: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct SourceSearchItem {
+    pub source_id: str,
+    pub remote_id: str,
+    pub title: str,
+    pub author: str,
+    pub cover_url: str,
+    pub summary: str,
+    pub url: str,
+}
+
+@derive(std.Json)
+pub struct SourceChapterItem {
+    pub source_id: str,
+    pub remote_id: str,
+    pub chapter_number: f64,
+    pub chapter_label: str,
+    pub title: str,
+    pub volume_number: Option<f64>,
+    pub published_at: Option<str>,
+}
+
+@derive(std.Json)
+pub struct SourcePageItem {
+    pub index: u64,
+    pub url: str,
+}
+
+/// Shared JSON endpoint spec for search/chapters/pages (unused fields stay None per endpoint).
+@derive(std.Json)
+pub struct JsonEndpointSpec {
+    pub url: str,
+    pub items_path: str,
+    pub id_path: Option<str> = Option.None,
+    pub title_path: Option<str> = Option.None,
+    pub author_path: Option<str> = Option.None,
+    pub cover_path: Option<str> = Option.None,
+    pub summary_path: Option<str> = Option.None,
+    pub number_path: Option<str> = Option.None,
+    pub label_path: Option<str> = Option.None,
+    pub volume_path: Option<str> = Option.None,
+    pub published_at_path: Option<str> = Option.None,
+    pub url_path: Option<str> = Option.None,
+}
+
+/// Validated declarative plugin descriptor stored in source_plugin.descriptor_json.
+@derive(std.Json)
+pub struct SourceDescriptor {
+    pub manifest: SourceManifestSpec,
+    pub search: JsonEndpointSpec,
+    pub chapters: JsonEndpointSpec,
+    pub pages: JsonEndpointSpec,
+}
+
+/// Manifest normalized from a descriptor (defaults version/language and lowercase hosts).
+pub fn source_manifest(desc: SourceDescriptor) -> SourceManifest {
+    let version_raw: str = desc.manifest.version.trim().clone()
+    let language_raw: str = desc.manifest.language.trim().clone()
+    let media_kind_raw: str = desc.manifest.media_kind.trim().clone()
+    SourceManifest {
+        id: desc.manifest.id.trim().clone(),
+        name: desc.manifest.name.trim().clone(),
+        version: if version_raw.len() > 0u64 { version_raw } else { "1.0.0".clone() },
+        media_kind: media_kind_raw,
+        language: if language_raw.len() > 0u64 { language_raw } else { "en".clone() },
+        allowed_hosts: normalized_allowed_hosts(desc.manifest.allowed_hosts),
+        descriptor_type: "json".clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Security guardrails
+// ---------------------------------------------------------------------------
+
+/// Lowercase slug id: [a-z0-9_-]{2,64}.
+pub fn validate_source_id(id: str) -> bool {
+    if id.len() < 2u64 || id.len() > 64u64 { return false }
+    for i in 0..id.len() {
+        let c: u8 = id.byte(i)
+        let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn is_numeric_dotted(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if !(c >= 48u8 && c <= 57u8) && c != 46u8 { return false }
+    }
+    true
+}
+
+fn parse_ipv4_octets(s: str) -> Option<(u64, u64, u64, u64)> {
+    let parts: Vec<str> = s.split(".")
+    if parts.len() != 4u64 { return Option.None }
+    let octets: Vec<u64> = Vec.with_capacity<u64>(4u64)
+    for i in 0..parts.len() {
+        let p: view str = parts[i].trim()
+        if p.len() == 0u64 || p.len() > 3u64 { return Option.None }
+        let n: Option<u64> = try { Option.Some(std.num.parse_u64(p)?) } catch { _ => Option.None }
+        match n {
+            .Some(v) => (),
+            .None => return Option.None,
+        }
+        let nv: u64 = n ?? 0u64
+        if nv > 255u64 { return Option.None }
+        octets.push(nv)
+
+    }
+    if octets.len() != 4u64 { return Option.None }
+    Option.Some((octets[0], octets[1], octets[2], octets[3]))
+}
+
+fn ipv6_first_hextet(s: str) -> Option<u64> {
+    let colon: u64 = s.find(":") ?? s.len()
+    if colon == 0u64 { return Option.None }
+    let head: str = s[0..colon].clone()
+    if head.len() > 4u64 { return Option.None }
+    let v: u64 = 0u64
+    for i in 0..head.len() {
+        let c: u8 = head.byte(i)
+        let d: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u64()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u64()
+        } else {
+            return Option.None
+        }
+        v = v * 16u64 + d
+    }
+    Option.Some(v)
+}
+
+fn is_blocked_ipv4(s: str) -> bool {
+    match parse_ipv4_octets(s) {
+        .Some(o) => {
+            let a: u64 = o.0
+            let b: u64 = o.1
+            if a == 0u64 || a == 10u64 || a == 127u64 { return true }
+            if a == 172u64 && b >= 16u64 && b <= 31u64 { return true }
+            if a == 192u64 && b == 168u64 { return true }
+            if a == 169u64 && b == 254u64 { return true }
+            false
+        },
+        .None => {
+            is_numeric_dotted(s) && (s.starts_with("127.") || s.starts_with("10.") || s.starts_with("192.168.") || s.starts_with("169.254.") || s.starts_with("0.") || s.starts_with("172."))
+        },
+    }
+}
+
+fn is_blocked_ipv6(s: str) -> bool {
+    if !s.contains(":") { return false }
+    if s == "::" || s == "::1" || s.starts_with("::1") { return true }
+    if s == "0:0:0:0:0:0:0:1" || s == "0:0:0:0:0:0:0:0" { return true }
+    if s.starts_with("::ffff:") {
+        let tail: str = s[7u64..s.len()].clone()
+        if is_blocked_ipv4(tail) { return true }
+    }
+    match ipv6_first_hextet(s) {
+        .Some(h) => {
+            if h >= 0xfc00u64 && h <= 0xfdffu64 { return true }
+            if h >= 0xfe80u64 && h <= 0xfebfu64 { return true }
+            false
+        },
+        .None => false,
+    }
+}
+
+/// Blocks loopback, RFC1918, link-local, unspecified and ULA/link-local IPv6 hosts.
+pub fn is_blocked_host(host: str) -> bool {
+    let raw: str = host.trim().clone()
+    if raw.len() == 0u64 { return true }
+    let lower: str = std.text.ascii_lower_str(raw)
+    let trimmed_dot: str = if lower.ends_with(".") { lower[0..lower.len() - 1u64].clone() } else { lower.clone() }
+    if trimmed_dot.len() == 0u64 { return true }
+    if trimmed_dot == "localhost" || trimmed_dot.ends_with(".localhost") { return true }
+    if trimmed_dot == "[::1]" { return true }
+    if trimmed_dot.starts_with("[") && trimmed_dot.ends_with("]") {
+        let inner: str = trimmed_dot[1u64..trimmed_dot.len() - 1u64].clone()
+        if is_blocked_ipv6(inner) { return true }
+        return false
+    }
+    if is_blocked_ipv6(trimmed_dot) { return true }
+    if is_blocked_ipv4(trimmed_dot) { return true }
+    false
+}
+
+fn ascii_lower(s: str) -> str {
+    let raw: str = s.trim().clone()
+    std.text.ascii_lower_str(raw)
+}
+
+/// Parsed HTTPS URL components used by the validated egress path.
+pub struct HttpsUrlParts {
+    pub host: str,
+    pub port: u32,
+    pub path: str,
+}
+
+/// Requires https://, rejects userinfo/control chars, validates port and splits host/path.
+pub fn parse_https_url(url: str) -> Result<HttpsUrlParts, str> {
+    let raw: str = url.trim().clone()
+    if raw.len() < 8u64 { return Result.Err("url must use https://".clone()) }
+    for i in 0..raw.len() {
+        let c: u8 = raw.byte(i)
+        if c < 32u8 || c == 127u8 { return Result.Err("url contains control characters".clone()) }
+    }
+    let scheme: view str = raw[0..8u64]
+    if !scheme.eq_ignore_ascii_case("https://") {
+        return Result.Err("url must use https://".clone())
+    }
+    let rest: str = raw[8u64..raw.len()].clone()
+    if rest.len() == 0u64 { return Result.Err("url is missing a host".clone()) }
+    let auth_end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let c: u8 = rest.byte(i)
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority: str = rest[0..auth_end].clone()
+    if authority.len() == 0u64 { return Result.Err("url is missing a host".clone()) }
+    if authority.contains("@") { return Result.Err("url userinfo is not allowed".clone()) }
+    let host_owned: str = ""
+    let port_val: u64 = 443u64
+    if authority.starts_with("[") {
+        if !authority.contains("]") { return Result.Err("invalid IPv6 host".clone()) }
+        let close: u64 = authority.find("]") ?? authority.len()
+        let after: str = authority[close + 1u64..authority.len()].clone()
+        if after.len() > 0u64 {
+            if !after.starts_with(":") { return Result.Err("invalid host suffix".clone()) }
+            let pstr: str = after[1u64..after.len()].clone()
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(pstr)?) } catch { _ => Option.None }
+            let pn: u64 = match parsed {
+                .Some(n) => n,
+                .None => return Result.Err("invalid port".clone()),
+            }
+            if pn == 0u64 || pn > 65535u64 { return Result.Err("invalid port".clone()) }
+            port_val = pn
+        }
+        host_owned = authority[1u64..close].clone()
+    } else if authority.contains(":") {
+        let colon: u64 = authority.find(":") ?? authority.len()
+        let pstr: str = authority[colon + 1u64..authority.len()].clone()
+        if pstr.len() == 0u64 { return Result.Err("invalid port".clone()) }
+        let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(pstr)?) } catch { _ => Option.None }
+        let pn: u64 = match parsed {
+            .Some(n) => n,
+            .None => return Result.Err("invalid port".clone()),
+        }
+        if pn == 0u64 || pn > 65535u64 { return Result.Err("invalid port".clone()) }
+        port_val = pn
+        host_owned = authority[0..colon].clone()
+    } else {
+        host_owned = authority.clone()
+    }
+    let lower_host: str = ascii_lower(host_owned)
+    if lower_host.len() == 0u64 || lower_host.len() > 253u64 { return Result.Err("invalid host".clone()) }
+    for i in 0..lower_host.len() {
+        let c: u8 = lower_host.byte(i)
+        if c <= 32u8 || c == 127u8 || c == 47u8 || c == 92u8 || c == 64u8 || c == 63u8 || c == 35u8 {
+            return Result.Err("invalid host".clone())
+        }
+    }
+    let path_part: str = rest[auth_end..rest.len()].clone()
+    let mut_path: str = path_part
+    if mut_path.contains("#") {
+        let f: u64 = mut_path.find("#") ?? mut_path.len()
+        mut_path = mut_path[0..f].clone()
+    }
+    let final_path: str = if mut_path.len() == 0u64 {
+        "/".clone()
+    } else if mut_path.starts_with("/") {
+        mut_path
+    } else {
+        let joined: std.text.Builder = std.text.Builder.with_capacity(mut_path.len() + 1u64)
+        joined.push_str("/")
+        joined.push_str(mut_path)
+        joined.finish()
+    }
+    Result.Ok(HttpsUrlParts { host: lower_host, port: port_val.to_u32(), path: final_path })
+}
+
+/// Enforces https-only, SSRF blocking and exact host allowlist membership.
+pub fn url_allowed_for_source(url: str, allowed_hosts: Vec<str>) -> Result<(), str> {
+    let parts: HttpsUrlParts = match parse_https_url(url) {
+        .Ok(p) => p,
+        .Err(e) => return Result.Err(e),
+    }
+    if is_blocked_host(parts.host.clone()) {
+        return Result.Err("url host is blocked".clone())
+    }
+    let host: str = parts.host.clone()
+    for i in 0..allowed_hosts.len() {
+        let allowed: str = allowed_hosts[i].trim().clone()
+        if allowed.len() == 0u64 { continue }
+        let lower_allowed: str = std.text.ascii_lower_str(allowed)
+        if lower_allowed == host {
+            return Result.Ok(())
+        }
+    }
+    Result.Err("url host is not allowlisted".clone())
+}
+
+/// Lowercases, trims and deduplicates allowlist entries (validation rejects bad entries).
+pub fn normalized_allowed_hosts(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(raw.len())
+    for i in 0..raw.len() {
+        let h: str = ascii_lower(raw[i].clone())
+        if !out.contains(h.clone()) {
+            out.push(h)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure URL template and JSON-path engine
+// ---------------------------------------------------------------------------
+
+const HEX_DIGITS: str = "0123456789ABCDEF"
+
+/// Percent-encodes bytes except RFC 3986 unreserved characters, using %20 for space.
+pub fn url_encode_value(input: str) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(input.len() + 16u64)
+    for i in 0..input.len() {
+        let c: u8 = input.byte(i)
+        let unreserved: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8 || c == 95u8 || c == 126u8
+        if unreserved {
+            b.push_byte(c)
+        } else {
+            b.push_byte(37u8)
+            b.push_byte(HEX_DIGITS.byte((c >> 4u8).to_u64()))
+            b.push_byte(HEX_DIGITS.byte((c & 15u8).to_u64()))
+        }
+    }
+    b.finish()
+}
+
+/// Substitutes URL-encoded {query}, {id} and {chapter_id} placeholders.
+pub fn render_url_template(tpl: str, query: str, id: str, chapter_id: str) -> str {
+    let out: str = tpl.replace("{query}", url_encode_value(query))
+    let out2: str = out.replace("{id}", url_encode_value(id))
+    out2.replace("{chapter_id}", url_encode_value(chapter_id))
+}
+
+/// Dot-separated path lookup over objects and numeric list indices (e.g. "data.results.0.title").
+pub fn json_get_path(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    if path.len() == 0u64 { return Option.Some(v.clone()) }
+    let parts: Vec<str> = path.split(".")
+    let cur: std.json.Value = v.clone()
+    for i in 0..parts.len() {
+        let seg: view str = parts[i].trim()
+        if seg.len() == 0u64 { return Option.None }
+        if cur.is_object() {
+            let got: Option<std.json.Value> = try { Option.Some(cur.get(seg)?) } catch { _ => Option.None }
+            match got {
+                .Some(next) => cur = next,
+                .None => return Option.None,
+            }
+        } else if cur.is_array() {
+            let idx_opt: Option<u64> = try { Option.Some(std.num.parse_u64(seg)?) } catch { _ => Option.None }
+            let idx: u64 = match idx_opt {
+                .Some(n) => n,
+                .None => return Option.None,
+            }
+            let got: Option<std.json.Value> = try { Option.Some(cur.at(idx)?) } catch { _ => Option.None }
+            match got {
+                .Some(next) => cur = next,
+                .None => return Option.None,
+            }
+        } else {
+            return Option.None
+        }
+    }
+    Option.Some(cur)
+}
+
+fn json_scalar_string(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => Option.Some(value.clone()),
+        .Number { value } => Option.Some(value.text.clone()),
+        .Bool { value } => Option.Some(if value { "true".clone() } else { "false".clone() }),
+        .Null | .List { .. } | .Object { .. } => Option.None,
+    }
+}
+
+fn json_scalar_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { .. } => v.as_f64(),
+        .Str { value } => {
+            let t: str = value.trim().clone()
+            try { Option.Some(std.num.parse_f64(t)?) } catch { _ => Option.None }
+        },
+        .Null | .Bool { .. } | .List { .. } | .Object { .. } => Option.None,
+    }
+}
+
+fn required_path_name(opt: Option<str>, label: str) -> Result<str, str> {
+    match opt {
+        .Some(p) => {
+            let t: str = p.trim().clone()
+            if t.len() == 0u64 { Result.Err("${label} is required".clone()) } else { Result.Ok(t) }
+        },
+        .None => Result.Err("${label} is required".clone()),
+    }
+}
+
+fn optional_path_string(v: std.json.Value, path: Option<str>) -> Option<str> {
+    let p: str = match path {
+        .Some(x) => {
+            let t: str = x.trim().clone()
+            if t.len() == 0u64 { return Option.None }
+            t
+        },
+        .None => return Option.None,
+    }
+    match json_get_path(v, p) {
+        .Some(x) => {
+            if x.is_null() { return Option.None }
+            match json_scalar_string(x) {
+                .Some(s) => if s.len() > 0u64 { Option.Some(s) } else { Option.None },
+                .None => Option.None,
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+fn optional_path_f64(v: std.json.Value, path: Option<str>) -> Option<f64> {
+    let p: str = match path {
+        .Some(x) => {
+            let t: str = x.trim().clone()
+            if t.len() == 0u64 { return Option.None }
+            t
+        },
+        .None => return Option.None,
+    }
+    match json_get_path(v, p) {
+        .Some(x) => {
+            if x.is_null() { Option.None } else { json_scalar_f64(x) }
+        },
+        .None => Option.None,
+    }
+}
+
+fn parse_json_body(body: str) -> Result<std.json.Value, str> {
+    let root: std.json.Value = try {
+        std.json.Value.parse(body)?
+    } catch {
+        _ => return Result.Err("invalid JSON response body".clone())
+    }
+    Result.Ok(root)
+}
+
+fn endpoint_items(root: std.json.Value, items_path: str) -> Result<std.json.Value, str> {
+    let items: Option<std.json.Value> = json_get_path(root, items_path)
+    let val: std.json.Value = match items {
+        .Some(v) => v,
+        .None => return Result.Err("items_path not found".clone()),
+    }
+    if !val.is_array() {
+        return Result.Err("items_path is not an array".clone())
+    }
+    Result.Ok(val)
+}
+
+fn required_item_string(item: std.json.Value, path: str, field: str) -> Result<str, str> {
+    match json_get_path(item, path) {
+        .Some(v) => match json_scalar_string(v) {
+            .Some(s) => Result.Ok(s),
+            .None => Result.Err("${field} path value is not a string".clone()),
+        },
+        .None => Result.Err("${field} path not found".clone()),
+    }
+}
+
+/// Executes a search JSON descriptor against a recorded response body.
+pub fn exec_search_json(source_id: str, body: str, spec: JsonEndpointSpec) -> Result<Vec<SourceSearchItem>, str> {
+    let root: std.json.Value = match parse_json_body(body.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let items_val: std.json.Value = match endpoint_items(root, spec.items_path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let id_path: str = match required_path_name(spec.id_path.clone(), "search id_path") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let title_path: str = match required_path_name(spec.title_path.clone(), "search title_path") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let count: u64 = items_val.len()
+    let out: Vec<SourceSearchItem> = Vec.with_capacity<SourceSearchItem>(count)
+    for i in 0..count {
+        let item: std.json.Value = try { items_val.at(i)? } catch { _ => return Result.Err("missing search item".clone()) }
+        let remote_id: str = match required_item_string(item, id_path.clone(), "search id_path") {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(e),
+        }
+        let title: str = match required_item_string(item, title_path.clone(), "search title_path") {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(e),
+        }
+        let author: str = optional_path_string(item, spec.author_path.clone()) ?? "".clone()
+        let cover_url: str = optional_path_string(item, spec.cover_path.clone()) ?? "".clone()
+        let summary: str = optional_path_string(item, spec.summary_path.clone()) ?? "".clone()
+        let url: str = match optional_path_string(item, spec.url_path.clone()) {
+            .Some(v) => v,
+            .None => spec.url.clone(),
+        }
+        out.push(SourceSearchItem {
+            source_id: source_id.clone(),
+            remote_id: remote_id,
+            title: title,
+            author: author,
+            cover_url: cover_url,
+            summary: summary,
+            url: url,
+        })
+    }
+    Result.Ok(out)
+}
+
+/// Executes a chapters JSON descriptor against a recorded response body.
+pub fn exec_chapters_json(source_id: str, body: str, spec: JsonEndpointSpec) -> Result<Vec<SourceChapterItem>, str> {
+    let root: std.json.Value = match parse_json_body(body.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let items_val: std.json.Value = match endpoint_items(root, spec.items_path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let id_path: str = match required_path_name(spec.id_path.clone(), "chapters id_path") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let count: u64 = items_val.len()
+    let out: Vec<SourceChapterItem> = Vec.with_capacity<SourceChapterItem>(count)
+    for i in 0..count {
+        let item: std.json.Value = try { items_val.at(i)? } catch { _ => return Result.Err("missing chapter item".clone()) }
+        let remote_id: str = match required_item_string(item, id_path.clone(), "chapters id_path") {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(e),
+        }
+        let chapter_number: f64 = optional_path_f64(item, spec.number_path.clone()) ?? 0.0
+        let chapter_label: str = optional_path_string(item, spec.label_path.clone()) ?? "".clone()
+        let title: str = optional_path_string(item, spec.title_path.clone()) ?? "".clone()
+        let volume_number: Option<f64> = optional_path_f64(item, spec.volume_path.clone())
+        let published_at: Option<str> = optional_path_string(item, spec.published_at_path.clone())
+        out.push(SourceChapterItem {
+            source_id: source_id.clone(),
+            remote_id: remote_id,
+            chapter_number: chapter_number,
+            chapter_label: chapter_label,
+            title: title,
+            volume_number: volume_number,
+            published_at: published_at,
+        })
+    }
+    Result.Ok(out)
+}
+
+/// Executes a pages JSON descriptor against a recorded response body (string-array or url_path).
+pub fn exec_pages_json(source_id: str, body: str, spec: JsonEndpointSpec) -> Result<Vec<SourcePageItem>, str> {
+    let root: std.json.Value = match parse_json_body(body.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let items_val: std.json.Value = match endpoint_items(root, spec.items_path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let count: u64 = items_val.len()
+    let out: Vec<SourcePageItem> = Vec.with_capacity<SourcePageItem>(count)
+    for i in 0..count {
+        let item: std.json.Value = try { items_val.at(i)? } catch { _ => return Result.Err("missing page item".clone()) }
+        let url: str = match spec.url_path.clone() {
+            .Some(p) => {
+                let t: str = p.trim().clone()
+                if t.len() == 0u64 {
+                    match json_scalar_string(item) {
+                        .Some(s) => s,
+                        .None => return Result.Err("page item is not a string URL".clone()),
+                    }
+                } else {
+                    match required_item_string(item, t, "pages url_path") {
+                        .Ok(v) => v,
+                        .Err(e) => return Result.Err(e),
+                    }
+                }
+            },
+            .None => match json_scalar_string(item) {
+                .Some(s) => s,
+                .None => {
+                    match optional_path_string(item, Option.Some("url".clone())) {
+                        .Some(s) => s,
+                        .None => return Result.Err("page item is not a string URL".clone()),
+                    }
+                },
+            },
+        }
+        if url.len() == 0u64 { return Result.Err("page URL is empty".clone()) }
+        out.push(SourcePageItem { index: i, url: url })
+    }
+    Result.Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor validation
+// ---------------------------------------------------------------------------
+
+fn validate_allowed_host_entry(raw: str) -> Result<str, str> {
+    let t: str = raw.trim().clone()
+    if t.len() == 0u64 { return Result.Err("allowed_hosts entry must not be empty".clone()) }
+    if t.len() > 253u64 { return Result.Err("allowed_hosts entry is too long".clone()) }
+    let host: str = ascii_lower(t)
+    if host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+        return Result.Err("allowed_hosts entry is not a valid hostname".clone())
+    }
+    for i in 0..host.len() {
+        let c: u8 = host.byte(i)
+        let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8
+        if !ok { return Result.Err("allowed_hosts entry is not a valid hostname".clone()) }
+    }
+    let labels: Vec<str> = host.split(".")
+    for i in 0..labels.len() {
+        let lab: str = labels[i].clone()
+        if lab.len() == 0u64 || lab.len() > 63u64 { return Result.Err("allowed_hosts entry has an invalid label".clone()) }
+        if lab.starts_with("-") || lab.ends_with("-") {
+            return Result.Err("allowed_hosts entry has an invalid label".clone())
+        }
+    }
+    if is_blocked_host(host.clone()) {
+        return Result.Err("allowed_hosts must not include a blocked host".clone())
+    }
+    Result.Ok(host)
+}
+
+fn validate_endpoint_url(label: str, url: str, allowed_hosts: Vec<str>) -> Result<(), str> {
+    let raw: str = url.trim().clone()
+    if raw.len() == 0u64 { return Result.Err("${label}.url is required".clone()) }
+    if raw.len() > 2048u64 { return Result.Err("${label}.url is too long".clone()) }
+    let rendered: str = render_url_template(raw, "test query", "test-id", "chapter-1")
+    match url_allowed_for_source(rendered, allowed_hosts) {
+        .Ok(()) => Result.Ok(()),
+        .Err(e) => Result.Err("${label}.url: ${e}"),
+    }
+}
+
+fn validate_optional_path(opt: Option<str>, label: str) -> Result<(), str> {
+    match opt {
+        .Some(p) => {
+            let t: str = p.trim().clone()
+            if t.len() == 0u64 { Result.Err("${label} must not be empty".clone()) } else { Result.Ok(()) }
+        },
+        .None => Result.Ok(()),
+    }
+}
+
+/// Validates manifest fields, allowlist entries and all three HTTPS endpoint templates.
+pub fn validate_source_descriptor(desc: SourceDescriptor) -> Result<(), str> {
+    let manifest: SourceManifest = source_manifest(desc)
+    if !validate_source_id(manifest.id.clone()) {
+        return Result.Err("manifest.id must match [a-z0-9_-]{2,64}".clone())
+    }
+    if manifest.name.len() == 0u64 || manifest.name.len() > 200u64 {
+        return Result.Err("manifest.name must be 1..200 characters".clone())
+    }
+    if manifest.version.len() > 64u64 {
+        return Result.Err("manifest.version is too long".clone())
+    }
+    if manifest.media_kind == "book" || !valid_source_media_kind(manifest.media_kind.clone()) {
+        return Result.Err("manifest.media_kind must be light_novel, manga or webtoon".clone())
+    }
+    if manifest.language.len() == 0u64 || manifest.language.len() > 32u64 {
+        return Result.Err("manifest.language must be 1..32 characters".clone())
+    }
+    if desc.manifest.allowed_hosts.len() == 0u64 {
+        return Result.Err("manifest.allowed_hosts must contain at least one host".clone())
+    }
+    if desc.manifest.allowed_hosts.len() > 50u64 {
+        return Result.Err("manifest.allowed_hosts has too many entries".clone())
+    }
+    let checked_hosts: Vec<str> = Vec.with_capacity<str>(desc.manifest.allowed_hosts.len())
+    for i in 0..desc.manifest.allowed_hosts.len() {
+        match validate_allowed_host_entry(desc.manifest.allowed_hosts[i].clone()) {
+            .Ok(h) => {
+                if !checked_hosts.contains(h.clone()) { checked_hosts.push(h) }
+            },
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    if checked_hosts.len() == 0u64 {
+        return Result.Err("manifest.allowed_hosts must contain at least one host".clone())
+    }
+
+    if desc.search.items_path.trim().len() == 0u64 {
+        return Result.Err("search.items_path is required".clone())
+    }
+    match required_path_name(desc.search.id_path.clone(), "search.id_path") {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    match required_path_name(desc.search.title_path.clone(), "search.title_path") {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    match validate_optional_path(desc.search.author_path.clone(), "search.author_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(desc.search.cover_path.clone(), "search.cover_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(desc.search.summary_path.clone(), "search.summary_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_endpoint_url("search", desc.search.url.clone(), checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+
+    if desc.chapters.items_path.trim().len() == 0u64 {
+        return Result.Err("chapters.items_path is required".clone())
+    }
+    match required_path_name(desc.chapters.id_path.clone(), "chapters.id_path") {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    match validate_optional_path(desc.chapters.number_path.clone(), "chapters.number_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(desc.chapters.label_path.clone(), "chapters.label_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(desc.chapters.title_path.clone(), "chapters.title_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(desc.chapters.volume_path.clone(), "chapters.volume_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(desc.chapters.published_at_path.clone(), "chapters.published_at_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_endpoint_url("chapters", desc.chapters.url.clone(), checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+
+    if desc.pages.items_path.trim().len() == 0u64 {
+        return Result.Err("pages.items_path is required".clone())
+    }
+    match validate_optional_path(desc.pages.url_path.clone(), "pages.url_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_endpoint_url("pages", desc.pages.url.clone(), checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    Result.Ok(())
+}
+
+pub fn valid_source_media_kind(kind: str) -> bool {
+    kind == "light_novel" || kind == "manga" || kind == "webtoon"
+}
+
+// ---------------------------------------------------------------------------
+// Validated HTTPS fetch over redspine_egress
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub enum SourceFetchError {
+    Blocked { detail: str }
+    Request { detail: str }
+    TooLarge { detail: str }
+    Timeout { detail: str }
+    HttpStatus { status: u16 }
+    InvalidUtf8,
+    Network { detail: str }
+}
+
+/// Fetches an HTTPS URL after checking the source allowlist, SSRF rules and response size cap.
+pub fn fetch_source_text(url: str, allowed_hosts: Vec<str>) -> Result<str, SourceFetchError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    match url_allowed_for_source(url, allowed_hosts) {
+        .Ok(()) => (),
+        .Err(e) => return Result.Err(SourceFetchError.Blocked { detail: e }),
+    }
+    let parts: HttpsUrlParts = match parse_https_url(url) {
+        .Ok(p) => p,
+        .Err(e) => return Result.Err(SourceFetchError.Request { detail: e }),
+    }
+    let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
+    headers.push(redspine_egress.HttpHeader { name: "Accept".clone(), value: "application/json".clone() })
+    let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
+    let opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
+        timeout_ms: SOURCE_FETCH_TIMEOUT_MS,
+        ca_file: "".clone(),
+        max_response_bytes: SOURCE_FETCH_MAX_BYTES,
+    }
+    let resp: redspine_egress.HttpsResponse = try {
+        redspine_egress.https_request("GET", parts.host.clone(), parts.port, parts.path.clone(), headers.view_of(), empty.view_of(), opts)?
+    } catch {
+        e => {
+            return Result.Err(match e {
+                redspine_egress.EgressError.ResponseTooLarge { .. } => SourceFetchError.TooLarge { detail: "response exceeds size limit".clone() },
+                redspine_egress.EgressError.Timeout { .. } => SourceFetchError.Timeout { detail: "upstream timed out".clone() },
+                redspine_egress.EgressError.InvalidRequest { detail } => SourceFetchError.Request { detail: detail },
+                _ => SourceFetchError.Network { detail: "upstream fetch failed".clone() },
+            })
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return Result.Err(SourceFetchError.HttpStatus { status: resp.status })
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(resp.body.view_of())?
+    } catch {
+        _ => return Result.Err(SourceFetchError.InvalidUtf8),
+    }
+    Result.Ok(text)
+}
+
+// ---------------------------------------------------------------------------
+// DB store
+// ---------------------------------------------------------------------------
+
+@derive(sql.Row)
+struct SourceRow {
+    id: str,
+    name: str,
+    version: str,
+    media_kind: str,
+    language: str,
+    enabled: i64,
+    allowed_hosts: str,
+    descriptor_json: str,
+    created_at: i64,
+    updated_at: i64,
+}
+
+pub struct StoredSource {
+    pub id: str,
+    pub name: str,
+    pub version: str,
+    pub media_kind: str,
+    pub language: str,
+    pub enabled: bool,
+    pub allowed_hosts: Vec<str>,
+    pub descriptor_json: str,
+    pub manifest: SourceManifest,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+@derive(std.Json)
+pub struct SourcePluginView {
+    pub id: str,
+    pub name: str,
+    pub version: str,
+    pub media_kind: str,
+    pub language: str,
+    pub enabled: bool,
+    pub allowed_hosts: Vec<str>,
+    pub manifest: SourceManifest,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub fn source_view(s: StoredSource) -> SourcePluginView {
+    SourcePluginView {
+        id: s.id.clone(),
+        name: s.name.clone(),
+        version: s.version.clone(),
+        media_kind: s.media_kind.clone(),
+        language: s.language.clone(),
+        enabled: s.enabled,
+        allowed_hosts: s.allowed_hosts.clone(),
+        manifest: s.manifest.clone(),
+        created_at: s.created_at,
+        updated_at: s.updated_at,
+    }
+}
+
+fn source_from_row(r: SourceRow) -> StoredSource {
+    let hosts: Vec<str> = try { std.json.decode<Vec<str>>(r.allowed_hosts.clone())? } catch { _ => Vec.new<str>() }
+    let manifest: SourceManifest = SourceManifest {
+        id: r.id.clone(),
+        name: r.name.clone(),
+        version: r.version.clone(),
+        media_kind: r.media_kind.clone(),
+        language: r.language.clone(),
+        allowed_hosts: hosts.clone(),
+        descriptor_type: "json".clone(),
+    }
+    StoredSource {
+        id: r.id.clone(),
+        name: r.name.clone(),
+        version: r.version.clone(),
+        media_kind: r.media_kind.clone(),
+        language: r.language.clone(),
+        enabled: r.enabled > 0i64,
+        allowed_hosts: hosts.clone(),
+        descriptor_json: r.descriptor_json.clone(),
+        manifest: manifest,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+    }
+}
+
+pub fn list_sources() -> Vec<StoredSource> needs { sql.Db } {
+    let rows: Vec<SourceRow> = match (try sql.query_as<SourceRow>(
+        "SELECT id, name, version, media_kind, language, enabled, allowed_hosts, descriptor_json, created_at, updated_at FROM source_plugin ORDER BY id ASC",
+        [],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => return Vec.new<StoredSource>(),
+    }
+    let out: Vec<StoredSource> = Vec.with_capacity<StoredSource>(rows.len())
+    for i in 0..rows.len() {
+        out.push(source_from_row(rows[i].clone()))
+    }
+    out
+}
+
+pub fn list_source_views() -> Vec<SourcePluginView> needs { sql.Db } {
+    let rows: Vec<StoredSource> = list_sources()
+    let out: Vec<SourcePluginView> = Vec.with_capacity<SourcePluginView>(rows.len())
+    for i in 0..rows.len() {
+        out.push(source_view(rows[i].clone()))
+    }
+    out
+}
+
+pub fn get_source(id: str) -> Option<StoredSource> needs { sql.Db } {
+    let row: Option<SourceRow> = match (try sql.query_opt<SourceRow>(
+        "SELECT id, name, version, media_kind, language, enabled, allowed_hosts, descriptor_json, created_at, updated_at FROM source_plugin WHERE id = ? LIMIT 1",
+        [sql.text(id)],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    match row {
+        .Some(r) => Option.Some(source_from_row(r)),
+        .None => Option.None,
+    }
+}
+
+/// Validates and inserts/replaces a plugin row. Returns false on validation or DB failure.
+pub fn upsert_source(descriptor: SourceDescriptor, enabled: bool, now_ms: u64) -> bool needs { sql.Db } {
+    match validate_source_descriptor(descriptor) {
+        .Ok(()) => (),
+        .Err(_) => return false,
+    }
+    let manifest: SourceManifest = source_manifest(descriptor)
+    let descriptor_json: str = std.json.encode(descriptor)
+    let allowed_json: str = std.json.encode(manifest.allowed_hosts.clone())
+    let enabled_i: i64 = if enabled { 1i64 } else { 0i64 }
+    let stamp: i64 = now_ms.to_i64()
+    try {
+        let _ = sql.exec(
+            "INSERT INTO source_plugin (id, name, version, media_kind, language, enabled, allowed_hosts, descriptor_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, version = excluded.version, media_kind = excluded.media_kind, language = excluded.language, enabled = excluded.enabled, allowed_hosts = excluded.allowed_hosts, descriptor_json = excluded.descriptor_json, updated_at = excluded.updated_at",
+            [
+                sql.text(manifest.id.clone()),
+                sql.text(manifest.name.clone()),
+                sql.text(manifest.version.clone()),
+                sql.text(manifest.media_kind.clone()),
+                sql.text(manifest.language.clone()),
+                sql.int(enabled_i),
+                sql.text(allowed_json),
+                sql.text(descriptor_json),
+                sql.int(stamp),
+                sql.int(stamp),
+            ],
+        )?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn set_source_enabled(id: str, enabled: bool, now_ms: u64) -> bool needs { sql.Db } {
+    let enabled_i: i64 = if enabled { 1i64 } else { 0i64 }
+    try {
+        let changed: i64 = sql.exec(
+            "UPDATE source_plugin SET enabled = ?, updated_at = ? WHERE id = ?",
+            [sql.int(enabled_i), sql.int(now_ms.to_i64()), sql.text(id)],
+        )?
+        changed > 0i64
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn delete_source(id: str) -> bool needs { sql.Db } {
+    try {
+        let changed: i64 = sql.exec("DELETE FROM source_plugin WHERE id = ?", [sql.text(id)])?
+        changed > 0i64
+    } catch {
+        _ => false,
+    }
+}

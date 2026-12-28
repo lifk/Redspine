@@ -85,6 +85,13 @@ priv const ROUTE_WORK_CHAPTER_DELETE: u32 = 82u32
 priv const ROUTE_WORK_CHAPTER_PROGRESS_PUT: u32 = 83u32
 priv const ROUTE_ASSET_PAGES: u32 = 84u32
 priv const ROUTE_ASSET_PAGE: u32 = 85u32
+priv const ROUTE_SOURCES_GET: u32 = 86u32
+priv const ROUTE_SOURCES_POST: u32 = 87u32
+priv const ROUTE_SOURCE_PATCH: u32 = 88u32
+priv const ROUTE_SOURCE_DELETE: u32 = 89u32
+priv const ROUTE_SOURCE_SEARCH: u32 = 90u32
+priv const ROUTE_SOURCE_CHAPTERS: u32 = 91u32
+priv const ROUTE_SOURCE_PAGES: u32 = 92u32
 
 priv const API_CSP: str = "default-src 'none'; frame-ancestors 'none'"
 priv const ADMIN_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
@@ -334,6 +341,13 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         b.add_with_plan(http.Method.Get, "/api/v1/assets/{id}/file", ROUTE_ASSET_FILE, discard)?
         b.add_with_plan(http.Method.Get, "/api/v1/assets/{id}/pages", ROUTE_ASSET_PAGES, discard)?
         b.add_with_plan(http.Method.Get, "/api/v1/assets/{id}/pages/{index}", ROUTE_ASSET_PAGE, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/sources", ROUTE_SOURCES_GET, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/sources", ROUTE_SOURCES_POST, work_buf)?
+        b.add_with_plan(http.Method.Patch, "/api/v1/sources/{id}", ROUTE_SOURCE_PATCH, work_buf)?
+        b.add_with_plan(http.Method.Delete, "/api/v1/sources/{id}", ROUTE_SOURCE_DELETE, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/search", ROUTE_SOURCE_SEARCH, work_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/chapters", ROUTE_SOURCE_CHAPTERS, work_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/pages", ROUTE_SOURCE_PAGES, work_buf)?
         b.add_with_plan(http.Method.Get, "/api/v1/works/{id}/reading", ROUTE_WORK_READING, discard)?
         b.add_with_plan(http.Method.Patch, "/api/v1/works/{id}/read-status", ROUTE_WORK_READ_STATUS, work_buf)?
         b.add_with_plan(http.Method.Get, "/api/v1/works/{id}/chapters", ROUTE_WORK_CHAPTERS_GET, discard)?
@@ -507,6 +521,27 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         }
         if rid == ROUTE_ASSET_PAGE {
             return http.Outcome.Reply(handle_asset_page(req))
+        }
+        if rid == ROUTE_SOURCES_GET {
+            return http.Outcome.Reply(handle_sources_get(req))
+        }
+        if rid == ROUTE_SOURCES_POST {
+            return http.Outcome.Reply(handle_sources_post(req))
+        }
+        if rid == ROUTE_SOURCE_PATCH {
+            return http.Outcome.Reply(handle_source_patch(req))
+        }
+        if rid == ROUTE_SOURCE_DELETE {
+            return http.Outcome.Reply(handle_source_delete(req))
+        }
+        if rid == ROUTE_SOURCE_SEARCH {
+            return http.Outcome.Reply(handle_source_search(req))
+        }
+        if rid == ROUTE_SOURCE_CHAPTERS {
+            return http.Outcome.Reply(handle_source_chapters(req))
+        }
+        if rid == ROUTE_SOURCE_PAGES {
+            return http.Outcome.Reply(handle_source_pages(req))
         }
         if rid == ROUTE_WORK_READING {
             return http.Outcome.Reply(handle_work_reading(req))
@@ -1556,6 +1591,355 @@ fn handle_work_chapter_progress_put(req: http.Request) -> http.Response needs { 
     })
 }
 
+// ---------------------------------------------------------------------------
+// Declarative source plugin routes
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+pub struct SourceListResponse {
+    pub items: Vec<SourcePluginView>,
+}
+
+@derive(std.Json)
+pub struct SourceSearchResponse {
+    pub source_id: str,
+    pub items: Vec<SourceSearchItem>,
+}
+
+@derive(std.Json)
+pub struct SourceChaptersResponse {
+    pub source_id: str,
+    pub remote_id: str,
+    pub chapters: Vec<SourceChapterItem>,
+}
+
+@derive(std.Json)
+pub struct SourcePagesResponse {
+    pub source_id: str,
+    pub chapter_id: str,
+    pub pages: Vec<SourcePageItem>,
+}
+
+@derive(std.Json)
+struct SourceInstallRequest {
+    pub manifest: SourceManifestSpec,
+    pub search: JsonEndpointSpec,
+    pub chapters: JsonEndpointSpec,
+    pub pages: JsonEndpointSpec,
+    pub enabled: Option<bool> = Option.None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SourceToggleRequest {
+    pub enabled: Option<bool> = Option.None,
+}
+
+@derive(std.Json)
+struct SourceSearchRequest {
+    pub query: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct SourceChaptersRequest {
+    pub remote_id: Option<str> = Option.None,
+    pub id: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct SourcePagesRequest {
+    pub chapter_id: Option<str> = Option.None,
+    pub remote_id: Option<str> = Option.None,
+    pub id: Option<str> = Option.None,
+}
+
+fn source_fetch_problem(e: SourceFetchError) -> http.Response {
+    match e {
+        .Blocked { detail } => error_400("source_url_blocked", detail),
+        .Request { detail } => error_400("invalid_source_url", detail),
+        .TooLarge { detail } => problem_response(502u16, "Bad Gateway", "source_response_too_large", detail),
+        .Timeout { detail } => problem_response(504u16, "Gateway Timeout", "source_timeout", detail),
+        .HttpStatus { status } => problem_response(502u16, "Bad Gateway", "source_fetch_failed", "upstream returned HTTP ${status}"),
+        .InvalidUtf8 => problem_response(502u16, "Bad Gateway", "source_fetch_failed", "upstream response is not valid UTF-8"),
+        .Network { detail } => problem_response(502u16, "Bad Gateway", "source_fetch_failed", detail),
+    }
+}
+
+fn source_decode_descriptor(source: StoredSource) -> Option<SourceDescriptor> {
+    try { Option.Some(std.json.decode<SourceDescriptor>(source.descriptor_json.clone())?) } catch { _ => Option.None }
+}
+
+fn source_read_body(req: http.Request) -> Result<str, http.Response> {
+    match read_json_limited(req, SOURCE_DESCRIPTOR_BODY_MAX) {
+        .Ok(s) => Result.Ok(s),
+        .Empty => Result.Err(error_400("malformed_json", "request body is required")),
+        .TooLarge => Result.Err(error_413("request body exceeds 64 KiB")),
+        .BadContentType => Result.Err(error_415()),
+        .BadJson => Result.Err(error_400("malformed_json", "request body must be valid UTF-8 JSON")),
+    }
+}
+
+fn load_enabled_source(id: str) -> Result<StoredSource, http.Response> needs { sql.Db } {
+    let source: StoredSource = match get_source(id.clone()) {
+        .Some(s) => s,
+        .None => return Result.Err(error_404_detail("source not found")),
+    }
+    if !source.enabled {
+        return Result.Err(error_409("source_disabled", "source plugin is disabled"))
+    }
+    Result.Ok(source)
+}
+
+/// GET /api/v1/sources — list installed declarative plugins (never includes runtime secrets).
+fn handle_sources_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    http.Response.json(200u16, SourceListResponse { items: list_source_views() })
+}
+
+/// POST /api/v1/sources — validate and install/register a declarative plugin (disabled by default).
+fn handle_sources_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let text: str = match source_read_body(req) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let input: SourceInstallRequest = try {
+        std.json.decode<SourceInstallRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown source descriptor field"),
+    }
+    let enabled: bool = input.enabled ?? false
+    let descriptor: SourceDescriptor = SourceDescriptor {
+        manifest: input.manifest,
+        search: input.search,
+        chapters: input.chapters,
+        pages: input.pages,
+    }
+    match validate_source_descriptor(descriptor) {
+        .Ok(()) => (),
+        .Err(detail) => return error_400("invalid_source", detail),
+    }
+    let manifest: SourceManifest = source_manifest(descriptor)
+    let source_id: str = manifest.id.clone()
+    let now: i64 = now_ms()
+    let now_u: u64 = if now > 0i64 { now.to_u64() } else { 0u64 }
+    let ok: bool = upsert_source(descriptor, enabled, now_u)
+    if !ok { return error_500() }
+    let stored: StoredSource = match get_source(source_id.clone()) {
+        .Some(s) => s,
+        .None => return error_500(),
+    }
+    let resp: http.Response = http.Response.json(201u16, source_view(stored))
+    resp.with_header("Location", "/api/v1/sources/${source_id}")
+}
+
+/// PATCH /api/v1/sources/{id} — opt-in/opt-out toggle.
+fn handle_source_patch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    if get_source(source_id.clone()) is .None {
+        return error_404_detail("source not found")
+    }
+    let text: str = match source_read_body(req) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let input: SourceToggleRequest = try {
+        std.json.decode<SourceToggleRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown source toggle field"),
+    }
+    let enabled: bool = match input.enabled {
+        .Some(v) => v,
+        .None => return error_422("enabled must be a boolean"),
+    }
+    let now: i64 = now_ms()
+    let now_u: u64 = if now > 0i64 { now.to_u64() } else { 0u64 }
+    let ok: bool = set_source_enabled(source_id.clone(), enabled, now_u)
+    if !ok { return error_500() }
+    let stored: StoredSource = match get_source(source_id.clone()) {
+        .Some(s) => s,
+        .None => return error_404_detail("source not found"),
+    }
+    http.Response.json(200u16, source_view(stored))
+}
+
+/// DELETE /api/v1/sources/{id} — remove an installed plugin.
+fn handle_source_delete(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    let removed: bool = delete_source(source_id.clone())
+    if !removed { return error_404_detail("source not found") }
+    http.Response.no_content()
+}
+
+/// POST /api/v1/sources/{id}/search — execute search through validated host HTTPS egress.
+fn handle_source_search(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    let source: StoredSource = match load_enabled_source(source_id.clone()) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let text: str = match source_read_body(req) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let input: SourceSearchRequest = try {
+        std.json.decode<SourceSearchRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid search request"),
+    }
+    let query: str = trim_optional_text(input.query.clone()) ?? "".clone()
+    let desc: SourceDescriptor = match source_decode_descriptor(source) {
+        .Some(d) => d,
+        .None => return error_500(),
+    }
+    let rendered: str = render_url_template(desc.search.url.clone(), query, "".clone(), "".clone())
+    let body: str = match fetch_source_text(rendered, source.allowed_hosts.clone()) {
+        .Ok(b) => b,
+        .Err(e) => return source_fetch_problem(e),
+    }
+    let items: Vec<SourceSearchItem> = match exec_search_json(source.id.clone(), body, desc.search) {
+        .Ok(v) => v,
+        .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+    }
+    http.Response.json(200u16, SourceSearchResponse { source_id: source.id.clone(), items: items })
+}
+
+/// POST /api/v1/sources/{id}/chapters — execute chapter listing through validated HTTPS egress.
+fn handle_source_chapters(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    let source: StoredSource = match load_enabled_source(source_id.clone()) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let text: str = match source_read_body(req) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let input: SourceChaptersRequest = try {
+        std.json.decode<SourceChaptersRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid chapters request"),
+    }
+    let remote_id: str = match trim_optional_text(input.remote_id.clone()) {
+        .Some(v) => v,
+        .None => match trim_optional_text(input.id.clone()) {
+            .Some(v) => v,
+            .None => return error_422("remote_id is required"),
+        },
+    }
+    let desc: SourceDescriptor = match source_decode_descriptor(source) {
+        .Some(d) => d,
+        .None => return error_500(),
+    }
+    let rendered: str = render_url_template(desc.chapters.url.clone(), "".clone(), remote_id.clone(), "".clone())
+    let body: str = match fetch_source_text(rendered, source.allowed_hosts.clone()) {
+        .Ok(b) => b,
+        .Err(e) => return source_fetch_problem(e),
+    }
+    let chapters: Vec<SourceChapterItem> = match exec_chapters_json(source.id.clone(), body, desc.chapters) {
+        .Ok(v) => v,
+        .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+    }
+    http.Response.json(200u16, SourceChaptersResponse {
+        source_id: source.id.clone(),
+        remote_id: remote_id,
+        chapters: chapters,
+    })
+}
+
+/// POST /api/v1/sources/{id}/pages — execute page listing through validated HTTPS egress.
+fn handle_source_pages(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    let source: StoredSource = match load_enabled_source(source_id.clone()) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let text: str = match source_read_body(req) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let input: SourcePagesRequest = try {
+        std.json.decode<SourcePagesRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid pages request"),
+    }
+    let chapter_id: str = match trim_optional_text(input.chapter_id.clone()) {
+        .Some(v) => v,
+        .None => match trim_optional_text(input.remote_id.clone()) {
+            .Some(v) => v,
+            .None => match trim_optional_text(input.id.clone()) {
+                .Some(v) => v,
+                .None => return error_422("chapter_id is required"),
+            },
+        },
+    }
+    let desc: SourceDescriptor = match source_decode_descriptor(source) {
+        .Some(d) => d,
+        .None => return error_500(),
+    }
+    let rendered: str = render_url_template(desc.pages.url.clone(), "".clone(), "".clone(), chapter_id.clone())
+    let body: str = match fetch_source_text(rendered, source.allowed_hosts.clone()) {
+        .Ok(b) => b,
+        .Err(e) => return source_fetch_problem(e),
+    }
+    let pages: Vec<SourcePageItem> = match exec_pages_json(source.id.clone(), body, desc.pages) {
+        .Ok(v) => v,
+        .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+    }
+    http.Response.json(200u16, SourcePagesResponse {
+        source_id: source.id.clone(),
+        chapter_id: chapter_id,
+        pages: pages,
+    })
+}
 @derive(sql.Row)
 struct AssetPagesRow {
     id: str,

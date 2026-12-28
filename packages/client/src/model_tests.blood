@@ -2702,6 +2702,130 @@ test "chapter reader next and previous helpers follow ordered chapters" {
     assert model.reader_chapter_id == "c1"
 }
 
+
+test "source list parses enabled/disabled hosts and tolerates sparse entries" {
+    let body = "{\"items\":[{\"id\":\"manga-a\",\"name\":\"Manga A\",\"version\":\"1.2.3\",\"media_kind\":\"manga\",\"language\":\"ja\",\"enabled\":true,\"allowed_hosts\":[\"api.example.com\",\"cdn.example.com\"],\"manifest\":{\"id\":\"manga-a\"},\"unknown\":1},{\"id\":\"ln-b\",\"name\":\"LN B\",\"version\":\"2.0.0\",\"media_kind\":\"light_novel\",\"language\":\"en\",\"enabled\":false,\"allowed_hosts\":[]},{\"name\":\"Missing id\"},{\"id\":\"sparse\"}]}"
+    let items = redspine_client.model.parse_sources(body)
+    assert items.len() == 3u64
+    assert items[0u64].id == "manga-a" && items[0u64].name == "Manga A" && items[0u64].version == "1.2.3"
+    assert items[0u64].media_kind == "manga" && items[0u64].language == "ja" && items[0u64].enabled
+    assert items[0u64].allowed_hosts.len() == 2u64 && items[0u64].allowed_hosts[1u64] == "cdn.example.com"
+    assert !items[1u64].enabled && items[1u64].media_kind == "light_novel" && items[1u64].allowed_hosts.len() == 0u64
+    assert items[2u64].id == "sparse" && items[2u64].name == "" && !items[2u64].enabled
+    assert redspine_client.model.parse_sources("{\"items\":\"not-a-list\"}").len() == 0u64
+    assert redspine_client.model.parse_sources("{\"items\":[null,3,{}]}").len() == 0u64
+    assert redspine_client.model.parse_sources("not json").len() == 0u64
+    let single = redspine_client.model.parse_single_source("{\"id\":\"x\",\"name\":\"X\",\"enabled\":true}")
+    match single {
+        .Some(v) => { assert v.id == "x" && v.enabled }
+        .None => assert false
+    }
+}
+
+test "source search and chapter responses parse floats and optional fields" {
+    let search = "{\"source_id\":\"manga-a\",\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r1\",\"title\":\"Dune Manga\",\"author\":\"\",\"cover_url\":\"https://img\",\"summary\":\"\",\"url\":\"https://example.com/r1\"},{\"source_id\":\"manga-a\",\"remote_id\":\"r2\",\"title\":\"No Url\"},{\"source_id\":\"manga-a\",\"title\":\"Missing id\"}]}"
+    let sr = redspine_client.model.parse_source_search(search)
+    assert sr.len() == 2u64
+    assert sr[0u64].source_id == "manga-a" && sr[0u64].remote_id == "r1" && sr[0u64].title == "Dune Manga"
+    assert sr[0u64].author == "" && sr[0u64].summary == "" && sr[0u64].url == "https://example.com/r1"
+    assert sr[1u64].remote_id == "r2" && sr[1u64].title == "No Url" && sr[1u64].url == ""
+    assert redspine_client.model.parse_source_search("{}").len() == 0u64
+    assert redspine_client.model.parse_source_search("not json").len() == 0u64
+    let chapters = "{\"source_id\":\"manga-a\",\"remote_id\":\"r1\",\"chapters\":[{\"source_id\":\"manga-a\",\"remote_id\":\"c1\",\"chapter_number\":12.5,\"chapter_label\":\"Ch. 12.5\",\"title\":\"Interlude\",\"volume_number\":2,\"published_at\":null},{\"source_id\":\"manga-a\",\"remote_id\":\"c2\",\"chapter_number\":3,\"title\":\"\"},{\"source_id\":\"manga-a\",\"chapter_number\":1.0}]}"
+    let ch = redspine_client.model.parse_source_chapters(chapters)
+    assert ch.len() == 2u64
+    assert ch[0u64].source_id == "manga-a" && ch[0u64].remote_id == "c1" && ch[0u64].chapter_number == 12.5
+    assert ch[0u64].chapter_label == "Ch. 12.5" && ch[0u64].title == "Interlude"
+    assert ch[1u64].remote_id == "c2" && ch[1u64].chapter_number == 3.0 && ch[1u64].chapter_label == "" && ch[1u64].title == ""
+    assert redspine_client.model.parse_source_chapters("{}").len() == 0u64
+    assert redspine_client.model.parse_source_chapters("not json").len() == 0u64
+}
+
+test "source actions emit requests and update local state cleanly" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "csrf-src".clone() }
+    model.load_sources()
+    assert model.sources_loading
+    let get_req = unwrap_req(move model.outbox.take())
+    assert get_req.method == "GET" && get_req.path == "/api/v1/sources" && get_req.kind == redspine_client.model.Await.SourcesList
+    model.on_response(200u32, "{\"items\":[{\"id\":\"manga-a\",\"name\":\"Manga A\",\"version\":\"1.0.0\",\"media_kind\":\"manga\",\"language\":\"en\",\"enabled\":false,\"allowed_hosts\":[\"api.example.com\"]}]}")
+    assert !model.sources_loading && model.sources_loaded && model.sources_error == "" && model.sources.len() == 1u64
+    assert !model.sources[0u64].enabled
+
+    model.source_install_json = "  {\"manifest\":{\"id\":\"ln-b\",\"name\":\"LN B\"}}  "
+    model.install_source()
+    assert model.source_install_busy
+    let inst = unwrap_req(move model.outbox.take())
+    assert inst.method == "POST" && inst.path == "/api/v1/sources" && inst.kind == redspine_client.model.Await.SourceInstall && inst.csrf == "csrf-src"
+    assert inst.body == "{\"manifest\":{\"id\":\"ln-b\",\"name\":\"LN B\"}}"
+    model.on_response(201u32, "{\"id\":\"ln-b\",\"name\":\"LN B\",\"version\":\"1.0.0\",\"media_kind\":\"light_novel\",\"language\":\"en\",\"enabled\":false,\"allowed_hosts\":[\"api.example.com\"]}")
+    assert !model.source_install_busy && !model.source_install_open && model.source_install_json == "" && model.source_install_error == ""
+    assert model.sources.len() == 2u64 && model.sources[1u64].id == "ln-b"
+
+    model.toggle_source_enabled("manga-a", true)
+    let patch = unwrap_req(move model.outbox.take())
+    assert patch.method == "PATCH" && patch.path == "/api/v1/sources/manga-a" && patch.kind == redspine_client.model.Await.SourceToggle && patch.csrf == "csrf-src"
+    assert redspine_client.model.field_bool(parse_val(patch.body), "enabled")
+    model.on_response(200u32, "{\"id\":\"manga-a\",\"name\":\"Manga A\",\"version\":\"1.0.0\",\"media_kind\":\"manga\",\"language\":\"en\",\"enabled\":true,\"allowed_hosts\":[\"api.example.com\"]}")
+    assert model.sources[0u64].enabled && model.sources_error == ""
+
+    model.delete_source("ln-b")
+    let del = unwrap_req(move model.outbox.take())
+    assert del.method == "DELETE" && del.path == "/api/v1/sources/ln-b" && del.kind == redspine_client.model.Await.SourceDelete && del.csrf == "csrf-src"
+    model.on_response(204u32, "")
+    assert model.sources.len() == 1u64 && model.sources[0u64].id == "manga-a"
+
+    model.source_install_json = "   "
+    model.install_source()
+    assert model.source_install_error.len() > 0u64 && model.outbox.take() is .None
+    model.source_install_json = "not json"
+    model.install_source()
+    assert model.source_install_error.contains("valid JSON")
+    model.toggle_source_enabled("manga-a", false)
+    let patch2 = unwrap_req(move model.outbox.take())
+    assert patch2.kind == redspine_client.model.Await.SourceToggle
+    model.on_response(500u32, "{\"detail\":\"boom\"}")
+    assert model.sources[0u64].enabled && model.sources_error == "boom"
+}
+
+test "source search and chapter browsing requests emit JSON and track errors" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "csrf-src".clone() }
+    model.sources = [redspine_client.model.SourcePluginItem { id: "manga-a".clone(), name: "Manga A".clone(), enabled: true, allowed_hosts: ["api.example.com".clone()] }]
+    model.open_source_search("manga-a")
+    assert model.source_active_id == "manga-a" && model.source_browse_error == ""
+    model.source_search_query = "  dune  ".clone()
+    model.search_source()
+    assert model.source_browse_busy
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "POST" && req.path == "/api/v1/sources/manga-a/search" && req.kind == redspine_client.model.Await.SourceSearch && req.csrf == "csrf-src"
+    assert redspine_client.model.field_str(parse_val(req.body), "query") == "dune"
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r1\",\"title\":\"Dune Manga\",\"author\":\"A\",\"summary\":\"S\",\"url\":\"https://example.com/r1\"}]}")
+    assert !model.source_browse_busy && model.source_results.len() == 1u64 && model.source_browse_error == ""
+
+    model.fetch_source_chapters("r1")
+    assert model.source_browse_busy && model.source_chapters.len() == 0u64
+    let creq = unwrap_req(move model.outbox.take())
+    assert creq.method == "POST" && creq.path == "/api/v1/sources/manga-a/chapters" && creq.kind == redspine_client.model.Await.SourceChapters
+    assert redspine_client.model.field_str(parse_val(creq.body), "remote_id") == "r1"
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"remote_id\":\"r1\",\"chapters\":[{\"source_id\":\"manga-a\",\"remote_id\":\"c1\",\"chapter_number\":1.5,\"chapter_label\":\"Ch. 1.5\",\"title\":\"Bonus\"}]}")
+    assert !model.source_browse_busy && model.source_chapters.len() == 1u64 && model.source_chapters[0u64].chapter_number == 1.5
+
+    model.source_search_query = "   ".clone()
+    model.search_source()
+    assert model.source_browse_error.contains("query") && !model.source_browse_busy
+
+    model.sources.push(redspine_client.model.SourcePluginItem { id: "off".clone(), name: "Off".clone(), enabled: false })
+    model.close_source_search()
+    assert model.source_active_id == "" && model.source_results.len() == 0u64 && model.source_chapters.len() == 0u64
+    model.open_source_search("off")
+    assert model.source_active_id == "" && model.source_browse_error.contains("Enable")
+    model.open_source_search("manga-a")
+    model.source_search_query = "dune".clone()
+    model.search_source()
+    let _ = unwrap_req(move model.outbox.take())
+    model.on_response(502u32, "{\"detail\":\"upstream failed\"}")
+    assert model.source_browse_error == "upstream failed" && !model.source_browse_busy
+}
+
 test "mark finished advances to next chapter or closes at the end" {
     let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-fin".clone(), work_detail_loaded: true, reader_open: true, reader_work_id: "w1".clone(), reader_chapter_id: "c1".clone(), reader_asset_id: "a1".clone(), reader_chapter_label: "Ch. 1".clone(), reader_page_count: 3u64, reader_current_page: 2u64 }
     model.work_chapters = [

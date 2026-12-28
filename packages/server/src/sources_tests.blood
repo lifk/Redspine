@@ -1,0 +1,217 @@
+/// Unit tests for declarative source plugin guardrails, templates, JSON paths and fixtures.
+namespace redspine_server
+
+test "validate_source_id accepts lowercase slugs and rejects invalid shapes" {
+    assert validate_source_id("ab")
+    assert validate_source_id("my-manga-json")
+    assert validate_source_id("source_01-a")
+    assert !validate_source_id("a")
+    assert !validate_source_id("A1")
+    assert !validate_source_id("bad id")
+    assert !validate_source_id("bad.id")
+    assert !validate_source_id("")
+    let long_id: str = ""
+    for _ in 0..65u64 { long_id.push("a") }
+    assert !validate_source_id(long_id)
+}
+
+test "is_blocked_host blocks loopback private link-local and IPv6 ranges" {
+    assert is_blocked_host("")
+    assert is_blocked_host("localhost")
+    assert is_blocked_host("LOCALHOST")
+    assert is_blocked_host("foo.localhost")
+    assert is_blocked_host("127.0.0.1")
+    assert is_blocked_host("10.0.0.5")
+    assert is_blocked_host("172.16.0.1")
+    assert is_blocked_host("172.31.255.255")
+    assert is_blocked_host("192.168.1.10")
+    assert is_blocked_host("169.254.169.254")
+    assert is_blocked_host("0.0.0.0")
+    assert is_blocked_host("::1")
+    assert is_blocked_host("[::1]")
+    assert is_blocked_host("fc00::1")
+    assert is_blocked_host("fd00::1")
+    assert is_blocked_host("fe80::1")
+    assert !is_blocked_host("api.example.com")
+    assert !is_blocked_host("8.8.8.8")
+    assert !is_blocked_host("172.32.0.1")
+    assert !is_blocked_host("2001:4860:4860::8888")
+}
+
+test "url_allowed_for_source enforces https SSRF blocking and exact allowlist" {
+    let allowed: Vec<str> = ["api.example.com".clone()]
+    assert url_allowed_for_source("https://api.example.com/search?q=dune", allowed.clone()).is_ok()
+    assert url_allowed_for_source("http://api.example.com/search?q=dune", allowed.clone()).is_err()
+    assert url_allowed_for_source("file:///etc/passwd", allowed.clone()).is_err()
+    assert url_allowed_for_source("data://text/plain,hi", allowed.clone()).is_err()
+    assert url_allowed_for_source("https://evil.example.com/search", allowed.clone()).is_err()
+    assert url_allowed_for_source("https://sub.api.example.com/search", allowed.clone()).is_err()
+    assert url_allowed_for_source("https://api.example.com@evil.example.com/search", allowed.clone()).is_err()
+    let loopback_allowed: Vec<str> = ["127.0.0.1".clone(), "localhost".clone(), "api.example.com".clone()]
+    assert url_allowed_for_source("https://127.0.0.1/admin", loopback_allowed.clone()).is_err()
+    assert url_allowed_for_source("https://localhost/admin", loopback_allowed.clone()).is_err()
+    assert url_allowed_for_source("https://api.example.com/ok", loopback_allowed.clone()).is_ok()
+}
+
+test "render_url_template percent-encodes placeholders" {
+    let rendered: str = render_url_template(
+        "https://api.example.com/search?q={query}&series={id}&chapter={chapter_id}",
+        "one piece & more?",
+        "series/1",
+        "ch 2",
+    )
+    assert rendered == "https://api.example.com/search?q=one%20piece%20%26%20more%3F&series=series%2F1&chapter=ch%202"
+    assert render_url_template("https://api.example.com/x", "q", "i", "c") == "https://api.example.com/x"
+}
+
+test "json_get_path reads nested objects and numeric array indices" {
+    let doc: std.json.Value = std.json.Value.parse("{\"data\":{\"results\":[{\"title\":\"Alpha\"},{\"title\":\"Beta\"}]}}")?
+    match json_get_path(doc, "data.results.1.title") {
+        .Some(v) => assert v.as_str() == .Some("Beta"),
+        .None => assert false,
+    }
+    match json_get_path(doc, "data.results.0.title") {
+        .Some(v) => assert v.as_str() == .Some("Alpha"),
+        .None => assert false,
+    }
+    assert json_get_path(doc, "data.results.9.title") is .None
+    assert json_get_path(doc, "data.missing") is .None
+    assert json_get_path(doc, "data.results.notanindex") is .None
+}
+
+test "exec_search_json parses nested fixture paths and optional fields" {
+    let body: str = "{\"data\":{\"results\":[{\"id\":\"s-1\",\"attributes\":{\"title\":\"Dune\",\"author\":\"Frank Herbert\",\"cover\":\"https://cdn.example.com/dune.jpg\",\"summary\":\"Desert\"}},{\"id\":\"s-2\",\"attributes\":{\"title\":\"Foundation\"}}]}}"
+    let spec: JsonEndpointSpec = JsonEndpointSpec {
+        url: "https://api.example.com/search?q={query}".clone(),
+        items_path: "data.results".clone(),
+        id_path: Option.Some("id".clone()),
+        title_path: Option.Some("attributes.title".clone()),
+        author_path: Option.Some("attributes.author".clone()),
+        cover_path: Option.Some("attributes.cover".clone()),
+        summary_path: Option.Some("attributes.summary".clone()),
+    }
+    let parsed = match exec_search_json("my-manga-json".clone(), body.clone(), spec) {
+        .Ok(v) => v,
+        .Err(e) => { dbg(e); assert false; Vec.new<SourceSearchItem>() },
+    }
+    assert parsed.len() == 2u64
+    assert parsed[0].source_id == "my-manga-json"
+    assert parsed[0].remote_id == "s-1" && parsed[0].title == "Dune"
+    assert parsed[0].author == "Frank Herbert"
+    assert parsed[0].cover_url == "https://cdn.example.com/dune.jpg"
+    assert parsed[0].summary == "Desert"
+    assert parsed[1].remote_id == "s-2" && parsed[1].title == "Foundation"
+    assert parsed[1].author == "" && parsed[1].cover_url == "" && parsed[1].summary == ""
+}
+
+test "exec_chapters_json parses numbers labels titles volumes and dates" {
+    let body: str = "{\"chapters\":[{\"cid\":\"c1\",\"num\":1.5,\"label\":\"Ch. 1.5\",\"name\":\"Start\",\"vol\":2,\"pub\":\"2026-01-01\"},{\"cid\":\"c2\",\"num\":2,\"name\":\"Next\"}]}"
+    let spec: JsonEndpointSpec = JsonEndpointSpec {
+        url: "https://api.example.com/series/{id}/chapters".clone(),
+        items_path: "chapters".clone(),
+        id_path: Option.Some("cid".clone()),
+        number_path: Option.Some("num".clone()),
+        label_path: Option.Some("label".clone()),
+        title_path: Option.Some("name".clone()),
+        volume_path: Option.Some("vol".clone()),
+        published_at_path: Option.Some("pub".clone()),
+    }
+    let parsed = match exec_chapters_json("my-manga-json".clone(), body.clone(), spec) {
+        .Ok(v) => v,
+        .Err(e) => { dbg(e); assert false; Vec.new<SourceChapterItem>() },
+    }
+    assert parsed.len() == 2u64
+    assert parsed[0].source_id == "my-manga-json"
+    assert parsed[0].remote_id == "c1" && parsed[0].chapter_number == 1.5
+    assert parsed[0].chapter_label == "Ch. 1.5" && parsed[0].title == "Start"
+    assert parsed[0].volume_number is .Some(v) && v == 2.0
+    assert parsed[0].published_at is .Some(v) && v == "2026-01-01"
+    assert parsed[1].remote_id == "c2" && parsed[1].chapter_number == 2.0
+    assert parsed[1].chapter_label == "" && parsed[1].title == "Next"
+    assert parsed[1].volume_number is .None && parsed[1].published_at is .None
+}
+
+test "exec_pages_json supports string arrays and url_path objects" {
+    let string_body: str = "{\"data\":{\"images\":[\"https://cdn.example.com/p1.jpg\",\"https://cdn.example.com/p2.jpg\"]}}"
+    let string_spec: JsonEndpointSpec = JsonEndpointSpec {
+        url: "https://api.example.com/chapter/{chapter_id}/pages".clone(),
+        items_path: "data.images".clone(),
+    }
+    let strings = match exec_pages_json("my-manga-json".clone(), string_body.clone(), string_spec) {
+        .Ok(v) => v,
+        .Err(e) => { dbg(e); assert false; Vec.new<SourcePageItem>() },
+    }
+    assert strings.len() == 2u64
+    assert strings[0].index == 0u64 && strings[0].url == "https://cdn.example.com/p1.jpg"
+    assert strings[1].index == 1u64 && strings[1].url == "https://cdn.example.com/p2.jpg"
+
+    let object_body: str = "{\"pages\":[{\"img\":\"https://cdn.example.com/a.jpg\"},{\"img\":\"https://cdn.example.com/b.jpg\"}]}"
+    let object_spec: JsonEndpointSpec = JsonEndpointSpec {
+        url: "https://api.example.com/chapter/{chapter_id}/pages".clone(),
+        items_path: "pages".clone(),
+        url_path: Option.Some("img".clone()),
+    }
+    let objects = match exec_pages_json("my-manga-json".clone(), object_body.clone(), object_spec) {
+        .Ok(v) => v,
+        .Err(e) => { dbg(e); assert false; Vec.new<SourcePageItem>() },
+    }
+    assert objects.len() == 2u64
+    assert objects[0].index == 0u64 && objects[0].url == "https://cdn.example.com/a.jpg"
+    assert objects[1].index == 1u64 && objects[1].url == "https://cdn.example.com/b.jpg"
+}
+
+test "validate_source_descriptor accepts valid descriptor and rejects SSRF or unlisted hosts" {
+    let good: SourceDescriptor = SourceDescriptor {
+        manifest: SourceManifestSpec {
+            id: "my-manga-json".clone(),
+            name: "My Manga JSON".clone(),
+            version: "1.0.0".clone(),
+            media_kind: "manga".clone(),
+            language: "en".clone(),
+            allowed_hosts: ["api.example.com".clone()],
+        },
+        search: JsonEndpointSpec {
+            url: "https://api.example.com/search?q={query}".clone(),
+            items_path: "data.results".clone(),
+            id_path: Option.Some("id".clone()),
+            title_path: Option.Some("title".clone()),
+        },
+        chapters: JsonEndpointSpec {
+            url: "https://api.example.com/series/{id}/chapters".clone(),
+            items_path: "data.chapters".clone(),
+            id_path: Option.Some("id".clone()),
+        },
+        pages: JsonEndpointSpec {
+            url: "https://api.example.com/chapter/{chapter_id}/pages".clone(),
+            items_path: "data.pages".clone(),
+        },
+    }
+    assert validate_source_descriptor(good.clone()).is_ok()
+
+    let bad_host: SourceDescriptor = SourceDescriptor {
+        manifest: SourceManifestSpec {
+            id: "bad-source".clone(),
+            name: "Bad".clone(),
+            version: "1.0.0".clone(),
+            media_kind: "manga".clone(),
+            language: "en".clone(),
+            allowed_hosts: ["127.0.0.1".clone()],
+        },
+        search: JsonEndpointSpec {
+            url: "https://127.0.0.1/search?q={query}".clone(),
+            items_path: "items".clone(),
+            id_path: Option.Some("id".clone()),
+            title_path: Option.Some("title".clone()),
+        },
+        chapters: JsonEndpointSpec {
+            url: "https://127.0.0.1/series/{id}".clone(),
+            items_path: "chapters".clone(),
+            id_path: Option.Some("id".clone()),
+        },
+        pages: JsonEndpointSpec {
+            url: "https://127.0.0.1/pages/{chapter_id}".clone(),
+            items_path: "pages".clone(),
+        },
+    }
+    assert validate_source_descriptor(bad_host.clone()).is_err()
+}

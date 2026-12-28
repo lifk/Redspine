@@ -224,6 +224,16 @@ enum Msg {
     ToggleAcqEnabled
     ToggleIrcVerifyTls
     SaveOptions
+    ToggleSourceInstall
+    SourceInstallJsonChanged(str)
+    SubmitSourceInstall
+    ToggleSourceEnabled(str, bool)
+    RemoveSource(str)
+    OpenSourceSearch(str)
+    CloseSourceSearch
+    SourceSearchQueryChanged(str)
+    SubmitSourceSearch
+    FetchSourceChapters(str)
 }
 
 priv fn on_setup_user(move value: str) -> Msg { Msg.SetupUser(move value) }
@@ -282,6 +292,8 @@ priv fn on_opt_ca_file(move value: str) -> Msg { Msg.OptionsCaFileChanged(move v
 priv fn on_opt_timeout(move value: str) -> Msg { Msg.OptionsTimeoutChanged(move value) }
 priv fn on_opt_google_key(move value: str) -> Msg { Msg.OptionsGoogleKeyChanged(move value) }
 priv fn on_opt_hardcover_key(move value: str) -> Msg { Msg.OptionsHardcoverKeyChanged(move value) }
+priv fn on_source_install_json(move value: str) -> Msg { Msg.SourceInstallJsonChanged(move value) }
+priv fn on_source_search_query(move value: str) -> Msg { Msg.SourceSearchQueryChanged(move value) }
 
 priv fn authors_text(w: redspine_client.model.Work) -> str {
     let out = ""
@@ -4179,6 +4191,163 @@ priv fn ui_is_app(s: redspine_client.model.Model) -> bool {
 priv fn ui_signout_label(s: redspine_client.model.Model) -> str {
     if ui_is_app(s) { return "Unpair device".clone() }
     "Sign out".clone()
+}
+
+priv fn ui_source_chapter_line(ch: redspine_client.model.SourceChapterResult) -> str {
+    let out = ""
+    if ch.chapter_label.len() > 0u64 {
+        out.push(ch.chapter_label.clone())
+    } else {
+        out.push("Ch. ")
+        out.push(ui_chapter_number_text(ch.chapter_number))
+    }
+    if ch.title.len() > 0u64 {
+        out.push(" · ")
+        out.push(ch.title.clone())
+    }
+    out
+}
+
+priv fn ui_sources_panel(
+    mut v: ui.View<Msg>,
+    s: redspine_client.model.Model,
+    panel_st: ui.StyleId,
+    heading_st: ui.StyleId,
+    strong_st: ui.StyleId,
+    body_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    caption_st: ui.StyleId,
+    label_st: ui.StyleId,
+    error_st: ui.StyleId,
+    accent_st: ui.StyleId,
+    secondary_st: ui.StyleId,
+    danger_ghost_st: ui.StyleId,
+    field_st: ui.StyleId,
+    compact: bool,
+    narrow: bool,
+    mobile: bool,
+) {
+    let btn_h: f32 = if mobile || narrow { 44.0 } else { 36.0 }
+    let field_h: f32 = if mobile || narrow { 44.0 } else { 38.0 }
+    v.col("options-sources-panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 10.0 }, |mut v| {
+        v.row("options-sources-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            v.text("options-sources-heading", "Sources (plugins)", heading_st)
+            v.spacer("options-sources-head-spacer", .Fill, .Hug)
+            let add_lbl = if s.source_install_open { "Close".clone() } else { "+ Add source".clone() }
+            v.button_box("sources-install-toggle", add_lbl, .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.ToggleSourceInstall)
+        })
+        ui_para(mut v, "options-sources-help", "Opt-in declarative JSON plugins for manga and light novel catalogs. Nothing is bundled or enabled by default; an enabled source only contacts the HTTPS hosts declared in its manifest.", muted_st)
+        if s.source_install_open {
+            v.text("sources-install-label", "Source descriptor JSON", label_st)
+            let desc_h: f32 = if compact { 96.0 } else { 112.0 }
+            v.field("sources-install-json", "Paste the source descriptor JSON…", s.source_install_json.clone(), ui.FieldSpec { h: .Fixed { pt: desc_h }, style: field_st }, on_source_install_json)
+            ui_para(mut v, "sources-install-hint", "Installed disabled by default. Enabling it allows read-only search and chapter lookups through the server.", caption_st)
+            if s.source_install_busy {
+                v.text("sources-installing", "Installing source…", muted_st)
+            } else {
+                v.button_box("sources-install-submit", "Install source", .Hug, .Fixed { pt: btn_h }, accent_st, Msg.SubmitSourceInstall)
+            }
+            if s.source_install_error.len() > 0u64 {
+                ui_para(mut v, "sources-install-error", s.source_install_error.clone(), error_st)
+            }
+        }
+        if s.sources_loading && s.sources.len() == 0u64 {
+            v.text("sources-loading", "Loading sources…", muted_st)
+        }
+        if s.sources_error.len() > 0u64 {
+            ui_para(mut v, "sources-error", s.sources_error.clone(), error_st)
+        }
+        if !s.sources_loading && s.sources.len() == 0u64 {
+            v.col("sources-empty", ui.Box { w: .Fill, h: .Hug, gap: 3.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 4.0 } }, |mut v| {
+                ui_para(mut v, "sources-empty-text", "No sources installed. Add a declarative JSON descriptor to search manga or light novel catalogs.", muted_st)
+            })
+        }
+        let count = s.sources.len()
+        for i in 0..count {
+            let src = s.sources[i].clone()
+            ui_rule(mut v, "sources-row-rule-${i}")
+            v.col("source-row-${i}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                v.text("source-name-${i}", src.name.clone(), strong_st)
+                let meta = ""
+                if src.media_kind.len() > 0u64 { meta.push(src.media_kind.clone()) } else { meta.push("unknown") }
+                meta.push(" · ")
+                if src.language.len() > 0u64 { meta.push(src.language.clone()) } else { meta.push("und") }
+                meta.push(" · v")
+                if src.version.len() > 0u64 { meta.push(src.version.clone()) } else { meta.push("1.0.0") }
+                v.text("source-meta-${i}", meta, caption_st)
+                if src.allowed_hosts.len() > 0u64 {
+                    let hosts = "Allowed hosts · "
+                    hosts.push(redspine_client.model.join_authors(src.allowed_hosts.clone()))
+                    ui_para(mut v, "source-hosts-${i}", hosts, caption_st)
+                } else {
+                    ui_para(mut v, "source-hosts-${i}", "Allowed hosts · none declared", caption_st)
+                }
+                v.row("source-actions-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    let toggle_lbl = if src.enabled { "Enabled" } else { "Disabled" }
+                    let toggle_st = if src.enabled { accent_st } else { secondary_st }
+                    v.button_box("source-toggle-${i}", toggle_lbl, .Hug, .Fixed { pt: btn_h }, toggle_st, Msg.ToggleSourceEnabled(src.id.clone(), !src.enabled))
+                    if src.enabled {
+                        v.button_box("source-search-${i}", "Search", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.OpenSourceSearch(src.id.clone()))
+                    }
+                    v.spacer("source-actions-spacer-${i}", .Fill, .Hug)
+                    v.button_box("source-remove-${i}", "Remove", .Hug, .Fixed { pt: btn_h }, danger_ghost_st, Msg.RemoveSource(src.id.clone()))
+                })
+                if src.enabled && s.source_active_id == src.id {
+                    ui_rule(mut v, "source-browse-rule-${i}")
+                    v.col("source-browser-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                        v.row("source-browser-head-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            v.text("source-browser-title-${i}", "Search this source", label_st)
+                            v.spacer("source-browser-head-spacer-${i}", .Fill, .Hug)
+                            if s.source_browse_busy {
+                                v.text("source-browse-busy-${i}", "Contacting source…", muted_st)
+                            }
+                            v.button_box("source-browse-close-${i}", "Close", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.CloseSourceSearch)
+                        })
+                        v.row("source-search-bar-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            v.field("source-search-query-${i}", "Search this source…", s.source_search_query.clone(), ui.FieldSpec { h: .Fixed { pt: field_h }, style: field_st }, on_source_search_query)
+                            v.button_box("source-search-submit-${i}", "Search", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.SubmitSourceSearch)
+                        })
+                        if s.source_browse_error.len() > 0u64 {
+                            ui_para(mut v, "source-browse-error-${i}", s.source_browse_error.clone(), error_st)
+                        }
+                        if s.source_results.len() > 0u64 {
+                            let rn = s.source_results.len()
+                            for ri in 0..rn {
+                                let r = s.source_results[ri].clone()
+                                if ri > 0u64 { ui_rule(mut v, "source-result-rule-${i}-${ri}") }
+                                v.col("source-result-${i}-${ri}", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
+                                    let rtitle = if r.title.len() > 0u64 { r.title.clone() } else { "(untitled)".clone() }
+                                    v.text("source-result-title-${i}-${ri}", rtitle, strong_st)
+                                    if r.author.len() > 0u64 {
+                                        v.text("source-result-author-${i}-${ri}", r.author.clone(), caption_st)
+                                    }
+                                    if r.summary.len() > 0u64 {
+                                        ui_para(mut v, "source-result-summary-${i}-${ri}", r.summary.clone(), muted_st)
+                                    }
+                                    v.row("source-result-actions-${i}-${ri}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                        v.button_box("source-result-chapters-${i}-${ri}", "View chapters", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.FetchSourceChapters(r.remote_id.clone()))
+                                    })
+                                })
+                            }
+                        }
+                        if s.source_chapters.len() > 0u64 {
+                            ui_rule(mut v, "source-chapters-rule-${i}")
+                            v.text("source-chapters-heading-${i}", "Chapters", label_st)
+                            let cn = s.source_chapters.len()
+                            for ci in 0..cn {
+                                let ch = s.source_chapters[ci].clone()
+                                let line = ""
+                                line.push_u64(ci + 1u64)
+                                line.push(". ")
+                                line.push(ui_source_chapter_line(ch))
+                                v.text("source-chapter-${i}-${ci}", line, body_st)
+                            }
+                        }
+                    })
+                }
+            })
+        }
+    })
 }
 
 priv fn ui_app_options_panel(
@@ -8862,6 +9031,7 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                                         })
                                     }
                                 })
+                                ui_sources_panel(mut v, s.clone(), panel_st, heading_st, strong_st, body_st, muted_st, caption_st, label_st, error_st, accent_st, secondary_st, danger_ghost_st, field_st, compact, narrow, mobile)
                                 if mobile {
                                     v.col("options-account-panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 8.0 }, |mut v| {
                                         v.text("options-account-heading", "Account", heading_st)
@@ -9401,6 +9571,25 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
             s.options_notice = ""
         }
         Msg.SaveOptions => s.save_options()
+        Msg.ToggleSourceInstall => {
+            s.source_install_open = !s.source_install_open
+            s.source_install_error = ""
+        }
+        Msg.SourceInstallJsonChanged(value) => {
+            s.source_install_json = move value
+            s.source_install_error = ""
+        }
+        Msg.SubmitSourceInstall => s.install_source()
+        Msg.ToggleSourceEnabled(id, enabled) => s.toggle_source_enabled(id, enabled)
+        Msg.RemoveSource(id) => s.delete_source(id)
+        Msg.OpenSourceSearch(id) => s.open_source_search(id)
+        Msg.CloseSourceSearch => s.close_source_search()
+        Msg.SourceSearchQueryChanged(value) => {
+            s.source_search_query = move value
+            s.source_browse_error = ""
+        }
+        Msg.SubmitSourceSearch => s.search_source()
+        Msg.FetchSourceChapters(remote_id) => s.fetch_source_chapters(remote_id)
     }
     if s.notice is .Some && s.notice_remaining_ms > 0u64 && !s.notice_tick_scheduled {
         s.notice_tick_scheduled = true
