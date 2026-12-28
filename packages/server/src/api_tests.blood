@@ -1581,3 +1581,127 @@ test "media kinds and ordered chapters with progress" {
     }
 }
 
+priv fn cbz_itest_png(w: u32, h: u32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    b.push_u32_be(13u32)
+    b.push_bytes([73u8, 72u8, 68u8, 82u8])
+    b.push_u32_be(w)
+    b.push_u32_be(h)
+    b.into_vec()
+}
+
+test "CBZ upload stages ComicInfo metadata and serves manifest and sorted pages" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 17u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone()), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            let p1: Vec<u8> = cbz_itest_png(100u32, 150u32)
+            let p2: Vec<u8> = cbz_itest_png(200u32, 300u32)
+            let p10: Vec<u8> = cbz_itest_png(1000u32, 1500u32)
+            let comic_xml: str = "<ComicInfo><Title>Test Manga</Title><Series>Test Series</Series><Writer>Test Author</Writer><Number>4</Number><Volume>2</Volume><Summary>A test chapter</Summary><LanguageISO>en</LanguageISO><PageCount>3</PageCount></ComicInfo>"
+            let arc = zip.Archive.new()
+            arc.put("page_10.png", p10.view_of(), .Deflated)?
+            arc.put("page_2.png", p2.view_of(), .Deflated)?
+            arc.put("page_1.png", p1.view_of(), .Stored)?
+            arc.put("ComicInfo.xml", std.bytes.of_str(comic_xml), .Deflated)?
+            let cbz: Vec<u8> = zip.Archive.to_bytes(arc)
+            let total: u64 = cbz.len()
+            let sha: str = std.enc.hex_32(std.crypto.sha256(cbz.view_of()))
+
+            let create_body: str = "{\"filename\":\"chapter_1.cbz\",\"byte_size\":${total},\"sha256\":\"${sha}\"}"
+            let create_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/uploads").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(create_body))
+            assert create_res.status == 201u16
+            let created: UploadCreateResponse = create_res.json<UploadCreateResponse>()?
+            let upload_id: str = created.upload_id.clone()
+
+            let put_res: http.TestRes = srv.call(http.TestReq.put("/api/v1/uploads/${upload_id}").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Range", "bytes 0-${total - 1u64}/${total}").body_bytes(cbz))
+            assert put_res.status == 200u16
+
+            let complete_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/uploads/${upload_id}/complete").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{}"))
+            assert complete_res.status == 201u16
+            let completed: CompleteResponse = complete_res.json<CompleteResponse>()?
+            assert completed.state == "awaiting_analysis"
+            let staged_id: str = completed.staged_import_id.clone()
+            assert staged_id.len() > 10u64
+
+            let run_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/jobs/run").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert run_res.status == 200u16
+            let run_body: JobRunResponse = run_res.json<JobRunResponse>()?
+            assert run_body.processed >= 1u64
+
+            let imp_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/imports/${staged_id}").header("Cookie", cookie.clone()))
+            assert imp_res.status == 200u16
+            let imp: ImportDetail = imp_res.json<ImportDetail>()?
+            assert imp.state == "needs_review"
+            assert imp.sniffed_format == "cbz" && imp.format == "cbz"
+            assert imp.media_type == "application/vnd.comicbook+zip"
+            assert imp.title == "Test Manga"
+            assert imp.authors.len() == 1u64 && imp.authors[0] == "Test Author"
+            assert imp.language == "en"
+            assert imp.coord_total == 3u64
+            assert (imp.page_count ?? 0u64) == 3u64
+
+            let approve_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/imports/${staged_id}/approve").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"mode\":\"new\"}"))
+            assert approve_res.status == 200u16
+            let approved: ApproveResponse = approve_res.json<ApproveResponse>()?
+            let asset_id: str = approved.asset_id.clone()
+            let work_id: str = approved.work_id.clone()
+
+            let work_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}").header("Cookie", cookie.clone()))
+            assert work_res.status == 200u16
+            let work: WorkDetail = work_res.json<WorkDetail>()?
+            assert work.cover_image_id.len() == 36u64
+            let cover_res: http.TestRes = srv.call(http.TestReq.get(work.cover_url.clone()).header("Cookie", cookie.clone()))
+            assert cover_res.status == 200u16 && header_clone(cover_res, "Content-Type") == "image/png"
+
+            assert srv.get("/api/v1/assets/${asset_id}/pages").status == 401u16
+            assert srv.call(http.TestReq.get("/api/v1/assets/019b0000-0000-7000-8000-000000000000/pages").header("Cookie", cookie.clone())).status == 404u16
+            assert srv.call(http.TestReq.get("/api/v1/assets/${asset_id}/pages/9").header("Cookie", cookie.clone())).status == 404u16
+
+            let pages_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/assets/${asset_id}/pages").header("Cookie", cookie.clone()))
+            assert pages_res.status == 200u16
+            let manifest: CbzManifest = pages_res.json<CbzManifest>()?
+            assert manifest.page_count == 3u64 && manifest.pages.len() == 3u64
+            assert manifest.title == "Test Manga" && manifest.series == "Test Series" && manifest.author == "Test Author"
+            assert manifest.summary == "A test chapter" && manifest.language == "en"
+            assert (manifest.volume_number ?? -1.0) == 2.0 && (manifest.chapter_number ?? -1.0) == 4.0
+            assert manifest.pages[0].index == 0u64 && manifest.pages[0].name == "page_1.png"
+            assert manifest.pages[0].content_type == "image/png" && manifest.pages[0].byte_size == 24u64
+            assert manifest.pages[0].width == 100u64 && manifest.pages[0].height == 150u64
+            assert manifest.pages[1].index == 1u64 && manifest.pages[1].name == "page_2.png"
+            assert manifest.pages[1].width == 200u64 && manifest.pages[1].height == 300u64
+            assert manifest.pages[2].index == 2u64 && manifest.pages[2].name == "page_10.png"
+            assert manifest.pages[2].width == 1000u64 && manifest.pages[2].height == 1500u64
+
+            let page0_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/assets/${asset_id}/pages/0").header("Cookie", cookie.clone()))
+            assert page0_res.status == 200u16
+            assert header_clone(page0_res, "Content-Type") == "image/png"
+            assert header_clone(page0_res, "Cache-Control") == "private, max-age=86400, immutable"
+            let etag: str = header_clone(page0_res, "ETag")
+            assert etag.len() > 10u64
+            assert page0_res.body.len() == p1.len()
+            for i in 0..p1.len() {
+                assert page0_res.body[i] == p1[i]
+            }
+            let page0_304: http.TestRes = srv.call(http.TestReq.get("/api/v1/assets/${asset_id}/pages/0").header("Cookie", cookie.clone()).header("If-None-Match", etag.clone()))
+            assert page0_304.status == 304u16 && page0_304.body.len() == 0u64
+            assert header_clone(page0_304, "ETag") == etag
+            let page2_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/assets/${asset_id}/pages/2").header("Cookie", cookie.clone()))
+            assert page2_res.status == 200u16
+            assert page2_res.body.len() == p10.len()
+            for i in 0..p10.len() {
+                assert page2_res.body[i] == p10[i]
+            }
+        }
+    }
+}
+
+

@@ -1,0 +1,209 @@
+/// Unit tests for CBZ natural sorting, ComicInfo parsing, dimension sniffing and zip safety.
+namespace redspine_server
+
+fn test_png_bytes(w: u32, h: u32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    b.push_u32_be(13u32)
+    b.push_bytes([73u8, 72u8, 68u8, 82u8])
+    b.push_u32_be(w)
+    b.push_u32_be(h)
+    b.into_vec()
+}
+
+fn test_gif_bytes(w: u16, h: u16) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes([71u8, 73u8, 70u8, 56u8, 57u8, 97u8])
+    b.push_u16_le(w)
+    b.push_u16_le(h)
+    b.into_vec()
+}
+
+fn test_jpeg_bytes(marker: u8, w: u16, h: u16) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes([255u8, 216u8])
+    b.push_bytes([255u8, 224u8])
+    b.push_u16_be(16u16)
+    for _ in 0..14u64 { b.push_byte(0u8) }
+    b.push_bytes([255u8, marker])
+    b.push_u16_be(17u16)
+    b.push_byte(8u8)
+    b.push_u16_be(h)
+    b.push_u16_be(w)
+    b.push_byte(3u8)
+    b.push_bytes([1u8, 0x22u8, 0u8, 1u8, 0x11u8, 1u8, 2u8, 0x11u8, 1u8])
+    b.into_vec()
+}
+
+fn test_webp_vp8_bytes(w: u16, h: u16) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes([82u8, 73u8, 70u8, 70u8])
+    b.push_u32_le(22u32)
+    b.push_bytes([87u8, 69u8, 66u8, 80u8])
+    b.push_bytes([86u8, 80u8, 56u8, 32u8])
+    b.push_u32_le(10u32)
+    b.push_bytes([0u8, 0u8, 0u8, 0x9Du8, 0x01u8, 0x2Au8])
+    b.push_u16_le(w)
+    b.push_u16_le(h)
+    b.into_vec()
+}
+
+fn test_webp_vp8l_bytes(w: u16, h: u16) -> Vec<u8> {
+    let wm1: u32 = (w.to_u64() - 1u64).to_u32()
+    let hm1: u32 = (h.to_u64() - 1u64).to_u32()
+    let packed: u32 = wm1 | (hm1 << 14u32)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes([82u8, 73u8, 70u8, 70u8])
+    b.push_u32_le(17u32)
+    b.push_bytes([87u8, 69u8, 66u8, 80u8])
+    b.push_bytes([86u8, 80u8, 56u8, 76u8])
+    b.push_u32_le(5u32)
+    b.push_byte(0x2Fu8)
+    b.push_u32_le(packed)
+    b.into_vec()
+}
+
+fn test_webp_vp8x_bytes(w: u32, h: u32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes([82u8, 73u8, 70u8, 70u8])
+    b.push_u32_le(22u32)
+    b.push_bytes([87u8, 69u8, 66u8, 80u8])
+    b.push_bytes([86u8, 80u8, 56u8, 88u8])
+    b.push_u32_le(10u32)
+    b.push_bytes([0u8, 0u8, 0u8, 0u8])
+    b.push_u24_le(w - 1u32)
+    b.push_u24_le(h - 1u32)
+    b.into_vec()
+}
+
+test "CBZ natural_cmp sorts numeric chunks case-insensitively" {
+    assert natural_cmp("page_2.jpg", "page_10.jpg") < 0i32
+    assert natural_cmp("page_10.jpg", "page_2.jpg") > 0i32
+    assert natural_cmp("ch01_009.png", "ch01_010.png") < 0i32
+    assert natural_cmp("ch01_010.png", "ch01_009.png") > 0i32
+    assert natural_cmp("PAGE_2.JPG", "page_10.jpg") < 0i32
+    assert natural_cmp("page_2.jpg", "page_2.jpg") == 0i32
+    assert natural_cmp("page_02.jpg", "page_2.jpg") == 0i32
+    assert natural_cmp("page_1.png", "page_1b.png") < 0i32
+    assert natural_cmp("", "a") < 0i32
+    assert natural_cmp("a", "") > 0i32
+    assert is_cbz_filename("Manga.cbz") && is_cbz_filename("dir/Vol 1.CBZ")
+    assert !is_cbz_filename("book.epub") && !is_cbz_filename("cbz")
+}
+
+test "CBZ ComicInfo.xml parser extracts metadata and tolerates malformed XML" {
+    let xml: str = "<ComicInfo><Title>One &amp; Piece</Title><Series>One Piece</Series><Writer>Eiichiro Oda</Writer><Number>12.5</Number><Volume>3</Volume><Summary>Line one &lt;b&gt;bold&lt;/b&gt; &#x21;</Summary><LanguageISO>ja</LanguageISO><PageCount>24</PageCount></ComicInfo>"
+    let info: ComicInfo = parse_comic_info(xml)
+    assert info.title == "One & Piece"
+    assert info.series == "One Piece"
+    assert info.author == "Eiichiro Oda"
+    assert info.summary == "Line one <b>bold</b> !"
+    assert info.language == "ja"
+    assert (info.chapter_number ?? -1.0) == 12.5
+    assert (info.volume_number ?? -1.0) == 3.0
+    assert (info.page_count ?? 0u64) == 24u64
+
+    let penciller_xml: str = "<ComicInfo><Title>X</Title><Penciller>Art By</Penciller><Number>not-a-number</Number><Volume></Volume></ComicInfo>"
+    let p: ComicInfo = parse_comic_info(penciller_xml)
+    assert p.author == "Art By"
+    assert p.title == "X"
+    assert p.chapter_number is Option.None
+    assert p.volume_number is Option.None
+    assert p.page_count is Option.None
+
+    let missing: ComicInfo = parse_comic_info("not xml at all")
+    assert missing.title == "" && missing.series == "" && missing.author == ""
+    assert missing.summary == "" && missing.language == ""
+    assert missing.chapter_number is Option.None && missing.volume_number is Option.None
+
+    let broken: ComicInfo = parse_comic_info("<ComicInfo><Title>unclosed <Writer>Only</Writer>")
+    assert broken.title == ""
+    assert broken.author == "Only"
+
+    let self_closed: ComicInfo = parse_comic_info("<ComicInfo><Title/><Writer>W</Writer></ComicInfo>")
+    assert self_closed.title == ""
+    assert self_closed.author == "W"
+}
+
+test "CBZ dimension sniffing reads PNG GIF JPEG and WebP headers without decoding" {
+    let png: (u64, u64) = sniff_image_dimensions(test_png_bytes(123u32, 456u32).view_of())
+    assert png.0 == 123u64 && png.1 == 456u64
+    let gif: (u64, u64) = sniff_image_dimensions(test_gif_bytes(320u16, 200u16).view_of())
+    assert gif.0 == 320u64 && gif.1 == 200u64
+    let jpeg0: (u64, u64) = sniff_image_dimensions(test_jpeg_bytes(0xC0u8, 800u16, 600u16).view_of())
+    assert jpeg0.0 == 800u64 && jpeg0.1 == 600u64
+    let jpeg2: (u64, u64) = sniff_image_dimensions(test_jpeg_bytes(0xC2u8, 1024u16, 768u16).view_of())
+    assert jpeg2.0 == 1024u64 && jpeg2.1 == 768u64
+    let vp8: (u64, u64) = sniff_image_dimensions(test_webp_vp8_bytes(640u16, 480u16).view_of())
+    assert vp8.0 == 640u64 && vp8.1 == 480u64
+    let vp8l: (u64, u64) = sniff_image_dimensions(test_webp_vp8l_bytes(512u16, 300u16).view_of())
+    assert vp8l.0 == 512u64 && vp8l.1 == 300u64
+    let vp8x: (u64, u64) = sniff_image_dimensions(test_webp_vp8x_bytes(1920u32, 1080u32).view_of())
+    assert vp8x.0 == 1920u64 && vp8x.1 == 1080u64
+
+    let unknown: (u64, u64) = sniff_image_dimensions("not an image")
+    assert unknown.0 == 0u64 && unknown.1 == 0u64
+    let truncated: (u64, u64) = sniff_image_dimensions([137u8, 80u8, 78u8, 71u8])
+    assert truncated.0 == 0u64 && truncated.1 == 0u64
+}
+
+test "CBZ zip safety sorts pages filters ignored entries and rejects unsafe archives" {
+    let arc = zip.Archive.new()
+    arc.put("ComicInfo.xml", std.bytes.of_str("<ComicInfo><Title>Test Manga</Title><Writer>Author</Writer></ComicInfo>"), .Deflated)?
+    arc.put("page_10.png", test_png_bytes(100u32, 200u32).view_of(), .Deflated)?
+    arc.put("page_2.png", test_png_bytes(20u32, 30u32).view_of(), .Stored)?
+    arc.put("page_1.png", test_png_bytes(10u32, 15u32).view_of(), .Deflated)?
+    arc.put("__MACOSX/._page_1.png", test_png_bytes(1u32, 1u32).view_of(), .Stored)?
+    arc.put(".hidden/page_3.png", test_png_bytes(1u32, 1u32).view_of(), .Stored)?
+    arc.put("notes.txt", std.bytes.of_str("ignore me"), .Stored)?
+    let bytes: Vec<u8> = zip.Archive.to_bytes(arc)
+    let manifest: CbzManifest = match inspect_cbz(bytes.view_of()) {
+        .Ok(m) => m,
+        .Err(e) => { assert false; return }
+    }
+    assert manifest.page_count == 3u64
+    assert manifest.title == "Test Manga"
+    assert manifest.author == "Author"
+    assert manifest.pages[0].name == "page_1.png" && manifest.pages[0].index == 0u64
+    assert manifest.pages[1].name == "page_2.png" && manifest.pages[1].index == 1u64
+    assert manifest.pages[2].name == "page_10.png" && manifest.pages[2].index == 2u64
+    assert manifest.pages[0].content_type == "image/png" && manifest.pages[0].byte_size == 24u64
+    assert manifest.pages[0].width == 10u64 && manifest.pages[0].height == 15u64
+    assert manifest.pages[2].width == 100u64 && manifest.pages[2].height == 200u64
+    match extract_cbz_page(bytes.view_of(), 0u64) {
+        .Ok((ct, page)) => {
+            assert ct == "image/png"
+            assert page.len() == 24u64
+            assert page[0] == 137u8 && page[1] == 80u8
+        }
+        .Err(_) => assert false,
+    }
+    match extract_cbz_page(bytes.view_of(), 9u64) {
+        .Ok(_) => assert false,
+        .Err(_) => (),
+    }
+
+    let traversal = zip.Archive.new()
+    traversal.put("../escape.png", test_png_bytes(1u32, 1u32).view_of(), .Stored)?
+    let tbytes: Vec<u8> = zip.Archive.to_bytes(traversal)
+    match inspect_cbz(tbytes.view_of()) {
+        .Ok(_) => assert false,
+        .Err(_) => (),
+    }
+
+    let absolute = zip.Archive.new()
+    absolute.put("/abs.png", test_png_bytes(1u32, 1u32).view_of(), .Stored)?
+    let abytes: Vec<u8> = zip.Archive.to_bytes(absolute)
+    match inspect_cbz(abytes.view_of()) {
+        .Ok(_) => assert false,
+        .Err(_) => (),
+    }
+
+    let no_images = zip.Archive.new()
+    no_images.put("ComicInfo.xml", std.bytes.of_str("<ComicInfo><Title>Empty</Title></ComicInfo>"), .Stored)?
+    let nbytes: Vec<u8> = zip.Archive.to_bytes(no_images)
+    match inspect_cbz(nbytes.view_of()) {
+        .Ok(_) => assert false,
+        .Err(_) => (),
+    }
+}

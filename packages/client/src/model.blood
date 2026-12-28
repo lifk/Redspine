@@ -53,6 +53,7 @@ pub enum Await {
     CreateChapter
     DeleteChapter
     ChapterProgress
+    ReaderManifest
     ReadStatus
     DeleteWork
     Overview
@@ -328,6 +329,15 @@ pub struct ChapterItem {
     pub scroll_y: f64 = 0.0
     pub status: str = "unread"
     pub asset_id: str = ""
+}
+
+pub struct CbzPageItem {
+    pub index: u64 = 0u64
+    pub name: str = ""
+    pub content_type: str = ""
+    pub byte_size: u64 = 0u64
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
 }
 
 pub struct ReadingRange {
@@ -736,6 +746,19 @@ pub struct Model {
     pub work_chapters_loaded: bool = false
     pub work_chapters_error: str = ""
     pub work_next_chapter_id: str = ""
+    pub reader_open: bool = false
+    pub reader_work_id: str = ""
+    pub reader_chapter_id: str = ""
+    pub reader_asset_id: str = ""
+    pub reader_chapter_label: str = ""
+    pub reader_pages: Vec<CbzPageItem> = []
+    pub reader_page_count: u64 = 0u64
+    pub reader_current_page: u64 = 0u64
+    pub reader_loading: bool = false
+    pub reader_error: str = ""
+    pub reader_chrome_open: bool = true
+    pub reader_window_start: u64 = 0u64
+    pub reader_status_synced: bool = false
     pub work_media_kind_draft: str = ""
     pub new_chapter_number: str = ""
     pub new_chapter_label: str = ""
@@ -1104,6 +1127,32 @@ pub fn chapter_progress_body(page_index: u64, page_total: u64, scroll_y: f64, st
     o.push("scroll_y", std.json.Value.from_f64(scroll_y))
     o.push("status", json_str(status.trim()))
     o.finish().encode()
+}
+
+/// Relative URL for one CBZ page served by the Phase 2A asset page endpoint.
+pub fn cbz_page_url(asset_id: str, index: u64) -> str {
+    let out = "/api/v1/assets/"
+    out.push(asset_id)
+    out.push("/pages/")
+    out.push_u64(index)
+    out
+}
+
+/// Exact display height reserved for a CBZ page before its image loads. Keeps the
+/// infinite scroll strip stable; missing dimensions fall back to A4 portrait and
+/// extreme strips are clamped to a sensible aspect band.
+pub fn cbz_page_display_height(page_w: u64, page_h: u64, viewport_w: f32) -> f32 {
+    if !std.f32.is_finite(viewport_w) || viewport_w <= 0.0 { return 0.0 }
+    let ratio: f32 = if page_w == 0u64 || page_h == 0u64 {
+        1.414
+    } else {
+        page_h.to_f32() / page_w.to_f32()
+    }
+    if !std.f32.is_finite(ratio) || ratio <= 0.0 { return viewport_w * 1.414 }
+    let lo: f32 = 0.2
+    let hi: f32 = 8.0
+    let clamped: f32 = if ratio < lo { lo } else if ratio > hi { hi } else { ratio }
+    viewport_w * clamped
 }
 
 pub fn import_patch_body(title: str, authors_raw: str, language: str, publisher: str) -> str {
@@ -2526,6 +2575,36 @@ pub fn parse_chapters(body: str) -> (str, Vec<ChapterItem>) {
         }
     }
     (next_id, out)
+}
+
+pub fn parse_cbz_manifest(body: str) -> (u64, Vec<CbzPageItem>) {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return (0u64, []) }
+    let pages: Vec<CbzPageItem> = []
+    if v is .Object {
+        if v.get_view("pages") is .Some(list) {
+            if list is .List {
+                let n = list.len()
+                for i in 0..n {
+                    let raw = list.at(i) ?? std.json.Value.Null
+                    if !(raw is .Object) { continue }
+                    pages.push(CbzPageItem {
+                        index: field_u64(raw, "index"),
+                        name: field_str(raw, "name"),
+                        content_type: field_str(raw, "content_type"),
+                        byte_size: field_u64(raw, "byte_size"),
+                        width: field_u64(raw, "width"),
+                        height: field_u64(raw, "height"),
+                    })
+                }
+            }
+        }
+    }
+    let count: u64 = match field_opt_u64(v, "page_count") {
+        .Some(n) => n,
+        .None => pages.len(),
+    }
+    if count == 0u64 && pages.len() > 0u64 { return (pages.len(), move pages) }
+    (count, move pages)
 }
 
 pub fn next_unread_chapter_id_for(chapters: Vec<ChapterItem>) -> str {
@@ -4913,6 +4992,194 @@ pub fn Model.toggle_chapter_status(mut m: Model, chapter_id: str, next_status: s
     }
 }
 
+priv fn cbz_manifest_path(asset_id: str) -> str {
+    let out = "/api/v1/assets/"
+    out.push(asset_id)
+    out.push("/pages")
+    out
+}
+
+priv fn Model.set_local_chapter_status(mut m: Model, chapter_id: str, status: str) {
+    let n = m.work_chapters.len()
+    let next: Vec<ChapterItem> = Vec.with_capacity<ChapterItem>(n)
+    for i in 0..n {
+        let ch = m.work_chapters[i].clone()
+        if ch.id == chapter_id {
+            next.push(ChapterItem {
+                id: ch.id.clone(),
+                work_id: ch.work_id.clone(),
+                chapter_number: ch.chapter_number,
+                chapter_label: ch.chapter_label.clone(),
+                title: ch.title.clone(),
+                page_count: ch.page_count,
+                page_index: ch.page_index,
+                page_total: ch.page_total,
+                scroll_y: ch.scroll_y,
+                status: status.clone(),
+                asset_id: ch.asset_id.clone(),
+            })
+        } else {
+            next.push(ch)
+        }
+    }
+    m.work_chapters = move next
+}
+
+priv fn Model.sync_reader_reading(mut m: Model) {
+    if !m.reader_open || m.reader_status_synced || m.chapter_busy { return }
+    let cid = m.reader_chapter_id.clone()
+    let wid = if m.reader_work_id.len() > 0u64 { m.reader_work_id.clone() } else { m.work_detail_id.clone() }
+    if cid.len() == 0u64 || wid.len() == 0u64 { return }
+    let body = chapter_progress_body(m.reader_current_page, m.reader_page_count, 0.0, "reading")
+    let path = work_chapter_progress_path(wid, cid.clone())
+    let rid = m.outbox.enqueue("PUT", path, body, m.csrf, .ChapterProgress)
+    if rid == 0u64 { return }
+    m.chapter_busy = true
+    m.chapter_error = ""
+    m.chapter_pending_id = cid
+    m.chapter_pending_status = "reading".clone()
+    m.reader_status_synced = true
+}
+
+pub fn Model.open_chapter_reader(mut m: Model, chapter_id: str) {
+    let cid = chapter_id.trim().clone()
+    if cid.len() == 0u64 { return }
+    m.reader_open = true
+    m.reader_work_id = m.work_detail_id.clone()
+    m.reader_chapter_id = cid.clone()
+    m.reader_asset_id = ""
+    m.reader_chapter_label = ""
+    m.reader_pages.clear()
+    m.reader_page_count = 0u64
+    m.reader_current_page = 0u64
+    m.reader_loading = false
+    m.reader_error = ""
+    m.reader_chrome_open = true
+    m.reader_window_start = 0u64
+    m.reader_status_synced = false
+    let found = false
+    let n = m.work_chapters.len()
+    for i in 0..n {
+        if m.work_chapters[i].id == cid {
+            found = true
+            let ch = m.work_chapters[i].clone()
+            if m.reader_work_id.len() == 0u64 { m.reader_work_id = ch.work_id.clone() }
+            m.reader_asset_id = ch.asset_id.clone()
+            let lbl = if ch.chapter_label.len() > 0u64 {
+                ch.chapter_label.clone()
+            } else if ch.title.len() > 0u64 {
+                ch.title.clone()
+            } else {
+                "Chapter".clone()
+            }
+            m.reader_chapter_label = lbl
+            if ch.status != "reading" {
+                m.set_local_chapter_status(cid.clone(), "reading")
+                m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
+            }
+        }
+    }
+    if m.reader_asset_id.len() > 0u64 {
+        m.reader_loading = true
+        let path = cbz_manifest_path(m.reader_asset_id.clone())
+        let rid = m.outbox.enqueue("GET", path, "", "", .ReaderManifest)
+        if rid == 0u64 {
+            m.reader_loading = false
+            m.reader_error = "A request is already in progress"
+        }
+    } else {
+        m.reader_error = "No CBZ file is attached to this chapter"
+    }
+    if found { m.sync_reader_reading() }
+}
+
+pub fn Model.close_chapter_reader(mut m: Model) {
+    m.reader_open = false
+    m.reader_work_id = ""
+    m.reader_chapter_id = ""
+    m.reader_asset_id = ""
+    m.reader_chapter_label = ""
+    m.reader_pages.clear()
+    m.reader_page_count = 0u64
+    m.reader_current_page = 0u64
+    m.reader_loading = false
+    m.reader_error = ""
+    m.reader_chrome_open = true
+    m.reader_window_start = 0u64
+    m.reader_status_synced = false
+    if m.work_detail_id.len() > 0u64 { m.refresh_work_chapters() }
+}
+
+pub fn Model.reader_next_chapter(mut m: Model) {
+    let cid = m.reader_chapter_id.clone()
+    if cid.len() == 0u64 { return }
+    let n = m.work_chapters.len()
+    for i in 0..n {
+        if m.work_chapters[i].id == cid {
+            if i + 1u64 < n {
+                let next_id = m.work_chapters[i + 1u64].id.clone()
+                m.open_chapter_reader(next_id)
+            }
+            return
+        }
+    }
+}
+
+pub fn Model.reader_prev_chapter(mut m: Model) {
+    let cid = m.reader_chapter_id.clone()
+    if cid.len() == 0u64 { return }
+    let n = m.work_chapters.len()
+    for i in 0..n {
+        if m.work_chapters[i].id == cid {
+            if i > 0u64 {
+                let prev_id = m.work_chapters[i - 1u64].id.clone()
+                m.open_chapter_reader(prev_id)
+            }
+            return
+        }
+    }
+}
+
+pub fn Model.reader_mark_finished_and_next(mut m: Model) {
+    if !m.reader_open { return }
+    let cid = m.reader_chapter_id.clone()
+    let wid = if m.reader_work_id.len() > 0u64 { m.reader_work_id.clone() } else { m.work_detail_id.clone() }
+    if cid.len() == 0u64 || wid.len() == 0u64 {
+        m.close_chapter_reader()
+        return
+    }
+    let idx: Option<u64> = .None
+    let n = m.work_chapters.len()
+    for i in 0..n {
+        if m.work_chapters[i].id == cid { idx = .Some(i) }
+    }
+    if !m.chapter_busy {
+        let page_total = if m.reader_page_count > 0u64 { m.reader_page_count } else { 0u64 }
+        let body = chapter_progress_body(m.reader_current_page, page_total, 0.0, "finished")
+        let path = work_chapter_progress_path(wid, cid.clone())
+        let rid = m.outbox.enqueue("PUT", path, body, m.csrf, .ChapterProgress)
+        if rid != 0u64 {
+            m.chapter_busy = true
+            m.chapter_error = ""
+            m.chapter_pending_id = cid.clone()
+            m.chapter_pending_status = "finished".clone()
+        }
+    }
+    m.set_local_chapter_status(cid, "finished")
+    m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
+    match idx {
+        .Some(i) => {
+            if i + 1u64 < n {
+                let next_id = m.work_chapters[i + 1u64].id.clone()
+                m.open_chapter_reader(next_id)
+            } else {
+                m.close_chapter_reader()
+            }
+        }
+        .None => m.close_chapter_reader()
+    }
+}
+
 pub fn Model.set_physical_read_status(mut m: Model, status: str) {
     if m.physical_read_busy || m.work_detail_id.len() == 0 { return }
     let st: str = status.trim().clone()
@@ -5098,6 +5365,19 @@ pub fn Model.app_reader_reset(mut m: Model) {
 
 pub fn Model.clear_session(mut m: Model, message: str) {
     m.screen = .Login
+    m.reader_open = false
+    m.reader_work_id = ""
+    m.reader_chapter_id = ""
+    m.reader_asset_id = ""
+    m.reader_chapter_label = ""
+    m.reader_pages.clear()
+    m.reader_page_count = 0u64
+    m.reader_current_page = 0u64
+    m.reader_loading = false
+    m.reader_error = ""
+    m.reader_chrome_open = true
+    m.reader_window_start = 0u64
+    m.reader_status_synced = false
     m.manage_mode = true
     m.media_kind_filter = ""
     m.group_by_series = false
@@ -5314,6 +5594,10 @@ pub fn Model.clear_session(mut m: Model, message: str) {
 /// Handles Android Back within the shared shell. Returns false on root screens so the
 /// host can let the system handle Back/exit.
 pub fn Model.handle_back(mut m: Model) -> bool {
+    if m.reader_open {
+        m.close_chapter_reader()
+        return true
+    }
     if m.palette_open {
         m.close_palette()
         return true
@@ -5411,6 +5695,7 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .CreateChapter => m.on_create_chapter(status, body)
         .DeleteChapter => m.on_delete_chapter(status, body)
         .ChapterProgress => m.on_chapter_progress(status, body)
+        .ReaderManifest => m.on_reader_manifest(status, body)
         .ReadStatus => m.on_work_read_status(status, body)
         .DeleteWork => m.on_delete_work(status, body)
         .Overview => m.on_overview(status, body)
@@ -6154,6 +6439,7 @@ priv fn Model.on_chapter_progress(mut m: Model, status: u32, body: str) {
         m.chapter_error = ""
         m.work_chapters_loaded = false
         if !m.work_chapters_loading { m.request_work_chapters() }
+        m.sync_reader_reading()
         return
     }
     if status == 401u32 {
@@ -6163,6 +6449,29 @@ priv fn Model.on_chapter_progress(mut m: Model, status: u32, body: str) {
     m.chapter_pending_id = ""
     m.chapter_pending_status = ""
     m.chapter_error = problem_message(status, body, "Could not update chapter progress")
+}
+
+priv fn Model.on_reader_manifest(mut m: Model, status: u32, body: str) {
+    m.reader_loading = false
+    if status == 200u32 {
+        let (count, pages) = parse_cbz_manifest(body)
+        let np = pages.len()
+        m.reader_pages = move pages
+        m.reader_page_count = if count > 0u64 { count } else { np }
+        m.reader_error = ""
+        if m.reader_page_count > 0u64 && m.reader_current_page >= m.reader_page_count {
+            m.reader_current_page = m.reader_page_count - 1u64
+        }
+        m.sync_reader_reading()
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.reader_pages.clear()
+    m.reader_page_count = 0u64
+    m.reader_error = problem_message(status, body, "Could not load chapter pages")
 }
 
 priv fn Model.on_work_read_status(mut m: Model, status: u32, body: str) {

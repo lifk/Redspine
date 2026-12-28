@@ -83,6 +83,8 @@ priv const ROUTE_WORK_CHAPTERS_GET: u32 = 80u32
 priv const ROUTE_WORK_CHAPTERS_POST: u32 = 81u32
 priv const ROUTE_WORK_CHAPTER_DELETE: u32 = 82u32
 priv const ROUTE_WORK_CHAPTER_PROGRESS_PUT: u32 = 83u32
+priv const ROUTE_ASSET_PAGES: u32 = 84u32
+priv const ROUTE_ASSET_PAGE: u32 = 85u32
 
 priv const API_CSP: str = "default-src 'none'; frame-ancestors 'none'"
 priv const ADMIN_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
@@ -330,6 +332,8 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         b.add_with_plan(http.Method.Post, "/api/v1/imports/{id}/approve", ROUTE_IMPORT_APPROVE, work_buf)?
         b.add_with_plan(http.Method.Post, "/api/v1/imports/{id}/reject", ROUTE_IMPORT_REJECT, work_buf)?
         b.add_with_plan(http.Method.Get, "/api/v1/assets/{id}/file", ROUTE_ASSET_FILE, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/assets/{id}/pages", ROUTE_ASSET_PAGES, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/assets/{id}/pages/{index}", ROUTE_ASSET_PAGE, discard)?
         b.add_with_plan(http.Method.Get, "/api/v1/works/{id}/reading", ROUTE_WORK_READING, discard)?
         b.add_with_plan(http.Method.Patch, "/api/v1/works/{id}/read-status", ROUTE_WORK_READ_STATUS, work_buf)?
         b.add_with_plan(http.Method.Get, "/api/v1/works/{id}/chapters", ROUTE_WORK_CHAPTERS_GET, discard)?
@@ -498,6 +502,12 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         if rid == ROUTE_ASSET_FILE {
             return http.Outcome.Reply(handle_asset_file(req))
         }
+        if rid == ROUTE_ASSET_PAGES {
+            return http.Outcome.Reply(handle_asset_pages(req))
+        }
+        if rid == ROUTE_ASSET_PAGE {
+            return http.Outcome.Reply(handle_asset_page(req))
+        }
         if rid == ROUTE_WORK_READING {
             return http.Outcome.Reply(handle_work_reading(req))
         }
@@ -628,6 +638,7 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
         let admin_route: bool = meta.route_id == ROUTE_ADMIN_INDEX || meta.route_id == ROUTE_ADMIN_INDEX_SLASH || meta.route_id == ROUTE_ADMIN_FILE || meta.route_id == ROUTE_VIEW_INDEX || meta.route_id == ROUTE_VIEW_INDEX_SLASH || meta.route_id == ROUTE_VIEW_FILE
         let image_route: bool = meta.route_id == ROUTE_IMAGE_COVER
+        let page_route: bool = meta.route_id == ROUTE_ASSET_PAGE
         head = add_header(move head, "X-Content-Type-Options", "nosniff")
         head = add_header(move head, "Referrer-Policy", "no-referrer")
         head = add_header(move head, "X-Frame-Options", "DENY")
@@ -635,7 +646,7 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
             head = add_header(move head, "Cache-Control", "no-cache")
             head = add_header(move head, "Content-Security-Policy", ADMIN_CSP)
         } else {
-            if !image_route {
+            if !image_route && !page_route {
                 head = add_header(move head, "Cache-Control", "no-store")
             }
             head = add_header(move head, "Content-Security-Policy", API_CSP)
@@ -1544,3 +1555,122 @@ fn handle_work_chapter_progress_put(req: http.Request) -> http.Response needs { 
         updated_at: now,
     })
 }
+
+@derive(sql.Row)
+struct AssetPagesRow {
+    id: str,
+    sha256: str,
+    byte_size: i64,
+    format: str,
+    media_type: str,
+}
+
+fn load_cbz_asset(asset_id: str) -> Result<AssetPagesRow, http.Response> needs { sql.Db } {
+    let row: Option<AssetPagesRow> = try {
+        sql.query_opt<AssetPagesRow>(
+            "SELECT id AS id, sha256 AS sha256, byte_size AS byte_size, format AS format, media_type AS media_type FROM assets WHERE id = ? AND state = 'ready' AND deleted_at IS NULL LIMIT 1",
+            [sql.text(asset_id)],
+        )?
+    } catch {
+        _ => return Result.Err(error_500()),
+    }
+    let asset: AssetPagesRow = match row {
+        .Some(r) => r,
+        .None => return Result.Err(error_404_detail("asset not found")),
+    }
+    if asset.format != "cbz" && asset.media_type != "application/vnd.comicbook+zip" {
+        return Result.Err(problem_response(415u16, "Unsupported Media Type", "not_cbz_asset", "asset is not a CBZ comic archive"))
+    }
+    Result.Ok(asset)
+}
+
+/// GET /api/v1/assets/{id}/pages — CBZ page manifest with natural page order and dimensions.
+pub fn handle_asset_pages(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let asset_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("asset not found"),
+    }
+    let asset: AssetPagesRow = match load_cbz_asset(asset_id.clone()) {
+        .Ok(a) => a,
+        .Err(r) => return r,
+    }
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(blob_path(asset.sha256.clone()))?
+    } catch {
+        _ => return error_500(),
+    }
+    match inspect_cbz(data.view_of()) {
+        .Ok(manifest) => http.Response.json(200u16, manifest),
+        .Err(e) => problem_response(400u16, "Bad Request", "invalid_cbz", "asset could not be read as a CBZ archive: ${e}"),
+    }
+}
+
+/// GET /api/v1/assets/{id}/pages/{index} — raw CBZ page image bytes with strong ETag.
+pub fn handle_asset_page(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let asset_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("asset not found"),
+    }
+    let index_raw: str = match req.param(1) {
+        .Some(v) => v,
+        .None => return error_404_detail("page not found"),
+    }
+    let index_opt: Option<u64> = try {
+        Option.Some(std.num.parse_u64(index_raw.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let index: u64 = match index_opt {
+        .Some(v) => v,
+        .None => return error_404_detail("page not found"),
+    }
+    let asset: AssetPagesRow = match load_cbz_asset(asset_id.clone()) {
+        .Ok(a) => a,
+        .Err(r) => return r,
+    }
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(blob_path(asset.sha256.clone()))?
+    } catch {
+        _ => return error_500(),
+    }
+    let count: u64 = match cbz_page_count(data.view_of()) {
+        .Ok(n) => n,
+        .Err(e) => return problem_response(400u16, "Bad Request", "invalid_cbz", "asset could not be read as a CBZ archive: ${e}"),
+    }
+    if index >= count {
+        return error_404_detail("page not found")
+    }
+    let (content_type, bytes): (str, Vec<u8>) = match extract_cbz_page(data.view_of(), index) {
+        .Ok(v) => v,
+        .Err(e) => return problem_response(400u16, "Bad Request", "invalid_cbz", "asset page could not be read: ${e}"),
+    }
+    let digest: str = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    let etag: str = "\"sha256:${digest}\""
+    let cache_control: str = "private, max-age=86400, immutable"
+    let cached: bool = match req.header("If-None-Match") {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            t == etag || t == "*"
+        }
+        .None => false,
+    }
+    if cached {
+        let r: http.Response = http.Response.empty(304u16)
+        return r.with_header("ETag", etag).with_header("Cache-Control", cache_control)
+    }
+    let r: http.Response = http.Response.bytes(200u16, bytes).with_content_type(content_type)
+    r.with_header("ETag", etag)
+        .with_header("Cache-Control", cache_control)
+        .with_header("Content-Disposition", "inline; filename=\"page-${index}\"")
+}
+

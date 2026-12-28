@@ -1,0 +1,861 @@
+/// Safe CBZ (ZIP comic archive) inspection, ComicInfo.xml metadata parsing, natural page
+/// ordering, lightweight image dimension sniffing and single-page extraction.
+namespace redspine_server
+
+pub const CBZ_MAX_ARCHIVE_BYTES: u64 = 67_108_864u64
+pub const CBZ_MAX_ENTRIES: u64 = 4_096u64
+pub const CBZ_MAX_PAGE_BYTES: u64 = 16_777_216u64
+pub const CBZ_MAX_TOTAL_BYTES: u64 = 134_217_728u64
+pub const CBZ_MAX_COMIC_INFO_BYTES: u64 = 2_097_152u64
+
+@derive(std.Json)
+pub struct CbzPageInfo {
+    pub index: u64,
+    pub name: str,
+    pub content_type: str,
+    pub byte_size: u64,
+    pub width: u64,
+    pub height: u64,
+}
+
+@derive(std.Json)
+pub struct CbzManifest {
+    pub page_count: u64,
+    pub title: str,
+    pub series: str,
+    pub author: str,
+    pub summary: str,
+    pub language: str,
+    pub volume_number: Option<f64>,
+    pub chapter_number: Option<f64>,
+    pub pages: Vec<CbzPageInfo>,
+}
+
+@derive(std.Json)
+pub struct ComicInfo {
+    pub title: str,
+    pub series: str,
+    pub author: str,
+    pub summary: str,
+    pub language: str,
+    pub volume_number: Option<f64>,
+    pub chapter_number: Option<f64>,
+    pub page_count: Option<u64>,
+}
+
+struct CbzEntry {
+    path: str,
+    zip_index: u64,
+    content_type: str,
+    byte_size: u64,
+}
+
+fn cbz_ascii_lower(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+fn cbz_is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+/// Natural, case-insensitive path comparison: numeric chunks compare by value so page_2 < page_10.
+pub fn natural_cmp(a: str, b: str) -> i32 {
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    let la: u64 = a.len
+    let lb: u64 = b.len
+    while ia < la && ib < lb {
+        let ca: u8 = a.byte(ia)
+        let cb: u8 = b.byte(ib)
+        let da: bool = cbz_is_digit(ca)
+        let db: bool = cbz_is_digit(cb)
+        if da && db {
+            let za: u64 = ia
+            while za < la && a.byte(za) == 48u8 { za += 1u64 }
+            let zb: u64 = ib
+            while zb < lb && b.byte(zb) == 48u8 { zb += 1u64 }
+            let ea: u64 = za
+            while ea < la && cbz_is_digit(a.byte(ea)) { ea += 1u64 }
+            let eb: u64 = zb
+            while eb < lb && cbz_is_digit(b.byte(eb)) { eb += 1u64 }
+            let len_a: u64 = ea - za
+            let len_b: u64 = eb - zb
+            if len_a != len_b {
+                return if len_a < len_b { -1i32 } else { 1i32 }
+            }
+            let k: u64 = 0u64
+            while k < len_a {
+                let xa: u8 = a.byte(za + k)
+                let xb: u8 = b.byte(zb + k)
+                if xa != xb {
+                    return if xa < xb { -1i32 } else { 1i32 }
+                }
+                k += 1u64
+            }
+            while ia < la && cbz_is_digit(a.byte(ia)) { ia += 1u64 }
+            while ib < lb && cbz_is_digit(b.byte(ib)) { ib += 1u64 }
+        } else {
+            let xa: u8 = cbz_ascii_lower(ca)
+            let xb: u8 = cbz_ascii_lower(cb)
+            if xa != xb {
+                return if xa < xb { -1i32 } else { 1i32 }
+            }
+            ia += 1u64
+            ib += 1u64
+        }
+    }
+    if ia < la { return 1i32 }
+    if ib < lb { return -1i32 }
+    0i32
+}
+
+fn cbz_entry_cmp(a: CbzEntry, b: CbzEntry) -> std.Ordering {
+    let c: i32 = natural_cmp(a.path.clone(), b.path.clone())
+    if c < 0i32 { return std.Ordering.Less }
+    if c > 0i32 { return std.Ordering.Greater }
+    std.text.cmp(a.path.clone(), b.path.clone())
+}
+
+fn cbz_basename_start(path: str) -> u64 {
+    let start: u64 = 0u64
+    for i in 0..path.len {
+        if path.byte(i) == 47u8 || path.byte(i) == 92u8 {
+            start = i + 1u64
+        }
+    }
+    start
+}
+
+fn cbz_region_eq_ci(s: str, at: u64, target: str) -> bool {
+    if at > s.len || target.len > s.len - at { return false }
+    for i in 0..target.len {
+        if cbz_ascii_lower(s.byte(at + i)) != cbz_ascii_lower(target.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_cbz_filename(name: str) -> bool {
+    let start: u64 = cbz_basename_start(name.clone())
+    let base_len: u64 = name.len - start
+    if base_len < 5u64 { return false }
+    let dot: u64 = name.len - 4u64
+    if name.byte(dot) != 46u8 { return false }
+    let mut_ext: str = name[dot + 1u64..name.len].clone()
+    mut_ext.eq_ignore_ascii_case("cbz")
+}
+
+/// Content type derived from an allowed CBZ image extension, or None for non-image entries.
+fn cbz_content_type_for_name(name: str) -> Option<str> {
+    let start: u64 = cbz_basename_start(name.clone())
+    if start >= name.len { return Option.None }
+    let dot: i64 = -1i64
+    for i in start..name.len {
+        if name.byte(i) == 46u8 { dot = i.to_i64() }
+    }
+    if dot < 0i64 { return Option.None }
+    let du: u64 = dot.to_u64()
+    if du == start || du + 1u64 >= name.len { return Option.None }
+    let ext_len: u64 = name.len - (du + 1u64)
+    let ext_at: u64 = du + 1u64
+    if ext_len == 3u64 && cbz_region_eq_ci(name.clone(), ext_at, "jpg".clone()) { return Option.Some("image/jpeg".clone()) }
+    if ext_len == 4u64 && cbz_region_eq_ci(name.clone(), ext_at, "jpeg".clone()) { return Option.Some("image/jpeg".clone()) }
+    if ext_len == 3u64 && cbz_region_eq_ci(name.clone(), ext_at, "png".clone()) { return Option.Some("image/png".clone()) }
+    if ext_len == 4u64 && cbz_region_eq_ci(name.clone(), ext_at, "webp".clone()) { return Option.Some("image/webp".clone()) }
+    if ext_len == 3u64 && cbz_region_eq_ci(name.clone(), ext_at, "gif".clone()) { return Option.Some("image/gif".clone()) }
+    Option.None
+}
+
+fn cbz_path_safe(path: str) -> bool {
+    if path.len == 0u64 { return false }
+    if path.starts_with("/") || path.starts_with("\\") { return false }
+    for i in 0..path.len {
+        let b = path.byte(i)
+        if b == 0u8 || b < 32u8 || b == 92u8 { return false }
+    }
+    let end: u64 = if path.ends_with("/") { path.len - 1u64 } else { path.len }
+    if end == 0u64 { return false }
+    let trimmed: str = path[0..end].clone()
+    for part in trimmed.split("/") {
+        if part.len() == 0u64 || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+fn cbz_path_ignored(path: str) -> bool {
+    let comps = path.split("/")
+    if comps.len() == 0u64 { return true }
+    if comps[0].eq_ignore_ascii_case("__MACOSX") { return true }
+    for i in 0..comps.len() {
+        let c: str = comps[i].clone()
+        if c.len() > 0u64 && c.byte(0) == 46u8 { return true }
+    }
+    false
+}
+
+fn cbz_is_comic_info(path: str) -> bool {
+    let start: u64 = cbz_basename_start(path.clone())
+    if start >= path.len { return false }
+    let base: str = path[start..path.len].clone()
+    base.eq_ignore_ascii_case("ComicInfo.xml")
+}
+
+fn cbz_entry_is_dir(entry: zip.Entry) -> bool {
+    if entry.path.ends_with("/") { return true }
+    let attrs: u32 = entry.external_attrs
+    if (attrs & 0x10u32) != 0u32 { return true }
+    ((attrs >> 16u32) & 0xF000u32) == 0x4000u32
+}
+
+fn cbz_entry_is_symlink_or_special(entry: zip.Entry) -> bool {
+    let attrs: u32 = entry.external_attrs
+    let unix_type: u32 = (attrs >> 16u32) & 0xF000u32
+    unix_type != 0u32 && unix_type != 0x8000u32 && unix_type != 0x4000u32
+}
+
+fn cbz_options() -> zip.Options {
+    zip.Options {
+        max_entries: CBZ_MAX_ENTRIES,
+        max_archive_bytes: CBZ_MAX_ARCHIVE_BYTES,
+        max_entry_bytes: CBZ_MAX_PAGE_BYTES,
+        max_inflated_bytes: CBZ_MAX_TOTAL_BYTES,
+        max_inflate_bytes: CBZ_MAX_PAGE_BYTES,
+    }
+}
+
+fn cbz_zip_error_text(err: zip.Error) -> str {
+    match err {
+        .TooManyEntries { limit, .. } => "CBZ archive has too many entries (limit ${limit})".clone(),
+        .ArchiveTooLarge { limit, .. } => "CBZ archive exceeds size limit (${limit} bytes)".clone(),
+        .EntryTooLarge { limit, .. } => "CBZ entry exceeds uncompressed size limit (${limit} bytes)".clone(),
+        .AggregateTooLarge { limit, .. } => "CBZ archive total uncompressed size exceeds limit (${limit} bytes)".clone(),
+        .InflatedTooLarge { limit } => "CBZ entry inflates beyond size limit (${limit} bytes)".clone(),
+        .Unsupported { .. } => "CBZ archive uses an unsupported feature (encrypted or unsupported compression)".clone(),
+        _ => "CBZ archive is not a valid ZIP file".clone(),
+    }
+}
+
+/// Open and validate a CBZ archive, returning its parsed archive, naturally sorted image pages
+/// and the optional zip index of ComicInfo.xml.
+fn cbz_open(data: [u8]) -> Result<(zip.Archive, Vec<CbzEntry>, Option<u64>), str> {
+    if data.len > CBZ_MAX_ARCHIVE_BYTES {
+        return Result.Err("CBZ archive exceeds size limit")
+    }
+    let opts: zip.Options = cbz_options()
+    let archive: zip.Archive = try {
+        zip.Archive.from_bytes_with(data, opts)?
+    } catch {
+        err => return Result.Err(cbz_zip_error_text(err)),
+    }
+    let entries = zip.Archive.entries(archive)
+    if entries.len() > CBZ_MAX_ENTRIES {
+        return Result.Err("CBZ archive has too many entries")
+    }
+    let pages: Vec<CbzEntry> = Vec.new<CbzEntry>()
+    let comic_idx: Option<u64> = Option.None
+    let comic_is_root: bool = false
+    let total_page_bytes: u64 = 0u64
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let path: str = e.path.clone()
+        if !cbz_path_safe(path.clone()) {
+            return Result.Err("CBZ archive contains an unsafe entry path")
+        }
+        if cbz_entry_is_symlink_or_special(e) {
+            return Result.Err("CBZ archive contains an unsupported entry kind")
+        }
+        if cbz_entry_is_dir(e) { continue }
+        if cbz_path_ignored(path.clone()) { continue }
+        if cbz_is_comic_info(path.clone()) {
+            let root: bool = !path.contains("/")
+            if comic_idx is .None || (root && !comic_is_root) {
+                comic_idx = Option.Some(i)
+                comic_is_root = root
+            }
+            continue
+        }
+        match cbz_content_type_for_name(path.clone()) {
+            .Some(ct) => {
+                let size: u64 = e.uncompressed_size
+                if size > CBZ_MAX_PAGE_BYTES {
+                    return Result.Err("CBZ page exceeds uncompressed size limit")
+                }
+                if size > CBZ_MAX_TOTAL_BYTES - total_page_bytes {
+                    return Result.Err("CBZ total uncompressed page bytes exceed limit")
+                }
+                total_page_bytes += size
+                pages.push(CbzEntry {
+                    path: path.clone(),
+                    zip_index: i,
+                    content_type: ct,
+                    byte_size: size,
+                })
+            }
+            .None => {},
+        }
+    }
+    if pages.len() == 0u64 {
+        return Result.Err("CBZ archive contains no supported image pages")
+    }
+    pages.sort_by(|a: CbzEntry, b: CbzEntry| -> std.Ordering { cbz_entry_cmp(a, b) })
+    Result.Ok((archive, pages, comic_idx))
+}
+
+/// True when the ZIP looks like a CBZ/image archive rather than an EPUB (no OPC container.xml).
+pub fn looks_like_cbz(data: [u8]) -> bool {
+    if data.len < 4u64 { return false }
+    if data[0] != 80u8 || data[1] != 75u8 { return false }
+    let opts: zip.Options = cbz_options()
+    let archive: zip.Archive = try {
+        zip.Archive.from_bytes_with(data, opts)?
+    } catch {
+        _ => return false,
+    }
+    if zip.Archive.find(archive, "META-INF/container.xml") is .Some(_) { return false }
+    match cbz_open(data) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn cbz_page_count(data: [u8]) -> Result<u64, str> {
+    match cbz_open(data) {
+        .Ok((_, pages, _)) => Result.Ok(pages.len()),
+        .Err(e) => Result.Err(e),
+    }
+}
+
+pub fn extract_cbz_page(data: [u8], index: u64) -> Result<(str, Vec<u8>), str> {
+    let (archive, pages, _comic) = match cbz_open(data) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    if index >= pages.len() {
+        return Result.Err("CBZ page index out of range")
+    }
+    let entry: CbzEntry = pages[index].clone()
+    let opts: zip.Options = cbz_options()
+    let bytes: Vec<u8> = try {
+        zip.Archive.bytes_at(archive, entry.zip_index, opts)?
+    } catch {
+        err => return Result.Err(cbz_zip_error_text(err)),
+    }
+    if bytes.len() > CBZ_MAX_PAGE_BYTES {
+        return Result.Err("CBZ page exceeds uncompressed size limit")
+    }
+    Result.Ok((entry.content_type.clone(), bytes))
+}
+
+pub fn inspect_cbz(data: [u8]) -> Result<CbzManifest, str> {
+    let (archive, pages, comic_idx) = match cbz_open(data) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let comic: ComicInfo = cbz_read_comic_info(archive, comic_idx)
+    let opts: zip.Options = cbz_options()
+    let out_pages: Vec<CbzPageInfo> = Vec.with_capacity<CbzPageInfo>(pages.len())
+    for i in 0..pages.len() {
+        let pe: CbzEntry = pages[i].clone()
+        let bytes: Vec<u8> = try {
+            zip.Archive.bytes_at(archive, pe.zip_index, opts)?
+        } catch {
+            err => return Result.Err(cbz_zip_error_text(err)),
+        }
+        let dims: (u64, u64) = sniff_image_dimensions(bytes.view_of())
+        out_pages.push(CbzPageInfo {
+            index: i,
+            name: pe.path.clone(),
+            content_type: pe.content_type.clone(),
+            byte_size: bytes.len(),
+            width: dims.0,
+            height: dims.1,
+        })
+    }
+    let page_count: u64 = out_pages.len()
+    Result.Ok(CbzManifest {
+        page_count: page_count,
+        title: comic.title,
+        series: comic.series,
+        author: comic.author,
+        summary: comic.summary,
+        language: comic.language,
+        volume_number: comic.volume_number,
+        chapter_number: comic.chapter_number,
+        pages: out_pages,
+    })
+}
+
+pub fn inspect_cbz_path(path: str) -> Result<CbzManifest, str> needs { std.sys.Fs } {
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        _ => return Result.Err("could not read CBZ file"),
+    }
+    inspect_cbz(data.view_of())
+}
+
+pub fn extract_cbz_page_path(path: str, index: u64) -> Result<(str, Vec<u8>), str> needs { std.sys.Fs } {
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        _ => return Result.Err("could not read CBZ file"),
+    }
+    extract_cbz_page(data.view_of(), index)
+}
+
+fn cbz_empty_comic_info() -> ComicInfo {
+    ComicInfo {
+        title: "".clone(),
+        series: "".clone(),
+        author: "".clone(),
+        summary: "".clone(),
+        language: "".clone(),
+        volume_number: Option.None,
+        chapter_number: Option.None,
+        page_count: Option.None,
+    }
+}
+
+fn cbz_read_comic_info(archive: zip.Archive, comic_idx: Option<u64>) -> ComicInfo {
+    let idx: u64 = match comic_idx {
+        .Some(v) => v,
+        .None => return cbz_empty_comic_info(),
+    }
+    let entries = zip.Archive.entries(archive)
+    if idx >= entries.len() { return cbz_empty_comic_info() }
+    let declared: u64 = entries[idx].uncompressed_size
+    if declared == 0u64 || declared > CBZ_MAX_COMIC_INFO_BYTES {
+        return cbz_empty_comic_info()
+    }
+    let raw: Vec<u8> = try {
+        zip.Archive.bytes_at(archive, idx, cbz_options())?
+    } catch {
+        _ => return cbz_empty_comic_info(),
+    }
+    if raw.len() == 0u64 || raw.len() > CBZ_MAX_COMIC_INFO_BYTES {
+        return cbz_empty_comic_info()
+    }
+    let xml: str = match (try std.text.from_utf8_slice(raw.view_of())) {
+        .Ok(s) => s,
+        .Err(_) => return cbz_empty_comic_info(),
+    }
+    parse_comic_info(xml)
+}
+
+fn cbz_parse_optional_f64(s: str) -> Option<f64> {
+    let t: str = s.trim().clone()
+    if t.len == 0u64 { return Option.None }
+    try {
+        Option.Some(std.num.parse_f64(t.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn cbz_parse_optional_u64(s: str) -> Option<u64> {
+    let t: str = s.trim().clone()
+    if t.len == 0u64 { return Option.None }
+    try {
+        Option.Some(std.num.parse_u64(t.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+fn cbz_xml_text(xml: str, tag: str) -> str {
+    match cbz_xml_find(xml, tag) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+/// Tolerant minimal ComicInfo.xml parser (case-insensitive tags, XML entities, malformed input ignored).
+pub fn parse_comic_info(xml: str) -> ComicInfo {
+    let title: str = cbz_xml_text(xml.clone(), "Title".clone())
+    let series: str = cbz_xml_text(xml.clone(), "Series".clone())
+    let writer: str = cbz_xml_text(xml.clone(), "Writer".clone())
+    let penciller: str = cbz_xml_text(xml.clone(), "Penciller".clone())
+    let author: str = if writer.trim().len() > 0u64 { writer.trim().clone() } else { penciller.trim().clone() }
+    let summary: str = cbz_xml_text(xml.clone(), "Summary".clone())
+    let language: str = cbz_xml_text(xml.clone(), "LanguageISO".clone())
+    let volume_number: Option<f64> = cbz_parse_optional_f64(cbz_xml_text(xml.clone(), "Volume".clone()))
+    let chapter_number: Option<f64> = cbz_parse_optional_f64(cbz_xml_text(xml.clone(), "Number".clone()))
+    let page_count: Option<u64> = cbz_parse_optional_u64(cbz_xml_text(xml.clone(), "PageCount".clone()))
+    ComicInfo {
+        title: title.trim().clone(),
+        series: series.trim().clone(),
+        author: author,
+        summary: summary.trim().clone(),
+        language: language.trim().clone(),
+        volume_number: volume_number,
+        chapter_number: chapter_number,
+        page_count: page_count,
+    }
+}
+
+fn cbz_find_byte(s: str, needle: u8, from: u64) -> Option<u64> {
+    if from >= s.len { return Option.None }
+    let i: u64 = from
+    while i < s.len {
+        if s.byte(i) == needle { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn cbz_find_byte_limited(s: str, needle: u8, from: u64, max_scan: u64) -> Option<u64> {
+    if from >= s.len { return Option.None }
+    let limit: u64 = if max_scan < s.len - from { from + max_scan } else { s.len }
+    let i: u64 = from
+    while i < limit {
+        if s.byte(i) == needle { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn cbz_find_slice(s: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len == 0u64 || needle.len > s.len { return Option.None }
+    if from > s.len - needle.len { return Option.None }
+    let last: u64 = s.len - needle.len
+    let i: u64 = from
+    while i <= last {
+        if cbz_region_eq_ci(s.clone(), i, needle.clone()) {
+            // exact match required for delimiters (case-insensitive helper still matches symbols)
+            let mut_exact: bool = true
+            for k in 0..needle.len {
+                if s.byte(i + k) != needle.byte(k) { mut_exact = false; break }
+            }
+            if mut_exact { return Option.Some(i) }
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn cbz_find_closing_tag(xml: str, from: u64, tag: str) -> Option<u64> {
+    let i: u64 = from
+    while i < xml.len {
+        if xml.byte(i) != 60u8 {
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= xml.len { return Option.None }
+        if xml.byte(i + 1u64) != 47u8 {
+            i += 1u64
+            continue
+        }
+        let mut_p: u64 = i + 2u64
+        while mut_p < xml.len && (xml.byte(mut_p) == 32u8 || xml.byte(mut_p) == 9u8 || xml.byte(mut_p) == 10u8 || xml.byte(mut_p) == 13u8) {
+            mut_p += 1u64
+        }
+        if cbz_region_eq_ci(xml.clone(), mut_p, tag.clone()) {
+            let after: u64 = mut_p + tag.len
+            let mut_q: u64 = after
+            while mut_q < xml.len && (xml.byte(mut_q) == 32u8 || xml.byte(mut_q) == 9u8 || xml.byte(mut_q) == 10u8 || xml.byte(mut_q) == 13u8) {
+                mut_q += 1u64
+            }
+            if mut_q < xml.len && xml.byte(mut_q) == 62u8 {
+                return Option.Some(i)
+            }
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn cbz_xml_find(xml: str, tag: str) -> Option<str> {
+    let n: u64 = xml.len
+    let tlen: u64 = tag.len
+    if tlen == 0u64 { return Option.None }
+    let i: u64 = 0u64
+    while i < n {
+        if xml.byte(i) != 60u8 {
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= n { return Option.None }
+        let c1: u8 = xml.byte(i + 1u64)
+        if c1 == 33u8 {
+            if i + 3u64 < n && xml.byte(i + 2u64) == 45u8 && xml.byte(i + 3u64) == 45u8 {
+                match cbz_find_slice(xml.clone(), "-->".clone(), i + 4u64) {
+                    .Some(j) => { i = j + 3u64; continue }
+                    .None => return Option.None,
+                }
+            }
+            if i + 8u64 < n && cbz_region_eq_ci(xml.clone(), i, "<![CDATA[".clone()) {
+                match cbz_find_slice(xml.clone(), "]]>".clone(), i + 9u64) {
+                    .Some(j) => { i = j + 3u64; continue }
+                    .None => return Option.None,
+                }
+            }
+            match cbz_find_byte(xml.clone(), 62u8, i + 2u64) {
+                .Some(gt) => { i = gt + 1u64; continue }
+                .None => return Option.None,
+            }
+        }
+        if c1 == 47u8 || c1 == 63u8 {
+            match cbz_find_byte(xml.clone(), 62u8, i + 2u64) {
+                .Some(gt) => { i = gt + 1u64; continue }
+                .None => return Option.None,
+            }
+        }
+        if i + 1u64 + tlen <= n && cbz_region_eq_ci(xml.clone(), i + 1u64, tag.clone()) {
+            let after: u64 = i + 1u64 + tlen
+            if after < n {
+                let ac: u8 = xml.byte(after)
+                let boundary: bool = ac == 62u8 || ac == 47u8 || ac == 32u8 || ac == 9u8 || ac == 10u8 || ac == 13u8
+                if boundary {
+                    let gt: u64 = match cbz_find_byte(xml.clone(), 62u8, after) {
+                        .Some(v) => v,
+                        .None => return Option.None,
+                    }
+                    let mut_k: u64 = gt
+                    while mut_k > after {
+                        let pc: u8 = xml.byte(mut_k - 1u64)
+                        if pc == 32u8 || pc == 9u8 || pc == 10u8 || pc == 13u8 { mut_k -= 1u64 } else { break }
+                    }
+                    if mut_k > after && xml.byte(mut_k - 1u64) == 47u8 {
+                        return Option.Some("".clone())
+                    }
+                    let content_start: u64 = gt + 1u64
+                    let close_lt: u64 = match cbz_find_closing_tag(xml.clone(), content_start, tag.clone()) {
+                        .Some(v) => v,
+                        .None => return Option.None,
+                    }
+                    if close_lt < content_start { return Option.None }
+                    let raw: str = xml[content_start..close_lt].trim().clone()
+                    return Option.Some(cbz_xml_decode_entities(raw))
+                }
+            }
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn cbz_parse_u64_radix_digits(s: str, from: u64, radix: u64) -> Option<u64> {
+    if from >= s.len { return Option.None }
+    let val: u64 = 0u64
+    let i: u64 = from
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        let d: i32 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_i32()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 65u8 + 10u8).to_i32()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 97u8 + 10u8).to_i32()
+        } else {
+            -1i32
+        }
+        if d < 0i32 || d.to_u64() >= radix { return Option.None }
+        if val > (std.u64.MAX - d.to_u64()) / radix { return Option.None }
+        val = val * radix + d.to_u64()
+        i += 1u64
+    }
+    Option.Some(val)
+}
+
+fn cbz_decode_entity(ent: str) -> Option<str> {
+    if ent == "amp" { return Option.Some("&".clone()) }
+    if ent == "lt" { return Option.Some("<".clone()) }
+    if ent == "gt" { return Option.Some(">".clone()) }
+    if ent == "quot" { return Option.Some("\"".clone()) }
+    if ent == "apos" { return Option.Some("'".clone()) }
+    if ent.len < 2u64 || ent.byte(0) != 35u8 { return Option.None }
+    let cp: Option<u64> = if ent.byte(1) == 120u8 || ent.byte(1) == 88u8 {
+        cbz_parse_u64_radix_digits(ent.clone(), 2u64, 16u64)
+    } else {
+        cbz_parse_u64_radix_digits(ent.clone(), 1u64, 10u64)
+    }
+    let cp_u: u64 = match cp {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if cp_u == 0u64 || cp_u > 0x10FFFFu64 { return Option.None }
+    if cp_u >= 0xD800u64 && cp_u <= 0xDFFFu64 { return Option.None }
+    let mut_out: std.text.Builder = std.text.Builder.with_capacity(4u64)
+    let _ = mut_out.push_scalar(cp_u.to_u32())
+    Option.Some(mut_out.finish())
+}
+
+fn cbz_xml_decode_entities(raw: str) -> str {
+    if !raw.contains("&") { return raw.clone() }
+    let mut_out: std.text.Builder = std.text.Builder.with_capacity(raw.len)
+    let n: u64 = raw.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let amp_opt: Option<u64> = cbz_find_byte(raw.clone(), 38u8, pos)
+        if amp_opt is .None {
+            mut_out.push_str(raw[pos..n].clone())
+            pos = n
+        } else {
+            let amp: u64 = amp_opt ?? pos
+            if amp > pos {
+                mut_out.push_str(raw[pos..amp].clone())
+            }
+            let semi_opt: Option<u64> = cbz_find_byte_limited(raw.clone(), 59u8, amp + 1u64, 24u64)
+            if semi_opt is .None {
+                mut_out.push_str("&".clone())
+                pos = amp + 1u64
+            } else {
+                let semi: u64 = semi_opt ?? amp
+                let ent: str = raw[amp + 1u64..semi].clone()
+                match cbz_decode_entity(ent) {
+                    .Some(text) => {
+                        mut_out.push_str(text)
+                        pos = semi + 1u64
+                    }
+                    .None => {
+                        mut_out.push_str("&".clone())
+                        pos = amp + 1u64
+                    }
+                }
+            }
+        }
+    }
+    mut_out.finish()
+}
+
+fn cbz_u16_le(data: [u8], at: u64) -> u64 {
+    if at + 2u64 > data.len { return 0u64 }
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+fn cbz_u16_be(data: [u8], at: u64) -> u64 {
+    if at + 2u64 > data.len { return 0u64 }
+    (data[at].to_u64() << 8u64) | data[at + 1u64].to_u64()
+}
+
+fn cbz_u24_le(data: [u8], at: u64) -> u64 {
+    if at + 3u64 > data.len { return 0u64 }
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64) | (data[at + 2u64].to_u64() << 16u64)
+}
+
+fn cbz_u32_le(data: [u8], at: u64) -> u64 {
+    if at + 4u64 > data.len { return 0u64 }
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64) | (data[at + 2u64].to_u64() << 16u64) | (data[at + 3u64].to_u64() << 24u64)
+}
+
+fn cbz_u32_be(data: [u8], at: u64) -> u64 {
+    if at + 4u64 > data.len { return 0u64 }
+    (data[at].to_u64() << 24u64) | (data[at + 1u64].to_u64() << 16u64) | (data[at + 2u64].to_u64() << 8u64) | data[at + 3u64].to_u64()
+}
+
+fn cbz_png_dims(data: [u8]) -> (u64, u64) {
+    if data.len < 24u64 { return (0u64, 0u64) }
+    if data[0] != 137u8 || data[1] != 80u8 || data[2] != 78u8 || data[3] != 71u8
+        || data[4] != 13u8 || data[5] != 10u8 || data[6] != 26u8 || data[7] != 10u8 {
+        return (0u64, 0u64)
+    }
+    if data[12] != 73u8 || data[13] != 72u8 || data[14] != 68u8 || data[15] != 82u8 {
+        return (0u64, 0u64)
+    }
+    (cbz_u32_be(data, 16u64), cbz_u32_be(data, 20u64))
+}
+
+fn cbz_gif_dims(data: [u8]) -> (u64, u64) {
+    if data.len < 10u64 { return (0u64, 0u64) }
+    if data[0] != 71u8 || data[1] != 73u8 || data[2] != 70u8 || data[3] != 56u8 {
+        return (0u64, 0u64)
+    }
+    if (data[4] != 55u8 && data[4] != 57u8) || data[5] != 97u8 {
+        return (0u64, 0u64)
+    }
+    (cbz_u16_le(data, 6u64), cbz_u16_le(data, 8u64))
+}
+
+fn cbz_jpeg_is_sof(marker: u8) -> bool {
+    marker == 0xC0u8 || marker == 0xC1u8 || marker == 0xC2u8 || marker == 0xC3u8
+        || marker == 0xC5u8 || marker == 0xC6u8 || marker == 0xC7u8
+        || marker == 0xC9u8 || marker == 0xCAu8 || marker == 0xCBu8
+        || marker == 0xCDu8 || marker == 0xCEu8 || marker == 0xCFu8
+}
+
+fn cbz_jpeg_dims(data: [u8]) -> (u64, u64) {
+    if data.len < 4u64 || data[0] != 255u8 || data[1] != 216u8 { return (0u64, 0u64) }
+    let i: u64 = 2u64
+    while i < data.len {
+        if data[i] != 255u8 {
+            i += 1u64
+            continue
+        }
+        let mut_m: u64 = i
+        while mut_m < data.len && data[mut_m] == 255u8 { mut_m += 1u64 }
+        if mut_m >= data.len { return (0u64, 0u64) }
+        let marker: u8 = data[mut_m]
+        let next: u64 = mut_m + 1u64
+        if marker == 0xD8u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) {
+            i = next
+        } else if marker == 0xD9u8 || marker == 0xDAu8 {
+            return (0u64, 0u64)
+        } else {
+            if next + 2u64 > data.len { return (0u64, 0u64) }
+            let seg_len: u64 = cbz_u16_be(data, next)
+            if seg_len < 2u64 { return (0u64, 0u64) }
+            if seg_len > data.len - next { return (0u64, 0u64) }
+            let seg_end: u64 = next + seg_len
+            if cbz_jpeg_is_sof(marker) {
+                if seg_len < 7u64 { return (0u64, 0u64) }
+                let h: u64 = cbz_u16_be(data, next + 3u64)
+                let w: u64 = cbz_u16_be(data, next + 5u64)
+                return (w, h)
+            }
+            i = seg_end
+        }
+    }
+    (0u64, 0u64)
+}
+
+fn cbz_webp_dims(data: [u8]) -> (u64, u64) {
+    if data.len < 16u64 { return (0u64, 0u64) }
+    if data[0] != 82u8 || data[1] != 73u8 || data[2] != 70u8 || data[3] != 70u8 {
+        return (0u64, 0u64)
+    }
+    if data[8] != 87u8 || data[9] != 69u8 || data[10] != 66u8 || data[11] != 80u8 {
+        return (0u64, 0u64)
+    }
+    if data[12] == 86u8 && data[13] == 80u8 && data[14] == 56u8 {
+        if data[15] == 32u8 {
+            if data.len < 30u64 { return (0u64, 0u64) }
+            if data[23] != 0x9Du8 || data[24] != 0x01u8 || data[25] != 0x2Au8 { return (0u64, 0u64) }
+            let w: u64 = cbz_u16_le(data, 26u64) & 0x3FFFu64
+            let h: u64 = cbz_u16_le(data, 28u64) & 0x3FFFu64
+            return (w, h)
+        }
+        if data[15] == 76u8 {
+            if data.len < 25u64 { return (0u64, 0u64) }
+            if data[20] != 0x2Fu8 { return (0u64, 0u64) }
+            let bits: u64 = cbz_u32_le(data, 21u64)
+            let w: u64 = (bits & 0x3FFFu64) + 1u64
+            let h: u64 = ((bits >> 14u64) & 0x3FFFu64) + 1u64
+            return (w, h)
+        }
+        if data[15] == 88u8 {
+            if data.len < 30u64 { return (0u64, 0u64) }
+            let w: u64 = cbz_u24_le(data, 24u64) + 1u64
+            let h: u64 = cbz_u24_le(data, 27u64) + 1u64
+            return (w, h)
+        }
+    }
+    (0u64, 0u64)
+}
+
+/// Sniff image dimensions from PNG/JPEG/GIF/WebP headers without decoding pixels.
+pub fn sniff_image_dimensions(data: [u8]) -> (u64, u64) {
+    if data.len >= 24u64 && data[0] == 137u8 && data[1] == 80u8 && data[2] == 78u8 && data[3] == 71u8 {
+        return cbz_png_dims(data)
+    }
+    if data.len >= 10u64 && data[0] == 71u8 && data[1] == 73u8 && data[2] == 70u8 && data[3] == 56u8 {
+        return cbz_gif_dims(data)
+    }
+    if data.len >= 2u64 && data[0] == 255u8 && data[1] == 216u8 {
+        return cbz_jpeg_dims(data)
+    }
+    if data.len >= 16u64 && data[0] == 82u8 && data[1] == 73u8 && data[2] == 70u8 && data[3] == 70u8 {
+        return cbz_webp_dims(data)
+    }
+    (0u64, 0u64)
+}
