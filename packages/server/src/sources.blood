@@ -4,6 +4,7 @@ namespace redspine_server
 
 pub const SOURCE_FETCH_MAX_BYTES: u64 = 2_097_152u64
 pub const SOURCE_FETCH_TIMEOUT_MS: u32 = 10_000u32
+pub const SOURCE_FETCH_MAX_REDIRECTS: u64 = 3u64
 pub const SOURCE_DESCRIPTOR_BODY_MAX: u64 = 65_536u64
 
 /// Manifest DTO exposed by the API (descriptor_type is "json" or "html").
@@ -966,51 +967,279 @@ pub enum SourceFetchError {
     Request { detail: str }
     TooLarge { detail: str }
     Timeout { detail: str }
-    HttpStatus { status: u16 }
+    HttpStatus { status: u16, detail: str }
     InvalidUtf8,
     Network { detail: str }
 }
 
-/// Fetches an HTTPS URL after checking the source allowlist, SSRF rules and response size cap.
-pub fn fetch_source_text(url: str, allowed_hosts: Vec<str>) -> Result<str, SourceFetchError>
-    needs { redspine_egress.TlsNative, std.mem.Arena } {
-    match url_allowed_for_source(url, allowed_hosts) {
-        .Ok(()) => (),
-        .Err(e) => return Result.Err(SourceFetchError.Blocked { detail: e }),
-    }
-    let parts: HttpsUrlParts = match parse_https_url(url) {
-        .Ok(p) => p,
-        .Err(e) => return Result.Err(SourceFetchError.Request { detail: e }),
-    }
+/// Returns true for redirect statuses that may be followed safely after re-validation.
+pub fn is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+/// Builds request headers appropriate for HTML scraping or JSON API descriptors.
+pub fn fetch_headers_for(is_html: bool) -> Vec<redspine_egress.HttpHeader> {
     let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
-    headers.push(redspine_egress.HttpHeader { name: "Accept".clone(), value: "application/json".clone() })
-    let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
-    let opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
-        timeout_ms: SOURCE_FETCH_TIMEOUT_MS,
-        ca_file: "".clone(),
-        max_response_bytes: SOURCE_FETCH_MAX_BYTES,
+    if is_html {
+        headers.push(redspine_egress.HttpHeader {
+            name: "Accept".clone(),
+            value: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".clone(),
+        })
+        headers.push(redspine_egress.HttpHeader {
+            name: "Accept-Language".clone(),
+            value: "en-US,en;q=0.9".clone(),
+        })
+        headers.push(redspine_egress.HttpHeader {
+            name: "User-Agent".clone(),
+            value: "Mozilla/5.0 (compatible; Redspine/0.2)".clone(),
+        })
+    } else {
+        headers.push(redspine_egress.HttpHeader { name: "Accept".clone(), value: "application/json".clone() })
+        headers.push(redspine_egress.HttpHeader { name: "User-Agent".clone(), value: "Redspine/0.2".clone() })
     }
-    let resp: redspine_egress.HttpsResponse = try {
-        redspine_egress.https_request("GET", parts.host.clone(), parts.port, parts.path.clone(), headers.view_of(), empty.view_of(), opts)?
-    } catch {
-        e => {
-            return Result.Err(match e {
-                redspine_egress.EgressError.ResponseTooLarge { .. } => SourceFetchError.TooLarge { detail: "response exceeds size limit".clone() },
-                redspine_egress.EgressError.Timeout { .. } => SourceFetchError.Timeout { detail: "upstream timed out".clone() },
-                redspine_egress.EgressError.InvalidRequest { detail } => SourceFetchError.Request { detail: detail },
-                _ => SourceFetchError.Network { detail: "upstream fetch failed".clone() },
-            })
+    headers
+}
+
+/// Returns an actionable error detail for an unexpected upstream HTTP status.
+pub fn source_http_status_detail(status: u16) -> str {
+    if status == 403u16 || status == 503u16 {
+        return "upstream returned HTTP ${status}; the source may be blocking direct HTTP requests with Cloudflare or bot protection".clone()
+    }
+    if status == 429u16 {
+        return "upstream returned HTTP 429; the source rate limited this request, retry later".clone()
+    }
+    if is_redirect_status(status) {
+        return "upstream returned HTTP ${status} redirect that could not be followed".clone()
+    }
+    "upstream returned HTTP ${status}".clone()
+}
+
+/// Reads the Location header case-insensitively (empty values count as missing).
+pub fn response_location(headers: [redspine_egress.HttpHeader]) -> Option<str> {
+    for i in 0..headers.len() {
+        let h = headers[i]
+        if ascii_lower(h.name.clone()) == "location" {
+            let value: str = h.value.trim().clone()
+            if value.len() > 0u64 { return Option.Some(value) }
+            return Option.None
         }
     }
-    if resp.status < 200u16 || resp.status >= 300u16 {
-        return Result.Err(SourceFetchError.HttpStatus { status: resp.status })
+    Option.None
+}
+
+fn has_url_scheme(raw: str) -> bool {
+    let pos_opt: Option<u64> = try { Option.Some(raw.find("://")?) } catch { _ => Option.None }
+    let pos: u64 = match pos_opt {
+        .Some(v) => v,
+        .None => return false,
     }
-    let text: str = try {
-        std.text.from_utf8_slice(resp.body.view_of())?
-    } catch {
-        _ => return Result.Err(SourceFetchError.InvalidUtf8),
+    if pos == 0u64 { return false }
+    for i in 0..pos {
+        let c: u8 = raw.byte(i)
+        let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8
+        if !ok { return false }
     }
-    Result.Ok(text)
+    true
+}
+
+fn url_scheme_prefix(url: str) -> str {
+    let pos_opt: Option<u64> = try { Option.Some(url.find("://")?) } catch { _ => Option.None }
+    match pos_opt {
+        .Some(pos) => if pos == 0u64 { "https".clone() } else { url[0..pos].clone() },
+        .None => "https".clone(),
+    }
+}
+
+fn url_origin_prefix(url: str) -> str {
+    let scheme_pos_opt: Option<u64> = try { Option.Some(url.find("://")?) } catch { _ => Option.None }
+    let scheme_end: u64 = match scheme_pos_opt {
+        .Some(pos) => pos + 3u64,
+        .None => return "".clone(),
+    }
+    let end: u64 = url.len()
+    for i in scheme_end..url.len() {
+        let c: u8 = url.byte(i)
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            end = i
+            break
+        }
+    }
+    url[0..end].clone()
+}
+
+fn url_without_query_fragment(url: str) -> str {
+    let end: u64 = url.len()
+    for i in 0..url.len() {
+        let c: u8 = url.byte(i)
+        if c == 63u8 || c == 35u8 {
+            end = i
+            break
+        }
+    }
+    url[0..end].clone()
+}
+
+fn url_directory_prefix(url: str) -> str {
+    let clean: str = url_without_query_fragment(url)
+    let scheme_pos: Option<u64> = try { Option.Some(clean.find("://")?) } catch { _ => Option.None }
+    let scheme_end: u64 = match scheme_pos {
+        .Some(pos) => pos + 3u64,
+        .None => 0u64,
+    }
+    let found: u64 = 0u64
+    let i: u64 = clean.len()
+    while i > scheme_end {
+        i -= 1u64
+        if clean.byte(i) == 47u8 {
+            found = i + 1u64
+            break
+        }
+    }
+    if found == 0u64 {
+        let origin: str = url_origin_prefix(clean)
+        if origin.len() == 0u64 { return "/".clone() }
+        let b: std.text.Builder = std.text.Builder.with_capacity(origin.len() + 1u64)
+        b.push_str(origin)
+        b.push_str("/")
+        return b.finish()
+    }
+    clean[0..found].clone()
+}
+
+/// Resolves an HTTP Location value (absolute, protocol-relative, root or relative) against the current URL.
+pub fn resolve_redirect_url(current_url: str, location: str) -> str {
+    let base: str = current_url.trim().clone()
+    let loc: str = location.trim().clone()
+    if loc.len() == 0u64 { return "".clone() }
+    if loc.starts_with("//") {
+        let scheme: str = url_scheme_prefix(base)
+        let b: std.text.Builder = std.text.Builder.with_capacity(scheme.len() + loc.len() + 1u64)
+        b.push_str(scheme)
+        b.push_str(":")
+        b.push_str(loc)
+        return b.finish()
+    }
+    if has_url_scheme(loc) { return loc }
+    if loc.starts_with("/") {
+        let origin: str = url_origin_prefix(base)
+        if origin.len() == 0u64 { return loc }
+        let b: std.text.Builder = std.text.Builder.with_capacity(origin.len() + loc.len())
+        b.push_str(origin)
+        b.push_str(loc)
+        return b.finish()
+    }
+    if loc.starts_with("?") {
+        let path_only: str = url_without_query_fragment(base)
+        let b: std.text.Builder = std.text.Builder.with_capacity(path_only.len() + loc.len())
+        b.push_str(path_only)
+        b.push_str(loc)
+        return b.finish()
+    }
+    if loc.starts_with("#") { return base }
+    let dir: str = url_directory_prefix(base)
+    let b: std.text.Builder = std.text.Builder.with_capacity(dir.len() + loc.len())
+    b.push_str(dir)
+    b.push_str(loc)
+    b.finish()
+}
+
+fn source_egress_error(e: redspine_egress.EgressError) -> SourceFetchError {
+    match e {
+        redspine_egress.EgressError.ResponseTooLarge { .. } => SourceFetchError.TooLarge { detail: "response exceeds size limit".clone() },
+        redspine_egress.EgressError.Timeout { detail } => SourceFetchError.Timeout {
+            detail: if detail.len() > 0u64 { "upstream timed out: ${detail}" } else { "upstream request timed out after ${SOURCE_FETCH_TIMEOUT_MS} ms".clone() },
+        },
+        redspine_egress.EgressError.InvalidRequest { detail } => SourceFetchError.Request { detail: detail.clone() },
+        redspine_egress.EgressError.Resolve { detail } => SourceFetchError.Network { detail: "could not resolve upstream host: ${detail}" },
+        redspine_egress.EgressError.Connect { detail } => SourceFetchError.Network { detail: "could not connect to upstream host: ${detail}" },
+        redspine_egress.EgressError.Certificate { detail } => SourceFetchError.Network { detail: "upstream TLS certificate verification failed: ${detail}" },
+        redspine_egress.EgressError.Hostname { detail } => SourceFetchError.Network { detail: "upstream TLS hostname verification failed: ${detail}" },
+        _ => SourceFetchError.Network { detail: "upstream fetch failed".clone() },
+    }
+}
+
+/// Fetches an HTTPS URL with explicit JSON or HTML request headers, following up to 3
+/// allowlisted HTTPS redirects while enforcing source allowlist, SSRF rules and size caps.
+pub fn fetch_source_text_typed(url: str, allowed_hosts: Vec<str>, is_html: bool) -> Result<str, SourceFetchError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    let current_url: str = url.trim().clone()
+    let redirects_followed: u64 = 0u64
+    loop {
+        match url_allowed_for_source(current_url.clone(), allowed_hosts.clone()) {
+            .Ok(()) => (),
+            .Err(e) => return Result.Err(SourceFetchError.Blocked { detail: e }),
+        }
+        let parts: HttpsUrlParts = match parse_https_url(current_url.clone()) {
+            .Ok(p) => p,
+            .Err(e) => return Result.Err(SourceFetchError.Request { detail: e }),
+        }
+        let headers: Vec<redspine_egress.HttpHeader> = fetch_headers_for(is_html)
+        let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
+        let opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
+            timeout_ms: SOURCE_FETCH_TIMEOUT_MS,
+            ca_file: "".clone(),
+            max_response_bytes: SOURCE_FETCH_MAX_BYTES,
+        }
+        let resp: redspine_egress.HttpsResponse = try {
+            redspine_egress.https_request("GET", parts.host.clone(), parts.port, parts.path.clone(), headers.view_of(), empty.view_of(), opts)?
+        } catch {
+            e => return Result.Err(source_egress_error(e)),
+        }
+        if is_redirect_status(resp.status) {
+            if redirects_followed >= SOURCE_FETCH_MAX_REDIRECTS {
+                return Result.Err(SourceFetchError.HttpStatus {
+                    status: resp.status,
+                    detail: "upstream redirect limit exceeded (max ${SOURCE_FETCH_MAX_REDIRECTS}); redirect loop or too many hops".clone(),
+                })
+            }
+            let location_opt: Option<str> = response_location(resp.headers.view_of())
+            let location: str = match location_opt {
+                .Some(v) => v,
+                .None => return Result.Err(SourceFetchError.HttpStatus {
+                    status: resp.status,
+                    detail: "upstream returned HTTP ${resp.status} redirect without a Location header".clone(),
+                }),
+            }
+            let next_url: str = resolve_redirect_url(current_url.clone(), location)
+            if next_url.len() == 0u64 {
+                return Result.Err(SourceFetchError.HttpStatus {
+                    status: resp.status,
+                    detail: "upstream returned HTTP ${resp.status} redirect with an empty Location header".clone(),
+                })
+            }
+            if next_url == current_url {
+                return Result.Err(SourceFetchError.HttpStatus {
+                    status: resp.status,
+                    detail: "upstream redirect loop detected at ${next_url}".clone(),
+                })
+            }
+            match url_allowed_for_source(next_url.clone(), allowed_hosts.clone()) {
+                .Ok(()) => (),
+                .Err(e) => return Result.Err(SourceFetchError.Blocked { detail: "redirect target is blocked: ${e}" }),
+            }
+            current_url = next_url
+            redirects_followed += 1u64
+            continue
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            return Result.Err(SourceFetchError.HttpStatus {
+                status: resp.status,
+                detail: source_http_status_detail(resp.status),
+            })
+        }
+        let text: str = try {
+            std.text.from_utf8_slice(resp.body.view_of())?
+        } catch {
+            _ => return Result.Err(SourceFetchError.InvalidUtf8),
+        }
+        return Result.Ok(text)
+    }
+}
+
+/// Backward-compatible wrapper that fetches a JSON source endpoint by default.
+pub fn fetch_source_text(url: str, allowed_hosts: Vec<str>) -> Result<str, SourceFetchError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    fetch_source_text_typed(url, allowed_hosts, false)
 }
 
 // ---------------------------------------------------------------------------

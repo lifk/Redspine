@@ -2053,6 +2053,47 @@ test "app reader preferences step within bounds and reset" {
     assert app.app_reader_font == 12u64
 }
 
+
+test "source browse uses dedicated screen, opens first source and returns to explore" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Explore, csrf: "csrf-src".clone() }
+    model.works_loaded = true
+    model.facets_loaded = true
+    model.sources_loading = true
+    model.sources = [
+        redspine_client.model.SourcePluginItem { id: "off".clone(), name: "Off".clone(), enabled: false },
+        redspine_client.model.SourcePluginItem { id: "manga-a".clone(), name: "Manga A".clone(), enabled: true, allowed_hosts: ["api.example.com".clone()] },
+    ]
+    model.open_first_enabled_source()
+    assert model.screen == redspine_client.model.Screen.SourceBrowse
+    assert model.source_active_id == "manga-a" && model.source_browse_tab == "popular" && model.source_browse_busy
+    let pop = unwrap_req(move model.outbox.take())
+    assert pop.method == "POST" && pop.path == "/api/v1/sources/manga-a/popular" && pop.kind == redspine_client.model.Await.SourcePopular
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"feed\":\"popular\",\"page\":1,\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r1\",\"title\":\"Dune\"}]}")
+    assert model.source_results.len() == 1u64 && !model.source_browse_busy
+    model.source_browse_error = "upstream failed".clone()
+    assert model.handle_back()
+    assert model.screen == redspine_client.model.Screen.Explore
+    assert model.source_active_id == "" && model.source_browse_error == "" && !model.source_browse_busy
+
+    let direct = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "csrf-src".clone() }
+    direct.sources = [redspine_client.model.SourcePluginItem { id: "manga-a".clone(), name: "Manga A".clone(), enabled: true }]
+    direct.open_source_search("manga-a")
+    assert direct.screen == redspine_client.model.Screen.SourceBrowse
+    let _ = unwrap_req(move direct.outbox.take())
+    direct.source_browse_busy = true
+    direct.source_browse_error = "slow".clone()
+    direct.close_source_browse()
+    assert direct.screen == redspine_client.model.Screen.Explore && !direct.source_browse_busy && direct.source_browse_error == ""
+
+    let full = redspine_client.model.Model { screen: redspine_client.model.Screen.Explore, csrf: "csrf-src".clone() }
+    full.sources = [redspine_client.model.SourcePluginItem { id: "manga-a".clone(), name: "Manga A".clone(), enabled: true }]
+    full.outbox.enqueue("GET", "/api/v1/one", "", "", redspine_client.model.Await.SourcesList)
+    full.outbox.enqueue("GET", "/api/v1/two", "", "", redspine_client.model.Await.SourcesList)
+    full.open_source_search("manga-a")
+    assert full.screen == redspine_client.model.Screen.SourceBrowse && !full.source_browse_busy
+    assert full.source_browse_error.contains("in progress")
+}
+
 test "handle_back closes panels and screens before root" {
     let detail = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, manage_mode: true, csrf: "c" }
     assert detail.handle_back()
@@ -2803,7 +2844,7 @@ test "builtin source templates are valid opt-in html descriptors" {
     assert templates[0u64].name == "Asura Scans"
     assert templates[0u64].media_kind == "manga"
     assert templates[0u64].language == "en"
-    assert templates[0u64].host == "asuracomic.net"
+    assert templates[0u64].host == "asurascans.com"
     assert templates[1u64].id == "novgo-net"
     assert templates[1u64].name == "NovGo"
     assert templates[1u64].media_kind == "light_novel"
@@ -2823,12 +2864,22 @@ test "builtin source templates are valid opt-in html descriptors" {
     assert templates[1u64].descriptor_json.contains("\"descriptor_type\":\"html\"")
     let ap = av.get("html_popular") ?? std.json.Value.Null
     let al = av.get("html_latest") ?? std.json.Value.Null
-    assert redspine_client.model.field_str(ap, "url") == "https://asuracomic.net/series?page={page}&order=popular"
-    assert redspine_client.model.field_str(al, "url") == "https://asuracomic.net/series?page={page}&order=update"
+    assert redspine_client.model.field_str(ap, "url") == "https://asurascans.com/browse/comics?page={page}"
+    assert redspine_client.model.field_str(al, "url") == "https://asurascans.com/browse/comics?page={page}&order=update"
     let np = nv.get("html_popular") ?? std.json.Value.Null
     let nl = nv.get("html_latest") ?? std.json.Value.Null
-    assert redspine_client.model.field_str(np, "url") == "https://novgo.net/sort/popular?page={page}"
-    assert redspine_client.model.field_str(nl, "url") == "https://novgo.net/sort/latest?page={page}"
+    assert redspine_client.model.field_str(np, "url") == "https://novgo.net/most-popular?page={page}"
+    assert redspine_client.model.field_str(nl, "url") == "https://novgo.net/latest-release-novel?page={page}"
+}
+
+test "source_update_available flags outdated built-in plugins only" {
+    let old_asura = redspine_client.model.SourcePluginItem { id: "asura-scans".clone(), name: "Asura Scans".clone(), version: "1.0.0".clone(), media_kind: "manga".clone(), language: "en".clone(), enabled: true, allowed_hosts: ["asuracomic.net".clone()] }
+    let cur_asura = redspine_client.model.SourcePluginItem { id: "asura-scans".clone(), name: "Asura Scans".clone(), version: "1.1.0".clone(), media_kind: "manga".clone(), language: "en".clone(), enabled: true, allowed_hosts: ["asurascans.com".clone()] }
+    let custom = redspine_client.model.SourcePluginItem { id: "my-custom".clone(), name: "Custom".clone(), version: "1.0.0".clone(), media_kind: "manga".clone(), language: "en".clone(), enabled: true, allowed_hosts: ["example.com".clone()] }
+    assert redspine_client.model.source_update_available(old_asura.clone())
+    assert !redspine_client.model.source_update_available(cur_asura.clone())
+    assert !redspine_client.model.source_update_available(custom.clone())
+    assert redspine_client.model.sources_with_updates_count([old_asura, cur_asura, custom]) == 1u64
 }
 
 test "install source template emits POST and keeps source disabled by default" {
@@ -2838,13 +2889,13 @@ test "install source template emits POST and keeps source disabled by default" {
     let req = unwrap_req(move model.outbox.take())
     assert req.method == "POST" && req.path == "/api/v1/sources" && req.kind == redspine_client.model.Await.SourceInstall && req.csrf == "csrf-src"
     assert req.body.contains("\"id\":\"asura-scans\"")
-    assert req.body.contains("\"allowed_hosts\":[\"asuracomic.net\"]")
+    assert req.body.contains("\"allowed_hosts\":[\"asurascans.com\"]")
     assert req.body.contains("\"descriptor_type\":\"html\"")
     assert !req.body.contains("\"enabled\"")
     let bv = parse_val(req.body.clone())
     let bm = bv.get("manifest") ?? std.json.Value.Null
     assert redspine_client.model.field_str(bm, "id") == "asura-scans"
-    model.on_response(201u32, "{\"id\":\"asura-scans\",\"name\":\"Asura Scans\",\"version\":\"1.0.0\",\"media_kind\":\"manga\",\"language\":\"en\",\"enabled\":false,\"allowed_hosts\":[\"asuracomic.net\"]}")
+    model.on_response(201u32, "{\"id\":\"asura-scans\",\"name\":\"Asura Scans\",\"version\":\"1.0.0\",\"media_kind\":\"manga\",\"language\":\"en\",\"enabled\":false,\"allowed_hosts\":[\"asurascans.com\"]}")
     assert !model.source_install_busy && model.source_install_error == "" && model.source_install_json == "" && !model.source_install_open
     assert model.sources.len() == 1u64 && model.sources[0u64].id == "asura-scans" && !model.sources[0u64].enabled
     model.install_source_template("   ")
@@ -2874,6 +2925,7 @@ test "source search and chapter browsing requests emit JSON and track errors" {
     let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "csrf-src".clone() }
     model.sources = [redspine_client.model.SourcePluginItem { id: "manga-a".clone(), name: "Manga A".clone(), enabled: true, allowed_hosts: ["api.example.com".clone()] }]
     model.open_source_search("manga-a")
+    assert model.screen == redspine_client.model.Screen.SourceBrowse
     assert model.source_active_id == "manga-a" && model.source_browse_error == ""
     assert model.source_browse_tab == "popular" && model.source_browse_busy
     let pop = unwrap_req(move model.outbox.take())

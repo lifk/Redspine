@@ -233,6 +233,8 @@ enum Msg {
     RemoveSource(str)
     OpenSourceSearch(str)
     CloseSourceSearch
+    CloseSourceBrowse
+    RefreshSourceBrowse
     SourceBrowseTab(str)
     SourceSearchQueryChanged(str)
     SubmitSourceSearch
@@ -4353,8 +4355,6 @@ priv fn ui_sources_panel(
     mobile: bool,
 ) {
     let btn_h: f32 = if mobile || narrow { 44.0 } else { 36.0 }
-    let field_h: f32 = if mobile || narrow { 44.0 } else { 38.0 }
-    let chip_st = ui_source_chip_st(mut v, false)
     v.col("options-sources-panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 10.0 }, |mut v| {
         v.row("options-sources-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
             v.text("options-sources-heading", "Sources (plugins)", heading_st)
@@ -4365,7 +4365,7 @@ priv fn ui_sources_panel(
             let add_lbl = if s.source_install_open { "Close".clone() } else { "+ Custom JSON".clone() }
             v.button_box("sources-install-toggle", add_lbl, .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.ToggleSourceInstall)
         })
-        v.text("options-sources-help", "Opt-in manga and light novel sources.", muted_st)
+        v.text("options-sources-help", "Install, enable and refresh manga and light novel sources.", muted_st)
         let templates = redspine_client.model.builtin_source_templates()
         let available: Vec<redspine_client.model.SourceTemplate> = []
         let tn = templates.len()
@@ -4436,7 +4436,19 @@ priv fn ui_sources_panel(
             let src = filtered_sources[i].clone()
             ui_rule(mut v, "sources-row-rule-${i}")
             v.col("source-row-${i}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-                v.text("source-name-${i}", src.name.clone(), strong_st)
+                let upd_tmpl = redspine_client.model.source_update_template(src.clone())
+                v.row("source-name-row-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    v.text("source-name-${i}", src.name.clone(), strong_st)
+                    v.spacer("source-name-sp-${i}", .Fill, .Hug)
+                    match upd_tmpl.clone() {
+                        .Some(ut) => {
+                            let ulbl = "Update v"
+                            ulbl.push(ut.version.clone())
+                            ui_badge(mut v, "source-update-badge-${i}", ulbl, "pending")
+                        }
+                        .None => ()
+                    }
+                })
                 let meta = ""
                 if src.media_kind.len() > 0u64 { meta.push(src.media_kind.clone()) } else { meta.push("unknown") }
                 meta.push(" · ")
@@ -4455,128 +4467,180 @@ priv fn ui_sources_panel(
                     let toggle_lbl = if src.enabled { "Enabled" } else { "Disabled" }
                     let toggle_st = if src.enabled { accent_st } else { secondary_st }
                     v.button_box("source-toggle-${i}", toggle_lbl, .Hug, .Fixed { pt: btn_h }, toggle_st, Msg.ToggleSourceEnabled(src.id.clone(), !src.enabled))
+                    if upd_tmpl.is_some() {
+                        v.button_box("source-update-${i}", "Update", .Hug, .Fixed { pt: btn_h }, accent_st, Msg.InstallSourceTemplate(src.id.clone()))
+                    }
                     if src.enabled {
                         v.button_box("source-search-${i}", "Browse", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.OpenSourceSearch(src.id.clone()))
                     }
                     v.spacer("source-actions-spacer-${i}", .Fill, .Hug)
                     v.button_box("source-remove-${i}", "Remove", .Hug, .Fixed { pt: btn_h }, danger_ghost_st, Msg.RemoveSource(src.id.clone()))
                 })
-                let source_inlib_st = v.style(ui.Style { font: ui.Font.sized(11.0, 2u8), color: .Some(redspine_client.theme.accent_mark()) })
-                let source_cover_title_st = v.style(ui.Style {
-                    font: ui.Font { scale: 0.72, face: 3u8 },
-                    color: .Some(redspine_client.theme.with_alpha(redspine_client.theme.INK, 0.94)),
-                    text_align: .Some(ui.TextAlign.Center)
+            })
+        }
+    })
+}
+
+
+priv fn ui_source_browse_topbar(mut v: ui.View<Msg>, title: str, btn_h: f32, heading_st: ui.StyleId, secondary_st: ui.StyleId) {
+    let title_short = short_title(title, 28u64)
+    v.row("source-browse-topbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        v.button_box("source-browse-back", "← Back", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.CloseSourceBrowse)
+        v.text_box("source-browse-title", title_short, .Fill, .Fixed { pt: 22.0 }, heading_st)
+        v.button_box("source-browse-refresh", "Refresh", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.RefreshSourceBrowse)
+    })
+}
+
+priv fn ui_source_browse_screen(
+    mut v: ui.View<Msg>,
+    s: redspine_client.model.Model,
+    heading_st: ui.StyleId,
+    strong_st: ui.StyleId,
+    body_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    caption_st: ui.StyleId,
+    label_st: ui.StyleId,
+    error_st: ui.StyleId,
+    accent_st: ui.StyleId,
+    secondary_st: ui.StyleId,
+    field_st: ui.StyleId,
+    compact: bool,
+    narrow: bool,
+    mobile: bool,
+) {
+    let _ = compact
+    let btn_h: f32 = if mobile || narrow { 44.0 } else { 36.0 }
+    let field_h: f32 = if mobile || narrow { 44.0 } else { 38.0 }
+    let chip_st = ui_source_chip_st(mut v, false)
+    let screen_in = ui_screen_style(mut v)
+    let active_name = "Source".clone()
+    let active_id = s.source_active_id.clone()
+    let sn = s.sources.len()
+    for i in 0..sn {
+        if active_id.len() > 0u64 && s.sources[i].id == active_id {
+            active_name = s.sources[i].name.clone()
+        }
+    }
+    if mobile {
+        ui_source_browse_topbar(mut v, active_name.clone(), btn_h, heading_st, secondary_st)
+    }
+    v.scroll("source-browse-scroll-${s.view_rev}", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: screen_in }, |mut v| {
+        if !mobile {
+            ui_source_browse_topbar(mut v, active_name.clone(), btn_h, heading_st, secondary_st)
+        }
+        v.grid("source-browse-tabs", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)], |mut v| {
+            ui_source_browse_tab(mut v, "source-browse-tab-popular", "Popular", s.source_browse_tab == "popular", "popular".clone(), btn_h)
+            ui_source_browse_tab(mut v, "source-browse-tab-latest", "Latest", s.source_browse_tab == "latest", "latest".clone(), btn_h)
+            ui_source_browse_tab(mut v, "source-browse-tab-search", "Search", s.source_browse_tab == "search", "search".clone(), btn_h)
+        })
+        ui_rule(mut v, "source-browse-tabs-rule")
+        if s.source_browse_tab == "search" {
+            v.row("source-browse-search-bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.field("source-browse-search-query", "Search this source…", s.source_search_query.clone(), ui.FieldSpec { h: .Fixed { pt: field_h }, style: field_st }, on_source_search_query)
+                v.button_box("source-browse-search-submit", "Search", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.SubmitSourceSearch)
+            })
+            v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.SubmitSourceSearch)
+        }
+        if s.source_browse_busy {
+            v.row("source-browse-busy-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.text("source-browse-busy", "Contacting source…", muted_st)
+                v.spacer("source-browse-busy-spacer", .Fill, .Hug)
+                v.button_box("source-browse-cancel", "Cancel", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.CloseSourceBrowse)
+            })
+        }
+        if s.source_browse_error.len() > 0u64 {
+            v.col("source-browse-error-panel", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                ui_para(mut v, "source-browse-error", s.source_browse_error.clone(), error_st)
+                v.row("source-browse-error-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    v.button_box("source-browse-retry", "Retry", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.RefreshSourceBrowse)
                 })
-                if src.enabled && s.source_active_id == src.id {
-                    ui_rule(mut v, "source-browse-rule-${i}")
-                    v.col("source-browser-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-                        v.row("source-browser-head-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                            v.text("source-browser-title-${i}", "Browse this source", label_st)
-                            v.spacer("source-browser-head-spacer-${i}", .Fill, .Hug)
-                            if s.source_browse_busy {
-                                v.text("source-browse-busy-${i}", "Contacting source…", muted_st)
-                            }
-                            v.button_box("source-browse-close-${i}", "Close", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.CloseSourceSearch)
-                        })
-                        v.grid("source-browse-tabs-${i}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)], |mut v| {
-                            ui_source_browse_tab(mut v, "source-tab-popular-${i}", "Popular", s.source_browse_tab == "popular", "popular".clone(), btn_h)
-                            ui_source_browse_tab(mut v, "source-tab-latest-${i}", "Latest", s.source_browse_tab == "latest", "latest".clone(), btn_h)
-                            ui_source_browse_tab(mut v, "source-tab-search-${i}", "Search", s.source_browse_tab == "search", "search".clone(), btn_h)
-                        })
-                        ui_rule(mut v, "source-browse-tabs-rule-${i}")
-                        if s.source_browse_tab == "search" {
-                            v.row("source-search-bar-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                                v.field("source-search-query-${i}", "Search this source…", s.source_search_query.clone(), ui.FieldSpec { h: .Fixed { pt: field_h }, style: field_st }, on_source_search_query)
-                                v.button_box("source-search-submit-${i}", "Search", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.SubmitSourceSearch)
-                            })
+            })
+        }
+        if s.source_results.len() > 0u64 {
+            if s.source_results.len() > 1u64 {
+                v.row("source-browse-sort-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    v.spacer("source-browse-sort-spacer", .Fill, .Hug)
+                    v.button_box("source-browse-sort", ui_source_result_sort_label(s.source_result_sort.clone()), .Hug, .Fixed { pt: btn_h }, chip_st, Msg.CycleSourceResultSort)
+                })
+            }
+            let sorted_results = redspine_client.model.sort_source_results(s.source_results.clone(), s.source_result_sort.clone())
+            let rn = sorted_results.len()
+            let result_row_st = v.style(ui.Style {
+                pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 4.0 }
+            })
+            for ri in 0..rn {
+                let r = sorted_results[ri].clone()
+                if ri > 0u64 { ui_rule(mut v, "source-browse-result-rule-${ri}") }
+                let rtitle = if r.title.len() > 0u64 { r.title.clone() } else { "(untitled)".clone() }
+                v.col("source-browse-result-${ri}", ui.Box { w: .Fill, h: .Hug, style: result_row_st, gap: 4.0 }, |mut v| {
+                    v.text("source-browse-result-title-${ri}", rtitle, strong_st)
+                    if r.author.len() > 0u64 {
+                        v.text("source-browse-result-author-${ri}", r.author.clone(), caption_st)
+                    }
+                    if r.summary.len() > 0u64 {
+                        ui_para(mut v, "source-browse-result-summary-${ri}", r.summary.clone(), muted_st)
+                    }
+                    v.row("source-browse-result-actions-${ri}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        if r.in_library {
+                            ui_badge(mut v, "source-browse-result-inlib-${ri}", "In library", "ready")
+                        } else {
+                            v.button_box("source-browse-result-add-${ri}", "Add to library", .Hug, .Fixed { pt: btn_h }, accent_st, Msg.AddSourceToLibrary(r.remote_id.clone()))
                         }
-                        if s.source_browse_error.len() > 0u64 {
-                            ui_para(mut v, "source-browse-error-${i}", s.source_browse_error.clone(), error_st)
-                        }
-                        if s.source_results.len() > 0u64 {
-                            if s.source_results.len() > 1u64 {
-                                v.row("source-results-sort-row-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                                    v.spacer("source-results-sort-spacer-${i}", .Fill, .Hug)
-                                    v.button_box("source-results-sort-${i}", ui_source_result_sort_label(s.source_result_sort.clone()), .Hug, .Fixed { pt: btn_h }, chip_st, Msg.CycleSourceResultSort)
-                                })
-                            }
-                            let sorted_results = redspine_client.model.sort_source_results(s.source_results.clone(), s.source_result_sort.clone())
-                            let rn = sorted_results.len()
-                            for ri in 0..rn {
-                                let r = sorted_results[ri].clone()
-                                if ri > 0u64 { ui_rule(mut v, "source-result-rule-${i}-${ri}") }
-                                let rtitle = if r.title.len() > 0u64 { r.title.clone() } else { "(untitled)".clone() }
-                                let (c1, c2) = ui_cover_colors(ui_title_slot(rtitle.clone()))
-                                let cover_st = v.style(ui.Style {
-                                    gradient: .Some(ui.Gradient { from: c1, to: c2, vertical: true, rim_alpha: 0.16 }),
-                                    radius: redspine_client.theme.RADIUS_COVER,
-                                    border_w: 1.0,
-                                    border: .Some(redspine_client.theme.line_strong()),
-                                    clip_children: true
-                                })
-                                v.row("source-result-${i}-${ri}", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }, |mut v| {
-                                    v.col("source-result-cover-${i}-${ri}", ui.Box { w: .Fixed { pt: 52.0 }, h: .Fixed { pt: 76.0 }, style: cover_st, align: .Center, justify: .Center, pad: ui.Insets.all(5.0) }, |mut v| {
-                                        v.text_box("source-result-cover-title-${i}-${ri}", short_title(rtitle.clone(), 42u64), .Fill, .Hug, source_cover_title_st)
-                                    })
-                                    v.col("source-result-body-${i}-${ri}", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }, |mut v| {
-                                        v.text("source-result-title-${i}-${ri}", rtitle, strong_st)
-                                        if r.author.len() > 0u64 {
-                                            v.text("source-result-author-${i}-${ri}", r.author.clone(), caption_st)
-                                        }
-                                        if r.summary.len() > 0u64 {
-                                            ui_para(mut v, "source-result-summary-${i}-${ri}", r.summary.clone(), muted_st)
-                                        }
-                                        v.row("source-result-actions-${i}-${ri}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                                            if r.in_library {
-                                                v.text("source-result-inlib-${i}-${ri}", "In library", source_inlib_st)
-                                            } else {
-                                                v.button_box("source-result-add-${i}-${ri}", "Add to library", .Hug, .Fixed { pt: btn_h }, accent_st, Msg.AddSourceToLibrary(r.remote_id.clone()))
-                                            }
-                                            v.button_box("source-result-chapters-${i}-${ri}", "View chapters", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.FetchSourceChapters(r.remote_id.clone()))
-                                        })
-                                    })
-                                })
-                            }
-                            if s.source_add_busy {
-                                v.text("source-add-busy-${i}", "Adding to library…", muted_st)
-                            }
-                            if s.source_add_error.len() > 0u64 {
-                                ui_para(mut v, "source-add-error-${i}", s.source_add_error.clone(), error_st)
-                            }
-                        } else if !s.source_browse_busy && s.source_browse_error.len() == 0u64 {
-                            if s.source_browse_tab == "search" {
-                                v.text("source-browse-empty-${i}", "Search by title or author.", muted_st)
-                            } else {
-                                v.text("source-browse-empty-${i}", "No titles in this feed yet.", muted_st)
-                            }
-                        }
-                        if s.source_browse_has_more && s.source_browse_tab != "search" {
-                            v.row("source-load-more-row-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                                v.button_box("source-load-more-${i}", "Load more", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.LoadMoreSourceFeed)
-                            })
-                        }
-                        if s.source_chapters.len() > 0u64 {
-                            ui_rule(mut v, "source-chapters-rule-${i}")
-                            v.row("source-chapters-head-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                                v.text("source-chapters-heading-${i}", "Chapters", label_st)
-                                v.spacer("source-chapters-head-spacer-${i}", .Fill, .Hug)
-                                if s.source_chapters.len() > 1u64 {
-                                    let order_lbl = if s.source_chapters_newest_first { "Newest first".clone() } else { "Oldest first".clone() }
-                                    v.button_box("source-chapters-order-${i}", order_lbl, .Hug, .Fixed { pt: btn_h }, chip_st, Msg.ToggleSourceChaptersOrder)
-                                }
-                            })
-                            let sorted_chapters = redspine_client.model.sort_source_chapters(s.source_chapters.clone(), s.source_chapters_newest_first)
-                            let cn = sorted_chapters.len()
-                            for ci in 0..cn {
-                                let ch = sorted_chapters[ci].clone()
-                                let line = ""
-                                line.push_u64(ci + 1u64)
-                                line.push(". ")
-                                line.push(ui_source_chapter_line(ch))
-                                v.text("source-chapter-${i}-${ci}", line, body_st)
-                            }
-                        }
+                        v.button_box("source-browse-result-chapters-${ri}", "View chapters", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.FetchSourceChapters(r.remote_id.clone()))
                     })
+                })
+            }
+            if s.source_add_busy {
+                v.text("source-browse-add-busy", "Adding to library…", muted_st)
+            }
+            if s.source_add_error.len() > 0u64 {
+                ui_para(mut v, "source-browse-add-error", s.source_add_error.clone(), error_st)
+            }
+        } else if !s.source_browse_busy && s.source_browse_error.len() == 0u64 {
+            if s.source_browse_tab == "search" {
+                v.text("source-browse-empty", "Search by title or author.", muted_st)
+            } else {
+                v.text("source-browse-empty", "No titles in this feed yet.", muted_st)
+            }
+        }
+        if s.source_browse_has_more {
+            v.row("source-browse-load-more-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.button_box("source-browse-load-more", "Load more", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.LoadMoreSourceFeed)
+            })
+        }
+        if s.source_chapters.len() > 0u64 {
+            let chapter_panel_st = v.style(ui.Style {
+                bg: .Some(redspine_client.theme.bg_surface()),
+                radius: redspine_client.theme.RADIUS_CARD,
+                border_w: 1.0,
+                border: .Some(redspine_client.theme.line_faint()),
+                pad: ui.Insets.all(if narrow { 12.0 } else { 16.0 })
+            })
+            let chapter_count = ""
+            chapter_count.push_u64(s.source_chapters.len())
+            chapter_count.push(" chapters")
+            v.col("source-browse-chapters", ui.Box { w: .Fill, h: .Hug, style: chapter_panel_st, gap: 8.0 }, |mut v| {
+                v.row("source-browse-chapters-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    v.col("source-browse-chapters-head-copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        v.text("source-browse-chapters-heading", "Chapters", label_st)
+                        v.text("source-browse-chapters-count", chapter_count.clone(), caption_st)
+                    })
+                    if s.source_chapters.len() > 1u64 {
+                        let order_lbl = if s.source_chapters_newest_first { "Newest first".clone() } else { "Oldest first".clone() }
+                        v.button_box("source-browse-chapters-order", order_lbl, .Hug, .Fixed { pt: btn_h }, chip_st, Msg.ToggleSourceChaptersOrder)
+                    }
+                })
+                ui_rule(mut v, "source-browse-chapters-rule")
+                let sorted_chapters = redspine_client.model.sort_source_chapters(s.source_chapters.clone(), s.source_chapters_newest_first)
+                let cn = sorted_chapters.len()
+                for ci in 0..cn {
+                    let ch = sorted_chapters[ci].clone()
+                    if ci > 0u64 { ui_rule(mut v, "source-browse-chapter-rule-${ci}") }
+                    let line = ""
+                    line.push_u64(ci + 1u64)
+                    line.push(". ")
+                    line.push(ui_source_chapter_line(ch))
+                    v.text("source-browse-chapter-${ci}", line, body_st)
                 }
             })
         }
@@ -6136,6 +6200,10 @@ priv fn ui_explore_screen(mut v: ui.View<Msg>, s: redspine_client.model.Model, p
                 v.row("explore-sources-head", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
                     redspine_client.icons.icon(mut v, "explore-sources-icon", "explore", redspine_client.theme.accent_mark(), 20.0)
                     v.col("explore-sources-copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        if enabled_sources > 0u64 {
+                            v.on_click(Msg.OpenFirstEnabledSource)
+                            v.describe_click_label("Open source browser")
+                        }
                         v.text("explore-sources-title", "Browse sources", browse_title_st)
                         v.text("explore-sources-sub", browse_sub, muted_st)
                     })
@@ -6167,7 +6235,9 @@ priv fn ui_explore_screen(mut v: ui.View<Msg>, s: redspine_client.model.Model, p
                             } else {
                                 ui_badge(mut v, "explore-source-badge-${i}", "Disabled", "neutral")
                             }
-                            v.button_box("explore-source-search-${i}", "Browse", .Hug, .Fixed { pt: chip_h }, secondary_st, Msg.OpenExploreSource(src.id.clone()))
+                            if src.enabled {
+                                v.button_box("explore-source-search-${i}", "Browse", .Hug, .Fixed { pt: chip_h }, secondary_st, Msg.OpenExploreSource(src.id.clone()))
+                            }
                         })
                     }
                 }
@@ -8246,7 +8316,7 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                     })
                 })
             }
-            .Dashboard | .Catalog | .Explore | .Imports | .WorkDetail | .Devices | .Jobs | .Options => {
+            .Dashboard | .Catalog | .Explore | .SourceBrowse | .Imports | .WorkDetail | .Devices | .Jobs | .Options => {
                 let top_icon_btn_st = v.style(ui.Style {
                     bg: .Some(redspine_client.theme.transparent()),
                     hover_bg: .Some(redspine_client.theme.bg_elevated()),
@@ -8271,7 +8341,7 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                     v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, Msg.TogglePalette)
                     v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, Msg.TogglePalette)
                     v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseOverlays)
-                    if is_phone && s.screen != .WorkDetail {
+                    if is_phone && s.screen != .WorkDetail && s.screen != .SourceBrowse {
                         v.col("mobile-topbar", ui.Box { w: .Fill, h: .Hug, gap: 0.0, pad: ui.Insets { left: 12.0, top: 6.0, right: 6.0, bottom: 6.0 }, style: sidebar_st }, |mut v| {
                             v.row("mobile-brand-row", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, gap: 10.0, align: .Center }, |mut v| {
                                 ui_logo(mut v, "brand-logo", 30.0, app_shell)
@@ -8295,7 +8365,7 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                             v.col("rail-rule-top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider_st }, |mut _v| {})
                             ui_rail_item(mut v, "nav-home", "home", "Home", s.screen == .Dashboard, Msg.GotoDashboard)
                             ui_rail_item(mut v, "nav-catalog", "library", "Library", s.screen == .Catalog || s.screen == .WorkDetail, Msg.GotoCatalog)
-                            ui_rail_item(mut v, "nav-explore", "explore", "Explore", s.screen == .Explore, Msg.GotoExplore)
+                            ui_rail_item(mut v, "nav-explore", "explore", "Explore", s.screen == .Explore || s.screen == .SourceBrowse, Msg.GotoExplore)
                             v.col("rail-rule-mid", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider_st }, |mut _v| {})
                             ui_rail_item(mut v, "nav-imports", "imports", "Imports", s.screen == .Imports, Msg.GotoImports)
                             ui_rail_item(mut v, "nav-jobs", "activity", "Activity", s.screen == .Jobs, Msg.GotoJobs)
@@ -8340,7 +8410,7 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                         })
                         ui_nav_item(mut v, "nav-home", "home", "Home", "Home", s.screen == .Dashboard, Msg.GotoDashboard)
                         ui_nav_item(mut v, "nav-catalog", "library", "Library", "Library", (s.screen == .Catalog && s.media_kind_filter.len() == 0u64) || s.screen == .WorkDetail, Msg.GotoCatalog)
-                        ui_nav_item(mut v, "nav-explore", "explore", "Explore", "Explore", s.screen == .Explore, Msg.GotoExplore)
+                        ui_nav_item(mut v, "nav-explore", "explore", "Explore", "Explore", s.screen == .Explore || s.screen == .SourceBrowse, Msg.GotoExplore)
                         v.row("side-media-head", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 10.0, top: 8.0, right: 4.0, bottom: 2.0 } }, |mut v| {
                             v.text("side-media-label", "MEDIA", nav_section_st)
                         })
@@ -8391,7 +8461,7 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                                 .None => ()
                             }
                         }
-                        if s.screen != .Dashboard && s.screen != .WorkDetail && !(is_phone && s.screen == .Catalog) {
+                        if s.screen != .Dashboard && s.screen != .WorkDetail && s.screen != .SourceBrowse && !(is_phone && s.screen == .Catalog) {
                             v.row("topbar", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
                                 v.col("title-block", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
                                     if s.screen == .Catalog {
@@ -9361,7 +9431,7 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                                 })
                                 })
                                 v.col("options-group-sources", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
-                                ui_overline_label(mut v, "options-section-sources", "SOURCES & DISCOVERY")
+                                ui_overline_label(mut v, "options-section-sources", "SOURCES")
                                 ui_sources_panel(mut v, s.clone(), panel_st, heading_st, strong_st, body_st, muted_st, caption_st, label_st, error_st, accent_st, secondary_st, danger_ghost_st, field_st, compact, narrow, mobile)
                                 })
                                 if mobile {
@@ -9380,6 +9450,8 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                                     })
                                 }
                             })
+                        } else if s.screen == .SourceBrowse {
+                            ui_source_browse_screen(mut v, s.clone(), heading_st, strong_st, body_st, muted_st, caption_st, label_st, error_st, accent_st, secondary_st, field_st, compact, narrow, mobile)
                         } else {
                             ui_work_detail_screen(mut v, s.clone(), st, vw, app_shell, is_phone, is_fold_rail, compact, narrow)
                         }
@@ -9402,7 +9474,7 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                             v.grid("mobile-nav", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)], |mut v| {
                                 ui_mobile_nav_item(mut v, "nav-home", "home", "Home", "Home", s.screen == .Dashboard, Msg.GotoDashboard)
                                 ui_mobile_nav_item(mut v, "nav-catalog", "library", "Library", "Library", s.screen == .Catalog || s.screen == .WorkDetail, Msg.GotoCatalog)
-                                ui_mobile_nav_item(mut v, "nav-explore", "explore", "Explore", "Explore", s.screen == .Explore, Msg.GotoExplore)
+                                ui_mobile_nav_item(mut v, "nav-explore", "explore", "Explore", "Explore", s.screen == .Explore || s.screen == .SourceBrowse, Msg.GotoExplore)
                                 ui_mobile_nav_item(mut v, "nav-more", "more", "More", "More", more_active, Msg.ToggleMore)
                             })
                         })
@@ -9921,6 +9993,8 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.RemoveSource(id) => s.delete_source(id)
         Msg.OpenSourceSearch(id) => s.open_source_search(id)
         Msg.CloseSourceSearch => s.close_source_search()
+        Msg.CloseSourceBrowse => s.close_source_browse()
+        Msg.RefreshSourceBrowse => s.refresh_source_browse()
         Msg.SourceBrowseTab(tab) => s.select_source_browse_tab(tab)
         Msg.SourceSearchQueryChanged(value) => {
             s.source_search_query = move value
@@ -9939,10 +10013,7 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.CycleSourceResultSort => s.cycle_source_result_sort()
         Msg.ToggleSourceChaptersOrder => s.toggle_source_chapters_order()
         Msg.ToggleExploreShelfSort => s.toggle_explore_shelf_sort()
-        Msg.OpenExploreSource(id) => {
-            s.enter_options()
-            s.open_source_search(id)
-        }
+        Msg.OpenExploreSource(id) => s.open_source_search(id)
     }
     if s.notice is .Some && s.notice_remaining_ms > 0u64 && !s.notice_tick_scheduled {
         s.notice_tick_scheduled = true
