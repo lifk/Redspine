@@ -2787,6 +2787,72 @@ test "source actions emit requests and update local state cleanly" {
     assert model.sources[0u64].enabled && model.sources_error == "boom"
 }
 
+test "builtin source templates are valid opt-in html descriptors" {
+    let templates = redspine_client.model.builtin_source_templates()
+    assert templates.len() == 2u64
+    assert templates[0u64].id == "asura-scans"
+    assert templates[0u64].name == "Asura Scans"
+    assert templates[0u64].media_kind == "manga"
+    assert templates[0u64].language == "en"
+    assert templates[0u64].host == "asuracomic.net"
+    assert templates[1u64].id == "novgo-net"
+    assert templates[1u64].name == "NovGo"
+    assert templates[1u64].media_kind == "light_novel"
+    assert templates[1u64].language == "en"
+    assert templates[1u64].host == "novgo.net"
+    assert !templates[0u64].descriptor_json.contains("\n")
+    assert !templates[1u64].descriptor_json.contains("\n")
+    let av = parse_val(templates[0u64].descriptor_json.clone())
+    let am = av.get("manifest") ?? std.json.Value.Null
+    assert redspine_client.model.field_str(am, "id") == "asura-scans"
+    assert redspine_client.model.field_str(am, "descriptor_type") == "html"
+    assert templates[0u64].descriptor_json.contains("\"descriptor_type\":\"html\"")
+    let nv = parse_val(templates[1u64].descriptor_json.clone())
+    let nm = nv.get("manifest") ?? std.json.Value.Null
+    assert redspine_client.model.field_str(nm, "id") == "novgo-net"
+    assert redspine_client.model.field_str(nm, "descriptor_type") == "html"
+    assert templates[1u64].descriptor_json.contains("\"descriptor_type\":\"html\"")
+}
+
+test "install source template emits POST and keeps source disabled by default" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "csrf-src".clone() }
+    model.install_source_template("asura-scans")
+    assert model.source_install_busy && model.source_install_error == ""
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "POST" && req.path == "/api/v1/sources" && req.kind == redspine_client.model.Await.SourceInstall && req.csrf == "csrf-src"
+    assert req.body.contains("\"id\":\"asura-scans\"")
+    assert req.body.contains("\"allowed_hosts\":[\"asuracomic.net\"]")
+    assert req.body.contains("\"descriptor_type\":\"html\"")
+    assert !req.body.contains("\"enabled\"")
+    let bv = parse_val(req.body.clone())
+    let bm = bv.get("manifest") ?? std.json.Value.Null
+    assert redspine_client.model.field_str(bm, "id") == "asura-scans"
+    model.on_response(201u32, "{\"id\":\"asura-scans\",\"name\":\"Asura Scans\",\"version\":\"1.0.0\",\"media_kind\":\"manga\",\"language\":\"en\",\"enabled\":false,\"allowed_hosts\":[\"asuracomic.net\"]}")
+    assert !model.source_install_busy && model.source_install_error == "" && model.source_install_json == "" && !model.source_install_open
+    assert model.sources.len() == 1u64 && model.sources[0u64].id == "asura-scans" && !model.sources[0u64].enabled
+    model.install_source_template("   ")
+    assert model.source_install_error.contains("Unknown") && model.outbox.take() is .None
+}
+
+test "source installed helper filters builtin templates" {
+    let installed: Vec<redspine_client.model.SourcePluginItem> = [
+        redspine_client.model.SourcePluginItem { id: "asura-scans".clone(), name: "Asura Scans".clone() },
+    ]
+    assert redspine_client.model.source_installed(installed.clone(), "asura-scans")
+    assert !redspine_client.model.source_installed(installed.clone(), "novgo-net")
+    let available: Vec<str> = []
+    let templates = redspine_client.model.builtin_source_templates()
+    let n = templates.len()
+    for i in 0..n {
+        if !redspine_client.model.source_installed(installed.clone(), templates[i].id.clone()) {
+            available.push(templates[i].id.clone())
+        }
+    }
+    assert available.len() == 1u64 && available[0u64] == "novgo-net"
+    let none: Vec<redspine_client.model.SourcePluginItem> = []
+    assert !redspine_client.model.source_installed(none, "asura-scans")
+}
+
 test "source search and chapter browsing requests emit JSON and track errors" {
     let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "csrf-src".clone() }
     model.sources = [redspine_client.model.SourcePluginItem { id: "manga-a".clone(), name: "Manga A".clone(), enabled: true, allowed_hosts: ["api.example.com".clone()] }]
