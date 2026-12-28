@@ -2922,3 +2922,207 @@ test "mark finished advances to next chapter or closes at the end" {
     assert redspine_client.model.field_str(parse_val(lreq.body), "status") == "finished"
 }
 
+test "add source result to library posts metadata, chapters and opens returned work" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "csrf-src".clone() }
+    model.source_active_id = "manga-a".clone()
+    model.source_results = [
+        redspine_client.model.SourceSearchResult { source_id: "manga-a".clone(), remote_id: "r1".clone(), title: "Dune Manga".clone(), author: "Frank Herbert".clone(), summary: "Desert".clone(), url: "https://example.com/r1".clone() },
+    ]
+    model.source_chapters = [
+        redspine_client.model.SourceChapterResult { source_id: "manga-a".clone(), remote_id: "c1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), title: "First".clone() },
+    ]
+    model.source_chapters_remote_id = "r1".clone()
+    model.add_source_result_to_library("r1")
+    assert model.source_add_busy && model.source_add_error == ""
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "POST" && req.path == "/api/v1/sources/manga-a/add-to-library"
+    assert req.kind == redspine_client.model.Await.SourceAddToLibrary && req.csrf == "csrf-src"
+    let bv = parse_val(req.body)
+    assert redspine_client.model.field_str(bv, "remote_id") == "r1"
+    assert redspine_client.model.field_str(bv, "title") == "Dune Manga"
+    assert redspine_client.model.field_str(bv, "author") == "Frank Herbert"
+    assert redspine_client.model.field_str(bv, "summary") == "Desert"
+    assert redspine_client.model.field_str(bv, "url") == "https://example.com/r1"
+    let chs = bv.get("chapters") ?? std.json.Value.Null
+    assert chs is .List
+    let c0 = chs.at(0u64) ?? std.json.Value.Null
+    assert redspine_client.model.field_str(c0, "remote_id") == "c1"
+    assert redspine_client.model.field_str(c0, "title") == "First"
+    model.on_response(201u32, "{\"work_id\":\"w1\",\"media_kind\":\"manga\",\"chapters_added\":2,\"already_in_library\":false}")
+    assert !model.source_add_busy && model.source_add_error == ""
+    assert model.screen == redspine_client.model.Screen.WorkDetail && model.work_detail_id == "w1"
+    match model.notice.clone() {
+        .Some(n) => assert n.text == "Added to library · 2 chapters"
+        .None => assert false
+    }
+    let wreq = unwrap_req(move model.outbox.take())
+    assert wreq.method == "GET" && wreq.path == "/api/v1/works/w1" && wreq.kind == redspine_client.model.Await.WorkDetail
+    let breq = unwrap_req(move model.outbox.take())
+    assert breq.method == "GET" && breq.kind == redspine_client.model.Await.Works
+}
+
+test "add source result omits empty optional fields and handles already in library" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "csrf-src".clone() }
+    model.source_active_id = "manga-a".clone()
+    model.source_results = [
+        redspine_client.model.SourceSearchResult { remote_id: "r2".clone(), title: "No Extras".clone() },
+    ]
+    model.add_source_result_to_library("r2")
+    let req = unwrap_req(move model.outbox.take())
+    let bv = parse_val(req.body)
+    assert bv.get_view("author") is .None
+    assert bv.get_view("summary") is .None
+    assert bv.get_view("url") is .None
+    assert bv.get_view("chapters") is .None
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"media_kind\":\"manga\",\"chapters_added\":1,\"already_in_library\":true}")
+    assert model.work_detail_id == "w1" && model.screen == redspine_client.model.Screen.WorkDetail
+    match model.notice.clone() {
+        .Some(n) => assert n.text == "Already in library · +1 new chapters"
+        .None => assert false
+    }
+}
+
+test "sync work chapters posts sync, notes added or up to date and refreshes chapters" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-sync".clone() }
+    model.sync_work_chapters()
+    assert model.chapters_sync_busy && model.chapters_sync_note == "" && model.chapters_sync_error == ""
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "POST" && req.path == "/api/v1/works/w1/chapters/sync"
+    assert req.kind == redspine_client.model.Await.WorkChaptersSync && req.csrf == "csrf-sync"
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"source_id\":\"manga-a\",\"chapters_added\":2,\"total_chapters\":7}")
+    assert !model.chapters_sync_busy && model.chapters_sync_note == "Added 2 new chapters" && model.chapters_sync_error == ""
+    let chapters_req = unwrap_req(move model.outbox.take())
+    assert chapters_req.method == "GET" && chapters_req.path == "/api/v1/works/w1/chapters" && chapters_req.kind == redspine_client.model.Await.WorkChapters
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"next_unread_chapter_id\":\"\",\"chapters\":[]}")
+
+    model.sync_work_chapters()
+    let req2 = unwrap_req(move model.outbox.take())
+    assert req2.kind == redspine_client.model.Await.WorkChaptersSync
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"source_id\":\"manga-a\",\"chapters_added\":0,\"total_chapters\":7}")
+    assert model.chapters_sync_note == "Up to date" && model.chapters_sync_error == ""
+    let _ = move model.outbox.take()
+
+    model.sync_work_chapters()
+    let _ = unwrap_req(move model.outbox.take())
+    model.on_response(404u32, "{\"detail\":\"source link not found\"}")
+    assert model.chapters_sync_note == "Not linked to a source" && model.chapters_sync_error == ""
+
+    model.sync_work_chapters()
+    let _ = unwrap_req(move model.outbox.take())
+    model.on_response(409u32, "{\"code\":\"source_disabled\",\"detail\":\"source plugin is disabled\"}")
+    assert model.chapters_sync_error == "Linked source is disabled" && model.chapters_sync_note == ""
+}
+
+test "enabled source count counts enabled plugins" {
+    let sources: Vec<redspine_client.model.SourcePluginItem> = [
+        redspine_client.model.SourcePluginItem { id: "a".clone(), enabled: true },
+        redspine_client.model.SourcePluginItem { id: "b".clone(), enabled: false },
+        redspine_client.model.SourcePluginItem { id: "c".clone(), enabled: true },
+    ]
+    assert redspine_client.model.enabled_source_count(sources) == 2u64
+    let none: Vec<redspine_client.model.SourcePluginItem> = []
+    assert redspine_client.model.enabled_source_count(none) == 0u64
+}
+
+test "refresh all source chapters posts bulk refresh and notices counts" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "csrf-src".clone() }
+    model.refresh_all_source_chapters()
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "POST" && req.path == "/api/v1/sources/refresh-chapters"
+    assert req.kind == redspine_client.model.Await.SourcesRefreshAll && req.csrf == "csrf-src"
+    model.on_response(200u32, "{\"checked\":3,\"added\":5,\"errors\":0}")
+    match model.notice.clone() {
+        .Some(n) => assert n.text == "Checked 3 series · +5 new chapters"
+        .None => assert false
+    }
+}
+
+test "filter sort sources filters kind and enabled and orders enabled name kind" {
+    let sources: Vec<redspine_client.model.SourcePluginItem> = [
+        redspine_client.model.SourcePluginItem { id: "s1".clone(), name: "Zeta Manga".clone(), media_kind: "manga".clone(), enabled: true },
+        redspine_client.model.SourcePluginItem { id: "s2".clone(), name: "alpha LN".clone(), media_kind: "light_novel".clone(), enabled: false },
+        redspine_client.model.SourcePluginItem { id: "s3".clone(), name: "Beta Manga".clone(), media_kind: "manga".clone(), enabled: true },
+        redspine_client.model.SourcePluginItem { id: "s4".clone(), name: "Gamma Web".clone(), media_kind: "webtoon".clone(), enabled: true },
+    ]
+    let by_enabled = redspine_client.model.filter_sort_sources(sources.clone(), "", false, "enabled")
+    assert by_enabled.len() == 4u64
+    assert by_enabled[0u64].id == "s3" && by_enabled[1u64].id == "s4" && by_enabled[2u64].id == "s1" && by_enabled[3u64].id == "s2"
+    let by_name = redspine_client.model.filter_sort_sources(sources.clone(), "", false, "name")
+    assert by_name[0u64].id == "s2" && by_name[1u64].id == "s3" && by_name[2u64].id == "s4" && by_name[3u64].id == "s1"
+    let by_kind = redspine_client.model.filter_sort_sources(sources.clone(), "", false, "kind")
+    assert by_kind[0u64].id == "s2" && by_kind[1u64].id == "s3" && by_kind[2u64].id == "s1" && by_kind[3u64].id == "s4"
+    let manga = redspine_client.model.filter_sort_sources(sources.clone(), "manga", false, "name")
+    assert manga.len() == 2u64 && manga[0u64].id == "s3" && manga[1u64].id == "s1"
+    let enabled_only = redspine_client.model.filter_sort_sources(sources.clone(), "", true, "name")
+    assert enabled_only.len() == 3u64 && enabled_only[0u64].id == "s3" && enabled_only[1u64].id == "s4" && enabled_only[2u64].id == "s1"
+    let none: Vec<redspine_client.model.SourcePluginItem> = []
+    assert redspine_client.model.filter_sort_sources(none, "", false, "enabled").len() == 0u64
+}
+
+test "sort source results preserves default and orders by title or author" {
+    let results: Vec<redspine_client.model.SourceSearchResult> = [
+        redspine_client.model.SourceSearchResult { source_id: "m".clone(), remote_id: "r1".clone(), title: "Zeta".clone(), author: "Author Z".clone() },
+        redspine_client.model.SourceSearchResult { source_id: "m".clone(), remote_id: "r2".clone(), title: "alpha".clone(), author: "Author M".clone() },
+        redspine_client.model.SourceSearchResult { source_id: "m".clone(), remote_id: "r3".clone(), title: "Beta".clone(), author: "Author A".clone() },
+    ]
+    let def = redspine_client.model.sort_source_results(results.clone(), "default")
+    assert def[0u64].remote_id == "r1" && def[1u64].remote_id == "r2" && def[2u64].remote_id == "r3"
+    let title = redspine_client.model.sort_source_results(results.clone(), "title")
+    assert title[0u64].remote_id == "r2" && title[1u64].remote_id == "r3" && title[2u64].remote_id == "r1"
+    let author = redspine_client.model.sort_source_results(results.clone(), "author")
+    assert author[0u64].remote_id == "r3" && author[1u64].remote_id == "r2" && author[2u64].remote_id == "r1"
+}
+
+test "sort source chapters orders newest or oldest including fractional numbers" {
+    let chapters: Vec<redspine_client.model.SourceChapterResult> = [
+        redspine_client.model.SourceChapterResult { source_id: "m".clone(), remote_id: "c1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone() },
+        redspine_client.model.SourceChapterResult { source_id: "m".clone(), remote_id: "c2".clone(), chapter_number: 2.0, chapter_label: "Ch. 2".clone() },
+        redspine_client.model.SourceChapterResult { source_id: "m".clone(), remote_id: "c15".clone(), chapter_number: 1.5, chapter_label: "Ch. 1.5".clone() },
+    ]
+    let newest = redspine_client.model.sort_source_chapters(chapters.clone(), true)
+    assert newest[0u64].remote_id == "c2" && newest[1u64].remote_id == "c15" && newest[2u64].remote_id == "c1"
+    let oldest = redspine_client.model.sort_source_chapters(chapters.clone(), false)
+    assert oldest[0u64].remote_id == "c1" && oldest[1u64].remote_id == "c15" && oldest[2u64].remote_id == "c2"
+}
+
+test "sort facet counts orders by name or descending count then name" {
+    let items: Vec<redspine_client.model.FacetCount> = [
+        redspine_client.model.FacetCount { name: "Fantasy".clone(), count: 5u64 },
+        redspine_client.model.FacetCount { name: "Sci-Fi".clone(), count: 9u64 },
+        redspine_client.model.FacetCount { name: "Action".clone(), count: 5u64 },
+        redspine_client.model.FacetCount { name: "Drama".clone(), count: 2u64 },
+    ]
+    let by_name = redspine_client.model.sort_facet_counts(items.clone(), false)
+    assert by_name[0u64].name == "Action" && by_name[1u64].name == "Drama" && by_name[2u64].name == "Fantasy" && by_name[3u64].name == "Sci-Fi"
+    let by_count = redspine_client.model.sort_facet_counts(items.clone(), true)
+    assert by_count[0u64].name == "Sci-Fi" && by_count[1u64].name == "Action" && by_count[2u64].name == "Fantasy" && by_count[3u64].name == "Drama"
+}
+
+test "explore and source filter toggles cycle through their states" {
+    let model = redspine_client.model.Model {}
+    assert model.explore_source_sort == "enabled" && model.source_result_sort == "default"
+    assert model.source_chapters_newest_first && model.explore_shelf_sort == "name"
+    model.set_explore_source_kind("manga")
+    assert model.explore_source_kind == "manga"
+    model.toggle_explore_source_enabled_only()
+    assert model.explore_source_enabled_only
+    model.cycle_explore_source_sort()
+    assert model.explore_source_sort == "name"
+    model.cycle_explore_source_sort()
+    assert model.explore_source_sort == "kind"
+    model.cycle_explore_source_sort()
+    assert model.explore_source_sort == "enabled"
+    model.cycle_source_result_sort()
+    assert model.source_result_sort == "title"
+    model.cycle_source_result_sort()
+    assert model.source_result_sort == "author"
+    model.cycle_source_result_sort()
+    assert model.source_result_sort == "default"
+    model.toggle_source_chapters_order()
+    assert !model.source_chapters_newest_first
+    model.toggle_explore_shelf_sort()
+    assert model.explore_shelf_sort == "count"
+    model.toggle_explore_shelf_sort()
+    assert model.explore_shelf_sort == "name"
+}
+

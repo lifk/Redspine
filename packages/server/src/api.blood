@@ -92,6 +92,9 @@ priv const ROUTE_SOURCE_DELETE: u32 = 89u32
 priv const ROUTE_SOURCE_SEARCH: u32 = 90u32
 priv const ROUTE_SOURCE_CHAPTERS: u32 = 91u32
 priv const ROUTE_SOURCE_PAGES: u32 = 92u32
+priv const ROUTE_SOURCE_ADD_TO_LIBRARY: u32 = 93u32
+priv const ROUTE_WORK_CHAPTERS_SYNC: u32 = 94u32
+priv const ROUTE_SOURCES_REFRESH_CHAPTERS: u32 = 95u32
 
 priv const API_CSP: str = "default-src 'none'; frame-ancestors 'none'"
 priv const ADMIN_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
@@ -348,6 +351,9 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/search", ROUTE_SOURCE_SEARCH, work_buf)?
         b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/chapters", ROUTE_SOURCE_CHAPTERS, work_buf)?
         b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/pages", ROUTE_SOURCE_PAGES, work_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/add-to-library", ROUTE_SOURCE_ADD_TO_LIBRARY, work_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/works/{id}/chapters/sync", ROUTE_WORK_CHAPTERS_SYNC, work_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/sources/refresh-chapters", ROUTE_SOURCES_REFRESH_CHAPTERS, work_buf)?
         b.add_with_plan(http.Method.Get, "/api/v1/works/{id}/reading", ROUTE_WORK_READING, discard)?
         b.add_with_plan(http.Method.Patch, "/api/v1/works/{id}/read-status", ROUTE_WORK_READ_STATUS, work_buf)?
         b.add_with_plan(http.Method.Get, "/api/v1/works/{id}/chapters", ROUTE_WORK_CHAPTERS_GET, discard)?
@@ -542,6 +548,15 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         }
         if rid == ROUTE_SOURCE_PAGES {
             return http.Outcome.Reply(handle_source_pages(req))
+        }
+        if rid == ROUTE_SOURCE_ADD_TO_LIBRARY {
+            return http.Outcome.Reply(handle_source_add_to_library(req))
+        }
+        if rid == ROUTE_WORK_CHAPTERS_SYNC {
+            return http.Outcome.Reply(handle_work_chapters_sync(req))
+        }
+        if rid == ROUTE_SOURCES_REFRESH_CHAPTERS {
+            return http.Outcome.Reply(handle_sources_refresh_chapters(req))
         }
         if rid == ROUTE_WORK_READING {
             return http.Outcome.Reply(handle_work_reading(req))
@@ -2016,6 +2031,315 @@ fn handle_source_pages(req: http.Request) -> http.Response
         pages: pages,
     })
 }
+
+@derive(std.Json)
+struct AddToLibraryRequest {
+    remote_id: str,
+    title: str,
+    author: Option<str> = Option.None,
+    summary: Option<str> = Option.None,
+    cover_url: Option<str> = Option.None,
+    url: Option<str> = Option.None,
+    chapters: Option<Vec<SourceChapterItem>> = Option.None,
+}
+
+@derive(std.Json)
+pub struct AddToLibraryResponse {
+    pub work_id: str,
+    pub media_kind: str,
+    pub chapters_added: u64,
+    pub already_in_library: bool,
+}
+
+@derive(std.Json)
+pub struct ChapterSyncResponse {
+    pub work_id: str,
+    pub source_id: str,
+    pub chapters_added: u64,
+    pub total_chapters: u64,
+}
+
+@derive(std.Json)
+pub struct SourceRefreshResponse {
+    pub checked: u64,
+    pub added: u64,
+    pub errors: u64,
+}
+
+enum SourceChapterFetchError {
+    Fetch { err: SourceFetchError },
+    Parse { detail: str },
+}
+
+/// Shared chapter fetch path: descriptor decode, validated HTTPS fetch, JSON/HTML executor.
+fn source_fetch_chapter_items(source: StoredSource, remote_id: str) -> Result<Vec<SourceChapterItem>, SourceChapterFetchError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    let desc: SourceDescriptor = match source_decode_descriptor(source) {
+        .Some(d) => d,
+        .None => return Result.Err(SourceChapterFetchError.Parse { detail: "source descriptor is invalid".clone() }),
+    }
+    let dtype: str = source_descriptor_type(desc)
+    let html_spec: Option<HtmlEndpointSpec> = if dtype == "html" {
+        match desc.html_chapters {
+            .Some(s) => Option.Some(s),
+            .None => return Result.Err(SourceChapterFetchError.Parse { detail: "html descriptor is missing html_chapters".clone() }),
+        }
+    } else {
+        Option.None
+    }
+    let endpoint_url: str = match html_spec {
+        .Some(s) => s.url.clone(),
+        .None => desc.chapters.url.clone(),
+    }
+    let rendered: str = render_url_template(endpoint_url, "".clone(), remote_id, "".clone())
+    let body: str = match fetch_source_text(rendered, source.allowed_hosts.clone()) {
+        .Ok(b) => b,
+        .Err(e) => return Result.Err(SourceChapterFetchError.Fetch { err: e }),
+    }
+    if dtype == "html" {
+        match html_spec {
+            .Some(s) => match exec_chapters_html(source.id.clone(), body, s) {
+                .Ok(v) => Result.Ok(v),
+                .Err(detail) => Result.Err(SourceChapterFetchError.Parse { detail: detail }),
+            },
+            .None => Result.Err(SourceChapterFetchError.Parse { detail: "html descriptor is missing html_chapters".clone() }),
+        }
+    } else {
+        match exec_chapters_json(source.id.clone(), body, desc.chapters) {
+            .Ok(v) => Result.Ok(v),
+            .Err(detail) => Result.Err(SourceChapterFetchError.Parse { detail: detail }),
+        }
+    }
+}
+
+fn source_chapter_error_detail(e: SourceChapterFetchError) -> str {
+    match e {
+        .Fetch { err } => match err {
+            .Blocked { detail } => "blocked: ${detail}",
+            .Request { detail } => "request: ${detail}",
+            .TooLarge { detail } => "too large: ${detail}",
+            .Timeout { detail } => "timeout: ${detail}",
+            .HttpStatus { status } => "upstream returned HTTP ${status}",
+            .InvalidUtf8 => "upstream response is not valid UTF-8".clone(),
+            .Network { detail } => "network: ${detail}",
+        },
+        .Parse { detail } => detail.clone(),
+    }
+}
+
+fn source_chapter_error_response(e: SourceChapterFetchError) -> http.Response {
+    match e {
+        .Fetch { err } => source_fetch_problem(err),
+        .Parse { detail } => problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+    }
+}
+
+fn sync_work_link_with_source(link: WorkSourceLink, source: StoredSource, now_ms_val: u64) -> Result<ChapterSyncResponse, SourceChapterFetchError>
+    needs { sql.Db, std.sys.Random, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    match source_fetch_chapter_items(source, link.remote_id.clone()) {
+        .Ok(items) => {
+            let added: u64 = import_source_chapters(link.work_id.clone(), link.source_id.clone(), items, now_ms_val)
+            let total: u64 = count_chapters(link.work_id.clone())
+            let _ = update_source_link_check(link.work_id.clone(), link.source_id.clone(), now_ms_val, "".clone())
+            Result.Ok(ChapterSyncResponse {
+                work_id: link.work_id.clone(),
+                source_id: link.source_id.clone(),
+                chapters_added: added,
+                total_chapters: total,
+            })
+        }
+        .Err(e) => {
+            let detail: str = source_chapter_error_detail(e)
+            let _ = update_source_link_check(link.work_id.clone(), link.source_id.clone(), now_ms_val, detail)
+            Result.Err(e)
+        }
+    }
+}
+
+/// Syncs every work linked to an installed, enabled source; never aborts on a single failure.
+pub fn refresh_all_source_links(now_ms_val: u64) -> SourceRefreshResponse
+    needs { sql.Db, std.sys.Random, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    let links: Vec<WorkSourceLink> = list_all_source_links()
+    let checked: u64 = 0u64
+    let added: u64 = 0u64
+    let errors: u64 = 0u64
+    for i in 0..links.len() {
+        let link: WorkSourceLink = links[i].clone()
+        let source: StoredSource = match get_source(link.source_id.clone()) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        if !source.enabled {
+            continue
+        }
+        checked += 1u64
+        match sync_work_link_with_source(link, source, now_ms_val) {
+            .Ok(res) => {
+                added += res.chapters_added
+            }
+            .Err(_) => {
+                errors += 1u64
+            }
+        }
+    }
+    SourceRefreshResponse { checked: checked, added: added, errors: errors }
+}
+
+/// POST /api/v1/sources/{id}/add-to-library — create or reuse a work linked to a source series.
+fn handle_source_add_to_library(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Random, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    let source: StoredSource = match get_source(source_id.clone()) {
+        .Some(s) => s,
+        .None => return error_404_detail("source not found"),
+    }
+    let text: str = match source_read_body(req) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let input: AddToLibraryRequest = try {
+        std.json.decode<AddToLibraryRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown add-to-library field"),
+    }
+    let remote_id: str = input.remote_id.trim().clone()
+    if remote_id.len() == 0u64 {
+        return error_422("remote_id is required")
+    }
+    let title: str = input.title.trim().clone()
+    if title.len() == 0u64 {
+        return error_422("title is required")
+    }
+    let now: i64 = now_ms()
+    let now_u: u64 = if now > 0i64 { now.to_u64() } else { 0u64 }
+    match find_work_by_source(source_id.clone(), remote_id.clone()) {
+        .Some(work_id) => {
+            let remote_url: str = match trim_optional_text(input.url.clone()) {
+                .Some(u) => u,
+                .None => match get_work_source_link(work_id.clone()) {
+                    .Some(link) => link.remote_url,
+                    .None => "".clone(),
+                },
+            }
+            let _ = upsert_work_source_link(work_id.clone(), source_id.clone(), remote_id.clone(), remote_url, now_u)
+            let added: u64 = match input.chapters.clone() {
+                .Some(items) => import_source_chapters(work_id.clone(), source_id.clone(), items, now_u),
+                .None => 0u64,
+            }
+            let media_kind: str = get_media_kind(work_id.clone())
+            return http.Response.json(200u16, AddToLibraryResponse {
+                work_id: work_id,
+                media_kind: media_kind,
+                chapters_added: added,
+                already_in_library: true,
+            })
+        }
+        .None => (),
+    }
+    let author_opt: Option<str> = trim_optional_text(input.author.clone())
+    let description: Option<str> = trim_optional_text(input.summary.clone())
+    let remote_url: str = trim_optional_text(input.url.clone()) ?? "".clone()
+    let fetched_items: Option<Vec<SourceChapterItem>> = input.chapters.clone()
+    let did_fetch: bool = false
+    if source.enabled {
+        match fetched_items {
+            .None => {
+                match source_fetch_chapter_items(source, remote_id.clone()) {
+                    .Ok(items) => {
+                        fetched_items = Option.Some(items)
+                        did_fetch = true
+                    }
+                    .Err(e) => return source_chapter_error_response(e),
+                }
+            }
+            .Some(_) => (),
+        }
+    }
+    let work_id: str = match new_uuid() {
+        .Some(v) => v,
+        .None => return error_500(),
+    }
+    let authors: Vec<str> = Vec.new<str>()
+    match author_opt {
+        .Some(a) => authors.push(a),
+        .None => (),
+    }
+    let meta: WorkCreateMeta = WorkCreateMeta {}
+    let _created: WorkView = try {
+        create_work(work_id.clone(), title, authors, Option.None, description, meta, now)?
+    } catch {
+        _ => return error_500(),
+    }
+    if !set_media_kind(work_id.clone(), source.media_kind.clone(), now_u) {
+        return error_500()
+    }
+    if !upsert_work_source_link(work_id.clone(), source_id.clone(), remote_id.clone(), remote_url, now_u) {
+        return error_500()
+    }
+    let added: u64 = match fetched_items {
+        .Some(items) => {
+            let n: u64 = import_source_chapters(work_id.clone(), source_id.clone(), items, now_u)
+            if did_fetch {
+                let _ = update_source_link_check(work_id.clone(), source_id.clone(), now_u, "".clone())
+            }
+            n
+        }
+        .None => 0u64,
+    }
+    http.Response.json(201u16, AddToLibraryResponse {
+        work_id: work_id,
+        media_kind: source.media_kind.clone(),
+        chapters_added: added,
+        already_in_library: false,
+    })
+}
+
+/// POST /api/v1/works/{id}/chapters/sync — refresh chapters for one linked work.
+fn handle_work_chapters_sync(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Random, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let work_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("work not found"),
+    }
+    let link: WorkSourceLink = match get_work_source_link(work_id.clone()) {
+        .Some(l) => l,
+        .None => return error_404_detail("source link not found"),
+    }
+    let source: StoredSource = match load_enabled_source(link.source_id.clone()) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let now: i64 = now_ms()
+    let now_u: u64 = if now > 0i64 { now.to_u64() } else { 0u64 }
+    match sync_work_link_with_source(link, source, now_u) {
+        .Ok(res) => http.Response.json(200u16, res),
+        .Err(e) => source_chapter_error_response(e),
+    }
+}
+
+/// POST /api/v1/sources/refresh-chapters — bulk refresh all links to enabled sources.
+fn handle_sources_refresh_chapters(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Random, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let now: i64 = now_ms()
+    let now_u: u64 = if now > 0i64 { now.to_u64() } else { 0u64 }
+    http.Response.json(200u16, refresh_all_source_links(now_u))
+}
+
 @derive(sql.Row)
 struct AssetPagesRow {
     id: str,

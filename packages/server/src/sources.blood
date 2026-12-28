@@ -1157,3 +1157,163 @@ pub fn delete_source(id: str) -> bool needs { sql.Db } {
         _ => false,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Work <-> source links and chapter imports
+// ---------------------------------------------------------------------------
+
+pub struct WorkSourceLink {
+    pub work_id: str,
+    pub source_id: str,
+    pub remote_id: str,
+    pub remote_url: str,
+    pub last_checked_at: i64,
+    pub last_error: str,
+    pub created_at: i64,
+}
+
+@derive(sql.Row)
+struct WorkSourceLinkRow {
+    work_id: str,
+    source_id: str,
+    remote_id: str,
+    remote_url: str,
+    last_checked_at: i64,
+    last_error: str,
+    created_at: i64,
+}
+
+fn work_source_link_from_row(r: WorkSourceLinkRow) -> WorkSourceLink {
+    WorkSourceLink {
+        work_id: r.work_id.clone(),
+        source_id: r.source_id.clone(),
+        remote_id: r.remote_id.clone(),
+        remote_url: r.remote_url.clone(),
+        last_checked_at: r.last_checked_at,
+        last_error: r.last_error.clone(),
+        created_at: r.created_at,
+    }
+}
+
+const WORK_SOURCE_LINK_SELECT: str = "SELECT work_id AS work_id, source_id AS source_id, remote_id AS remote_id, remote_url AS remote_url, last_checked_at AS last_checked_at, last_error AS last_error, created_at AS created_at FROM work_source_link"
+
+pub fn get_work_source_link(work_id: str) -> Option<WorkSourceLink> needs { sql.Db } {
+    let q: str = "${WORK_SOURCE_LINK_SELECT} WHERE work_id = ? ORDER BY created_at ASC, source_id ASC LIMIT 1"
+    let row: Option<WorkSourceLinkRow> = try {
+        sql.query_opt<WorkSourceLinkRow>(q, [sql.text(work_id)])?
+    } catch {
+        _ => return Option.None,
+    }
+    match row {
+        .Some(r) => Option.Some(work_source_link_from_row(r)),
+        .None => Option.None,
+    }
+}
+
+pub fn find_work_by_source(source_id: str, remote_id: str) -> Option<str> needs { sql.Db } {
+    let row: Option<WorkSourceLinkRow> = try {
+        sql.query_opt<WorkSourceLinkRow>(
+            "${WORK_SOURCE_LINK_SELECT} WHERE source_id = ? AND remote_id = ? LIMIT 1",
+            [sql.text(source_id), sql.text(remote_id)],
+        )?
+    } catch {
+        _ => return Option.None,
+    }
+    match row {
+        .Some(r) => Option.Some(r.work_id.clone()),
+        .None => Option.None,
+    }
+}
+
+pub fn upsert_work_source_link(work_id: str, source_id: str, remote_id: str, remote_url: str, now_ms: u64) -> bool needs { sql.Db } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO work_source_link (work_id, source_id, remote_id, remote_url, last_checked_at, last_error, created_at) VALUES (?, ?, ?, ?, 0, '', ?) ON CONFLICT(work_id, source_id) DO UPDATE SET remote_id = excluded.remote_id, remote_url = excluded.remote_url",
+            [
+                sql.text(work_id),
+                sql.text(source_id),
+                sql.text(remote_id),
+                sql.text(remote_url),
+                sql.int(now_ms.to_i64()),
+            ],
+        )?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn list_all_source_links() -> Vec<WorkSourceLink> needs { sql.Db } {
+    let rows: Vec<WorkSourceLinkRow> = try {
+        sql.query_as<WorkSourceLinkRow>(
+            "${WORK_SOURCE_LINK_SELECT} ORDER BY source_id ASC, created_at ASC, work_id ASC",
+            [],
+        )?
+    } catch {
+        _ => return Vec.new<WorkSourceLink>(),
+    }
+    let out: Vec<WorkSourceLink> = Vec.with_capacity<WorkSourceLink>(rows.len())
+    for i in 0..rows.len() {
+        out.push(work_source_link_from_row(rows[i].clone()))
+    }
+    out
+}
+
+pub fn update_source_link_check(work_id: str, source_id: str, last_checked_at: u64, last_error: str) -> bool needs { sql.Db } {
+    try {
+        let changed: i64 = sql.exec(
+            "UPDATE work_source_link SET last_checked_at = ?, last_error = ? WHERE work_id = ? AND source_id = ?",
+            [
+                sql.int(last_checked_at.to_i64()),
+                sql.text(last_error),
+                sql.text(work_id),
+                sql.text(source_id),
+            ],
+        )?
+        changed > 0i64
+    } catch {
+        _ => false,
+    }
+}
+
+/// Inserts only source chapters not already attached to the work; never updates or deletes existing rows.
+pub fn import_source_chapters(work_id: str, source_id: str, items: Vec<SourceChapterItem>, now_ms: u64) -> u64
+    needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let added: u64 = 0u64
+    for i in 0..items.len() {
+        let remote_chapter_id: str = items[i].remote_id.trim().clone()
+        if remote_chapter_id.len() == 0u64 { continue }
+        let inserted: bool = try {
+            let existing: i64 = sql.scalar<i64>(
+                "SELECT count(*) FROM work_chapter WHERE work_id = ? AND source_id = ? AND source_chapter_id = ?",
+                [
+                    sql.text(work_id.clone()),
+                    sql.text(source_id.clone()),
+                    sql.text(remote_chapter_id.clone()),
+                ],
+            )?
+            if existing > 0i64 {
+                false
+            } else {
+                let _chapter: ChapterView = create_chapter(
+                    work_id.clone(),
+                    items[i].chapter_number,
+                    items[i].chapter_label.trim().clone(),
+                    items[i].title.trim().clone(),
+                    items[i].volume_number.clone(),
+                    Option.None,
+                    0u64,
+                    Option.Some(source_id.clone()),
+                    Option.Some(remote_chapter_id.clone()),
+                    items[i].published_at.clone(),
+                    now_ms,
+                )?
+                true
+            }
+        } catch {
+            _ => false,
+        }
+        if inserted { added += 1u64 }
+    }
+    added
+}

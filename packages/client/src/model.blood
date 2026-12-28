@@ -89,6 +89,9 @@ pub enum Await {
     SourceDelete
     SourceSearch
     SourceChapters
+    SourceAddToLibrary
+    WorkChaptersSync
+    SourcesRefreshAll
 }
 
 pub struct Work {
@@ -941,6 +944,18 @@ pub struct Model {
     pub source_pending_toggle_id: str = ""
     pub source_pending_toggle_enabled: bool = false
     pub source_pending_delete_id: str = ""
+    pub source_add_busy: bool = false
+    pub source_add_error: str = ""
+    pub source_chapters_remote_id: str = ""
+    pub explore_source_kind: str = ""
+    pub explore_source_enabled_only: bool = false
+    pub explore_source_sort: str = "enabled"
+    pub source_result_sort: str = "default"
+    pub source_chapters_newest_first: bool = true
+    pub explore_shelf_sort: str = "name"
+    pub chapters_sync_busy: bool = false
+    pub chapters_sync_note: str = ""
+    pub chapters_sync_error: str = ""
     /// Incremented on screen navigation / content-changing actions so scroll containers remount at top.
     pub view_rev: u64 = 0u64
     /// Library browser state: page index, view mode (0=Grid, 1=List, 2=Table).
@@ -1404,6 +1419,183 @@ pub fn source_chapters_body(remote_id: str) -> str {
     let o = std.json.object()
     o.push("remote_id", json_str(remote_id.trim()))
     o.finish().encode()
+}
+
+pub fn source_add_to_library_path(id: str) -> str {
+    let out = source_path(id)
+    out.push("/add-to-library")
+    out
+}
+
+pub fn source_add_to_library_body(item: SourceSearchResult, chapters: Vec<SourceChapterResult>, include_chapters: bool) -> str {
+    let o = std.json.object()
+    o.push("remote_id", json_str(item.remote_id.trim()))
+    o.push("title", json_str(item.title.trim()))
+    let author = item.author.trim()
+    if author.len() > 0u64 { o.push("author", json_str(author)) }
+    let summary = item.summary.trim()
+    if summary.len() > 0u64 { o.push("summary", json_str(summary)) }
+    let url = item.url.trim()
+    if url.len() > 0u64 { o.push("url", json_str(url)) }
+    if include_chapters && chapters.len() > 0u64 {
+        let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let cn = chapters.len()
+        for i in 0..cn {
+            let ch = chapters[i].clone()
+            let co = std.json.object()
+            co.push("source_id", json_str(ch.source_id))
+            co.push("remote_id", json_str(ch.remote_id))
+            co.push("chapter_number", std.json.Value.from_f64(ch.chapter_number))
+            co.push("chapter_label", json_str(ch.chapter_label))
+            co.push("title", json_str(ch.title))
+            co.push("volume_number", std.json.Value.Null)
+            co.push("published_at", std.json.Value.Null)
+            std.buf.push(mut list, co.finish())
+        }
+        o.push("chapters", std.json.Value.List { items: move list })
+    }
+    o.finish().encode()
+}
+
+pub fn work_chapters_sync_path(id: str) -> str {
+    let s = work_chapters_path(id)
+    s.push("/sync")
+    s
+}
+
+pub fn sources_refresh_chapters_path() -> str {
+    "/api/v1/sources/refresh-chapters"
+}
+
+pub fn enabled_source_count(sources: Vec<SourcePluginItem>) -> u64 {
+    let count = 0u64
+    let n = sources.len()
+    for i in 0..n {
+        if sources[i].enabled { count = count + 1u64 }
+    }
+    count
+}
+
+priv fn source_plugin_cmp(a: SourcePluginItem, b: SourcePluginItem, sort: str) -> std.Ordering {
+    if sort == "name" {
+        let c: std.Ordering = std.text.cmp(std.text.lower(a.name.clone()), std.text.lower(b.name.clone()))
+        match c {
+            .Equal => {}
+            _ => return c
+        }
+        return std.text.cmp(a.id.clone(), b.id.clone())
+    }
+    if sort == "kind" {
+        let kc: std.Ordering = std.text.cmp(std.text.lower(a.media_kind.clone()), std.text.lower(b.media_kind.clone()))
+        match kc {
+            .Equal => {}
+            _ => return kc
+        }
+        let nc: std.Ordering = std.text.cmp(std.text.lower(a.name.clone()), std.text.lower(b.name.clone()))
+        match nc {
+            .Equal => {}
+            _ => return nc
+        }
+        return std.text.cmp(a.id.clone(), b.id.clone())
+    }
+    if a.enabled != b.enabled {
+        if a.enabled { return std.Ordering.Less }
+        return std.Ordering.Greater
+    }
+    let nc: std.Ordering = std.text.cmp(std.text.lower(a.name.clone()), std.text.lower(b.name.clone()))
+    match nc {
+        .Equal => {}
+        _ => return nc
+    }
+    std.text.cmp(a.id.clone(), b.id.clone())
+}
+
+pub fn filter_sort_sources(sources: Vec<SourcePluginItem>, kind: str, enabled_only: bool, sort: str) -> Vec<SourcePluginItem> {
+    let out: Vec<SourcePluginItem> = Vec.with_capacity<SourcePluginItem>(sources.len())
+    let k = kind.trim()
+    let n = sources.len()
+    for i in 0..n {
+        let src = sources[i].clone()
+        if k.len() > 0u64 && src.media_kind != k { continue }
+        if enabled_only && !src.enabled { continue }
+        out.push(src)
+    }
+    let mode = if sort == "name" || sort == "kind" { sort.clone() } else { "enabled".clone() }
+    out.sort_by(|a: SourcePluginItem, b: SourcePluginItem| -> std.Ordering { source_plugin_cmp(a, b, mode.clone()) })
+    out
+}
+
+priv fn source_result_cmp(a: SourceSearchResult, b: SourceSearchResult, sort: str) -> std.Ordering {
+    if sort == "author" {
+        let ac: std.Ordering = std.text.cmp(std.text.lower(a.author.clone()), std.text.lower(b.author.clone()))
+        match ac {
+            .Equal => {}
+            _ => return ac
+        }
+    }
+    let tc: std.Ordering = std.text.cmp(std.text.lower(a.title.clone()), std.text.lower(b.title.clone()))
+    match tc {
+        .Equal => {}
+        _ => return tc
+    }
+    let rc: std.Ordering = std.text.cmp(a.remote_id.clone(), b.remote_id.clone())
+    match rc {
+        .Equal => {}
+        _ => return rc
+    }
+    std.text.cmp(a.source_id.clone(), b.source_id.clone())
+}
+
+pub fn sort_source_results(results: Vec<SourceSearchResult>, sort: str) -> Vec<SourceSearchResult> {
+    let out: Vec<SourceSearchResult> = Vec.with_capacity<SourceSearchResult>(results.len())
+    let n = results.len()
+    for i in 0..n { out.push(results[i].clone()) }
+    let mode = sort.trim().clone()
+    if mode == "title" || mode == "author" {
+        out.sort_by(|a: SourceSearchResult, b: SourceSearchResult| -> std.Ordering { source_result_cmp(a, b, mode.clone()) })
+    }
+    out
+}
+
+priv fn source_chapter_cmp(a: SourceChapterResult, b: SourceChapterResult, newest_first: bool) -> std.Ordering {
+    if a.chapter_number > b.chapter_number {
+        if newest_first { return std.Ordering.Less }
+        return std.Ordering.Greater
+    }
+    if a.chapter_number < b.chapter_number {
+        if newest_first { return std.Ordering.Greater }
+        return std.Ordering.Less
+    }
+    let rc: std.Ordering = std.text.cmp(a.remote_id.clone(), b.remote_id.clone())
+    match rc {
+        .Equal => {}
+        _ => return rc
+    }
+    std.text.cmp(a.chapter_label.clone(), b.chapter_label.clone())
+}
+
+pub fn sort_source_chapters(chapters: Vec<SourceChapterResult>, newest_first: bool) -> Vec<SourceChapterResult> {
+    let out: Vec<SourceChapterResult> = Vec.with_capacity<SourceChapterResult>(chapters.len())
+    let n = chapters.len()
+    for i in 0..n { out.push(chapters[i].clone()) }
+    out.sort_by(|a: SourceChapterResult, b: SourceChapterResult| -> std.Ordering { source_chapter_cmp(a, b, newest_first) })
+    out
+}
+
+priv fn facet_count_cmp(a: FacetCount, b: FacetCount, by_count: bool) -> std.Ordering {
+    if by_count {
+        if a.count > b.count { return std.Ordering.Less }
+        if a.count < b.count { return std.Ordering.Greater }
+    }
+    std.text.cmp(std.text.lower(a.name.clone()), std.text.lower(b.name.clone()))
+}
+
+pub fn sort_facet_counts(items: Vec<FacetCount>, by_count: bool) -> Vec<FacetCount> {
+    let out: Vec<FacetCount> = Vec.with_capacity<FacetCount>(items.len())
+    let n = items.len()
+    for i in 0..n { out.push(items[i].clone()) }
+    out.sort_by(|a: FacetCount, b: FacetCount| -> std.Ordering { facet_count_cmp(a, b, by_count) })
+    out
 }
 
 pub fn work_detail_path(id: str) -> str {
@@ -3704,12 +3896,17 @@ fn Model.reset_sources_state(mut m: Model) {
     m.source_pending_toggle_id = ""
     m.source_pending_toggle_enabled = false
     m.source_pending_delete_id = ""
+    m.source_add_busy = false
+    m.source_add_error = ""
+    m.source_chapters_remote_id = ""
 }
 
 priv fn Model.clear_source_browse(mut m: Model) {
     m.source_active_id = ""
     m.source_results.clear()
     m.source_chapters.clear()
+    m.source_chapters_remote_id = ""
+    m.source_add_error = ""
     m.source_browse_error = ""
 }
 
@@ -3870,6 +4067,38 @@ pub fn Model.delete_source(mut m: Model, id: str) {
     m.source_pending_delete_id = sid
 }
 
+pub fn Model.set_explore_source_kind(mut m: Model, kind: str) {
+    m.explore_source_kind = kind.trim().clone()
+}
+
+pub fn Model.toggle_explore_source_enabled_only(mut m: Model) {
+    m.explore_source_enabled_only = !m.explore_source_enabled_only
+}
+
+pub fn Model.cycle_explore_source_sort(mut m: Model) {
+    let next = ""
+    if m.explore_source_sort == "enabled" { next = "name" }
+    else if m.explore_source_sort == "name" { next = "kind" }
+    else { next = "enabled" }
+    m.explore_source_sort = move next
+}
+
+pub fn Model.cycle_source_result_sort(mut m: Model) {
+    let next = ""
+    if m.source_result_sort == "default" { next = "title" }
+    else if m.source_result_sort == "title" { next = "author" }
+    else { next = "default" }
+    m.source_result_sort = move next
+}
+
+pub fn Model.toggle_source_chapters_order(mut m: Model) {
+    m.source_chapters_newest_first = !m.source_chapters_newest_first
+}
+
+pub fn Model.toggle_explore_shelf_sort(mut m: Model) {
+    m.explore_shelf_sort = if m.explore_shelf_sort == "name" { "count".clone() } else { "name".clone() }
+}
+
 pub fn Model.open_source_search(mut m: Model, id: str) {
     let sid = id.trim().clone()
     let n = m.sources.len()
@@ -3885,6 +4114,8 @@ pub fn Model.open_source_search(mut m: Model, id: str) {
         m.source_search_query = ""
         m.source_results.clear()
         m.source_chapters.clear()
+        m.source_chapters_remote_id = ""
+        m.source_add_error = ""
     }
     m.source_active_id = sid
     m.source_browse_error = ""
@@ -3909,8 +4140,10 @@ pub fn Model.search_source(mut m: Model) {
     }
     m.source_browse_busy = true
     m.source_browse_error = ""
+    m.source_add_error = ""
     m.source_results.clear()
     m.source_chapters.clear()
+    m.source_chapters_remote_id = ""
     let body = source_search_body(query)
     let path = source_search_path(sid)
     let req_id = m.outbox.enqueue("POST", path, body, m.csrf.clone(), .SourceSearch)
@@ -3935,13 +4168,76 @@ pub fn Model.fetch_source_chapters(mut m: Model, remote_id: str) {
     m.source_browse_busy = true
     m.source_browse_error = ""
     m.source_chapters.clear()
+    m.source_chapters_remote_id = rid.clone()
     let body = source_chapters_body(rid)
     let path = source_chapters_path(sid)
     let req_id = m.outbox.enqueue("POST", path, body, m.csrf.clone(), .SourceChapters)
     if req_id == 0u64 {
         m.source_browse_busy = false
+        m.source_chapters_remote_id = ""
         m.source_browse_error = "A request is already in progress"
     }
+}
+
+pub fn Model.add_source_result_to_library(mut m: Model, remote_id: str) {
+    if m.source_add_busy { return }
+    let sid = m.source_active_id.trim().clone()
+    if sid.len() == 0u64 {
+        m.source_add_error = "Open a source first"
+        return
+    }
+    let rid = remote_id.trim().clone()
+    if rid.len() == 0u64 {
+        m.source_add_error = "Choose a search result first"
+        return
+    }
+    let found = false
+    let item: SourceSearchResult = SourceSearchResult {}
+    let n = m.source_results.len()
+    for i in 0..n {
+        if m.source_results[i].remote_id == rid {
+            item = m.source_results[i].clone()
+            found = true
+        }
+    }
+    if !found {
+        m.source_add_error = "Search result not found"
+        return
+    }
+    m.source_add_error = ""
+    m.source_add_busy = true
+    let include_chapters = m.source_chapters.len() > 0u64 && (m.source_chapters_remote_id.len() == 0u64 || m.source_chapters_remote_id == rid)
+    let body = source_add_to_library_body(item.clone(), m.source_chapters.clone(), include_chapters)
+    let path = source_add_to_library_path(sid)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf.clone(), .SourceAddToLibrary)
+    if req_id == 0u64 {
+        m.source_add_busy = false
+        m.source_add_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_all_source_chapters(mut m: Model) {
+    m.sources_error = ""
+    let path = sources_refresh_chapters_path()
+    let req_id = m.outbox.enqueue("POST", path, "", m.csrf.clone(), .SourcesRefreshAll)
+    if req_id == 0u64 {
+        m.sources_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.open_first_enabled_source(mut m: Model) {
+    let n = m.sources.len()
+    let chosen = "".clone()
+    let found = false
+    for i in 0..n {
+        if !found && m.sources[i].enabled {
+            chosen = m.sources[i].id.clone()
+            found = true
+        }
+    }
+    if !found || chosen.len() == 0u64 { return }
+    m.enter_options()
+    m.open_source_search(chosen)
 }
 
 fn options_u64(raw: str, fallback: u64) -> u64 {
@@ -5354,6 +5650,9 @@ pub fn Model.reset_chapter_state(mut m: Model) {
     m.chapter_error = ""
     m.chapter_pending_id = ""
     m.chapter_pending_status = ""
+    m.chapters_sync_busy = false
+    m.chapters_sync_note = ""
+    m.chapters_sync_error = ""
 }
 
 pub fn Model.request_work_chapters(mut m: Model) {
@@ -5372,6 +5671,23 @@ pub fn Model.refresh_work_chapters(mut m: Model) {
     if m.work_detail_id.len() == 0 { return }
     m.work_chapters_loaded = false
     if !m.work_chapters_loading { m.request_work_chapters() }
+}
+
+pub fn Model.sync_work_chapters(mut m: Model) {
+    if m.chapters_sync_busy { return }
+    if m.work_detail_id.len() == 0u64 {
+        m.chapters_sync_error = "Open a book first"
+        return
+    }
+    m.chapters_sync_busy = true
+    m.chapters_sync_note = ""
+    m.chapters_sync_error = ""
+    let path = work_chapters_sync_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("POST", path, "", m.csrf, .WorkChaptersSync)
+    if req_id == 0u64 {
+        m.chapters_sync_busy = false
+        m.chapters_sync_error = "A request is already in progress"
+    }
 }
 
 priv fn Model.maybe_request_chapters(mut m: Model) {
@@ -6211,6 +6527,9 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .SourceDelete => m.on_source_delete(status, body)
         .SourceSearch => m.on_source_search(status, body)
         .SourceChapters => m.on_source_chapters(status, body)
+        .SourceAddToLibrary => m.on_source_add_to_library(status, body)
+        .WorkChaptersSync => m.on_work_chapters_sync(status, body)
+        .SourcesRefreshAll => m.on_sources_refresh_all(status, body)
         .None => {}
     }
 }
@@ -7819,6 +8138,7 @@ priv fn Model.on_source_chapters(mut m: Model, status: u32, body: str) {
     if status == 200u32 {
         if m.source_active_id.len() == 0u64 {
             m.source_chapters.clear()
+            m.source_chapters_remote_id = ""
             return
         }
         m.source_chapters = parse_source_chapters(body)
@@ -7830,6 +8150,115 @@ priv fn Model.on_source_chapters(mut m: Model, status: u32, body: str) {
         return
     }
     m.source_browse_error = problem_message(status, body, "Could not load source chapters")
+}
+
+priv fn Model.on_source_add_to_library(mut m: Model, status: u32, body: str) {
+    m.source_add_busy = false
+    if status == 200u32 || status == 201u32 {
+        let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => {
+            m.source_add_error = "Unexpected response from server"
+            return
+        } }
+        let work_id = field_str(v, "work_id")
+        if work_id.len() == 0u64 {
+            m.source_add_error = "Unexpected response from server"
+            return
+        }
+        let added = field_u64(v, "chapters_added")
+        let already = field_bool(v, "already_in_library") || status == 200u32
+        let notice = "".clone()
+        if already {
+            notice.push("Already in library · +")
+            notice.push_u64(added)
+            notice.push(" new chapters")
+        } else {
+            notice.push("Added to library · ")
+            notice.push_u64(added)
+            notice.push(" chapters")
+        }
+        m.source_add_error = ""
+        m.notify_done(notice)
+        m.open_work(work_id)
+        if !m.works_loading {
+            m.works_loading = true
+            m.works_error = ""
+            let path = catalog_works_path(m)
+            let id = m.outbox.enqueue("GET", path.clone(), "", "", .Works)
+            if id == 0u64 {
+                m.works_loading = false
+            } else {
+                m.works_cache_key = path
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.source_add_error = problem_message(status, body, "Could not add to library")
+}
+
+priv fn Model.on_work_chapters_sync(mut m: Model, status: u32, body: str) {
+    m.chapters_sync_busy = false
+    if status == 200u32 {
+        let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => {
+            m.chapters_sync_error = "Unexpected response from server"
+            return
+        } }
+        let added = field_u64(v, "chapters_added")
+        if added > 0u64 {
+            let note = "Added ".clone()
+            note.push_u64(added)
+            note.push(" new chapters")
+            m.chapters_sync_note = move note
+        } else {
+            m.chapters_sync_note = "Up to date".clone()
+        }
+        m.chapters_sync_error = ""
+        m.refresh_work_chapters()
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    if status == 404u32 {
+        m.chapters_sync_note = "Not linked to a source".clone()
+        m.chapters_sync_error = ""
+        return
+    }
+    if status == 409u32 {
+        m.chapters_sync_note = ""
+        m.chapters_sync_error = "Linked source is disabled".clone()
+        return
+    }
+    m.chapters_sync_note = ""
+    m.chapters_sync_error = problem_message(status, body, "Could not sync chapters")
+}
+
+priv fn Model.on_sources_refresh_all(mut m: Model, status: u32, body: str) {
+    if status == 200u32 {
+        let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => {
+            m.sources_error = "Unexpected response from server"
+            return
+        } }
+        let checked = field_u64(v, "checked")
+        let added = field_u64(v, "added")
+        let notice = "Checked ".clone()
+        notice.push_u64(checked)
+        notice.push(" series · +")
+        notice.push_u64(added)
+        notice.push(" new chapters")
+        m.sources_error = ""
+        m.notify_done(notice)
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.sources_error = problem_message(status, body, "Could not refresh source chapters")
 }
 
 priv fn Model.on_jobs(mut m: Model, status: u32, body: str) {
