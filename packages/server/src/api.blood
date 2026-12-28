@@ -1040,6 +1040,7 @@ fn handle_works_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.
             .Err(_) => return error_500(),
         }
         items[i].has_file = has
+        items[i].unread_chapters = count_unread_chapters(items[i].id.clone(), user_id.clone())
         match get_work_source_link(items[i].id.clone()) {
             .Some(link) => {
                 items[i].source_id = Option.Some(link.source_id.clone())
@@ -2261,20 +2262,26 @@ fn handle_source_chapters(req: http.Request) -> http.Response
         .None => desc.chapters.url.clone(),
     }
     let rendered: str = render_url_template(endpoint_url, "".clone(), remote_id.clone(), "".clone())
-    let body: str = match fetch_source_text_typed(rendered, source.allowed_hosts.clone(), dtype == "html") {
+    let page_body: str = match fetch_source_text_typed(rendered, source.allowed_hosts.clone(), dtype == "html") {
         .Ok(b) => b,
         .Err(e) => return source_fetch_problem(e),
     }
     let chapters: Vec<SourceChapterItem> = if dtype == "html" {
         match html_spec {
-            .Some(s) => match exec_chapters_html(source.id.clone(), body, s) {
-                .Ok(v) => v,
-                .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+            .Some(s) => {
+                let body: str = match resolve_chapters_fetch_body(source.clone(), s.clone(), page_body.clone()) {
+                    .Ok(b) => b,
+                    .Err(e) => return source_chapter_error_response(e),
+                }
+                match exec_chapters_html(source.id.clone(), body, s) {
+                    .Ok(v) => v,
+                    .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+                }
             },
             .None => return problem_response(502u16, "Bad Gateway", "source_parse_failed", "html descriptor is missing html_chapters"),
         }
     } else {
-        match exec_chapters_json(source.id.clone(), body, desc.chapters) {
+        match exec_chapters_json(source.id.clone(), page_body, desc.chapters) {
             .Ok(v) => v,
             .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
         }
@@ -2415,6 +2422,26 @@ enum SourceChapterFetchError {
     Parse { detail: str },
 }
 
+/// Runs the optional two-step AJAX chapter fetch for HTML descriptors.
+fn resolve_chapters_fetch_body(source: StoredSource, spec: HtmlEndpointSpec, page_body: str) -> Result<str, SourceChapterFetchError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    if !chapters_ajax_configured(spec.clone()) {
+        return Result.Ok(page_body.clone())
+    }
+    let ajax_url: str = match resolve_chapters_ajax_url(page_body.clone(), spec) {
+        .Some(v) => v,
+        .None => return Result.Err(SourceChapterFetchError.Parse { detail: "html_chapters could not extract the novel id for AJAX chapters".clone() }),
+    }
+    match url_allowed_for_source(ajax_url.clone(), source.allowed_hosts.clone()) {
+        .Ok(()) => (),
+        .Err(detail) => return Result.Err(SourceChapterFetchError.Fetch { err: SourceFetchError.Blocked { detail: detail } }),
+    }
+    match fetch_source_text_typed(ajax_url, source.allowed_hosts.clone(), true) {
+        .Ok(v) => Result.Ok(v),
+        .Err(e) => Result.Err(SourceChapterFetchError.Fetch { err: e }),
+    }
+}
+
 /// Shared chapter fetch path: descriptor decode, validated HTTPS fetch, JSON/HTML executor.
 fn source_fetch_chapter_items(source: StoredSource, remote_id: str) -> Result<Vec<SourceChapterItem>, SourceChapterFetchError>
     needs { redspine_egress.TlsNative, std.mem.Arena } {
@@ -2436,20 +2463,26 @@ fn source_fetch_chapter_items(source: StoredSource, remote_id: str) -> Result<Ve
         .None => desc.chapters.url.clone(),
     }
     let rendered: str = render_url_template(endpoint_url, "".clone(), remote_id, "".clone())
-    let body: str = match fetch_source_text_typed(rendered, source.allowed_hosts.clone(), dtype == "html") {
+    let page_body: str = match fetch_source_text_typed(rendered, source.allowed_hosts.clone(), dtype == "html") {
         .Ok(b) => b,
         .Err(e) => return Result.Err(SourceChapterFetchError.Fetch { err: e }),
     }
     if dtype == "html" {
         match html_spec {
-            .Some(s) => match exec_chapters_html(source.id.clone(), body, s) {
-                .Ok(v) => Result.Ok(v),
-                .Err(detail) => Result.Err(SourceChapterFetchError.Parse { detail: detail }),
+            .Some(s) => {
+                let body: str = match resolve_chapters_fetch_body(source.clone(), s.clone(), page_body.clone()) {
+                    .Ok(b) => b,
+                    .Err(e) => return Result.Err(e),
+                }
+                match exec_chapters_html(source.id.clone(), body, s) {
+                    .Ok(v) => Result.Ok(v),
+                    .Err(detail) => Result.Err(SourceChapterFetchError.Parse { detail: detail }),
+                }
             },
             .None => Result.Err(SourceChapterFetchError.Parse { detail: "html descriptor is missing html_chapters".clone() }),
         }
     } else {
-        match exec_chapters_json(source.id.clone(), body, desc.chapters) {
+        match exec_chapters_json(source.id.clone(), page_body, desc.chapters) {
             .Ok(v) => Result.Ok(v),
             .Err(detail) => Result.Err(SourceChapterFetchError.Parse { detail: detail }),
         }

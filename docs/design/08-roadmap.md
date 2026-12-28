@@ -5,7 +5,11 @@
 
 No calendar dates are promised. Milestones are ordered by dependency and risk. Effort labels are relative (S/M/L), not estimates in weeks. The reference stack is **Blood-first** (ADR-005/006/009/013/014/015/016); Rust/Rune are donor/fallback only.
 
-### Current status (2026-12-27)
+### Current status (2026-12-28)
+
+> **See [`15-unified-roadmap.md`](15-unified-roadmap.md)** for the current prioritized **Done / TODO** gap list across all four pillars (**Grimmory + OpenBooks + Mihon + LNReader**).
+>
+> **2026-12-28 updates (`e50366d`):** Delivered `media_kind` + `work_chapter`, server CBZ ingest, declarative JSON/HTML source plugins, `asura-scans` **v1.4.0** JSON API (`{offset}`, `is_premium` skipped), `novgo-net` **v1.2.0** (`div.con` covers), allowlisted cached server image proxy with 1000-file eviction, Mihon-style `SourceBrowse` cover grid, Library origin badges, cover persistence + HTML stripping on add-to-library, external-source Work Detail cleanup, Options submenus, Android HTTP repaint fix, online manga/webtoon **and** pure-Blood Light Novel text chapter reader, fullscreen center-tap overlay HUD, pinch/double-tap-hold zoom bridge, and 2-pass `inSampleSize` decoding. Latest checks: `blood check` OK, client **105/105**, Android core **53/53**, server `sources_tests` **17/17**, `sources_html_tests` **16/16**, `api_tests` **17/17**.
 
 The original milestone plan below is kept as the ordering/rationale record; the product has progressed through **M0–M6** plus follow-up phases:
 

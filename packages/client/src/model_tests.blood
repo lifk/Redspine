@@ -2501,11 +2501,11 @@ test "physical copy filter, work shelves sheet, options prefetch, and request bo
     assert rm.request_sheet_open && rm.acq_query == "Dune Messiah" && rm.acq_author == "Frank Herbert"
 }
 test "works parse media_kind with book default and preserve manga and light_novel" {
-    let body = "{\"items\":[{\"id\":\"w1\",\"title\":\"Plain\"},{\"id\":\"w2\",\"title\":\"Manga\",\"media_kind\":\"manga\"},{\"id\":\"w3\",\"title\":\"Novel\",\"media_kind\":\"light_novel\"},{\"id\":\"w4\",\"title\":\"Strip\",\"media_kind\":\"webtoon\"}],\"next_cursor\":null}"
+    let body = "{\"items\":[{\"id\":\"w1\",\"title\":\"Plain\"},{\"id\":\"w2\",\"title\":\"Manga\",\"media_kind\":\"manga\",\"unread_chapters\":3},{\"id\":\"w3\",\"title\":\"Novel\",\"media_kind\":\"light_novel\"},{\"id\":\"w4\",\"title\":\"Strip\",\"media_kind\":\"webtoon\"}],\"next_cursor\":null}"
     let items = unwrap_works(move redspine_client.model.parse_works(body))
     assert items.len() == 4u64
-    assert items[0u64].media_kind == "book"
-    assert items[1u64].media_kind == "manga"
+    assert items[0u64].media_kind == "book" && items[0u64].unread_chapters == 0u64
+    assert items[1u64].media_kind == "manga" && items[1u64].unread_chapters == 3u64
     assert items[2u64].media_kind == "light_novel"
     assert items[3u64].media_kind == "webtoon"
     let single = match redspine_client.model.parse_single_work("{\"id\":\"w5\",\"title\":\"Solo\"}") {
@@ -2916,7 +2916,7 @@ test "source actions emit requests and update local state cleanly" {
 
 test "builtin source templates are valid opt-in descriptors" {
     let templates = redspine_client.model.builtin_source_templates()
-    assert templates.len() == 2u64
+    assert templates.len() == 3u64
     assert templates[0u64].id == "asura-scans"
     assert templates[0u64].name == "Asura Scans"
     assert templates[0u64].version == "1.4.0"
@@ -2925,11 +2925,19 @@ test "builtin source templates are valid opt-in descriptors" {
     assert templates[0u64].host == "api.asurascans.com"
     assert templates[1u64].id == "novgo-net"
     assert templates[1u64].name == "NovGo"
+    assert templates[1u64].version == "1.3.0"
     assert templates[1u64].media_kind == "light_novel"
     assert templates[1u64].language == "en"
     assert templates[1u64].host == "novgo.net"
+    assert templates[2u64].id == "gutendex-books"
+    assert templates[2u64].name == "Gutendex Books"
+    assert templates[2u64].version == "1.0.0"
+    assert templates[2u64].media_kind == "book"
+    assert templates[2u64].language == "en"
+    assert templates[2u64].host == "gutendex.com"
     assert !templates[0u64].descriptor_json.contains("\n")
     assert !templates[1u64].descriptor_json.contains("\n")
+    assert !templates[2u64].descriptor_json.contains("\n")
     let av = parse_val(templates[0u64].descriptor_json.clone())
     let am = av.get("manifest") ?? std.json.Value.Null
     assert redspine_client.model.field_str(am, "id") == "asura-scans"
@@ -3002,7 +3010,7 @@ test "source installed helper filters builtin templates" {
             available.push(templates[i].id.clone())
         }
     }
-    assert available.len() == 1u64 && available[0u64] == "novgo-net"
+    assert available.len() == 2u64 && available[0u64] == "novgo-net" && available[1u64] == "gutendex-books"
     let none: Vec<redspine_client.model.SourcePluginItem> = []
     assert !redspine_client.model.source_installed(none, "asura-scans")
 }
@@ -3431,6 +3439,88 @@ test "reader zoom steps cleanly between 100 and 250 percent and resets" {
     assert m.reader_zoom_pct == 225u64
     m.reset_reader_zoom()
     assert m.reader_zoom_pct == 100u64
+}
+
+test "strip_html_plain strips tags decodes entities and trims whitespace" {
+    assert redspine_client.model.strip_html_plain("<p>Hello</p>") == "Hello"
+    assert redspine_client.model.strip_html_plain("  <div><p>One</p><p>Two &amp; <b>three</b></p></div>  ") == "One\nTwo & three"
+    assert redspine_client.model.strip_html_plain("A<br>B <i>C</i> &lt;x&gt; &quot;q&quot; &#39;s&#39; a&nbsp;b") == "A\nB C <x> \"q\" 's' a b"
+    assert redspine_client.model.strip_html_plain("<p>   </p>") == ""
+    assert redspine_client.model.strip_html_plain("Plain &amp; simple") == "Plain & simple"
+    assert redspine_client.model.strip_html_plain("<p>line<br/>break</p>") == "line\nbreak"
+    assert redspine_client.model.strip_html_plain("Before<!-- hidden <p>tag</p> -->After") == "BeforeAfter"
+}
+
+test "work chapters order toggle sorts newest and oldest first" {
+    let m = redspine_client.model.Model {}
+    assert !m.work_chapters_newest_first
+    m.toggle_work_chapters_order()
+    assert m.work_chapters_newest_first
+    let chapters: Vec<redspine_client.model.ChapterItem> = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), chapter_number: 1.0, published_at: "2026-01-01T00:00:00Z".clone() },
+        redspine_client.model.ChapterItem { id: "c3".clone(), chapter_number: 3.0 },
+        redspine_client.model.ChapterItem { id: "c2".clone(), chapter_number: 2.0 },
+    ]
+    let newest = redspine_client.model.sort_work_chapters(chapters.clone(), m.work_chapters_newest_first)
+    assert newest[0u64].id == "c3" && newest[1u64].id == "c2" && newest[2u64].id == "c1"
+    m.toggle_work_chapters_order()
+    assert !m.work_chapters_newest_first
+    let oldest = redspine_client.model.sort_work_chapters(chapters.clone(), m.work_chapters_newest_first)
+    assert oldest[0u64].id == "c1" && oldest[1u64].id == "c2" && oldest[2u64].id == "c3"
+}
+
+test "selecting source result auto-loads chapters without clearing preview selection" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse, csrf: "csrf-src".clone(), source_active_id: "manga-a".clone() }
+    model.source_results = [
+        redspine_client.model.SourceSearchResult { source_id: "manga-a".clone(), remote_id: "r1".clone(), title: "Dune".clone() },
+        redspine_client.model.SourceSearchResult { source_id: "manga-a".clone(), remote_id: "r2".clone(), title: "Beta".clone() },
+    ]
+    model.select_source_result(" r1 ")
+    assert model.source_selected_remote_id == "r1"
+    assert model.source_browse_busy && model.source_chapters_remote_id == "r1"
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "POST" && req.path == "/api/v1/sources/manga-a/chapters" && req.kind == redspine_client.model.Await.SourceChapters
+    assert redspine_client.model.field_str(parse_val(req.body), "remote_id") == "r1"
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"remote_id\":\"r1\",\"chapters\":[{\"source_id\":\"manga-a\",\"remote_id\":\"c1\",\"chapter_number\":1.0,\"chapter_label\":\"Ch. 1\",\"published_at\":\"2026-01-02T00:00:00Z\"},{\"source_id\":\"manga-a\",\"remote_id\":\"c2\",\"chapter_number\":2.0,\"chapter_label\":\"Ch. 2\"}]}")
+    assert model.source_selected_remote_id == "r1"
+    assert model.source_chapters.len() == 2u64 && model.source_chapters[0u64].published_at == "2026-01-02T00:00:00Z"
+    model.select_source_result("r1")
+    assert model.outbox.take() is .None
+    model.select_source_result("r2")
+    assert model.source_selected_remote_id == "r2"
+    let req2 = unwrap_req(move model.outbox.take())
+    assert req2.path == "/api/v1/sources/manga-a/chapters" && req2.kind == redspine_client.model.Await.SourceChapters
+}
+
+test "source preview chapter opens fullscreen reader without library progress" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse, work_detail_id: "w-stale".clone(), csrf: "csrf-prev".clone(), source_active_id: "asura-scans".clone(), source_selected_remote_id: "series-9".clone() }
+    model.source_chapters = [
+        redspine_client.model.SourceChapterResult { source_id: "asura-scans".clone(), remote_id: "chap-1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), title: "Start".clone() },
+    ]
+    model.open_source_preview_chapter("missing")
+    assert !model.reader_open
+    model.open_source_preview_chapter("chap-1")
+    assert model.reader_open && model.reader_loading && model.reader_error == ""
+    assert model.reader_chapter_id == "" && model.reader_preview_chapter_id == "chap-1"
+    assert model.reader_source_id == "asura-scans" && model.reader_work_id == ""
+    assert model.reader_chapter_label == "Ch. 1" && model.reader_status_synced
+    assert model.reader_pages.len() == 0u64 && model.reader_current_page == 0u64 && model.reader_window_start == 0u64
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "POST" && req.path == "/api/v1/sources/asura-scans/pages" && req.kind == redspine_client.model.Await.SourceReaderPages
+    let bv = parse_val(req.body)
+    assert redspine_client.model.field_str(bv, "series_id") == "series-9"
+    assert redspine_client.model.field_str(bv, "chapter_id") == "chap-1"
+    model.on_response(200u32, "{\"source_id\":\"asura-scans\",\"chapter_id\":\"chap-1\",\"items\":[{\"index\":0,\"url\":\"https://cdn.example/p1.jpg\"}]}")
+    assert !model.reader_loading && model.reader_pages.len() == 1u64 && model.reader_page_count == 1u64
+    assert model.outbox.take() is .None
+    model.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w-stale".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "unread".clone() },
+    ]
+    model.reader_mark_finished_and_next()
+    assert !model.reader_open && model.reader_chapter_id == "" && model.reader_preview_chapter_id == ""
+    assert model.source_selected_remote_id == "series-9"
+    assert model.work_chapters[0u64].status == "unread"
+    assert model.outbox.take() is .None
 }
 
 

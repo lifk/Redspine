@@ -72,8 +72,13 @@ public class RedspineActivity extends NativeActivity {
     private int rpReaderZoomPct = 100;
     private boolean rpReaderZoomDirty = false;
     private float rpReaderZoomF = 100.0f;
+    private float rpReaderPanX = 0.0f;
+    private boolean rpReaderPanDirty = false;
+    private float rpLastFocusX = 0.0f;
+    private boolean rpFocusValid = false;
     private boolean rpDoubleTapDrag = false;
     private float rpDoubleTapLastY = 0.0f;
+    private float rpDoubleTapLastX = 0.0f;
     private ScaleGestureDetector rpScaleDetector;
     private GestureDetector rpGestureDetector;
 
@@ -101,6 +106,14 @@ public class RedspineActivity extends NativeActivity {
                         if (rpReaderZoomF > 250.0f) rpReaderZoomF = 250.0f;
                         rpReaderZoomPct = Math.round(rpReaderZoomF);
                         rpReaderZoomDirty = true;
+                        if (rpReaderZoomF <= 100.0f) {
+                            rpReaderPanX = 0.0f;
+                            rpReaderPanDirty = false;
+                            rpFocusValid = false;
+                        } else if (rpReaderZoomF <= 105.0f && rpReaderPanX != 0.0f) {
+                            rpReaderPanX = 0.0f;
+                            rpReaderPanDirty = true;
+                        }
                     }
                 }
                 return true;
@@ -118,8 +131,17 @@ public class RedspineActivity extends NativeActivity {
                         }
                         rpDoubleTapDrag = true;
                         rpDoubleTapLastY = e != null ? e.getRawY() : 0.0f;
+                        rpDoubleTapLastX = e != null ? e.getRawX() : 0.0f;
                         rpReaderZoomPct = Math.round(rpReaderZoomF);
                         rpReaderZoomDirty = true;
+                        if (rpReaderZoomF <= 100.0f) {
+                            rpReaderPanX = 0.0f;
+                            rpReaderPanDirty = false;
+                            rpFocusValid = false;
+                        } else {
+                            rpReaderPanX = 0.0f;
+                            rpReaderPanDirty = true;
+                        }
                     }
                 }
                 return true;
@@ -172,30 +194,94 @@ public class RedspineActivity extends NativeActivity {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
+        boolean swallowMove = false;
         if (rpFullscreen && ev != null) {
+            int action = ev.getActionMasked();
+            int pointers = ev.getPointerCount();
+            if (action == MotionEvent.ACTION_DOWN
+                    || action == MotionEvent.ACTION_POINTER_DOWN
+                    || action == MotionEvent.ACTION_POINTER_UP) {
+                synchronized (rpZoomLock) {
+                    rpFocusValid = false;
+                }
+            }
             if (rpScaleDetector != null) rpScaleDetector.onTouchEvent(ev);
             if (rpGestureDetector != null) rpGestureDetector.onTouchEvent(ev);
-            int action = ev.getActionMasked();
+            float density = rpDensity();
+            if (action == MotionEvent.ACTION_MOVE && pointers >= 2) {
+                float focusX = rpScaleDetector != null ? rpScaleDetector.getFocusX() : ev.getX(0);
+                synchronized (rpZoomLock) {
+                    if (rpReaderZoomF > 105.0f) {
+                        if (rpFocusValid) {
+                            rpApplyPanDeltaLocked(focusX - rpLastFocusX, density);
+                        }
+                        rpLastFocusX = focusX;
+                        rpFocusValid = true;
+                    } else {
+                        rpFocusValid = false;
+                    }
+                }
+                swallowMove = true;
+            }
             if (rpDoubleTapDrag) {
                 if (action == MotionEvent.ACTION_MOVE) {
+                    float rawX = ev.getRawX();
                     float rawY = ev.getRawY();
                     synchronized (rpZoomLock) {
+                        float dx = rawX - rpDoubleTapLastX;
                         float dy = rawY - rpDoubleTapLastY;
+                        rpDoubleTapLastX = rawX;
                         rpDoubleTapLastY = rawY;
                         rpReaderZoomF += dy * 0.45f;
                         if (rpReaderZoomF < 100.0f) rpReaderZoomF = 100.0f;
                         if (rpReaderZoomF > 250.0f) rpReaderZoomF = 250.0f;
                         rpReaderZoomPct = Math.round(rpReaderZoomF);
                         rpReaderZoomDirty = true;
+                        if (rpReaderZoomF > 105.0f) {
+                            rpApplyPanDeltaLocked(dx, density);
+                        } else if (rpReaderPanX != 0.0f) {
+                            rpReaderPanX = 0.0f;
+                            rpReaderPanDirty = true;
+                        }
+                        if (rpReaderZoomF <= 100.0f) {
+                            rpReaderPanX = 0.0f;
+                            rpReaderPanDirty = false;
+                        }
                     }
+                    swallowMove = true;
                 } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                     synchronized (rpZoomLock) {
                         rpDoubleTapDrag = false;
+                        rpFocusValid = false;
                     }
                 }
             }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                synchronized (rpZoomLock) {
+                    rpFocusValid = false;
+                }
+            }
         }
+        if (swallowMove) return true;
         return super.dispatchTouchEvent(ev);
+    }
+
+    private float rpDensity() {
+        try {
+            float d = getResources().getDisplayMetrics().density;
+            return d > 0.0f ? d : 1.0f;
+        } catch (Throwable ignored) {
+            return 1.0f;
+        }
+    }
+
+    private void rpApplyPanDeltaLocked(float dxPx, float density) {
+        if (rpReaderZoomF <= 105.0f || dxPx == 0.0f) return;
+        if (density <= 0.0f) density = 1.0f;
+        rpReaderPanX += dxPx / density;
+        if (rpReaderPanX > 1000.0f) rpReaderPanX = 1000.0f;
+        if (rpReaderPanX < -1000.0f) rpReaderPanX = -1000.0f;
+        rpReaderPanDirty = true;
     }
 
     private void rpNotifyInsetsChanged() {
@@ -328,6 +414,9 @@ public class RedspineActivity extends NativeActivity {
                 rpReaderZoomF = 100.0f;
                 rpReaderZoomPct = 100;
                 rpReaderZoomDirty = false;
+                rpReaderPanX = 0.0f;
+                rpReaderPanDirty = false;
+                rpFocusValid = false;
                 rpDoubleTapDrag = false;
             }
         }
@@ -352,6 +441,17 @@ public class RedspineActivity extends NativeActivity {
             if (!rpReaderZoomDirty) return 0;
             rpReaderZoomDirty = false;
             return rpReaderZoomPct;
+        }
+    }
+
+    public int rpPollReaderPanX() {
+        synchronized (rpZoomLock) {
+            if (!rpReaderPanDirty) return 0;
+            rpReaderPanDirty = false;
+            int v = Math.round(rpReaderPanX);
+            if (v > 1000) v = 1000;
+            if (v < -1000) v = -1000;
+            return v + 2000;
         }
     }
 

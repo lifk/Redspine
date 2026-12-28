@@ -117,6 +117,7 @@ pub struct Work {
     pub is_physical: bool = false
     pub read_status: str = ""
     pub media_kind: str = "book"
+    pub unread_chapters: u64 = 0u64
     pub source_id: str = ""
     pub source_name: str = ""
 }
@@ -348,6 +349,7 @@ pub struct ChapterItem {
     pub asset_id: str = ""
     pub source_id: str = ""
     pub source_chapter_id: str = ""
+    pub published_at: str = ""
 }
 
 pub struct CbzPageItem {
@@ -625,6 +627,7 @@ pub struct SourceChapterResult {
     pub chapter_number: f64 = 0.0
     pub chapter_label: str = ""
     pub title: str = ""
+    pub published_at: str = ""
 }
 
 pub const NOTICE_DONE: u8 = 0u8
@@ -808,10 +811,12 @@ pub struct Model {
     pub work_chapters_loading: bool = false
     pub work_chapters_loaded: bool = false
     pub work_chapters_error: str = ""
+    pub work_chapters_newest_first: bool = false
     pub work_next_chapter_id: str = ""
     pub reader_open: bool = false
     pub reader_work_id: str = ""
     pub reader_chapter_id: str = ""
+    pub reader_preview_chapter_id: str = ""
     pub reader_asset_id: str = ""
     pub reader_source_id: str = ""
     pub reader_chapter_label: str = ""
@@ -822,6 +827,7 @@ pub struct Model {
     pub reader_error: str = ""
     pub reader_chrome_open: bool = false
     pub reader_zoom_pct: u64 = 100u64
+    pub reader_pan_x: f32 = 0.0
     pub reader_window_start: u64 = 0u64
     pub reader_status_synced: bool = false
     pub work_media_kind_draft: str = ""
@@ -1082,6 +1088,119 @@ priv fn char_from_byte(b: u8) -> str {
         32u8 => " ",
         _ => "?",
     }
+}
+
+priv fn plain_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn plain_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn decode_plain_entity(name: str) -> Option<str> {
+    let n = name.trim()
+    if n == "amp" { return .Some("&".clone()) }
+    if n == "lt" { return .Some("<".clone()) }
+    if n == "gt" { return .Some(">".clone()) }
+    if n == "quot" { return .Some("\"".clone()) }
+    if n == "nbsp" { return .Some(" ".clone()) }
+    if n == "apos" || n == "#39" || n == "#x27" { return .Some("'".clone()) }
+    .None
+}
+
+/// Client-side fallback that strips residual HTML from legacy source descriptions.
+pub fn strip_html_plain(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    let i = 0u64
+    let seg = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 60u8 {
+            if i + 3u64 < n && s.byte(i + 1u64) == 33u8 && s.byte(i + 2u64) == 45u8 && s.byte(i + 3u64) == 45u8 {
+                if i > seg { out.push(s[seg..i].clone()) }
+                let j = i + 4u64
+                let closed = false
+                while j + 2u64 < n {
+                    if s.byte(j) == 45u8 && s.byte(j + 1u64) == 45u8 && s.byte(j + 2u64) == 62u8 {
+                        j = j + 3u64
+                        closed = true
+                        break
+                    }
+                    j += 1u64
+                }
+                if closed {
+                    i = j
+                    seg = i
+                    continue
+                }
+                return out.trim().clone()
+            }
+            let j = i + 1u64
+            let closed = false
+            while j < n {
+                if s.byte(j) == 62u8 {
+                    j += 1u64
+                    closed = true
+                    break
+                }
+                j += 1u64
+            }
+            if closed {
+                if i > seg { out.push(s[seg..i].clone()) }
+                let end_inner = j - 1u64
+                let p = i + 1u64
+                let closing = p < end_inner && s.byte(p) == 47u8
+                let q = if closing { p + 1u64 } else { p }
+                while q < end_inner && plain_is_space(s.byte(q)) { q += 1u64 }
+                let ne = q
+                while ne < end_inner && !plain_is_space(s.byte(ne)) && s.byte(ne) != 47u8 {
+                    ne += 1u64
+                }
+                let tlen = ne - q
+                if tlen == 2u64 && plain_lower_byte(s.byte(q)) == 98u8 && plain_lower_byte(s.byte(q + 1u64)) == 114u8 {
+                    out.push("\n")
+                } else if closing && tlen == 1u64 && plain_lower_byte(s.byte(q)) == 112u8 {
+                    out.push("\n")
+                }
+                i = j
+                seg = i
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if b == 38u8 {
+            let limit: u64 = if i + 12u64 < n { i + 12u64 } else { n }
+            let j = i + 1u64
+            let semi = limit
+            let found = false
+            while j < limit {
+                if s.byte(j) == 59u8 {
+                    semi = j
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if found && semi > i + 1u64 {
+                match decode_plain_entity(s[i + 1u64..semi].clone()) {
+                    .Some(d) => {
+                        if i > seg { out.push(s[seg..i].clone()) }
+                        out.push(d)
+                        i = semi + 1u64
+                        seg = i
+                        continue
+                    }
+                    .None => ()
+                }
+            }
+        }
+        i += 1u64
+    }
+    if seg < n { out.push(s[seg..n].clone()) }
+    out.trim().clone()
 }
 
 pub fn join_authors(authors: Vec<str>) -> str {
@@ -1521,7 +1640,8 @@ pub fn source_add_to_library_body(item: SourceSearchResult, chapters: Vec<Source
             co.push("chapter_label", json_str(ch.chapter_label))
             co.push("title", json_str(ch.title))
             co.push("volume_number", std.json.Value.Null)
-            co.push("published_at", std.json.Value.Null)
+            let pub_raw = ch.published_at.trim().clone()
+            if pub_raw.len() > 0u64 { co.push("published_at", json_str(pub_raw)) } else { co.push("published_at", std.json.Value.Null) }
             std.buf.push(mut list, co.finish())
         }
         o.push("chapters", std.json.Value.List { items: move list })
@@ -1651,6 +1771,26 @@ pub fn sort_source_chapters(chapters: Vec<SourceChapterResult>, newest_first: bo
     let n = chapters.len()
     for i in 0..n { out.push(chapters[i].clone()) }
     out.sort_by(|a: SourceChapterResult, b: SourceChapterResult| -> std.Ordering { source_chapter_cmp(a, b, newest_first) })
+    out
+}
+
+priv fn work_chapter_cmp(a: ChapterItem, b: ChapterItem, newest_first: bool) -> std.Ordering {
+    if a.chapter_number > b.chapter_number {
+        if newest_first { return std.Ordering.Less }
+        return std.Ordering.Greater
+    }
+    if a.chapter_number < b.chapter_number {
+        if newest_first { return std.Ordering.Greater }
+        return std.Ordering.Less
+    }
+    std.text.cmp(a.id.clone(), b.id.clone())
+}
+
+pub fn sort_work_chapters(chapters: Vec<ChapterItem>, newest_first: bool) -> Vec<ChapterItem> {
+    let out: Vec<ChapterItem> = Vec.with_capacity<ChapterItem>(chapters.len())
+    let n = chapters.len()
+    for i in 0..n { out.push(chapters[i].clone()) }
+    out.sort_by(|a: ChapterItem, b: ChapterItem| -> std.Ordering { work_chapter_cmp(a, b, newest_first) })
     out
 }
 
@@ -2234,7 +2374,8 @@ pub fn parse_sources(body: str) -> Vec<SourcePluginItem> {
 /// Built-in opt-in source descriptors, kept byte-identical to `plugins/*.json` (minified).
 pub fn builtin_source_templates() -> Vec<SourceTemplate> {
     let asura = "{\"manifest\":{\"id\":\"asura-scans\",\"name\":\"Asura Scans\",\"version\":\"1.4.0\",\"media_kind\":\"manga\",\"language\":\"en\",\"allowed_hosts\":[\"api.asurascans.com\",\"asurascans.com\",\"cdn.asurascans.com\"],\"descriptor_type\":\"json\"},\"search\":{\"url\":\"https://api.asurascans.com/api/series?limit=20&offset=0&search={query}\",\"items_path\":\"data\",\"id_path\":\"slug\",\"title_path\":\"title\",\"author_path\":\"artist\",\"cover_path\":\"cover\",\"summary_path\":\"description\",\"url_path\":\"public_url\"},\"popular\":{\"url\":\"https://api.asurascans.com/api/series?limit=20&offset={offset}&sort=popular\",\"items_path\":\"data\",\"id_path\":\"slug\",\"title_path\":\"title\",\"author_path\":\"artist\",\"cover_path\":\"cover\",\"summary_path\":\"description\",\"url_path\":\"public_url\"},\"latest\":{\"url\":\"https://api.asurascans.com/api/series?limit=20&offset={offset}&sort=latest\",\"items_path\":\"data\",\"id_path\":\"slug\",\"title_path\":\"title\",\"author_path\":\"artist\",\"cover_path\":\"cover\",\"summary_path\":\"description\",\"url_path\":\"public_url\"},\"chapters\":{\"url\":\"https://api.asurascans.com/api/series/{id}/chapters\",\"items_path\":\"data\",\"id_path\":\"slug\",\"number_path\":\"number\",\"published_at_path\":\"published_at\"},\"pages\":{\"url\":\"https://api.asurascans.com/api/series/{id}/chapters/{chapter_id}\",\"items_path\":\"data.chapter.pages\",\"url_path\":\"url\"}}"
-    let novgo = "{\"manifest\":{\"id\":\"novgo-net\",\"name\":\"NovGo\",\"version\":\"1.2.0\",\"media_kind\":\"light_novel\",\"language\":\"en\",\"allowed_hosts\":[\"novgo.net\"],\"descriptor_type\":\"html\"},\"html_search\":{\"url\":\"https://novgo.net/search?keyword={query}\",\"items_selector\":\"div.con\",\"base_url\":\"https://novgo.net\",\"id_selector\":\"a\",\"id_attr\":\"href\",\"title_selector\":\"a\",\"title_attr\":\"text\",\"cover_selector\":\"img\",\"cover_attr\":\"src\",\"url_selector\":\"a\",\"url_attr\":\"href\"},\"html_popular\":{\"url\":\"https://novgo.net/most-popular?page={page}\",\"items_selector\":\"div.con\",\"base_url\":\"https://novgo.net\",\"id_selector\":\"a\",\"id_attr\":\"href\",\"title_selector\":\"a\",\"title_attr\":\"text\",\"cover_selector\":\"img\",\"cover_attr\":\"src\",\"url_selector\":\"a\",\"url_attr\":\"href\"},\"html_latest\":{\"url\":\"https://novgo.net/latest-release-novel?page={page}\",\"items_selector\":\"div.con\",\"base_url\":\"https://novgo.net\",\"id_selector\":\"a\",\"id_attr\":\"href\",\"title_selector\":\"a\",\"title_attr\":\"text\",\"cover_selector\":\"img\",\"cover_attr\":\"src\",\"url_selector\":\"a\",\"url_attr\":\"href\"},\"html_chapters\":{\"url\":\"https://novgo.net/{id}\",\"items_selector\":\"ul.list-chapter li a\",\"base_url\":\"https://novgo.net\",\"id_selector\":\"a\",\"id_attr\":\"href\",\"label_selector\":\"span.chr-text\",\"label_attr\":\"text\",\"title_selector\":\"a\",\"title_attr\":\"title\",\"url_selector\":\"a\",\"url_attr\":\"href\"},\"html_pages\":{\"url\":\"https://novgo.net/{chapter_id}\",\"items_selector\":\"#chapter-content p\",\"base_url\":\"https://novgo.net\",\"url_selector\":\"#chapter-content p\",\"url_attr\":\"text\"}}"
+    let novgo = "{\"manifest\":{\"id\":\"novgo-net\",\"name\":\"NovGo\",\"version\":\"1.3.0\",\"media_kind\":\"light_novel\",\"language\":\"en\",\"allowed_hosts\":[\"novgo.net\"],\"descriptor_type\":\"html\"},\"html_search\":{\"url\":\"https://novgo.net/search?keyword={query}\",\"items_selector\":\"div.con\",\"base_url\":\"https://novgo.net\",\"id_selector\":\"a\",\"id_attr\":\"href\",\"title_selector\":\"a\",\"title_attr\":\"text\",\"cover_selector\":\"img\",\"cover_attr\":\"src\",\"url_selector\":\"a\",\"url_attr\":\"href\"},\"html_popular\":{\"url\":\"https://novgo.net/most-popular?page={page}\",\"items_selector\":\"div.con\",\"base_url\":\"https://novgo.net\",\"id_selector\":\"a\",\"id_attr\":\"href\",\"title_selector\":\"a\",\"title_attr\":\"text\",\"cover_selector\":\"img\",\"cover_attr\":\"src\",\"url_selector\":\"a\",\"url_attr\":\"href\"},\"html_latest\":{\"url\":\"https://novgo.net/latest-release-novel?page={page}\",\"items_selector\":\"div.con\",\"base_url\":\"https://novgo.net\",\"id_selector\":\"a\",\"id_attr\":\"href\",\"title_selector\":\"a\",\"title_attr\":\"text\",\"cover_selector\":\"img\",\"cover_attr\":\"src\",\"url_selector\":\"a\",\"url_attr\":\"href\"},\"html_chapters\":{\"url\":\"https://novgo.net/{id}\",\"ajax_url\":\"https://novgo.net/ajax-chapter-option?novelId={novel_id}\",\"id_extract_selector\":\"[data-novel-id]\",\"id_extract_attr\":\"data-novel-id\",\"items_selector\":\"option\",\"base_url\":\"https://novgo.net\",\"id_selector\":\"option\",\"id_attr\":\"value\",\"label_selector\":\"option\",\"label_attr\":\"text\",\"title_selector\":\"option\",\"title_attr\":\"text\",\"url_selector\":\"option\",\"url_attr\":\"value\"},\"html_pages\":{\"url\":\"https://novgo.net/{chapter_id}\",\"items_selector\":\"#chapter-content p\",\"base_url\":\"https://novgo.net\",\"url_selector\":\"#chapter-content p\",\"url_attr\":\"text\"}}"
+    let gutendex = "{\"manifest\":{\"id\":\"gutendex-books\",\"name\":\"Gutendex Books\",\"version\":\"1.0.0\",\"media_kind\":\"book\",\"language\":\"en\",\"allowed_hosts\":[\"gutendex.com\",\"www.gutenberg.org\"],\"descriptor_type\":\"json\"},\"search\":{\"url\":\"https://gutendex.com/books?search={query}\",\"items_path\":\"results\",\"id_path\":\"id\",\"title_path\":\"title\",\"author_path\":\"authors.0.name\",\"summary_path\":\"summaries.0\"},\"popular\":{\"url\":\"https://gutendex.com/books?page={page}&sort=popular\",\"items_path\":\"results\",\"id_path\":\"id\",\"title_path\":\"title\",\"author_path\":\"authors.0.name\",\"summary_path\":\"summaries.0\"},\"latest\":{\"url\":\"https://gutendex.com/books?page={page}&sort=ascending\",\"items_path\":\"results\",\"id_path\":\"id\",\"title_path\":\"title\",\"author_path\":\"authors.0.name\",\"summary_path\":\"summaries.0\"},\"chapters\":{\"url\":\"https://gutendex.com/books?ids={id}\",\"items_path\":\"results\",\"id_path\":\"id\"},\"pages\":{\"url\":\"https://gutendex.com/books?ids={chapter_id}\",\"items_path\":\"results\"}}"
     [
         SourceTemplate {
             id: "asura-scans".clone(),
@@ -2248,11 +2389,20 @@ pub fn builtin_source_templates() -> Vec<SourceTemplate> {
         SourceTemplate {
             id: "novgo-net".clone(),
             name: "NovGo".clone(),
-            version: "1.2.0".clone(),
+            version: "1.3.0".clone(),
             media_kind: "light_novel".clone(),
             language: "en".clone(),
             host: "novgo.net".clone(),
             descriptor_json: novgo,
+        },
+        SourceTemplate {
+            id: "gutendex-books".clone(),
+            name: "Gutendex Books".clone(),
+            version: "1.0.0".clone(),
+            media_kind: "book".clone(),
+            language: "en".clone(),
+            host: "gutendex.com".clone(),
+            descriptor_json: gutendex,
         },
     ]
 }
@@ -2339,6 +2489,7 @@ pub fn parse_source_chapters(body: str) -> Vec<SourceChapterResult> {
             chapter_number: field_f64(raw, "chapter_number"),
             chapter_label: field_str(raw, "chapter_label"),
             title: field_str(raw, "title"),
+            published_at: field_str(raw, "published_at"),
         })
     }
     out
@@ -2392,6 +2543,7 @@ pub fn parse_work(v: std.json.Value) -> Option<Work> {
         is_physical: field_bool(v, "is_physical"),
         read_status: field_str(v, "read_status"),
         media_kind: normalize_media_kind(field_str(v, "media_kind")),
+        unread_chapters: field_u64(v, "unread_chapters"),
         source_id: field_str(v, "source_id"),
         source_name: field_str(v, "source_name"),
     })
@@ -2434,6 +2586,16 @@ priv fn origin_cap_label(word: str) -> str {
     let out = t[0..at].trim().clone()
     out.push("…")
     out
+}
+
+/// Human-readable label for a source plugin id, used in external work badges.
+pub fn source_display_name(id: str) -> str {
+    let s = id.trim()
+    if s == "asura-scans" { return "Asura Scans".clone() }
+    if s == "novgo-net" { return "NovGo".clone() }
+    if s == "gutendex-books" { return "Gutendex Books".clone() }
+    if s.len() > 0u64 { return s.clone() }
+    "".clone()
 }
 
 pub fn work_origin_label(w: Work) -> str {
@@ -3121,6 +3283,7 @@ fn parse_chapter_item(v: std.json.Value) -> Option<ChapterItem> {
         asset_id: field_str(v, "asset_id"),
         source_id: field_str(v, "source_id"),
         source_chapter_id: field_str(v, "source_chapter_id"),
+        published_at: field_str(v, "published_at"),
     })
 }
 
@@ -4325,6 +4488,10 @@ pub fn Model.toggle_source_chapters_order(mut m: Model) {
     m.source_chapters_newest_first = !m.source_chapters_newest_first
 }
 
+pub fn Model.toggle_work_chapters_order(mut m: Model) {
+    m.work_chapters_newest_first = !m.work_chapters_newest_first
+}
+
 pub fn Model.toggle_explore_shelf_sort(mut m: Model) {
     m.explore_shelf_sort = if m.explore_shelf_sort == "name" { "count".clone() } else { "name".clone() }
 }
@@ -4376,8 +4543,12 @@ pub fn Model.close_source_browse(mut m: Model) {
 
 pub fn Model.select_source_result(mut m: Model, remote_id: str) {
     let rid = remote_id.trim().clone()
-    m.source_selected_remote_id = rid
+    m.source_selected_remote_id = rid.clone()
     m.source_add_error = ""
+    let loaded = rid.len() > 0u64 && m.source_chapters_remote_id == rid && m.source_chapters.len() > 0u64
+    if rid.len() > 0u64 && !loaded {
+        m.fetch_source_chapters(rid)
+    }
 }
 
 pub fn Model.close_source_result(mut m: Model) {
@@ -4512,7 +4683,6 @@ pub fn Model.fetch_source_chapters(mut m: Model, remote_id: str) {
         m.source_browse_error = "Choose a search result first"
         return
     }
-    m.source_selected_remote_id = ""
     m.source_browse_busy = true
     m.source_browse_error = ""
     m.source_chapters.clear()
@@ -5456,7 +5626,10 @@ pub fn Model.refresh(mut m: Model) {
             m.refresh_imports()
             m.refresh_all_works()
         }
-        .WorkDetail => m.reload_work_detail()
+        .WorkDetail => {
+            m.reload_work_detail()
+            if m.work_detail_is_external() { m.sync_work_chapters() }
+        }
         .SourceBrowse => m.refresh_source_browse()
         .Devices => {
             m.refresh_devices()
@@ -5938,6 +6111,13 @@ pub fn Model.save_copy_edit(mut m: Model) {
     }
 }
 
+pub fn Model.work_detail_is_external(m: Model) -> bool {
+    match m.work_detail.clone() {
+        .Some(w) => w.source_id.trim().len() > 0u64,
+        .None => false,
+    }
+}
+
 pub fn Model.reload_work_detail(mut m: Model) {
     if m.work_detail_loading || m.work_detail_id.len() == 0 { return }
     m.work_detail_loading = true
@@ -5948,6 +6128,10 @@ pub fn Model.reload_work_detail(mut m: Model) {
         m.work_detail_loading = false
         m.work_detail_error = "A request is already in progress"
     }
+}
+
+pub fn Model.refresh_work_detail(mut m: Model) {
+    m.reload_work_detail()
 }
 
 pub fn Model.save_work_edit(mut m: Model) {
@@ -6163,6 +6347,7 @@ priv fn Model.set_local_chapter_status(mut m: Model, chapter_id: str, status: st
                 asset_id: ch.asset_id.clone(),
                 source_id: ch.source_id.clone(),
                 source_chapter_id: ch.source_chapter_id.clone(),
+                published_at: ch.published_at.clone(),
             })
         } else {
             next.push(ch)
@@ -6193,6 +6378,7 @@ pub fn Model.open_chapter_reader(mut m: Model, chapter_id: str) {
     m.reader_open = true
     m.reader_work_id = m.work_detail_id.clone()
     m.reader_chapter_id = cid.clone()
+    m.reader_preview_chapter_id = ""
     m.reader_asset_id = ""
     m.reader_source_id = ""
     m.reader_chapter_label = ""
@@ -6203,6 +6389,7 @@ pub fn Model.open_chapter_reader(mut m: Model, chapter_id: str) {
     m.reader_error = ""
     m.reader_chrome_open = false
     m.reader_zoom_pct = 100u64
+    m.reader_pan_x = 0.0
     m.reader_window_start = 0u64
     m.reader_status_synced = false
     let found = false
@@ -6272,10 +6459,66 @@ pub fn Model.open_chapter_reader(mut m: Model, chapter_id: str) {
     if found { m.sync_reader_reading() }
 }
 
+/// Opens a chapter from the SourceBrowse preview without adding the series to the library.
+/// It posts source pages directly and skips library chapter progress sync.
+pub fn Model.open_source_preview_chapter(mut m: Model, chapter_remote_id: str) {
+    let cid = chapter_remote_id.trim().clone()
+    if cid.len() == 0u64 { return }
+    let found = false
+    let label = "".clone()
+    let n = m.source_chapters.len()
+    for i in 0..n {
+        if m.source_chapters[i].remote_id == cid {
+            found = true
+            let ch = m.source_chapters[i].clone()
+            if ch.chapter_label.len() > 0u64 {
+                label = ch.chapter_label.clone()
+            } else if ch.title.len() > 0u64 {
+                label = ch.title.clone()
+            } else {
+                label = "Chapter".clone()
+            }
+        }
+    }
+    if !found { return }
+    let sid = m.source_active_id.trim().clone()
+    let series_id = m.source_selected_remote_id.trim().clone()
+    m.reader_open = true
+    m.reader_work_id = ""
+    m.reader_chapter_id = ""
+    m.reader_preview_chapter_id = cid.clone()
+    m.reader_asset_id = ""
+    m.reader_source_id = sid.clone()
+    m.reader_chapter_label = label
+    m.reader_pages.clear()
+    m.reader_page_count = 0u64
+    m.reader_current_page = 0u64
+    m.reader_window_start = 0u64
+    m.reader_loading = true
+    m.reader_error = ""
+    m.reader_chrome_open = false
+    m.reader_zoom_pct = 100u64
+    m.reader_pan_x = 0.0
+    m.reader_status_synced = true
+    if sid.len() == 0u64 || series_id.len() == 0u64 {
+        m.reader_loading = false
+        m.reader_error = "Source series is not selected"
+        return
+    }
+    let body = source_pages_body(series_id, cid)
+    let req_id = m.outbox.enqueue("POST", source_pages_path(sid), body, m.csrf.clone(), .SourceReaderPages)
+    if req_id == 0u64 {
+        m.reader_loading = false
+        m.reader_error = "A request is already in progress"
+    }
+}
+
 pub fn Model.close_chapter_reader(mut m: Model) {
+    let has_library_chapter = m.work_detail_id.len() > 0u64 && m.reader_chapter_id.len() > 0u64
     m.reader_open = false
     m.reader_work_id = ""
     m.reader_chapter_id = ""
+    m.reader_preview_chapter_id = ""
     m.reader_asset_id = ""
     m.reader_source_id = ""
     m.reader_chapter_label = ""
@@ -6286,9 +6529,10 @@ pub fn Model.close_chapter_reader(mut m: Model) {
     m.reader_error = ""
     m.reader_chrome_open = false
     m.reader_zoom_pct = 100u64
+    m.reader_pan_x = 0.0
     m.reader_window_start = 0u64
     m.reader_status_synced = false
-    if m.work_detail_id.len() > 0u64 { m.refresh_work_chapters() }
+    if has_library_chapter { m.refresh_work_chapters() }
 }
 
 pub fn Model.zoom_reader_in(mut m: Model) {
@@ -6299,6 +6543,7 @@ pub fn Model.zoom_reader_in(mut m: Model) {
 pub fn Model.zoom_reader_out(mut m: Model) {
     if m.reader_zoom_pct <= 125u64 {
         m.reader_zoom_pct = 100u64
+        m.reader_pan_x = 0.0
     } else {
         m.reader_zoom_pct = m.reader_zoom_pct - 25u64
     }
@@ -6306,6 +6551,7 @@ pub fn Model.zoom_reader_out(mut m: Model) {
 
 pub fn Model.reset_reader_zoom(mut m: Model) {
     m.reader_zoom_pct = 100u64
+    m.reader_pan_x = 0.0
 }
 
 pub fn Model.reader_next_chapter(mut m: Model) {
@@ -6585,6 +6831,7 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.reader_open = false
     m.reader_work_id = ""
     m.reader_chapter_id = ""
+    m.reader_preview_chapter_id = ""
     m.reader_asset_id = ""
     m.reader_source_id = ""
     m.reader_chapter_label = ""
@@ -6595,6 +6842,7 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.reader_error = ""
     m.reader_chrome_open = false
     m.reader_zoom_pct = 100u64
+    m.reader_pan_x = 0.0
     m.reader_window_start = 0u64
     m.reader_status_synced = false
     m.manage_mode = true
@@ -7678,6 +7926,7 @@ priv fn Model.on_chapter_progress(mut m: Model, status: u32, body: str) {
                     asset_id: ch.asset_id.clone(),
                     source_id: ch.source_id.clone(),
                     source_chapter_id: ch.source_chapter_id.clone(),
+                    published_at: ch.published_at.clone(),
                 }
                 next.push(updated)
             } else {

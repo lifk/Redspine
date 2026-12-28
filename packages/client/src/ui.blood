@@ -244,6 +244,7 @@ enum Msg {
     SourceBrowseTab(str)
     SelectSourceResult(str)
     CloseSourceResult
+    OpenSourcePreviewChapter(str)
     SourceSearchQueryChanged(str)
     SubmitSourceSearch
     LoadMoreSourceFeed
@@ -252,6 +253,7 @@ enum Msg {
     RefreshAllSourceChapters
     OpenFirstEnabledSource
     SyncWorkChapters
+    ToggleWorkChaptersOrder
     SetExploreSourceKind(str)
     ToggleExploreSourceEnabledOnly
     CycleExploreSourceSort
@@ -900,6 +902,12 @@ priv fn ui_short_date(raw: str) -> str {
     t
 }
 
+priv fn ui_publish_date(raw: str) -> str {
+    let t = raw.trim().clone()
+    if t.len() >= 10u64 { return t[0..10u64].clone() }
+    t
+}
+
 priv fn ui_language_name(raw: str) -> str {
     let code = raw.trim().clone()
     if code == "en" { return "English" }
@@ -1387,6 +1395,14 @@ priv fn ui_book_card(mut v: ui.View<Msg>, key: str, slot: u64, w: redspine_clien
         pad: ui.Insets.xy(6.0, 3.0)
     })
     let done_txt_st = v.style(ui.Style { font: ui.Font.sized(9.5, 2u8), color: .Some(redspine_client.theme.bg_void()) })
+    let unread_pill_st = v.style(ui.Style {
+        bg: .Some(redspine_client.theme.accent()),
+        radius: redspine_client.theme.RADIUS_BADGE,
+        pad: ui.Insets.xy(5.0, 2.0),
+        border_w: 1.0,
+        border: .Some(redspine_client.theme.with_alpha(redspine_client.theme.ACCENT_MARK, 0.62))
+    })
+    let unread_txt_st = v.style(ui.Style { font: ui.Font.sized(9.5, 2u8), color: .Some(redspine_client.theme.on_accent()) })
     let prog_track_st = v.style(ui.Style { bg: .Some(redspine_client.theme.with_alpha(redspine_client.theme.BG_VOID, 0.72)) })
     let prog_fill_st = v.style(ui.Style { bg: .Some(redspine_client.theme.accent_mark()) })
     let sel_off_st = v.style(ui.Style {
@@ -1468,6 +1484,19 @@ priv fn ui_book_card(mut v: ui.View<Msg>, key: str, slot: u64, w: redspine_clien
                 if redspine_client.model.work_origin_label(w.clone()).len() > 0u64 {
                     v.col("${key}-origin-wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(6.0), align: .Start, justify: .Start }, |mut v| {
                         ui_work_origin_badge(mut v, "${key}-origin", w.clone())
+                    })
+                }
+                if w.unread_chapters > 0u64 {
+                    let unread_label = ""
+                    if w.unread_chapters > 99u64 {
+                        unread_label = "99+"
+                    } else {
+                        unread_label.push_u64(w.unread_chapters)
+                    }
+                    v.col("${key}-unread-wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(6.0), align: .End, justify: .Start }, |mut v| {
+                        v.col("${key}-unread-pill", ui.Box { w: .Hug, h: .Hug, style: unread_pill_st, align: .Center, justify: .Center }, |mut v| {
+                            v.text("${key}-unread-label", unread_label, unread_txt_st)
+                        })
                     })
                 }
             })
@@ -2990,6 +3019,10 @@ priv fn ui_work_chapters_panel(mut v: ui.View<Msg>, s: redspine_client.model.Mod
                 v.text("work-chapters-count", cnt, caption_st)
             }
             v.spacer("work-chapters-spacer", .Fill, .Hug)
+            if s.work_chapters.len() > 1u64 {
+                let order_lbl = if s.work_chapters_newest_first { "Newest".clone() } else { "Oldest".clone() }
+                v.button_box("work-chapters-order", order_lbl, .Hug, .Fixed { pt: btn_h }, row_btn_st, Msg.ToggleWorkChaptersOrder)
+            }
             if s.chapters_sync_busy {
                 v.text("work-chapters-sync-busy", "Checking…", muted_st)
             } else {
@@ -3044,11 +3077,39 @@ priv fn ui_work_chapters_panel(mut v: ui.View<Msg>, s: redspine_client.model.Mod
                 v.text("work-chapters-empty", "No chapters yet.", muted_st)
             }
         }
-        let cn = s.work_chapters.len()
+        let sorted_chapters = redspine_client.model.sort_work_chapters(s.work_chapters.clone(), s.work_chapters_newest_first)
+        let cn = sorted_chapters.len()
         let row_btn_h: f32 = if v.width() < 640.0 { 40.0 } else { 36.0 }
+        let mark_done_st = v.style(ui.Style {
+            bg: .Some(redspine_client.theme.with_alpha(redspine_client.theme.ACCENT, 0.18)),
+            hover_bg: .Some(redspine_client.theme.with_alpha(redspine_client.theme.ACCENT, 0.28)),
+            pressed_bg: .Some(redspine_client.theme.with_alpha(redspine_client.theme.ACCENT, 0.32)),
+            color: .Some(redspine_client.theme.accent_mark()),
+            radius: redspine_client.theme.RADIUS_BADGE,
+            pad: ui.Insets.all(0.0),
+            border_w: 1.0,
+            border: .Some(redspine_client.theme.line_accent()),
+            text_align: .Some(ui.TextAlign.Center),
+            transition: .Curve(ui_snap()),
+            font: ui.Font.sized(14.0, 2u8)
+        })
+        let mark_todo_st = v.style(ui.Style {
+            bg: .Some(ui_soft_surface()),
+            hover_bg: .Some(ui_soft_surface_hover()),
+            pressed_bg: .Some(ui_soft_surface_pressed()),
+            color: .Some(redspine_client.theme.ink_soft()),
+            radius: redspine_client.theme.RADIUS_BADGE,
+            pad: ui.Insets.all(0.0),
+            border_w: 1.0,
+            border: .Some(redspine_client.theme.line()),
+            hover_border: .Some(redspine_client.theme.line_strong()),
+            text_align: .Some(ui.TextAlign.Center),
+            transition: .Curve(ui_snap()),
+            font: ui.Font.sized(14.0, 2u8)
+        })
         for i in 0..cn {
             if i > 0u64 { ui_rule(mut v, "work-chapter-rule-${i}") }
-            let ch = s.work_chapters[i].clone()
+            let ch = sorted_chapters[i].clone()
             let row_label = ui_chapter_cta_label(ch.clone())
             let full_label = row_label.clone()
             if ch.title.len() > 0u64 {
@@ -3057,7 +3118,6 @@ priv fn ui_work_chapters_panel(mut v: ui.View<Msg>, s: redspine_client.model.Mod
             }
             let max_chars: u64 = if v.width() < 640.0 { 18u64 } else { 52u64 }
             let compact_label = short_title(full_label, max_chars)
-            let toggle_label = if ch.status == "finished" { "Mark unread".clone() } else { "Mark read".clone() }
             let toggle_next = if ch.status == "finished" { "unread".clone() } else { "finished".clone() }
             let openable = ch.asset_id.len() > 0u64 || (ch.source_id.len() > 0u64 && ch.source_chapter_id.len() > 0u64)
             let row_pad = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 4.0 } })
@@ -3067,6 +3127,9 @@ priv fn ui_work_chapters_panel(mut v: ui.View<Msg>, s: redspine_client.model.Mod
                         v.on_click(Msg.OpenChapterReader(ch.id.clone()))
                     }
                     v.text_box("work-chapter-label-${i}", compact_label, .Fill, .Fixed { pt: 20.0 }, strong_st)
+                    if ch.published_at.len() > 0u64 {
+                        v.text("work-chapter-date-${i}", ui_publish_date(ch.published_at.clone()), caption_st)
+                    }
                 })
                 if ch.status == "finished" {
                     v.text("work-chapter-status-${i}", "Read", read_st)
@@ -3078,7 +3141,7 @@ priv fn ui_work_chapters_panel(mut v: ui.View<Msg>, s: redspine_client.model.Mod
                         v.text("work-chapter-busy-${i}", "Updating…", muted_st)
                     }
                 } else {
-                    v.button_box("work-chapter-toggle-${i}", toggle_label, .Hug, .Fixed { pt: row_btn_h }, row_btn_st, Msg.ToggleChapterStatus(ch.id.clone(), toggle_next))
+                    v.button_box("work-chapter-toggle-${i}", "✓", .Fixed { pt: row_btn_h }, .Fixed { pt: row_btn_h }, if ch.status == "finished" { mark_done_st } else { mark_todo_st }, Msg.ToggleChapterStatus(ch.id.clone(), toggle_next))
                     if s.work_edit_open {
                         v.button_box("work-chapter-delete-${i}", "Delete", .Hug, .Fixed { pt: row_btn_h }, danger_ghost_st, Msg.DeleteChapter(ch.id.clone()))
                     }
@@ -3878,6 +3941,26 @@ priv fn ui_work_is_external(w: redspine_client.model.WorkInfo) -> bool {
     w.source_id.trim().len() > 0u64
 }
 
+priv fn ui_work_source_pill(mut v: ui.View<Msg>, key: str, source_id: str) {
+    let label = redspine_client.model.source_display_name(source_id)
+    if label.len() == 0u64 { return }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(redspine_client.theme.with_alpha(redspine_client.theme.ACCENT, 0.16)),
+        radius: redspine_client.theme.RADIUS_BADGE,
+        pad: ui.Insets.xy(10.0, 4.0),
+        border_w: 1.0,
+        border: .Some(redspine_client.theme.with_alpha(redspine_client.theme.ACCENT_MARK, 0.46))
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, 2u8),
+        color: .Some(redspine_client.theme.accent_mark()),
+        text_align: .Some(ui.TextAlign.Center)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: pill_st, align: .Center, justify: .Center }, |mut v| {
+        v.text("${key}-label", label, txt_st)
+    })
+}
+
 priv fn ui_work_tabs(mut v: ui.View<Msg>, s: redspine_client.model.Model, compact: bool) {
     let _ = compact
     let rule_st = v.style(ui.Style { bg: .Some(redspine_client.theme.line()) })
@@ -3886,13 +3969,12 @@ priv fn ui_work_tabs(mut v: ui.View<Msg>, s: redspine_client.model.Model, compac
         .Some(w) => ui_work_is_external(w),
         .None => false,
     }
-    let active_tab = if is_ext && tab == 2u8 { 0u8 } else { tab }
+    let active_tab = if is_ext && (tab == 2u8 || tab == 3u8) { 0u8 } else { tab }
     v.col("work-tabs-wrap", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
         if is_ext {
-            v.grid("work-tabs", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)], |mut v| {
+            v.grid("work-tabs", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)], |mut v| {
                 ui_work_tab_cell(mut v, "work-tab-overview", "About", active_tab == 0u8, Msg.WorkTab(0u8))
                 ui_work_tab_cell(mut v, "work-tab-reading", "Reading", active_tab == 1u8, Msg.WorkTab(1u8))
-                ui_work_tab_cell(mut v, "work-tab-metadata", "Metadata", active_tab == 3u8, Msg.WorkTab(3u8))
             })
         } else {
             v.grid("work-tabs", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)], |mut v| {
@@ -3970,9 +4052,10 @@ priv fn ui_work_action_bar(mut v: ui.View<Msg>, s: redspine_client.model.Model, 
         .None => ()
     }
     let show_request = !has_readable && !is_ext && s.opt_acq_enabled && req_title.len() > 0u64
-    let show_read = app && (!is_ext || has_readable)
+    let show_read = app && !is_ext
+    let edit_active = s.work_edit_open && !is_ext
     // Reserve the sticky bottom bar for native Android Read/Continue, Request ebook when missing, or active editing.
-    if !show_read && !s.work_edit_open && !show_request { return }
+    if !show_read && !edit_active && !show_request { return }
     let bar_st = v.style(ui.Style {
         bg: .Some(redspine_client.theme.bg_rail()),
         border_w: 1.0,
@@ -3983,13 +4066,13 @@ priv fn ui_work_action_bar(mut v: ui.View<Msg>, s: redspine_client.model.Model, 
     let accent_st = ui_primary_style(mut v)
     v.col("work-action-bar", ui.Box { w: .Fill, h: .Hug, style: bar_st, gap: 0.0 }, |mut v| {
         v.row("work-action-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-            if s.work_edit_open {
+            if edit_active {
                 v.button_box("work-action-cancel", "Cancel", .Hug, .Fixed { pt: 44.0 }, secondary_st, Msg.ToggleWorkEdit)
                 let save_lbl = if s.work_edit_busy { "Saving…".clone() } else { "Save work metadata".clone() }
                 v.button_box("work-action-save", save_lbl, .Fill, .Fixed { pt: 44.0 }, accent_st, Msg.SaveWorkEdit)
             } else if show_request {
                 v.button_box("work-action-request", "Request ebook", .Fill, .Fixed { pt: 44.0 }, accent_st, Msg.OpenRequestBookFor(req_title, req_author))
-            } else {
+            } else if show_read {
                 let read_label = "Read book".clone()
                 match s.work_reading.clone() {
                     .Some(wr) => {
@@ -4005,6 +4088,10 @@ priv fn ui_work_action_bar(mut v: ui.View<Msg>, s: redspine_client.model.Model, 
 }
 
 priv fn ui_work_actions_sheet(mut v: ui.View<Msg>, s: redspine_client.model.Model, mobile: bool) {
+    let is_ext = match s.work_detail.clone() {
+        .Some(w) => ui_work_is_external(w),
+        .None => false,
+    }
     ui_overlay_sheet(mut v, s.clone(), "work-actions", "Book actions", mobile, Msg.CloseWorkActions, |mut v| {
         let secondary_st = ui_secondary_style(mut v)
         let danger_st = ui_danger_ghost_style(mut v)
@@ -4018,10 +4105,12 @@ priv fn ui_work_actions_sheet(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                 .None => ()
             }
         }
-        if s.work_edit_open {
-            v.button_box("work-action-edit-sheet", "Done editing", .Fill, .Fixed { pt: 44.0 }, secondary_st, Msg.ToggleWorkEdit)
-        } else {
-            v.button_box("work-action-edit-sheet", "Edit book", .Fill, .Fixed { pt: 44.0 }, secondary_st, Msg.ToggleWorkEdit)
+        if !is_ext {
+            if s.work_edit_open {
+                v.button_box("work-action-edit-sheet", "Done editing", .Fill, .Fixed { pt: 44.0 }, secondary_st, Msg.ToggleWorkEdit)
+            } else {
+                v.button_box("work-action-edit-sheet", "Edit book", .Fill, .Fixed { pt: 44.0 }, secondary_st, Msg.ToggleWorkEdit)
+            }
         }
         v.button_box("work-action-refresh-sheet", "Refresh", .Fill, .Fixed { pt: 44.0 }, secondary_st, Msg.Refresh)
         v.button_box("work-action-delete-sheet", "Delete book", .Fill, .Fixed { pt: 44.0 }, danger_st, Msg.DeleteBook)
@@ -4486,50 +4575,310 @@ priv fn ui_source_result_cards(
     }
 }
 
-priv fn ui_source_result_sheet(mut v: ui.View<Msg>, s: redspine_client.model.Model, mobile: bool) {
-    let rid = s.source_selected_remote_id.clone()
-    if rid.len() == 0u64 { return }
-    let chosen = redspine_client.model.SourceSearchResult {}
-    let found = false
-    let rn = s.source_results.len()
-    for i in 0..rn {
-        if s.source_results[i].remote_id == rid {
-            chosen = s.source_results[i].clone()
-            found = true
-        }
-    }
-    if !found { return }
+priv fn ui_source_cover_placeholder(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    author: str,
+    cw: f32,
+    ch: f32,
+    cover_st: ui.StyleId,
+    spine_st: ui.StyleId,
+    title_st: ui.StyleId,
+    author_st: ui.StyleId,
+) {
+    v.row("${key}-placeholder", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch }, style: cover_st, gap: 0.0 }, |mut v| {
+        v.col("${key}-spine", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fill, style: spine_st }, |mut _v| {})
+        v.col("${key}-inner", ui.Box {
+            w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center,
+            pad: ui.Insets { left: 12.0, top: 14.0, right: 12.0, bottom: 14.0 }
+        }, |mut v| {
+            v.text_box("${key}-title", short_title(title.clone(), 26u64), .Fill, .Hug, title_st)
+            v.text_box("${key}-author", short_title(author.clone(), 22u64), .Fill, .Hug, author_st)
+        })
+    })
+}
+
+priv fn ui_source_series_cover(
+    mut v: ui.View<Msg>,
+    chosen: redspine_client.model.SourceSearchResult,
+    slot: u64,
+    compact: bool,
+) {
+    let is_compact = compact || v.width() < 640.0
+    let cw: f32 = if is_compact { 136.0 } else { 144.0 }
+    let ch: f32 = if is_compact { 204.0 } else { 216.0 }
     let rtitle = if chosen.title.len() > 0u64 { chosen.title.clone() } else { "(untitled)".clone() }
-    let sheet_title = short_title(rtitle.clone(), 44u64)
-    ui_overlay_sheet(mut v, s.clone(), "source-result-sheet", sheet_title, mobile, Msg.CloseSourceResult, |mut v| {
-        let body_st = v.style(ui.Style { font: redspine_client.theme.font_body(), color: .Some(redspine_client.theme.ink_soft()) })
-        let muted_st = v.style(ui.Style { font: redspine_client.theme.font_body(), color: .Some(redspine_client.theme.ink_muted()) })
-        let error_st = v.style(ui.Style { font: redspine_client.theme.font_body(), color: .Some(redspine_client.theme.danger()) })
-        let accent_st = ui_primary_style(mut v)
-        let secondary_st = ui_secondary_style(mut v)
-        if rtitle.len() > 44u64 {
-            ui_sheet_para(mut v, "source-result-sheet-full-title", rtitle.clone(), body_st, mobile, 0.92)
-        }
-        if chosen.author.len() > 0u64 {
-            let author_line = "by "
-            author_line.push(chosen.author.clone())
-            ui_sheet_para(mut v, "source-result-sheet-author", author_line, muted_st, mobile, 0.84)
-        }
-        if chosen.summary.len() > 0u64 {
-            ui_sheet_para(mut v, "source-result-sheet-summary", chosen.summary.clone(), body_st, mobile, 0.86)
-        }
-        if s.source_add_busy {
-            ui_sheet_para(mut v, "source-result-sheet-busy", "Adding to library…".clone(), muted_st, mobile, 0.84)
-        }
-        if s.source_add_error.len() > 0u64 {
-            ui_sheet_para(mut v, "source-result-sheet-error", s.source_add_error.clone(), error_st, mobile, 0.84)
-        }
-        if chosen.in_library {
-            ui_badge(mut v, "source-result-sheet-inlib", "In library", "ready")
+    let rauthor = if chosen.author.trim().len() > 0u64 { chosen.author.clone() } else { "Unknown author".clone() }
+    let (c1, c2) = ui_cover_colors(ui_title_slot(rtitle.clone()))
+    let cover_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: c1, to: c2, vertical: true, rim_alpha: 0.16 }),
+        radius: redspine_client.theme.RADIUS_COVER,
+        border_w: 1.0,
+        border: .Some(redspine_client.theme.line_strong()),
+        shadow_blur: 18.0,
+        shadow_dy: 6.0,
+        shadow_alpha: 0.38,
+        clip_children: true
+    })
+    let spine_st = v.style(ui.Style {
+        bg: .Some(redspine_client.theme.with_alpha(redspine_client.theme.BG_VOID, 0.28)),
+        border_w: 1.0,
+        border: .Some(redspine_client.theme.line())
+    })
+    let title_st = v.style(ui.Style { font: ui.Font { scale: 0.94, face: 3u8 }, color: .Some(redspine_client.theme.with_alpha(redspine_client.theme.INK, 0.96)), text_align: .Some(ui.TextAlign.Center) })
+    let author_st = v.style(ui.Style { font: ui.Font { scale: 0.7, face: 0u8 }, color: .Some(redspine_client.theme.with_alpha(redspine_client.theme.INK, 0.74)), text_align: .Some(ui.TextAlign.Center) })
+    let img_st = v.style(ui.Style { radius: redspine_client.theme.RADIUS_COVER, border_w: 1.0, border: .Some(redspine_client.theme.line_strong()), clip_children: true, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.38 })
+    v.col("source-series-cover-frame", ui.Box { w: .Fixed { pt: cw + 8.0 }, h: .Fixed { pt: ch + 8.0 }, align: .Center, justify: .Center }, |mut v| {
+        if slot > 0u64 {
+            match ui.ExternalSlot.new(slot.to_u32()) {
+                .Some(sl) => {
+                    v.col("source-series-cover-img-wrap", ui.Box { w: .Fixed { pt: cw }, h: .Fixed { pt: ch }, style: img_st }, |mut v| {
+                        v.image("source-series-cover-img", ui.Size { w: cw, h: ch }, ui.ImageId.external(sl))
+                    })
+                }
+                .None => ui_source_cover_placeholder(mut v, "source-series-cover", rtitle.clone(), rauthor.clone(), cw, ch, cover_st, spine_st, title_st, author_st)
+            }
         } else {
-            v.button_box("source-result-sheet-add", "Add to library", .Fill, .Fixed { pt: 44.0 }, accent_st, Msg.AddSourceToLibrary(chosen.remote_id.clone()))
+            ui_source_cover_placeholder(mut v, "source-series-cover", rtitle.clone(), rauthor.clone(), cw, ch, cover_st, spine_st, title_st, author_st)
         }
-        v.button_box("source-result-sheet-chapters", "View chapters", .Fill, .Fixed { pt: 44.0 }, secondary_st, Msg.FetchSourceChapters(chosen.remote_id.clone()))
+    })
+}
+
+priv fn ui_source_series_description(
+    mut v: ui.View<Msg>,
+    chosen: redspine_client.model.SourceSearchResult,
+    body_st: ui.StyleId,
+    caption_st: ui.StyleId,
+    narrow: bool,
+) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(redspine_client.theme.bg_surface()),
+        radius: redspine_client.theme.RADIUS_CARD,
+        border_w: 1.0,
+        border: .Some(redspine_client.theme.line_faint()),
+        pad: ui.Insets.all(if narrow { 14.0 } else { 18.0 })
+    })
+    let heading_st = v.style(ui.Style { font: ui.Font.sized(13.5, 2u8), color: .Some(redspine_client.theme.ink()) })
+    let desc_plain = redspine_client.model.strip_html_plain(chosen.summary.clone())
+    v.col("source-series-description", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 8.0 }, |mut v| {
+        v.text("source-series-description-heading", "About", heading_st)
+        if desc_plain.len() > 0u64 {
+            ui_para(mut v, "source-series-description-text", desc_plain, body_st)
+        } else {
+            v.text("source-series-description-empty", "No description available.", caption_st)
+        }
+    })
+}
+
+priv fn ui_source_series_chapters(
+    mut v: ui.View<Msg>,
+    s: redspine_client.model.Model,
+    chosen: redspine_client.model.SourceSearchResult,
+    strong_st: ui.StyleId,
+    caption_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    error_st: ui.StyleId,
+    narrow: bool,
+) {
+    let btn_h: f32 = if v.width() < 640.0 { 44.0 } else { 36.0 }
+    let panel_st = v.style(ui.Style {
+        bg: .Some(redspine_client.theme.bg_surface()),
+        radius: redspine_client.theme.RADIUS_CARD,
+        border_w: 1.0,
+        border: .Some(redspine_client.theme.line_faint()),
+        pad: ui.Insets.all(if narrow { 14.0 } else { 18.0 })
+    })
+    let heading_st = v.style(ui.Style { font: ui.Font.sized(16.0, 3u8), color: .Some(redspine_client.theme.ink()) })
+    let chip_st = ui_source_chip_st(mut v, false)
+    let retry_st = ui_secondary_style(mut v)
+    let row_st = v.style(ui.Style {
+        bg: .Some(redspine_client.theme.transparent()),
+        hover_bg: .Some(redspine_client.theme.bg_hover()),
+        pressed_bg: .Some(redspine_client.theme.bg_raised()),
+        radius: redspine_client.theme.RADIUS_CONTROL,
+        pad: ui.Insets.xy(8.0, 7.0),
+        transition: .Curve(ui_snap())
+    })
+    let matches = s.source_chapters_remote_id == chosen.remote_id || s.source_chapters_remote_id.len() == 0u64
+    let total: u64 = if matches { s.source_chapters.len() } else { 0u64 }
+    v.col("source-series-chapters", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 8.0 }, |mut v| {
+        v.row("source-series-chapters-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            v.col("source-series-chapters-head-copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                v.text("source-series-chapters-heading", "Chapters", heading_st)
+                let cnt = ""
+                cnt.push_u64(total)
+                if total == 1u64 { cnt.push(" chapter") } else { cnt.push(" chapters") }
+                v.text("source-series-chapters-count", cnt, caption_st)
+            })
+            if total > 1u64 {
+                let order_lbl = if s.source_chapters_newest_first { "Newest".clone() } else { "Oldest".clone() }
+                v.button_box("source-series-chapters-order", order_lbl, .Hug, .Fixed { pt: btn_h }, chip_st, Msg.ToggleSourceChaptersOrder)
+            }
+        })
+        ui_rule(mut v, "source-series-chapters-rule")
+        let show_loading = s.source_browse_busy && (!matches || total == 0u64)
+        if show_loading {
+            v.text("source-series-chapters-loading", "Loading chapters…", muted_st)
+        }
+        if s.source_browse_error.len() > 0u64 {
+            ui_para(mut v, "source-series-chapters-error", s.source_browse_error.clone(), error_st)
+            if !s.source_browse_busy {
+                v.button_box("source-series-chapters-retry", "Retry", .Hug, .Fixed { pt: btn_h }, retry_st, Msg.FetchSourceChapters(chosen.remote_id.clone()))
+            }
+        }
+        if matches {
+            let sorted = redspine_client.model.sort_source_chapters(s.source_chapters.clone(), s.source_chapters_newest_first)
+            let cn = sorted.len()
+            if cn == 0u64 && !s.source_browse_busy && s.source_browse_error.len() == 0u64 {
+                v.text("source-series-chapters-empty", "No chapters found for this series.", muted_st)
+            }
+            for ci in 0..cn {
+                if ci > 0u64 { ui_rule(mut v, "source-series-chapter-rule-${ci}") }
+                let ch = sorted[ci].clone()
+                let line = ui_source_chapter_line(ch.clone())
+                v.row("source-series-chapter-${ci}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }, |mut v| {
+                    v.on_click(Msg.OpenSourcePreviewChapter(ch.remote_id.clone()))
+                    v.describe_click_label("Read ${line.clone()}")
+                    v.text_box("source-series-chapter-label-${ci}", line, .Fill, .Fixed { pt: 20.0 }, strong_st)
+                    if ch.published_at.trim().len() > 0u64 {
+                        v.text("source-series-chapter-date-${ci}", ui_publish_date(ch.published_at.clone()), caption_st)
+                    }
+                })
+            }
+        } else if !s.source_browse_busy {
+            v.text("source-series-chapters-stale", "Chapters are not loaded for this series yet.", muted_st)
+        }
+    })
+}
+
+priv fn ui_source_series_actions(
+    mut v: ui.View<Msg>,
+    s: redspine_client.model.Model,
+    chosen: redspine_client.model.SourceSearchResult,
+    accent_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    error_st: ui.StyleId,
+    phone: bool,
+) {
+    if s.source_add_busy {
+        v.text("source-series-add-busy", "Adding to library…", muted_st)
+    }
+    if s.source_add_error.len() > 0u64 {
+        ui_para(mut v, "source-series-add-error", s.source_add_error.clone(), error_st)
+    }
+    if chosen.in_library {
+        ui_badge(mut v, "source-series-inlib", "In library", "ready")
+    } else if !s.source_add_busy {
+        let btn_h: f32 = if phone { 44.0 } else { 40.0 }
+        v.button_box("source-series-add", "Add to library", .Fill, .Fixed { pt: btn_h }, accent_st, Msg.AddSourceToLibrary(chosen.remote_id.clone()))
+    }
+}
+
+priv fn ui_source_series_detail(
+    mut v: ui.View<Msg>,
+    s: redspine_client.model.Model,
+    chosen: redspine_client.model.SourceSearchResult,
+    slot: u64,
+    heading_st: ui.StyleId,
+    strong_st: ui.StyleId,
+    body_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    caption_st: ui.StyleId,
+    label_st: ui.StyleId,
+    error_st: ui.StyleId,
+    accent_st: ui.StyleId,
+    secondary_st: ui.StyleId,
+    compact: bool,
+    narrow: bool,
+    mobile: bool,
+) {
+    let _ = label_st
+    let vw = v.width()
+    let phone = mobile || vw < 640.0
+    let btn_h: f32 = if phone { 44.0 } else { 38.0 }
+    let screen_in = ui_screen_style(mut v)
+    let rtitle = if chosen.title.len() > 0u64 { chosen.title.clone() } else { "(untitled)".clone() }
+    let rauthor = if chosen.author.trim().len() > 0u64 { chosen.author.clone() } else { "Unknown author".clone() }
+    let title_st = v.style(ui.Style {
+        font: ui.Font { scale: if compact { 1.42 } else { 1.56 }, face: 3u8 },
+        color: .Some(redspine_client.theme.ink()),
+        text_align: .Some(ui.TextAlign.Center)
+    })
+    let author_st = v.style(ui.Style {
+        font: ui.Font { scale: 0.95, face: 1u8 },
+        color: .Some(redspine_client.theme.ink_muted()),
+        text_align: .Some(ui.TextAlign.Center)
+    })
+    if phone {
+        v.col("source-series-phone-root", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+            v.row("source-series-topbar", ui.Box {
+                w: .Fill, h: .Hug, gap: 8.0, align: .Center,
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 }
+            }, |mut v| {
+                v.button_box("source-series-back", "← Back", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.CloseSourceResult)
+                v.text_box("source-series-topbar-title", short_title(rtitle.clone(), 28u64), .Fill, .Fixed { pt: 22.0 }, heading_st)
+            })
+            v.scroll("source-series-scroll-${s.view_rev}-${chosen.remote_id}", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: screen_in }, |mut v| {
+                v.col("source-series-phone-content", ui.Box {
+                    w: .Fill, h: .Hug, gap: 12.0,
+                    pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 28.0 }
+                }, |mut v| {
+                    let hero_st = v.style(ui.Style {
+                        bg: .Some(redspine_client.theme.bg_surface()),
+                        radius: redspine_client.theme.RADIUS_CARD,
+                        border_w: 1.0,
+                        border: .Some(redspine_client.theme.line_faint()),
+                        clip_children: true
+                    })
+                    v.col("source-series-hero", ui.Box {
+                        w: .Fill, h: .Hug, style: hero_st, gap: 10.0, align: .Center,
+                        pad: ui.Insets.all(if narrow { 14.0 } else { 18.0 })
+                    }, |mut v| {
+                        ui_source_series_cover(mut v, chosen.clone(), slot, true)
+                        ui_para_chars(mut v, "source-series-title", rtitle.clone(), title_st, 20u64)
+                        ui_para_chars(mut v, "source-series-author", rauthor.clone(), author_st, 24u64)
+                        v.row("source-series-source-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center }, |mut v| {
+                            ui_work_source_pill(mut v, "source-series-source", s.source_active_id.clone())
+                        })
+                        ui_source_series_actions(mut v, s.clone(), chosen.clone(), accent_st, muted_st, error_st, true)
+                    })
+                    ui_source_series_description(mut v, chosen.clone(), body_st, caption_st, narrow)
+                    ui_source_series_chapters(mut v, s.clone(), chosen.clone(), strong_st, caption_st, muted_st, error_st, narrow)
+                })
+            })
+        })
+        return
+    }
+    let rail_st = v.style(ui.Style {
+        bg: .Some(redspine_client.theme.bg_surface()),
+        radius: redspine_client.theme.RADIUS_CARD,
+        pad: ui.Insets.all(16.0),
+        border_w: 1.0,
+        border: .Some(redspine_client.theme.line_faint())
+    })
+    let main_in = v.style(ui.Style { transition: .Snap })
+    v.row("source-series-split", ui.Box { w: .Fill, h: .Fill, gap: 16.0 }, |mut v| {
+        v.col("source-series-rail", ui.Box { w: .Fixed { pt: 248.0 }, h: .Fill, style: rail_st, gap: 10.0, align: .Center }, |mut v| {
+            v.row("source-series-back-row", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+                v.button_box("source-series-back", "← Back", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.CloseSourceResult)
+            })
+            ui_source_series_cover(mut v, chosen.clone(), slot, false)
+            ui_para_chars(mut v, "source-series-title", rtitle.clone(), title_st, 20u64)
+            ui_para_chars(mut v, "source-series-author", rauthor.clone(), author_st, 24u64)
+            ui_work_source_pill(mut v, "source-series-source", s.source_active_id.clone())
+            ui_source_series_actions(mut v, s.clone(), chosen.clone(), accent_st, muted_st, error_st, false)
+            v.spacer("source-series-rail-sp", .Fill, .Fill)
+        })
+        v.scroll("source-series-scroll-${s.view_rev}-${chosen.remote_id}", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: main_in }, |mut v| {
+            v.col("source-series-main", ui.Box {
+                w: .Fill, h: .Hug, gap: 14.0,
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 36.0 }
+            }, |mut v| {
+                ui_source_series_description(mut v, chosen.clone(), body_st, caption_st, narrow)
+                ui_source_series_chapters(mut v, s.clone(), chosen.clone(), strong_st, caption_st, muted_st, error_st, narrow)
+            })
+        })
     })
 }
 
@@ -4915,6 +5264,30 @@ priv fn ui_source_browse_screen(
     for i in 0..sn {
         if active_id.len() > 0u64 && s.sources[i].id == active_id {
             active_name = s.sources[i].name.clone()
+        }
+    }
+    let sel_rid = s.source_selected_remote_id.clone()
+    if sel_rid.len() > 0u64 {
+        let chosen = redspine_client.model.SourceSearchResult {}
+        let found = false
+        let rn = s.source_results.len()
+        for i in 0..rn {
+            if s.source_results[i].remote_id == sel_rid {
+                chosen = s.source_results[i].clone()
+                found = true
+            }
+        }
+        if found {
+            let sorted_all = redspine_client.model.sort_source_results(s.source_results.clone(), s.source_result_sort.clone())
+            let slot: u64 = 0u64
+            let an = sorted_all.len()
+            for i in 0..an {
+                if i < 20u64 && sorted_all[i].remote_id == chosen.remote_id && chosen.cover_url.trim().starts_with("https://") {
+                    slot = i + 1u64
+                }
+            }
+            ui_source_series_detail(mut v, s.clone(), chosen, slot, heading_st, strong_st, body_st, muted_st, caption_st, label_st, error_st, accent_st, secondary_st, compact, narrow, mobile)
+            return
         }
     }
     if mobile {
@@ -7489,6 +7862,11 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
     let card_st = st.card
     let panel_st = st.panel
     let inner_st = st.inner
+    let work_is_ext = match s.work_detail.clone() {
+        .Some(w) => ui_work_is_external(w),
+        .None => false,
+    }
+    let active_work_tab: u8 = if work_is_ext && (s.work_tab == 2u8 || s.work_tab == 3u8) { 0u8 } else { s.work_tab }
     if mobile {
         ui_work_mobile_topbar(mut v, s.clone())
     }
@@ -7528,6 +7906,9 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                 .Some(w) => {
                     ui_para_chars(mut v, "work-detail-title", w.title.clone(), work_title_st, 20u64)
                     ui_para_chars(mut v, "work-detail-authors", authors_or_unknown(w.authors.clone()), work_author_st, 24u64)
+                    if ui_work_is_external(w.clone()) {
+                        ui_work_source_pill(mut v, "work-fold-source", w.source_id.clone())
+                    }
                     let rstat = "neutral".clone()
                     let rlabel = "Not tracked".clone()
                     match s.work_reading.clone() {
@@ -7543,7 +7924,7 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                 .None => ()
             }
             v.spacer("work-fold-sp", .Fill, .Fill)
-            if app_shell {
+            if app_shell && !work_is_ext {
                 let read_label = "Read book".clone()
                 match s.work_reading.clone() {
                     .Some(wr) => {
@@ -7565,8 +7946,10 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                     .None => ()
                 }
             }
-            let edit_label = if s.work_edit_open { "Done editing" } else { "Edit book" }
-            v.button_box("work-edit-toggle", edit_label, .Fill, .Fixed { pt: 38.0 }, if s.work_edit_open { accent_st } else { secondary_st }, Msg.ToggleWorkEdit)
+            if !work_is_ext {
+                let edit_label = if s.work_edit_open { "Done editing" } else { "Edit book" }
+                v.button_box("work-edit-toggle", edit_label, .Fill, .Fixed { pt: 38.0 }, if s.work_edit_open { accent_st } else { secondary_st }, Msg.ToggleWorkEdit)
+            }
             v.button_box("refresh", "Refresh", .Fill, .Fixed { pt: 36.0 }, secondary_icon_st, Msg.Refresh)
         })
     }
@@ -7578,7 +7961,7 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
             if !mobile && !is_fold_rail {
             v.row("work-detail-topbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                 v.button_box("work-detail-back", "Back to library", .Hug, .Hug, secondary_icon_st, Msg.BackToCatalog)
-                if app_shell {
+                if app_shell && !work_is_ext {
                     let read_label = "Read book".clone()
                     let wr_opt = s.work_reading.clone()
                     if wr_opt is .Some(wr) {
@@ -7599,9 +7982,11 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                     }
                 }
                 v.spacer("work-topbar-spacer", .Fill, .Hug)
-                let edit_label = if s.work_edit_open { if narrow { "Done" } else { "Done editing" } } else { if narrow { "Edit" } else { "Edit book" } }
-                let edit_btn_st = if s.work_edit_open { accent_st } else { secondary_st }
-                v.button_box("work-edit-toggle", edit_label, .Hug, .Hug, edit_btn_st, Msg.ToggleWorkEdit)
+                if !work_is_ext {
+                    let edit_label = if s.work_edit_open { if narrow { "Done" } else { "Done editing" } } else { if narrow { "Edit" } else { "Edit book" } }
+                    let edit_btn_st = if s.work_edit_open { accent_st } else { secondary_st }
+                    v.button_box("work-edit-toggle", edit_label, .Hug, .Hug, edit_btn_st, Msg.ToggleWorkEdit)
+                }
                 v.button_box("refresh", "Refresh", .Hug, .Hug, secondary_icon_st, Msg.Refresh)
             })
             }
@@ -7664,6 +8049,11 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                                 }
                                 let al = authors_or_unknown(w.authors.clone())
                                 ui_para_scale(mut v, "work-detail-authors", al, work_author_st, 0.95)
+                                if ui_work_is_external(w.clone()) {
+                                    v.row("work-hero-source-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center }, |mut v| {
+                                        ui_work_source_pill(mut v, "work-source-badge", w.source_id.clone())
+                                    })
+                                }
                                 if w.series_name.len() > 0u64 {
                                     let sl = "Series · "
                                     sl.push(w.series_name.clone())
@@ -7704,6 +8094,11 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                                     }
                                     let al = authors_or_unknown(w.authors.clone())
                                     ui_para_scale(mut v, "work-detail-authors", al, work_author_st, 0.95)
+                                    if ui_work_is_external(w.clone()) {
+                                        v.row("work-hero-source-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Start }, |mut v| {
+                                            ui_work_source_pill(mut v, "work-source-badge", w.source_id.clone())
+                                        })
+                                    }
                                     v.row("work-hero-chips", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
                                         if wl_rating > 0.0f64 {
                                             v.col("hero-rating-chip", ui.Box { w: .Hug, h: .Hug, style: chip_st }, |mut v| {
@@ -7732,7 +8127,7 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
             })
             }
             ui_work_tabs(mut v, s.clone(), compact)
-            if s.work_tab == 0u8 {
+            if active_work_tab == 0u8 {
                 let wd_overview = s.work_detail.clone()
                 if wd_overview is .Some(w) {
                     let status_card_st = v.style(ui.Style {
@@ -7882,9 +8277,10 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                     }
                     }
                     v.col("work-overview-tab", ui.Box { w: .Fill, h: .Hug, style: status_card_st, gap: 8.0 }, |mut v| {
-                        if w.description.len() > 0 {
-                            let desc_inset: f32 = if v.width() >= 640.0 && v.width() < 980.0 { 360.0 } else { 80.0 }
-                            ui_para_inset(mut v, "work-detail-description", w.description.clone(), body_st, 0.86, desc_inset)
+                        let desc_plain = redspine_client.model.strip_html_plain(w.description.clone())
+                        if desc_plain.len() > 0u64 {
+                            let desc_inset: f32 = if v.width() >= 640.0 && v.width() < 980.0 { 24.0 } else { 32.0 }
+                            ui_para_inset(mut v, "work-detail-description", desc_plain, body_st, 0.86, desc_inset)
                         } else {
                             v.text("work-detail-no-description", "No synopsis recorded yet.", caption_st)
                         }
@@ -7917,14 +8313,14 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                     if s.facets.libraries.len() > 0u64 || s.facets.collections.len() > 0u64 {
                         ui_work_shelves_summary(mut v, s.clone(), w.clone(), label_st, muted_st)
                     }
-                    if w.media_kind != "book" || s.work_chapters.len() > 0u64 || s.work_edit_open {
+                    if w.media_kind != "book" || s.work_chapters.len() > 0u64 || s.work_edit_open || is_ext_work {
                         ui_work_chapters_panel(mut v, s.clone(), compact, narrow)
                     }
                 }
             }
             let wd = s.work_detail.clone()
             if wd is .Some(w) {
-                if s.work_tab == 2u8 && !ui_work_is_external(w.clone()) {
+                if active_work_tab == 2u8 && !ui_work_is_external(w.clone()) {
                 if s.opt_acq_enabled && !ui_work_has_readable_asset(w.clone()) {
                     v.button_box("work-copies-request", "Request ebook", .Fill, .Fixed { pt: 44.0 }, accent_st, Msg.OpenRequestBookFor(w.title.clone(), ui_work_primary_author(w)))
                 }
@@ -8131,8 +8527,8 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                     })
                 }
                 }
-                if s.work_tab == 1u8 {
-                if w.media_kind != "book" || s.work_chapters.len() > 0u64 || s.work_edit_open {
+                if active_work_tab == 1u8 {
+                if w.media_kind != "book" || s.work_chapters.len() > 0u64 || s.work_edit_open || ui_work_is_external(w.clone()) {
                     ui_work_chapters_panel(mut v, s.clone(), compact, narrow)
                 }
                 v.col("work-reading-panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 6.0 }, |mut v| {
@@ -8272,7 +8668,7 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                     }
                 })
                 }
-                if s.work_tab == 3u8 {
+                if active_work_tab == 3u8 && !ui_work_is_external(w.clone()) {
                 if s.work_edit_open && s.work_detail.is_some() {
                     ui_work_edit_panel(mut v, s.clone(), compact)
                     ui_work_chapters_panel(mut v, s.clone(), compact, narrow)
@@ -8370,6 +8766,13 @@ priv fn ui_chapter_reader_screen(mut v: ui.View<Msg>, s: redspine_client.model.M
     let base_page_w: f32 = if is_phone || vw < max_page_w { vw } else { max_page_w }
     let zoom_pct: u64 = if s.reader_zoom_pct < 100u64 { 100u64 } else if s.reader_zoom_pct > 250u64 { 250u64 } else { s.reader_zoom_pct }
     let page_w: f32 = base_page_w * (zoom_pct.to_f32() / 100.0)
+    let pan_active: bool = zoom_pct > 100u64
+    let pan_overflow: f32 = if pan_active { (page_w - base_page_w) * 0.5 } else { 0.0 }
+    let pan_cap: f32 = vw * 0.25
+    let pan_limit: f32 = if pan_overflow < 0.0 { 0.0 } else if pan_overflow > pan_cap { pan_cap } else { pan_overflow }
+    let pan_raw: f32 = if pan_active { s.reader_pan_x } else { 0.0 }
+    let pan_x: f32 = if pan_raw > pan_limit { pan_limit } else if pan_raw < -pan_limit { -pan_limit } else { pan_raw }
+    let pan_pad = ui.Insets { left: pan_limit + pan_x, top: 0.0, right: pan_limit - pan_x, bottom: 0.0 }
     let side: f32 = if is_phone || vw <= base_page_w { 0.0 } else { (vw - base_page_w) / 2.0 }
     let top_btn: f32 = if is_phone { redspine_client.theme.TOUCH_MIN } else { 38.0 }
     let canvas_bg = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
@@ -8475,7 +8878,7 @@ priv fn ui_chapter_reader_screen(mut v: ui.View<Msg>, s: redspine_client.model.M
                     } else {
                         v.col("reader-strip-wrap", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
                         v.col("reader-strip", ui.Box {
-                            w: .Fill, max_w: 840.0, h: .Hug, gap: 0.0, align: .Center
+                            w: .Fill, max_w: 840.0, h: .Hug, gap: 0.0, align: .Center, pad: pan_pad
                         }, |mut v| {
                             let np = s.reader_pages.len()
                             for pi in 0..np {
@@ -9994,9 +10397,6 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
     if s.request_sheet_open && s.screen != .Boot && s.screen != .Setup && s.screen != .Login {
         ui_request_book_sheet(mut v, s.clone(), is_phone)
     }
-    if s.source_selected_remote_id.len() > 0u64 && s.screen == .SourceBrowse {
-        ui_source_result_sheet(mut v, s.clone(), is_phone)
-    }
     if s.quick_actions_work_id.len() > 0u64 && s.screen == .Catalog {
         ui_quick_actions_sheet(mut v, s.clone(), is_phone)
     }
@@ -10011,7 +10411,6 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
     if s.work_actions_open && s.screen == .WorkDetail { overlay_open = true }
     if s.work_shelves_open && s.screen == .WorkDetail { overlay_open = true }
     if s.request_sheet_open && s.screen != .Boot && s.screen != .Setup && s.screen != .Login { overlay_open = true }
-    if s.source_selected_remote_id.len() > 0u64 && s.screen == .SourceBrowse { overlay_open = true }
     if s.quick_actions_work_id.len() > 0u64 && s.screen == .Catalog { overlay_open = true }
     if s.palette_open && s.screen != .Boot && s.screen != .Setup && s.screen != .Login { overlay_open = true }
     if s.more_open && !is_desktop && s.screen != .Boot && s.screen != .Setup && s.screen != .Login { overlay_open = true }
@@ -10057,7 +10456,12 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.SearchSubmit => s.search()
         Msg.Refresh => {
             s.work_actions_open = false
-            s.refresh()
+            if s.screen == .WorkDetail && s.work_detail_is_external() {
+                s.refresh_work_detail()
+                s.sync_work_chapters()
+            } else {
+                s.refresh()
+            }
         }
         Msg.ToggleManageMode => s.toggle_manage_mode()
         Msg.ToggleWorkEdit => s.toggle_work_edit()
@@ -10315,7 +10719,12 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.ReaderPrevChapter => s.reader_prev_chapter()
         Msg.ReaderRetry => {
             let id = s.reader_chapter_id.clone()
-            s.open_chapter_reader(id)
+            if id.len() > 0u64 {
+                s.open_chapter_reader(id)
+            } else {
+                let preview_id = s.reader_preview_chapter_id.clone()
+                if preview_id.len() > 0u64 { s.open_source_preview_chapter(preview_id) }
+            }
         }
         Msg.SaveWorkEdit => s.save_work_edit()
         Msg.AddPhysicalCopy => s.add_physical_copy()
@@ -10497,6 +10906,7 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.SourceBrowseTab(tab) => s.select_source_browse_tab(tab)
         Msg.SelectSourceResult(remote_id) => s.select_source_result(remote_id)
         Msg.CloseSourceResult => s.close_source_result()
+        Msg.OpenSourcePreviewChapter(chapter_remote_id) => s.open_source_preview_chapter(chapter_remote_id)
         Msg.SourceSearchQueryChanged(value) => {
             s.source_search_query = move value
             s.source_browse_error = ""
@@ -10508,6 +10918,7 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.RefreshAllSourceChapters => s.refresh_all_source_chapters()
         Msg.OpenFirstEnabledSource => s.open_first_enabled_source()
         Msg.SyncWorkChapters => s.sync_work_chapters()
+        Msg.ToggleWorkChaptersOrder => s.toggle_work_chapters_order()
         Msg.SetExploreSourceKind(kind) => s.set_explore_source_kind(kind)
         Msg.ToggleExploreSourceEnabledOnly => s.toggle_explore_source_enabled_only()
         Msg.CycleExploreSourceSort => s.cycle_explore_source_sort()

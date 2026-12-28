@@ -1621,6 +1621,31 @@ uint64_t redspine_android_platform_poll_reader_zoom(void) {
     return zoom;
 }
 
+uint64_t redspine_android_platform_poll_reader_pan_x(void) {
+    uint64_t pan = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpPollReaderPanX", "()I");
+            if (mid != NULL) {
+                jint val = (*env)->CallIntMethod(env, activity, mid);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && val >= 1000 && val <= 3000) {
+                    pan = (uint64_t)val;
+                }
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return pan;
+}
+
 uint64_t redspine_android_platform_cutout_top(void) {
     uint64_t quarter_dp = 0u;
     bool attached = false;
