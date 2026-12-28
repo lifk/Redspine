@@ -2821,6 +2821,14 @@ test "builtin source templates are valid opt-in html descriptors" {
     assert redspine_client.model.field_str(nm, "id") == "novgo-net"
     assert redspine_client.model.field_str(nm, "descriptor_type") == "html"
     assert templates[1u64].descriptor_json.contains("\"descriptor_type\":\"html\"")
+    let ap = av.get("html_popular") ?? std.json.Value.Null
+    let al = av.get("html_latest") ?? std.json.Value.Null
+    assert redspine_client.model.field_str(ap, "url") == "https://asuracomic.net/series?page={page}&order=popular"
+    assert redspine_client.model.field_str(al, "url") == "https://asuracomic.net/series?page={page}&order=update"
+    let np = nv.get("html_popular") ?? std.json.Value.Null
+    let nl = nv.get("html_latest") ?? std.json.Value.Null
+    assert redspine_client.model.field_str(np, "url") == "https://novgo.net/sort/popular?page={page}"
+    assert redspine_client.model.field_str(nl, "url") == "https://novgo.net/sort/latest?page={page}"
 }
 
 test "install source template emits POST and keeps source disabled by default" {
@@ -2867,6 +2875,11 @@ test "source search and chapter browsing requests emit JSON and track errors" {
     model.sources = [redspine_client.model.SourcePluginItem { id: "manga-a".clone(), name: "Manga A".clone(), enabled: true, allowed_hosts: ["api.example.com".clone()] }]
     model.open_source_search("manga-a")
     assert model.source_active_id == "manga-a" && model.source_browse_error == ""
+    assert model.source_browse_tab == "popular" && model.source_browse_busy
+    let pop = unwrap_req(move model.outbox.take())
+    assert pop.method == "POST" && pop.path == "/api/v1/sources/manga-a/popular" && pop.kind == redspine_client.model.Await.SourcePopular
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"feed\":\"popular\",\"page\":1,\"items\":[]}")
+    assert !model.source_browse_busy && !model.source_browse_has_more
     model.source_search_query = "  dune  ".clone()
     model.search_source()
     assert model.source_browse_busy
@@ -2894,11 +2907,54 @@ test "source search and chapter browsing requests emit JSON and track errors" {
     model.open_source_search("off")
     assert model.source_active_id == "" && model.source_browse_error.contains("Enable")
     model.open_source_search("manga-a")
+    let pop2 = unwrap_req(move model.outbox.take())
+    assert pop2.kind == redspine_client.model.Await.SourcePopular
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"feed\":\"popular\",\"page\":1,\"items\":[]}")
     model.source_search_query = "dune".clone()
     model.search_source()
     let _ = unwrap_req(move model.outbox.take())
     model.on_response(502u32, "{\"detail\":\"upstream failed\"}")
     assert model.source_browse_error == "upstream failed" && !model.source_browse_busy
+}
+
+test "source browse popular latest pagination and search tabs" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "csrf-src".clone() }
+    model.sources = [redspine_client.model.SourcePluginItem { id: "manga-a".clone(), name: "Manga A".clone(), enabled: true, allowed_hosts: ["api.example.com".clone()] }]
+    model.open_source_search("manga-a")
+    assert model.source_browse_tab == "popular" && model.source_browse_page == 1u64 && model.source_browse_busy
+    let p1 = unwrap_req(move model.outbox.take())
+    assert p1.method == "POST" && p1.path == "/api/v1/sources/manga-a/popular" && p1.kind == redspine_client.model.Await.SourcePopular && p1.csrf == "csrf-src"
+    assert redspine_client.model.field_u64(parse_val(p1.body), "page") == 1u64
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"feed\":\"popular\",\"page\":1,\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r1\",\"title\":\"Dune\",\"cover_url\":\"https://img/r1.jpg\",\"in_library\":true}]}")
+    assert !model.source_browse_busy && model.source_results.len() == 1u64
+    assert model.source_results[0u64].cover_url == "https://img/r1.jpg" && model.source_results[0u64].in_library
+    assert model.source_browse_has_more && model.source_browse_page == 1u64
+
+    model.select_source_browse_tab("latest")
+    assert model.source_browse_tab == "latest" && model.source_browse_busy && model.source_results.len() == 0u64
+    let l1 = unwrap_req(move model.outbox.take())
+    assert l1.method == "POST" && l1.path == "/api/v1/sources/manga-a/latest" && l1.kind == redspine_client.model.Await.SourceLatest
+    assert redspine_client.model.field_u64(parse_val(l1.body), "page") == 1u64
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"feed\":\"latest\",\"page\":1,\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r2\",\"title\":\"Beta\"}]}")
+    assert model.source_results.len() == 1u64 && model.source_results[0u64].remote_id == "r2" && model.source_browse_has_more
+
+    model.load_more_source_feed()
+    assert model.source_browse_busy
+    let l2 = unwrap_req(move model.outbox.take())
+    assert l2.method == "POST" && l2.path == "/api/v1/sources/manga-a/latest" && l2.kind == redspine_client.model.Await.SourceLatest
+    assert redspine_client.model.field_u64(parse_val(l2.body), "page") == 2u64
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"feed\":\"latest\",\"page\":2,\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r3\",\"title\":\"Gamma\"}]}")
+    assert model.source_results.len() == 2u64 && model.source_results[0u64].remote_id == "r2" && model.source_results[1u64].remote_id == "r3"
+    assert model.source_browse_page == 2u64 && model.source_browse_has_more
+
+    model.select_source_browse_tab("search")
+    assert model.source_browse_tab == "search" && model.source_results.len() == 0u64 && !model.source_browse_has_more && model.outbox.take() is .None
+    model.source_search_query = "orion".clone()
+    model.search_source()
+    let sreq = unwrap_req(move model.outbox.take())
+    assert sreq.method == "POST" && sreq.path == "/api/v1/sources/manga-a/search" && sreq.kind == redspine_client.model.Await.SourceSearch
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r9\",\"title\":\"Orion\"}]}")
+    assert model.source_results.len() == 1u64 && !model.source_browse_has_more
 }
 
 test "mark finished advances to next chapter or closes at the end" {
@@ -2959,6 +3015,7 @@ test "add source result to library posts metadata, chapters and opens returned w
     assert redspine_client.model.field_str(c0, "title") == "First"
     model.on_response(201u32, "{\"work_id\":\"w1\",\"media_kind\":\"manga\",\"chapters_added\":2,\"already_in_library\":false}")
     assert !model.source_add_busy && model.source_add_error == ""
+    assert model.source_results[0u64].in_library
     assert model.screen == redspine_client.model.Screen.WorkDetail && model.work_detail_id == "w1"
     match model.notice.clone() {
         .Some(n) => assert n.text == "Added to library · 2 chapters"

@@ -95,6 +95,8 @@ priv const ROUTE_SOURCE_PAGES: u32 = 92u32
 priv const ROUTE_SOURCE_ADD_TO_LIBRARY: u32 = 93u32
 priv const ROUTE_WORK_CHAPTERS_SYNC: u32 = 94u32
 priv const ROUTE_SOURCES_REFRESH_CHAPTERS: u32 = 95u32
+priv const ROUTE_SOURCE_POPULAR: u32 = 96u32
+priv const ROUTE_SOURCE_LATEST: u32 = 97u32
 
 priv const API_CSP: str = "default-src 'none'; frame-ancestors 'none'"
 priv const ADMIN_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
@@ -349,6 +351,8 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         b.add_with_plan(http.Method.Patch, "/api/v1/sources/{id}", ROUTE_SOURCE_PATCH, work_buf)?
         b.add_with_plan(http.Method.Delete, "/api/v1/sources/{id}", ROUTE_SOURCE_DELETE, discard)?
         b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/search", ROUTE_SOURCE_SEARCH, work_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/popular", ROUTE_SOURCE_POPULAR, work_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/latest", ROUTE_SOURCE_LATEST, work_buf)?
         b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/chapters", ROUTE_SOURCE_CHAPTERS, work_buf)?
         b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/pages", ROUTE_SOURCE_PAGES, work_buf)?
         b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/add-to-library", ROUTE_SOURCE_ADD_TO_LIBRARY, work_buf)?
@@ -542,6 +546,12 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         }
         if rid == ROUTE_SOURCE_SEARCH {
             return http.Outcome.Reply(handle_source_search(req))
+        }
+        if rid == ROUTE_SOURCE_POPULAR {
+            return http.Outcome.Reply(handle_source_feed(req, "popular"))
+        }
+        if rid == ROUTE_SOURCE_LATEST {
+            return http.Outcome.Reply(handle_source_feed(req, "latest"))
         }
         if rid == ROUTE_SOURCE_CHAPTERS {
             return http.Outcome.Reply(handle_source_chapters(req))
@@ -1622,6 +1632,14 @@ pub struct SourceSearchResponse {
 }
 
 @derive(std.Json)
+pub struct SourceFeedResponse {
+    pub source_id: str,
+    pub feed: str,
+    pub page: u64,
+    pub items: Vec<SourceSearchItem>,
+}
+
+@derive(std.Json)
 pub struct SourceChaptersResponse {
     pub source_id: str,
     pub remote_id: str,
@@ -1641,7 +1659,11 @@ struct SourceInstallRequest {
     pub search: Option<JsonEndpointSpec> = Option.None,
     pub chapters: Option<JsonEndpointSpec> = Option.None,
     pub pages: Option<JsonEndpointSpec> = Option.None,
+    pub popular: Option<JsonEndpointSpec> = Option.None,
+    pub latest: Option<JsonEndpointSpec> = Option.None,
     pub html_search: Option<HtmlEndpointSpec> = Option.None,
+    pub html_popular: Option<HtmlEndpointSpec> = Option.None,
+    pub html_latest: Option<HtmlEndpointSpec> = Option.None,
     pub html_chapters: Option<HtmlEndpointSpec> = Option.None,
     pub html_pages: Option<HtmlEndpointSpec> = Option.None,
     pub enabled: Option<bool> = Option.None,
@@ -1656,6 +1678,11 @@ struct SourceToggleRequest {
 @derive(std.Json)
 struct SourceSearchRequest {
     pub query: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct SourceFeedRequest {
+    pub page: Option<u64> = Option.None,
 }
 
 @derive(std.Json)
@@ -1685,6 +1712,26 @@ fn source_fetch_problem(e: SourceFetchError) -> http.Response {
 
 fn source_decode_descriptor(source: StoredSource) -> Option<SourceDescriptor> {
     try { Option.Some(std.json.decode<SourceDescriptor>(source.descriptor_json.clone())?) } catch { _ => Option.None }
+}
+
+fn source_items_with_library(items: Vec<SourceSearchItem>, source_id: str) -> Vec<SourceSearchItem> needs { sql.Db } {
+    let out: Vec<SourceSearchItem> = Vec.with_capacity<SourceSearchItem>(items.len())
+    let n: u64 = items.len()
+    for i in 0..n {
+        let it = items[i].clone()
+        let in_lib: bool = find_work_by_source(source_id.clone(), it.remote_id.clone()).is_some()
+        out.push(SourceSearchItem {
+            source_id: it.source_id.clone(),
+            remote_id: it.remote_id.clone(),
+            title: it.title.clone(),
+            author: it.author.clone(),
+            cover_url: it.cover_url.clone(),
+            summary: it.summary.clone(),
+            url: it.url.clone(),
+            in_library: in_lib,
+        })
+    }
+    out
 }
 
 fn source_read_body(req: http.Request) -> Result<str, http.Response> {
@@ -1740,7 +1787,11 @@ fn handle_sources_post(req: http.Request) -> http.Response needs { sql.Db, std.s
         search: input.search ?? placeholder.clone(),
         chapters: input.chapters ?? placeholder.clone(),
         pages: input.pages ?? placeholder.clone(),
+        popular: input.popular,
+        latest: input.latest,
         html_search: input.html_search,
+        html_popular: input.html_popular,
+        html_latest: input.html_latest,
         html_chapters: input.html_chapters,
         html_pages: input.html_pages,
     }
@@ -1876,7 +1927,106 @@ fn handle_source_search(req: http.Request) -> http.Response
             .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
         }
     }
-    http.Response.json(200u16, SourceSearchResponse { source_id: source.id.clone(), items: items })
+    let items_lib: Vec<SourceSearchItem> = source_items_with_library(items, source.id.clone())
+    http.Response.json(200u16, SourceSearchResponse { source_id: source.id.clone(), items: items_lib })
+}
+
+/// POST /api/v1/sources/{id}/popular|latest — browse Popular/Latest through validated HTTPS egress.
+fn handle_source_feed(req: http.Request, feed: str) -> http.Response
+    needs { sql.Db, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    let source: StoredSource = match load_enabled_source(source_id.clone()) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let text: str = match source_read_body(req) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let input: SourceFeedRequest = try {
+        std.json.decode<SourceFeedRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid feed request"),
+    }
+    let requested_page: u64 = match input.page {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    let page: u64 = if requested_page == 0u64 { 1u64 } else { requested_page }
+    let desc: SourceDescriptor = match source_decode_descriptor(source) {
+        .Some(d) => d,
+        .None => return error_500(),
+    }
+    let dtype: str = source_descriptor_type(desc)
+    let is_latest: bool = feed == "latest"
+    if dtype == "html" {
+        let explicit: Option<HtmlEndpointSpec> = if is_latest {
+            desc.html_latest.clone()
+        } else {
+            desc.html_popular.clone()
+        }
+        let spec: HtmlEndpointSpec = match explicit {
+            .Some(s) => s,
+            .None => match desc.html_search.clone() {
+                .Some(s) => s,
+                .None => return problem_response(404u16, "Not Found", "source_feed_unavailable", "source does not define a ${feed} feed"),
+            },
+        }
+        let rendered: str = render_browse_url_template(render_url_template(spec.url.clone(), "".clone(), "".clone(), "".clone()), page)
+        let body: str = match fetch_source_text(rendered, source.allowed_hosts.clone()) {
+            .Ok(b) => b,
+            .Err(e) => return source_fetch_problem(e),
+        }
+        let items: Vec<SourceSearchItem> = match exec_search_html(source.id.clone(), body, spec) {
+            .Ok(v) => v,
+            .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+        }
+        let items_lib: Vec<SourceSearchItem> = source_items_with_library(items, source.id.clone())
+        return http.Response.json(200u16, SourceFeedResponse {
+            source_id: source.id.clone(),
+            feed: feed.clone(),
+            page: page,
+            items: items_lib,
+        })
+    }
+    let explicit_json: Option<JsonEndpointSpec> = if is_latest {
+        desc.latest.clone()
+    } else {
+        desc.popular.clone()
+    }
+    let spec_json: JsonEndpointSpec = match explicit_json {
+        .Some(s) => s,
+        .None => {
+            if desc.search.url.trim().len() == 0u64 || desc.search.items_path.trim().len() == 0u64 {
+                return problem_response(404u16, "Not Found", "source_feed_unavailable", "source does not define a ${feed} feed")
+            }
+            desc.search.clone()
+        },
+    }
+    let rendered_json: str = render_browse_url_template(render_url_template(spec_json.url.clone(), "".clone(), "".clone(), "".clone()), page)
+    let body_json: str = match fetch_source_text(rendered_json, source.allowed_hosts.clone()) {
+        .Ok(b) => b,
+        .Err(e) => return source_fetch_problem(e),
+    }
+    let items_json: Vec<SourceSearchItem> = match exec_search_json(source.id.clone(), body_json, spec_json) {
+        .Ok(v) => v,
+        .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+    }
+    let items_lib_json: Vec<SourceSearchItem> = source_items_with_library(items_json, source.id.clone())
+    http.Response.json(200u16, SourceFeedResponse {
+        source_id: source.id.clone(),
+        feed: feed.clone(),
+        page: page,
+        items: items_lib_json,
+    })
 }
 
 /// POST /api/v1/sources/{id}/chapters — execute chapter listing through validated HTTPS egress.
