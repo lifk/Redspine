@@ -102,6 +102,7 @@ priv const ROUTE_SOURCE_IMAGE: u32 = 98u32
 priv const API_CSP: str = "default-src 'none'; frame-ancestors 'none'"
 priv const ADMIN_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
 priv const PAIRING_ALPHABET: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+priv const SOURCE_IMAGE_CACHE_MAX_FILES: u64 = 1000u64
 
 struct AuthedSession {
     token_hash: str,
@@ -1739,10 +1740,53 @@ fn source_image_cache_path(key: str) -> str needs { ServerEnv } {
     "${source_image_cache_dir()}/${key}"
 }
 
+struct SourceImageCacheEntry {
+    modified_ns: i64,
+    path: str,
+}
+
+fn source_image_cache_prune(dir: str, max_files: u64) needs { std.sys.Fs } {
+    let listed: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        _ => return (),
+    }
+    let names: Vec<str> = Vec.with_capacity<str>(listed.len())
+    for i in 0..listed.len() {
+        let name: str = listed[i].name.clone()
+        if name.len() == 0u64 || name == "." || name == ".." { continue }
+        names.push(name)
+    }
+    if names.len() <= max_files { return }
+    let files: Vec<SourceImageCacheEntry> = Vec.with_capacity<SourceImageCacheEntry>(names.len())
+    for i in 0..names.len() {
+        let path: str = "${dir}/${names[i]}"
+        let modified_ns: i64 = try {
+            std.sys.Fs.stat(path.clone())?.modified.ns
+        } catch {
+            _ => continue,
+        }
+        files.push(SourceImageCacheEntry { modified_ns: modified_ns, path: path })
+    }
+    if files.len() <= max_files { return }
+    files.sort_by { a, b => a.modified_ns.cmp(b.modified_ns) }
+    let excess: u64 = files.len() - max_files
+    for i in 0..excess {
+        let path: str = files[i].path.clone()
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            _ => (),
+        }
+    }
+}
+
 fn source_image_cache_store(path: str, bytes: [u8]) -> bool needs { std.sys.Fs, ServerEnv } {
-    if !ensure_dir(source_image_cache_dir()) { return false }
+    let dir: str = source_image_cache_dir()
+    if !ensure_dir(dir.clone()) { return false }
     try {
         std.sys.Fs.write_atomic(path.clone(), bytes)?
+        source_image_cache_prune(dir.clone(), SOURCE_IMAGE_CACHE_MAX_FILES)
         return true
     } catch {
         _ => {}
@@ -1753,6 +1797,7 @@ fn source_image_cache_store(path: str, bytes: [u8]) -> bool needs { std.sys.Fs, 
     }
     try {
         std.sys.Fs.write(path, copy)?
+        source_image_cache_prune(dir.clone(), SOURCE_IMAGE_CACHE_MAX_FILES)
         true
     } catch {
         _ => false,
