@@ -1022,24 +1022,101 @@ uint64_t redspine_android_decode_image(
         return 0u;
     }
     uint64_t packed = 0u;
+    uint32_t max_h = (max_dim > 256u) ? 6144u : max_dim;
     jclass factory = rp_class(env, "android/graphics/BitmapFactory");
     jclass bitmap_cls = rp_class(env, "android/graphics/Bitmap");
+    jobject bmp = NULL;
+    jobject cur = NULL;
     if (factory == NULL || bitmap_cls == NULL) goto done;
     jmethodID decode = rp_smid(env, factory, "decodeByteArray", "([BII)Landroid/graphics/Bitmap;");
+    jmethodID decode_opts = rp_smid(env, factory, "decodeByteArray", "([BIILandroid/graphics/BitmapFactory$Options;)Landroid/graphics/Bitmap;");
     jmethodID get_w = rp_mid(env, bitmap_cls, "getWidth", "()I");
     jmethodID get_h = rp_mid(env, bitmap_cls, "getHeight", "()I");
-    if (decode == NULL || get_w == NULL || get_h == NULL) goto done;
+    if ((decode == NULL && decode_opts == NULL) || get_w == NULL || get_h == NULL) goto done;
     jbyteArray arr = rp_new_jbytes(env, data, data_len);
     if (arr == NULL) goto done;
-    jobject bmp = (*env)->CallStaticObjectMethod(env, factory, decode, arr, (jint)0, (jint)data_len);
-    if (rp_exc_text(env, NULL, 0u, "Bitmap decode failed") || bmp == NULL) goto done;
+
+    bool decoded = false;
+    if (decode_opts != NULL) {
+        jclass opts_cls = rp_class(env, "android/graphics/BitmapFactory$Options");
+        if (opts_cls != NULL) {
+            jmethodID opts_ctor = rp_mid(env, opts_cls, "<init>", "()V");
+            jfieldID f_just = (*env)->GetFieldID(env, opts_cls, "inJustDecodeBounds", "Z");
+            if ((*env)->ExceptionCheck(env)) rp_exc_text(env, NULL, 0u, NULL);
+            jfieldID f_sample = (*env)->GetFieldID(env, opts_cls, "inSampleSize", "I");
+            if ((*env)->ExceptionCheck(env)) rp_exc_text(env, NULL, 0u, NULL);
+            jfieldID f_out_w = (*env)->GetFieldID(env, opts_cls, "outWidth", "I");
+            if ((*env)->ExceptionCheck(env)) rp_exc_text(env, NULL, 0u, NULL);
+            jfieldID f_out_h = (*env)->GetFieldID(env, opts_cls, "outHeight", "I");
+            if ((*env)->ExceptionCheck(env)) rp_exc_text(env, NULL, 0u, NULL);
+            jfieldID f_pref = (*env)->GetFieldID(env, opts_cls, "inPreferredConfig", "Landroid/graphics/Bitmap$Config;");
+            if ((*env)->ExceptionCheck(env)) rp_exc_text(env, NULL, 0u, NULL);
+            if (opts_ctor != NULL && f_just != NULL && f_sample != NULL && f_out_w != NULL && f_out_h != NULL) {
+                jobject opts = (*env)->NewObject(env, opts_cls, opts_ctor);
+                if (rp_exc_text(env, NULL, 0u, NULL)) opts = NULL;
+                if (opts != NULL) {
+                    (*env)->SetBooleanField(env, opts, f_just, JNI_TRUE);
+                    if (!rp_exc_text(env, NULL, 0u, NULL)) {
+                        jobject probe = (*env)->CallStaticObjectMethod(env, factory, decode_opts, arr, (jint)0, (jint)data_len, opts);
+                        bool probe_exc = rp_exc_text(env, NULL, 0u, NULL);
+                        if (probe != NULL) (*env)->DeleteLocalRef(env, probe);
+                        if (!probe_exc) {
+                            jint out_w = (*env)->GetIntField(env, opts, f_out_w);
+                            jint out_h = (*env)->GetIntField(env, opts, f_out_h);
+                            if (!rp_exc_text(env, NULL, 0u, NULL) && out_w > 0 && out_h > 0) {
+                                uint32_t sample = 1u;
+                                uint64_t limit = (out_len > UINT64_MAX / 2u) ? UINT64_MAX : out_len * 2u;
+                                while (sample < 16u) {
+                                    uint64_t sw = (uint64_t)out_w / (uint64_t)sample;
+                                    uint64_t sh = (uint64_t)out_h / (uint64_t)sample;
+                                    bool too_big = false;
+                                    if (sw > 0u && sh > 0u) {
+                                        uint64_t row_bytes = sw * 4u;
+                                        if (sh > limit / row_bytes) too_big = true;
+                                    }
+                                    if (!too_big && sw <= (uint64_t)max_dim * 2u && sh <= (uint64_t)max_h * 2u) break;
+                                    sample *= 2u;
+                                }
+                                (*env)->SetBooleanField(env, opts, f_just, JNI_FALSE);
+                                (*env)->SetIntField(env, opts, f_sample, (jint)sample);
+                                if (!rp_exc_text(env, NULL, 0u, NULL)) {
+                                    if (f_pref != NULL) {
+                                        jclass cfg_cls = rp_class(env, "android/graphics/Bitmap$Config");
+                                        if (cfg_cls != NULL) {
+                                            jfieldID f_argb = (*env)->GetStaticFieldID(env, cfg_cls, "ARGB_8888", "Landroid/graphics/Bitmap$Config;");
+                                            if ((*env)->ExceptionCheck(env)) rp_exc_text(env, NULL, 0u, NULL);
+                                            if (f_argb != NULL) {
+                                                jobject cfg = (*env)->GetStaticObjectField(env, cfg_cls, f_argb);
+                                                if (rp_exc_text(env, NULL, 0u, NULL)) cfg = NULL;
+                                                if (cfg != NULL) {
+                                                    (*env)->SetObjectField(env, opts, f_pref, cfg);
+                                                    (void)rp_exc_text(env, NULL, 0u, NULL);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    bmp = (*env)->CallStaticObjectMethod(env, factory, decode_opts, arr, (jint)0, (jint)data_len, opts);
+                                    if (rp_exc_text(env, NULL, 0u, NULL)) bmp = NULL;
+                                    if (bmp != NULL) decoded = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!decoded) {
+        if (decode == NULL) goto done;
+        bmp = (*env)->CallStaticObjectMethod(env, factory, decode, arr, (jint)0, (jint)data_len);
+        if (rp_exc_text(env, NULL, 0u, "Bitmap decode failed") || bmp == NULL) goto done;
+    }
+    cur = bmp;
     jint iw = (*env)->CallIntMethod(env, bmp, get_w);
     jint ih = (*env)->CallIntMethod(env, bmp, get_h);
     if (rp_exc_text(env, NULL, 0u, NULL) || iw <= 0 || ih <= 0) goto done;
     uint32_t w = (uint32_t)iw;
     uint32_t h = (uint32_t)ih;
-    jobject cur = bmp;
-    uint32_t max_h = (max_dim > 256u) ? 4096u : max_dim;
     uint32_t nw = w;
     uint32_t nh = h;
     if (nw > max_dim) {
@@ -1089,6 +1166,13 @@ uint64_t redspine_android_decode_image(
     packed = ((uint64_t)info.width << 32) | (uint64_t)info.height;
 
 done:
+    if (cur != NULL && bmp != NULL && cur != bmp && bitmap_cls != NULL) {
+        jmethodID recycle = rp_mid(env, bitmap_cls, "recycle", "()V");
+        if (recycle != NULL) {
+            (*env)->CallVoidMethod(env, bmp, recycle);
+            (void)rp_exc_text(env, NULL, 0u, NULL);
+        }
+    }
     (void)(*env)->PopLocalFrame(env, NULL);
     rp_detach_env(attached);
     return packed;
@@ -1510,6 +1594,31 @@ uint64_t redspine_android_platform_set_fullscreen(uint64_t enabled) {
     (void)(*env)->PopLocalFrame(env, NULL);
     rp_detach_env(attached);
     return ok;
+}
+
+uint64_t redspine_android_platform_poll_reader_zoom(void) {
+    uint64_t zoom = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpPollReaderZoom", "()I");
+            if (mid != NULL) {
+                jint val = (*env)->CallIntMethod(env, activity, mid);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && val >= 100 && val <= 250) {
+                    zoom = (uint64_t)val;
+                }
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return zoom;
 }
 
 uint64_t redspine_android_platform_cutout_top(void) {

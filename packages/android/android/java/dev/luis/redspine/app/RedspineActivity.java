@@ -18,6 +18,9 @@ import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.view.DisplayCutout;
+import android.view.GestureDetector;
+import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
@@ -65,6 +68,14 @@ public class RedspineActivity extends NativeActivity {
     private final Object rpInsetsLock = new Object();
     private long rpInsetsPacked = 0L;
     private boolean rpInsetsValid = false;
+    private final Object rpZoomLock = new Object();
+    private int rpReaderZoomPct = 100;
+    private boolean rpReaderZoomDirty = false;
+    private float rpReaderZoomF = 100.0f;
+    private boolean rpDoubleTapDrag = false;
+    private float rpDoubleTapLastY = 0.0f;
+    private ScaleGestureDetector rpScaleDetector;
+    private GestureDetector rpGestureDetector;
 
     private native void rpNativeInsetsChanged();
     private native boolean rpNativeBackPressed();
@@ -80,6 +91,40 @@ public class RedspineActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        rpScaleDetector = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override
+            public boolean onScale(ScaleGestureDetector detector) {
+                if (rpFullscreen && detector != null) {
+                    synchronized (rpZoomLock) {
+                        rpReaderZoomF *= detector.getScaleFactor();
+                        if (rpReaderZoomF < 100.0f) rpReaderZoomF = 100.0f;
+                        if (rpReaderZoomF > 250.0f) rpReaderZoomF = 250.0f;
+                        rpReaderZoomPct = Math.round(rpReaderZoomF);
+                        rpReaderZoomDirty = true;
+                    }
+                }
+                return true;
+            }
+        });
+        rpGestureDetector = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override
+            public boolean onDoubleTap(MotionEvent e) {
+                if (rpFullscreen) {
+                    synchronized (rpZoomLock) {
+                        if (rpReaderZoomF > 110.0f) {
+                            rpReaderZoomF = 100.0f;
+                        } else {
+                            rpReaderZoomF = 175.0f;
+                        }
+                        rpDoubleTapDrag = true;
+                        rpDoubleTapLastY = e != null ? e.getRawY() : 0.0f;
+                        rpReaderZoomPct = Math.round(rpReaderZoomF);
+                        rpReaderZoomDirty = true;
+                    }
+                }
+                return true;
+            }
+        });
         Window win = getWindow();
         if (win == null) return;
         win.setStatusBarColor(Color.TRANSPARENT);
@@ -123,6 +168,34 @@ public class RedspineActivity extends NativeActivity {
                 }
             });
         }
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (rpFullscreen && ev != null) {
+            if (rpScaleDetector != null) rpScaleDetector.onTouchEvent(ev);
+            if (rpGestureDetector != null) rpGestureDetector.onTouchEvent(ev);
+            int action = ev.getActionMasked();
+            if (rpDoubleTapDrag) {
+                if (action == MotionEvent.ACTION_MOVE) {
+                    float rawY = ev.getRawY();
+                    synchronized (rpZoomLock) {
+                        float dy = rawY - rpDoubleTapLastY;
+                        rpDoubleTapLastY = rawY;
+                        rpReaderZoomF += dy * 0.45f;
+                        if (rpReaderZoomF < 100.0f) rpReaderZoomF = 100.0f;
+                        if (rpReaderZoomF > 250.0f) rpReaderZoomF = 250.0f;
+                        rpReaderZoomPct = Math.round(rpReaderZoomF);
+                        rpReaderZoomDirty = true;
+                    }
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    synchronized (rpZoomLock) {
+                        rpDoubleTapDrag = false;
+                    }
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev);
     }
 
     private void rpNotifyInsetsChanged() {
@@ -250,6 +323,14 @@ public class RedspineActivity extends NativeActivity {
     public void rpSetFullscreen(final boolean fullscreen) {
         if (rpFullscreen == fullscreen) return;
         rpFullscreen = fullscreen;
+        if (!fullscreen) {
+            synchronized (rpZoomLock) {
+                rpReaderZoomF = 100.0f;
+                rpReaderZoomPct = 100;
+                rpReaderZoomDirty = false;
+                rpDoubleTapDrag = false;
+            }
+        }
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
@@ -263,6 +344,14 @@ public class RedspineActivity extends NativeActivity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             applySystemBars();
+        }
+    }
+
+    public int rpPollReaderZoom() {
+        synchronized (rpZoomLock) {
+            if (!rpReaderZoomDirty) return 0;
+            rpReaderZoomDirty = false;
+            return rpReaderZoomPct;
         }
     }
 
