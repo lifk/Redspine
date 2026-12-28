@@ -1,0 +1,1182 @@
+/// Pure-Blood HTML element parser, CSS selector matcher and declarative HTML endpoint executors.
+namespace redspine_server
+
+/// One element node in a flat, pre-order HTML document tree.
+pub struct HtmlNode {
+    pub tag: str,
+    pub attrs: Vec<(str, str)>,
+    pub text: str,
+    pub parent: Option<u64>,
+    pub children: Vec<u64>,
+}
+
+fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+fn is_tag_name_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 58u8 || b == 95u8
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if lower_byte(a.byte(i)) != lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+fn is_void_tag(tag: str) -> bool {
+    match tag {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link"
+        | "meta" | "param" | "source" | "track" | "wbr" => true,
+        _ => false,
+    }
+}
+
+fn decode_entity_name(name: str) -> Option<str> {
+    if name == "amp" { return Option.Some("&".clone()) }
+    if name == "lt" { return Option.Some("<".clone()) }
+    if name == "gt" { return Option.Some(">".clone()) }
+    if name == "quot" { return Option.Some("\"".clone()) }
+    if name == "apos" || name == "#39" { return Option.Some("'".clone()) }
+    if name == "nbsp" { return Option.Some(" ".clone()) }
+    if name.len() > 1u64 && name.byte(0u64) == 35u8 {
+        let raw: str = name[1u64..name.len()].clone()
+        let code: Option<u64> = if raw.len() > 1u64 && (raw.byte(0u64) == 120u8 || raw.byte(0u64) == 88u8) {
+            let hexs: str = raw[1u64..raw.len()].clone()
+            parse_hex_u64(hexs)
+        } else {
+            try { Option.Some(std.num.parse_u64(raw)?) } catch { _ => Option.None }
+        }
+        match code {
+            .Some(cp) => {
+                if cp >= 32u64 && cp <= 126u64 {
+                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+                    b.push_byte(cp.to_u8())
+                    let s: Option<str> = try { Option.Some(b.to_str()?) } catch { _ => Option.None }
+                    return s
+                }
+                Option.None
+            },
+            .None => Option.None,
+        }
+    } else {
+        Option.None
+    }
+}
+
+fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 || s.len() > 8u64 { return Option.None }
+    let v: u64 = 0u64
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let d: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u64()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u64()
+        } else {
+            return Option.None
+        }
+        v = v * 16u64 + d
+    }
+    Option.Some(v)
+}
+
+/// Decodes common HTML entities (named, decimal \&#39; and hex).
+pub fn decode_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out: std.text.Builder = std.text.Builder.with_capacity(s.len())
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    let seg: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 38u8 {
+            let limit: u64 = if i + 12u64 < n { i + 12u64 } else { n }
+            let j: u64 = i + 1u64
+            let sem: u64 = limit
+            let found: bool = false
+            while j < limit {
+                if s.byte(j) == 59u8 {
+                    sem = j
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if found && sem > i + 1u64 {
+                let name: str = s[i + 1u64..sem].clone()
+                match decode_entity_name(name) {
+                    .Some(dec) => {
+                        if i > seg { out.push_str(s[seg..i]) }
+                        out.push_str(dec)
+                        i = sem + 1u64
+                        seg = i
+                        continue
+                    },
+                    .None => (),
+                }
+            }
+        }
+        i += 1u64
+    }
+    if seg < n { out.push_str(s[seg..n]) }
+    out.finish()
+}
+
+fn find_rawtext_close(html: str, start: u64, tag: str) -> u64 {
+    let n: u64 = html.len()
+    let i: u64 = start
+    while i + 2u64 < n {
+        if html.byte(i) == 60u8 && html.byte(i + 1u64) == 47u8 {
+            let tstart: u64 = i + 2u64
+            let matched: bool = tstart + tag.len() <= n
+            if matched {
+                for k in 0..tag.len() {
+                    if lower_byte(html.byte(tstart + k)) != lower_byte(tag.byte(k)) {
+                        matched = false
+                        break
+                    }
+                }
+            }
+            if matched {
+                let after: u64 = tstart + tag.len()
+                if after < n && (html.byte(after) == 62u8 || is_ws_byte(html.byte(after)) || html.byte(after) == 47u8) {
+                    let j: u64 = after
+                    while j < n && html.byte(j) != 62u8 { j += 1u64 }
+                    if j < n { return j + 1u64 } else { return n }
+                }
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Parses HTML into a flat pre-order node list. Nodes carry full inner text in `text`.
+pub fn parse_html(html: str) -> Vec<HtmlNode> {
+    let nodes: Vec<HtmlNode> = Vec.new<HtmlNode>()
+    let stack: Vec<u64> = Vec.new<u64>()
+    let builders: Vec<std.text.Builder> = Vec.new<std.text.Builder>()
+    let n: u64 = html.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = html.byte(i)
+        if b != 60u8 {
+            let start: u64 = i
+            while i < n && html.byte(i) != 60u8 { i += 1u64 }
+            let decoded: str = decode_entities(html[start..i].clone())
+            if decoded.len() > 0u64 && builders.len() > 0u64 {
+                builders[builders.len() - 1u64].push_str(decoded)
+            }
+            continue
+        }
+        if i + 1u64 >= n {
+            if builders.len() > 0u64 {
+                builders[builders.len() - 1u64].push_str("<".clone())
+            }
+            i += 1u64
+            continue
+        }
+        let nxt: u8 = html.byte(i + 1u64)
+        if nxt == 33u8 {
+            if i + 3u64 < n && html.byte(i + 2u64) == 45u8 && html.byte(i + 3u64) == 45u8 {
+                let j: u64 = i + 4u64
+                let closed: bool = false
+                while j + 2u64 < n {
+                    if html.byte(j) == 45u8 && html.byte(j + 1u64) == 45u8 && html.byte(j + 2u64) == 62u8 {
+                        j += 3u64
+                        closed = true
+                        break
+                    }
+                    j += 1u64
+                }
+                i = if closed { j } else { n }
+            } else {
+                let j: u64 = i + 2u64
+                while j < n && html.byte(j) != 62u8 { j += 1u64 }
+                i = if j < n { j + 1u64 } else { n }
+            }
+            continue
+        }
+        if nxt == 47u8 {
+            let tstart: u64 = i + 2u64
+            let k: u64 = tstart
+            while k < n && is_tag_name_byte(html.byte(k)) { k += 1u64 }
+            let tag: str = std.text.ascii_lower_str(html[tstart..k].clone())
+            while k < n && html.byte(k) != 62u8 { k += 1u64 }
+            i = if k < n { k + 1u64 } else { n }
+            if tag.len() == 0u64 { continue }
+            let found_pos: u64 = 0u64
+            let matched: bool = false
+            let s: u64 = stack.len()
+            while s > 0u64 {
+                s -= 1u64
+                if nodes[stack[s]].tag == tag {
+                    found_pos = s
+                    matched = true
+                    break
+                }
+            }
+            if matched {
+                while stack.len() > found_pos {
+                    let popped_idx: Option<u64> = try { Option.Some(stack.pop()?) } catch { _ => Option.None }
+                    let popped_builder: Option<std.text.Builder> = try { Option.Some(builders.pop()?) } catch { _ => Option.None }
+                    match popped_idx {
+                        .Some(nid) => {
+                            let done: str = match popped_builder {
+                                .Some(bld) => bld.finish(),
+                                .None => "".clone(),
+                            }
+                            nodes[nid].text = done.clone()
+                            if builders.len() > 0u64 {
+                                builders[builders.len() - 1u64].push_str(done)
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            }
+            continue
+        }
+        if !((nxt >= 65u8 && nxt <= 90u8) || (nxt >= 97u8 && nxt <= 122u8)) {
+            if builders.len() > 0u64 {
+                builders[builders.len() - 1u64].push_str("<".clone())
+            }
+            i += 1u64
+            continue
+        }
+        let tstart: u64 = i + 1u64
+        let k: u64 = tstart
+        while k < n && is_tag_name_byte(html.byte(k)) { k += 1u64 }
+        let tag: str = std.text.ascii_lower_str(html[tstart..k].clone())
+        let attrs: Vec<(str, str)> = Vec.new<(str, str)>()
+        let self_closing: bool = false
+        let tag_end: u64 = n
+        while k < n {
+            while k < n && is_ws_byte(html.byte(k)) { k += 1u64 }
+            if k >= n { break }
+            let c: u8 = html.byte(k)
+            if c == 62u8 {
+                tag_end = k + 1u64
+                break
+            }
+            if c == 47u8 {
+                if k + 1u64 < n && html.byte(k + 1u64) == 62u8 {
+                    self_closing = true
+                    tag_end = k + 2u64
+                    break
+                }
+                k += 1u64
+                continue
+            }
+            let astart: u64 = k
+            while k < n {
+                let ac: u8 = html.byte(k)
+                if is_ws_byte(ac) || ac == 61u8 || ac == 62u8 || ac == 47u8 { break }
+                k += 1u64
+            }
+            if k == astart {
+                k += 1u64
+                continue
+            }
+            let aname: str = std.text.ascii_lower_str(html[astart..k].clone())
+            while k < n && is_ws_byte(html.byte(k)) { k += 1u64 }
+            let aval: str = "".clone()
+            if k < n && html.byte(k) == 61u8 {
+                k += 1u64
+                while k < n && is_ws_byte(html.byte(k)) { k += 1u64 }
+                if k < n {
+                    let q: u8 = html.byte(k)
+                    if q == 34u8 || q == 39u8 {
+                        k += 1u64
+                        let vstart: u64 = k
+                        while k < n && html.byte(k) != q { k += 1u64 }
+                        aval = decode_entities(html[vstart..k].clone())
+                        if k < n { k += 1u64 }
+                    } else {
+                        let vstart: u64 = k
+                        while k < n {
+                            let vc: u8 = html.byte(k)
+                            if is_ws_byte(vc) || vc == 62u8 { break }
+                            k += 1u64
+                        }
+                        aval = decode_entities(html[vstart..k].clone())
+                    }
+                }
+            }
+            attrs.push((aname, aval))
+        }
+        i = tag_end
+        if tag == "script" || tag == "style" {
+            i = find_rawtext_close(html, i, tag)
+            continue
+        }
+        let idx: u64 = nodes.len()
+        let parent: Option<u64> = if stack.len() > 0u64 { Option.Some(stack[stack.len() - 1u64]) } else { Option.None }
+        let children: Vec<u64> = Vec.new<u64>()
+        nodes.push(HtmlNode { tag: tag.clone(), attrs: attrs, text: "".clone(), parent: parent, children: children })
+        match parent {
+            .Some(p) => nodes[p].children.push(idx),
+            .None => (),
+        }
+        if !self_closing && !is_void_tag(tag) {
+            stack.push(idx)
+            builders.push(std.text.Builder.new())
+        }
+    }
+    while stack.len() > 0u64 {
+        let popped_idx: Option<u64> = try { Option.Some(stack.pop()?) } catch { _ => Option.None }
+        let popped_builder: Option<std.text.Builder> = try { Option.Some(builders.pop()?) } catch { _ => Option.None }
+        match popped_idx {
+            .Some(nid) => {
+                let done: str = match popped_builder {
+                    .Some(bld) => bld.finish(),
+                    .None => "".clone(),
+                }
+                nodes[nid].text = done.clone()
+                if builders.len() > 0u64 {
+                    builders[builders.len() - 1u64].push_str(done)
+                }
+            },
+            .None => (),
+        }
+    }
+    nodes
+}
+
+fn find_attr(node: HtmlNode, name: str) -> Option<str> {
+    for i in 0..node.attrs.len() {
+        let aname: str = node.attrs[i].0.clone()
+        if eq_ignore_ascii_case(aname, name) {
+            return Option.Some(node.attrs[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+/// Returns an attribute value (case-insensitive attribute name).
+pub fn node_attr(node: HtmlNode, name: str) -> Option<str> {
+    find_attr(node, name)
+}
+
+fn has_ws_token(raw: str, wanted: str) -> bool {
+    if wanted.len() == 0u64 { return false }
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ws_byte(raw.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let start: u64 = i
+        while i < n && !is_ws_byte(raw.byte(i)) { i += 1u64 }
+        if i - start == wanted.len() {
+            let ok: bool = true
+            for j in 0..wanted.len() {
+                if raw.byte(start + j) != wanted.byte(j) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+/// Extracts trimmed inner text (`""` or `"text"`) or an attribute value by name.
+pub fn extract_attr_or_text(node: HtmlNode, attr: str) -> str {
+    let name: str = attr.trim().clone()
+    if name.len() == 0u64 || eq_ignore_ascii_case(name, "text") {
+        return node.text.trim().clone()
+    }
+    match find_attr(node, name) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+fn find_opt(s: str, pat: str) -> Option<u64> {
+    try { Option.Some(s.find(pat)?) } catch { _ => Option.None }
+}
+
+/// Resolves absolute, protocol-relative, root-relative and relative URLs against a base URL.
+pub fn resolve_url(base_url: str, href: str) -> str {
+    let h: str = href.trim().clone()
+    if h.len() == 0u64 { return h }
+    if h.starts_with("//") {
+        let scheme: str = url_scheme(base_url)
+        let bld: std.text.Builder = std.text.Builder.with_capacity(scheme.len() + h.len() + 1u64)
+        bld.push_str(scheme)
+        bld.push_str(":")
+        bld.push_str(h)
+        return bld.finish()
+    }
+    let scheme_pos: Option<u64> = find_opt(h, "://")
+    match scheme_pos {
+        .Some(pos) => {
+            if pos > 0u64 {
+                let valid: bool = true
+                for j in 0..pos {
+                    let c: u8 = h.byte(j)
+                    if !((c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8) {
+                        valid = false
+                        break
+                    }
+                }
+                if valid { return h.clone() }
+            }
+        },
+        .None => (),
+    }
+    if h.starts_with("/") {
+        let origin: str = url_origin(base_url)
+        if origin.len() == 0u64 { return h }
+        let bld: std.text.Builder = std.text.Builder.with_capacity(origin.len() + h.len())
+        bld.push_str(origin)
+        bld.push_str(h)
+        return bld.finish()
+    }
+    if h.starts_with("#") || h.starts_with("?") {
+        let bld: std.text.Builder = std.text.Builder.with_capacity(base_url.len() + h.len())
+        bld.push_str(base_url)
+        bld.push_str(h)
+        return bld.finish()
+    }
+    let dir: str = url_directory(base_url)
+    let bld: std.text.Builder = std.text.Builder.with_capacity(dir.len() + h.len())
+    bld.push_str(dir)
+    bld.push_str(h)
+    bld.finish()
+}
+
+fn url_scheme(url: str) -> str {
+    match find_opt(url, "://") {
+        .Some(pos) => {
+            if pos == 0u64 { "https".clone() } else { url[0u64..pos].clone() }
+        },
+        .None => "https".clone(),
+    }
+}
+
+fn url_origin(url: str) -> str {
+    let scheme_end: u64 = match find_opt(url, "://") {
+        .Some(pos) => pos + 3u64,
+        .None => return "".clone(),
+    }
+    let end: u64 = url.len()
+    let i: u64 = scheme_end
+    while i < url.len() {
+        let c: u8 = url.byte(i)
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    url[0u64..end].clone()
+}
+
+fn url_directory(base: str) -> str {
+    let clean_end: u64 = match find_opt(base, "?") {
+        .Some(q) => match find_opt(base, "#") {
+            .Some(f) => if f < q { f } else { q },
+            .None => q,
+        },
+        .None => match find_opt(base, "#") {
+            .Some(f) => f,
+            .None => base.len(),
+        },
+    }
+    let clean: str = base[0u64..clean_end].clone()
+    let scheme_end: u64 = match find_opt(clean, "://") {
+        .Some(pos) => pos + 3u64,
+        .None => 0u64,
+    }
+    if clean.len() > 0u64 && clean.byte(clean.len() - 1u64) == 47u8 { return clean }
+    let slash: Option<u64> = Option.None
+    let i: u64 = scheme_end
+    while i < clean.len() {
+        if clean.byte(i) == 47u8 { slash = Option.Some(i) }
+        i += 1u64
+    }
+    match slash {
+        .Some(pos) => clean[0u64..pos + 1u64].clone(),
+        .None => {
+            let bld: std.text.Builder = std.text.Builder.with_capacity(clean.len() + 1u64)
+            bld.push_str(clean)
+            bld.push_str("/")
+            bld.finish()
+        },
+    }
+}
+
+/// Extracts the first decimal number token from text (e.g. "Chapter 12.5" -> 12.5).
+pub fn extract_chapter_number(text: str) -> Option<f64> {
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = text.byte(i)
+        if c >= 48u8 && c <= 57u8 {
+            let start: u64 = i
+            let seen_dot: bool = false
+            while i < n {
+                let d: u8 = text.byte(i)
+                if d >= 48u8 && d <= 57u8 {
+                    i += 1u64
+                } else if d == 46u8 && !seen_dot && i + 1u64 < n && text.byte(i + 1u64) >= 48u8 && text.byte(i + 1u64) <= 57u8 {
+                    seen_dot = true
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            let tok: str = text[start..i].clone()
+            let parsed: Option<f64> = try { Option.Some(std.num.parse_f64(tok)?) } catch { _ => Option.None }
+            match parsed {
+                .Some(v) => return Option.Some(v),
+                .None => (),
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Compact CSS selector matcher
+// ---------------------------------------------------------------------------
+
+struct AttrCond {
+    name: str,
+    op: str,
+    value: str,
+}
+
+struct SimpleSelector {
+    tag: str,
+    id: str,
+    classes: Vec<str>,
+    attrs: Vec<AttrCond>,
+}
+
+struct SelectorPart {
+    simple: SimpleSelector,
+    combinator_child: bool,
+}
+
+fn find_compound_end(sel: str, start: u64) -> u64 {
+    let i: u64 = start
+    let in_bracket: bool = false
+    let quote: u8 = 0u8
+    while i < sel.len() {
+        let b: u8 = sel.byte(i)
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+            i += 1u64
+            continue
+        }
+        if in_bracket {
+            if b == 34u8 || b == 39u8 {
+                quote = b
+            } else if b == 93u8 {
+                in_bracket = false
+            }
+            i += 1u64
+            continue
+        }
+        if b == 91u8 {
+            in_bracket = true
+            i += 1u64
+            continue
+        }
+        if is_ws_byte(b) || b == 62u8 { break }
+        i += 1u64
+    }
+    i
+}
+
+fn parse_attr_cond(inner: str) -> Result<AttrCond, str> {
+    let s: str = inner.trim().clone()
+    if s.len() == 0u64 { return Result.Err("empty attribute selector".clone()) }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if is_ws_byte(c) || c == 61u8 || c == 42u8 || c == 94u8 || c == 36u8 || c == 126u8 || c == 124u8 { break }
+        i += 1u64
+    }
+    if i == 0u64 { return Result.Err("empty attribute name".clone()) }
+    let name: str = std.text.ascii_lower_str(s[0u64..i].clone())
+    while i < s.len() && is_ws_byte(s.byte(i)) { i += 1u64 }
+    if i >= s.len() {
+        return Result.Ok(AttrCond { name: name, op: "".clone(), value: "".clone() })
+    }
+    let b: u8 = s.byte(i)
+    let op: str = "".clone()
+    if b == 61u8 {
+        op = "=".clone()
+        i += 1u64
+    } else if i + 1u64 < s.len() && s.byte(i + 1u64) == 61u8 {
+        if b == 42u8 {
+            op = "*=".clone()
+        } else if b == 94u8 {
+            op = "^=".clone()
+        } else if b == 36u8 {
+            op = "$=".clone()
+        } else if b == 126u8 {
+            op = "~=".clone()
+        } else if b == 124u8 {
+            op = "|=".clone()
+        } else {
+            return Result.Err("unsupported attribute operator".clone())
+        }
+        i += 2u64
+    } else {
+        return Result.Err("unsupported attribute selector".clone())
+    }
+    while i < s.len() && is_ws_byte(s.byte(i)) { i += 1u64 }
+    if i >= s.len() { return Result.Err("attribute selector is missing a value".clone()) }
+    let raw: str = s[i..s.len()].trim().clone()
+    let value: str = if raw.len() >= 2u64 && raw.byte(0u64) == raw.byte(raw.len() - 1u64) && (raw.byte(0u64) == 34u8 || raw.byte(0u64) == 39u8) {
+        raw[1u64..raw.len() - 1u64].clone()
+    } else {
+        raw
+    }
+    Result.Ok(AttrCond { name: name, op: op, value: value })
+}
+
+fn parse_simple(token: str) -> Result<SimpleSelector, str> {
+    let len: u64 = token.len()
+    if len == 0u64 { return Result.Err("empty selector token".clone()) }
+    let tag: str = "".clone()
+    let id: str = "".clone()
+    let classes: Vec<str> = Vec.new<str>()
+    let attrs: Vec<AttrCond> = Vec.new<AttrCond>()
+    let i: u64 = 0u64
+    let b0: u8 = token.byte(0u64)
+    if b0 != 46u8 && b0 != 35u8 && b0 != 91u8 {
+        let start: u64 = i
+        while i < len {
+            let c: u8 = token.byte(i)
+            if c == 46u8 || c == 35u8 || c == 91u8 { break }
+            if !is_tag_name_byte(c) { return Result.Err("invalid tag selector".clone()) }
+            i += 1u64
+        }
+        if i == start { return Result.Err("empty tag selector".clone()) }
+        tag = std.text.ascii_lower_str(token[start..i].clone())
+    }
+    while i < len {
+        let b: u8 = token.byte(i)
+        if b == 46u8 {
+            i += 1u64
+            let start: u64 = i
+            while i < len {
+                let c: u8 = token.byte(i)
+                if c == 46u8 || c == 35u8 || c == 91u8 { break }
+                if is_ws_byte(c) || c == 62u8 { return Result.Err("invalid class selector".clone()) }
+                i += 1u64
+            }
+            if i == start { return Result.Err("empty class selector".clone()) }
+            classes.push(token[start..i].clone())
+        } else if b == 35u8 {
+            if id.len() > 0u64 { return Result.Err("duplicate id selector".clone()) }
+            i += 1u64
+            let start: u64 = i
+            while i < len {
+                let c: u8 = token.byte(i)
+                if c == 46u8 || c == 35u8 || c == 91u8 { break }
+                if is_ws_byte(c) || c == 62u8 { return Result.Err("invalid id selector".clone()) }
+                i += 1u64
+            }
+            if i == start { return Result.Err("empty id selector".clone()) }
+            id = token[start..i].clone()
+        } else if b == 91u8 {
+            let start: u64 = i + 1u64
+            let j: u64 = start
+            let quote: u8 = 0u8
+            let found: bool = false
+            let close: u64 = 0u64
+            while j < len {
+                let c: u8 = token.byte(j)
+                if quote != 0u8 {
+                    if c == quote { quote = 0u8 }
+                    j += 1u64
+                    continue
+                }
+                if c == 34u8 || c == 39u8 {
+                    quote = c
+                    j += 1u64
+                    continue
+                }
+                if c == 93u8 {
+                    close = j
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if !found { return Result.Err("unterminated attribute selector".clone()) }
+            let cond: AttrCond = match parse_attr_cond(token[start..close].clone()) {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            }
+            attrs.push(cond)
+            i = close + 1u64
+        } else {
+            return Result.Err("invalid selector token".clone())
+        }
+    }
+    Result.Ok(SimpleSelector { tag: tag, id: id, classes: classes, attrs: attrs })
+}
+
+fn parse_selector(sel: str) -> Result<Vec<SelectorPart>, str> {
+    let parts: Vec<SelectorPart> = Vec.new<SelectorPart>()
+    let len: u64 = sel.len()
+    let i: u64 = 0u64
+    let next_child: bool = false
+    let saw: bool = false
+    while i < len {
+        while i < len && is_ws_byte(sel.byte(i)) { i += 1u64 }
+        if i >= len { break }
+        if sel.byte(i) == 62u8 {
+            if !saw || next_child { return Result.Err("invalid child combinator".clone()) }
+            next_child = true
+            i += 1u64
+            continue
+        }
+        let end: u64 = find_compound_end(sel, i)
+        if end == i { return Result.Err("empty selector token".clone()) }
+        let token: str = sel[i..end].clone()
+        let simple: SimpleSelector = match parse_simple(token) {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(e),
+        }
+        let child: bool = if saw { next_child } else { false }
+        parts.push(SelectorPart { simple: simple, combinator_child: child })
+        saw = true
+        next_child = false
+        i = end
+    }
+    if !saw || next_child { return Result.Err("invalid selector".clone()) }
+    Result.Ok(parts)
+}
+
+/// Returns true when a selector parses cleanly.
+pub fn selector_is_valid(selector: str) -> bool {
+    let t: str = selector.trim().clone()
+    if t.len() == 0u64 { return false }
+    match parse_selector(t) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn attr_matches(node: HtmlNode, cond: AttrCond) -> bool {
+    let got: Option<str> = find_attr(node, cond.name.clone())
+    if cond.op.len() == 0u64 { return got.is_some() }
+    let val: str = match got {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if cond.op == "=" { return val == cond.value }
+    if cond.op == "*=" { return val.contains(cond.value.clone()) }
+    if cond.op == "^=" { return val.starts_with(cond.value.clone()) }
+    if cond.op == "$=" { return val.ends_with(cond.value.clone()) }
+    if cond.op == "~=" { return has_ws_token(val, cond.value.clone()) }
+    if cond.op == "|=" {
+        if val == cond.value { return true }
+        if val.starts_with(cond.value.clone()) {
+            let next: u64 = cond.value.len()
+            if next < val.len() && val.byte(next) == 45u8 { return true }
+        }
+        return false
+    }
+    false
+}
+
+fn node_matches_simple(node: HtmlNode, sel: SimpleSelector) -> bool {
+    if sel.tag.len() > 0u64 && !eq_ignore_ascii_case(node.tag.clone(), sel.tag.clone()) { return false }
+    if sel.id.len() > 0u64 {
+        match find_attr(node, "id".clone()) {
+            .Some(v) => if v != sel.id { return false },
+            .None => return false,
+        }
+    }
+    for i in 0..sel.classes.len() {
+        match find_attr(node, "class".clone()) {
+            .Some(v) => if !has_ws_token(v, sel.classes[i].clone()) { return false },
+            .None => return false,
+        }
+    }
+    for i in 0..sel.attrs.len() {
+        if !attr_matches(node, sel.attrs[i].clone()) { return false }
+    }
+    true
+}
+
+fn match_selector_at(nodes: Vec<HtmlNode>, idx: u64, parts: Vec<SelectorPart>, pos: u64) -> bool {
+    if !node_matches_simple(nodes[idx], parts[pos].simple.clone()) { return false }
+    if pos == 0u64 { return true }
+    let child_comb: bool = parts[pos].combinator_child
+    let prev: u64 = pos - 1u64
+    if child_comb {
+        return match nodes[idx].parent {
+            .Some(p) => match_selector_at(nodes, p, parts, prev),
+            .None => false,
+        }
+    }
+    let cur: Option<u64> = nodes[idx].parent
+    loop {
+        let p: u64 = match cur {
+            .Some(v) => v,
+            .None => break,
+        }
+        if match_selector_at(nodes, p, parts, prev) { return true }
+        cur = nodes[p].parent
+    }
+    false
+}
+
+fn node_under(nodes: Vec<HtmlNode>, idx: u64, root: u64) -> bool {
+    if idx == root { return true }
+    let cur: Option<u64> = nodes[idx].parent
+    loop {
+        let p: u64 = match cur {
+            .Some(v) => v,
+            .None => break,
+        }
+        if p == root { return true }
+        cur = nodes[p].parent
+    }
+    false
+}
+
+fn select_within(nodes: Vec<HtmlNode>, root: Option<u64>, selector: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let parts: Vec<SelectorPart> = match parse_selector(selector.trim().clone()) {
+        .Ok(v) => v,
+        .Err(_) => return out,
+    }
+    for idx in 0..nodes.len() {
+        let in_scope: bool = match root {
+            .Some(r) => node_under(nodes, idx, r),
+            .None => true,
+        }
+        if in_scope && match_selector_at(nodes, idx, parts, parts.len() - 1u64) {
+            out.push(idx)
+        }
+    }
+    out
+}
+
+/// Selects all element indices matching a CSS selector in document order.
+pub fn select_nodes(nodes: Vec<HtmlNode>, selector: str) -> Vec<u64> {
+    select_within(nodes, Option.None, selector)
+}
+
+// ---------------------------------------------------------------------------
+// Declarative HTML endpoint specs and pure executors
+// ---------------------------------------------------------------------------
+
+/// CSS selector endpoint spec for an HTML source descriptor.
+@derive(std.Json)
+pub struct HtmlEndpointSpec {
+    pub url: str,
+    pub items_selector: str,
+    pub base_url: Option<str> = Option.None,
+    pub id_selector: Option<str> = Option.None,
+    pub id_attr: Option<str> = Option.None,
+    pub title_selector: Option<str> = Option.None,
+    pub title_attr: Option<str> = Option.None,
+    pub author_selector: Option<str> = Option.None,
+    pub author_attr: Option<str> = Option.None,
+    pub cover_selector: Option<str> = Option.None,
+    pub cover_attr: Option<str> = Option.None,
+    pub summary_selector: Option<str> = Option.None,
+    pub summary_attr: Option<str> = Option.None,
+    pub number_selector: Option<str> = Option.None,
+    pub number_attr: Option<str> = Option.None,
+    pub label_selector: Option<str> = Option.None,
+    pub label_attr: Option<str> = Option.None,
+    pub volume_selector: Option<str> = Option.None,
+    pub volume_attr: Option<str> = Option.None,
+    pub published_at_selector: Option<str> = Option.None,
+    pub published_at_attr: Option<str> = Option.None,
+    pub url_selector: Option<str> = Option.None,
+    pub url_attr: Option<str> = Option.None,
+}
+
+fn endpoint_base_url(spec: HtmlEndpointSpec) -> str {
+    match spec.base_url {
+        .Some(b) => {
+            let t: str = b.trim().clone()
+            if t.len() > 0u64 { t } else { url_origin(spec.url.clone()) }
+        },
+        .None => url_origin(spec.url.clone()),
+    }
+}
+
+fn selected_node(nodes: Vec<HtmlNode>, root: u64, selector_opt: Option<str>) -> Option<u64> {
+    match selector_opt {
+        .Some(raw) => {
+            let sel: str = raw.trim().clone()
+            if sel.len() == 0u64 { return Option.None }
+            let matches: Vec<u64> = select_within(nodes, Option.Some(root), sel)
+            if matches.len() == 0u64 { Option.None } else { Option.Some(matches[0]) }
+        },
+        .None => Option.None,
+    }
+}
+
+fn extract_node_value(node: HtmlNode, attr_opt: Option<str>, default_attrs: Vec<str>, text_fallback: bool) -> str {
+    match attr_opt {
+        .Some(a) => extract_attr_or_text(node, a),
+        .None => {
+            for i in 0..default_attrs.len() {
+                match find_attr(node, default_attrs[i].clone()) {
+                    .Some(v) => {
+                        if v.trim().len() > 0u64 { return v }
+                    },
+                    .None => (),
+                }
+            }
+            if text_fallback {
+                extract_attr_or_text(node, "".clone())
+            } else {
+                "".clone()
+            }
+        },
+    }
+}
+
+fn extract_selected_value(
+    nodes: Vec<HtmlNode>,
+    root: u64,
+    selector_opt: Option<str>,
+    attr_opt: Option<str>,
+    default_attrs: Vec<str>,
+    text_fallback: bool,
+) -> str {
+    match selected_node(nodes, root, selector_opt) {
+        .Some(idx) => extract_node_value(nodes[idx], attr_opt, default_attrs, text_fallback),
+        .None => "".clone(),
+    }
+}
+
+fn extract_root_or_selected_value(
+    nodes: Vec<HtmlNode>,
+    root: u64,
+    selector_opt: Option<str>,
+    attr_opt: Option<str>,
+    default_attrs: Vec<str>,
+    text_fallback: bool,
+) -> str {
+    match selector_opt {
+        .Some(raw) => {
+            let sel: str = raw.trim().clone()
+            if sel.len() == 0u64 {
+                return extract_node_value(nodes[root], attr_opt, default_attrs, text_fallback)
+            }
+            match selected_node(nodes, root, Option.Some(sel)) {
+                .Some(idx) => extract_node_value(nodes[idx], attr_opt, default_attrs, text_fallback),
+                .None => "".clone(),
+            }
+        },
+        .None => extract_node_value(nodes[root], attr_opt, default_attrs, text_fallback),
+    }
+}
+
+fn parse_f64_exact(raw: str) -> Option<f64> {
+    let t: str = raw.trim().clone()
+    if t.len() == 0u64 { return Option.None }
+    try { Option.Some(std.num.parse_f64(t)?) } catch { _ => Option.None }
+}
+
+fn chapter_number_value(num_raw: str, label: str, title: str, url: str, item_text: str) -> f64 {
+    match parse_f64_exact(num_raw.clone()) {
+        .Some(v) => return v,
+        .None => (),
+    }
+    match extract_chapter_number(label) {
+        .Some(v) => return v,
+        .None => (),
+    }
+    match extract_chapter_number(title) {
+        .Some(v) => return v,
+        .None => (),
+    }
+    match extract_chapter_number(url) {
+        .Some(v) => return v,
+        .None => (),
+    }
+    match extract_chapter_number(num_raw) {
+        .Some(v) => return v,
+        .None => (),
+    }
+    match extract_chapter_number(item_text) {
+        .Some(v) => return v,
+        .None => (),
+    }
+    0.0
+}
+
+fn valid_items_selector(spec: HtmlEndpointSpec) -> Result<str, str> {
+    let sel: str = spec.items_selector.trim().clone()
+    if sel.len() == 0u64 { return Result.Err("items_selector is required".clone()) }
+    if !selector_is_valid(sel.clone()) { return Result.Err("items_selector is not a valid CSS selector".clone()) }
+    Result.Ok(sel)
+}
+
+/// Executes an HTML search descriptor against a fetched HTML response body.
+pub fn exec_search_html(source_id: str, html: str, spec: HtmlEndpointSpec) -> Result<Vec<SourceSearchItem>, str> {
+    let items_sel: str = match valid_items_selector(spec) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let nodes: Vec<HtmlNode> = parse_html(html)
+    let item_indices: Vec<u64> = select_nodes(nodes, items_sel)
+    let base: str = endpoint_base_url(spec)
+    let out: Vec<SourceSearchItem> = Vec.with_capacity<SourceSearchItem>(item_indices.len())
+    for i in 0..item_indices.len() {
+        let idx: u64 = item_indices[i]
+        let title: str = extract_selected_value(nodes, idx, spec.title_selector.clone(), spec.title_attr.clone(), Vec.new<str>(), true)
+        let author: str = extract_selected_value(nodes, idx, spec.author_selector.clone(), spec.author_attr.clone(), Vec.new<str>(), true)
+        let cover_raw: str = extract_selected_value(
+            nodes,
+            idx,
+            spec.cover_selector.clone(),
+            spec.cover_attr.clone(),
+            ["data-src".clone(), "data-lazy-src".clone(), "data-original".clone(), "src".clone(), "href".clone()],
+            true,
+        )
+        let cover_url: str = if cover_raw.len() > 0u64 { resolve_url(base.clone(), cover_raw) } else { "".clone() }
+        let summary: str = extract_selected_value(nodes, idx, spec.summary_selector.clone(), spec.summary_attr.clone(), Vec.new<str>(), true)
+        let url_raw: str = extract_root_or_selected_value(
+            nodes,
+            idx,
+            spec.url_selector.clone(),
+            spec.url_attr.clone(),
+            ["href".clone(), "src".clone()],
+            true,
+        )
+        let url: str = if url_raw.len() > 0u64 { resolve_url(base.clone(), url_raw) } else { spec.url.clone() }
+        let id_raw: str = extract_root_or_selected_value(
+            nodes,
+            idx,
+            spec.id_selector.clone(),
+            spec.id_attr.clone(),
+            ["data-id".clone(), "data-series-id".clone(), "id".clone(), "href".clone()],
+            true,
+        )
+        let remote_id: str = if id_raw.len() > 0u64 { id_raw } else { url.clone() }
+        if remote_id.len() == 0u64 { return Result.Err("search item id is empty".clone()) }
+        out.push(SourceSearchItem {
+            source_id: source_id.clone(),
+            remote_id: remote_id,
+            title: title,
+            author: author,
+            cover_url: cover_url,
+            summary: summary,
+            url: url,
+        })
+    }
+    Result.Ok(out)
+}
+
+/// Executes an HTML chapters descriptor against a fetched HTML response body.
+pub fn exec_chapters_html(source_id: str, html: str, spec: HtmlEndpointSpec) -> Result<Vec<SourceChapterItem>, str> {
+    let items_sel: str = match valid_items_selector(spec) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let nodes: Vec<HtmlNode> = parse_html(html)
+    let item_indices: Vec<u64> = select_nodes(nodes, items_sel)
+    let base: str = endpoint_base_url(spec)
+    let out: Vec<SourceChapterItem> = Vec.with_capacity<SourceChapterItem>(item_indices.len())
+    for i in 0..item_indices.len() {
+        let idx: u64 = item_indices[i]
+        let label: str = extract_selected_value(nodes, idx, spec.label_selector.clone(), spec.label_attr.clone(), Vec.new<str>(), true)
+        let title: str = extract_selected_value(nodes, idx, spec.title_selector.clone(), spec.title_attr.clone(), Vec.new<str>(), true)
+        let num_raw: str = extract_selected_value(nodes, idx, spec.number_selector.clone(), spec.number_attr.clone(), Vec.new<str>(), true)
+        let url_raw: str = extract_root_or_selected_value(
+            nodes,
+            idx,
+            spec.url_selector.clone(),
+            spec.url_attr.clone(),
+            ["href".clone(), "src".clone()],
+            true,
+        )
+        let url: str = if url_raw.len() > 0u64 { resolve_url(base.clone(), url_raw) } else { "".clone() }
+        let id_raw: str = extract_root_or_selected_value(
+            nodes,
+            idx,
+            spec.id_selector.clone(),
+            spec.id_attr.clone(),
+            ["data-id".clone(), "data-chapter-id".clone(), "id".clone(), "href".clone()],
+            true,
+        )
+        let remote_id: str = if id_raw.len() > 0u64 { id_raw } else { url.clone() }
+        if remote_id.len() == 0u64 { return Result.Err("chapter item id is empty".clone()) }
+        let item_text: str = extract_attr_or_text(nodes[idx], "".clone())
+        let chapter_number: f64 = chapter_number_value(num_raw, label.clone(), title.clone(), url.clone(), item_text)
+        let volume_raw: str = extract_selected_value(nodes, idx, spec.volume_selector.clone(), spec.volume_attr.clone(), Vec.new<str>(), true)
+        let volume_number: Option<f64> = if volume_raw.trim().len() == 0u64 {
+            Option.None
+        } else {
+            match parse_f64_exact(volume_raw.clone()) {
+                .Some(v) => Option.Some(v),
+                .None => extract_chapter_number(volume_raw),
+            }
+        }
+        let published_raw: str = extract_selected_value(nodes, idx, spec.published_at_selector.clone(), spec.published_at_attr.clone(), Vec.new<str>(), true)
+        let published_at: Option<str> = if published_raw.trim().len() > 0u64 { Option.Some(published_raw.trim().clone()) } else { Option.None }
+        out.push(SourceChapterItem {
+            source_id: source_id.clone(),
+            remote_id: remote_id,
+            chapter_number: chapter_number,
+            chapter_label: label,
+            title: title,
+            volume_number: volume_number,
+            published_at: published_at,
+        })
+    }
+    Result.Ok(out)
+}
+
+/// Executes an HTML pages descriptor against a fetched HTML response body (supports data-src lazy images).
+pub fn exec_pages_html(source_id: str, html: str, spec: HtmlEndpointSpec) -> Result<Vec<SourcePageItem>, str> {
+    let _sid: str = source_id.clone()
+    let items_sel: str = match valid_items_selector(spec) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let nodes: Vec<HtmlNode> = parse_html(html)
+    let item_indices: Vec<u64> = select_nodes(nodes, items_sel)
+    let base: str = endpoint_base_url(spec)
+    let out: Vec<SourcePageItem> = Vec.with_capacity<SourcePageItem>(item_indices.len())
+    for i in 0..item_indices.len() {
+        let idx: u64 = item_indices[i]
+        let raw: str = extract_root_or_selected_value(
+            nodes,
+            idx,
+            spec.url_selector.clone(),
+            spec.url_attr.clone(),
+            ["data-src".clone(), "data-lazy-src".clone(), "data-original".clone(), "src".clone(), "href".clone()],
+            true,
+        )
+        let trimmed: str = raw.trim().clone()
+        if trimmed.len() == 0u64 { return Result.Err("page URL is empty".clone()) }
+        let url: str = resolve_url(base.clone(), trimmed)
+        out.push(SourcePageItem { index: i, url: url })
+    }
+    Result.Ok(out)
+}
+
+
+

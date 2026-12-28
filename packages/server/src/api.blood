@@ -1623,9 +1623,12 @@ pub struct SourcePagesResponse {
 @derive(std.Json)
 struct SourceInstallRequest {
     pub manifest: SourceManifestSpec,
-    pub search: JsonEndpointSpec,
-    pub chapters: JsonEndpointSpec,
-    pub pages: JsonEndpointSpec,
+    pub search: Option<JsonEndpointSpec> = Option.None,
+    pub chapters: Option<JsonEndpointSpec> = Option.None,
+    pub pages: Option<JsonEndpointSpec> = Option.None,
+    pub html_search: Option<HtmlEndpointSpec> = Option.None,
+    pub html_chapters: Option<HtmlEndpointSpec> = Option.None,
+    pub html_pages: Option<HtmlEndpointSpec> = Option.None,
     pub enabled: Option<bool> = Option.None,
 }
 
@@ -1716,11 +1719,15 @@ fn handle_sources_post(req: http.Request) -> http.Response needs { sql.Db, std.s
         _ => return decode_failure(text, "invalid or unknown source descriptor field"),
     }
     let enabled: bool = input.enabled ?? false
+    let placeholder: JsonEndpointSpec = JsonEndpointSpec { url: "".clone(), items_path: "".clone() }
     let descriptor: SourceDescriptor = SourceDescriptor {
         manifest: input.manifest,
-        search: input.search,
-        chapters: input.chapters,
-        pages: input.pages,
+        search: input.search ?? placeholder.clone(),
+        chapters: input.chapters ?? placeholder.clone(),
+        pages: input.pages ?? placeholder.clone(),
+        html_search: input.html_search,
+        html_chapters: input.html_chapters,
+        html_pages: input.html_pages,
     }
     match validate_source_descriptor(descriptor) {
         .Ok(()) => (),
@@ -1822,14 +1829,37 @@ fn handle_source_search(req: http.Request) -> http.Response
         .Some(d) => d,
         .None => return error_500(),
     }
-    let rendered: str = render_url_template(desc.search.url.clone(), query, "".clone(), "".clone())
+    let dtype: str = source_descriptor_type(desc)
+    let html_spec: Option<HtmlEndpointSpec> = if dtype == "html" {
+        match desc.html_search {
+            .Some(s) => Option.Some(s),
+            .None => return problem_response(502u16, "Bad Gateway", "source_parse_failed", "html descriptor is missing html_search"),
+        }
+    } else {
+        Option.None
+    }
+    let endpoint_url: str = match html_spec {
+        .Some(s) => s.url.clone(),
+        .None => desc.search.url.clone(),
+    }
+    let rendered: str = render_url_template(endpoint_url, query, "".clone(), "".clone())
     let body: str = match fetch_source_text(rendered, source.allowed_hosts.clone()) {
         .Ok(b) => b,
         .Err(e) => return source_fetch_problem(e),
     }
-    let items: Vec<SourceSearchItem> = match exec_search_json(source.id.clone(), body, desc.search) {
-        .Ok(v) => v,
-        .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+    let items: Vec<SourceSearchItem> = if dtype == "html" {
+        match html_spec {
+            .Some(s) => match exec_search_html(source.id.clone(), body, s) {
+                .Ok(v) => v,
+                .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+            },
+            .None => return problem_response(502u16, "Bad Gateway", "source_parse_failed", "html descriptor is missing html_search"),
+        }
+    } else {
+        match exec_search_json(source.id.clone(), body, desc.search) {
+            .Ok(v) => v,
+            .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+        }
     }
     http.Response.json(200u16, SourceSearchResponse { source_id: source.id.clone(), items: items })
 }
@@ -1870,14 +1900,37 @@ fn handle_source_chapters(req: http.Request) -> http.Response
         .Some(d) => d,
         .None => return error_500(),
     }
-    let rendered: str = render_url_template(desc.chapters.url.clone(), "".clone(), remote_id.clone(), "".clone())
+    let dtype: str = source_descriptor_type(desc)
+    let html_spec: Option<HtmlEndpointSpec> = if dtype == "html" {
+        match desc.html_chapters {
+            .Some(s) => Option.Some(s),
+            .None => return problem_response(502u16, "Bad Gateway", "source_parse_failed", "html descriptor is missing html_chapters"),
+        }
+    } else {
+        Option.None
+    }
+    let endpoint_url: str = match html_spec {
+        .Some(s) => s.url.clone(),
+        .None => desc.chapters.url.clone(),
+    }
+    let rendered: str = render_url_template(endpoint_url, "".clone(), remote_id.clone(), "".clone())
     let body: str = match fetch_source_text(rendered, source.allowed_hosts.clone()) {
         .Ok(b) => b,
         .Err(e) => return source_fetch_problem(e),
     }
-    let chapters: Vec<SourceChapterItem> = match exec_chapters_json(source.id.clone(), body, desc.chapters) {
-        .Ok(v) => v,
-        .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+    let chapters: Vec<SourceChapterItem> = if dtype == "html" {
+        match html_spec {
+            .Some(s) => match exec_chapters_html(source.id.clone(), body, s) {
+                .Ok(v) => v,
+                .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+            },
+            .None => return problem_response(502u16, "Bad Gateway", "source_parse_failed", "html descriptor is missing html_chapters"),
+        }
+    } else {
+        match exec_chapters_json(source.id.clone(), body, desc.chapters) {
+            .Ok(v) => v,
+            .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+        }
     }
     http.Response.json(200u16, SourceChaptersResponse {
         source_id: source.id.clone(),
@@ -1925,14 +1978,37 @@ fn handle_source_pages(req: http.Request) -> http.Response
         .Some(d) => d,
         .None => return error_500(),
     }
-    let rendered: str = render_url_template(desc.pages.url.clone(), "".clone(), "".clone(), chapter_id.clone())
+    let dtype: str = source_descriptor_type(desc)
+    let html_spec: Option<HtmlEndpointSpec> = if dtype == "html" {
+        match desc.html_pages {
+            .Some(s) => Option.Some(s),
+            .None => return problem_response(502u16, "Bad Gateway", "source_parse_failed", "html descriptor is missing html_pages"),
+        }
+    } else {
+        Option.None
+    }
+    let endpoint_url: str = match html_spec {
+        .Some(s) => s.url.clone(),
+        .None => desc.pages.url.clone(),
+    }
+    let rendered: str = render_url_template(endpoint_url, "".clone(), "".clone(), chapter_id.clone())
     let body: str = match fetch_source_text(rendered, source.allowed_hosts.clone()) {
         .Ok(b) => b,
         .Err(e) => return source_fetch_problem(e),
     }
-    let pages: Vec<SourcePageItem> = match exec_pages_json(source.id.clone(), body, desc.pages) {
-        .Ok(v) => v,
-        .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+    let pages: Vec<SourcePageItem> = if dtype == "html" {
+        match html_spec {
+            .Some(s) => match exec_pages_html(source.id.clone(), body, s) {
+                .Ok(v) => v,
+                .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+            },
+            .None => return problem_response(502u16, "Bad Gateway", "source_parse_failed", "html descriptor is missing html_pages"),
+        }
+    } else {
+        match exec_pages_json(source.id.clone(), body, desc.pages) {
+            .Ok(v) => v,
+            .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+        }
     }
     http.Response.json(200u16, SourcePagesResponse {
         source_id: source.id.clone(),

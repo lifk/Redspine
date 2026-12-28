@@ -6,7 +6,7 @@ pub const SOURCE_FETCH_MAX_BYTES: u64 = 2_097_152u64
 pub const SOURCE_FETCH_TIMEOUT_MS: u32 = 10_000u32
 pub const SOURCE_DESCRIPTOR_BODY_MAX: u64 = 65_536u64
 
-/// Manifest DTO exposed by the API (descriptor_type is "json" for v1 plugins).
+/// Manifest DTO exposed by the API (descriptor_type is "json" or "html").
 @derive(std.Json)
 pub struct SourceManifest {
     pub id: str,
@@ -27,6 +27,7 @@ pub struct SourceManifestSpec {
     pub media_kind: str,
     pub language: str = "",
     pub allowed_hosts: Vec<str> = [],
+    pub descriptor_type: str = "json",
 }
 
 @derive(std.Json)
@@ -81,6 +82,9 @@ pub struct SourceDescriptor {
     pub search: JsonEndpointSpec,
     pub chapters: JsonEndpointSpec,
     pub pages: JsonEndpointSpec,
+    pub html_search: Option<HtmlEndpointSpec> = Option.None,
+    pub html_chapters: Option<HtmlEndpointSpec> = Option.None,
+    pub html_pages: Option<HtmlEndpointSpec> = Option.None,
 }
 
 /// Manifest normalized from a descriptor (defaults version/language and lowercase hosts).
@@ -88,6 +92,7 @@ pub fn source_manifest(desc: SourceDescriptor) -> SourceManifest {
     let version_raw: str = desc.manifest.version.trim().clone()
     let language_raw: str = desc.manifest.language.trim().clone()
     let media_kind_raw: str = desc.manifest.media_kind.trim().clone()
+    let descriptor_type_raw: str = std.text.ascii_lower_str(desc.manifest.descriptor_type.trim().clone())
     SourceManifest {
         id: desc.manifest.id.trim().clone(),
         name: desc.manifest.name.trim().clone(),
@@ -95,8 +100,13 @@ pub fn source_manifest(desc: SourceDescriptor) -> SourceManifest {
         media_kind: media_kind_raw,
         language: if language_raw.len() > 0u64 { language_raw } else { "en".clone() },
         allowed_hosts: normalized_allowed_hosts(desc.manifest.allowed_hosts),
-        descriptor_type: "json".clone(),
+        descriptor_type: if descriptor_type_raw.len() > 0u64 { descriptor_type_raw } else { "json".clone() },
     }
+}
+
+/// Returns the normalized descriptor_type of a descriptor ("json" or "html").
+pub fn source_descriptor_type(desc: SourceDescriptor) -> str {
+    source_manifest(desc).descriptor_type
 }
 
 // ---------------------------------------------------------------------------
@@ -698,11 +708,122 @@ fn validate_optional_path(opt: Option<str>, label: str) -> Result<(), str> {
     }
 }
 
+fn validate_optional_selector(opt: Option<str>, label: str) -> Result<(), str> {
+    match opt {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() == 0u64 { return Result.Err("${label} must not be empty".clone()) }
+            if !selector_is_valid(t) { return Result.Err("${label} is not a valid CSS selector".clone()) }
+            Result.Ok(())
+        },
+        .None => Result.Ok(()),
+    }
+}
+
+fn validate_required_selector(opt: Option<str>, label: str) -> Result<(), str> {
+    match opt {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() == 0u64 { return Result.Err("${label} is required".clone()) }
+            if !selector_is_valid(t) { return Result.Err("${label} is not a valid CSS selector".clone()) }
+            Result.Ok(())
+        },
+        .None => Result.Err("${label} is required".clone()),
+    }
+}
+
+fn validate_optional_attr(opt: Option<str>, label: str) -> Result<(), str> {
+    match opt {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() == 0u64 { Result.Err("${label} must not be empty".clone()) } else { Result.Ok(()) }
+        },
+        .None => Result.Ok(()),
+    }
+}
+
+fn validate_html_endpoint_common(label: str, spec: HtmlEndpointSpec, allowed_hosts: Vec<str>) -> Result<(), str> {
+    match validate_endpoint_url(label, spec.url.clone(), allowed_hosts.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    match spec.base_url {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() == 0u64 { return Result.Err("${label}.base_url must not be empty".clone()) }
+            match url_allowed_for_source(t, allowed_hosts) {
+                .Ok(()) => (),
+                .Err(e) => return Result.Err("${label}.base_url: ${e}"),
+            }
+        },
+        .None => (),
+    }
+    let items_sel: str = spec.items_selector.trim().clone()
+    if items_sel.len() == 0u64 { return Result.Err("${label}.items_selector is required".clone()) }
+    if !selector_is_valid(items_sel) { return Result.Err("${label}.items_selector is not a valid CSS selector".clone()) }
+    Result.Ok(())
+}
+
+fn validate_html_search_spec(spec: HtmlEndpointSpec, allowed_hosts: Vec<str>) -> Result<(), str> {
+    match validate_html_endpoint_common("html_search", spec, allowed_hosts) {
+        .Ok(()) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    match validate_required_selector(spec.id_selector.clone(), "html_search.id_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_required_selector(spec.title_selector.clone(), "html_search.title_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.author_selector.clone(), "html_search.author_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.cover_selector.clone(), "html_search.cover_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.summary_selector.clone(), "html_search.summary_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.url_selector.clone(), "html_search.url_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.id_attr.clone(), "html_search.id_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.title_attr.clone(), "html_search.title_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.author_attr.clone(), "html_search.author_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.cover_attr.clone(), "html_search.cover_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.summary_attr.clone(), "html_search.summary_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.url_attr.clone(), "html_search.url_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    Result.Ok(())
+}
+
+fn validate_html_chapters_spec(spec: HtmlEndpointSpec, allowed_hosts: Vec<str>) -> Result<(), str> {
+    match validate_html_endpoint_common("html_chapters", spec, allowed_hosts) {
+        .Ok(()) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    match validate_required_selector(spec.id_selector.clone(), "html_chapters.id_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.number_selector.clone(), "html_chapters.number_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.label_selector.clone(), "html_chapters.label_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.title_selector.clone(), "html_chapters.title_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.volume_selector.clone(), "html_chapters.volume_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.published_at_selector.clone(), "html_chapters.published_at_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.url_selector.clone(), "html_chapters.url_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.id_attr.clone(), "html_chapters.id_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.number_attr.clone(), "html_chapters.number_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.label_attr.clone(), "html_chapters.label_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.title_attr.clone(), "html_chapters.title_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.volume_attr.clone(), "html_chapters.volume_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.published_at_attr.clone(), "html_chapters.published_at_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.url_attr.clone(), "html_chapters.url_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    Result.Ok(())
+}
+
+fn validate_html_pages_spec(spec: HtmlEndpointSpec, allowed_hosts: Vec<str>) -> Result<(), str> {
+    match validate_html_endpoint_common("html_pages", spec, allowed_hosts) {
+        .Ok(()) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    match validate_optional_selector(spec.url_selector.clone(), "html_pages.url_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.url_attr.clone(), "html_pages.url_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    Result.Ok(())
+}
+
 /// Validates manifest fields, allowlist entries and all three HTTPS endpoint templates.
 pub fn validate_source_descriptor(desc: SourceDescriptor) -> Result<(), str> {
     let manifest: SourceManifest = source_manifest(desc)
     if !validate_source_id(manifest.id.clone()) {
         return Result.Err("manifest.id must match [a-z0-9_-]{2,64}".clone())
+    }
+    if manifest.descriptor_type != "json" && manifest.descriptor_type != "html" {
+        return Result.Err("manifest.descriptor_type must be json or html".clone())
     }
     if manifest.name.len() == 0u64 || manifest.name.len() > 200u64 {
         return Result.Err("manifest.name must be 1..200 characters".clone())
@@ -733,6 +854,25 @@ pub fn validate_source_descriptor(desc: SourceDescriptor) -> Result<(), str> {
     }
     if checked_hosts.len() == 0u64 {
         return Result.Err("manifest.allowed_hosts must contain at least one host".clone())
+    }
+
+    if manifest.descriptor_type == "html" {
+        let hs: HtmlEndpointSpec = match desc.html_search {
+            .Some(v) => v,
+            .None => return Result.Err("html_search is required for html descriptors".clone()),
+        }
+        match validate_html_search_spec(hs, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        let hc: HtmlEndpointSpec = match desc.html_chapters {
+            .Some(v) => v,
+            .None => return Result.Err("html_chapters is required for html descriptors".clone()),
+        }
+        match validate_html_chapters_spec(hc, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        let hp: HtmlEndpointSpec = match desc.html_pages {
+            .Some(v) => v,
+            .None => return Result.Err("html_pages is required for html descriptors".clone()),
+        }
+        match validate_html_pages_spec(hp, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        return Result.Ok(())
     }
 
     if desc.search.items_path.trim().len() == 0u64 {
@@ -897,6 +1037,10 @@ pub fn source_view(s: StoredSource) -> SourcePluginView {
 
 fn source_from_row(r: SourceRow) -> StoredSource {
     let hosts: Vec<str> = try { std.json.decode<Vec<str>>(r.allowed_hosts.clone())? } catch { _ => Vec.new<str>() }
+    let descriptor_type: str = try {
+        let d: SourceDescriptor = std.json.decode<SourceDescriptor>(r.descriptor_json.clone())?
+        source_descriptor_type(d)
+    } catch { _ => "json".clone() }
     let manifest: SourceManifest = SourceManifest {
         id: r.id.clone(),
         name: r.name.clone(),
@@ -904,7 +1048,7 @@ fn source_from_row(r: SourceRow) -> StoredSource {
         media_kind: r.media_kind.clone(),
         language: r.language.clone(),
         allowed_hosts: hosts.clone(),
-        descriptor_type: "json".clone(),
+        descriptor_type: descriptor_type,
     }
     StoredSource {
         id: r.id.clone(),

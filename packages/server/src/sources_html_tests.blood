@@ -1,0 +1,348 @@
+/// Unit tests for the pure HTML parser, CSS selector matcher and HTML endpoint executors.
+namespace redspine_server
+
+test "parse_html handles void tags attributes entities and skips script and style" {
+    let body: str = "<!DOCTYPE html><html><head><title>T &amp; S</title><style>.bad { content: \"<div class='bad'>\"; }</style></head><body><div id=\"main\" class='box hero' data-x=unquoted><p title=\"One &amp; two &lt;3 &#39;ok&#39; &quot;q&quot; &gt; 0\">A &amp; B</p><img src=\"//cdn.example/a.jpg\" alt=\"pic\"><br><script>var x = \"<span class='bad'>nope</span>\";</script><p>After</p></div></body></html>"
+    let nodes: Vec<HtmlNode> = parse_html(body)
+    assert select_nodes(nodes, "script").len() == 0u64
+    assert select_nodes(nodes, "style").len() == 0u64
+    assert select_nodes(nodes, ".bad").len() == 0u64
+    let ps: Vec<u64> = select_nodes(nodes, "p")
+    assert ps.len() == 2u64
+    assert extract_attr_or_text(nodes[ps[0]], "") == "A & B"
+    assert extract_attr_or_text(nodes[ps[0]], "title") == "One & two <3 'ok' \"q\" > 0"
+    assert extract_attr_or_text(nodes[ps[1]], "text") == "After"
+    let divs: Vec<u64> = select_nodes(nodes, "#main")
+    assert divs.len() == 1u64
+    assert extract_attr_or_text(nodes[divs[0]], "class") == "box hero"
+    assert extract_attr_or_text(nodes[divs[0]], "data-x") == "unquoted"
+    let imgs: Vec<u64> = select_nodes(nodes, "img[src]")
+    assert imgs.len() == 1u64
+    assert extract_attr_or_text(nodes[imgs[0]], "src") == "//cdn.example/a.jpg"
+    assert nodes[imgs[0]].children.len() == 0u64
+}
+
+test "select_nodes matches tag class id attributes compound descendant and child selectors" {
+    let body: str = "<div class=\"list\"><div class=\"item popular\" data-kind=\"manga\"><a class=\"title btn\" href=\"/a\" rel=\"next\" data-src=\"https://cdn.example/a.jpg\">A</a></div><div class=\"item\" data-kind=\"novel\"><a class=\"title\" href=\"/b\">B</a></div><ul class=\"chap-list\"><li><a class=\"title\" href=\"/c\">C</a></li></ul></div><div class=\"other\"><a href=\"/d\">D</a></div>"
+    let nodes: Vec<HtmlNode> = parse_html(body)
+    assert select_nodes(nodes, "div").len() == 4u64
+    assert select_nodes(nodes, "div.item").len() == 2u64
+    assert select_nodes(nodes, ".popular").len() == 1u64
+    assert select_nodes(nodes, "#does-not-exist").len() == 0u64
+    assert select_nodes(nodes, "a[href]").len() == 4u64
+    assert select_nodes(nodes, "a[rel=\"next\"]").len() == 1u64
+    assert select_nodes(nodes, "a[data-src]").len() == 1u64
+    assert select_nodes(nodes, "a[data-src*=\"cdn\"]").len() == 1u64
+    assert select_nodes(nodes, "a[data-src*=\"missing\"]").len() == 0u64
+    assert select_nodes(nodes, "a.btn[href]").len() == 1u64
+    assert select_nodes(nodes, "div.item.popular").len() == 1u64
+    assert select_nodes(nodes, "div.list a.title").len() == 3u64
+    assert select_nodes(nodes, "ul > li > a").len() == 1u64
+    assert select_nodes(nodes, "div.list > a.title").len() == 0u64
+    assert select_nodes(nodes, "div.item[data-kind=\"manga\"] a.title").len() == 1u64
+    let c: Vec<u64> = select_nodes(nodes, "ul.chap-list > li > a.title")
+    assert c.len() == 1u64 && extract_attr_or_text(nodes[c[0]], "href") == "/c"
+    assert selector_is_valid("div.list > ul li.item[data-x=\"a b\"]")
+    assert !selector_is_valid("div >")
+    assert !selector_is_valid("div[")
+}
+
+test "resolve_url handles absolute protocol-relative root-relative and relative URLs" {
+    let base: str = "https://manga.example/series/42/index.html?tab=1"
+    assert resolve_url(base.clone(), "https://cdn.example/img.jpg") == "https://cdn.example/img.jpg"
+    assert resolve_url(base.clone(), "//cdn.example/img.jpg") == "https://cdn.example/img.jpg"
+    assert resolve_url(base.clone(), "/series/43") == "https://manga.example/series/43"
+    assert resolve_url(base.clone(), "chapters/1") == "https://manga.example/series/42/chapters/1"
+    assert resolve_url("https://manga.example".clone(), "cover.jpg") == "https://manga.example/cover.jpg"
+    assert resolve_url("https://manga.example/series/".clone(), "../other") == "https://manga.example/series/../other"
+    assert resolve_url(base.clone(), "") == ""
+}
+
+test "extract_chapter_number parses decimal and zero-padded tokens" {
+    match extract_chapter_number("Chapter 12.5 — Title") {
+        .Some(v) => assert v == 12.5,
+        .None => assert false,
+    }
+    match extract_chapter_number("ch-007") {
+        .Some(v) => assert v == 7.0,
+        .None => assert false,
+    }
+    match extract_chapter_number("Volume 2 Chapter 13") {
+        .Some(v) => assert v == 2.0,
+        .None => assert false,
+    }
+    assert extract_chapter_number("prologue") is .None
+}
+
+test "exec_search_html parses manga fixture with lazy covers and relative links" {
+    let body: str = "<div id=\"search-results\"><div class=\"item popular\" data-id=\"m-1\"><a class=\"title\" href=\"/manga/alpha\">Alpha &amp; Omega</a><img class=\"cover\" data-src=\"//cdn.example/covers/alpha.jpg\" src=\"/placeholder.gif\"><span class=\"author\">A. Author</span><p class=\"summary\">Short summary</p></div><div class=\"item\" data-id=\"m-2\"><a class=\"title\" href=\"/manga/beta\">Beta</a><img class=\"cover\" data-src=\"/covers/beta.jpg\"></div><script>var ignored = '<div class=\"item\">bad</div>';</script></div>"
+    let spec: HtmlEndpointSpec = HtmlEndpointSpec {
+        url: "https://manga.example/search?q={query}".clone(),
+        base_url: Option.Some("https://manga.example".clone()),
+        items_selector: "div#search-results > div.item".clone(),
+        id_selector: Option.Some("div.item".clone()),
+        id_attr: Option.Some("data-id".clone()),
+        title_selector: Option.Some("a.title".clone()),
+        author_selector: Option.Some(".author".clone()),
+        cover_selector: Option.Some("img.cover".clone()),
+        cover_attr: Option.Some("data-src".clone()),
+        summary_selector: Option.Some(".summary".clone()),
+        url_selector: Option.Some("a.title".clone()),
+        url_attr: Option.Some("href".clone()),
+    }
+    let parsed = match exec_search_html("manga-fixture".clone(), body.clone(), spec) {
+        .Ok(v) => v,
+        .Err(e) => { dbg(e); assert false; Vec.new<SourceSearchItem>() },
+    }
+    assert parsed.len() == 2u64
+    assert parsed[0].source_id == "manga-fixture"
+    assert parsed[0].remote_id == "m-1"
+    assert parsed[0].title == "Alpha & Omega"
+    assert parsed[0].author == "A. Author"
+    assert parsed[0].cover_url == "https://cdn.example/covers/alpha.jpg"
+    assert parsed[0].summary == "Short summary"
+    assert parsed[0].url == "https://manga.example/manga/alpha"
+    assert parsed[1].remote_id == "m-2"
+    assert parsed[1].title == "Beta"
+    assert parsed[1].author == ""
+    assert parsed[1].cover_url == "https://manga.example/covers/beta.jpg"
+    assert parsed[1].summary == ""
+    assert parsed[1].url == "https://manga.example/manga/beta"
+}
+
+test "exec_chapters_html parses manga fixture and falls back to label chapter number" {
+    let body: str = "<ul class=\"chap-list\"><li class=\"chap-item\" data-id=\"c-42-5\"><a href=\"/chapter/42.5\"><span class=\"label\">Chapter 42.5 — Arrival</span><span class=\"ctitle\">Arrival</span></a><span class=\"num\">42.5</span><time class=\"pub\" datetime=\"2026-02-01\">Feb 1</time></li><li class=\"chap-item\" data-id=\"c-43\"><a href=\"/chapter/43\"><span class=\"label\">Chapter 43 — Next</span><span class=\"ctitle\">Next</span></a></li></ul>"
+    let spec: HtmlEndpointSpec = HtmlEndpointSpec {
+        url: "https://manga.example/manga/{id}/chapters".clone(),
+        base_url: Option.Some("https://manga.example/manga/alpha".clone()),
+        items_selector: "ul.chap-list > li.chap-item".clone(),
+        id_selector: Option.Some("li.chap-item".clone()),
+        id_attr: Option.Some("data-id".clone()),
+        number_selector: Option.Some("span.num".clone()),
+        label_selector: Option.Some("span.label".clone()),
+        title_selector: Option.Some("span.ctitle".clone()),
+        published_at_selector: Option.Some("time.pub".clone()),
+        published_at_attr: Option.Some("datetime".clone()),
+        url_selector: Option.Some("a".clone()),
+        url_attr: Option.Some("href".clone()),
+    }
+    let parsed = match exec_chapters_html("manga-fixture".clone(), body.clone(), spec) {
+        .Ok(v) => v,
+        .Err(e) => { dbg(e); assert false; Vec.new<SourceChapterItem>() },
+    }
+    assert parsed.len() == 2u64
+    assert parsed[0].source_id == "manga-fixture"
+    assert parsed[0].remote_id == "c-42-5"
+    assert parsed[0].chapter_number == 42.5
+    assert parsed[0].chapter_label == "Chapter 42.5 — Arrival"
+    assert parsed[0].title == "Arrival"
+    assert parsed[0].published_at is .Some(v) && v == "2026-02-01"
+    assert parsed[0].volume_number is .None
+    assert parsed[1].remote_id == "c-43"
+    assert parsed[1].chapter_number == 43.0
+    assert parsed[1].chapter_label == "Chapter 43 — Next"
+    assert parsed[1].title == "Next"
+    assert parsed[1].published_at is .None
+}
+
+test "exec_pages_html supports data-src lazy images protocol-relative and relative URLs" {
+    let body: str = "<div id=\"reader\"><img class=\"page\" data-src=\"https://cdn.example/pages/1.jpg\" src=\"/placeholder.gif\"><img class=\"page\" data-src=\"//cdn.example/pages/2.jpg\"><img class=\"page\" src=\"/pages/3.jpg\"><script>var page = '<img class=\"page\" data-src=\"/bad.jpg\">';</script></div>"
+    let spec: HtmlEndpointSpec = HtmlEndpointSpec {
+        url: "https://manga.example/chapter/{chapter_id}/pages".clone(),
+        base_url: Option.Some("https://manga.example".clone()),
+        items_selector: "#reader img.page".clone(),
+    }
+    let pages = match exec_pages_html("manga-fixture".clone(), body.clone(), spec) {
+        .Ok(v) => v,
+        .Err(e) => { dbg(e); assert false; Vec.new<SourcePageItem>() },
+    }
+    assert pages.len() == 3u64
+    assert pages[0].index == 0u64 && pages[0].url == "https://cdn.example/pages/1.jpg"
+    assert pages[1].index == 1u64 && pages[1].url == "https://cdn.example/pages/2.jpg"
+    assert pages[2].index == 2u64 && pages[2].url == "https://manga.example/pages/3.jpg"
+
+    let explicit: HtmlEndpointSpec = HtmlEndpointSpec {
+        url: "https://manga.example/chapter/{chapter_id}/pages".clone(),
+        base_url: Option.Some("https://manga.example".clone()),
+        items_selector: "#reader img.page".clone(),
+        url_selector: Option.Some("img.page".clone()),
+        url_attr: Option.Some("data-src".clone()),
+    }
+    let lazy_only = match exec_pages_html("manga-fixture".clone(), "<div id=\"reader\"><img class=\"page\" src=\"/ph.gif\" data-src=\"pages/a.jpg\"></div>", explicit) {
+        .Ok(v) => v,
+        .Err(e) => { dbg(e); assert false; Vec.new<SourcePageItem>() },
+    }
+    assert lazy_only.len() == 1u64 && lazy_only[0].url == "https://manga.example/pages/a.jpg"
+}
+
+test "exec_search_html and exec_chapters_html parse light novel fixture" {
+    let search_html: str = "<ul class=\"novel-list\"><li class=\"novel\" data-book=\"sky-1\"><a class=\"novel-link\" href=\"/novel/sky\">Sky &amp; Sea</a><span class=\"writer\">Jane Doe</span><img class=\"cover\" src=\"/img/sky.png\"><p class=\"desc\">A tale.</p></li><li class=\"novel\" data-book=\"moon-2\"><a class=\"novel-link\" href=\"/novel/moon\">Moon</a></li></ul>"
+    let search_spec: HtmlEndpointSpec = HtmlEndpointSpec {
+        url: "https://novel.example/search?q={query}".clone(),
+        base_url: Option.Some("https://novel.example".clone()),
+        items_selector: "ul.novel-list > li.novel".clone(),
+        id_selector: Option.Some("li.novel".clone()),
+        id_attr: Option.Some("data-book".clone()),
+        title_selector: Option.Some("a.novel-link".clone()),
+        author_selector: Option.Some("span.writer".clone()),
+        cover_selector: Option.Some("img.cover".clone()),
+        cover_attr: Option.Some("src".clone()),
+        summary_selector: Option.Some("p.desc".clone()),
+        url_selector: Option.Some("a.novel-link".clone()),
+        url_attr: Option.Some("href".clone()),
+    }
+    let found = match exec_search_html("novel-fixture".clone(), search_html.clone(), search_spec) {
+        .Ok(v) => v,
+        .Err(e) => { dbg(e); assert false; Vec.new<SourceSearchItem>() },
+    }
+    assert found.len() == 2u64
+    assert found[0].remote_id == "sky-1" && found[0].title == "Sky & Sea"
+    assert found[0].author == "Jane Doe" && found[0].cover_url == "https://novel.example/img/sky.png"
+    assert found[0].summary == "A tale." && found[0].url == "https://novel.example/novel/sky"
+    assert found[1].remote_id == "moon-2" && found[1].title == "Moon"
+    assert found[1].author == "" && found[1].cover_url == "" && found[1].url == "https://novel.example/novel/moon"
+
+    let chapters_html: str = "<div class=\"toc\"><ol class=\"chapters\"><li class=\"entry\" data-chapter=\"v1c7\"><a class=\"chapter-link\" href=\"/novel/sky/7\"><span class=\"cname\">Chapter 7.5 — Interlude</span></a></li><li class=\"entry\" data-chapter=\"v1c8\"><a class=\"chapter-link\" href=\"/novel/sky/8\"><span class=\"cname\">Chapter 8 — Return</span></a></li></ol></div>"
+    let chapter_spec: HtmlEndpointSpec = HtmlEndpointSpec {
+        url: "https://novel.example/novel/{id}/toc".clone(),
+        base_url: Option.Some("https://novel.example/novel/sky".clone()),
+        items_selector: "div.toc ol.chapters > li.entry".clone(),
+        id_selector: Option.Some("li.entry".clone()),
+        id_attr: Option.Some("data-chapter".clone()),
+        title_selector: Option.Some("span.cname".clone()),
+        label_selector: Option.Some("span.cname".clone()),
+        url_selector: Option.Some("a.chapter-link".clone()),
+        url_attr: Option.Some("href".clone()),
+    }
+    let chapters = match exec_chapters_html("novel-fixture".clone(), chapters_html.clone(), chapter_spec) {
+        .Ok(v) => v,
+        .Err(e) => { dbg(e); assert false; Vec.new<SourceChapterItem>() },
+    }
+    assert chapters.len() == 2u64
+    assert chapters[0].remote_id == "v1c7" && chapters[0].chapter_number == 7.5
+    assert chapters[0].title == "Chapter 7.5 — Interlude" && chapters[0].chapter_label == "Chapter 7.5 — Interlude"
+    assert chapters[1].remote_id == "v1c8" && chapters[1].chapter_number == 8.0
+    assert chapters[1].title == "Chapter 8 — Return"
+}
+
+test "validate_source_descriptor accepts html descriptors and rejects missing or unsafe html endpoints" {
+    let placeholder: JsonEndpointSpec = JsonEndpointSpec { url: "".clone(), items_path: "".clone() }
+    let good_search: HtmlEndpointSpec = HtmlEndpointSpec {
+        url: "https://manga.example/search?q={query}".clone(),
+        items_selector: "div.item".clone(),
+        id_selector: Option.Some("div.item".clone()),
+        title_selector: Option.Some("a.title".clone()),
+    }
+    let good_chapters: HtmlEndpointSpec = HtmlEndpointSpec {
+        url: "https://manga.example/series/{id}/chapters".clone(),
+        items_selector: "ul.chapters li".clone(),
+        id_selector: Option.Some("li".clone()),
+    }
+    let good_pages: HtmlEndpointSpec = HtmlEndpointSpec {
+        url: "https://manga.example/chapter/{chapter_id}/pages".clone(),
+        items_selector: "#reader img".clone(),
+        url_attr: Option.Some("data-src".clone()),
+    }
+    let desc: SourceDescriptor = SourceDescriptor {
+        manifest: SourceManifestSpec {
+            id: "my-manga-html".clone(),
+            name: "My Manga HTML".clone(),
+            version: "1.0.0".clone(),
+            media_kind: "manga".clone(),
+            language: "en".clone(),
+            allowed_hosts: ["manga.example".clone()],
+            descriptor_type: "html".clone(),
+        },
+        search: placeholder.clone(),
+        chapters: placeholder.clone(),
+        pages: placeholder.clone(),
+        html_search: Option.Some(good_search.clone()),
+        html_chapters: Option.Some(good_chapters.clone()),
+        html_pages: Option.Some(good_pages.clone()),
+    }
+    assert validate_source_descriptor(desc).is_ok()
+    assert source_descriptor_type(desc.clone()) == "html"
+
+    let missing_pages: SourceDescriptor = SourceDescriptor {
+        manifest: desc.manifest.clone(),
+        search: placeholder.clone(),
+        chapters: placeholder.clone(),
+        pages: placeholder.clone(),
+        html_search: Option.Some(good_search.clone()),
+        html_chapters: Option.Some(good_chapters.clone()),
+    }
+    assert validate_source_descriptor(missing_pages).is_err()
+
+    let bad_type: SourceDescriptor = SourceDescriptor {
+        manifest: SourceManifestSpec {
+            id: "my-bad-type".clone(),
+            name: "Bad Type".clone(),
+            version: "1.0.0".clone(),
+            media_kind: "manga".clone(),
+            language: "en".clone(),
+            allowed_hosts: ["manga.example".clone()],
+            descriptor_type: "css".clone(),
+        },
+        search: placeholder.clone(),
+        chapters: placeholder.clone(),
+        pages: placeholder.clone(),
+        html_search: Option.Some(good_search.clone()),
+        html_chapters: Option.Some(good_chapters.clone()),
+        html_pages: Option.Some(good_pages.clone()),
+    }
+    assert validate_source_descriptor(bad_type).is_err()
+
+    let bad_selector: HtmlEndpointSpec = HtmlEndpointSpec {
+        url: "https://manga.example/search?q={query}".clone(),
+        items_selector: "div >".clone(),
+        id_selector: Option.Some("div.item".clone()),
+        title_selector: Option.Some("a.title".clone()),
+    }
+    let invalid_selector_desc: SourceDescriptor = SourceDescriptor {
+        manifest: desc.manifest.clone(),
+        search: placeholder.clone(),
+        chapters: placeholder.clone(),
+        pages: placeholder.clone(),
+        html_search: Option.Some(bad_selector),
+        html_chapters: Option.Some(good_chapters.clone()),
+        html_pages: Option.Some(good_pages.clone()),
+    }
+    assert validate_source_descriptor(invalid_selector_desc).is_err()
+
+    let bad_host_pages: HtmlEndpointSpec = HtmlEndpointSpec {
+        url: "http://manga.example/chapter/{chapter_id}/pages".clone(),
+        items_selector: "#reader img".clone(),
+    }
+    let http_desc: SourceDescriptor = SourceDescriptor {
+        manifest: desc.manifest.clone(),
+        search: placeholder.clone(),
+        chapters: placeholder.clone(),
+        pages: placeholder.clone(),
+        html_search: Option.Some(good_search),
+        html_chapters: Option.Some(good_chapters),
+        html_pages: Option.Some(bad_host_pages),
+    }
+    assert validate_source_descriptor(http_desc).is_err()
+}
+
+test "manifest descriptor_type defaults to json and html descriptor fields decode with defaults" {
+    let manifest: SourceManifestSpec = std.json.decode<SourceManifestSpec>("{\"id\":\"legacy-json\",\"name\":\"Legacy\",\"media_kind\":\"manga\"}")?
+    assert manifest.descriptor_type == "json"
+    let html_manifest: SourceManifestSpec = std.json.decode<SourceManifestSpec>("{\"id\":\"manga-html\",\"name\":\"Manga HTML\",\"media_kind\":\"manga\",\"descriptor_type\":\"html\",\"allowed_hosts\":[\"manga.example\"]}")?
+    assert html_manifest.descriptor_type == "html"
+    let desc_json: str = "{\"manifest\":{\"id\":\"manga-html\",\"name\":\"Manga HTML\",\"media_kind\":\"manga\",\"descriptor_type\":\"html\",\"allowed_hosts\":[\"manga.example\"]},\"search\":{\"url\":\"\",\"items_path\":\"\"},\"chapters\":{\"url\":\"\",\"items_path\":\"\"},\"pages\":{\"url\":\"\",\"items_path\":\"\"},\"html_search\":{\"url\":\"https://manga.example/search?q={query}\",\"items_selector\":\"div.item\",\"id_selector\":\"div.item\",\"title_selector\":\"a.title\"},\"html_chapters\":{\"url\":\"https://manga.example/series/{id}/chapters\",\"items_selector\":\"ul li\",\"id_selector\":\"li\"},\"html_pages\":{\"url\":\"https://manga.example/chapter/{chapter_id}/pages\",\"items_selector\":\"#reader img\"}}"
+    let desc: SourceDescriptor = std.json.decode<SourceDescriptor>(desc_json)?
+    assert validate_source_descriptor(desc.clone()).is_ok()
+    assert source_descriptor_type(desc) == "html"
+}
+
+test "SourceInstallRequest decodes html-only descriptor without json endpoint sections" {
+    let body: str = "{\"manifest\":{\"id\":\"manga-html\",\"name\":\"Manga HTML\",\"version\":\"1.0.0\",\"media_kind\":\"manga\",\"language\":\"en\",\"allowed_hosts\":[\"manga.example\"],\"descriptor_type\":\"html\"},\"html_search\":{\"url\":\"https://manga.example/search?q={query}\",\"items_selector\":\"div.item\",\"id_selector\":\"div.item\",\"title_selector\":\"a.title\"},\"html_chapters\":{\"url\":\"https://manga.example/series/{id}/chapters\",\"items_selector\":\"ul li\",\"id_selector\":\"li\"},\"html_pages\":{\"url\":\"https://manga.example/chapter/{chapter_id}/pages\",\"items_selector\":\"#reader img\"}}"
+    let input: SourceInstallRequest = std.json.decode<SourceInstallRequest>(body)?
+    assert input.search is .None
+    assert input.chapters is .None
+    assert input.pages is .None
+    assert input.html_search is .Some(_)
+    assert input.html_chapters is .Some(_)
+    assert input.html_pages is .Some(_)
+}
