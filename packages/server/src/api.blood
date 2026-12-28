@@ -1032,12 +1032,27 @@ fn handle_works_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.
         .Ok(v) => v,
         .Err(_) => return error_500(),
     }
+    let source_views: Vec<SourcePluginView> = list_source_views()
     for i in 0..items.len() {
         let has: bool = match (try work_has_ready_asset(items[i].id.clone())) {
             .Ok(v) => v,
             .Err(_) => return error_500(),
         }
         items[i].has_file = has
+        match get_work_source_link(items[i].id.clone()) {
+            .Some(link) => {
+                items[i].source_id = Option.Some(link.source_id.clone())
+                let resolved: str = link.source_id.clone()
+                for si in 0..source_views.len() {
+                    if source_views[si].id == link.source_id {
+                        resolved = source_views[si].name.clone()
+                        break
+                    }
+                }
+                items[i].source_name = Option.Some(resolved)
+            }
+            .None => (),
+        }
     }
     let facets: CatalogFacets = match catalog_facets_for(user_id, now_ms()) {
         .Some(v) => v,
@@ -1699,6 +1714,7 @@ struct SourceChaptersRequest {
 @derive(std.Json)
 struct SourcePagesRequest {
     pub chapter_id: Option<str> = Option.None,
+    pub series_id: Option<str> = Option.None,
     pub remote_id: Option<str> = Option.None,
     pub id: Option<str> = Option.None,
 }
@@ -2250,14 +2266,26 @@ fn handle_source_pages(req: http.Request) -> http.Response
     } catch {
         _ => return decode_failure(text, "invalid pages request"),
     }
-    let chapter_id: str = match trim_optional_text(input.chapter_id.clone()) {
+    let chapter_input: Option<str> = trim_optional_text(input.chapter_id.clone())
+    let remote_input: Option<str> = trim_optional_text(input.remote_id.clone())
+    let chapter_id: str = match chapter_input.clone() {
         .Some(v) => v,
-        .None => match trim_optional_text(input.remote_id.clone()) {
+        .None => match remote_input.clone() {
             .Some(v) => v,
             .None => match trim_optional_text(input.id.clone()) {
                 .Some(v) => v,
                 .None => return error_422("chapter_id is required"),
             },
+        },
+    }
+    let series_id: str = match trim_optional_text(input.series_id.clone()) {
+        .Some(v) => v,
+        .None => match chapter_input {
+            .Some(_) => match remote_input {
+                .Some(v) => v,
+                .None => "".clone(),
+            },
+            .None => "".clone(),
         },
     }
     let desc: SourceDescriptor = match source_decode_descriptor(source) {
@@ -2277,7 +2305,7 @@ fn handle_source_pages(req: http.Request) -> http.Response
         .Some(s) => s.url.clone(),
         .None => desc.pages.url.clone(),
     }
-    let rendered: str = render_url_template(endpoint_url, "".clone(), "".clone(), chapter_id.clone())
+    let rendered: str = render_url_template(endpoint_url, "".clone(), series_id, chapter_id.clone())
     let body: str = match fetch_source_text_typed(rendered, source.allowed_hosts.clone(), dtype == "html") {
         .Ok(b) => b,
         .Err(e) => return source_fetch_problem(e),
@@ -2309,7 +2337,7 @@ struct AddToLibraryRequest {
     title: str,
     author: Option<str> = Option.None,
     summary: Option<str> = Option.None,
-    cover_url: Option<str> = Option.None,
+    pub cover_url: Option<str> = Option.None,
     url: Option<str> = Option.None,
     chapters: Option<Vec<SourceChapterItem>> = Option.None,
 }
@@ -2456,9 +2484,47 @@ pub fn refresh_all_source_links(now_ms_val: u64) -> SourceRefreshResponse
     SourceRefreshResponse { checked: checked, added: added, errors: errors }
 }
 
+fn source_attach_cover(work_id: str, source_id: str, allowed_hosts: Vec<str>, cover_url: Option<str>, now_ms: i64, replace: bool)
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
+    let url: str = match trim_optional_text(cover_url) {
+        .Some(u) => u,
+        .None => return (),
+    }
+    let hosts: Vec<str> = allowed_hosts.clone()
+    match url_allowed_for_source(url.clone(), hosts.clone()) {
+        .Ok(()) => (),
+        .Err(_) => return (),
+    }
+    let cache_path: str = source_image_cache_path(source_image_cache_key(source_id, url.clone()))
+    let cached: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Fs.read(cache_path.clone())?)
+    } catch { _ => Option.None }
+    match cached {
+        .Some(bytes) => {
+            match sniff_source_image_mime(bytes.view_of()) {
+                .Some(_) => {
+                    let _ = cover_store_source_image(work_id.clone(), bytes.view_of(), url.clone(), now_ms, replace)
+                    return ()
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let fetched: Result<(Vec<u8>, str), SourceFetchError> = fetch_source_image(url.clone(), hosts)
+    match fetched {
+        .Ok(pair) => {
+            let (bytes, _mime): (Vec<u8>, str) = pair
+            let _ = source_image_cache_store(cache_path, bytes.view_of())
+            let _ = cover_store_source_image(work_id.clone(), bytes.view_of(), url.clone(), now_ms, replace)
+        },
+        .Err(_) => {},
+    }
+}
+
 /// POST /api/v1/sources/{id}/add-to-library — create or reuse a work linked to a source series.
 fn handle_source_add_to_library(req: http.Request) -> http.Response
-    needs { sql.Db, std.sys.Random, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
     let _user: UserView = match require_write_auth(req) {
         .Allowed(u) => u,
         .Denied(r) => return r,
@@ -2490,6 +2556,7 @@ fn handle_source_add_to_library(req: http.Request) -> http.Response
     }
     let now: i64 = now_ms()
     let now_u: u64 = if now > 0i64 { now.to_u64() } else { 0u64 }
+    let cover_url_opt: Option<str> = trim_optional_text(input.cover_url.clone())
     match find_work_by_source(source_id.clone(), remote_id.clone()) {
         .Some(work_id) => {
             let remote_url: str = match trim_optional_text(input.url.clone()) {
@@ -2504,6 +2571,7 @@ fn handle_source_add_to_library(req: http.Request) -> http.Response
                 .Some(items) => import_source_chapters(work_id.clone(), source_id.clone(), items, now_u),
                 .None => 0u64,
             }
+            source_attach_cover(work_id.clone(), source_id.clone(), source.allowed_hosts.clone(), cover_url_opt.clone(), now, false)
             let media_kind: str = get_media_kind(work_id.clone())
             return http.Response.json(200u16, AddToLibraryResponse {
                 work_id: work_id,
@@ -2515,7 +2583,10 @@ fn handle_source_add_to_library(req: http.Request) -> http.Response
         .None => (),
     }
     let author_opt: Option<str> = trim_optional_text(input.author.clone())
-    let description: Option<str> = trim_optional_text(input.summary.clone())
+    let description: Option<str> = match trim_optional_text(input.summary.clone()) {
+        .Some(s) => trim_optional_text(Option.Some(strip_html(s))),
+        .None => Option.None,
+    }
     let remote_url: str = trim_optional_text(input.url.clone()) ?? "".clone()
     let fetched_items: Option<Vec<SourceChapterItem>> = input.chapters.clone()
     let did_fetch: bool = false
@@ -2564,6 +2635,7 @@ fn handle_source_add_to_library(req: http.Request) -> http.Response
         }
         .None => 0u64,
     }
+    source_attach_cover(work_id.clone(), source_id.clone(), source.allowed_hosts.clone(), cover_url_opt.clone(), now, true)
     http.Response.json(201u16, AddToLibraryResponse {
         work_id: work_id,
         media_kind: source.media_kind.clone(),

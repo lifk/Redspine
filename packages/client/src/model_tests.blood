@@ -53,6 +53,29 @@ test "source image proxy url trims encodes and rejects non-https" {
     assert redspine_client.model.source_image_proxy_url("asura-scans", "") == ""
 }
 
+test "work origin kind and label cover sources local physical and empty" {
+    let asura = redspine_client.model.Work { id: "w-asura", title: "Asura Work", subtitle: "", authors: ["A"], revision: 1u64, source_id: "asura-scans", source_name: "Asura Scans" }
+    assert redspine_client.model.work_origin_kind(asura.clone()) == "source"
+    assert redspine_client.model.work_origin_label(asura) == "Asura"
+    let novgo = redspine_client.model.Work { id: "w-novgo", title: "NovGo Work", subtitle: "", authors: ["A"], revision: 1u64, source_id: "novgo-net", source_name: "NovGo" }
+    assert redspine_client.model.work_origin_kind(novgo.clone()) == "source"
+    assert redspine_client.model.work_origin_label(novgo) == "NovGo"
+    let custom = redspine_client.model.Work { id: "w-custom", title: "Custom Work", subtitle: "", authors: ["A"], revision: 1u64, source_id: "sakura-bloom", source_name: "Sakura Bloom Comics" }
+    assert redspine_client.model.work_origin_kind(custom.clone()) == "source"
+    assert redspine_client.model.work_origin_label(custom) == "Sakura"
+    let long_src = redspine_client.model.Work { id: "w-long", title: "Long Source", subtitle: "", authors: ["A"], revision: 1u64, source_id: "long-source", source_name: "ExtraordinarilyLong" }
+    assert redspine_client.model.work_origin_label(long_src) == "Extraordi…"
+    let local = redspine_client.model.Work { id: "w-local", title: "Local Work", subtitle: "", authors: ["A"], revision: 1u64, has_file: true }
+    assert redspine_client.model.work_origin_kind(local.clone()) == "local"
+    assert redspine_client.model.work_origin_label(local) == "Local"
+    let physical = redspine_client.model.Work { id: "w-phys", title: "Print Work", subtitle: "", authors: ["A"], revision: 1u64, is_physical: true }
+    assert redspine_client.model.work_origin_kind(physical.clone()) == "physical"
+    assert redspine_client.model.work_origin_label(physical) == "Physical"
+    let none = redspine_client.model.Work { id: "w-none", title: "Bare Work", subtitle: "", authors: ["A"], revision: 1u64 }
+    assert redspine_client.model.work_origin_kind(none.clone()) == ""
+    assert redspine_client.model.work_origin_label(none) == ""
+}
+
 test "author list splits, trims and drops blanks" {
     let a = redspine_client.model.split_authors(" Ursula K. Le Guin , , Neil Gaiman ")
     assert a.len() == 2u64
@@ -2494,6 +2517,9 @@ test "works parse media_kind with book default and preserve manga and light_nove
     assert info.media_kind == "manga"
     let info_default = unwrap_work_info(redspine_client.model.parse_work_info("{\"id\":\"w1\",\"title\":\"Plain\"}"))
     assert info_default.media_kind == "book"
+    assert info_default.source_id == "" && info_default.remote_series_id == ""
+    let info_linked = unwrap_work_info(redspine_client.model.parse_work_info("{\"id\":\"w3\",\"title\":\"Linked\",\"source_id\":\"asura-scans\",\"remote_series_id\":\"series-9\"}"))
+    assert info_linked.source_id == "asura-scans" && info_linked.remote_series_id == "series-9"
 }
 
 test "chapters parse next unread id and ordered float chapter items" {
@@ -2507,6 +2533,7 @@ test "chapters parse next unread id and ordered float chapter items" {
     assert chapters[0u64].title == "Prologue"
     assert chapters[0u64].status == "finished"
     assert chapters[0u64].asset_id == ""
+    assert chapters[0u64].source_id == "" && chapters[0u64].source_chapter_id == ""
     assert chapters[1u64].id == "c2"
     assert chapters[1u64].chapter_number > 1.49 && chapters[1u64].chapter_number < 1.51
     assert chapters[1u64].chapter_label == "Ch. 1.5"
@@ -2730,6 +2757,36 @@ test "chapter reader opens loads manifest updates status and back closes it firs
     assert map_model.handle_back()
     assert !map_model.reader_open && map_model.palette_open
     assert map_model.work_detail_id == "w1" && map_model.screen == .WorkDetail
+}
+
+test "source-linked chapter opens online reader via pages API and cached image proxy" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-src-rd".clone(), work_detail_loaded: true }
+    model.work_detail = redspine_client.model.parse_work_info("{\"id\":\"w1\",\"title\":\"Asura\",\"media_kind\":\"manga\",\"source_id\":\"asura-scans\",\"remote_series_id\":\"series-9\"}")
+    model.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), title: "Start".clone(), status: "unread".clone(), source_id: "asura-scans".clone(), source_chapter_id: "chap-77".clone() },
+    ]
+    let wd = unwrap_work_info(model.work_detail.clone())
+    assert wd.source_id == "asura-scans" && wd.remote_series_id == "series-9"
+    model.open_chapter_reader("c1")
+    assert model.reader_open && model.reader_loading && model.reader_error == ""
+    assert model.reader_asset_id == "" && model.reader_source_id == "asura-scans"
+    assert model.reader_pages.len() == 0u64 && model.reader_window_start == 0u64
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "POST" && req.path == "/api/v1/sources/asura-scans/pages"
+    assert req.kind == redspine_client.model.Await.SourceReaderPages
+    let bv = parse_val(req.body)
+    assert redspine_client.model.field_str(bv, "series_id") == "series-9"
+    assert redspine_client.model.field_str(bv, "chapter_id") == "chap-77"
+    model.on_response(200u32, "{\"source_id\":\"asura-scans\",\"chapter_id\":\"chap-77\",\"items\":[{\"index\":0,\"url\":\"https://cdn.example/p1.jpg\"},{\"index\":1,\"url\":\"https://cdn.example/p2.jpg\"}]}")
+    assert !model.reader_loading && model.reader_error == ""
+    assert model.reader_pages.len() == 2u64 && model.reader_page_count == 2u64
+    assert model.reader_pages[0u64].index == 0u64 && model.reader_pages[0u64].url == "https://cdn.example/p1.jpg"
+    assert model.reader_pages[1u64].index == 1u64 && model.reader_pages[1u64].url == "https://cdn.example/p2.jpg"
+    let proxied = redspine_client.model.source_image_proxy_url(model.reader_source_id.clone(), model.reader_pages[0u64].url.clone())
+    assert proxied == "/api/v1/sources/asura-scans/image?url=https%3A%2F%2Fcdn.example%2Fp1.jpg"
+    let _ = model.outbox.take()
+    model.close_chapter_reader()
+    assert !model.reader_open && model.reader_source_id == ""
 }
 
 test "chapter reader next and previous helpers follow ordered chapters" {
@@ -3084,7 +3141,7 @@ test "add source result to library posts metadata, chapters and opens returned w
     let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "csrf-src".clone() }
     model.source_active_id = "manga-a".clone()
     model.source_results = [
-        redspine_client.model.SourceSearchResult { source_id: "manga-a".clone(), remote_id: "r1".clone(), title: "Dune Manga".clone(), author: "Frank Herbert".clone(), summary: "Desert".clone(), url: "https://example.com/r1".clone() },
+        redspine_client.model.SourceSearchResult { source_id: "manga-a".clone(), remote_id: "r1".clone(), title: "Dune Manga".clone(), author: "Frank Herbert".clone(), cover_url: "https://cdn.example/dune.jpg".clone(), summary: "Desert".clone(), url: "https://example.com/r1".clone() },
     ]
     model.source_chapters = [
         redspine_client.model.SourceChapterResult { source_id: "manga-a".clone(), remote_id: "c1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), title: "First".clone() },
@@ -3099,6 +3156,7 @@ test "add source result to library posts metadata, chapters and opens returned w
     assert redspine_client.model.field_str(bv, "remote_id") == "r1"
     assert redspine_client.model.field_str(bv, "title") == "Dune Manga"
     assert redspine_client.model.field_str(bv, "author") == "Frank Herbert"
+    assert redspine_client.model.field_str(bv, "cover_url") == "https://cdn.example/dune.jpg"
     assert redspine_client.model.field_str(bv, "summary") == "Desert"
     assert redspine_client.model.field_str(bv, "url") == "https://example.com/r1"
     let chs = bv.get("chapters") ?? std.json.Value.Null
@@ -3130,6 +3188,7 @@ test "add source result omits empty optional fields and handles already in libra
     let req = unwrap_req(move model.outbox.take())
     let bv = parse_val(req.body)
     assert bv.get_view("author") is .None
+    assert bv.get_view("cover_url") is .None
     assert bv.get_view("summary") is .None
     assert bv.get_view("url") is .None
     assert bv.get_view("chapters") is .None
