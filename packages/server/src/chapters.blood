@@ -1,0 +1,272 @@
+/// Work media kinds, ordered chapters and per-user chapter reading progress.
+namespace redspine_server
+
+pub fn valid_media_kind(kind: str) -> bool {
+    kind == "book" || kind == "light_novel" || kind == "manga" || kind == "webtoon"
+}
+
+pub fn valid_chapter_status(status: str) -> bool {
+    status == "unread" || status == "reading" || status == "finished"
+}
+
+/// Media kind for a work; defaults to "book" when no explicit side-table row exists.
+pub fn get_media_kind(work_id: str) -> str needs { sql.Db } {
+    let kind_opt: Option<str> = match (try sql.scalar_opt<str>(
+        "SELECT media_kind AS media_kind FROM work_media_kind WHERE work_id = ? LIMIT 1",
+        [sql.text(work_id)],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => Option.None,
+    }
+    match kind_opt {
+        .Some(k) => if valid_media_kind(k.clone()) { k } else { "book".clone() },
+        .None => "book".clone(),
+    }
+}
+
+/// Upsert a work's media kind in the additive side table.
+pub fn set_media_kind(work_id: str, kind: str, now_ms: u64) -> bool needs { sql.Db } {
+    if !valid_media_kind(kind.clone()) {
+        return false
+    }
+    try {
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO work_media_kind (work_id, media_kind, updated_at) VALUES (?, ?, ?)",
+            [sql.text(work_id), sql.text(kind), sql.int(now_ms.to_i64())],
+        )?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+@derive(sql.Row)
+struct ChapterRow {
+    id: str,
+    work_id: str,
+    chapter_number: f64,
+    chapter_label: str,
+    title: str,
+    volume_number: f64,
+    has_volume: i64,
+    asset_id: str,
+    page_count: i64,
+    source_id: str,
+    source_chapter_id: str,
+    published_at: str,
+    created_at: i64,
+    updated_at: i64,
+    page_index: i64,
+    page_total: i64,
+    scroll_y: f64,
+    status: str,
+}
+
+@derive(std.Json)
+pub struct ChapterView {
+    pub id: str,
+    pub work_id: str,
+    pub chapter_number: f64,
+    pub chapter_label: str,
+    pub title: str,
+    pub volume_number: Option<f64>,
+    pub asset_id: Option<str>,
+    pub page_count: u64,
+    pub source_id: Option<str>,
+    pub source_chapter_id: Option<str>,
+    pub published_at: Option<str>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub page_index: u64,
+    pub page_total: u64,
+    pub scroll_y: f64,
+    pub status: str,
+}
+
+fn chapter_opt_text(raw: str) -> Option<str> {
+    let t: str = raw.trim().clone()
+    if t.len() > 0u64 {
+        Option.Some(t)
+    } else {
+        Option.None
+    }
+}
+
+fn chapter_from_row(move r: ChapterRow) -> ChapterView {
+    ChapterView {
+        id: r.id,
+        work_id: r.work_id,
+        chapter_number: r.chapter_number,
+        chapter_label: r.chapter_label,
+        title: r.title,
+        volume_number: if r.has_volume > 0i64 { Option.Some(r.volume_number) } else { Option.None },
+        asset_id: chapter_opt_text(r.asset_id),
+        page_count: if r.page_count > 0i64 { r.page_count.to_u64() } else { 0u64 },
+        source_id: chapter_opt_text(r.source_id),
+        source_chapter_id: chapter_opt_text(r.source_chapter_id),
+        published_at: chapter_opt_text(r.published_at),
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+        page_index: if r.page_index > 0i64 { r.page_index.to_u64() } else { 0u64 },
+        page_total: if r.page_total > 0i64 { r.page_total.to_u64() } else { 0u64 },
+        scroll_y: r.scroll_y,
+        status: if valid_chapter_status(r.status.clone()) { r.status } else { "unread".clone() },
+    }
+}
+
+/// Ordered chapter list for a work, enriched with the user's progress (default unread).
+pub fn list_chapters(work_id: str, user_id: str) -> Vec<ChapterView> needs { sql.Db } {
+    let rows: Vec<ChapterRow> = match (try sql.query_as<ChapterRow>(
+        "SELECT c.id AS id, c.work_id AS work_id, c.chapter_number AS chapter_number, c.chapter_label AS chapter_label, c.title AS title, COALESCE(c.volume_number, 0.0) AS volume_number, CASE WHEN c.volume_number IS NULL THEN 0 ELSE 1 END AS has_volume, COALESCE(c.asset_id, '') AS asset_id, c.page_count AS page_count, COALESCE(c.source_id, '') AS source_id, COALESCE(c.source_chapter_id, '') AS source_chapter_id, COALESCE(c.published_at, '') AS published_at, c.created_at AS created_at, c.updated_at AS updated_at, COALESCE(p.page_index, 0) AS page_index, COALESCE(p.page_total, 0) AS page_total, COALESCE(p.scroll_y, 0.0) AS scroll_y, COALESCE(p.status, 'unread') AS status FROM work_chapter c LEFT JOIN user_chapter_progress p ON p.chapter_id = c.id AND p.user_id = ? WHERE c.work_id = ? ORDER BY c.chapter_number ASC, c.created_at ASC, c.id ASC",
+        [sql.text(user_id), sql.text(work_id)],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => return Vec.new<ChapterView>(),
+    }
+    let out: Vec<ChapterView> = Vec.with_capacity<ChapterView>(rows.len())
+    for i in 0..rows.len() {
+        out.push(chapter_from_row(rows[i].clone()))
+    }
+    out
+}
+
+/// Resume target: first in-progress chapter, else first unread chapter, else none.
+pub fn next_unread_chapter_id(chapters: Vec<ChapterView>) -> Option<str> {
+    for i in 0..chapters.len() {
+        if chapters[i].status == "reading" {
+            return Option.Some(chapters[i].id.clone())
+        }
+    }
+    for i in 0..chapters.len() {
+        if chapters[i].status == "unread" {
+            return Option.Some(chapters[i].id.clone())
+        }
+    }
+    Option.None
+}
+
+fn optional_text_val(v: Option<str>) -> sql.Val {
+    match v {
+        .Some(s) => {
+            let t: str = s.trim().clone()
+            if t.len() > 0u64 { sql.text(t) } else { sql.null() }
+        }
+        .None => sql.null(),
+    }
+}
+
+/// Insert a chapter with a generated UUIDv7 id and return its default-unread view.
+pub fn create_chapter(
+    work_id: str,
+    chapter_number: f64,
+    chapter_label: str,
+    title: str,
+    volume_number: Option<f64>,
+    asset_id: Option<str>,
+    page_count: u64,
+    source_id: Option<str>,
+    source_chapter_id: Option<str>,
+    published_at: Option<str>,
+    now_ms: u64,
+) -> ChapterView needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+    let chapter_id: str = std.Uuid.v7()?.text()
+    let created_ms: i64 = now_ms.to_i64()
+    let volume_val: sql.Val = match volume_number {
+        .Some(v) => sql.real(v),
+        .None => sql.null(),
+    }
+    let asset_val: sql.Val = optional_text_val(asset_id.clone())
+    let source_val: sql.Val = optional_text_val(source_id.clone())
+    let source_chapter_val: sql.Val = optional_text_val(source_chapter_id.clone())
+    let published_val: sql.Val = optional_text_val(published_at.clone())
+    let _ = sql.exec(
+        "INSERT INTO work_chapter (id, work_id, chapter_number, chapter_label, title, volume_number, asset_id, page_count, source_id, source_chapter_id, published_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.text(chapter_id.clone()),
+            sql.text(work_id.clone()),
+            sql.real(chapter_number),
+            sql.text(chapter_label.clone()),
+            sql.text(title.clone()),
+            volume_val,
+            asset_val,
+            sql.int(page_count.to_i64()),
+            source_val,
+            source_chapter_val,
+            published_val,
+            sql.int(created_ms),
+            sql.int(created_ms),
+        ],
+    )?
+    ChapterView {
+        id: chapter_id,
+        work_id: work_id.clone(),
+        chapter_number,
+        chapter_label: chapter_label.clone(),
+        title: title.clone(),
+        volume_number,
+        asset_id: asset_id.clone(),
+        page_count,
+        source_id: source_id.clone(),
+        source_chapter_id: source_chapter_id.clone(),
+        published_at: published_at.clone(),
+        created_at: created_ms,
+        updated_at: created_ms,
+        page_index: 0u64,
+        page_total: 0u64,
+        scroll_y: 0.0,
+        status: "unread".clone(),
+    }
+}
+
+/// Delete a chapter and every user's progress rows for it. False when not found.
+pub fn delete_chapter(work_id: str, chapter_id: str) -> bool needs { sql.Db } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let _ = tx.exec(spike_store.q(
+                "DELETE FROM user_chapter_progress WHERE work_id = ? AND chapter_id = ?",
+                [sql.text(work_id.clone()), sql.text(chapter_id.clone())],
+            ))?
+            let removed: i64 = tx.exec(spike_store.q(
+                "DELETE FROM work_chapter WHERE work_id = ? AND id = ?",
+                [sql.text(work_id.clone()), sql.text(chapter_id.clone())],
+            ))?
+            removed > 0i64
+        })?
+    } catch {
+        _ => false,
+    }
+}
+
+/// Upsert per-user chapter progress. False when status is invalid or the write fails.
+pub fn set_chapter_progress(
+    user_id: str,
+    work_id: str,
+    chapter_id: str,
+    page_index: u64,
+    page_total: u64,
+    scroll_y: f64,
+    status: str,
+    now_ms: u64,
+) -> bool needs { sql.Db } {
+    if !valid_chapter_status(status.clone()) {
+        return false
+    }
+    try {
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO user_chapter_progress (user_id, chapter_id, work_id, page_index, page_total, scroll_y, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(user_id),
+                sql.text(chapter_id),
+                sql.text(work_id),
+                sql.int(page_index.to_i64()),
+                sql.int(page_total.to_i64()),
+                sql.real(scroll_y),
+                sql.text(status),
+                sql.int(now_ms.to_i64()),
+            ],
+        )?
+        true
+    } catch {
+        _ => false,
+    }
+}

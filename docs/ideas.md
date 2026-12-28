@@ -4,7 +4,15 @@ Long-horizon ideas **parked** until the core book library/reader is properly tak
 
 ## Manga / light-novel source plugins (Mihon / LNReader successor)
 
-**Parked:** 2026-12-24. **Revisit only after** books (catalog, sync, EPUB/PDF reader, ingest/acquire) are solid.
+**Status updated 2026-12-28:** Active roadmap — see [design 14 — Manga, Webtoons & Light Novels](design/14-manga-and-light-novels.md). Build strictly in order:
+1. **Phase 1:** Real `media_kind` + **one `Work` with ordered chapters inside** (for **both** Manga/Webtoons **and** Light Novels).
+2. **Phase 2:** Server CBZ ingest (`ComicInfo.xml`, natural page sort, safe zip limits) + **infinite-scrolling** reader (priority) + LN illustration tap-to-zoom lightbox.
+3. **Phase 3:** Redspine-native Source Plugin API below, **declarative-first** using `dallas-ng/bsoup` (pure Blood 0.0.25 CSS selector port); PsychoScript only as a later escape hatch after verifying compatibility with Blood v0.0.25+.
+
+**Community references checked 2026-12-28 (Blood v0.0.25):**
+- `vinny/bloodread` (v0.1.0) — Android CBZ/ZIP (`ComicInfo.xml`), PDF, EPUB reader patterns.
+- `dallas-ng/bsoup` — pure-Blood, zero-capability BS4 + Soup Sieve CSS selector port for Phase 3 declarative sources.
+- `anomalyco/psychoscript` — confined resumable JS VM (previously tested on 0.0.19; re-verify on 0.0.25 before relying on it).
 
 **Goal:** let Redspine fetch manga/light-novel chapters from user-configured sources like Mihon and LNReader do, without breaking the Blood-native, self-hosted, library-of-record architecture.
 

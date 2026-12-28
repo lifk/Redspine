@@ -49,6 +49,10 @@ pub enum Await {
     AddCopy
     SaveCopy
     WorkReading
+    WorkChapters
+    CreateChapter
+    DeleteChapter
+    ChapterProgress
     ReadStatus
     DeleteWork
     Overview
@@ -98,6 +102,7 @@ pub struct Work {
     pub formats: Vec<str> = []
     pub is_physical: bool = false
     pub read_status: str = ""
+    pub media_kind: str = "book"
 }
 
 pub struct PersonalCollection {
@@ -307,7 +312,22 @@ pub struct WorkInfo {
     pub cover_url: str = ""
     pub cover_thumb_url: str = ""
     pub cover_large_url: str = ""
+    pub media_kind: str = "book"
     pub editions: Vec<DetailEdition> = []
+}
+
+pub struct ChapterItem {
+    pub id: str = ""
+    pub work_id: str = ""
+    pub chapter_number: f64 = 0.0
+    pub chapter_label: str = ""
+    pub title: str = ""
+    pub page_count: u64 = 0u64
+    pub page_index: u64 = 0u64
+    pub page_total: u64 = 0u64
+    pub scroll_y: f64 = 0.0
+    pub status: str = "unread"
+    pub asset_id: str = ""
 }
 
 pub struct ReadingRange {
@@ -711,6 +731,19 @@ pub struct Model {
     pub work_detail_loading: bool = false
     pub work_detail_loaded: bool = false
     pub work_detail_error: str = ""
+    pub work_chapters: Vec<ChapterItem> = []
+    pub work_chapters_loading: bool = false
+    pub work_chapters_loaded: bool = false
+    pub work_chapters_error: str = ""
+    pub work_next_chapter_id: str = ""
+    pub work_media_kind_draft: str = ""
+    pub new_chapter_number: str = ""
+    pub new_chapter_label: str = ""
+    pub new_chapter_title: str = ""
+    pub chapter_busy: bool = false
+    pub chapter_error: str = ""
+    pub chapter_pending_id: str = ""
+    pub chapter_pending_status: str = ""
     pub work_edit_title: str = ""
     pub work_edit_subtitle: str = ""
     pub work_edit_authors: str = ""
@@ -1032,6 +1065,10 @@ pub fn work_patch_body(title: str, authors_raw: str, subtitle: str) -> str {
 }
 
 pub fn work_patch_body_full(title: str, authors_raw: str, subtitle: str, description: str) -> str {
+    work_patch_body_full_kind(title, authors_raw, subtitle, description, "")
+}
+
+pub fn work_patch_body_full_kind(title: str, authors_raw: str, subtitle: str, description: str, media_kind: str) -> str {
     let o = std.json.object()
     o.push("title", json_str(title.trim()))
     let authors = split_authors(authors_raw)
@@ -1045,6 +1082,27 @@ pub fn work_patch_body_full(title: str, authors_raw: str, subtitle: str, descrip
     if desc.len() > 0 {
         o.push("description", json_str(desc))
     }
+    let mk = media_kind.trim()
+    if mk == "book" || mk == "light_novel" || mk == "manga" || mk == "webtoon" {
+        o.push("media_kind", json_str(mk))
+    }
+    o.finish().encode()
+}
+
+pub fn chapter_create_body(chapter_number: f64, chapter_label: str, title: str) -> str {
+    let o = std.json.object()
+    o.push("chapter_number", std.json.Value.from_f64(chapter_number))
+    o.push("chapter_label", json_str(chapter_label.trim()))
+    o.push("title", json_str(title.trim()))
+    o.finish().encode()
+}
+
+pub fn chapter_progress_body(page_index: u64, page_total: u64, scroll_y: f64, status: str) -> str {
+    let o = std.json.object()
+    o.push("page_index", std.json.Value.from_u64(page_index))
+    o.push("page_total", std.json.Value.from_u64(page_total))
+    o.push("scroll_y", std.json.Value.from_f64(scroll_y))
+    o.push("status", json_str(status.trim()))
     o.finish().encode()
 }
 
@@ -1089,6 +1147,10 @@ pub fn works_path(q: str) -> str {
 }
 
 pub fn works_path_filtered(q: str, library_id: str, collection_id: str, author: str, series: str, genre: str, min_rating: str, sort: str, has_file: bool, physical_only: bool) -> str {
+    works_path_filtered_kind(q, library_id, collection_id, author, series, genre, min_rating, sort, has_file, physical_only, "")
+}
+
+pub fn works_path_filtered_kind(q: str, library_id: str, collection_id: str, author: str, series: str, genre: str, min_rating: str, sort: str, has_file: bool, physical_only: bool, media_kind: str) -> str {
     let s = "/api/v1/works?q="
     s.push(encode_query(q))
     s.push("&limit=200")
@@ -1125,6 +1187,10 @@ pub fn works_path_filtered(q: str, library_id: str, collection_id: str, author: 
     }
     if physical_only {
         s.push("&physical=1")
+    }
+    if media_kind.len() > 0u64 {
+        s.push("&media_kind=")
+        s.push(encode_query(media_kind))
     }
     s
 }
@@ -1201,6 +1267,27 @@ pub fn work_reading_path(id: str) -> str {
     let s = "/api/v1/works/"
     s.push(encode_query(id))
     s.push("/reading")
+    s
+}
+
+pub fn work_chapters_path(id: str) -> str {
+    let s = "/api/v1/works/"
+    s.push(encode_query(id))
+    s.push("/chapters")
+    s
+}
+
+pub fn work_chapter_path(work_id: str, chapter_id: str) -> str {
+    let s = "/api/v1/works/"
+    s.push(encode_query(work_id))
+    s.push("/chapters/")
+    s.push(encode_query(chapter_id))
+    s
+}
+
+pub fn work_chapter_progress_path(work_id: str, chapter_id: str) -> str {
+    let s = work_chapter_path(work_id, chapter_id)
+    s.push("/progress")
     s
 }
 
@@ -1696,6 +1783,12 @@ pub fn parse_sync_compact(body: str) -> Option<SyncCompactResult> {
     })
 }
 
+pub fn normalize_media_kind(kind: str) -> str {
+    let k = kind.trim()
+    if k == "book" || k == "light_novel" || k == "manga" || k == "webtoon" { return k.clone() }
+    "book".clone()
+}
+
 pub fn parse_work(v: std.json.Value) -> Option<Work> {
     let title = field_str(v, "title")
     let id = field_str(v, "id")
@@ -1737,6 +1830,7 @@ pub fn parse_work(v: std.json.Value) -> Option<Work> {
         formats: field_list(v, "formats"),
         is_physical: field_bool(v, "is_physical"),
         read_status: field_str(v, "read_status"),
+        media_kind: normalize_media_kind(field_str(v, "media_kind")),
     })
 }
 
@@ -2381,8 +2475,68 @@ pub fn parse_work_info(body: str) -> Option<WorkInfo> {
         cover_url: field_str(v, "cover_url"),
         cover_thumb_url: field_str(v, "cover_thumb_url"),
         cover_large_url: field_str(v, "cover_large_url"),
+        media_kind: normalize_media_kind(field_str(v, "media_kind")),
         editions: move editions,
     })
+}
+
+fn parse_chapter_item(v: std.json.Value) -> Option<ChapterItem> {
+    if !(v is .Object) { return .None }
+    let id = field_str(v, "id")
+    if id.len() == 0 { return .None }
+    let raw_status = field_str(v, "status")
+    let status = if raw_status == "reading" || raw_status == "finished" || raw_status == "unread" {
+        raw_status.clone()
+    } else {
+        "unread".clone()
+    }
+    .Some(ChapterItem {
+        id: id,
+        work_id: field_str(v, "work_id"),
+        chapter_number: field_f64(v, "chapter_number"),
+        chapter_label: field_str(v, "chapter_label"),
+        title: field_str(v, "title"),
+        page_count: field_u64(v, "page_count"),
+        page_index: field_u64(v, "page_index"),
+        page_total: field_u64(v, "page_total"),
+        scroll_y: field_f64(v, "scroll_y"),
+        status: status,
+        asset_id: field_str(v, "asset_id"),
+    })
+}
+
+pub fn parse_chapter(body: str) -> Option<ChapterItem> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return .None }
+    parse_chapter_item(v)
+}
+
+pub fn parse_chapters(body: str) -> (str, Vec<ChapterItem>) {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return ("".clone(), []) }
+    let next_id = field_str(v, "next_unread_chapter_id")
+    let out: Vec<ChapterItem> = []
+    if v is .Object {
+        if v.get_view("chapters") is .Some(list) {
+            if list is .List {
+                let n = list.len()
+                for i in 0..n {
+                    let raw = list.at(i) ?? std.json.Value.Null
+                    if parse_chapter_item(raw) is .Some(ch) { out.push(ch) }
+                }
+            }
+        }
+    }
+    (next_id, out)
+}
+
+pub fn next_unread_chapter_id_for(chapters: Vec<ChapterItem>) -> str {
+    let n = chapters.len()
+    for i in 0..n {
+        if chapters[i].status == "reading" { return chapters[i].id.clone() }
+    }
+    for i in 0..n {
+        if chapters[i].status == "unread" { return chapters[i].id.clone() }
+    }
+    "".clone()
 }
 
 pub fn parse_range_value(v: std.json.Value) -> Option<ReadingRange> {
@@ -3346,7 +3500,7 @@ pub fn Model.run_jobs(mut m: Model) {
 }
 
 fn catalog_works_path(m: Model) -> str {
-    works_path_filtered(
+    works_path_filtered_kind(
         m.search_query,
         m.filter_library_id.clone(),
         m.filter_collection_id.clone(),
@@ -3357,6 +3511,7 @@ fn catalog_works_path(m: Model) -> str {
         m.catalog_sort.clone(),
         m.filter_has_file,
         m.filter_physical_only,
+        m.media_kind_filter.clone(),
     )
 }
 
@@ -3526,6 +3681,7 @@ pub fn Model.set_media_kind_filter(mut m: Model, kind: str) {
         m.enter_catalog()
     } else {
         m.view_rev = m.view_rev + 1u64
+        m.refresh_works()
     }
 }
 
@@ -3840,6 +3996,7 @@ pub fn Model.enter_dashboard(mut m: Model) {
     m.work_detail_loading = false
     m.work_detail_loaded = false
     m.work_detail_error = ""
+    m.reset_chapter_state()
     m.work_reading = .None
     m.work_reading_loading = false
     m.work_reading_loaded = false
@@ -3918,6 +4075,7 @@ pub fn Model.enter_catalog(mut m: Model) {
     m.work_detail_loading = false
     m.work_detail_loaded = false
     m.work_detail_error = ""
+    m.reset_chapter_state()
     m.work_reading = .None
     m.work_reading_loading = false
     m.work_reading_loaded = false
@@ -4307,6 +4465,7 @@ pub fn Model.toggle_work_edit(mut m: Model) {
     m.work_edit_open = !m.work_edit_open
     m.work_actions_open = false
     if m.work_edit_open {
+        m.work_media_kind_draft = m.current_media_kind()
         m.work_tab = 3u8
         m.view_rev = m.view_rev + 1u64
     } else {
@@ -4389,6 +4548,7 @@ pub fn Model.open_work(mut m: Model, id: str) {
     m.work_detail_loading = true
     m.work_detail_loaded = false
     m.work_detail_error = ""
+    m.reset_chapter_state()
     m.work_reading = .None
     m.work_reading_loading = false
     m.work_reading_loaded = false
@@ -4597,7 +4757,10 @@ pub fn Model.save_work_edit(mut m: Model) {
     m.work_edit_busy = true
     m.work_edit_error = ""
     m.work_edit_notice = ""
-    let body = work_patch_body_full(m.work_edit_title, m.work_edit_authors, m.work_edit_subtitle, m.work_edit_description)
+    let current_kind = m.current_media_kind()
+    let draft_kind = normalize_media_kind(m.work_media_kind_draft)
+    let kind_change = if draft_kind != current_kind { draft_kind.clone() } else { "".clone() }
+    let body = work_patch_body_full_kind(m.work_edit_title, m.work_edit_authors, m.work_edit_subtitle, m.work_edit_description, kind_change)
     let path = work_detail_path(m.work_detail_id)
     let req_id = m.outbox.enqueue("PATCH", path, body, m.csrf, .SaveWork)
     if req_id == 0u64 {
@@ -4615,6 +4778,138 @@ pub fn Model.request_work_reading(mut m: Model) {
     if req_id == 0u64 {
         m.work_reading_loading = false
         m.work_reading_error = "A request is already in progress"
+    }
+}
+
+
+pub fn Model.reset_chapter_state(mut m: Model) {
+    m.work_chapters.clear()
+    m.work_chapters_loading = false
+    m.work_chapters_loaded = false
+    m.work_chapters_error = ""
+    m.work_next_chapter_id = ""
+    m.work_media_kind_draft = ""
+    m.new_chapter_number = ""
+    m.new_chapter_label = ""
+    m.new_chapter_title = ""
+    m.chapter_busy = false
+    m.chapter_error = ""
+    m.chapter_pending_id = ""
+    m.chapter_pending_status = ""
+}
+
+pub fn Model.request_work_chapters(mut m: Model) {
+    if m.screen != .WorkDetail || m.work_detail_id.len() == 0 { return }
+    if m.work_chapters_loading { return }
+    m.work_chapters_loading = true
+    m.work_chapters_error = ""
+    let path = work_chapters_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .WorkChapters)
+    if req_id == 0u64 {
+        m.work_chapters_loading = false
+    }
+}
+
+pub fn Model.refresh_work_chapters(mut m: Model) {
+    if m.work_detail_id.len() == 0 { return }
+    m.work_chapters_loaded = false
+    if !m.work_chapters_loading { m.request_work_chapters() }
+}
+
+priv fn Model.maybe_request_chapters(mut m: Model) {
+    if m.screen != .WorkDetail || !m.work_detail_loaded || m.work_detail.is_none() { return }
+    if !m.work_chapters_loaded && !m.work_chapters_loading { m.request_work_chapters() }
+}
+
+pub fn Model.set_work_media_kind_draft(mut m: Model, kind: str) {
+    m.work_media_kind_draft = normalize_media_kind(kind)
+    m.work_edit_error = ""
+}
+
+pub fn Model.current_media_kind(m: Model) -> str {
+    match m.work_detail.clone() {
+        .Some(w) => normalize_media_kind(w.media_kind),
+        .None => "book".clone(),
+    }
+}
+
+pub fn Model.create_chapter(mut m: Model) {
+    if m.chapter_busy || m.work_detail_id.len() == 0 { return }
+    let raw_num = m.new_chapter_number.trim().clone()
+    let number = 0.0f64
+    if raw_num.len() == 0 {
+        let maxn = 0.0f64
+        let n = m.work_chapters.len()
+        for i in 0..n {
+            if m.work_chapters[i].chapter_number > maxn { maxn = m.work_chapters[i].chapter_number }
+        }
+        number = maxn + 1.0f64
+    } else {
+        let parsed: f64 = try { std.num.parse_f64(raw_num)? } catch { _ => {
+            m.chapter_error = "Chapter number must be a number"
+            return
+        } }
+        number = parsed
+    }
+    if number < 0.0f64 {
+        m.chapter_error = "Chapter number must be non-negative"
+        return
+    }
+    m.chapter_busy = true
+    m.chapter_error = ""
+    let body = chapter_create_body(number, m.new_chapter_label, m.new_chapter_title)
+    let path = work_chapters_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .CreateChapter)
+    if req_id == 0u64 {
+        m.chapter_busy = false
+        m.chapter_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.delete_chapter(mut m: Model, chapter_id: str) {
+    if m.chapter_busy || m.work_detail_id.len() == 0 || chapter_id.len() == 0 { return }
+    m.chapter_busy = true
+    m.chapter_error = ""
+    m.chapter_pending_id = chapter_id.clone()
+    let path = work_chapter_path(m.work_detail_id, chapter_id)
+    let req_id = m.outbox.enqueue("DELETE", path, "", m.csrf, .DeleteChapter)
+    if req_id == 0u64 {
+        m.chapter_busy = false
+        m.chapter_pending_id = ""
+        m.chapter_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.toggle_chapter_status(mut m: Model, chapter_id: str, next_status: str) {
+    if m.chapter_busy || m.work_detail_id.len() == 0 || chapter_id.len() == 0 { return }
+    let st = next_status.trim().clone()
+    if !(st == "unread" || st == "reading" || st == "finished") {
+        m.chapter_error = "Chapter status must be unread, reading or finished"
+        return
+    }
+    let page_index = 0u64
+    let page_total = 0u64
+    let scroll_y = 0.0f64
+    let n = m.work_chapters.len()
+    for i in 0..n {
+        if m.work_chapters[i].id == chapter_id {
+            page_index = m.work_chapters[i].page_index
+            page_total = m.work_chapters[i].page_total
+            scroll_y = m.work_chapters[i].scroll_y
+        }
+    }
+    m.chapter_busy = true
+    m.chapter_error = ""
+    m.chapter_pending_id = chapter_id.clone()
+    m.chapter_pending_status = st.clone()
+    let body = chapter_progress_body(page_index, page_total, scroll_y, st)
+    let path = work_chapter_progress_path(m.work_detail_id, chapter_id)
+    let req_id = m.outbox.enqueue("PUT", path, body, m.csrf, .ChapterProgress)
+    if req_id == 0u64 {
+        m.chapter_busy = false
+        m.chapter_pending_id = ""
+        m.chapter_pending_status = ""
+        m.chapter_error = "A request is already in progress"
     }
 }
 
@@ -4890,6 +5185,7 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.work_detail_loading = false
     m.work_detail_loaded = false
     m.work_detail_error = ""
+    m.reset_chapter_state()
     m.work_reading = .None
     m.work_reading_loading = false
     m.work_reading_loaded = false
@@ -5111,6 +5407,10 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .AddCopy => m.on_copy_action(status, body, true)
         .SaveCopy => m.on_copy_action(status, body, false)
         .WorkReading => m.on_work_reading(status, body)
+        .WorkChapters => m.on_work_chapters(status, body)
+        .CreateChapter => m.on_create_chapter(status, body)
+        .DeleteChapter => m.on_delete_chapter(status, body)
+        .ChapterProgress => m.on_chapter_progress(status, body)
         .ReadStatus => m.on_work_read_status(status, body)
         .DeleteWork => m.on_delete_work(status, body)
         .Overview => m.on_overview(status, body)
@@ -5625,11 +5925,13 @@ priv fn Model.on_work_detail(mut m: Model, status: u32, body: str) {
                 m.work_edit_subtitle = d.subtitle.clone()
                 m.work_edit_authors = join_authors(d.authors.clone())
                 m.work_edit_description = d.description.clone()
+                m.work_media_kind_draft = d.media_kind.clone()
                 m.work_detail = .Some(move d)
                 m.work_detail_loaded = true
                 m.work_detail_error = ""
                 m.request_work_reading()
                 m.request_work_metadata()
+                m.refresh_work_chapters()
             }
             .None => {
                 m.work_detail_loaded = true
@@ -5686,6 +5988,7 @@ priv fn Model.on_save_work(mut m: Model, status: u32, body: str) {
                 m.work_edit_subtitle = d.subtitle.clone()
                 m.work_edit_authors = join_authors(d.authors.clone())
                 m.work_edit_description = d.description.clone()
+                m.work_media_kind_draft = d.media_kind.clone()
                 m.work_detail = .Some(move d)
                 m.work_detail_loaded = true
                 m.work_detail_error = ""
@@ -5693,6 +5996,7 @@ priv fn Model.on_save_work(mut m: Model, status: u32, body: str) {
                 m.work_edit_notice = "Work metadata saved"
                 m.notify_done("Work metadata saved")
                 m.request_work_metadata()
+                m.maybe_request_chapters()
             }
             .None => {
                 m.work_edit_error = "Unexpected work response from server"
@@ -5721,6 +6025,7 @@ priv fn Model.on_work_reading(mut m: Model, status: u32, body: str) {
                 m.work_reading_error = "Unexpected reading response from server"
             }
         }
+        m.maybe_request_chapters()
         return
     }
     if status == 401u32 {
@@ -5729,6 +6034,135 @@ priv fn Model.on_work_reading(mut m: Model, status: u32, body: str) {
     }
     m.work_reading = .None
     m.work_reading_error = problem_message(status, body, "Could not load reading progress")
+    m.maybe_request_chapters()
+}
+
+priv fn Model.on_work_chapters(mut m: Model, status: u32, body: str) {
+    m.work_chapters_loading = false
+    if status == 200u32 {
+        let (next_id, chapters) = parse_chapters(body)
+        m.work_next_chapter_id = next_id
+        m.work_chapters = move chapters
+        m.work_chapters_loaded = true
+        m.work_chapters_error = ""
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.work_chapters_loaded = true
+    m.work_chapters_error = problem_message(status, body, "Could not load chapters")
+}
+
+priv fn Model.on_create_chapter(mut m: Model, status: u32, body: str) {
+    m.chapter_busy = false
+    if status == 201u32 || status == 200u32 {
+        match parse_chapter(body) {
+            .Some(ch) => {
+                m.work_chapters.push(ch)
+                m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
+                m.chapter_error = ""
+                m.new_chapter_number = ""
+                m.new_chapter_label = ""
+                m.new_chapter_title = ""
+                m.notify_done("Chapter added")
+                m.work_chapters_loaded = false
+                if !m.work_chapters_loading { m.request_work_chapters() }
+            }
+            .None => {
+                m.chapter_error = "Unexpected chapter response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.chapter_error = problem_message(status, body, "Could not add chapter")
+}
+
+priv fn Model.on_delete_chapter(mut m: Model, status: u32, body: str) {
+    m.chapter_busy = false
+    if status == 204u32 || status == 200u32 {
+        let pid = m.chapter_pending_id.clone()
+        let next: Vec<ChapterItem> = []
+        let n = m.work_chapters.len()
+        for i in 0..n {
+            if m.work_chapters[i].id != pid {
+                next.push(m.work_chapters[i].clone())
+            }
+        }
+        m.work_chapters = move next
+        m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
+        m.chapter_pending_id = ""
+        m.chapter_pending_status = ""
+        m.chapter_error = ""
+        m.notify_done("Chapter deleted")
+        m.work_chapters_loaded = false
+        if !m.work_chapters_loading { m.request_work_chapters() }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.chapter_pending_id = ""
+    m.chapter_pending_status = ""
+    m.chapter_error = problem_message(status, body, "Could not delete chapter")
+}
+
+priv fn Model.on_chapter_progress(mut m: Model, status: u32, body: str) {
+    m.chapter_busy = false
+    if status == 200u32 || status == 201u32 {
+        let pid = m.chapter_pending_id.clone()
+        let next_status = m.chapter_pending_status.clone()
+        let parsed = try { std.json.Value.parse(body)? } catch { _ => std.json.Value.Null }
+        let mut_st = next_status
+        if parsed is .Object {
+            let rs = field_str(parsed, "status")
+            if rs.len() > 0u64 { mut_st = rs }
+        }
+        let next: Vec<ChapterItem> = []
+        let n = m.work_chapters.len()
+        for i in 0..n {
+            let ch = m.work_chapters[i].clone()
+            if ch.id == pid {
+                let updated = ChapterItem {
+                    id: ch.id.clone(),
+                    work_id: ch.work_id.clone(),
+                    chapter_number: ch.chapter_number,
+                    chapter_label: ch.chapter_label.clone(),
+                    title: ch.title.clone(),
+                    page_count: ch.page_count,
+                    page_index: if parsed is .Object { field_u64(parsed, "page_index") } else { ch.page_index },
+                    page_total: if parsed is .Object { field_u64(parsed, "page_total") } else { ch.page_total },
+                    scroll_y: if parsed is .Object { field_f64(parsed, "scroll_y") } else { ch.scroll_y },
+                    status: mut_st.clone(),
+                    asset_id: ch.asset_id.clone(),
+                }
+                next.push(updated)
+            } else {
+                next.push(ch)
+            }
+        }
+        m.work_chapters = move next
+        m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
+        m.chapter_pending_id = ""
+        m.chapter_pending_status = ""
+        m.chapter_error = ""
+        m.work_chapters_loaded = false
+        if !m.work_chapters_loading { m.request_work_chapters() }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.chapter_pending_id = ""
+    m.chapter_pending_status = ""
+    m.chapter_error = problem_message(status, body, "Could not update chapter progress")
 }
 
 priv fn Model.on_work_read_status(mut m: Model, status: u32, body: str) {
@@ -6229,6 +6663,7 @@ priv fn Model.on_work_metadata(mut m: Model, status: u32, body: str) {
                 m.work_metadata_error = "Unexpected metadata review response from server"
             }
         }
+        m.maybe_request_chapters()
         return
     }
     if status == 401u32 {
@@ -6237,6 +6672,7 @@ priv fn Model.on_work_metadata(mut m: Model, status: u32, body: str) {
     }
     m.work_metadata = .None
     m.work_metadata_error = problem_message(status, body, "Could not load metadata sources")
+    m.maybe_request_chapters()
 }
 
 priv fn Model.on_metadata_enrich(mut m: Model, status: u32, body: str) {

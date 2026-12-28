@@ -59,6 +59,7 @@ struct WorkDetail {
     cover_large_url: str,
     rating: f64,
     rating_count: u64,
+    media_kind: str = "book",
     editions: Vec<EditionDetail>,
 }
 
@@ -74,6 +75,7 @@ struct DetailWorkRow {
     cover_image_id: str,
     rating: f64,
     rating_count: i64,
+    media_kind: str,
 }
 
 @derive(sql.Row)
@@ -131,7 +133,7 @@ struct DetailAssetRow {
 
 pub fn get_work_detail(work_id: str) -> Option<WorkDetail> needs { sql.Db } fails { sql.Error } {
     let row: Option<DetailWorkRow> = sql.query_opt<DetailWorkRow>(
-        "SELECT w.id AS id, w.title AS title, COALESCE(w.subtitle, '') AS subtitle, COALESCE(w.description, '') AS description, COALESCE(w.first_published, '') AS first_published, w.revision AS revision, COALESCE(s.authors, '') AS authors, COALESCE(w.cover_image_id, '') AS cover_image_id, CAST(COALESCE((SELECT sc.rating FROM work_metadata_score sc WHERE sc.work_id = w.id ORDER BY sc.rating_count DESC, sc.rating DESC, sc.source ASC LIMIT 1), 0.0) AS REAL) AS rating, COALESCE((SELECT sc.rating_count FROM work_metadata_score sc WHERE sc.work_id = w.id ORDER BY sc.rating_count DESC, sc.rating DESC, sc.source ASC LIMIT 1), 0) AS rating_count FROM works w LEFT JOIN work_search s ON s.work_id = w.id WHERE w.id = ? AND w.deleted_at IS NULL LIMIT 1",
+        "SELECT w.id AS id, w.title AS title, COALESCE(w.subtitle, '') AS subtitle, COALESCE(w.description, '') AS description, COALESCE(w.first_published, '') AS first_published, w.revision AS revision, COALESCE(s.authors, '') AS authors, COALESCE(w.cover_image_id, '') AS cover_image_id, CAST(COALESCE((SELECT sc.rating FROM work_metadata_score sc WHERE sc.work_id = w.id ORDER BY sc.rating_count DESC, sc.rating DESC, sc.source ASC LIMIT 1), 0.0) AS REAL) AS rating, COALESCE((SELECT sc.rating_count FROM work_metadata_score sc WHERE sc.work_id = w.id ORDER BY sc.rating_count DESC, sc.rating DESC, sc.source ASC LIMIT 1), 0) AS rating_count, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = w.id LIMIT 1), 'book') AS media_kind FROM works w LEFT JOIN work_search s ON s.work_id = w.id WHERE w.id = ? AND w.deleted_at IS NULL LIMIT 1",
         [sql.text(work_id)],
     )?
     let w: DetailWorkRow = match row { .Some(v) => v, .None => return Option.None }
@@ -237,6 +239,7 @@ pub fn get_work_detail(work_id: str) -> Option<WorkDetail> needs { sql.Db } fail
         cover_large_url: cover_large_url_for_id(w.cover_image_id.clone()),
         rating: w.rating,
         rating_count: if w.rating_count > 0i64 { w.rating_count.to_u64() } else { 0u64 },
+        media_kind: w.media_kind.clone(),
         editions: editions,
     })
 }
@@ -298,6 +301,7 @@ struct WorkPatchRequest {
     subtitle: Option<str>,
     description: Option<str>,
     authors: Option<Vec<str>>,
+    media_kind: Option<str>,
 }
 
 /// PATCH /api/v1/works/{id} — edit title/subtitle/description/authors, bump revision, rewrite FTS + contributions.
@@ -325,8 +329,19 @@ pub fn handle_work_patch(req: http.Request) -> http.Response needs { sql.Db, std
     } catch {
         _ => return decode_failure(text, "invalid or unknown work field"),
     }
-    if input.title is .None && input.subtitle is .None && input.description is .None && input.authors is .None {
-        return error_422("provide at least one of title, subtitle, description, authors")
+    if input.title is .None && input.subtitle is .None && input.description is .None && input.authors is .None && input.media_kind is .None {
+        return error_422("provide at least one of title, subtitle, description, authors, media_kind")
+    }
+    let patch_media_kind: Option<str> = Option.None
+    match input.media_kind.clone() {
+        .Some(raw) => {
+            let kind: str = raw.trim().clone()
+            if !valid_media_kind(kind.clone()) {
+                return error_400("invalid_media_kind", "media_kind must be book, light_novel, manga or webtoon")
+            }
+            patch_media_kind = Option.Some(kind)
+        }
+        .None => (),
     }
     let new_title: str = current.title.trim().clone()
     if input.title is .Some(t) {
@@ -407,6 +422,13 @@ pub fn handle_work_patch(req: http.Request) -> http.Response needs { sql.Db, std
         _ => false,
     }
     if !ok { return error_500() }
+    match patch_media_kind.clone() {
+        .Some(kind) => {
+            let stored: bool = set_media_kind(work_id.clone(), kind, if now > 0i64 { now.to_u64() } else { 0u64 })
+            if !stored { return error_500() }
+        }
+        .None => (),
+    }
     let patch_title: Option<str> = match input.title { .Some(t) => Option.Some(t.trim().clone()), .None => Option.None }
     let patch_subtitle: Option<str> = match input.subtitle { .Some(t) => Option.Some(t.trim().clone()), .None => Option.None }
     let patch_description: Option<str> = match input.description { .Some(t) => Option.Some(t.trim().clone()), .None => Option.None }
@@ -500,7 +522,7 @@ pub fn handle_work_copy_add(req: http.Request) -> http.Response needs { sql.Db, 
     }
     let work_opt: Option<DetailWorkRow> = try {
         sql.query_opt<DetailWorkRow>(
-            "SELECT w.id AS id, w.title AS title, COALESCE(w.subtitle, '') AS subtitle, COALESCE(w.description, '') AS description, COALESCE(w.first_published, '') AS first_published, w.revision AS revision, COALESCE(s.authors, '') AS authors, COALESCE(w.cover_image_id, '') AS cover_image_id, 0.0 AS rating, 0 AS rating_count FROM works w LEFT JOIN work_search s ON s.work_id = w.id WHERE w.id = ? AND w.deleted_at IS NULL LIMIT 1",
+            "SELECT w.id AS id, w.title AS title, COALESCE(w.subtitle, '') AS subtitle, COALESCE(w.description, '') AS description, COALESCE(w.first_published, '') AS first_published, w.revision AS revision, COALESCE(s.authors, '') AS authors, COALESCE(w.cover_image_id, '') AS cover_image_id, 0.0 AS rating, 0 AS rating_count, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = w.id LIMIT 1), 'book') AS media_kind FROM works w LEFT JOIN work_search s ON s.work_id = w.id WHERE w.id = ? AND w.deleted_at IS NULL LIMIT 1",
             [sql.text(work_id.clone())],
         )?
     } catch { _ => return error_500() }
