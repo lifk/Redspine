@@ -1178,6 +1178,172 @@ done:
     return packed;
 }
 
+/* Decodes a vertical crop region of an image using Android BitmapRegionDecoder.
+ * Returns ((width << 32) | height) for the decoded (and optionally downscaled)
+ * region, or 0 on any error (safe no-crash fallback). */
+uint64_t redspine_android_decode_image_region(
+    const uint8_t *data, size_t data_len, uint8_t *out, uint64_t out_len,
+    uint32_t max_dim, uint32_t crop_y, uint32_t crop_h) {
+    if (data == NULL || data_len == 0u || data_len > (size_t)INT_MAX || out == NULL ||
+        out_len == 0u || max_dim == 0u || max_dim > 2048u || crop_h == 0u) {
+        return 0u;
+    }
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 64) != 0) {
+        rp_detach_env(attached);
+        return 0u;
+    }
+    uint64_t packed = 0u;
+    jclass region_cls = rp_class(env, "android/graphics/BitmapRegionDecoder");
+    jclass bitmap_cls = rp_class(env, "android/graphics/Bitmap");
+    jclass rect_cls = rp_class(env, "android/graphics/Rect");
+    jclass opts_cls = rp_class(env, "android/graphics/BitmapFactory$Options");
+    jobject dec = NULL;
+    jobject bmp = NULL;
+    jobject cur = NULL;
+    jmethodID dec_recycle = NULL;
+    if (region_cls == NULL || bitmap_cls == NULL || rect_cls == NULL || opts_cls == NULL) goto done;
+    jmethodID new_inst = rp_smid(env, region_cls, "newInstance", "([BIIZ)Landroid/graphics/BitmapRegionDecoder;");
+    jmethodID dec_w = rp_mid(env, region_cls, "getWidth", "()I");
+    jmethodID dec_h = rp_mid(env, region_cls, "getHeight", "()I");
+    jmethodID dec_region = rp_mid(env, region_cls, "decodeRegion", "(Landroid/graphics/Rect;Landroid/graphics/BitmapFactory$Options;)Landroid/graphics/Bitmap;");
+    dec_recycle = rp_mid(env, region_cls, "recycle", "()V");
+    jmethodID rect_ctor = rp_mid(env, rect_cls, "<init>", "(IIII)V");
+    jmethodID opts_ctor = rp_mid(env, opts_cls, "<init>", "()V");
+    jfieldID f_sample = (*env)->GetFieldID(env, opts_cls, "inSampleSize", "I");
+    if ((*env)->ExceptionCheck(env)) rp_exc_text(env, NULL, 0u, NULL);
+    jfieldID f_pref = (*env)->GetFieldID(env, opts_cls, "inPreferredConfig", "Landroid/graphics/Bitmap$Config;");
+    if ((*env)->ExceptionCheck(env)) rp_exc_text(env, NULL, 0u, NULL);
+    jmethodID bmp_w = rp_mid(env, bitmap_cls, "getWidth", "()I");
+    jmethodID bmp_h = rp_mid(env, bitmap_cls, "getHeight", "()I");
+    if (new_inst == NULL || dec_w == NULL || dec_h == NULL || dec_region == NULL || dec_recycle == NULL ||
+        rect_ctor == NULL || opts_ctor == NULL || f_sample == NULL || bmp_w == NULL || bmp_h == NULL) goto done;
+    jbyteArray arr = rp_new_jbytes(env, data, data_len);
+    if (arr == NULL) goto done;
+    dec = (*env)->CallStaticObjectMethod(env, region_cls, new_inst, arr, (jint)0, (jint)data_len, (jboolean)JNI_FALSE);
+    if (rp_exc_text(env, NULL, 0u, "Region decoder open failed") || dec == NULL) goto done;
+    jint sw = (*env)->CallIntMethod(env, dec, dec_w);
+    jint sh = (*env)->CallIntMethod(env, dec, dec_h);
+    if (rp_exc_text(env, NULL, 0u, NULL) || sw <= 0 || sh <= 0) goto done;
+    uint64_t cy = (uint64_t)crop_y;
+    if (cy >= (uint64_t)sh) goto done;
+    uint64_t bottom64 = cy + (uint64_t)crop_h;
+    if (bottom64 > (uint64_t)sh) bottom64 = (uint64_t)sh;
+    uint64_t region_h = bottom64 - cy;
+    if (region_h == 0u) goto done;
+    uint32_t region_w = (uint32_t)sw;
+    jobject rect = (*env)->NewObject(env, rect_cls, rect_ctor, (jint)0, (jint)cy, (jint)sw, (jint)bottom64);
+    if (rp_exc_text(env, NULL, 0u, "Rect create failed") || rect == NULL) goto done;
+    jobject opts = (*env)->NewObject(env, opts_cls, opts_ctor);
+    if (rp_exc_text(env, NULL, 0u, "Options create failed") || opts == NULL) goto done;
+    uint32_t sample = 1u;
+    if ((uint64_t)region_w > (uint64_t)max_dim ||
+        (uint64_t)region_w * region_h * 4u > out_len) {
+        while (sample < 16u) {
+            uint64_t rw = (uint64_t)region_w / (uint64_t)sample;
+            uint64_t rh = region_h / (uint64_t)sample;
+            if (rw > 0u && rh > 0u && rw <= (uint64_t)max_dim && rw * rh * 4u <= out_len) break;
+            sample *= 2u;
+        }
+    }
+    (*env)->SetIntField(env, opts, f_sample, (jint)sample);
+    if (rp_exc_text(env, NULL, 0u, NULL)) goto done;
+    if (f_pref != NULL) {
+        jclass cfg_cls = rp_class(env, "android/graphics/Bitmap$Config");
+        if (cfg_cls != NULL) {
+            jfieldID f_argb = (*env)->GetStaticFieldID(env, cfg_cls, "ARGB_8888", "Landroid/graphics/Bitmap$Config;");
+            if ((*env)->ExceptionCheck(env)) rp_exc_text(env, NULL, 0u, NULL);
+            if (f_argb != NULL) {
+                jobject cfg = (*env)->GetStaticObjectField(env, cfg_cls, f_argb);
+                if (rp_exc_text(env, NULL, 0u, NULL)) cfg = NULL;
+                if (cfg != NULL) {
+                    (*env)->SetObjectField(env, opts, f_pref, cfg);
+                    (void)rp_exc_text(env, NULL, 0u, NULL);
+                }
+            }
+        }
+    }
+    bmp = (*env)->CallObjectMethod(env, dec, dec_region, rect, opts);
+    if (rp_exc_text(env, NULL, 0u, "Region decode failed") || bmp == NULL) goto done;
+    cur = bmp;
+    jint iw = (*env)->CallIntMethod(env, bmp, bmp_w);
+    jint ih = (*env)->CallIntMethod(env, bmp, bmp_h);
+    if (rp_exc_text(env, NULL, 0u, NULL) || iw <= 0 || ih <= 0) goto done;
+    uint32_t w = (uint32_t)iw;
+    uint32_t h = (uint32_t)ih;
+    uint32_t nw = w;
+    uint32_t nh = h;
+    if (nw > max_dim) {
+        nh = (uint32_t)(((uint64_t)nh * (uint64_t)max_dim) / (uint64_t)nw);
+        nw = max_dim;
+    }
+    if (nh > max_dim) {
+        nw = (uint32_t)(((uint64_t)nw * (uint64_t)max_dim) / (uint64_t)nh);
+        nh = max_dim;
+    }
+    if (nw == 0u) nw = 1u;
+    if (nh == 0u) nh = 1u;
+    while ((uint64_t)nw * (uint64_t)nh * 4u > out_len && (nw > 1u || nh > 1u)) {
+        if (nw >= nh && nw > 1u) {
+            nw = nw * 3u / 4u;
+            nh = (uint32_t)(((uint64_t)h * (uint64_t)nw) / (uint64_t)w);
+        } else if (nh > 1u) {
+            nh = nh * 3u / 4u;
+            nw = (uint32_t)(((uint64_t)w * (uint64_t)nh) / (uint64_t)h);
+        }
+        if (nw == 0u) nw = 1u;
+        if (nh == 0u) nh = 1u;
+    }
+    if (nw != w || nh != h) {
+        jmethodID scale = rp_smid(env, bitmap_cls, "createScaledBitmap", "(Landroid/graphics/Bitmap;IIZ)Landroid/graphics/Bitmap;");
+        if (scale == NULL) goto done;
+        jobject sb = (*env)->CallStaticObjectMethod(env, bitmap_cls, scale, bmp, (jint)nw, (jint)nh, (jboolean)1);
+        if (rp_exc_text(env, NULL, 0u, "Bitmap scale failed") || sb == NULL) goto done;
+        cur = sb;
+        w = nw;
+        h = nh;
+        jmethodID bmp_recycle = rp_mid(env, bitmap_cls, "recycle", "()V");
+        if (bmp_recycle != NULL) {
+            (*env)->CallVoidMethod(env, bmp, bmp_recycle);
+            (void)rp_exc_text(env, NULL, 0u, NULL);
+        }
+        bmp = NULL;
+    }
+    AndroidBitmapInfo info;
+    memset(&info, 0, sizeof(info));
+    if (AndroidBitmap_getInfo(env, cur, &info) != 0) goto done;
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || info.width == 0u || info.height == 0u) goto done;
+    uint64_t need = (uint64_t)info.width * (uint64_t)info.height * 4u;
+    if (need > out_len) goto done;
+    void *pixels = NULL;
+    if (AndroidBitmap_lockPixels(env, cur, &pixels) != 0 || pixels == NULL) goto done;
+    for (uint32_t y = 0u; y < info.height; y++) {
+        memcpy(out + (size_t)y * (size_t)info.width * 4u,
+               (const uint8_t *)pixels + (size_t)y * (size_t)info.stride,
+               (size_t)info.width * 4u);
+    }
+    (void)AndroidBitmap_unlockPixels(env, cur);
+    packed = ((uint64_t)info.width << 32) | (uint64_t)info.height;
+
+done:
+    if (dec != NULL && dec_recycle != NULL) {
+        (*env)->CallVoidMethod(env, dec, dec_recycle);
+        (void)rp_exc_text(env, NULL, 0u, NULL);
+    }
+    if (cur != NULL && bmp != NULL && cur != bmp && bitmap_cls != NULL) {
+        jmethodID recycle = rp_mid(env, bitmap_cls, "recycle", "()V");
+        if (recycle != NULL) {
+            (*env)->CallVoidMethod(env, bmp, recycle);
+            (void)rp_exc_text(env, NULL, 0u, NULL);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return packed;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Platform app version and URL intent bridge                                */
 /* ------------------------------------------------------------------------- */

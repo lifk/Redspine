@@ -27,6 +27,8 @@ struct AppHost {
     fullscreen_active: bool
     client_cover_tried: Vec<str>
     client_cover_slots: Vec<str>
+    last_src_fetch_url: str
+    last_src_fetch_bytes: Vec<u8>
     platform_loaded: bool
     app_version: str
     app_version_code: u64
@@ -105,6 +107,7 @@ pub shareable extern service AndroidHttps {
 /// Android BitmapFactory image decoding into RGBA pixels (covers).
 pub shareable extern service AndroidImageDecode {
     priv fn decode(data: [u8], mut out: [u8], max_dim: u32) -> u64 = "redspine_android_decode_image";
+    priv fn decode_region(data: [u8], mut out: [u8], max_dim: u32, crop_y: u32, crop_h: u32) -> u64 = "redspine_android_decode_image_region";
 }
 
 /// Android platform intents / installed package metadata (version check + update download).
@@ -1351,6 +1354,40 @@ priv fn parse_slot_u32(raw: str) -> u32 {
     n.to_u32()
 }
 
+priv fn parse_u32_opt(raw: str) -> Option<u32> {
+    if raw.len == 0u64 { return .None }
+    let n = 0u64
+    for i in 0..raw.len {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10u64 + (b - '0').to_u64()
+        if n > 4294967295u64 { return .None }
+    }
+    .Some(n.to_u32())
+}
+
+priv fn parse_crop_params(url: str) -> (u32, u32, str) {
+    let crop_y = 0u32
+    let crop_h = 0u32
+    let fetch_url = url.clone()
+    let yp = url.find("&y=") ?? 0u64
+    let hp = url.find("&h=") ?? 0u64
+    if yp > 0u64 && hp > yp + 3u64 && url.len > hp + 3u64 {
+        let yv = parse_u32_opt(url[yp + 3u64..hp])
+        let hv = parse_u32_opt(url[hp + 3u64..url.len])
+        if yv is .Some(y) {
+            if hv is .Some(hh) {
+                if hh > 0u32 {
+                    crop_y = y
+                    crop_h = hh
+                    fetch_url = url[0u64..yp].clone()
+                }
+            }
+        }
+    }
+    (crop_y, crop_h, fetch_url)
+}
+
 priv fn str_list_contains(items: Vec<str>, needle: str) -> bool {
     for i in 0..items.len() {
         if items[i] == needle { return true }
@@ -1436,6 +1473,10 @@ priv fn desired_cover_key(desired_slots: Vec<u32>, desired_urls: Vec<str>, slot:
 // Returns true when cover work remains or slot content changed, so the host schedules another frame.
 priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool, bool) needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode } {
     if !h.client_started { return (false, false) }
+    if !h.client.reader_open {
+        h.last_src_fetch_url = "".clone()
+        h.last_src_fetch_bytes.clear()
+    }
     let payload = redspine_client.ui.covers_payload(h.client)
     let desired_slots = Vec.new<u32>()
     let desired_urls = Vec.new<str>()
@@ -1493,13 +1534,14 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool
         }
         budget = budget - 1u64
         h.client_cover_tried.push(key.clone())
-        let reply = http_request("GET", h.state.server_url.clone(), url, h.state.token.clone(), "", h.state.ca_file.clone())
-        if reply.connected && reply.status == 200u16 && reply.body.len() > 0u64 {
-            let is_reader_page = (slot >= 40u32 && slot <= 59u32) || (url.starts_with("/api/v1/assets/") && url.contains("/pages/")) || url.starts_with("/api/v1/sources/")
-            let max_dim: u32 = if is_reader_page { 1600u32 } else { 256u32 }
-            let max_bytes: u64 = max_dim.to_u64() * max_dim.to_u64() * 4u64
+        let (crop_y, crop_h, fetch_url) = parse_crop_params(url.clone())
+        let is_reader_page = (slot >= 40u32 && slot <= 59u32) || (fetch_url.starts_with("/api/v1/assets/") && fetch_url.contains("/pages/")) || fetch_url.starts_with("/api/v1/sources/")
+        let max_dim: u32 = if is_reader_page { 1600u32 } else { 256u32 }
+        let max_bytes: u64 = max_dim.to_u64() * max_dim.to_u64() * 4u64
+        let have_cached = crop_h > 0u32 && fetch_url == h.last_src_fetch_url && h.last_src_fetch_bytes.len() > 0u64
+        if have_cached {
             let rgba = std.bytes.Bytes.zeroed(max_bytes)
-            let packed = AndroidImageDecode.decode(reply.body.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim)
+            let packed = AndroidImageDecode.decode_region(h.last_src_fetch_bytes.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim, crop_y, crop_h)
             if packed != 0u64 {
                 let w: u64 = (packed >> 32u64) & 0xFFFFFFFFu64
                 let hh: u64 = packed & 0xFFFFFFFFu64
@@ -1507,6 +1549,30 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool
                     if upload_client_external(handle, slot, rgba.view_of()[0..w * hh * 4u64], w, hh) {
                         cover_slot_set(mut h, slot, url)
                         changed = true
+                    }
+                }
+            }
+        } else {
+            let reply = http_request("GET", h.state.server_url.clone(), fetch_url.clone(), h.state.token.clone(), "", h.state.ca_file.clone())
+            if reply.connected && reply.status == 200u16 && reply.body.len() > 0u64 {
+                if crop_h > 0u32 {
+                    h.last_src_fetch_url = fetch_url.clone()
+                    h.last_src_fetch_bytes = reply.body.clone()
+                }
+                let rgba = std.bytes.Bytes.zeroed(max_bytes)
+                let packed = if crop_h > 0u32 {
+                    AndroidImageDecode.decode_region(h.last_src_fetch_bytes.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim, crop_y, crop_h)
+                } else {
+                    AndroidImageDecode.decode(reply.body.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim)
+                }
+                if packed != 0u64 {
+                    let w: u64 = (packed >> 32u64) & 0xFFFFFFFFu64
+                    let hh: u64 = packed & 0xFFFFFFFFu64
+                    if w > 0u64 && hh > 0u64 && w * hh * 4u64 <= max_bytes {
+                        if upload_client_external(handle, slot, rgba.view_of()[0..w * hh * 4u64], w, hh) {
+                            cover_slot_set(mut h, slot, url)
+                            changed = true
+                        }
                     }
                 }
             }
@@ -2178,6 +2244,8 @@ priv fn start_client_session(mut h: AppHost) needs { AndroidPlatform } {
     h.client.inset_right = 0.0
     h.client_cover_tried.clear()
     h.client_cover_slots.clear()
+    h.last_src_fetch_url = ""
+    h.last_src_fetch_bytes.clear()
     h.last_status = ""
     h.covers_dirty = true
     h.last_status_tick_ns = 0u64
@@ -2193,6 +2261,8 @@ priv fn reset_client_session(mut h: AppHost) {
     h.client_started = false
     h.client_cover_tried.clear()
     h.client_cover_slots.clear()
+    h.last_src_fetch_url = ""
+    h.last_src_fetch_bytes.clear()
     h.client_view_w = 0.0
     h.client_view_h = 0.0
     h.last_status = ""
@@ -2641,6 +2711,8 @@ pub fn android_open(snapshot: [u8]) -> u64 {
         fullscreen_active: false,
         client_cover_tried: Vec.new<str>(),
         client_cover_slots: Vec.new<str>(),
+        last_src_fetch_url: "".clone(),
+        last_src_fetch_bytes: Vec.new<u8>(),
         platform_loaded: false,
         app_version: "".clone(),
         app_version_code: 0u64,
