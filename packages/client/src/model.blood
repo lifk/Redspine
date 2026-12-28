@@ -916,6 +916,7 @@ pub struct Model {
     pub options_error: str = ""
     pub options_notice: str = ""
     pub options_busy: bool = false
+    pub options_section: str = ""
     pub opt_server_version: str = ""
     pub opt_acq_enabled: bool = false
     pub opt_acq_ready: bool = false
@@ -945,6 +946,7 @@ pub struct Model {
     pub source_install_open: bool = false
     pub source_install_busy: bool = false
     pub source_install_error: str = ""
+    pub source_updating_id: str = ""
     pub source_active_id: str = ""
     pub source_search_query: str = ""
     pub source_results: Vec<SourceSearchResult> = []
@@ -3907,12 +3909,33 @@ pub fn Model.close_request_book(mut m: Model) {
     m.request_sheet_open = false
 }
 
+pub fn Model.open_options_section(mut m: Model, section: str) {
+    let sec = section.trim().clone()
+    if sec == "general" || sec == "sources" || sec == "metadata" {
+        m.options_section = sec
+    } else {
+        m.options_section = ""
+    }
+    m.view_rev = m.view_rev + 1u64
+}
+
+pub fn Model.close_options_section(mut m: Model) {
+    m.options_section = ""
+    m.view_rev = m.view_rev + 1u64
+}
+
 pub fn Model.enter_options(mut m: Model) {
     let need_options = m.platform != .AndroidApp || !m.options_loaded || m.options_error.len() > 0
+    let was_options = m.screen == .Options
     m.more_open = false
     m.palette_open = false
     m.manage_mode = true
     m.options_edit_open = false
+    if !was_options {
+        m.options_section = ""
+    } else if m.options_section != "general" && m.options_section != "sources" && m.options_section != "metadata" {
+        m.options_section = ""
+    }
     m.screen = .Options
     m.view_rev = m.view_rev + 1u64
     m.options_error = ""
@@ -3951,6 +3974,7 @@ fn Model.reset_sources_state(mut m: Model) {
     m.source_install_open = false
     m.source_install_busy = false
     m.source_install_error = ""
+    m.source_updating_id = ""
     m.source_active_id = ""
     m.source_search_query = ""
     m.source_results.clear()
@@ -4067,6 +4091,7 @@ pub fn Model.load_sources(mut m: Model) {
 
 pub fn Model.install_source_json(mut m: Model, raw_json: str) {
     if m.source_install_busy { return }
+    m.source_updating_id = ""
     let raw = raw_json.trim().clone()
     if raw.len() == 0u64 {
         m.source_install_error = "Paste a source descriptor JSON to install"
@@ -4101,6 +4126,7 @@ pub fn Model.install_source(mut m: Model) {
 
 pub fn Model.install_source_template(mut m: Model, id: str) {
     if m.source_install_busy { return }
+    m.source_updating_id = ""
     let wanted = id.trim()
     let templates = builtin_source_templates()
     let n = templates.len()
@@ -4108,6 +4134,9 @@ pub fn Model.install_source_template(mut m: Model, id: str) {
         if templates[i].id == wanted {
             let descriptor = templates[i].descriptor_json.clone()
             m.install_source_json(descriptor)
+            if m.source_install_busy {
+                m.source_updating_id = wanted.clone()
+            }
             return
         }
     }
@@ -6373,6 +6402,7 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.group_by_series = false
     m.work_edit_open = false
     m.options_edit_open = false
+    m.options_section = ""
     m.add_panel_open = false
     m.boot_error = ""
     m.setup_username = ""
@@ -6534,6 +6564,7 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.options_error = ""
     m.options_notice = ""
     m.options_busy = false
+    m.options_section = ""
     m.opt_acq_enabled = false
     m.opt_acq_ready = false
     m.opt_acq_source = ""
@@ -6651,6 +6682,10 @@ pub fn Model.handle_back(mut m: Model) -> bool {
     }
     if m.options_edit_open {
         m.toggle_options_edit()
+        return true
+    }
+    if m.screen == .Options && m.options_section.len() > 0u64 {
+        m.close_options_section()
         return true
     }
     if m.screen == .SourceBrowse {
@@ -8257,18 +8292,28 @@ priv fn Model.on_sources(mut m: Model, status: u32, body: str) {
 
 priv fn Model.on_source_install(mut m: Model, status: u32, body: str) {
     m.source_install_busy = false
+    m.source_updating_id = ""
     if status == 201u32 || status == 200u32 {
         match parse_single_source(body) {
             .Some(item) => {
+                let item_id = item.id.clone()
+                let name = if item.name.trim().len() > 0u64 { item.name.trim().clone() } else { item_id.clone() }
+                let version = if item.version.trim().len() > 0u64 { item.version.trim().clone() } else { "1.0.0".clone() }
+                let existed = source_installed(m.sources.clone(), item_id.clone())
                 m.apply_source_item(item)
                 m.source_install_json = ""
                 m.source_install_open = false
                 m.source_install_error = ""
                 m.sources_error = ""
-                m.notify_done("Source installed")
+                if existed {
+                    m.notify_done("Updated ${name} v${version}")
+                } else {
+                    m.notify_done("Installed ${name} v${version}")
+                }
             }
             .None => {
                 m.source_install_error = "Unexpected response from server"
+                m.notify_problem(m.source_install_error.clone())
             }
         }
         return
@@ -8278,6 +8323,7 @@ priv fn Model.on_source_install(mut m: Model, status: u32, body: str) {
         return
     }
     m.source_install_error = problem_message(status, body, "Could not install source")
+    m.notify_problem(m.source_install_error.clone())
 }
 
 priv fn Model.on_source_toggle(mut m: Model, status: u32, body: str) {

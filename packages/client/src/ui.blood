@@ -47,6 +47,8 @@ enum Msg {
     GotoDevices
     GotoJobs
     GotoOptions
+    OpenOptionsSection(str)
+    CloseOptionsSection
     OpenCatalogQuick(u8)
     FilterMediaKind(str)
     ToggleGroupBySeries
@@ -4335,6 +4337,72 @@ priv fn ui_source_chapter_line(ch: redspine_client.model.SourceChapterResult) ->
     out
 }
 
+priv fn ui_options_menu_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon: str,
+    title: str,
+    subtitle: str,
+    badge_label: str,
+    show_badge: bool,
+    badge_state: str,
+    title_st: ui.StyleId,
+    subtitle_st: ui.StyleId,
+    row_st: ui.StyleId,
+    move msg: Msg,
+) {
+    v.row("${key}-row", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: row_st }, |mut v| {
+        v.on_click(move msg)
+        redspine_client.icons.icon(mut v, "${key}-icon", icon, redspine_client.theme.ink_muted(), 20.0)
+        v.col("${key}-copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.row("${key}-title-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.text("${key}-title", title.clone(), title_st)
+                if show_badge && badge_label.len() > 0u64 {
+                    ui_badge(mut v, "${key}-badge", badge_label.clone(), badge_state.clone())
+                }
+            })
+            v.text("${key}-subtitle", subtitle.clone(), subtitle_st)
+        })
+        redspine_client.icons.icon(mut v, "${key}-chevron", "chevron-right", redspine_client.theme.ink_faint(), 18.0)
+    })
+}
+
+priv fn ui_options_menu(
+    mut v: ui.View<Msg>,
+    s: redspine_client.model.Model,
+    panel_st: ui.StyleId,
+    strong_st: ui.StyleId,
+    caption_st: ui.StyleId,
+) {
+    let options_in = ui_screen_style(mut v)
+    let menu_row_st = v.style(ui.Style {
+        bg: .Some(redspine_client.theme.transparent()),
+        hover_bg: .Some(redspine_client.theme.with_alpha(redspine_client.theme.INK, 0.045)),
+        pressed_bg: .Some(redspine_client.theme.with_alpha(redspine_client.theme.INK, 0.075)),
+        radius: redspine_client.theme.RADIUS_CONTROL,
+        pad: ui.Insets { left: 6.0, top: 12.0, right: 6.0, bottom: 12.0 },
+        border_w: 0.0,
+        transition: .Curve(ui_swift())
+    })
+    v.scroll("options-scroll-${s.view_rev}", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: options_in }, |mut v| {
+        ui_overline_label(mut v, "options-menu-overline", "SETTINGS")
+        v.col("options-menu-card", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 0.0 }, |mut v| {
+            let update_lbl = if s.app_update_available { "Update".clone() } else { "".clone() }
+            ui_options_menu_row(mut v, "options-menu-general", "options", "General & Updates", "Server version, app updates and account", update_lbl, s.app_update_available, "pending", strong_st, caption_st, menu_row_st, Msg.OpenOptionsSection("general".clone()))
+            ui_rule(mut v, "options-menu-rule-1")
+            let upd_count = redspine_client.model.sources_with_updates_count(s.sources.clone())
+            let src_badge = "".clone()
+            if upd_count > 0u64 {
+                src_badge = "${upd_count} update"
+                if upd_count != 1u64 { src_badge.push("s") }
+            }
+            ui_options_menu_row(mut v, "options-menu-sources", "explore", "Sources & Plugins", "Install, update and enable manga & light novel sources", src_badge, upd_count > 0u64, "warn", strong_st, caption_st, menu_row_st, Msg.OpenOptionsSection("sources".clone()))
+            ui_rule(mut v, "options-menu-rule-2")
+            ui_options_menu_row(mut v, "options-menu-metadata", "sliders", "Metadata & Requests", "Metadata providers and IRC book requests", "".clone(), false, "neutral", strong_st, caption_st, menu_row_st, Msg.OpenOptionsSection("metadata".clone()))
+        })
+    })
+}
+
 priv fn ui_sources_panel(
     mut v: ui.View<Msg>,
     s: redspine_client.model.Model,
@@ -4355,17 +4423,85 @@ priv fn ui_sources_panel(
     mobile: bool,
 ) {
     let btn_h: f32 = if mobile || narrow { 44.0 } else { 36.0 }
-    v.col("options-sources-panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 10.0 }, |mut v| {
-        v.row("options-sources-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-            v.text("options-sources-heading", "Sources (plugins)", heading_st)
-            v.spacer("options-sources-head-spacer", .Fill, .Hug)
-            if redspine_client.model.enabled_source_count(s.sources.clone()) > 0u64 {
-                v.button_box("sources-refresh-all", "Refresh all chapters", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.RefreshAllSourceChapters)
+    let phone_actions = mobile || v.width() < 640.0
+    let enabled_st = v.style(ui.Style {
+        bg: .Some(redspine_client.theme.with_alpha(redspine_client.theme.SUCCESS, 0.14)),
+        hover_bg: .Some(redspine_client.theme.with_alpha(redspine_client.theme.SUCCESS, 0.22)),
+        pressed_bg: .Some(redspine_client.theme.with_alpha(redspine_client.theme.SUCCESS, 0.30)),
+        color: .Some(redspine_client.theme.success()),
+        radius: redspine_client.theme.RADIUS_CONTROL,
+        pad: ui.Insets.xy(14.0, if mobile || narrow { 10.0 } else { 9.5 }),
+        border_w: 1.0,
+        border: .Some(redspine_client.theme.with_alpha(redspine_client.theme.SUCCESS, 0.35)),
+        hover_border: .Some(redspine_client.theme.with_alpha(redspine_client.theme.SUCCESS, 0.55)),
+        pressed_border: .Some(redspine_client.theme.with_alpha(redspine_client.theme.SUCCESS, 0.40)),
+        text_align: .Some(ui.TextAlign.Center),
+        text_trim: ui.TextTrim.Cap,
+        pressed_opacity: .Some(0.86),
+        transition: .Curve(ui_snap()),
+        font: redspine_client.theme.font_control()
+    })
+    let header_btn_st = v.style(ui.Style {
+        bg: .Some(ui_soft_surface()),
+        hover_bg: .Some(ui_soft_surface_hover()),
+        pressed_bg: .Some(ui_soft_surface_pressed()),
+        color: .Some(redspine_client.theme.ink_soft()),
+        radius: redspine_client.theme.RADIUS_CONTROL,
+        pad: ui.Insets.xy(10.0, if mobile || narrow { 10.0 } else { 9.5 }),
+        border_w: 1.0,
+        border: .Some(redspine_client.theme.line()),
+        hover_border: .Some(redspine_client.theme.line_strong()),
+        pressed_border: .Some(redspine_client.theme.line()),
+        text_align: .Some(ui.TextAlign.Center),
+        text_trim: ui.TextTrim.Cap,
+        pressed_opacity: .Some(0.86),
+        transition: .Curve(ui_snap()),
+        font: redspine_client.theme.font_control()
+    })
+    let updating_name = ""
+    if s.source_updating_id.len() > 0u64 {
+        let sn = s.sources.len()
+        for i in 0..sn {
+            if s.sources[i].id == s.source_updating_id {
+                updating_name = s.sources[i].name.clone()
             }
-            let add_lbl = if s.source_install_open { "Close".clone() } else { "+ Custom JSON".clone() }
-            v.button_box("sources-install-toggle", add_lbl, .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.ToggleSourceInstall)
+        }
+    }
+    v.col("options-sources-panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 10.0 }, |mut v| {
+        v.col("options-sources-head", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            v.text("options-sources-heading", "Sources & Plugins", heading_st)
+            v.text("options-sources-help", "Install, enable and refresh manga and light novel sources.", muted_st)
         })
-        v.text("options-sources-help", "Install, enable and refresh manga and light novel sources.", muted_st)
+        if s.source_install_error.len() > 0u64 {
+            ui_para(mut v, "sources-install-error", s.source_install_error.clone(), error_st)
+        }
+        if s.source_install_busy {
+            let up_lbl = if updating_name.len() > 0u64 { "Updating ${updating_name}…" } else { "Installing source…".clone() }
+            v.col("sources-updating", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                v.text("sources-updating-label", up_lbl, strong_st)
+                ui_progress_bar(mut v, "sources-updating-progress", 0.55)
+            })
+        }
+        let has_enabled = redspine_client.model.enabled_source_count(s.sources.clone()) > 0u64
+        let add_lbl = if s.source_install_open { "Close".clone() } else { "+ Custom JSON".clone() }
+        if compact {
+            if has_enabled {
+                v.grid("options-sources-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)], |mut v| {
+                    v.button_box("sources-refresh-all", "Refresh chapters", .Fill, .Fixed { pt: btn_h }, header_btn_st, Msg.RefreshAllSourceChapters)
+                    v.button_box("sources-install-toggle", add_lbl.clone(), .Fill, .Fixed { pt: btn_h }, header_btn_st, Msg.ToggleSourceInstall)
+                })
+            } else {
+                v.button_box("sources-install-toggle", add_lbl.clone(), .Fill, .Fixed { pt: btn_h }, header_btn_st, Msg.ToggleSourceInstall)
+            }
+        } else {
+            v.row("options-sources-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                if has_enabled {
+                    v.button_box("sources-refresh-all", "Refresh chapters", .Hug, .Fixed { pt: btn_h }, header_btn_st, Msg.RefreshAllSourceChapters)
+                }
+                v.spacer("options-sources-actions-spacer", .Fill, .Hug)
+                v.button_box("sources-install-toggle", add_lbl.clone(), .Hug, .Fixed { pt: btn_h }, header_btn_st, Msg.ToggleSourceInstall)
+            })
+        }
         let templates = redspine_client.model.builtin_source_templates()
         let available: Vec<redspine_client.model.SourceTemplate> = []
         let tn = templates.len()
@@ -4394,7 +4530,8 @@ priv fn ui_sources_panel(
                             meta.push(tpl.host.clone())
                             v.text("source-template-meta-${qi}", meta, caption_st)
                         })
-                        v.button_box("source-template-install-${qi}", "Install", .Hug, .Fixed { pt: btn_h }, accent_st, Msg.InstallSourceTemplate(tpl.id.clone()))
+                        let tpl_lbl = if s.source_updating_id.len() > 0u64 && s.source_updating_id == tpl.id { "Updating…".clone() } else { "Install".clone() }
+                        v.button_box("source-template-install-${qi}", tpl_lbl, .Hug, .Fixed { pt: btn_h }, accent_st, Msg.InstallSourceTemplate(tpl.id.clone()))
                     })
                 }
             })
@@ -4405,12 +4542,9 @@ priv fn ui_sources_panel(
             v.field("sources-install-json", "Paste the source descriptor JSON…", s.source_install_json.clone(), ui.FieldSpec { h: .Fixed { pt: desc_h }, style: field_st }, on_source_install_json)
             v.text("sources-install-hint", "Installed disabled by default.", caption_st)
             if s.source_install_busy {
-                v.text("sources-installing", "Installing source…", muted_st)
+                v.text("sources-installing", "Sending descriptor…", muted_st)
             } else {
                 v.button_box("sources-install-submit", "Install source", .Hug, .Fixed { pt: btn_h }, accent_st, Msg.SubmitSourceInstall)
-            }
-            if s.source_install_error.len() > 0u64 {
-                ui_para(mut v, "sources-install-error", s.source_install_error.clone(), error_st)
             }
         }
         if s.sources_loading && s.sources.len() == 0u64 {
@@ -4463,19 +4597,40 @@ priv fn ui_sources_panel(
                 } else {
                     ui_para(mut v, "source-hosts-${i}", "Allowed hosts · none declared", caption_st)
                 }
-                v.row("source-actions-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                    let toggle_lbl = if src.enabled { "Enabled" } else { "Disabled" }
-                    let toggle_st = if src.enabled { accent_st } else { secondary_st }
-                    v.button_box("source-toggle-${i}", toggle_lbl, .Hug, .Fixed { pt: btn_h }, toggle_st, Msg.ToggleSourceEnabled(src.id.clone(), !src.enabled))
-                    if upd_tmpl.is_some() {
-                        v.button_box("source-update-${i}", "Update", .Hug, .Fixed { pt: btn_h }, accent_st, Msg.InstallSourceTemplate(src.id.clone()))
-                    }
-                    if src.enabled {
-                        v.button_box("source-search-${i}", "Browse", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.OpenSourceSearch(src.id.clone()))
-                    }
-                    v.spacer("source-actions-spacer-${i}", .Fill, .Hug)
-                    v.button_box("source-remove-${i}", "Remove", .Hug, .Fixed { pt: btn_h }, danger_ghost_st, Msg.RemoveSource(src.id.clone()))
-                })
+                let is_updating = s.source_updating_id.len() > 0u64 && s.source_updating_id == src.id
+                let toggle_lbl = if src.enabled { "Enabled".clone() } else { "Disabled".clone() }
+                let toggle_st = if src.enabled { enabled_st } else { secondary_st }
+                let upd_lbl = if is_updating { "Updating…".clone() } else { "Update".clone() }
+                if is_updating {
+                    v.col("source-updating-row-${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                        v.text("source-updating-text-${i}", "Updating ${src.name}…", muted_st)
+                        ui_progress_bar(mut v, "source-updating-progress-${i}", 0.55)
+                    })
+                }
+                if phone_actions {
+                    v.grid("source-actions-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)], |mut v| {
+                        v.button_box("source-toggle-${i}", toggle_lbl.clone(), .Fill, .Fixed { pt: btn_h }, toggle_st, Msg.ToggleSourceEnabled(src.id.clone(), !src.enabled))
+                        if upd_tmpl.is_some() {
+                            v.button_box("source-update-${i}", upd_lbl.clone(), .Fill, .Fixed { pt: btn_h }, accent_st, Msg.InstallSourceTemplate(src.id.clone()))
+                        }
+                        if src.enabled {
+                            v.button_box("source-search-${i}", "Browse", .Fill, .Fixed { pt: btn_h }, secondary_st, Msg.OpenSourceSearch(src.id.clone()))
+                        }
+                        v.button_box("source-remove-${i}", "Remove", .Fill, .Fixed { pt: btn_h }, danger_ghost_st, Msg.RemoveSource(src.id.clone()))
+                    })
+                } else {
+                    v.row("source-actions-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        v.button_box("source-toggle-${i}", toggle_lbl.clone(), .Hug, .Fixed { pt: btn_h }, toggle_st, Msg.ToggleSourceEnabled(src.id.clone(), !src.enabled))
+                        if upd_tmpl.is_some() {
+                            v.button_box("source-update-${i}", upd_lbl.clone(), .Hug, .Fixed { pt: btn_h }, accent_st, Msg.InstallSourceTemplate(src.id.clone()))
+                        }
+                        if src.enabled {
+                            v.button_box("source-search-${i}", "Browse", .Hug, .Fixed { pt: btn_h }, secondary_st, Msg.OpenSourceSearch(src.id.clone()))
+                        }
+                        v.spacer("source-actions-spacer-${i}", .Fill, .Hug)
+                        v.button_box("source-remove-${i}", "Remove", .Hug, .Fixed { pt: btn_h }, danger_ghost_st, Msg.RemoveSource(src.id.clone()))
+                    })
+                }
             })
         }
     })
@@ -9148,7 +9303,14 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                             })
                         } else if s.screen == .Options {
                             let options_in = ui_screen_style(mut v)
+                            if s.options_section == "" {
+                                ui_options_menu(mut v, s.clone(), panel_st, strong_st, caption_st)
+                            } else {
                             v.scroll("options-scroll-${s.view_rev}", ui.Box { w: .Fill, h: .Fill, gap: 16.0, style: options_in }, |mut v| {
+                                v.row("options-subnav", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                    v.button_box("options-back", "← Options", .Hug, .Fixed { pt: if mobile || narrow { 44.0 } else { 36.0 } }, secondary_st, Msg.CloseOptionsSection)
+                                })
+                                if s.options_section == "general" {
                                 v.col("options-group-system", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
                                 ui_overline_label(mut v, "options-section-system", "SYSTEM")
                                 if app_shell {
@@ -9165,6 +9327,8 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                                     v.text("options-server-note", server_line, muted_st)
                                 })
                                 })
+                                }
+                                if s.options_section == "metadata" {
                                 v.col("options-group-metadata", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
                                 ui_overline_label(mut v, "options-section-metadata", "METADATA & REQUESTS")
                                 v.col("options-acq-panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 10.0 }, |mut v| {
@@ -9430,11 +9594,14 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                                     }
                                 })
                                 })
+                                }
+                                if s.options_section == "sources" {
                                 v.col("options-group-sources", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
                                 ui_overline_label(mut v, "options-section-sources", "SOURCES")
                                 ui_sources_panel(mut v, s.clone(), panel_st, heading_st, strong_st, body_st, muted_st, caption_st, label_st, error_st, accent_st, secondary_st, danger_ghost_st, field_st, compact, narrow, mobile)
                                 })
-                                if mobile {
+                                }
+                                if s.options_section == "general" && mobile {
                                     v.col("options-group-account", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, |mut v| {
                                     ui_overline_label(mut v, "options-section-account", "ACCOUNT")
                                     v.col("options-account-panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 8.0 }, |mut v| {
@@ -9450,6 +9617,7 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                                     })
                                 }
                             })
+                            }
                         } else if s.screen == .SourceBrowse {
                             ui_source_browse_screen(mut v, s.clone(), heading_st, strong_st, body_st, muted_st, caption_st, label_st, error_st, accent_st, secondary_st, field_st, compact, narrow, mobile)
                         } else {
@@ -9630,6 +9798,8 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.GotoDevices => s.enter_devices()
         Msg.GotoJobs => s.enter_jobs()
         Msg.GotoOptions => s.enter_options()
+        Msg.OpenOptionsSection(section) => s.open_options_section(section)
+        Msg.CloseOptionsSection => s.close_options_section()
         Msg.OpenCatalogQuick(kind) => s.open_catalog_quick(kind)
         Msg.FilterMediaKind(kind) => s.set_media_kind_filter(kind)
         Msg.ToggleGroupBySeries => s.toggle_group_by_series()
