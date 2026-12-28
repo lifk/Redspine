@@ -977,6 +977,8 @@ pub fn is_redirect_status(status: u16) -> bool {
     status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
 }
 
+const SOURCE_BROWSER_USER_AGENT: str = "Mozilla/5.0 (compatible; Redspine/0.2)"
+
 /// Builds request headers appropriate for HTML scraping or JSON API descriptors.
 pub fn fetch_headers_for(is_html: bool) -> Vec<redspine_egress.HttpHeader> {
     let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
@@ -989,14 +991,30 @@ pub fn fetch_headers_for(is_html: bool) -> Vec<redspine_egress.HttpHeader> {
             name: "Accept-Language".clone(),
             value: "en-US,en;q=0.9".clone(),
         })
-        headers.push(redspine_egress.HttpHeader {
-            name: "User-Agent".clone(),
-            value: "Mozilla/5.0 (compatible; Redspine/0.2)".clone(),
-        })
     } else {
-        headers.push(redspine_egress.HttpHeader { name: "Accept".clone(), value: "application/json".clone() })
-        headers.push(redspine_egress.HttpHeader { name: "User-Agent".clone(), value: "Redspine/0.2".clone() })
+        headers.push(redspine_egress.HttpHeader {
+            name: "Accept".clone(),
+            value: "application/json,text/plain,*/*".clone(),
+        })
     }
+    headers.push(redspine_egress.HttpHeader {
+        name: "User-Agent".clone(),
+        value: SOURCE_BROWSER_USER_AGENT.clone(),
+    })
+    headers
+}
+
+/// Builds request headers for allowlisted source image fetches.
+pub fn fetch_headers_for_image() -> Vec<redspine_egress.HttpHeader> {
+    let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
+    headers.push(redspine_egress.HttpHeader {
+        name: "Accept".clone(),
+        value: "image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.8".clone(),
+    })
+    headers.push(redspine_egress.HttpHeader {
+        name: "User-Agent".clone(),
+        value: SOURCE_BROWSER_USER_AGENT.clone(),
+    })
     headers
 }
 
@@ -1158,9 +1176,14 @@ fn source_egress_error(e: redspine_egress.EgressError) -> SourceFetchError {
     }
 }
 
-/// Fetches an HTTPS URL with explicit JSON or HTML request headers, following up to 3
-/// allowlisted HTTPS redirects while enforcing source allowlist, SSRF rules and size caps.
-pub fn fetch_source_text_typed(url: str, allowed_hosts: Vec<str>, is_html: bool) -> Result<str, SourceFetchError>
+/// Bounded HTTPS GET shared by source text and image fetches: follows up to 3 allowlisted
+/// HTTPS redirects while enforcing the source allowlist, SSRF rules and size cap.
+pub fn fetch_source_bytes(
+    url: str,
+    allowed_hosts: Vec<str>,
+    max_bytes: u64,
+    headers: Vec<redspine_egress.HttpHeader>,
+) -> Result<Vec<u8>, SourceFetchError>
     needs { redspine_egress.TlsNative, std.mem.Arena } {
     let current_url: str = url.trim().clone()
     let redirects_followed: u64 = 0u64
@@ -1173,12 +1196,11 @@ pub fn fetch_source_text_typed(url: str, allowed_hosts: Vec<str>, is_html: bool)
             .Ok(p) => p,
             .Err(e) => return Result.Err(SourceFetchError.Request { detail: e }),
         }
-        let headers: Vec<redspine_egress.HttpHeader> = fetch_headers_for(is_html)
         let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
         let opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
             timeout_ms: SOURCE_FETCH_TIMEOUT_MS,
             ca_file: "".clone(),
-            max_response_bytes: SOURCE_FETCH_MAX_BYTES,
+            max_response_bytes: max_bytes,
         }
         let resp: redspine_egress.HttpsResponse = try {
             redspine_egress.https_request("GET", parts.host.clone(), parts.port, parts.path.clone(), headers.view_of(), empty.view_of(), opts)?
@@ -1227,19 +1249,69 @@ pub fn fetch_source_text_typed(url: str, allowed_hosts: Vec<str>, is_html: bool)
                 detail: source_http_status_detail(resp.status),
             })
         }
-        let text: str = try {
-            std.text.from_utf8_slice(resp.body.view_of())?
-        } catch {
-            _ => return Result.Err(SourceFetchError.InvalidUtf8),
-        }
-        return Result.Ok(text)
+        return Result.Ok(resp.body)
     }
+}
+
+/// Fetches an HTTPS URL with explicit JSON or HTML request headers, following up to 3
+/// allowlisted HTTPS redirects while enforcing source allowlist, SSRF rules and size caps.
+pub fn fetch_source_text_typed(url: str, allowed_hosts: Vec<str>, is_html: bool) -> Result<str, SourceFetchError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    let bytes: Vec<u8> = match fetch_source_bytes(url, allowed_hosts, SOURCE_FETCH_MAX_BYTES, fetch_headers_for(is_html)) {
+        .Ok(b) => b,
+        .Err(e) => return Result.Err(e),
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        _ => return Result.Err(SourceFetchError.InvalidUtf8),
+    }
+    Result.Ok(text)
 }
 
 /// Backward-compatible wrapper that fetches a JSON source endpoint by default.
 pub fn fetch_source_text(url: str, allowed_hosts: Vec<str>) -> Result<str, SourceFetchError>
     needs { redspine_egress.TlsNative, std.mem.Arena } {
     fetch_source_text_typed(url, allowed_hosts, false)
+}
+
+/// Sniffs supported raster image formats from their magic bytes.
+pub fn sniff_source_image_mime(bytes: [u8]) -> Option<str> {
+    if bytes.len() >= 3u64 && bytes[0] == 255u8 && bytes[1] == 216u8 && bytes[2] == 255u8 {
+        return Option.Some("image/jpeg".clone())
+    }
+    if bytes.len() >= 8u64 && bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8
+        && bytes[4] == 13u8 && bytes[5] == 10u8 && bytes[6] == 26u8 && bytes[7] == 10u8 {
+        return Option.Some("image/png".clone())
+    }
+    if bytes.len() >= 4u64 && bytes[0] == 71u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 56u8 {
+        return Option.Some("image/gif".clone())
+    }
+    if bytes.len() >= 12u64 && bytes[0] == 82u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 70u8
+        && bytes[8] == 87u8 && bytes[9] == 69u8 && bytes[10] == 66u8 && bytes[11] == 80u8 {
+        return Option.Some("image/webp".clone())
+    }
+    Option.None
+}
+
+/// Deterministic filesystem-safe cache key for a source URL (SHA-256 hex).
+pub fn source_image_cache_key(source_id: str, url: str) -> str {
+    let input: str = "${source_id.len()}:${source_id}:${url.len()}:${url}"
+    let digest: [u8; 32] = std.crypto.sha256(input)
+    std.enc.hex_str(digest)
+}
+
+/// Fetches an allowlisted HTTPS image and validates its magic bytes.
+pub fn fetch_source_image(url: str, allowed_hosts: Vec<str>) -> Result<(Vec<u8>, str), SourceFetchError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    let bytes: Vec<u8> = match fetch_source_bytes(url, allowed_hosts, SOURCE_FETCH_MAX_BYTES, fetch_headers_for_image()) {
+        .Ok(b) => b,
+        .Err(e) => return Result.Err(e),
+    }
+    match sniff_source_image_mime(bytes.view_of()) {
+        .Some(mime) => Result.Ok((bytes, mime)),
+        .None => Result.Err(SourceFetchError.Request { detail: "upstream response is not a supported image".clone() }),
+    }
 }
 
 // ---------------------------------------------------------------------------

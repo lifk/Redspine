@@ -1,0 +1,73 @@
+---
+name: port-source-plugin
+description: Port Mihon/Keiyoushi (Kotlin) and LNReader (TypeScript) manga, webtoon, and light novel plugins into Redspine declarative JSON source descriptors (`plugins/*.json` and `builtin_source_templates()`). Use when adding, auditing, fixing, or migrating a Redspine source plugin.
+---
+
+# Porting Mihon & LNReader Plugins to Redspine
+
+Redspine uses **declarative JSON source descriptors** (`descriptor_type: "json"` or `"html"`), validated by `packages/server/src/sources.blood` and executed server-side with strict HTTPS + exact `allowed_hosts` + SSRF checks. No arbitrary Kotlin/JS runs on the server or client.
+
+## 1. Read the official upstream plugin first
+
+Before guessing URLs or CSS selectors, inspect the official open-source plugin:
+
+- **Mihon / Keiyoushi (manga & webtoons):**
+  `https://api.github.com/repos/keiyoushi/extensions-source/contents/src/<lang>/<source>/`
+  Fetch `<Source>.kt`, `Dto.kt`, and `Filters.kt` from `raw.githubusercontent.com/keiyoushi/extensions-source/main/...`.
+- **LNReader (light novels):**
+  `https://api.github.com/repos/LNReader/lnreader-plugins/contents/plugins/<lang>/`
+  Also check `plugins/multisrc/readnovelfull/sources.json` (and other multisrc templates like `madara`, `lightnovelwp`) — many novel sites are multisrc clones sharing one `template.ts`.
+
+Look specifically for:
+1. **Hidden JSON/XHR API endpoints** (e.g. `AsuraScans.kt` uses `https://api.asurascans.com/api/series`, much faster and smaller than scraping 240 KB HTML).
+2. **All required hosts** (API host, HTML host, cover/image CDN host) — every host fetched by Redspine must be listed in `manifest.allowed_hosts`.
+3. **Chapter list loading mechanism** (e.g. LNReader `ajax-chapter-option`, inline `<ul class="list-chapter">`, or embedded Astro/Next.js JSON props).
+4. **Anti-hotlink / lazy-load / scrambling traps**:
+   - Lazy covers (`data-src`, `data-cfsrc`, `data-original`, `src`, ignore `data:` URIs).
+   - Locked/premium flags (`is_premium`, `isLocked`, `platinum`).
+   - Scrambled chapter images or custom `Referer` headers (flag these clearly — declarative descriptors cannot run JS/pixel descramblers).
+   - Cloudflare/Turnstile/anti-bot gates (never bypass; mark the source unsupported or warn the user).
+
+## 2. Live-probe the real endpoints
+
+Verify live reachability, redirects, response size, and latency (do **not** bypass CAPTCHAs or bot challenges):
+
+```bash
+curl -sSL -w "\nHTTP=%{http_code} TIME=%{time_total}s SIZE=%{size_download}B\n" \
+  -A "Mozilla/5.0" "<candidate_url>" | head -c 1500
+```
+
+Check:
+- Does the domain 301-redirect? (e.g. `asuracomic.net` → `asurascans.com`). Use the final canonical HTTPS host.
+- What is the **card wrapper element** that contains *all three* of `href`, `title`, and `img`? Never select bare `a[href*="/comics/"]` when a card has separate cover and title `<a>` tags — that produces duplicate `(untitled)` rows. Select the parent card (e.g. `div.series-card`).
+- Does every endpoint template have a `/` before `{id}` / `{chapter_id}`? Redspine's `validate_endpoint_url` substitutes `"test-id"` / `"chapter-1"`:
+  - **Bad:** `"https://example.com{id}"` → `https://example.comtest-id` → rejected with `url host is not allowlisted`.
+  - **Good:** `"https://example.com/{id}"` → `https://example.com/test-id`.
+
+## 3. Map into a Redspine descriptor (`plugins/<id>.json`)
+
+Prefer `descriptor_type: "json"` whenever a clean public JSON API exists; fall back to `descriptor_type: "html"` when only server-rendered HTML is available.
+
+### Required fields
+- `manifest`: `id`, `name`, `version` (bump on selector/host changes so installed clients see `Update vX.Y.Z`), `media_kind` (`"manga" | "webtoon" | "light_novel"`), `language`, `allowed_hosts`, `descriptor_type`.
+- **HTML descriptors:** `html_search`, `html_chapters`, `html_pages` (plus optional `html_popular` and `html_latest` with `{page}`).
+- **JSON descriptors:** `search`, `chapters`, `pages` (plus optional `popular` and `latest`).
+
+### Common Redspine gotchas
+- `render_url_template` **percent-encodes** `{query}`, `{id}`, and `{chapter_id}` (so `/` in an extracted ID becomes `%2F`). Prefer bare slugs or verify how the target server accepts encoded paths.
+- `exec_search_html` skips blank-title items and deduplicates repeated `remote_id`s, but still pick the cleanest card selector (`div.series-card`, `div.novel-item`, etc.) for speed.
+- Keep `packages/client/src/model.blood`'s `builtin_source_templates()` **byte-identical** to minified `plugins/*.json` when shipping a built-in opt-in template.
+
+## 4. Validate and test
+
+1. **Byte-for-byte template sync** (for built-in templates):
+   Verify minified `plugins/<id>.json` equals the string in `builtin_source_templates()` in `packages/client/src/model.blood`.
+2. **Server descriptor validation test**:
+   Add or update a test in `packages/server/src/sources_html_tests.blood` (or `sources_tests.blood`) that decodes the descriptor into `SourceInstallRequest` and asserts `validate_source_descriptor(...).is_ok()`.
+3. **Run checks**:
+   - `blood check`
+   - `cd packages/client && blood test src/model_tests.blood --engine vm`
+   - `cd packages/server && blood test src/sources_html_tests.blood` (native — 5 tests use host effects)
+   - Rebuild `packages/web/web/surface.wasm` if client code changed.
+4. **Update docs/caveats**:
+   Record upstream repo reference, any unsupported features (scrambled images, AJAX chapter pagination, premium locks), and tested URLs in `plugins/README.md` or commit message.

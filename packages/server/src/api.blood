@@ -97,6 +97,7 @@ priv const ROUTE_WORK_CHAPTERS_SYNC: u32 = 94u32
 priv const ROUTE_SOURCES_REFRESH_CHAPTERS: u32 = 95u32
 priv const ROUTE_SOURCE_POPULAR: u32 = 96u32
 priv const ROUTE_SOURCE_LATEST: u32 = 97u32
+priv const ROUTE_SOURCE_IMAGE: u32 = 98u32
 
 priv const API_CSP: str = "default-src 'none'; frame-ancestors 'none'"
 priv const ADMIN_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
@@ -355,6 +356,7 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/latest", ROUTE_SOURCE_LATEST, work_buf)?
         b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/chapters", ROUTE_SOURCE_CHAPTERS, work_buf)?
         b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/pages", ROUTE_SOURCE_PAGES, work_buf)?
+        b.add_with_plan(http.Method.Get, "/api/v1/sources/{id}/image", ROUTE_SOURCE_IMAGE, discard)?
         b.add_with_plan(http.Method.Post, "/api/v1/sources/{id}/add-to-library", ROUTE_SOURCE_ADD_TO_LIBRARY, work_buf)?
         b.add_with_plan(http.Method.Post, "/api/v1/works/{id}/chapters/sync", ROUTE_WORK_CHAPTERS_SYNC, work_buf)?
         b.add_with_plan(http.Method.Post, "/api/v1/sources/refresh-chapters", ROUTE_SOURCES_REFRESH_CHAPTERS, work_buf)?
@@ -559,6 +561,9 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         if rid == ROUTE_SOURCE_PAGES {
             return http.Outcome.Reply(handle_source_pages(req))
         }
+        if rid == ROUTE_SOURCE_IMAGE {
+            return http.Outcome.Reply(handle_source_image(req))
+        }
         if rid == ROUTE_SOURCE_ADD_TO_LIBRARY {
             return http.Outcome.Reply(handle_source_add_to_library(req))
         }
@@ -697,7 +702,7 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
         let admin_route: bool = meta.route_id == ROUTE_ADMIN_INDEX || meta.route_id == ROUTE_ADMIN_INDEX_SLASH || meta.route_id == ROUTE_ADMIN_FILE || meta.route_id == ROUTE_VIEW_INDEX || meta.route_id == ROUTE_VIEW_INDEX_SLASH || meta.route_id == ROUTE_VIEW_FILE
-        let image_route: bool = meta.route_id == ROUTE_IMAGE_COVER
+        let image_route: bool = meta.route_id == ROUTE_IMAGE_COVER || meta.route_id == ROUTE_SOURCE_IMAGE
         let page_route: bool = meta.route_id == ROUTE_ASSET_PAGE
         head = add_header(move head, "X-Content-Type-Options", "nosniff")
         head = add_header(move head, "Referrer-Policy", "no-referrer")
@@ -1698,6 +1703,75 @@ struct SourcePagesRequest {
     pub id: Option<str> = Option.None,
 }
 
+fn source_image_fetch_problem(e: SourceFetchError) -> http.Response {
+    match e {
+        .Blocked { detail } => problem_response(403u16, "Forbidden", "source_url_blocked", detail),
+        .Request { detail } => problem_response(502u16, "Bad Gateway", "source_fetch_failed", detail),
+        .TooLarge { detail } => problem_response(413u16, "Content Too Large", "source_response_too_large", detail),
+        .Timeout { detail } => problem_response(504u16, "Gateway Timeout", "source_timeout", detail),
+        .HttpStatus { status, detail } => problem_response(502u16, "Bad Gateway", "source_fetch_failed", if detail.len() > 0u64 { detail.clone() } else { "upstream returned HTTP ${status}".clone() }),
+        .InvalidUtf8 => problem_response(502u16, "Bad Gateway", "source_fetch_failed", "upstream response is not a valid image"),
+        .Network { detail } => problem_response(502u16, "Bad Gateway", "source_fetch_failed", detail),
+    }
+}
+
+fn source_image_cache_dir() -> str needs { ServerEnv } {
+    "${ServerEnv.blob_dir()}/source-images"
+}
+
+fn source_image_cache_path(key: str) -> str needs { ServerEnv } {
+    "${source_image_cache_dir()}/${key}"
+}
+
+fn source_image_cache_store(path: str, bytes: [u8]) -> bool needs { std.sys.Fs, ServerEnv } {
+    if !ensure_dir(source_image_cache_dir()) { return false }
+    try {
+        std.sys.Fs.write_atomic(path.clone(), bytes)?
+        return true
+    } catch {
+        _ => {}
+    }
+    let copy: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for i in 0..bytes.len() {
+        copy.push(bytes[i])
+    }
+    try {
+        std.sys.Fs.write(path, copy)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+fn source_image_response(move bytes: Vec<u8>, mime: str, cache_state: str) -> http.Response {
+    let r: http.Response = http.Response.bytes(200u16, move bytes).with_content_type(mime)
+    r.with_header("Cache-Control", "private, max-age=604800, immutable")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("X-Redspine-Cache", cache_state)
+}
+
+fn source_image_query_url(req: http.Request) -> Result<str, http.Response> {
+    let raw: str = match (try std.text.from_utf8_slice(req.query())) {
+        .Ok(s) => s,
+        .Err(_) => return Result.Err(error_400("malformed_request", "query string is not valid UTF-8")),
+    }
+    let pairs: Vec<(str, str)> = try {
+        http.parse_query_pairs(raw)?
+    } catch {
+        _ => return Result.Err(error_400("malformed_request", "malformed query string")),
+    }
+    for i in 0..pairs.len() {
+        if pairs[i].0 == "url" {
+            let u: str = pairs[i].1.trim().clone()
+            if u.len() == 0u64 {
+                return Result.Err(error_400("validation_failed", "url query parameter is required"))
+            }
+            return Result.Ok(u)
+        }
+    }
+    Result.Err(error_400("validation_failed", "url query parameter is required"))
+}
+
 fn source_fetch_problem(e: SourceFetchError) -> http.Response {
     match e {
         .Blocked { detail } => error_400("source_url_blocked", detail),
@@ -1763,6 +1837,53 @@ fn handle_sources_get(req: http.Request) -> http.Response needs { sql.Db, std.sy
         .None => return error_401(),
     }
     http.Response.json(200u16, SourceListResponse { items: list_source_views() })
+}
+
+/// GET /api/v1/sources/{id}/image?url=... — allowlisted source image proxy with disk cache.
+fn handle_source_image(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    let url: str = match source_image_query_url(req) {
+        .Ok(u) => u,
+        .Err(r) => return r,
+    }
+    let source: StoredSource = match get_source(source_id.clone()) {
+        .Some(s) => s,
+        .None => return error_404_detail("source not found"),
+    }
+    if !source.enabled {
+        return error_400("source_disabled", "source plugin is disabled")
+    }
+    match url_allowed_for_source(url.clone(), source.allowed_hosts.clone()) {
+        .Ok(()) => (),
+        .Err(detail) => return problem_response(403u16, "Forbidden", "source_url_blocked", detail),
+    }
+    let key: str = source_image_cache_key(source.id.clone(), url.clone())
+    let cache_path: str = source_image_cache_path(key)
+    let cached: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(cache_path.clone())?) } catch { _ => Option.None }
+    match cached {
+        .Some(bytes) => {
+            match sniff_source_image_mime(bytes.view_of()) {
+                .Some(mime) => return source_image_response(bytes, mime, "HIT".clone()),
+                .None => {}
+            }
+        },
+        .None => {},
+    }
+    let (bytes, mime): (Vec<u8>, str) = match fetch_source_image(url, source.allowed_hosts.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return source_image_fetch_problem(e),
+    }
+    let _ = source_image_cache_store(cache_path, bytes.view_of())
+    source_image_response(bytes, mime, "MISS".clone())
 }
 
 /// POST /api/v1/sources — validate and install/register a declarative plugin (disabled by default).
