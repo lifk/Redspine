@@ -1039,12 +1039,31 @@ uint64_t redspine_android_decode_image(
     uint32_t w = (uint32_t)iw;
     uint32_t h = (uint32_t)ih;
     jobject cur = bmp;
-    uint32_t longest = w > h ? w : h;
-    if (longest > max_dim) {
-        uint32_t nw = (uint32_t)(((uint64_t)w * (uint64_t)max_dim) / (uint64_t)longest);
-        uint32_t nh = (uint32_t)(((uint64_t)h * (uint64_t)max_dim) / (uint64_t)longest);
+    uint32_t max_h = (max_dim > 256u) ? 4096u : max_dim;
+    uint32_t nw = w;
+    uint32_t nh = h;
+    if (nw > max_dim) {
+        nh = (uint32_t)(((uint64_t)nh * (uint64_t)max_dim) / (uint64_t)nw);
+        nw = max_dim;
+    }
+    if (nh > max_h) {
+        nw = (uint32_t)(((uint64_t)nw * (uint64_t)max_h) / (uint64_t)nh);
+        nh = max_h;
+    }
+    if (nw == 0u) nw = 1u;
+    if (nh == 0u) nh = 1u;
+    while ((uint64_t)nw * (uint64_t)nh * 4u > out_len && (nw > 1u || nh > 1u)) {
+        if (nw >= nh && nw > 1u) {
+            nw = nw * 3u / 4u;
+            nh = (uint32_t)(((uint64_t)h * (uint64_t)nw) / (uint64_t)w);
+        } else if (nh > 1u) {
+            nh = nh * 3u / 4u;
+            nw = (uint32_t)(((uint64_t)w * (uint64_t)nh) / (uint64_t)h);
+        }
         if (nw == 0u) nw = 1u;
         if (nh == 0u) nh = 1u;
+    }
+    if (nw != w || nh != h) {
         jmethodID scale = rp_smid(env, bitmap_cls, "createScaledBitmap", "(Landroid/graphics/Bitmap;IIZ)Landroid/graphics/Bitmap;");
         if (scale == NULL) goto done;
         jobject sb = (*env)->CallStaticObjectMethod(env, bitmap_cls, scale, bmp, (jint)nw, (jint)nh, (jboolean)1);
