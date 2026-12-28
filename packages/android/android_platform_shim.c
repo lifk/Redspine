@@ -1351,6 +1351,102 @@ uint64_t redspine_android_platform_share_download(
     return ok;
 }
 
+uint64_t redspine_android_download_update_apk(
+    const uint8_t *url_ptr, size_t url_len,
+    const uint8_t *sha_ptr, size_t sha_len,
+    const uint8_t *name_ptr, size_t name_len) {
+    uint64_t ok = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 64) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpDownloadUpdateApk",
+                                   "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I");
+            jstring jurl = rp_new_jstring(env, url_ptr, url_len);
+            jstring jsha = rp_new_jstring(env, sha_ptr, sha_len);
+            jstring jname = rp_new_jstring(env, name_ptr, name_len);
+            if (mid != NULL && jurl != NULL && jsha != NULL && jname != NULL) {
+                jint started = (*env)->CallIntMethod(env, activity, mid, jurl, jsha, jname);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && started > 0) ok = 1u;
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ok;
+}
+
+uint64_t redspine_android_update_download_status(void) {
+    uint64_t status = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpUpdateStatus", "()I");
+            if (mid != NULL) {
+                jint value = (*env)->CallIntMethod(env, activity, mid);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && value > 0) status = (uint64_t)value;
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return status;
+}
+
+static uint64_t rp_update_download_text(
+    const char *method, uint8_t *out, size_t out_cap) {
+    uint64_t need = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, method, "()Ljava/lang/String;");
+            if (mid != NULL) {
+                jstring result = (jstring)(*env)->CallObjectMethod(env, activity, mid);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && result != NULL) {
+                    const char *utf = (*env)->GetStringUTFChars(env, result, NULL);
+                    if (utf != NULL) {
+                        size_t n = strlen(utf);
+                        need = (uint64_t)n;
+                        if (out != NULL && out_cap > 0u) {
+                            size_t copy = n < out_cap ? n : out_cap;
+                            memcpy(out, utf, copy);
+                        }
+                        (*env)->ReleaseStringUTFChars(env, result, utf);
+                    }
+                }
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return need;
+}
+
+uint64_t redspine_android_update_download_message(uint8_t *out, size_t out_cap) {
+    return rp_update_download_text("rpUpdateMessage", out, out_cap);
+}
+
+uint64_t redspine_android_update_download_error(uint8_t *out, size_t out_cap) {
+    return rp_update_download_text("rpUpdateError", out, out_cap);
+}
+
 uint64_t redspine_android_platform_window_insets(void) {
     uint64_t packed = 0u;
     bool attached = false;

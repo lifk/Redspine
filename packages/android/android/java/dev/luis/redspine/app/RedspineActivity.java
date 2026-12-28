@@ -6,6 +6,7 @@ import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -15,6 +16,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.view.DisplayCutout;
 import android.view.View;
 import android.view.Window;
@@ -25,9 +27,15 @@ import android.view.WindowManager;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLConnection;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import javax.net.ssl.HttpsURLConnection;
 
 /**
  * Tiny host bridge for Android platform actions that require an Activity result or
@@ -38,10 +46,22 @@ public class RedspineActivity extends NativeActivity {
     private static final int RP_REQ_PICK = 4201;
     private static final long RP_BOOK_MAX = 32L * 1024L * 1024L;
     private static final long RP_COVER_MAX = 2L * 1024L * 1024L;
+    private static final long RP_UPDATE_MAX = 100L * 1024L * 1024L;
+    private static final int RP_UPDATE_MAX_REDIRECTS = 5;
+    private static final String RP_APK_MIME = "application/vnd.android.package-archive";
+    private static final int RP_UPDATE_IDLE = 0;
+    private static final int RP_UPDATE_DOWNLOADING = 1;
+    private static final int RP_UPDATE_DONE = 2;
+    private static final int RP_UPDATE_ERROR = 3;
+    private static final int RP_UPDATE_NEEDS_PERMISSION = 4;
 
     private volatile boolean rpPickReady = false;
     private volatile String rpPickKind = "book";
     private volatile boolean rpFullscreen = false;
+    private final Object rpUpdateLock = new Object();
+    private volatile int rpUpdateState = RP_UPDATE_IDLE;
+    private volatile String rpUpdateNote = "";
+    private volatile String rpUpdateErr = "";
     private final Object rpInsetsLock = new Object();
     private long rpInsetsPacked = 0L;
     private boolean rpInsetsValid = false;
@@ -469,6 +489,294 @@ public class RedspineActivity extends NativeActivity {
             return true;
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    private void rpUpdateSet(int state, String note, String error) {
+        synchronized (rpUpdateLock) {
+            rpUpdateState = state;
+            rpUpdateNote = note == null ? "" : note;
+            rpUpdateErr = error == null ? "" : error;
+        }
+    }
+
+    public int rpUpdateStatus() {
+        synchronized (rpUpdateLock) {
+            return rpUpdateState;
+        }
+    }
+
+    public String rpUpdateMessage() {
+        synchronized (rpUpdateLock) {
+            return rpUpdateNote;
+        }
+    }
+
+    public String rpUpdateError() {
+        synchronized (rpUpdateLock) {
+            return rpUpdateErr;
+        }
+    }
+
+    /**
+     * Starts an asynchronous HTTPS APK download and installer launch. Returns 1 when the
+     * background download was accepted, 0 when it was rejected immediately; progress is
+     * reported through rpUpdateStatus()/rpUpdateMessage()/rpUpdateError().
+     */
+    public int rpDownloadUpdateApk(String urlStr, String sha256Hex, String fileName) {
+        String url = urlStr == null ? "" : urlStr.trim();
+        if (!url.startsWith("https://")) {
+            rpUpdateSet(RP_UPDATE_ERROR, "", "Update download requires an HTTPS URL");
+            return 0;
+        }
+        final String safeName = safeFileName(fileName, "Redspine-update.apk");
+        final String expectedSha = sha256Hex == null ? "" : sha256Hex.trim();
+        synchronized (rpUpdateLock) {
+            if (rpUpdateState == RP_UPDATE_DOWNLOADING) {
+                return 0;
+            }
+            rpUpdateState = RP_UPDATE_DOWNLOADING;
+            rpUpdateNote = "Downloading update…";
+            rpUpdateErr = "";
+        }
+        try {
+            Thread worker = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    rpDownloadUpdateRun(url, expectedSha, safeName);
+                }
+            }, "redspine-update-download");
+            worker.setDaemon(true);
+            worker.start();
+            return 1;
+        } catch (Throwable e) {
+            rpUpdateSet(RP_UPDATE_ERROR, "", "Could not start the update download");
+            return 0;
+        }
+    }
+
+    private static String rpHex(byte[] bytes) {
+        final char[] digits = "0123456789abcdef".toCharArray();
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xff;
+            out[i * 2] = digits[v >>> 4];
+            out[i * 2 + 1] = digits[v & 0x0f];
+        }
+        return new String(out);
+    }
+
+    private void rpDownloadUpdateRun(String urlStr, String expectedSha, String safeName) {
+        File tmp = null;
+        HttpURLConnection conn = null;
+        InputStream in = null;
+        OutputStream out = null;
+        try {
+            File cacheDir = getCacheDir();
+            if (cacheDir == null) cacheDir = getFilesDir();
+            tmp = new File(cacheDir, "rp-update-" + System.nanoTime() + ".apk");
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            String current = urlStr;
+            int redirects = 0;
+            for (;;) {
+                URL url = new URL(current);
+                if (!"https".equalsIgnoreCase(url.getProtocol())) {
+                    throw new IOException("Update download requires an HTTPS URL");
+                }
+                URLConnection raw = url.openConnection();
+                if (!(raw instanceof HttpsURLConnection)) {
+                    throw new IOException("Update download requires HTTPS");
+                }
+                HttpURLConnection c = (HttpURLConnection) raw;
+                c.setInstanceFollowRedirects(false);
+                c.setConnectTimeout(15000);
+                c.setReadTimeout(30000);
+                c.setRequestMethod("GET");
+                c.setRequestProperty("User-Agent", "Redspine-Android");
+                c.setRequestProperty("Accept", RP_APK_MIME + ", */*");
+                int code = c.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String location = c.getHeaderField("Location");
+                    c.disconnect();
+                    if (location == null || location.trim().isEmpty()) {
+                        throw new IOException("Update redirect did not include a location");
+                    }
+                    if (redirects >= RP_UPDATE_MAX_REDIRECTS) {
+                        throw new IOException("Update download redirected too many times");
+                    }
+                    URL next = new URL(url, location.trim());
+                    if (!"https".equalsIgnoreCase(next.getProtocol())) {
+                        throw new IOException("Update redirect must use HTTPS");
+                    }
+                    current = next.toString();
+                    redirects++;
+                    continue;
+                }
+                if (code != 200) {
+                    c.disconnect();
+                    throw new IOException("Update download failed: HTTP " + code);
+                }
+                long declared = c.getContentLengthLong();
+                if (declared > RP_UPDATE_MAX) {
+                    c.disconnect();
+                    throw new IOException("Update APK is too large (limit 100 MB)");
+                }
+                conn = c;
+                break;
+            }
+            if (conn == null) throw new IOException("Update download failed");
+            in = conn.getInputStream();
+            if (in == null) throw new IOException("Update download returned no data");
+            out = new FileOutputStream(tmp, false);
+            byte[] buf = new byte[65536];
+            long total = 0L;
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > RP_UPDATE_MAX) {
+                    throw new IOException("Update APK is too large (limit 100 MB)");
+                }
+                md.update(buf, 0, n);
+                out.write(buf, 0, n);
+            }
+            out.flush();
+            out.close();
+            out = null;
+            in.close();
+            in = null;
+            conn.disconnect();
+            conn = null;
+            if (total <= 0L) throw new IOException("Update download was empty");
+            String actual = rpHex(md.digest());
+            if (!expectedSha.isEmpty() && !actual.equalsIgnoreCase(expectedSha)) {
+                throw new IOException("Update APK SHA-256 mismatch");
+            }
+            String savedUri = rpSaveUpdateApk(tmp, safeName);
+            if (savedUri == null || savedUri.isEmpty()) {
+                throw new IOException("Could not save the update APK to Downloads");
+            }
+            tmp.delete();
+            tmp = null;
+            final Uri item = Uri.parse(savedUri);
+            boolean canInstall;
+            try {
+                PackageManager pm = getPackageManager();
+                canInstall = pm != null && pm.canRequestPackageInstalls();
+            } catch (Throwable ignored) {
+                canInstall = false;
+            }
+            if (canInstall) {
+                rpUpdateSet(RP_UPDATE_DOWNLOADING, "Update downloaded. Opening installer…", "");
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            Intent install = new Intent(Intent.ACTION_VIEW);
+                            install.setDataAndType(item, RP_APK_MIME);
+                            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                            try {
+                                install.setClipData(ClipData.newUri(getContentResolver(), safeName, item));
+                            } catch (Throwable ignored) {
+                            }
+                            startActivity(install);
+                            rpUpdateSet(RP_UPDATE_DONE, "Update downloaded. Opened the installer for " + safeName + ".", "");
+                        } catch (Throwable e) {
+                            rpUpdateSet(RP_UPDATE_ERROR, "", "Update saved to Downloads, but the installer could not open");
+                        }
+                    }
+                });
+            } else {
+                final String note = "Update saved to Downloads. Enable \"Install unknown apps\" for Redspine to finish installing.";
+                rpUpdateSet(RP_UPDATE_NEEDS_PERMISSION, note, "");
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            Intent settings = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                            settings.setData(Uri.parse("package:" + getPackageName()));
+                            settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(settings);
+                        } catch (Throwable first) {
+                            try {
+                                Intent fallback = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                startActivity(fallback);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                });
+            }
+        } catch (Throwable e) {
+            String detail = e.getMessage();
+            if (detail == null || detail.trim().isEmpty()) detail = "Update download failed";
+            rpUpdateSet(RP_UPDATE_ERROR, "", detail);
+        } finally {
+            try { if (out != null) out.close(); } catch (Throwable ignored) {}
+            try { if (in != null) in.close(); } catch (Throwable ignored) {}
+            try { if (conn != null) conn.disconnect(); } catch (Throwable ignored) {}
+            if (tmp != null) {
+                try { tmp.delete(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private String rpSaveUpdateApk(File src, String safeName) {
+        try {
+            ContentResolver cr = getContentResolver();
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                values.put(MediaStore.Downloads.MIME_TYPE, RP_APK_MIME);
+                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Redspine");
+                values.put(MediaStore.Downloads.IS_PENDING, 1);
+                Uri item = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (item == null) return null;
+                InputStream in = null;
+                OutputStream out = null;
+                try {
+                    out = cr.openOutputStream(item);
+                    if (out == null) {
+                        cr.delete(item, null, null);
+                        return null;
+                    }
+                    in = new FileInputStream(src);
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    out.flush();
+                    out.close();
+                    out = null;
+                    in.close();
+                    in = null;
+                    values.clear();
+                    values.put(MediaStore.Downloads.IS_PENDING, 0);
+                    cr.update(item, values, null, null);
+                    return item.toString();
+                } catch (Throwable e) {
+                    try { if (out != null) out.close(); } catch (Throwable ignored) {}
+                    try { if (in != null) in.close(); } catch (Throwable ignored) {}
+                    try { cr.delete(item, null, null); } catch (Throwable ignored) {}
+                    return null;
+                }
+            }
+            File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Redspine");
+            if (!dir.exists() && !dir.mkdirs()) return null;
+            File dst = new File(dir, safeName);
+            try (InputStream in = new FileInputStream(src);
+                 OutputStream out = new FileOutputStream(dst, false)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, RP_APK_MIME);
+            values.put(MediaStore.MediaColumns.DATA, dst.getAbsolutePath());
+            Uri item = cr.insert(MediaStore.Files.getContentUri("external"), values);
+            return item == null ? null : item.toString();
+        } catch (Throwable e) {
+            return null;
         }
     }
 }

@@ -117,6 +117,10 @@ pub shareable extern service AndroidPlatform {
     priv fn pick_clear() -> u64 = "redspine_android_platform_pick_clear";
     priv fn save_download(name: [u8], mime: [u8], src: [u8], mut out: [u8]) -> u64 = "redspine_android_platform_save_download";
     priv fn share_download(uri: [u8], mime: [u8], title: [u8]) -> u64 = "redspine_android_platform_share_download";
+    priv fn download_update_apk(url: [u8], sha256: [u8], file_name: [u8]) -> u64 = "redspine_android_download_update_apk";
+    priv fn update_download_status() -> u64 = "redspine_android_update_download_status";
+    priv fn update_download_message(mut out: [u8]) -> u64 = "redspine_android_update_download_message";
+    priv fn update_download_error(mut out: [u8]) -> u64 = "redspine_android_update_download_error";
     priv fn window_insets() -> u64 = "redspine_android_platform_window_insets";
     priv fn set_fullscreen(enabled: u64) -> u64 = "redspine_android_platform_set_fullscreen";
     priv fn cutout_top() -> u64 = "redspine_android_platform_cutout_top";
@@ -1198,9 +1202,71 @@ priv fn do_check_update(mut s: redspine_android_core.AppState) needs { std.sys.N
     }
 }
 
+priv fn platform_update_text(use_error: bool) -> str needs { AndroidPlatform } {
+    let buf = std.bytes.Bytes.zeroed(512u64)
+    let n = if use_error {
+        AndroidPlatform.update_download_error(mut buf.slice_mut(0u64, 512u64))
+    } else {
+        AndroidPlatform.update_download_message(mut buf.slice_mut(0u64, 512u64))
+    }
+    if n == 0u64 { return "".clone() }
+    let len = if n > 512u64 { 512u64 } else { n }
+    try { std.bytes.to_str(buf.view_of()[0..len])? } catch { _ => "".clone() }
+}
+
+priv fn do_download_update(mut s: redspine_android_core.AppState) needs { AndroidPlatform } {
+    if !s.update_available || s.update_download_url.len == 0u64 {
+        redspine_android_core.update(mut s, redspine_android_core.Msg.UpdateDownloadFailed("No update download is available".clone()))
+        return
+    }
+    let name = if s.update_latest_name.len > 0u64 {
+        "Redspine-${s.update_latest_name}.apk".clone()
+    } else {
+        "Redspine-update.apk".clone()
+    }
+    let url_b: [u8] = s.update_download_url.clone()
+    let sha_b: [u8] = s.update_sha256.clone()
+    let name_b: [u8] = name.clone()
+    if AndroidPlatform.download_update_apk(url_b, sha_b, name_b) == 0u64 {
+        let err = platform_update_text(true)
+        let msg = if err.len > 0u64 { err } else { "Could not start the update download".clone() }
+        redspine_android_core.update(mut s, redspine_android_core.Msg.UpdateDownloadFailed(msg))
+        return
+    }
+    s.update_downloading = true
+    s.update_download_note = "Downloading update…".clone()
+    s.update_download_error = ""
+}
+
+priv fn poll_update_download(mut h: AppHost) -> bool needs { AndroidPlatform } {
+    if !h.state.update_downloading { return false }
+    let status = AndroidPlatform.update_download_status()
+    if status == 1u64 { return false }
+    if status == 2u64 || status == 4u64 {
+        let note = platform_update_text(false)
+        let msg = if note.len > 0u64 {
+            note
+        } else if status == 4u64 {
+            "Update saved to Downloads. Enable \"Install unknown apps\" for Redspine.".clone()
+        } else {
+            "Update downloaded. Follow the system installer to finish.".clone()
+        }
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateDownloadCompleted(msg))
+        return true
+    }
+    if status == 3u64 {
+        let err = platform_update_text(true)
+        let msg = if err.len > 0u64 { err } else { "Update download failed".clone() }
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateDownloadFailed(msg))
+        return true
+    }
+    redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateDownloadFailed("Update download did not start".clone()))
+    true
+}
+
 priv fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform } {
     let guard: u64 = 0u64
-    while (s.want_pair || s.want_refresh || s.want_status || s.want_overview || s.want_forget || s.want_open_book || s.want_reader_refresh || s.want_sync || s.want_check_update) && guard < 16u64 {
+    while (s.want_pair || s.want_refresh || s.want_status || s.want_overview || s.want_forget || s.want_open_book || s.want_reader_refresh || s.want_sync || s.want_check_update || s.want_download_update) && guard < 16u64 {
         guard += 1u64
         if s.want_forget {
             s.want_forget = false
@@ -1213,6 +1279,11 @@ priv fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.N
         if s.want_check_update {
             s.want_check_update = false
             do_check_update(mut s)
+            continue
+        }
+        if s.want_download_update {
+            s.want_download_update = false
+            do_download_update(mut s)
             continue
         }
         if s.want_pair {
@@ -1985,6 +2056,9 @@ priv fn shared_status_text(h: AppHost) -> str {
     out.push("shared_app_update_checked=${if h.client.app_update_checked { "1" } else { "0" }}\n")
     out.push("shared_app_update_available=${if h.client.app_update_available { "1" } else { "0" }}\n")
     out.push("shared_app_update_error=${redspine_android_core.one_line(h.client.app_update_error.clone())}\n")
+    out.push("shared_app_update_downloading=${if h.client.app_update_downloading { "1" } else { "0" }}\n")
+    out.push("shared_app_update_download_note=${redspine_android_core.one_line(h.client.app_update_download_note.clone())}\n")
+    out.push("shared_app_update_download_error=${redspine_android_core.one_line(h.client.app_update_download_error.clone())}\n")
     out.push("shared_reader_theme=${h.client.app_reader_theme}\n")
     out.push("shared_reader_font=${h.client.app_reader_font}\n")
     out.push("shared_upload_busy=${if h.client.upload_busy { "1" } else { "0" }}\n")
@@ -2076,6 +2150,9 @@ priv fn sync_client_platform_fields(mut h: AppHost) needs { AndroidPlatform } {
     h.client.app_update_code = h.state.update_latest_code
     h.client.app_update_url = h.state.update_download_url.clone()
     h.client.app_update_error = h.state.update_error.clone()
+    h.client.app_update_downloading = h.state.update_downloading
+    h.client.app_update_download_note = h.state.update_download_note.clone()
+    h.client.app_update_download_error = h.state.update_download_error.clone()
 }
 
 priv fn start_client_session(mut h: AppHost) needs { AndroidPlatform } {
@@ -2282,6 +2359,11 @@ priv fn client_auth_lost(mut h: AppHost, handle: u64, message: str) -> u32 needs
 }
 
 priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, Pdfium } {
+    if poll_update_download(mut h) {
+        sync_client_platform_fields(mut h)
+        write_status(h.state)
+        h.client_surface.inner.window.invalidate()
+    }
     apply_client_reader_prefs(mut h)
     if h.client.read_request_id.len() > 0u64 {
         let id = h.client.read_request_id.clone()
@@ -2338,6 +2420,16 @@ priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.Win
                 sync_client_platform_fields(mut h)
             }
         }
+    }
+    if h.client.want_app_update_download {
+        h.client.want_app_update_download = false
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.DownloadUpdate)
+        if h.state.want_download_update {
+            process_pending(mut h.state)
+            write_status(h.state)
+        }
+        sync_client_platform_fields(mut h)
+        h.client_surface.inner.window.invalidate()
     }
     if h.client.want_share_download {
         h.client.want_share_download = false
@@ -2425,6 +2517,9 @@ priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: boo
     let out_req = client_surface_requests(mut h)
     if changed || cover_pending { out_req = out_req | ui.android.REQ_WANTS_FRAME }
     if h.media_stage != MediaStage.None { out_req = out_req | ui.android.REQ_WANTS_FRAME }
+    if h.state.update_downloading || h.client.app_update_downloading {
+        out_req = out_req | ui.android.REQ_WANTS_FRAME
+    }
     out_req
 }
 
@@ -2662,7 +2757,7 @@ pub fn android_event(
                     h.surface.frame(h.state, handle)
                 } else {
                     let pending = h.state.want_pair || h.state.want_refresh || h.state.want_status || h.state.want_overview ||
-                        h.state.want_forget || h.state.want_open_book || h.state.want_reader_refresh || h.state.want_sync || h.state.want_check_update
+                        h.state.want_forget || h.state.want_open_book || h.state.want_reader_refresh || h.state.want_sync || h.state.want_check_update || h.state.want_download_update
                     if pending {
                         h.surface.frame(h.state, handle)
                         process_pending(mut h.state)
