@@ -16,6 +16,7 @@ typedef struct AndroidImage {
 
 typedef struct AndroidImages {
     AndroidImage slots[ANDROID_IMAGE_SLOTS];
+    uint64_t slot_gen[ANDROID_IMAGE_SLOTS];
     uint32_t bytes;
     uint64_t generation;
 } AndroidImages;
@@ -43,6 +44,7 @@ static inline uint32_t android_image_put(AndroidImages *images, uint64_t id,
     *slot = (AndroidImage){ copy, (uint32_t)w, (uint32_t)h };
     images->bytes = other + (uint32_t)len;
     images->generation++;
+    images->slot_gen[id - 1] = images->generation;
     return (uint32_t)id;
 }
 
@@ -62,6 +64,30 @@ static inline uint32_t android_image_put_slot(AndroidImages *images, uint64_t id
     *slot = (AndroidImage){ copy, (uint32_t)w, (uint32_t)h };
     images->bytes = other + (uint32_t)len;
     images->generation++;
+    images->slot_gen[id - 1] = images->generation;
+    return (uint32_t)id;
+}
+
+// Adopt an already-allocated RGBA buffer (from the async image worker). Takes
+// ownership of rgba in every case, including validation failure.
+static inline uint32_t android_image_put_slot_owned(AndroidImages *images, uint64_t id,
+    uint8_t *rgba, uint64_t len, uint64_t w, uint64_t h) {
+    if (!images || !rgba || !w || !h || w > 16384 || h > 16384 || len != w * h * 4 ||
+        id == 0 || id > ANDROID_IMAGE_SLOTS) {
+        free(rgba);
+        return 0;
+    }
+    AndroidImage *slot = &images->slots[id - 1];
+    uint32_t other = images->bytes - android_image_bytes(*slot);
+    if (len > ANDROID_IMAGE_BYTES - other) {
+        free(rgba);
+        return 0;
+    }
+    free(slot->rgba);
+    *slot = (AndroidImage){ rgba, (uint32_t)w, (uint32_t)h };
+    images->bytes = other + (uint32_t)len;
+    images->generation++;
+    images->slot_gen[id - 1] = images->generation;
     return (uint32_t)id;
 }
 
@@ -73,5 +99,6 @@ static inline uint64_t android_image_release(AndroidImages *images, uint64_t id)
     free(slot->rgba);
     *slot = (AndroidImage){0};
     images->generation++;
+    images->slot_gen[id - 1] = images->generation;
     return 1;
 }

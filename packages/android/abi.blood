@@ -27,6 +27,8 @@ struct AppHost {
     fullscreen_active: bool
     client_cover_tried: Vec<str>
     client_cover_slots: Vec<str>
+    client_covers_payload: str
+    client_covers_retry: bool
     last_src_fetch_url: str
     last_src_fetch_bytes: Vec<u8>
     reader_scroll_y: f32
@@ -164,9 +166,16 @@ pub shareable extern service AndroidImgQ {
     priv fn res_key(h: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "redspine_android_imgq_res_key";
     priv fn res_rgba_len(h: std.ffi.MutPtr<u8>) -> u64 = "redspine_android_imgq_res_rgba_len";
     priv fn res_rgba_copy(h: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "redspine_android_imgq_res_rgba_copy";
+    priv fn res_rgba_detach(h: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "redspine_android_imgq_res_rgba_detach";
     priv fn res_free(h: std.ffi.MutPtr<u8>) = "redspine_android_imgq_res_free";
+    priv fn retain(payload: [u8]) = "redspine_android_imgq_retain";
     priv fn busy() -> u64 = "redspine_android_imgq_busy";
     priv fn clear() = "redspine_android_imgq_clear";
+}
+
+/// GPU external-slot upload that adopts an async-queue RGBA allocation (zero copy).
+pub shareable extern service AndroidGpu {
+    priv fn upload_external_owned(handle: u64, slot: u32, pixels: std.ffi.MutPtr<u8>, len: u64, w: u64, h: u64, order: u64) -> u64 = "blood_android_upload_external_owned";
 }
 
 /// Android platform intents / installed package metadata (version check + update download).
@@ -189,6 +198,7 @@ pub shareable extern service AndroidPlatform {
     priv fn cutout_top() -> u64 = "redspine_android_platform_cutout_top";
     priv fn poll_reader_zoom() -> u64 = "redspine_android_platform_poll_reader_zoom";
     priv fn poll_reader_pan_x() -> u64 = "redspine_android_platform_poll_reader_pan_x";
+    priv fn reader_gesture_active() -> u64 = "redspine_android_platform_reader_gesture_active";
     priv fn reset_reader_gesture() -> u64 = "redspine_android_platform_reset_reader_gesture";
 }
 
@@ -1976,10 +1986,9 @@ priv fn join_server_url(server_url: str, path: str) -> str {
     base
 }
 
-priv fn poll_async_imgq(mut h: AppHost, handle: u64, max_uploads: u64) -> bool needs { ui.WindowHost, AndroidImgQ } {
+priv fn poll_async_imgq(mut h: AppHost, handle: u64, max_uploads: u64, payload: str) -> bool needs { ui.WindowHost, AndroidImgQ, AndroidGpu } {
     let uploaded = false
     let count = 0u64
-    let payload = redspine_client.ui.covers_payload(h.client)
     while count < max_uploads {
         let res_opt = AndroidImgQ.poll()
         let res_ptr = match res_opt {
@@ -2001,14 +2010,16 @@ priv fn poll_async_imgq(mut h: AppHost, handle: u64, max_uploads: u64) -> bool n
             let w = AndroidImgQ.res_w(res_ptr).to_u64()
             let hh = AndroidImgQ.res_h(res_ptr).to_u64()
             let rgba_len = AndroidImgQ.res_rgba_len(res_ptr)
-            if w > 0u64 && hh > 0u64 && rgba_len == w * hh * 4u64 && rgba_len <= 16_777_216u64 {
-                let rgba = std.bytes.Bytes.zeroed(rgba_len)
-                let copied = AndroidImgQ.res_rgba_copy(res_ptr, mut rgba.slice_mut(0u64, rgba_len))
-                if copied == rgba_len {
-                    if upload_client_external(handle, slot, rgba.view_of()[0..rgba_len], w, hh) {
-                        cover_slot_set(mut h, slot, url)
-                        uploaded = true
+            if w > 0u64 && hh > 0u64 && w <= 16384u64 && hh <= 16384u64 &&
+                rgba_len == w * hh * 4u64 && rgba_len <= 16_777_216u64 {
+                match AndroidImgQ.res_rgba_detach(res_ptr) {
+                    .Some(pixels) => {
+                        if AndroidGpu.upload_external_owned(handle, slot, pixels, rgba_len, w, hh, 0u64) != 0u64 {
+                            cover_slot_set(mut h, slot, url)
+                            uploaded = true
+                        }
                     }
+                    .None => {}
                 }
             }
         }
@@ -2018,7 +2029,7 @@ priv fn poll_async_imgq(mut h: AppHost, handle: u64, max_uploads: u64) -> bool n
 }
 
 // Returns true when cover work remains or slot content changed, so the host schedules another frame.
-priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool, bool) needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode, AndroidImgQ } {
+priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool, bool) needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode, AndroidImgQ, AndroidGpu } {
     if !h.client_started { return (false, false) }
     if !h.client.reader_open {
         if h.last_src_fetch_url.len() > 0u64 {
@@ -2028,6 +2039,17 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool
         h.last_src_fetch_bytes.clear()
     }
     let payload = redspine_client.ui.covers_payload(h.client)
+    let server_trim = h.state.server_url.trim().clone()
+    let use_async = server_trim.starts_with("https://") || server_trim.starts_with("http://")
+    let payload_changed = payload != h.client_covers_payload
+    if use_async && !payload_changed && !h.client_covers_retry {
+        let changed_fast = poll_async_imgq(mut h, handle, 2u64, payload.clone())
+        return (changed_fast, AndroidImgQ.busy() > 0u64)
+    }
+    let payload_b: [u8] = payload
+    AndroidImgQ.retain(payload_b)
+    h.client_covers_payload = payload.clone()
+    h.client_covers_retry = false
     let desired_slots = Vec.new<u32>()
     let desired_urls = Vec.new<str>()
     let i = 0u64
@@ -2049,7 +2071,7 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool
         }
         i = if end < payload.len { end + 1u64 } else { payload.len }
     }
-    let changed = poll_async_imgq(mut h, handle, 2u64)
+    let changed = poll_async_imgq(mut h, handle, 2u64, payload.clone())
     // Drop slots that left the screen or point at a different URL, clearing their GPU texture
     // and retry state so returning to a screen fetches and paints the right cover again.
     let kept = Vec.new<str>()
@@ -2070,7 +2092,6 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool
         }
     }
     h.client_cover_slots = move kept
-    let use_async = h.state.server_url.trim().starts_with("https://")
     if use_async {
         let queued_any = false
         for j in 0..desired_slots.len() {
@@ -2092,10 +2113,11 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool
                 queued_any = true
             } else {
                 queued_any = true
+                h.client_covers_retry = true
                 break
             }
         }
-        return (changed, queued_any || AndroidImgQ.busy() > 0u64)
+        return (changed, queued_any || AndroidImgQ.busy() > 0u64 || h.client_covers_retry)
     }
     let http_budget = budget_in
     let decode_budget = 4u64
@@ -2835,6 +2857,8 @@ priv fn start_client_session(mut h: AppHost) needs { AndroidPlatform } {
     h.client.inset_right = 0.0
     h.client_cover_tried.clear()
     h.client_cover_slots.clear()
+    h.client_covers_payload = "".clone()
+    h.client_covers_retry = false
     h.last_src_fetch_url = ""
     h.last_src_fetch_bytes.clear()
     h.last_status = ""
@@ -2862,6 +2886,8 @@ priv fn reset_client_session(mut h: AppHost) needs { AndroidHttps } {
     h.client_started = false
     h.client_cover_tried.clear()
     h.client_cover_slots.clear()
+    h.client_covers_payload = "".clone()
+    h.client_covers_retry = false
     h.last_src_fetch_url = ""
     h.last_src_fetch_bytes.clear()
     h.client_view_w = 0.0
@@ -3082,7 +3108,9 @@ priv fn sync_reader_scroll_state(mut h: AppHost, dy_dp: f32) {
         }
         acc_y = acc_y + step_h
     }
+    let old_page = h.client.reader_current_page
     h.client.reader_current_page = cur_pi
+    if cur_pi != old_page { h.covers_dirty = true }
     let win = redspine_client.ui.READER_SLOT_WINDOW
     let cur_start = h.client.reader_window_start
     let max_start = if np > win { np - win } else { 0u64 }
@@ -3287,9 +3315,12 @@ priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.Win
     0u32
 }
 
-priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: bool, quiet_scroll: bool, kind: u32) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, AndroidImgQ } {
+priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: bool, quiet_scroll: bool, kind: u32) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, AndroidImgQ, AndroidGpu } {
     sync_fullscreen(mut h, h.client.reader_open)
-    sync_client_viewport(mut h, handle)
+    let gesture_active = h.client.reader_open && AndroidPlatform.reader_gesture_active() != 0u64
+    let is_tick = kind == ui.engine.EV_TICK
+    let interactive_tick = is_tick && (quiet_scroll || gesture_active)
+    if !interactive_tick { sync_client_viewport(mut h, handle) }
     let zoom_changed = false
     let pan_changed = false
     if h.client.reader_open {
@@ -3317,21 +3348,39 @@ priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: boo
         h.client.reader_pan_x = 0.0
         pan_changed = true
     }
-    if quiet_scroll {
-        // During an active drag/fling, never block on HTTP or decoding. Still upload up to
-        // 2 already-decoded RGBA buffers from the background worker so tiles appear live.
-        let uploaded = poll_async_imgq(mut h, handle, 2u64)
+    // Mark the scene dirty before stepping so this same tick paints the new zoom/pan
+    // instead of deferring it to an extra vsync.
+    if zoom_changed || pan_changed { h.client_surface.inner.window.invalidate() }
+    if interactive_tick {
+        // Active pinch/double-tap-drag and scroll/fling frames render immediately and skip
+        // network, status I/O and gesture-blocking decode/upload bursts. During a scroll
+        // tail, prefetch/upload covers inline only when the reader is not pinching.
+        let cover_changed = false
+        let cover_pending = false
+        if quiet_scroll && !gesture_active && h.covers_dirty {
+            let cover_res = sync_client_covers(mut h, handle, 2u64)
+            cover_changed = cover_res.0
+            cover_pending = cover_res.1
+            h.covers_dirty = cover_pending
+        }
+        if cover_changed { h.client_surface.inner.window.invalidate() }
         h.client_surface.step(h.client, handle)
         h.client_surface.show(handle)
-        if zoom_changed || pan_changed || uploaded { h.client_surface.inner.window.invalidate() }
-        return client_surface_requests(mut h) | ui.android.REQ_WANTS_FRAME
+        let req = client_surface_requests(mut h)
+        if quiet_scroll || cover_pending || h.client_req_pending != 0u64 || h.open_stage != 0u8 {
+            req = req | ui.android.REQ_WANTS_FRAME
+        }
+        if h.media_stage != MediaStage.None { req = req | ui.android.REQ_WANTS_FRAME }
+        if h.state.update_downloading || h.client.app_update_downloading {
+            req = req | ui.android.REQ_WANTS_FRAME
+        }
+        return req
     }
     sync_client_platform_fields(mut h)
     // Paint this event's own state change first (navigation, press, sheet open/close)
     // so input feedback never waits behind socket I/O or cover decoding.
     h.client_surface.step(h.client, handle)
     h.client_surface.show(handle)
-    let is_tick = kind == ui.engine.EV_TICK
     let still_moving = ui.Scene.wants_frame_now(h.client_surface.inner.window)
     let media_active = h.media_stage != MediaStage.None
     if is_tick && still_moving && !media_active {
@@ -3340,15 +3389,18 @@ priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: boo
         if h.client_req_pending != 0u64 { return anim_req | ui.android.REQ_WANTS_FRAME }
         return anim_req
     }
-    let changed = zoom_changed || pan_changed
+    let pre_drawn = zoom_changed || pan_changed
+    let changed = pre_drawn
+    let post_changed = false
     if media_active {
-        if advance_client_media(mut h) { changed = true }
+        if advance_client_media(mut h) { changed = true; post_changed = true }
     }
     let serviced_now = false
     if !is_tick || !still_moving {
         let serviced = service_client_requests(mut h)
         if serviced {
             changed = true
+            post_changed = true
             serviced_now = true
             if h.state.paired && h.state.token.len > 0u64 && h.state.outbox.len() > 0u64 && !h.state.want_sync {
                 // Shared shell activity (for example its Refresh action) is also a natural retry point
@@ -3360,17 +3412,18 @@ priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: boo
             process_pending_host(mut h)
             write_status(h.state)
             changed = true
+            post_changed = true
         }
     }
     if h.client.screen == redspine_client.model.Screen.Login || h.client.screen == redspine_client.model.Screen.Setup {
         let msg: str = if h.client.login_error.len() > 0u64 { h.client.login_error.clone() } else { "Session expired. Pair this device again.".clone() }
         return client_auth_lost(mut h, handle, msg)
     }
-    if serviced_now || (!is_tick && changed) { h.covers_dirty = true }
+    if serviced_now || (!is_tick && kind != ui.engine.EV_MOVE && kind != ui.engine.EV_SCROLL && kind != ui.engine.EV_DOWN) { h.covers_dirty = true }
     let cover_pending = false
     if allow_covers && h.covers_dirty && is_tick && !still_moving {
         let cover_res = sync_client_covers(mut h, handle, 1u64)
-        if cover_res.0 { changed = true }
+        if cover_res.0 { changed = true; post_changed = true }
         cover_pending = cover_res.1
         h.covers_dirty = cover_pending
     } else if allow_covers && h.covers_dirty {
@@ -3382,9 +3435,9 @@ priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: boo
         write_shared_status_if_changed(mut h)
         if is_tick { h.last_status_tick_ns = now_ns }
     }
-    if changed { h.client_surface.inner.window.invalidate() }
+    if post_changed { h.client_surface.inner.window.invalidate() }
     let out_req = client_surface_requests(mut h)
-    if changed || cover_pending || h.client_req_pending != 0u64 || h.open_stage != 0u8 { out_req = out_req | ui.android.REQ_WANTS_FRAME }
+    if post_changed || cover_pending || h.client_req_pending != 0u64 || h.open_stage != 0u8 { out_req = out_req | ui.android.REQ_WANTS_FRAME }
     if h.media_stage != MediaStage.None { out_req = out_req | ui.android.REQ_WANTS_FRAME }
     if h.state.update_downloading || h.client.app_update_downloading {
         out_req = out_req | ui.android.REQ_WANTS_FRAME
@@ -3392,7 +3445,7 @@ priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: boo
     out_req
 }
 
-priv fn open_shared_main(mut h: AppHost, handle: u64, allow_covers: bool) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, AndroidImgQ } {
+priv fn open_shared_main(mut h: AppHost, handle: u64, allow_covers: bool) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, AndroidImgQ, AndroidGpu } {
     sync_fullscreen(mut h, false)
     let was_started = h.client_started
     start_client_session(mut h)
@@ -3410,7 +3463,7 @@ priv fn open_shared_main(mut h: AppHost, handle: u64, allow_covers: bool) -> u32
     client_frame_and_requests(mut h, handle, allow_covers, false, 0u32)
 }
 
-priv fn handle_client_event(mut h: AppHost, handle: u64, ev: ui.engine.HostEvent, kind: u32, a: i32) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, AndroidImgQ, Pdfium } {
+priv fn handle_client_event(mut h: AppHost, handle: u64, ev: ui.engine.HostEvent, kind: u32, a: i32) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, AndroidImgQ, AndroidGpu, Pdfium } {
     if kind == ui.engine.EV_KEY && a == 27i32 {
         // Advance the scene clock to this key event before mutating the model outside App.on,
         // so enter/exit tracks start at the press time instead of a stale frame timestamp.
@@ -3455,9 +3508,10 @@ priv fn handle_client_event(mut h: AppHost, handle: u64, ev: ui.engine.HostEvent
         // synchronously laying out, rendering and presenting inside every input event.
         return client_surface_requests(mut h) | ui.android.REQ_WANTS_FRAME
     }
+    let gesture_active = h.client.reader_open && AndroidPlatform.reader_gesture_active() != 0u64
     let quiet_scroll = kind == ui.engine.EV_TICK && h.last_client_scroll_ns > 0u64 &&
         ev.t_ns >= h.last_client_scroll_ns && ev.t_ns - h.last_client_scroll_ns < 140_000_000u64
-    let allow_covers = !quiet_scroll && kind != ui.engine.EV_MOVE && kind != ui.engine.EV_SCROLL && kind != ui.engine.EV_DOWN
+    let allow_covers = !quiet_scroll && !gesture_active && kind != ui.engine.EV_MOVE && kind != ui.engine.EV_SCROLL && kind != ui.engine.EV_DOWN
     client_frame_and_requests(mut h, handle, allow_covers, quiet_scroll, kind)
 }
 
@@ -3479,6 +3533,8 @@ pub fn android_open(snapshot: [u8]) -> u64 {
         fullscreen_active: false,
         client_cover_tried: Vec.new<str>(),
         client_cover_slots: Vec.new<str>(),
+        client_covers_payload: "".clone(),
+        client_covers_retry: false,
         last_src_fetch_url: "".clone(),
         last_src_fetch_bytes: Vec.new<u8>(),
         reader_scroll_y: 0.0,
@@ -3586,7 +3642,7 @@ pub fn android_event(
 ) -> u32 {
     let scalar = if kind == ui.engine.EV_TEXT && b <= 0 && text.len > 0u64 { first_scalar(text) } else { b }
     let ev = ui.engine.HostEvent { kind, mods, a, b: scalar, t_ns: now_ns }
-    provide { ui.WindowHost, Pdfium, AndroidHttps, AndroidKeystore, AndroidImageDecode, AndroidImgQ, AndroidPlatform, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } {
+    provide { ui.WindowHost, Pdfium, AndroidHttps, AndroidKeystore, AndroidImageDecode, AndroidImgQ, AndroidGpu, AndroidPlatform, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } {
         match std.hot.try_with_box_mut<AppHost, u32>(
             handle,
             |mut h: AppHost| -> u32 {

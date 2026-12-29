@@ -41,6 +41,7 @@
 
 extern int redspine_android_reader_fullscreen_is_active(void);
 extern void redspine_android_reader_gesture_set(int zoom_pct, int pan_x_dp);
+extern void redspine_android_platform_reader_gesture_idle(void);
 
 /* Native AInputQueue pinch-to-zoom, 2-finger pan, and double-tap-hold-drag state (UI thread only). */
 static bool g_rp_pinch_active = false;
@@ -436,6 +437,14 @@ static void blood_android_post_frame(BloodAndroidHost *host) {
 #else
     AChoreographer_postFrameCallback(host->choreographer, blood_android_frame_cb, token_ptr);
 #endif
+}
+
+// Native reader gestures update their shared state without a Blood event; mark the
+// host as wanting a frame before posting so the Choreographer tick actually runs.
+static void blood_android_request_reader_frame(BloodAndroidHost *host) {
+    if (!host || host->destroyed || host->stopped || host->trapped || host->paused) return;
+    host->wants_frame = true;
+    blood_android_post_frame(host);
 }
 
 static void blood_android_schedule_frame(BloodAndroidHost *host) {
@@ -1426,6 +1435,37 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_upload_external_pixels(
     return ok;
 }
 
+// Zero-copy variant used by the async image queue: adopts an already-decoded RGBA
+// buffer instead of copying through a Blood byte buffer and a second C allocation.
+BLOOD_ANDROID_EXPORT uint64_t blood_android_upload_external_owned(
+    uint64_t host, uint64_t slot, uint8_t *pixels, uint64_t len,
+    uint64_t w, uint64_t h, uint64_t order) {
+    if (pixels == NULL) return 0u;
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (!s) {
+        free(pixels);
+        return 0u;
+    }
+    uint64_t ok = 0u;
+    if (slot >= 1u && slot <= BLOOD_ANDROID_EXTERNAL_IMAGE_SLOTS &&
+        w > 0u && h > 0u && w <= 16384u && h <= 16384u && len == w * h * 4u &&
+        (order == 0u || order == 1u)) {
+        if (order == 1u) {
+            for (uint64_t i = 0u; i < len; i += 4u) {
+                uint8_t b0 = pixels[i];
+                pixels[i] = pixels[i + 2u];
+                pixels[i + 2u] = b0;
+            }
+        }
+        uint32_t id = BLOOD_ANDROID_EXTERNAL_IMAGE_BASE + (uint32_t)slot;
+        ok = android_image_put_slot_owned(&s->images, id, pixels, len, w, h) ? 1u : 0u;
+    } else {
+        free(pixels);
+    }
+    (void)blood_android_unpin(s);
+    return ok;
+}
+
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) {
     BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
     if (!s) return 0u;
@@ -1883,7 +1923,7 @@ static int blood_android_handle_motion(
                     host->fling_active = false;
                     host->dragging = false;
                     blood_android_reset_pointer(host);
-                    blood_android_post_frame(host);
+                    blood_android_request_reader_frame(host);
                     return 1;
                 }
                 g_rp_last_tap_ns = now_ns;
@@ -1966,7 +2006,7 @@ static int blood_android_handle_motion(
                 g_rp_pinch_prev_dist = dist;
                 g_rp_pinch_prev_cx = cx;
                 redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp));
-                blood_android_post_frame(host);
+                blood_android_request_reader_frame(host);
                 return 1;
             }
             if (g_rp_dtap_drag && count >= 1 && redspine_android_reader_fullscreen_is_active()) {
@@ -1987,7 +2027,7 @@ static int blood_android_handle_motion(
                     g_rp_pan_x_dp = 0.0f;
                 }
                 redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp));
-                blood_android_post_frame(host);
+                blood_android_request_reader_frame(host);
                 return 1;
             }
             int32_t ptr_id = host->active_pointer_id;
@@ -2006,12 +2046,16 @@ static int blood_android_handle_motion(
                     g_rp_pinch_active = false;
                     g_rp_pinch_prev_dist = 0.0f;
                     blood_android_reset_pointer(host);
+                    redspine_android_platform_reader_gesture_idle();
+                    blood_android_request_reader_frame(host);
                 }
                 return 1;
             }
             if (g_rp_dtap_drag && action == AMOTION_EVENT_ACTION_UP) {
                 g_rp_dtap_drag = false;
                 blood_android_reset_pointer(host);
+                redspine_android_platform_reader_gesture_idle();
+                blood_android_request_reader_frame(host);
                 return 1;
             }
             size_t idx = (size_t)((raw_action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
