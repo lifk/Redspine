@@ -2722,9 +2722,120 @@ fn handle_source_add_to_library(req: http.Request) -> http.Response
     })
 }
 
+/// Best-effort cover backfill for a synced work: search the source by title, fall back
+/// to popular page 1, and attach an allowlisted HTTPS cover. Never propagates failures.
+fn source_backfill_missing_cover(work_id: str, remote_id: str, source: StoredSource, now_ms_val: i64)
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
+    let existing_cover: str = try {
+        sql.scalar<str>("SELECT COALESCE(cover_image_id, '') FROM works WHERE id = ? AND deleted_at IS NULL LIMIT 1", [sql.text(work_id.clone())])?
+    } catch { _ => return () }
+    if existing_cover.len() > 0u64 { return () }
+    let title_raw: str = try {
+        sql.scalar<str>("SELECT title FROM works WHERE id = ? AND deleted_at IS NULL LIMIT 1", [sql.text(work_id.clone())])?
+    } catch { _ => return () }
+    let title: str = title_raw.trim().clone()
+    let desc: SourceDescriptor = match source_decode_descriptor(source.clone()) {
+        .Some(d) => d,
+        .None => return (),
+    }
+    let dtype: str = source_descriptor_type(desc.clone())
+    let hosts: Vec<str> = source.allowed_hosts.clone()
+    let found_match: bool = false
+    let cover_opt: Option<str> = Option.None
+
+    if title.len() > 0u64 {
+        let searched: Vec<SourceSearchItem> = if dtype == "html" {
+            match desc.html_search.clone() {
+                .Some(spec) => {
+                    let rendered: str = render_url_template(spec.url.clone(), title.clone(), "".clone(), "".clone())
+                    match fetch_source_text_typed(rendered, hosts.clone(), true) {
+                        .Ok(body) => match exec_search_html(source.id.clone(), body, spec) {
+                            .Ok(v) => v,
+                            .Err(_) => Vec.new<SourceSearchItem>(),
+                        },
+                        .Err(_) => Vec.new<SourceSearchItem>(),
+                    }
+                }
+                .None => Vec.new<SourceSearchItem>(),
+            }
+        } else if desc.search.url.trim().len() > 0u64 && desc.search.items_path.trim().len() > 0u64 {
+            let rendered: str = render_url_template(desc.search.url.clone(), title.clone(), "".clone(), "".clone())
+            match fetch_source_text_typed(rendered, hosts.clone(), false) {
+                .Ok(body) => match exec_search_json(source.id.clone(), body, desc.search.clone()) {
+                    .Ok(v) => v,
+                    .Err(_) => Vec.new<SourceSearchItem>(),
+                },
+                .Err(_) => Vec.new<SourceSearchItem>(),
+            }
+        } else {
+            Vec.new<SourceSearchItem>()
+        }
+        for i in 0..searched.len() {
+            if searched[i].remote_id == remote_id {
+                found_match = true
+                let cu: str = searched[i].cover_url.trim().clone()
+                if cu.starts_with("https://") { cover_opt = Option.Some(cu) }
+                break
+            }
+        }
+    }
+
+    if !found_match {
+        let popular_items: Vec<SourceSearchItem> = if dtype == "html" {
+            let spec_opt: Option<HtmlEndpointSpec> = match desc.html_popular.clone() {
+                .Some(s) => Option.Some(s),
+                .None => desc.html_search.clone(),
+            }
+            match spec_opt {
+                .Some(spec) => {
+                    let rendered: str = render_browse_url_template(render_url_template(spec.url.clone(), "".clone(), "".clone(), "".clone()), 1u64)
+                    match fetch_source_text_typed(rendered, hosts.clone(), true) {
+                        .Ok(body) => match exec_search_html(source.id.clone(), body, spec) {
+                            .Ok(v) => v,
+                            .Err(_) => Vec.new<SourceSearchItem>(),
+                        },
+                        .Err(_) => Vec.new<SourceSearchItem>(),
+                    }
+                }
+                .None => Vec.new<SourceSearchItem>(),
+            }
+        } else {
+            let spec_json_opt: Option<JsonEndpointSpec> = match desc.popular.clone() {
+                .Some(s) => Option.Some(s),
+                .None => if desc.search.url.trim().len() > 0u64 && desc.search.items_path.trim().len() > 0u64 { Option.Some(desc.search.clone()) } else { Option.None },
+            }
+            match spec_json_opt {
+                .Some(spec) => {
+                    let rendered: str = render_browse_url_template(render_url_template(spec.url.clone(), "".clone(), "".clone(), "".clone()), 1u64)
+                    match fetch_source_text_typed(rendered, hosts.clone(), false) {
+                        .Ok(body) => match exec_search_json(source.id.clone(), body, spec) {
+                            .Ok(v) => v,
+                            .Err(_) => Vec.new<SourceSearchItem>(),
+                        },
+                        .Err(_) => Vec.new<SourceSearchItem>(),
+                    }
+                }
+                .None => Vec.new<SourceSearchItem>(),
+            }
+        }
+        for i in 0..popular_items.len() {
+            if popular_items[i].remote_id == remote_id {
+                let cu: str = popular_items[i].cover_url.trim().clone()
+                if cu.starts_with("https://") { cover_opt = Option.Some(cu) }
+                break
+            }
+        }
+    }
+
+    match cover_opt {
+        .Some(cu) => source_attach_cover(work_id, source.id.clone(), hosts, Option.Some(cu), now_ms_val, false),
+        .None => (),
+    }
+}
+
 /// POST /api/v1/works/{id}/chapters/sync — refresh chapters for one linked work.
 fn handle_work_chapters_sync(req: http.Request) -> http.Response
-    needs { sql.Db, std.sys.Random, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
     let _user: UserView = match require_write_auth(req) {
         .Allowed(u) => u,
         .Denied(r) => return r,
@@ -2743,8 +2854,14 @@ fn handle_work_chapters_sync(req: http.Request) -> http.Response
     }
     let now: i64 = now_ms()
     let now_u: u64 = if now > 0i64 { now.to_u64() } else { 0u64 }
+    let cover_work_id: str = link.work_id.clone()
+    let cover_remote_id: str = link.remote_id.clone()
+    let cover_source: StoredSource = source.clone()
     match sync_work_link_with_source(link, source, now_u) {
-        .Ok(res) => http.Response.json(200u16, res),
+        .Ok(res) => {
+            source_backfill_missing_cover(cover_work_id, cover_remote_id, cover_source, now)
+            http.Response.json(200u16, res)
+        }
         .Err(e) => source_chapter_error_response(e),
     }
 }
