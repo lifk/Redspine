@@ -430,6 +430,6 @@ Golden vectors for skip, reflow, range algebra and convergence are checked into 
 | Raw evidence growth | DB size | Compaction folds old ops into snapshot segments; archive retention configurable; D1 budget allows 2M intervals. |
 | Two assets of the same work read on two devices | Resume may point to another format | Resume prefers the asset currently opened; show device+format label when offering a remote resume point. |
 | PDF page-count mismatch between server parser and rasterizer | Wrong page units | Validate on first open; disable evidence with a diagnostic; fix parser/rasterizer mapping; PDFs are immutable so re-processing is deterministic. |
-| Blood pre-alpha API churn | Compiler/UI/reader build breakage on version bumps | Pin Blood (currently v0.0.25 since 2026-12-27; originally v0.0.19); upgrade in dedicated commits with server + wasm + Android builds, golden-suite and benchmark re-runs. |
+| Blood pre-alpha API churn | Compiler/UI/reader build breakage on version bumps | Pin Blood (currently v0.0.26 since 2026-12-29; originally v0.0.19); upgrade in dedicated commits with server + wasm + Android builds, golden-suite and benchmark re-runs. |
 
 **Spike S1 is the design's load-bearing experiment.** The canonical text-offset model is now native to the renderer: if the Blood-native EPUB renderer cannot meet S1's correctness/performance criteria, the response is to narrow the supported EPUB style/format scope or invest in the renderer before M3 — never to fall back to "furthest page reached" or a Kotlin/Rust WebView reader.

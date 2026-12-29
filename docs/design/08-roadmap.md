@@ -11,7 +11,7 @@ No calendar dates are promised. Milestones are ordered by dependency and risk. E
 >
 > The original milestone plan below is kept as the ordering/rationale record; the product has progressed through **M0–M6** plus later phases beyond this snapshot. Verify current counts by running `bash scripts/verify-m2.sh` and checking the measurements/CI — do not treat older numbers on this page as current.
 
-- **Toolchain:** Blood **v0.0.25** pinned in `.blood-version`/`workspace.blood` (upgraded 2026-12-27, [M41](../measurements/M41-blood-0.0.25-upgrade.md)). Blood v0.0.26 has since been released (not yet applied; see [research 17](../research/17-blood-ecosystem-2026-12-29.md) and design 15 item 4.5).
+- **Toolchain:** Blood **v0.0.26** pinned in `.blood-version`/`workspace.blood` (upgraded 2026-12-29, [M42](../measurements/M42-blood-0.0.26-upgrade.md); previous v0.0.25 in [M41](../measurements/M41-blood-0.0.25-upgrade.md); see [research 17](../research/17-blood-ecosystem-2026-12-29.md) and design 15 item 4.5).
 - **Server + storage:** root Blood workspace with `packages/server`, `client`, `web`, `sync-store`, `egress`, `metadata`, `android`; `sql.sqlite` WAL + FTS5, Argon2id/OpenSSL egress FFI, durable in-process jobs, resumable uploads/ingest, staged imports/auto-approve, covers, metadata providers (Open Library/Google Books/Hardcover + optional Amazon/Goodreads), reading/annotations/sync + archive compaction, libraries/shelves/facets/ratings, CBZ ingest + `media_kind`/`work_chapter`, declarative source plugins, IRC acquisition, options, `/view`, backup/restore and Calibre import scripts.
 - **Shared client + Android:** `redspine_client` shared UI is the Android main shell and Web UI (Phases 1–5 of [design 09](09-shared-client-parity.md)); native Android keeps pairing, offline EPUB/PDF reader (PDFium FFI), Keystore/TLS, reading outbox/sync, media bridges and in-app APK update download/install. Designs 10–13 UI work and designs 14–15 manga/LN/source work supersede the older snapshot descriptions below.
 - **Verification:** current checks, commands and measurement links are in [DEVELOPMENT Status and verification](../DEVELOPMENT.md#status-and-verification); recent milestone records are M37–M41 in [measurements](../measurements/README.md).
@@ -36,7 +36,7 @@ M1 Platform & feasibility spikes (timeboxed, parallel)
 M2 Blood server foundation ─► M3 Core client + sync + Blood Web admin + reader ─► M4 Catalog, metadata & capture ─► M5 IRC helper ─► M6 Polish & v1
 ```
 
-- **M1 was spike-heavy on purpose.** Blood v0.0.19 (the initial pin; now v0.0.25) had the pieces, but Android/web UI hosts, the reader, bsqlite fit and native security boundaries were unproven for Redspine; the feasibility spikes have since completed and the stack is built/verified.
+- **M1 was spike-heavy on purpose.** Blood v0.0.19 (the initial pin; now v0.0.26) had the pieces, but Android/web UI hosts, the reader, bsqlite fit and native security boundaries were unproven for Redspine; the feasibility spikes have since completed and the stack is built/verified.
 - **M2** can start on the pure core/store while M1 UI/reader spikes finish; **M3** starts only after S4/S5/S1/S3 have go/no-go decisions.
 - **M4/M5/M6** follow the same order as before, implemented in Blood.
 - Rust/Rune appear only in donor/adapter roles or as an explicit owner-approved fallback UI after a failed spike (ADR-016).
@@ -62,7 +62,7 @@ M2 Blood server foundation ─► M3 Core client + sync + Blood Web admin + read
 **Already settled by owner direction (2026-12-22):** Blood is the first choice for server, web admin and Android app; missing pieces are built in Blood or ported from Rust/other languages; Rust/Rune are donor/fallback only.
 
 **Decisions to record**
-- Pin Blood in `.blood-version`/`workspace.blood` (M0 pinned **v0.0.19**; current pin is **v0.0.25** after M41, upgraded 2026-12-27); installation via checksum-verified archive or self-build; no auto-update.
+- Pin Blood in `.blood-version`/`workspace.blood` (M0 pinned **v0.0.19**; current pin is **v0.0.26** after M42, upgraded 2026-12-29); installation via checksum-verified archive or self-build; no auto-update.
 - Product scope (original 2026-12-22 snapshot; later superseded by designs 14–15): Q1 name/IDs (`Redspine`, `dev.luis.redspine` placeholder); reader v1 = reflowable EPUB 2/3 (documented style subset) + rasterized PDF; fixed-layout EPUB, CBZ/CBR, PDF text annotations/search/TTS and TTS/dictionaries post-v1 — later updates implemented PDF outline/search/zoom, CBZ ingest + manga/LN chapter readers, and Google Books/Hardcover keys, while fixed-layout EPUB/CBR/PDF annotations/rotation/pinch zoom remain open in design 15; manual staged import from IRC default; Calibre importer in v1; provider keys (Google Books key, optional Hardcover token).
 - Security boundary: reverse-proxy TLS (Caddy/nginx); inbound/outbound TLS and KDF via audited native libraries through FFI (`std.crypto.Argon2` layer for tests); no Blood TLS in production paths; per-FFI ADR.
 - UI fallback policy (ADR-016): Blood `pkg/ui` web/Android first; Rune fallback only after a failed spike and explicit owner approval, and only for the UI shell while server/core/reader stay Blood.
@@ -245,7 +245,7 @@ Mock IRC + DCC servers; Blood IRC parser/search/results/DCC logic; OpenSSL FFI f
 ## 9. Cross-cutting tracks
 
 ### 9.1 Blood toolchain tracking
-- Pin the compiler version (currently **v0.0.25** in `.blood-version`/`workspace.blood`, upgraded 2026-12-27/M41; earlier upgrades M25/M35 recorded in measurements/research); upgrade only in dedicated commits with `blood check`/tests, server/web/Android builds, fixtures and measurements review. Since 0.x has no backward compatibility, budget upgrade work each release.
+- Pin the compiler version (currently **v0.0.26** in `.blood-version`/`workspace.blood`, upgraded 2026-12-29/M42; earlier upgrades M25/M35/M41 recorded in measurements/research); upgrade only in dedicated commits with `blood check`/tests, server/web/Android builds, fixtures and measurements review. Since 0.x has no backward compatibility, budget upgrade work each release.
 - Report compiler/stdlib/UI bugs upstream through GitHub issues; keep Redspine workarounds in `gap-register` with removal triggers rather than forking Blood. Keep an eye on `std.crypto`/TLS audits, ownership-checker soundness, bsqlite FTS5/SQL coverage, `pkg/ui` Android/web maturity.
 - Releases are checksum-verified archives; for reproducible release builds, self-build the pinned compiler from tagged source if needed.
 

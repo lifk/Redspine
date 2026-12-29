@@ -93,7 +93,7 @@ check_s3_tests() {
 check_s3_bench() {
   cd "$SPIKES/s3-pdf"
   mkdir -p "$TMP_ROOT/redspine-pdfium-test"
-  "$BLOOD" build spike_pdf.main -o "$TMP_ROOT/redspine-pdfium-test/spike_bench"
+  "$BLOOD" build redspine_cli.pdf.main -o "$TMP_ROOT/redspine-pdfium-test/spike_bench"
   "$TMP_ROOT/redspine-pdfium-test/spike_bench" > "$LOG_DIR/s3_bench.out"
   grep -q 'pdfium_build=chromium/8218' "$LOG_DIR/s3_bench.out"
   grep -q 'pdfium real_dummy pages=1' "$LOG_DIR/s3_bench.out"

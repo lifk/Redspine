@@ -1,7 +1,7 @@
 # 15 — Unified Roadmap & Gap Analysis (Grimmory + OpenBooks + Mihon + LNReader)
 
 **Status:** living roadmap · updated 2026-12-29  
-**Baseline:** current working tree as of 2026-12-29; Blood pinned to **v0.0.25**.  
+**Baseline:** current working tree as of 2026-12-29; Blood pinned to **v0.0.26** (M42).
 **Core engineering rule:** **Blood-first.** Keep as much of Redspine in pure Blood as possible (UI, state, parsers, layout, business logic); use tiny C/JNI/Java host bridges only where Android/OS APIs have no Blood path. Before every big implementation, check GitHub (`topic:blood-lang`, `awesome-blood`, Blood Bank, and recent `docs/research/*` notes) for OSS Blood projects to borrow ideas or patterns from (re-verifying compatibility against the pinned Blood version).  
 **Related:** [08-roadmap.md](08-roadmap.md), [14-manga-and-light-novels.md](14-manga-and-light-novels.md), [gap-register.md](../gap-register.md), [ideas.md](../ideas.md), [port-source-plugin skill](../../.agents/skills/port-source-plugin/SKILL.md).
 
@@ -15,7 +15,7 @@ Redspine currently covers all four pillars in a **single Blood-first app**:
 - **Mihon (Manga & Webtoons):** Live end-to-end — `asura-scans` **v1.4.0** JSON API (`{offset}` pagination, `is_premium` skipped), cached server image proxy (1000-file eviction), cover-first `SourceBrowse` grid, Library origin badges, CBZ ingest + page API, online chapter reading, fullscreen HUD, async `pthread` fetch/decode queue, `BitmapRegionDecoder` tall-strip tiling, and pinch/double-tap-hold zoom with pan.
 - **LNReader (Light Novels):** Live end-to-end — `novgo-net` **v1.3.0** (`div.con` covers, Popular/Latest/Search, two-step AJAX chapter loading), pure-Blood online text chapter reader, shared `work_chapter`/`user_chapter_progress` model, new-chapter unread badges, and built-in `gutendex-books` public-domain source.
 
-The clearest remaining gaps are now product depth and hardening rather than architecture: **offline chapter downloads**, **physical-book capture, offline catalog mirror and PDF polish**, **accessibility/hardware QA** and the **Blood v0.0.26 watch** (acquisition worker isolation, retention and final audit are complete; IRC TLS verification remains opt-in by operator constraint). Open items stay `[TODO]` until present in code.
+The clearest remaining gaps are now product depth and hardening rather than architecture: **offline chapter downloads**, **physical-book capture and offline catalog mirror**, **accessibility/hardware QA** (acquisition worker isolation, retention and final audit are complete; IRC TLS verification remains opt-in by operator constraint). Open items stay `[TODO]` until present in code.
 
 ---
 
@@ -68,7 +68,7 @@ The clearest remaining gaps are now product depth and hardening rather than arch
 | 4.2 | `[DONE]` | **Acquisition worker isolation, retention & final audit** | Background/explicit jobs run in detached worker subprocesses with fail-closed Linux Landlock filesystem confinement (DB/blob RW + system CA/DNS RO), cleaned per-job quarantine directories, retention TTL (`REDSPINE_ACQUISITION_RETENTION_S`, default 7 days), persistent ≥10 s search pacing, bounded IRC lines/result DCC, direct-file magic checks, honest `SERVICE_VERSION` CTCP VERSION, and completed audit in [design 16](16-acquisition-audit.md). IRC TLS verification remains opt-in/off by default per operator constraint; enable with CA when TLS 1.2+ is available. | — | M–L |
 | 4.3 | `[DONE]` | **Direct public-domain sources (no IRC needed)** | Added built-in opt-in `gutendex-books` **v1.0.0** JSON source (Project Gutenberg via Gutendex API, `media_kind: "book"`). | — | S |
 | 4.4 | `[TODO]` | **Accessibility (TalkBack) & hardware-device QA** | Foldables + regular phones need written TalkBack pass and real-device soak testing before v1 tag. | Refresh emulator E2E scripts, run 30-min reading soak, complete TalkBack checklist. | M |
-| 4.5 | `[TODO]` | **Blood v0.0.26 upgrade watch** | `v0.0.26` is in release prep on `dev` with breaking changes. | Stay pinned to **v0.0.25** until tagged; upgrade on a dedicated branch using `blood rewrite`. | M |
+| 4.5 | `[DONE]` | **Blood v0.0.26 upgrade** | Upgraded 2026-12-29 (M42): pin/locks to v0.0.25 → v0.0.26, explicit manifest deps, root CLI wrappers in `packages/cli`, refreshed Android host/headers preserving local hooks, full offline gate **PASS=20 FAIL=0** and Android core **56/56**. | — | M |
 
 ---
 
@@ -78,6 +78,6 @@ Only genuinely open items are listed; completed work is not rescheduled.
 
 1. **Sprint A (Reader & offline):** Item **1.5b** (offline chapter downloads).
 2. **Sprint B (Capture & library hygiene):** Item **3.1** (camera ISBN scanner + Review scans queue).
-3. **Sprint C (Platform & hardening):** Items **3.4** (full offline catalog mirror on Android) + **3.6** (PDF reader polish) + **4.4** (accessibility/TalkBack & hardware QA) + **4.5** (Blood v0.0.26 upgrade watch).
+3. **Sprint C (Platform & hardening):** Items **3.4** (full offline catalog mirror on Android) + **3.6** (PDF reader polish, deprioritized) + **4.4** (accessibility/TalkBack & hardware QA).
 
 *(Also note: [08-roadmap.md](08-roadmap.md) remains a pre-2026-12-28 snapshot; [14-manga-and-light-novels.md](14-manga-and-light-novels.md) tracks the manga/LN phases. Treat this document as the current prioritized gap list.)*

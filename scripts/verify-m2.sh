@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Product verification: server + ingest + sync + metadata + WebView + egress + Android app build.
-# Requires Blood v0.0.25 on PATH (or BLOOD_BIN), Firefox for the headless browser smoke, and an
+# Requires Blood v0.0.26 on PATH (or BLOOD_BIN), Firefox for the headless browser smoke, and an
 # Android SDK/NDK (ANDROID_HOME / ANDROID_SDK_ROOT, or ~/Android/Sdk) for the APK build.
 # Public-network checks (public TLS endpoints, OpenLibrary lookup, web metadata lookup) run by
 # default; set REDSPINE_SKIP_PUBLIC=1 + TLS_LOCAL_ONLY=1 for an offline-only CI gate.
@@ -20,7 +20,7 @@ if [ -z "${BLOOD_BIN:-}" ]; then
   elif [ -x "$HOME/.blood/bin/blood" ]; then
     BLOOD_BIN="$HOME/.blood/bin/blood"
   else
-    echo "Blood v0.0.25 not found: put blood on PATH or set BLOOD_BIN" >&2
+    echo "Blood v0.0.26 not found: put blood on PATH or set BLOOD_BIN" >&2
     exit 2
   fi
 fi
@@ -74,10 +74,10 @@ run_step egress_tests bash -c "cd packages/egress && blood test ."
 run_step build_server bash scripts/build-server.sh --release redspine_server.main -o "$SERVER_BIN"
 run_step build_web_wasm bash -c "cd packages/web && blood build redspine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm"
 run_step web_model_tests bash -c "cd packages/client && blood test src/model_tests.blood --engine vm"
-run_step build_egress_cli blood build redspine_egress.main -o "$EGRESS_BIN"
+run_step build_egress_cli blood build redspine_cli.egress.main -o "$EGRESS_BIN"
 run_step metadata_check bash -c "cd packages/metadata && blood check ."
 run_step metadata_tests bash -c "cd packages/metadata && blood test ."
-run_step build_metadata_cli blood build redspine_metadata.main -o "$METADATA_BIN"
+run_step build_metadata_cli blood build redspine_cli.metadata.main -o "$METADATA_BIN"
 run_step egress_live_tls bash -c "cd packages/egress && python3 scripts/tls_live_test.py"
 run_step server_live_contract python3 packages/server/live_test.py --binary "$SERVER_BIN" --port 18082
 run_step server_live_sync python3 packages/server/live_sync_test.py --binary "$SERVER_BIN" --port 18083
