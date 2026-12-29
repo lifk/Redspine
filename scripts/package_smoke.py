@@ -15,7 +15,8 @@ import tempfile
 from pathlib import Path
 
 WEB_CALLBACKS = [
-    "api_covers", "api_deliver", "api_poll", "close_surface", "edit_surface", "open_surface",
+    "api_covers", "api_deliver", "api_poll", "api_upload_cancelled", "api_upload_progress",
+    "close_surface", "edit_surface", "open_surface",
     "read_surface_clips", "read_surface_controls", "read_surface_glyphs", "read_surface_icons",
     "read_surface_images", "read_surface_names", "read_surface_quads", "read_surface_runs",
     "read_surface_strokes", "read_surface_surfaces", "read_surface_text", "read_surface_tris",
