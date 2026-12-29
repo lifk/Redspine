@@ -1,0 +1,189 @@
+/// Reading history API backed by chapter/work progress timestamps.
+namespace redspine_server
+
+@derive(std.Json)
+pub struct HistoryItem {
+    pub id: str,
+    pub work_id: str,
+    pub title: str,
+    pub chapter_id: str,
+    pub chapter_label: str,
+    pub page_index: u64,
+    pub page_total: u64,
+    pub status: str,
+    pub updated_at: i64,
+    pub media_kind: str,
+    pub source_id: str,
+    pub source_name: str,
+}
+
+@derive(std.Json)
+pub struct HistoryResponse {
+    pub items: Vec<HistoryItem>,
+    pub next_before: Option<i64>,
+}
+
+@derive(sql.Row)
+struct HistoryRow {
+    id: str,
+    work_id: str,
+    title: str,
+    chapter_id: str,
+    chapter_label: str,
+    page_index: i64,
+    page_total: i64,
+    status: str,
+    updated_at: i64,
+    media_kind: str,
+    source_id: str,
+    source_name: str,
+}
+
+/// Upsert one history row for chapter or work-level progress.
+pub fn record_reading_history(
+    user_id: str,
+    work_id: str,
+    chapter_id: str,
+    page_index: u64,
+    page_total: u64,
+    status: str,
+    now_ms: u64,
+) needs { sql.Db } {
+    let id: str = if chapter_id.len() > 0u64 { chapter_id.clone() } else { work_id.clone() }
+    let _ = try {
+        sql.exec(
+            "INSERT INTO reading_history (id, user_id, work_id, chapter_id, page_index, page_total, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, work_id, chapter_id) DO UPDATE SET page_index = excluded.page_index, page_total = excluded.page_total, status = excluded.status, updated_at = excluded.updated_at",
+            [
+                sql.text(id),
+                sql.text(user_id),
+                sql.text(work_id),
+                sql.text(chapter_id),
+                sql.int(page_index.to_i64()),
+                sql.int(page_total.to_i64()),
+                sql.text(status),
+                sql.int(now_ms.to_i64()),
+            ],
+        )?
+        true
+    } catch { _ => false }
+}
+
+fn history_query_pairs(req: http.Request) -> Result<Vec<(str, str)>, http.Response> {
+    let raw: str = match (try std.text.from_utf8_slice(req.query())) {
+        .Ok(s) => s,
+        .Err(_) => return Result.Err(error_400("malformed_request", "query string is not valid UTF-8")),
+    }
+    let pairs: Vec<(str, str)> = match (try http.parse_query_pairs(raw)) {
+        .Ok(v) => v,
+        .Err(_) => return Result.Err(error_400("malformed_request", "malformed query string")),
+    }
+    Result.Ok(pairs)
+}
+
+/// GET /api/v1/reading/history?limit=&before=&q= — dated reading history entries.
+pub fn handle_reading_history_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let pairs: Vec<(str, str)> = match history_query_pairs(req) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let mut_limit: u64 = 50u64
+    let mut_before: Option<i64> = Option.None
+    let mut_q: str = "".clone()
+    for i in 0..pairs.len() {
+        let k = pairs[i].0.clone()
+        let v = pairs[i].1.trim().clone()
+        if k == "limit" {
+            let n = try { std.num.parse_u64(v)? } catch { _ => 50u64 }
+            mut_limit = if n == 0u64 { 50u64 } else if n > 200u64 { 200u64 } else { n }
+        } else if k == "before" {
+            let n = try { std.num.parse_i64(v)? } catch { _ => 0i64 }
+            if n > 0i64 { mut_before = Option.Some(n) }
+        } else if k == "q" {
+            mut_q = std.text.ascii_lower_str(v)
+        }
+    }
+    let like: str = "%"
+    like.push(mut_q.clone())
+    like.push("%")
+    let rows: Vec<HistoryRow> = if mut_before is .Some(before) && mut_q.len() > 0u64 {
+        try {
+            sql.query_as<HistoryRow>(
+                "SELECT h.id AS id, h.work_id AS work_id, w.title AS title, h.chapter_id AS chapter_id, COALESCE(c.chapter_label, c.title, '') AS chapter_label, h.page_index AS page_index, h.page_total AS page_total, h.status AS status, h.updated_at AS updated_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = h.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = h.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = h.work_id LIMIT 1), '') AS source_name FROM reading_history h JOIN works w ON w.id = h.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = h.chapter_id WHERE h.user_id = ? AND h.updated_at < ? AND (lower(w.title) LIKE ? OR lower(COALESCE(c.chapter_label, '')) LIKE ?) ORDER BY h.updated_at DESC, h.id DESC LIMIT ?",
+                [sql.text(user.id.clone()), sql.int(before), sql.text(like.clone()), sql.text(like.clone()), sql.int(mut_limit.to_i64())],
+            )?
+        } catch { _ => return error_500() }
+    } else if mut_before is .Some(before) {
+        try {
+            sql.query_as<HistoryRow>(
+                "SELECT h.id AS id, h.work_id AS work_id, w.title AS title, h.chapter_id AS chapter_id, COALESCE(c.chapter_label, c.title, '') AS chapter_label, h.page_index AS page_index, h.page_total AS page_total, h.status AS status, h.updated_at AS updated_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = h.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = h.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = h.work_id LIMIT 1), '') AS source_name FROM reading_history h JOIN works w ON w.id = h.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = h.chapter_id WHERE h.user_id = ? AND h.updated_at < ? ORDER BY h.updated_at DESC, h.id DESC LIMIT ?",
+                [sql.text(user.id.clone()), sql.int(before), sql.int(mut_limit.to_i64())],
+            )?
+        } catch { _ => return error_500() }
+    } else if mut_q.len() > 0u64 {
+        try {
+            sql.query_as<HistoryRow>(
+                "SELECT h.id AS id, h.work_id AS work_id, w.title AS title, h.chapter_id AS chapter_id, COALESCE(c.chapter_label, c.title, '') AS chapter_label, h.page_index AS page_index, h.page_total AS page_total, h.status AS status, h.updated_at AS updated_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = h.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = h.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = h.work_id LIMIT 1), '') AS source_name FROM reading_history h JOIN works w ON w.id = h.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = h.chapter_id WHERE h.user_id = ? AND (lower(w.title) LIKE ? OR lower(COALESCE(c.chapter_label, '')) LIKE ?) ORDER BY h.updated_at DESC, h.id DESC LIMIT ?",
+                [sql.text(user.id.clone()), sql.text(like.clone()), sql.text(like.clone()), sql.int(mut_limit.to_i64())],
+            )?
+        } catch { _ => return error_500() }
+    } else {
+        try {
+            sql.query_as<HistoryRow>(
+                "SELECT h.id AS id, h.work_id AS work_id, w.title AS title, h.chapter_id AS chapter_id, COALESCE(c.chapter_label, c.title, '') AS chapter_label, h.page_index AS page_index, h.page_total AS page_total, h.status AS status, h.updated_at AS updated_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = h.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = h.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = h.work_id LIMIT 1), '') AS source_name FROM reading_history h JOIN works w ON w.id = h.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = h.chapter_id WHERE h.user_id = ? ORDER BY h.updated_at DESC, h.id DESC LIMIT ?",
+                [sql.text(user.id.clone()), sql.int(mut_limit.to_i64())],
+            )?
+        } catch { _ => return error_500() }
+    }
+    let items: Vec<HistoryItem> = Vec.with_capacity<HistoryItem>(rows.len())
+    let last_ts = 0i64
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        last_ts = r.updated_at
+        items.push(HistoryItem {
+            id: r.id,
+            work_id: r.work_id,
+            title: r.title,
+            chapter_id: r.chapter_id,
+            chapter_label: r.chapter_label,
+            page_index: if r.page_index > 0i64 { r.page_index.to_u64() } else { 0u64 },
+            page_total: if r.page_total > 0i64 { r.page_total.to_u64() } else { 0u64 },
+            status: r.status,
+            updated_at: r.updated_at,
+            media_kind: if r.media_kind.len() > 0u64 { r.media_kind } else { "book".clone() },
+            source_id: r.source_id,
+            source_name: r.source_name,
+        })
+    }
+    let next_before: Option<i64> = if rows.len() >= mut_limit && last_ts > 0i64 { Option.Some(last_ts) } else { Option.None }
+    http.Response.json(200u16, HistoryResponse { items: items, next_before: next_before })
+}
+
+/// DELETE /api/v1/reading/history/{id} — remove one history entry for the caller.
+pub fn handle_reading_history_delete(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("history entry not found") }
+    let removed: bool = try {
+        let n: i64 = sql.exec("DELETE FROM reading_history WHERE id = ? AND user_id = ?", [sql.text(id), sql.text(user.id)])?
+        n > 0i64
+    } catch { _ => return error_500() }
+    if !removed { return error_404_detail("history entry not found") }
+    http.Response.no_content()
+}
+
+/// DELETE /api/v1/reading/history — clear all history for the caller.
+pub fn handle_reading_history_clear(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let _ = try { sql.exec("DELETE FROM reading_history WHERE user_id = ?", [sql.text(user.id)])?; true } catch { _ => return error_500() }
+    http.Response.no_content()
+}

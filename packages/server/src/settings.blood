@@ -26,6 +26,16 @@ pub struct SettingsView {
     pub metadata_amazon_enabled: bool,
     pub metadata_goodreads_enabled: bool,
     pub metadata_fixture: bool,
+    pub refresh_enabled: bool,
+    pub refresh_interval_s: u64,
+    pub refresh_smart_skip: bool,
+    pub refresh_wifi_only: bool,
+    pub notify_new_chapters: bool,
+    pub notify_downloads: bool,
+    pub notify_errors: bool,
+    pub notify_quiet_start: u64,
+    pub notify_quiet_end: u64,
+    pub upcoming_enabled: bool,
 }
 
 @derive(std.Json)
@@ -44,6 +54,16 @@ struct SettingsUpdateRequest {
     hardcover_api_key: Option<str>,
     amazon_enabled: Option<bool>,
     goodreads_enabled: Option<bool>,
+    refresh_enabled: Option<bool> = Option.None,
+    refresh_interval_s: Option<u64> = Option.None,
+    refresh_smart_skip: Option<bool> = Option.None,
+    refresh_wifi_only: Option<bool> = Option.None,
+    notify_new_chapters: Option<bool> = Option.None,
+    notify_downloads: Option<bool> = Option.None,
+    notify_errors: Option<bool> = Option.None,
+    notify_quiet_start: Option<u64> = Option.None,
+    notify_quiet_end: Option<u64> = Option.None,
+    upcoming_enabled: Option<bool> = Option.None,
 }
 
 fn setting_get(key: str) -> Option<str> needs { sql.Db } {
@@ -168,6 +188,64 @@ fn setting_flag_default_true(db_key: str) -> bool needs { sql.Db } {
     }
 }
 
+fn setting_bool_default(db_key: str, fallback: bool) -> bool needs { sql.Db } {
+    match setting_get(db_key) {
+        .Some(v) => {
+            let t: str = std.text.lower(v.trim())
+            if t == "1" || t == "true" || t == "on" || t == "yes" { return true }
+            if t == "0" || t == "false" || t == "off" || t == "no" { return false }
+            fallback
+        }
+        .None => fallback,
+    }
+}
+
+/// Effective scheduled source refresh interval in seconds (0 disables it).
+pub fn refresh_interval_effective() -> u64 needs { sql.Db, std.sys.Env } {
+    if !setting_bool_default("refresh_enabled".clone(), true) { return 0u64 }
+    match setting_get("refresh_interval_s") {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() > 0u64 {
+                let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(t)?) } catch { _ => Option.None }
+                match parsed {
+                    .Some(n) => {
+                        if n == 0u64 { return 0u64 }
+                        if n < 900u64 { return 900u64 }
+                        if n > 604_800u64 { return 604_800u64 }
+                        return n
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    match setting_env("REDSPINE_SOURCE_REFRESH_S") {
+        .Some(raw) => {
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(raw.trim())?) } catch { _ => Option.None }
+            match parsed {
+                .Some(n) => {
+                    if n == 0u64 { return 0u64 }
+                    if n < 900u64 { return 900u64 }
+                    if n > 604_800u64 { return 604_800u64 }
+                    return n
+                }
+                .None => 21_600u64,
+            }
+        }
+        .None => 21_600u64,
+    }
+}
+
+pub fn refresh_smart_skip_enabled() -> bool needs { sql.Db } {
+    setting_bool_default("refresh_smart_skip".clone(), false)
+}
+
+pub fn upcoming_enabled() -> bool needs { sql.Db } {
+    setting_bool_default("upcoming_enabled".clone(), true)
+}
+
 /// Whether scraped providers (Amazon, Goodreads) are enabled; both default on and can be toggled in Options.
 pub fn metadata_scraper_flags() -> (bool, bool) needs { sql.Db } {
     (setting_flag_default_true("metadata_amazon_enabled".clone()), setting_flag_default_true("metadata_goodreads_enabled".clone()))
@@ -226,6 +304,16 @@ pub fn settings_effective() -> SettingsView needs { sql.Db, std.sys.Env } {
     let hardcover: bool = provider_keys.1.len() > 0u64
     let scrape_flags = metadata_scraper_flags()
     let fixture: bool = setting_env_flag("REDSPINE_METADATA_FIXTURE".clone()) || setting_env_flag("REDSPINE_GOOGLEBOOKS_FIXTURE".clone())
+    let refresh_s = refresh_interval_effective()
+    let refresh_on: bool = refresh_s > 0u64
+    let smart_skip: bool = refresh_smart_skip_enabled()
+    let wifi_only: bool = setting_bool_default("refresh_wifi_only".clone(), false)
+    let notify_chapters: bool = setting_bool_default("notify_new_chapters".clone(), true)
+    let notify_downloads: bool = setting_bool_default("notify_downloads".clone(), true)
+    let notify_errors: bool = setting_bool_default("notify_errors".clone(), false)
+    let quiet_start: u64 = setting_u64("notify_quiet_start".clone(), "".clone(), 0u64)
+    let quiet_end: u64 = setting_u64("notify_quiet_end".clone(), "".clone(), 0u64)
+    let upcoming: bool = setting_bool_default("upcoming_enabled".clone(), true)
     SettingsView {
         server_version: SERVICE_VERSION.clone(),
         acquisition_enabled: enabled,
@@ -245,6 +333,16 @@ pub fn settings_effective() -> SettingsView needs { sql.Db, std.sys.Env } {
         metadata_amazon_enabled: scrape_flags.0,
         metadata_goodreads_enabled: scrape_flags.1,
         metadata_fixture: fixture,
+        refresh_enabled: refresh_on,
+        refresh_interval_s: refresh_s,
+        refresh_smart_skip: smart_skip,
+        refresh_wifi_only: wifi_only,
+        notify_new_chapters: notify_chapters,
+        notify_downloads: notify_downloads,
+        notify_errors: notify_errors,
+        notify_quiet_start: quiet_start,
+        notify_quiet_end: quiet_end,
+        upcoming_enabled: upcoming,
     }
 }
 
@@ -312,6 +410,14 @@ pub fn handle_options_put(req: http.Request) -> http.Response needs { sql.Db, st
     if hc_key.len() > 0u64 && (!setting_token_ok(hc_key.clone(), 512u64) || hc_key.len() > 512u64) {
         return error_422("Hardcover API token is invalid")
     }
+    match input.refresh_interval_s {
+        .Some(v) => {
+            if v != 0u64 && (v < 900u64 || v > 604_800u64) {
+                return error_422("refresh interval must be 0 (disabled) or between 900 and 604800 seconds")
+            }
+        }
+        .None => ()
+    }
     let now: i64 = now_ms()
     let ok: bool = true
     if !setting_put("irc_enabled".clone(), if input.acquisition_enabled { "1".clone() } else { "0".clone() }, now) { ok = false }
@@ -336,6 +442,38 @@ pub fn handle_options_put(req: http.Request) -> http.Response needs { sql.Db, st
     }
     if input.goodreads_enabled is .Some(v) {
         if !setting_put("metadata_goodreads_enabled".clone(), if v { "1".clone() } else { "0".clone() }, now) { ok = false }
+    }
+    if input.refresh_enabled is .Some(v) {
+        if !setting_put("refresh_enabled".clone(), if v { "1".clone() } else { "0".clone() }, now) { ok = false }
+    }
+    if input.refresh_interval_s is .Some(v) {
+        if !setting_put("refresh_interval_s".clone(), setting_u64_text(v), now) { ok = false }
+    }
+    if input.refresh_smart_skip is .Some(v) {
+        if !setting_put("refresh_smart_skip".clone(), if v { "1".clone() } else { "0".clone() }, now) { ok = false }
+    }
+    if input.refresh_wifi_only is .Some(v) {
+        if !setting_put("refresh_wifi_only".clone(), if v { "1".clone() } else { "0".clone() }, now) { ok = false }
+    }
+    if input.notify_new_chapters is .Some(v) {
+        if !setting_put("notify_new_chapters".clone(), if v { "1".clone() } else { "0".clone() }, now) { ok = false }
+    }
+    if input.notify_downloads is .Some(v) {
+        if !setting_put("notify_downloads".clone(), if v { "1".clone() } else { "0".clone() }, now) { ok = false }
+    }
+    if input.notify_errors is .Some(v) {
+        if !setting_put("notify_errors".clone(), if v { "1".clone() } else { "0".clone() }, now) { ok = false }
+    }
+    if input.notify_quiet_start is .Some(v) {
+        if v > 23u64 { return error_422("quiet hours start must be between 0 and 23") }
+        if !setting_put("notify_quiet_start".clone(), setting_u64_text(v), now) { ok = false }
+    }
+    if input.notify_quiet_end is .Some(v) {
+        if v > 23u64 { return error_422("quiet hours end must be between 0 and 23") }
+        if !setting_put("notify_quiet_end".clone(), setting_u64_text(v), now) { ok = false }
+    }
+    if input.upcoming_enabled is .Some(v) {
+        if !setting_put("upcoming_enabled".clone(), if v { "1".clone() } else { "0".clone() }, now) { ok = false }
     }
     if !ok { return error_500() }
     http.Response.json(200u16, settings_effective())

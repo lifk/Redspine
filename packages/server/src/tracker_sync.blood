@@ -1,0 +1,229 @@
+namespace redspine_server
+
+fn trk_json_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => match x {
+            .Str { value } => value.clone(),
+            _ => "".clone(),
+        },
+        .None => "".clone(),
+    }
+}
+
+fn trk_json_u64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(x) => match x {
+            .Number { value } => try { std.num.parse_u64(value.text.trim())? } catch { _ => 0u64 },
+            _ => 0u64,
+        },
+        .None => 0u64,
+    }
+}
+
+fn tracker_http_opts() -> redspine_egress.HttpsOptions {
+    redspine_egress.HttpsOptions { timeout_ms: 15_000u32, ca_file: "".clone(), max_response_bytes: 65_536u64, block_private: true }
+}
+
+fn tracker_graphql(token: str, query: str, variables_json: str) -> Result<std.json.Value, str> needs { redspine_egress.TlsNative, std.mem.Arena } {
+    let vars: std.json.Value = try { std.json.Value.parse(variables_json)? } catch { _ => std.json.Value.Null }
+    let o = std.json.object()
+    o.push("query", std.json.Value.Str { value: query.clone() })
+    o.push("variables", vars)
+    let body: str = o.finish().encode()
+    let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
+    headers.push(redspine_egress.HttpHeader { name: "Content-Type".clone(), value: "application/json".clone() })
+    headers.push(redspine_egress.HttpHeader { name: "Accept".clone(), value: "application/json".clone() })
+    let auth = "Bearer "
+    auth.push(token)
+    headers.push(redspine_egress.HttpHeader { name: "Authorization".clone(), value: auth })
+    let body_b: [u8] = body
+    let resp = redspine_egress.https_request("POST", "graphql.anilist.co", 443u32, "/", headers.view_of(), body_b, tracker_http_opts()) catch { _ => return Result.Err("tracker network error".clone()) }
+    if resp.status == 401u16 || resp.status == 403u16 {
+        return Result.Err("tracker token expired — reconnect AniList".clone())
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return Result.Err("AniList request failed".clone())
+    }
+    let text: str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => return Result.Err("AniList returned invalid UTF-8".clone()) }
+    let parsed: std.json.Value = try { std.json.Value.parse(text)? } catch { _ => return Result.Err("AniList returned invalid JSON".clone()) }
+    Result.Ok(parsed)
+}
+
+fn tracker_exchange_token(code: str) -> Result<(str, i64), str> needs { std.sys.Env, redspine_egress.TlsNative, std.mem.Arena } {
+    let client_id = tracker_anilist_client_id()
+    let secret = tracker_anilist_client_secret()
+    if client_id.len() == 0u64 || secret.len() == 0u64 {
+        return Result.Err("AniList OAuth is not configured on this server".clone())
+    }
+    let o = std.json.object()
+    o.push("grant_type", std.json.Value.Str { value: "authorization_code".clone() })
+    o.push("client_id", std.json.Value.Str { value: client_id })
+    o.push("client_secret", std.json.Value.Str { value: secret })
+    o.push("redirect_uri", std.json.Value.Str { value: tracker_redirect_uri() })
+    o.push("code", std.json.Value.Str { value: code.clone() })
+    let body: str = o.finish().encode()
+    let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
+    headers.push(redspine_egress.HttpHeader { name: "Content-Type".clone(), value: "application/json".clone() })
+    headers.push(redspine_egress.HttpHeader { name: "Accept".clone(), value: "application/json".clone() })
+    let body_b: [u8] = body
+    let resp = redspine_egress.https_request("POST", "anilist.co", 443u32, "/api/v2/oauth/token", headers.view_of(), body_b, tracker_http_opts()) catch { _ => return Result.Err("AniList token exchange network error".clone()) }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return Result.Err("AniList token exchange failed".clone())
+    }
+    let text: str = try { std.text.from_utf8_slice(resp.body.view_of())? } catch { _ => return Result.Err("AniList token exchange returned invalid UTF-8".clone()) }
+    let parsed: std.json.Value = try { std.json.Value.parse(text)? } catch { _ => return Result.Err("AniList token exchange returned invalid JSON".clone()) }
+    let token = trk_json_str(parsed, "access_token")
+    if token.len() == 0u64 { return Result.Err("AniList token exchange returned no access token".clone()) }
+    let expires_in = trk_json_u64(parsed, "expires_in")
+    Result.Ok((token, if expires_in > 0u64 { expires_in.to_i64() } else { 0i64 }))
+}
+
+fn tracker_push_live(token: str, row: TrackerEntryRow) -> Result<(), str> needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env } {
+    if tracker_fixture() { return Result.Ok(()) }
+    let remote_id_num: Option<u64> = try { Option.Some(std.num.parse_u64(row.remote_id.trim())?) } catch { _ => Option.None }
+    let media_id = match remote_id_num { .Some(v) => v, .None => return Result.Err("AniList media id must be numeric".clone()) }
+    let query = "mutation($$mediaId:Int,$$status:MediaListStatus,$$progress:Int,$$score:Float,$$private:Boolean){SaveMediaListEntry(mediaId:$$mediaId,status:$$status,progress:$$progress,score:$$score,private:$$private){id status progress score}}"
+    let o = std.json.object()
+    o.push("mediaId", std.json.Value.from_u64(media_id))
+    o.push("status", std.json.Value.Str { value: row.status.clone() })
+    o.push("progress", std.json.Value.from_u64(if row.progress > 0i64 { row.progress.to_u64() } else { 0u64 }))
+    o.push("score", std.json.Value.Number { value: std.json.Number { text: std.text.show(row.score) } })
+    o.push("private", std.json.Value.Bool { value: row.private_flag != 0i64 })
+    match tracker_graphql(token, query.clone(), o.finish().encode()) {
+        .Ok(v) => {
+            match v.get_view("errors") {
+                .Some(_) => Result.Err("AniList rejected the tracker update".clone()),
+                .None => Result.Ok(()),
+            }
+        }
+        .Err(e) => Result.Err(e),
+    }
+}
+
+fn tracker_try_push(entry_id: str, now: i64) -> bool needs { sql.Db, ServerEnv, std.sys.Fs, TrackerSodium, std.sys.Env, redspine_egress.TlsNative, std.mem.Arena, std.sys.Random, std.sys.Clock } {
+    let row = match tracker_entry_row(entry_id.clone()) { .Some(r) => r, .None => return false }
+    let token = tracker_account_token(row.user_id.clone(), row.provider.clone())
+    if token is .None {
+        let msg = "Not connected to AniList; reconnect first".clone()
+        let _ = try { sql.exec("UPDATE tracker_entry SET last_error = ?, updated_at = ? WHERE id = ?", [sql.text(msg.clone()), sql.int(now), sql.text(row.id.clone())])?; true } catch { _ => false }
+        tracker_entry_queue(row.clone(), "update".clone(), now)
+        return false
+    }
+    let tok = match token { .Some(v) => v, .None => return false }
+    match tracker_push_live(tok, row.clone()) {
+        .Ok(_) => {
+            let _ = try {
+                let _ = sql.exec("UPDATE tracker_entry SET last_synced_at = ?, last_error = '', updated_at = ? WHERE id = ?", [sql.int(now), sql.int(now), sql.text(row.id.clone())])?
+                let _ = sql.exec("UPDATE tracker_outbox SET completed_at = ?, last_error = '' WHERE entry_id = ? AND completed_at = 0", [sql.int(now), sql.text(row.id.clone())])?
+                true
+            } catch { _ => false }
+            true
+        }
+        .Err(err) => {
+            let _ = try { sql.exec("UPDATE tracker_entry SET last_error = ?, updated_at = ? WHERE id = ?", [sql.text(err.clone()), sql.int(now), sql.text(row.id.clone())])?; true } catch { _ => false }
+            tracker_entry_queue(row, "update".clone(), now)
+            false
+        }
+    }
+}
+
+fn tracker_work_entry_row(user_id: str, work_id: str) -> Option<TrackerEntryRow> needs { sql.Db } {
+    try {
+        sql.query_opt<TrackerEntryRow>(
+            "SELECT id AS id, user_id AS user_id, work_id AS work_id, provider AS provider, remote_id AS remote_id, COALESCE(remote_title, '') AS remote_title, status AS status, progress AS progress, score AS score, private_flag AS private_flag, COALESCE(start_date, '') AS start_date, COALESCE(finish_date, '') AS finish_date, last_synced_at AS last_synced_at, COALESCE(last_error, '') AS last_error, updated_at AS updated_at FROM tracker_entry WHERE user_id = ? AND work_id = ? ORDER BY updated_at DESC LIMIT 1",
+            [sql.text(user_id), sql.text(work_id)],
+        )?
+    } catch { _ => Option.None }
+}
+
+/// Automatic progress sync after a chapter is marked finished: bumps linked tracker progress,
+/// queues/pushes the update (retrying offline) and marks completed when all chapters are done.
+fn tracker_auto_progress_after_finish(user_id: str, work_id: str, now: i64) needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Env, ServerEnv, std.sys.Fs, TrackerSodium, redspine_egress.TlsNative, std.mem.Arena } {
+    let row = match tracker_work_entry_row(user_id.clone(), work_id.clone()) {
+        .Some(r) => r,
+        .None => return,
+    }
+    let finished: i64 = try {
+        sql.scalar<i64>(
+            "SELECT count(*) FROM user_chapter_progress WHERE user_id = ? AND work_id = ? AND status = 'finished'",
+            [sql.text(user_id.clone()), sql.text(work_id.clone())],
+        )?
+    } catch { _ => return }
+    if finished <= row.progress { return }
+    if tracker_account_token(user_id.clone(), row.provider.clone()) is .None { return }
+    let total: i64 = try {
+        sql.scalar<i64>("SELECT count(*) FROM work_chapter WHERE work_id = ?", [sql.text(work_id.clone())])?
+    } catch { _ => 0i64 }
+    let mut_status = row.status.clone()
+    if mut_status == "planning" { mut_status = "reading".clone() }
+    if total > 0i64 && finished >= total { mut_status = "completed".clone() }
+    let ok = try {
+        let _ = sql.exec(
+            "UPDATE tracker_entry SET progress = ?, status = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+            [sql.int(finished), sql.text(mut_status), sql.int(now), sql.text(row.id.clone()), sql.text(user_id.clone())],
+        )?
+        true
+    } catch { _ => false }
+    if !ok { return }
+    let _ = tracker_try_push(row.id.clone(), now)
+}
+
+fn tracker_work_exists(work_id: str) -> bool needs { sql.Db } {
+    let n: i64 = try { sql.scalar<i64>("SELECT count(*) FROM works WHERE id = ? AND deleted_at IS NULL", [sql.text(work_id)])? } catch { _ => 0i64 }
+    n > 0i64
+}
+
+fn tracker_candidates_live(token: str, query_text: str) -> Result<Vec<TrackerCandidate>, str> needs { redspine_egress.TlsNative, std.mem.Arena } {
+    let gql = "query($$search:String){Page(perPage:8){media(search:$$search,type:MANGA){id title{romaji english} format chapters coverImage{large}}}}"
+    let o = std.json.object()
+    o.push("search", std.json.Value.Str { value: query_text.clone() })
+    let parsed = match tracker_graphql(token, gql.clone(), o.finish().encode()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let out: Vec<TrackerCandidate> = Vec.new<TrackerCandidate>()
+    if parsed.get_view("errors") is .Some(_) { return Result.Err("AniList search failed".clone()) }
+    let media = match parsed.get_view("data") {
+        .Some(d) => match d.get_view("Page") {
+            .Some(p) => match p.get_view("media") {
+                .Some(m) => m.clone(),
+                .None => return Result.Ok(out),
+            },
+            .None => return Result.Ok(out),
+        },
+        .None => return Result.Ok(out),
+    }
+    let n = media.len()
+    for i in 0..n {
+        let it = media.at(i) ?? std.json.Value.Null
+        let idv = trk_json_u64(it, "id")
+        if idv == 0u64 { continue }
+        let mut_title = "".clone()
+        match it.get_view("title") {
+            .Some(t) => {
+                let tv: std.json.Value = t.to_owned()
+                mut_title = trk_json_str(tv.clone(), "english")
+                if mut_title.len() == 0u64 { mut_title = trk_json_str(tv, "romaji") }
+            }
+            .None => ()
+        }
+        let mut_cover = "".clone()
+        match it.get_view("coverImage") {
+            .Some(c) => { mut_cover = trk_json_str(c, "large") }
+            .None => ()
+        }
+        let mut_rid = ""
+        mut_rid.push_u64(idv)
+        out.push(TrackerCandidate { remote_id: mut_rid, title: mut_title, format: trk_json_str(it, "format"), total_chapters: trk_json_u64(it, "chapters"), cover_url: mut_cover })
+    }
+    Result.Ok(out)
+}
+
+fn tracker_fixture_candidates(query_text: str) -> Vec<TrackerCandidate> {
+    let out: Vec<TrackerCandidate> = Vec.new<TrackerCandidate>()
+    out.push(TrackerCandidate { remote_id: "1001".clone(), title: query_text.clone(), format: "MANGA".clone(), total_chapters: 0u64, cover_url: "".clone() })
+    let alt = query_text.clone()
+    alt.push(" (alt)")
+    out.push(TrackerCandidate { remote_id: "1002".clone(), title: alt, format: "MANGA".clone(), total_chapters: 0u64, cover_url: "".clone() })
+    out
+}

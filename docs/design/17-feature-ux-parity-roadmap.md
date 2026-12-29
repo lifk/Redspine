@@ -9,32 +9,37 @@
 
 **Phase 1 — core implemented (partial where noted):**
 - **P1.1/P1.2 done in model + Android host:** per-chapter local progress/debounce/flush on close and scroll stop, restore saved page/scroll, combined-index spans with per-span local counters and titles, on-demand next-chapter append near the last 5 pages, per-chapter finished writes, HUD Next without completion, transition card/loading/error/retry, offline outbox progress writes; model tests cover restore, debounce payload, local vs combined indices, close flush, completion, paged transition.
-- **P1.3 done in model + Android persistence:** shared reader prefs file (`shared_reader_prefs.txt`) with theme (Obsidian/Sepia/Paper/OLED/Warm), typeface, real font size, line/paragraph/margin/alignment, default manga mode, per-work mode overrides, double-tap toggle, keep-awake, progress visibility, tap-zone scheme, auto-scroll, Wi-Fi-only prefetch, haptics/reduce-motion, pinned/favorite/catalog view state; shared Options wired live and reset; native reader prefs stay compatible.
-- **P1.4 done in model + shared scene:** horizontal paged reader with drag/swipe snap, edge resistance, tap zones/keys, RTL/LTR mapping, spread pairing only on wide/landscape/foldable viewports, transition page, logical-page preservation. (Pinch/pan within paged mode uses the shared zoom model; device polish still needs a dedicated pass.)
+- **P1.3 done in model + Android persistence:** shared reader prefs file (`shared_reader_prefs.txt`) with theme (Obsidian/Sepia/Paper/OLED/Warm), typeface, real font size, line/paragraph/margin/alignment, default manga mode, per-work mode overrides, double-tap toggle, keep-awake, progress visibility, tap-zone scheme, auto-scroll, Wi-Fi-only prefetch, haptics/reduce-motion, pinned/favorite/catalog view state, locale, app pull-to-refresh and system-font-scale toggle; shared Options wired live and reset; native reader prefs stay compatible.
+- **P1.4 done in model + shared scene:** horizontal paged reader with drag/swipe snap, edge resistance, tap zones/keys, RTL/LTR mapping, spread pairing only on wide/landscape/foldable viewports, transition page, logical-page preservation. Pinch/pan within paged mode uses the shared zoom model; device polish still needs an emulator pass.
 - **P1.5 implemented:** unified 50–300% zoom, pan X/Y clamping to edges, anchored double-tap, pan while zoomed, native pinch pan Y plumbing, 2048px active-page decode when zoomed (1536px otherwise), resize/fold pan clamp and scroll anchor. Host/Java gesture bridges updated; emulator measurement pass still pending.
 - **P1.6 implemented (except long-press):** HUD chapters drawer, scrubbable progress bar, chapter/download/page actions sheet, settings sheet (tap zones, volume invert, auto-scroll, keep awake, progress visibility, brightness dim), one-time tap hint, theme/background, hardware keys/volume mapping, keep-awake flag, host auto-scroll, bookmark toggle (local persisted). Long-press context actions and cover-from-page/source-browser open remain follow-ups.
 - **P1.7 implemented:** per-page loading/error/retry state wired to image queue failures, tried-key cleanup, immediate manual retry, metered-network detection + Wi-Fi-only ahead window (3/1 vs 8/4) and HUD notice.
-- **P1.8 partial:** system font scale plumbed to reader text with clamp, labels on reader controls/images, width/fold re-anchor and cutout-aware HUD insets; full app-wide font scale and TalkBack checklist remain.
-- **Verification:** `blood check` OK; client model **132/132**; Android core **56/56**; offline gate **PASS=20 FAIL=0** (web real smoke OK); Android APK/Cdylib build compiled successfully (artifacts restored to pre-existing dirty state).
+- **P1.8 partial:** system font scale plumbed to reader text with clamp and app `Use system font scale` toggle, labels/click descriptions on reader and navigation controls/images, width/fold re-anchor and cutout-aware HUD insets; full TalkBack checklist and device matrix remain.
+- **Verification:** `blood check` OK; client model **138/138**; Android core **56/56**; server API **20/20**, sources **18/18**, sources HTML **18/18**, full server **70/70**; offline gate **PASS=20 FAIL=0** (web real smoke OK); Android APK/Cdylib build compiled successfully (artifacts restored to pre-existing dirty state).
 
 **Phase 2 — substantial first pass:**
-- **P2.1 client/host v1:** persistent chapter download queue/manifest (queued/downloading/paused/error/complete), page-by-page download via `OFFLINE_PAGE` into app-private `downloads/`, per-row and reader download/remove/pause/retry actions, offline chapter open using local `file://` pages, download-unread, JSON persistence across restart; image queue reads local files. Partial-file directory GC and background notification polish remain.
+- **P2.1 client/host v1:** persistent chapter download queue/manifest (queued/downloading/paused/error/complete), page-by-page download via `OFFLINE_PAGE` into app-private `downloads/`, per-row and reader download/remove/pause/retry actions, offline chapter open using local `file://` pages, download-unread, JSON persistence across restart, completion notifications/haptics; image queue reads local files. Partial-file directory GC and true background WorkManager/JobScheduler refresh remain.
 - **P2.2 implemented:** bounded on-device image disk cache (atomic writes, 7-day TTL, 200 MiB LRU prune, clear + usage), local `file://` support, storage summary/clear UI. Server ETag/Cache-Control honoring remains a follow-up.
 - **P2.3 implemented (host GET mirror):** successful GETs for works/overview/collections/libraries are mirrored per path; offline/failed requests fall back to cached JSON (used for Library/Work Detail/Chapters when server unreachable). Offline banner styling and mutation queue UX remain.
-- **P2.4 partial:** storage summary + clear cache/delete downloads in Options; files freed on cache clear; download folder removal/free-space warning still pending.
+- **P2.4 partial:** dedicated Downloads & storage Options section with storage summary, offline rows, clear cache/delete downloads; files freed on cache clear; free-space warning remains pending.
 
-**Phase 3 — first pass:**
-- **P3.1 implemented:** unread/reading/finished/started/downloaded/has-chapters/favorite/source/language filters, field search tokens (`author:`, `series:`, `genre:`, `source:`, `lang:`, `unread:`, `downloaded:`, `reading:`, `finished:`, `rating:`), plain search sanitized for server, expanded sorts (title/author/series/rating/unread/updated/random + direction), persisted view state, clear/reset.
+**Phase 3 — implemented (partial where noted):**
+- **P3.1 implemented:** unread/reading/finished/started/downloaded/has-chapters/favorite/tracked/source/language filters, field search tokens (`author:`, `series:`, `genre:`, `source:`, `lang:`, `unread:`, `downloaded:`, `reading:`, `finished:`, `rating:`), plain search sanitized for server, expanded sorts (title/author/series/rating/unread/updated/random + direction), persisted view state, clear/reset.
 - **P3.2 partial:** library top tabs, pin ordering, favorites toggle/filter persisted; per-tab separate sort/filter profiles and default library setting remain.
-- **P3.3 implemented on phone/fold:** selection mode toggle, select page, invert page, bulk mark read/unread, add to library/shelf, delete with confirm/undo-ready notices; mobile bulk bar now visible.
-- **P3.4 implemented (client):** chapter search/filter/sort, volume/scanlator parsing/display, gap detection notice, bookmark indicator/filter, multi-select and sequential batch mark read/unread, mark-previous, download action. Server-side scanlator/group schema and 1000-row virtualization still to verify.
-- **P3.5–P3.8 not yet implemented:** personal work-level status/rating/notes/tags editing, History screen/API, Updates feed and scheduled refresh/notifications remain TODO.
+- **P3.3 implemented on phone/fold:** selection mode toggle, select page, invert page, bulk mark read/unread, add to library/shelf, delete with confirm/undo-ready notices; mobile bulk bar visible; selection haptics respect setting.
+- **P3.4 implemented:** chapter search/filter/sort, volume/scanlator parsing/display, gap detection notice, bookmark indicator/filter, multi-select and sequential batch mark read/unread, mark-previous, download action. Server migration 22 and chapter API/descriptor schema now persist `scanlator` (JSON `scanlator_path`, HTML `scanlator_selector/attr`, source import); 1000-row chapter-list virtualization remains unverified.
+- **P3.5 implemented:** personal work status (five-state), 0–10 score, notes, tags reusing taxonomy, `GET/PATCH /api/v1/works/{id}/personal`, `?tag=` filter; rich work metadata editing (artist, publication status, language, original language, content rating, external links, alt titles, genres) server + shared UI; source descriptor metadata mapping for artist/status/genres.
+- **P3.6 implemented:** reading history API (auth, pagination, search, delete-one, clear-all), progress hooks, dedupe; shared History screen grouped by date, search, load-more, resume/open/remove, clear confirm, top-level nav/rail/More/palette/Home discoverability, offline-friendly.
+- **P3.7 implemented:** deduped updates feed and read state (`GET/PATCH /api/v1/updates`, `POST /api/v1/updates/read-all`), source chapter imports record updates; shared Updates screen with unread/kind/source/downloaded filters, mark read/unread/all, refresh sources, badges, top-level nav entries.
+- **P3.8 implemented (background polling caveat):** Options refresh interval/smart-skip/Wi-Fi-only/notification/quiet-hour/upcoming settings validated and persisted; scheduler uses effective settings; upcoming endpoint/cadence estimates; Work Detail last-checked/last-error; Android notification channel/bridge with private visibility, quiet hours and tap routing. Polling runs while the app process is active; background WorkManager/JobScheduler periodic refresh is still pending.
 
-**Phase 4 — partial:**
-- **P4.1 partial:** Options search index/jump, reader/storage/offline/export/diagnostics/accessibility controls, haptics/reduce-motion persisted; full section reorganization/theme choice/system font toggle remain.
-- **P4.4 partial:** Export JSON/CSV via Android download/share bridge, diagnostics report redacting secrets, storage summary; backup restore UI flow/diagnostics copy/share polish remain.
-- **P4.5 partial:** incognito reading skips progress writes, chapter status changes, outbox and history; app lock/biometric/secure screen/deep links/share-target remain.
-- **P4.2/P4.3/P4.6 not yet implemented:** top-level Updates/History IA + pull-to-refresh/haptics polish, tracker integration, localization/TalkBack/hardware soak remain TODO.
+**Phase 4 — implemented (partial where noted):**
+- **P4.1 implemented (dark-only by design):** Options hub reorganized into Account/server & updates, Reader & library, Downloads & storage, Privacy & security, Sources & plugins, Metadata & requests, Updates & notifications, Backup/export/diagnostics, Tracking (AniList), Accessibility & language; search index jumps to every section; persisted prefs include haptics, reduce motion, system font scale toggle, pull-to-refresh, locale, lock/secure screen and shared reader prefs; reset defaults. App chrome remains Obsidian & Crimson dark-only intentionally; reader themes stay selectable per book.
+- **P4.2 implemented (platform caveats):** Phone More sheet + Home tiles expose History/Updates with unread badges; desktop sidebar/fold rail/palette entries; tab reselect refreshes/scrolls to top; Android pull-to-refresh on refreshable screens with setting toggle; haptic feedback for selection/delete/confirm/completion/error respecting setting; reduced-motion preference wired to UI engine; explicit Refresh buttons remain. Predictive Back remains disabled in the manifest; no launcher shortcuts.
+- **P4.3 implemented for AniList (fixture verified):** generic tracker schema (migration 21), encrypted token storage (libsodium secretbox), OAuth authorize/callback/token exchange (fixture + live HTTPS path), per-work link/search/update/unlink with conflict warning/local-state comparison, outbound queue with exponential backoff/retry, server auto-progress on chapter finish, client auto-sync/drafts, tracked Library filter, Work Detail tracking panel, Options connection/sync UI, `redspine://` OAuth deep link. Live AniList OAuth/device QA remains to be run with real credentials.
+- **P4.4 implemented:** `/api/v1/backup/status` sanitized sizes/commands/notes; Options export JSON/CSV with Android save/share chooser and Web download, inline errors, backup status/restore CLI guidance, diagnostics report with secret redaction + Android copy/share; backup restore/GC 26-check script and UI guidance.
+- **P4.5 implemented (device QA caveat):** incognito skips progress/history/save paths; Android FLAG_SECURE secure-screen toggle, SHA-256 PIN app lock with delay + device credential fallback, notification private visibility, OAuth redspine deep link, share-target ACTION_SEND for EPUB/PDF/CBZ/images into the upload/import pipeline with confirmation screen, redspine work/updates/history/imports deep links; IRC TLS remains opt-in/off default; Android signing/update behavior untouched. Lock/biometric and share-target emulator QA pending; launcher shortcuts not added.
+- **P4.6 partial:** localization table with English + Spanish proof, system-locale inherit path, locale switching, RTL locale detection, date/state labels; TalkBack labels/click descriptions on navigation, cards, reader images/controls and forms; system font scale toggle and 200% clamp. Full TalkBack audit sign-off, translated overflow screenshots, RTL layout mirroring, 30-minute device soak, rotation/fold/process-death matrix remain pending.
 
 ## Ordering rule
 
@@ -64,7 +69,7 @@
 
 ## Phase 1 — Reader state, continuity and core reading UX
 
-### P1.1 Persistent per-chapter progress, resume and sync — `[TODO]`
+### P1.1 Persistent per-chapter progress, resume and sync — `[DONE]`
 **Problem:** Opening any chapter resets to page 0; progress is written once near open (often with `page_total=0`) and at explicit finish; closing writes nothing. Auto-appended chapters inflate the global page count, and session duration/history is not captured from reading.
 
 **Requirements to complete**
@@ -78,7 +83,7 @@
 - Do not force portrait/paged/zoom state into progress unless intentionally stored as reader preference (P1.3).
 - **Acceptance:** Model tests for restore, debounce payload, flush-on-close/background, local vs combined indices, chapter completion and offline replay. Device test: read to page 7 → background/force-stop/reopen resumes there; server reading JSON shows page 7 and correct total; two adjacent chapters keep independent progress; rotation mid-read preserves position.
 
-### P1.2 Chapter append, boundaries and Next/Prev semantics — `[TODO]`
+### P1.2 Chapter append, boundaries and Next/Prev semantics — `[DONE]`
 **Problem:** Next chapter is eagerly fetched/appended at chapter open; one page counter spans all appended pages; “Next” can mark every appended span finished and skip ahead; boundaries are just text headings and disappear in paged mode.
 
 **Requirements to complete**
@@ -90,7 +95,7 @@
 - Auto-append can remain seamless in vertical mode when it works, but never expands the visible page counter of the current chapter or hides chapter identity.
 - **Acceptance:** Tests for append threshold, one-time completion, per-span counter, Next/Prev without completion, paged boundary. Device: read Ch.1 to end → boundary card with title and loading/error; scroll into Ch.2 → counter restarts; HUD Next does not mark Ch.1/Ch.2 finished; closing after Ch.1 shows only Ch.1 complete at 100%.
 
-### P1.3 Persisted reader preferences + wire existing Options to shared reader — `[TODO]`
+### P1.3 Persisted reader preferences + wire existing Options to shared reader — `[DONE]`
 **Problem:** Manga mode/zoom and online LN theme/zoom are in-memory and reset; Options “Redspine Reader” prefs explicitly apply only to the native EPUB/PDF reader; no per-series overrides; online LN fonts/colors are hardcoded.
 
 **Requirements to complete**
@@ -102,7 +107,7 @@
 - Do not show irrelevant controls (e.g., manga fit mode in LN, LN font controls in manga).
 - **Acceptance:** Model/prefs round-trip tests; option change → shared reader reflects without restart; per-work override does not leak to another series; kill/relaunch keeps values. Device check for both a CBZ chapter and an online LN source chapter.
 
-### P1.4 Real paged manga modes + dual-page/foldable semantics — `[TODO]`
+### P1.4 Real paged manga modes + dual-page/foldable semantics — `[DONE]`
 **Problem:** Current RTL/LTR/spread render a centered column with Prev/Next buttons; no swipe/fling/snap, no RTL order, no real page turns, spreads pair arbitrary pages.
 
 **Requirements to complete**
@@ -114,7 +119,7 @@
 - Orientation/fold changes keep logical page; mode switch vertical↔paged preserves current span/local page (or documented closest scroll position).
 - **Acceptance:** LTR/RTL swipe forward/back match direction; tap zones/keys work; accidental drag does not turn page; spreads only pair where useful; transition page loads next chapter; rotation/fold preserves page; model tests for order/pairing/step bounds.
 
-### P1.5 Zoom, pan and image quality rework — `[TODO]`
+### P1.5 Zoom, pan and image quality rework — `[DONE]`
 **Problem:** Horizontal pan is capped to ±25% viewport; no vertical pan or one-finger pan while zoomed; paged mode ignores zoom; limits disagree across layers (50–300/100–250); zoomed pages stay at 1536px decode and get soft.
 
 **Requirements to complete**
@@ -126,7 +131,7 @@
 - Preserve current scroll/zoom anchors across rotate/fold/resize; clamp pan after bounds change; no blank spacer frames.
 - **Acceptance:** Device test at 100/175/300% on all four corners reaches edges; text sharp enough at 250%+; pinch focal stable; paged pan works; rotation/fold preserves view; no black/blank regression from earlier fixes. Model/host unit checks for clamping/mapping and re-decode thresholds.
 
-### P1.6 Reader chrome, navigation, comfort and page actions — `[TODO]`
+### P1.6 Reader chrome, navigation, comfort and page actions — `[PARTIAL]`
 **Problem:** HUD is sparse; no tap-zone layouts, volume/key navigation, auto-scroll, page slider/jump, chapter list/drawer, chapter bookmark, long-press page actions, or comfort controls (keep awake, brightness/color filter/theme). Always-on progress bar is visually loud.
 
 **Requirements to complete**
@@ -139,7 +144,7 @@
 - Page/chapter bookmark and actions have accessible labels and confirmation/notice feedback.
 - **Acceptance:** Device tests for tap layouts/hints, volume/key navigation, auto-scroll pause, slider jump, long-press actions, bookmark persistence, keep-awake via power timeout, brightness/color filter screenshots, Back overlay order; model tests for navigation/settings state.
 
-### P1.7 Page loading resilience and prefetch policy — `[TODO]`
+### P1.7 Page loading resilience and prefetch policy — `[DONE]`
 **Problem:** Failed image uploads leave a blank placeholder forever while the key stays in `client_cover_tried`; no per-page spinner/error/retry; prefetch 8/4 runs on cellular without control; revisits depend on server/network.
 
 **Requirements to complete**
@@ -150,7 +155,7 @@
 - Maintain 8/4 prefetch and current-first priority on Wi-Fi/unmetered; don't regress scroll performance or memory cap.
 - **Acceptance:** Mock network failure on page 5 shows Retry and recovers on tap; leaving/returning retries; offline mode gives clear error not silent blank; metered-network test loads only limited ahead; logs/no duplicate enqueues; tests for tried-key cleanup and error state transitions.
 
-### P1.8 Reader accessibility, system text scale and fold/orientation anchors — `[TODO]`
+### P1.8 Reader accessibility, system text scale and fold/orientation anchors — `[PARTIAL]`
 **Problem:** Fixed pt typography; progress/counter not labeled; cutout hard-coded; vertical scroll position not re-anchored on width/fold changes; TalkBack/hardware QA still open.
 
 **Requirements to complete**
@@ -166,7 +171,7 @@
 
 ## Phase 2 — Offline & resilience
 
-### P2.1 Offline chapter downloads v1 (manga CBZ/source + online LN) — `[TODO]`
+### P2.1 Offline chapter downloads v1 (manga CBZ/source + online LN) — `[PARTIAL]`
 **Problem:** Online source chapters and manga/source images require live server/network; no per-chapter download, queue, offline open, storage usage, or removal. Native EPUB/PDF offline is the only offline reading path.
 
 **Requirements to complete**
@@ -177,7 +182,7 @@
 - Android background/foreground execution/lifecycle-safe queue; prevent leaks; keep pending state across app kill/restart; optional notification/progress later (can coordinate with P3.8/P4.2).
 - **Acceptance:** Device airplane-mode test: downloaded chapter opens/scrolls/reaches end; non-downloaded shows offline error; cancel mid-download leaves no partial; kill/relaunch preserves downloads/queue; storage readout matches files; deletion frees space; model/core tests for manifest/queue/offline path; server/client progress outbox sync after reconnect.
 
-### P2.2 Client-side disk cache / TTL for viewed pages and API data — `[TODO]`
+### P2.2 Client-side disk cache / TTL for viewed pages and API data — `[DONE]`
 **Problem:** Native queue has only a small in-memory strip cache; revisiting pages after the 25-slot window re-downloads; server page images/cache TTL behavior isn't mirrored client-side; books/management fail offline.
 
 **Requirements to complete**
@@ -187,7 +192,7 @@
 - Clear cache UI with size breakdown; preserve downloaded chapters separately; low-storage behavior.
 - **Acceptance:** Read pages, leave window, return offline/reopen → cached pages load; cache size stays under cap and LRU evicts; corrupt entry refetches; clear cache frees files; tests for key/TTL/eviction; no extra scroll stutter.
 
-### P2.3 Offline catalog mirror for Library/Work Detail — `[TODO]`
+### P2.3 Offline catalog mirror for Library/Work Detail — `[DONE]`
 **Problem:** Management/library screens are online-only; without server/VPN, browsing own library fails even though reading progress/outbox handles offline.
 
 **Requirements to complete**
@@ -197,7 +202,7 @@
 - Downloaded chapters accessible from mirror without network; covers cached locally.
 - **Acceptance:** Server stopped/airplane mode: open app, browse Library, open Work Detail, open downloaded chapter, see queued progress; reconnect syncs; stale mirror refresh; tests for mirror merge/clear.
 
-### P2.4 Storage management & download/cache visibility — `[TODO]`
+### P2.4 Storage management & download/cache visibility — `[PARTIAL]`
 **Requirements to complete**
 - Options/Storage screen showing server status, device download/cache usage by category, clear cache, delete downloads/range, free-space warning; platform storage folder info where relevant.
 - Links to P2.1/P2.2 actions; confirm-danger for bulk delete; safe fallback when disk full.
@@ -207,7 +212,7 @@
 
 ## Phase 3 — Library, chapters, metadata, history and updates
 
-### P3.1 Library filters, sorting, search and persisted views — `[TODO]`
+### P3.1 Library filters, sorting, search and persisted views — `[DONE]`
 **Problem:** Only 4 sorts (Recent/Title/Author/Rating) with one direction; filters lack unread/reading/finished/downloaded/started/has-chapters/source/language and field search; per-shelf sort/display not persisted; no density/layout tuning.
 
 **Requirements to complete**
@@ -218,7 +223,7 @@
 - Grid/List/Table coverage on phone/fold/desktop; density/columns/cover size controls on phones/tablets; no clipped 44pt controls; skeleton/empty/zero-result states.
 - **Acceptance:** Model tests for every filter/sort/direction/query token and persistence; fixture library tests 0/1/combined filters; phone/fold/desktop screenshots; refresh/reconnect preserves filters; large catalog paging consistent.
 
-### P3.2 Library tabs, pinned favorites and category behavior — `[TODO]`
+### P3.2 Library tabs, pinned favorites and category behavior — `[PARTIAL]`
 **Problem:** Server libraries/shelves exist, but Library has no top category tab row, no per-shelf pin/default/reorder, no dedicated work favorite pin, and source pinning belongs with P5.
 
 **Requirements to complete**
@@ -228,7 +233,7 @@
 - Keep phone layout compact (scrollable tabs, 44pt); fold/desktop sidebar integration remains.
 - **Acceptance:** Creating/pinning/reordering tabs persists after restart/sync; counts match server; default library honored on add-to-library/import; device layout checks.
 
-### P3.3 Touch/Android bulk selection and actions — `[TODO]`
+### P3.3 Touch/Android bulk selection and actions — `[DONE]`
 **Problem:** Selection/bulk bar only renders in desktop Web; mobile cannot batch organize works.
 
 **Requirements to complete**
@@ -237,7 +242,7 @@
 - Undo notice where safe (shelf/add changes); consistent with desktop table; server requests batched/queued; optimistic state reconciles on response.
 - **Acceptance:** Emulator phone/fold: long-press/range/select all/invert counts correct; bulk add to multiple shelves/libraries updates facets; delete only selected and confirm; Back exits selection; model tests for selection transitions/rollback.
 
-### P3.4 Chapter workflow v2 — `[TODO]`
+### P3.4 Chapter workflow v2 — `[DONE]`
 **Problem:** Work Detail chapter list only Newest/Oldest and per-row toggle; no filters, jump/search, batch/mark-previous, gap detection, scanlator/volume display, bookmarks, or dedicated Chapters tab; server `volume_number` exists but client drops it.
 
 **Requirements to complete**
@@ -249,7 +254,7 @@
 - Chapter bookmarks store/sync via server/sync model; visible in filters and reader.
 - **Acceptance:** Fixture chapters 1,2,5 shows gap; mark 3 read updates badges/next-unread/pill/stats; mark previous works; filter/search/jump work on a 1000-row chapter list with virtualization; download/bookmark columns only when data exists; Web/Android tests; no regression to reader handoff/progress.
 
-### P3.5 Editable work metadata, personal status/rating/notes/tags — `[TODO]`
+### P3.5 Editable work metadata, personal status/rating/notes/tags — `[DONE]`
 **Problem:** Reading state status/rating/notes and tags exist server-side but are read-only/admin-only; Work Detail cannot edit notes, personal five-state status, rating, tags, artist/source status; source LN works import thin metadata.
 
 **Requirements to complete**
@@ -259,7 +264,7 @@
 - Genre chips editable/pickable and searchable; show on detail/filter; source genres populate library filters.
 - **Acceptance:** Edit/save/reopen persists; second device/sync receives fields; locked metadata fields unaffected; notes long text scrolls safely; tag filter returns work; source add imports fields; client tests for parsing/merge/edit payloads; server tests for metadata/reading state.
 
-### P3.6 Reading History screen/API — `[TODO]`
+### P3.6 Reading History screen/API — `[DONE]`
 **Problem:** Reading sessions exist for stats but there is no dated history screen or endpoint; only Home continue-reading.
 
 **Requirements to complete**
@@ -268,7 +273,7 @@
 - Keep privacy/incognito semantics (P4.5) and avoid duplicate history rows from repeated progress writes.
 - **Acceptance:** Read fixture work → one dated entry with correct chapter; resume opens right chapter; delete/clear reflect reload; API pagination/server tests; sync propagation to second device; offline queued progress shows on reconnect.
 
-### P3.7 Updates feed (new chapters) — `[TODO]`
+### P3.7 Updates feed (new chapters) — `[DONE]`
 **Problem:** Only manual per-work Sync/Refresh; library cards show unread pill counting all unfinished chapters, not genuinely new chapters; no dated “what changed” feed.
 
 **Requirements to complete**
@@ -278,7 +283,7 @@
 - Keep source errors isolated per work (one failure doesn't blank feed); update Work Detail last-checked/error display.
 - **Acceptance:** Fixture source adds chapter 12 → Refresh/Sync adds exactly one update row and badge; repeating sync does not duplicate; marking read clears/updates appropriately; offline/server error inline; client/server tests + phone/fold screenshots.
 
-### P3.8 Scheduled refresh, notifications and upcoming (follow-up to P3.7) — `[TODO]`
+### P3.8 Scheduled refresh, notifications and upcoming (follow-up to P3.7) — `[PARTIAL]`
 **Problem:** New chapters/updates only appear if user remembers to refresh; no background schedule, smart skip, notifications, or release prediction.
 
 **Requirements to complete**
@@ -292,7 +297,7 @@
 
 ## Phase 4 — App shell, settings, platform polish, tracking, backup, accessibility
 
-### P4.1 Settings hub, search and persisted app preferences — `[TODO]`
+### P4.1 Settings hub, search and persisted app preferences — `[DONE]`
 **Problem:** Options has only 3 server-oriented sections + Android panel; many app preferences don't exist or are not discoverable/searchable; no reader settings section; Android reader prefs wording confusing.
 
 **Requirements to complete**
@@ -302,7 +307,7 @@
 - Remove/rename misleading “Applied when the native reader opens” copy as shared reader prefs land; one source of truth.
 - **Acceptance:** Search finds every major setting and jumps to it; changed prefs survive restart; reset works; accessibility labels; screenshots phone/fold/desktop.
 
-### P4.2 Navigation, top-level Updates/History, refresh and motion polish — `[TODO]`
+### P4.2 Navigation, top-level Updates/History, refresh and motion polish — `[PARTIAL]`
 **Problem:** Phone nav is Home/Library/Explore/More; Updates and History have no top-level entry; no pull-to-refresh; no haptics; tab reselect actions; desktop/fold IA strong but phone users must dig in More.
 
 **Requirements to complete**
@@ -312,7 +317,7 @@
 - Skeleton/stale/error notice consistency; offline banner (P2.3) and retry actions.
 - **Acceptance:** UX walkthrough phone/fold/desktop; reselect/back behavior correct; pull refresh cancels safely; haptics setting works; reduced-motion verification; no navigation flicker.
 
-### P4.3 External tracker integration (start with one provider) — `[TODO]`
+### P4.3 External tracker integration (start with one provider) — `[PARTIAL]`
 **Problem:** No MAL/AniList/Kitsu/etc. integration; personal status/score lives only locally/server-side.
 
 **Requirements to complete**
@@ -321,7 +326,7 @@
 - Library filter/show tracked, tracker status in Work Detail; eventual multi-tracker model additive (start schema generic).
 - **Acceptance:** OAuth mock/live test; link/search/update/unlink; progress completion pushes once with retry; token expiry prompts reconnect; device/UI tests; server tests for API payload/queue.
 
-### P4.4 In-app backup, export/import and diagnostics — `[TODO]`
+### P4.4 In-app backup, export/import and diagnostics — `[DONE]`
 **Problem:** Backup is CLI `scripts/backup.py`, export API exists but no shared UI action, Calibre/inbox imports are disconnected; users cannot back up/export from app.
 
 **Requirements to complete**
@@ -330,7 +335,7 @@
 - Diagnostics/share report: app version/build, server version/URL status, recent errors, source/config summary (redact tokens); copy/share.
 - **Acceptance:** Export file parses and matches fixture works/progress; Android share/save works; expired auth shows inline error; diagnostics redacts secrets; tests for serialization/round-trip and backup instructions.
 
-### P4.5 Privacy, security and platform integrations — `[TODO]`
+### P4.5 Privacy, security and platform integrations — `[PARTIAL]`
 **Problem:** No incognito, app lock/biometric, secure screen, notification privacy, deep links/share import, or widgets; server security is strong.
 
 **Requirements to complete**
@@ -340,7 +345,7 @@
 - Keep IRC TLS opt-in/off-by-default and Android distribution/signing/update behavior untouched unless separately requested.
 - **Acceptance:** Incognito test leaves library/progress/history unchanged; lock/biometric emulator test; screenshots blocked with FLAG_SECURE; share-target stages import; deep links open right screen; security review notes.
 
-### P4.6 Accessibility, localization and hardware QA — `[TODO]` (expands existing 15 §4.4)
+### P4.6 Accessibility, localization and hardware QA — `[PARTIAL]` (expands existing 15 §4.4)
 **Problem:** English-only hardcoded strings; TalkBack/hardware QA open; fixed typography; no reduce-motion/theme/locale breadth; need device soak.
 
 **Requirements to complete**

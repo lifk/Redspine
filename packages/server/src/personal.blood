@@ -1,0 +1,219 @@
+/// Personal work-level state, score, notes and tags.
+namespace redspine_server
+
+@derive(std.Json)
+pub struct WorkPersonalTag {
+    pub id: str,
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct WorkPersonalView {
+    pub work_id: str,
+    pub status: str,
+    pub score: u64,
+    pub notes: str,
+    pub tags: Vec<WorkPersonalTag>,
+    pub updated_at: i64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct WorkPersonalPatch {
+    status: Option<str> = Option.None,
+    score: Option<u64> = Option.None,
+    notes: Option<str> = Option.None,
+    tags: Option<Vec<str>> = Option.None,
+}
+
+@derive(sql.Row)
+struct PersonalRow {
+    status: str,
+    score: i64,
+    notes: str,
+    updated_at: i64,
+}
+
+@derive(sql.Row)
+struct PersonalTagRow {
+    id: str,
+    name: str,
+}
+
+@derive(sql.Row)
+struct TagLookupRow {
+    id: str,
+    name: str,
+}
+
+fn personal_tag_norm(raw: str) -> str {
+    let lower: str = std.text.ascii_lower_str(raw.trim().clone())
+    let out: str = ""
+    let pending: bool = false
+    for c in lower.chars() {
+        let cp: u32 = c
+        if cp <= 32u32 || cp == 127u32 {
+            pending = out.len() > 0u64
+            continue
+        }
+        if pending && out.len() > 0u64 { std.text.push(mut out, " ") }
+        pending = false
+        out.push_scalar(cp)
+    }
+    out
+}
+
+fn personal_status_ok(st: str) -> bool {
+    if st.len() == 0u64 { return true }
+    st == "plan-to-read" || st == "reading" || st == "on-hold" || st == "completed" || st == "dropped"
+}
+
+fn personal_tags_for_work(work_id: str) -> Vec<WorkPersonalTag> needs { sql.Db } {
+    let out: Vec<WorkPersonalTag> = Vec.new<WorkPersonalTag>()
+    let rows: Vec<PersonalTagRow> = match (try sql.query_as<PersonalTagRow>(
+        "SELECT t.id AS id, t.name AS name FROM work_tag wt JOIN tags t ON t.id = wt.tag_id WHERE wt.work_id = ? ORDER BY lower(t.name) ASC, t.id ASC",
+        [sql.text(work_id)],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => return out,
+    }
+    for i in 0..rows.len() {
+        out.push(WorkPersonalTag { id: rows[i].id.clone(), name: rows[i].name.clone() })
+    }
+    out
+}
+
+fn personal_view(user_id: str, work_id: str) -> WorkPersonalView needs { sql.Db } {
+    let row: Option<PersonalRow> = match (try sql.query_opt<PersonalRow>(
+        "SELECT status AS status, score AS score, notes AS notes, updated_at AS updated_at FROM work_personal_state WHERE user_id = ? AND work_id = ? LIMIT 1",
+        [sql.text(user_id), sql.text(work_id.clone())],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => Option.None,
+    }
+    match row {
+        .Some(r) => WorkPersonalView {
+            work_id: work_id.clone(),
+            status: r.status,
+            score: if r.score > 0i64 { r.score.to_u64() } else { 0u64 },
+            notes: r.notes,
+            tags: personal_tags_for_work(work_id),
+            updated_at: r.updated_at,
+        },
+        .None => WorkPersonalView {
+            work_id: work_id.clone(),
+            status: "".clone(),
+            score: 0u64,
+            notes: "".clone(),
+            tags: personal_tags_for_work(work_id),
+            updated_at: 0i64,
+        },
+    }
+}
+
+/// GET /api/v1/works/{id}/personal — personal status, score, notes and tags.
+pub fn handle_work_personal_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let exists: i64 = try { sql.scalar<i64>("SELECT count(*) FROM works WHERE id = ? AND deleted_at IS NULL", [sql.text(work_id.clone())])? } catch { _ => return error_500() }
+    if exists == 0i64 { return error_404_detail("work not found") }
+    http.Response.json(200u16, personal_view(user.id, work_id))
+}
+
+/// PATCH /api/v1/works/{id}/personal — edit personal status, score, notes and tags.
+pub fn handle_work_personal_patch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let exists: i64 = try { sql.scalar<i64>("SELECT count(*) FROM works WHERE id = ? AND deleted_at IS NULL", [sql.text(work_id.clone())])? } catch { _ => return error_500() }
+    if exists == 0i64 { return error_404_detail("work not found") }
+    let text: str = match read_json_limited(req, WORK_BODY_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 32 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: WorkPersonalPatch = try { std.json.decode<WorkPersonalPatch>(text.clone())? } catch { _ => return decode_failure(text, "invalid or unknown personal state field") }
+    let current = personal_view(user.id.clone(), work_id.clone())
+    let mut_status: str = current.status.clone()
+    let mut_score: u64 = current.score
+    let mut_notes: str = current.notes.clone()
+    match input.status {
+        .Some(st) => {
+            let v = st.trim().clone()
+            if !personal_status_ok(v.clone()) { return error_422("status must be plan-to-read, reading, on-hold, completed or dropped") }
+            mut_status = v
+        }
+        .None => ()
+    }
+    match input.score {
+        .Some(sc) => {
+            if sc > 10u64 { return error_422("score must be between 0 and 10") }
+            mut_score = sc
+        }
+        .None => ()
+    }
+    match input.notes {
+        .Some(nt) => {
+            let v = nt.trim().clone()
+            if v.len() > 4000u64 { return error_422("notes must be at most 4000 characters") }
+            mut_notes = v
+        }
+        .None => ()
+    }
+    let now: i64 = now_ms()
+    let saved_state: bool = try {
+        let _ = sql.exec(
+            "INSERT INTO work_personal_state (user_id, work_id, status, score, notes, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, work_id) DO UPDATE SET status = excluded.status, score = excluded.score, notes = excluded.notes, updated_at = excluded.updated_at",
+            [sql.text(user.id.clone()), sql.text(work_id.clone()), sql.text(mut_status.clone()), sql.int(mut_score.to_i64()), sql.text(mut_notes.clone()), sql.int(now)],
+        )?
+        true
+    } catch { _ => false }
+    if !saved_state { return error_500() }
+    match input.tags {
+        .Some(names) => {
+            if names.len() > 20u64 { return error_422("at most 20 tags are allowed per book") }
+            let cleaned: Vec<str> = Vec.new<str>()
+            for i in 0..names.len() {
+                let nm = names[i].trim().clone()
+                if nm.len() == 0u64 { continue }
+                if nm.len() > 60u64 { return error_422("tag names must be at most 60 characters") }
+                let norm = personal_tag_norm(nm.clone())
+                if norm.len() == 0u64 { continue }
+                let mut_dupe = false
+                for j in 0..cleaned.len() { if personal_tag_norm(cleaned[j].clone()) == norm { mut_dupe = true } }
+                if !mut_dupe { cleaned.push(nm) }
+            }
+            let saved_tags = try {
+                sql.tx_write(|mut tx: sql.Tx| -> bool {
+                    let _ = tx.exec(spike_store.q("DELETE FROM work_tag WHERE work_id = ?", [sql.text(work_id.clone())]))?
+                    for i in 0..cleaned.len() {
+                        let nm = cleaned[i].clone()
+                        let norm = personal_tag_norm(nm.clone())
+                        let existing: Option<TagLookupRow> = tx.query_opt<TagLookupRow>(spike_store.q("SELECT id AS id, name AS name FROM tags WHERE normalized = ? LIMIT 1", [sql.text(norm.clone())]))?
+                        let tag_id: str = match existing {
+                            .Some(t) => t.id,
+                            .None => {
+                                let nid: str = match new_uuid() { .Some(v) => v, .None => return false }
+                                let _ = tx.exec(spike_store.q("INSERT INTO tags (id, name, normalized, created_at, created_by) VALUES (?, ?, ?, ?, ?)", [sql.text(nid.clone()), sql.text(nm.clone()), sql.text(norm.clone()), sql.int(now), sql.text(user.id.clone())]))?
+                                nid
+                            }
+                        }
+                        let _ = tx.exec(spike_store.q("INSERT OR IGNORE INTO work_tag (work_id, tag_id, created_at) VALUES (?, ?, ?)", [sql.text(work_id.clone()), sql.text(tag_id), sql.int(now)]))?
+                    }
+                    true
+                })?
+            } catch { _ => false }
+            if !saved_tags { return error_500() }
+        }
+        .None => ()
+    }
+    http.Response.json(200u16, personal_view(user.id, work_id))
+}

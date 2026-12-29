@@ -53,6 +53,7 @@ struct ChapterRow {
     page_count: i64,
     source_id: str,
     source_chapter_id: str,
+    scanlator: str,
     published_at: str,
     created_at: i64,
     updated_at: i64,
@@ -74,6 +75,7 @@ pub struct ChapterView {
     pub page_count: u64,
     pub source_id: Option<str>,
     pub source_chapter_id: Option<str>,
+    pub scanlator: Option<str>,
     pub published_at: Option<str>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -104,6 +106,7 @@ fn chapter_from_row(move r: ChapterRow) -> ChapterView {
         page_count: if r.page_count > 0i64 { r.page_count.to_u64() } else { 0u64 },
         source_id: chapter_opt_text(r.source_id),
         source_chapter_id: chapter_opt_text(r.source_chapter_id),
+        scanlator: chapter_opt_text(r.scanlator),
         published_at: chapter_opt_text(r.published_at),
         created_at: r.created_at,
         updated_at: r.updated_at,
@@ -117,7 +120,7 @@ fn chapter_from_row(move r: ChapterRow) -> ChapterView {
 /// Ordered chapter list for a work, enriched with the user's progress (default unread).
 pub fn list_chapters(work_id: str, user_id: str) -> Vec<ChapterView> needs { sql.Db } {
     let rows: Vec<ChapterRow> = match (try sql.query_as<ChapterRow>(
-        "SELECT c.id AS id, c.work_id AS work_id, c.chapter_number AS chapter_number, c.chapter_label AS chapter_label, c.title AS title, COALESCE(c.volume_number, 0.0) AS volume_number, CASE WHEN c.volume_number IS NULL THEN 0 ELSE 1 END AS has_volume, COALESCE(c.asset_id, '') AS asset_id, c.page_count AS page_count, COALESCE(c.source_id, '') AS source_id, COALESCE(c.source_chapter_id, '') AS source_chapter_id, COALESCE(c.published_at, '') AS published_at, c.created_at AS created_at, c.updated_at AS updated_at, COALESCE(p.page_index, 0) AS page_index, COALESCE(p.page_total, 0) AS page_total, COALESCE(p.scroll_y, 0.0) AS scroll_y, COALESCE(p.status, 'unread') AS status FROM work_chapter c LEFT JOIN user_chapter_progress p ON p.chapter_id = c.id AND p.user_id = ? WHERE c.work_id = ? ORDER BY c.chapter_number ASC, c.created_at ASC, c.id ASC",
+        "SELECT c.id AS id, c.work_id AS work_id, c.chapter_number AS chapter_number, c.chapter_label AS chapter_label, c.title AS title, COALESCE(c.volume_number, 0.0) AS volume_number, CASE WHEN c.volume_number IS NULL THEN 0 ELSE 1 END AS has_volume, COALESCE(c.asset_id, '') AS asset_id, c.page_count AS page_count, COALESCE(c.source_id, '') AS source_id, COALESCE(c.source_chapter_id, '') AS source_chapter_id, COALESCE(c.scanlator, '') AS scanlator, COALESCE(c.published_at, '') AS published_at, c.created_at AS created_at, c.updated_at AS updated_at, COALESCE(p.page_index, 0) AS page_index, COALESCE(p.page_total, 0) AS page_total, COALESCE(p.scroll_y, 0.0) AS scroll_y, COALESCE(p.status, 'unread') AS status FROM work_chapter c LEFT JOIN user_chapter_progress p ON p.chapter_id = c.id AND p.user_id = ? WHERE c.work_id = ? ORDER BY c.chapter_number ASC, c.created_at ASC, c.id ASC",
         [sql.text(user_id), sql.text(work_id)],
     )) {
         .Ok(v) => v,
@@ -166,6 +169,7 @@ pub fn create_chapter(
     page_count: u64,
     source_id: Option<str>,
     source_chapter_id: Option<str>,
+    scanlator: Option<str>,
     published_at: Option<str>,
     now_ms: u64,
 ) -> ChapterView needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
@@ -178,9 +182,10 @@ pub fn create_chapter(
     let asset_val: sql.Val = optional_text_val(asset_id.clone())
     let source_val: sql.Val = optional_text_val(source_id.clone())
     let source_chapter_val: sql.Val = optional_text_val(source_chapter_id.clone())
+    let scanlator_val: sql.Val = optional_text_val(scanlator.clone())
     let published_val: sql.Val = optional_text_val(published_at.clone())
     let _ = sql.exec(
-        "INSERT INTO work_chapter (id, work_id, chapter_number, chapter_label, title, volume_number, asset_id, page_count, source_id, source_chapter_id, published_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO work_chapter (id, work_id, chapter_number, chapter_label, title, volume_number, asset_id, page_count, source_id, source_chapter_id, scanlator, published_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             sql.text(chapter_id.clone()),
             sql.text(work_id.clone()),
@@ -192,11 +197,13 @@ pub fn create_chapter(
             sql.int(page_count.to_i64()),
             source_val,
             source_chapter_val,
+            scanlator_val,
             published_val,
             sql.int(created_ms),
             sql.int(created_ms),
         ],
     )?
+    record_work_update(work_id.clone(), chapter_id.clone(), if chapter_label.len() > 0u64 { chapter_label.clone() } else { title.clone() }, chapter_number, now_ms)
     ChapterView {
         id: chapter_id,
         work_id: work_id.clone(),
@@ -208,6 +215,7 @@ pub fn create_chapter(
         page_count,
         source_id: source_id.clone(),
         source_chapter_id: source_chapter_id.clone(),
+        scanlator: scanlator.clone(),
         published_at: published_at.clone(),
         created_at: created_ms,
         updated_at: created_ms,
@@ -291,6 +299,7 @@ pub fn set_chapter_progress(
                 sql.int(now_ms.to_i64()),
             ],
         )?
+        record_reading_history(user_id, work_id, chapter_id, page_index, page_total, status, now_ms)
         true
     } catch {
         _ => false,

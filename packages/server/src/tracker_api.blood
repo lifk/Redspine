@@ -1,0 +1,409 @@
+namespace redspine_server
+
+@derive(std.Json)
+pub struct TrackerWorkResponse {
+    pub linked: bool,
+    pub entry: Option<TrackerEntryView> = Option.None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct TrackerEntryPatch {
+    remote_title: Option<str> = Option.None,
+    status: Option<str> = Option.None,
+    progress: Option<u64> = Option.None,
+    score: Option<f64> = Option.None,
+    private_flag: Option<bool> = Option.None,
+    start_date: Option<str> = Option.None,
+    finish_date: Option<str> = Option.None,
+}
+
+fn tracker_query_pairs(req: http.Request) -> Result<Vec<(str, str)>, http.Response> {
+    let raw: str = match (try std.text.from_utf8_slice(req.query())) {
+        .Ok(s) => s,
+        .Err(_) => return Result.Err(error_400("malformed_request", "query string is not valid UTF-8")),
+    }
+    match (try http.parse_query_pairs(raw)) {
+        .Ok(v) => Result.Ok(v),
+        .Err(_) => Result.Err(error_400("malformed_request", "malformed query string")),
+    }
+}
+
+pub fn handle_tracker_status(req: http.Request) -> http.Response needs { sql.Db, std.sys.Env, ServerEnv, std.sys.Fs, TrackerSodium, std.sys.Clock } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let configured: bool = tracker_anilist_client_id().len() > 0u64
+    let mut_connected = false
+    let mut_username = "".clone()
+    let mut_expires = 0i64
+    match tracker_account_row(user.id.clone(), "anilist".clone()) {
+        .Some(r) => {
+            mut_connected = tracker_decrypt_token(r.access_token_enc, r.token_nonce) is .Some(_)
+            mut_username = r.username
+            mut_expires = r.token_expires_at
+        }
+        .None => ()
+    }
+    let providers: Vec<TrackerProviderStatus> = Vec.new<TrackerProviderStatus>()
+    providers.push(TrackerProviderStatus { id: "anilist".clone(), name: "AniList".clone(), configured: configured, connected: mut_connected, username: mut_username, token_expires_at: mut_expires })
+    let linked: i64 = try { sql.scalar<i64>("SELECT count(*) FROM tracker_entry WHERE user_id = ?", [sql.text(user.id.clone())])? } catch { _ => 0i64 }
+    let pending: i64 = try { sql.scalar<i64>("SELECT count(*) FROM tracker_outbox WHERE user_id = ? AND completed_at = 0", [sql.text(user.id)])? } catch { _ => 0i64 }
+    http.Response.json(200u16, TrackerStatusResponse {
+        providers: providers,
+        linked_works: if linked > 0i64 { linked.to_u64() } else { 0u64 },
+        pending_ops: if pending > 0i64 { pending.to_u64() } else { 0u64 },
+    })
+}
+
+pub fn handle_tracker_authorize(req: http.Request) -> http.Response needs { sql.Db, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let client_id = tracker_anilist_client_id()
+    if client_id.len() == 0u64 {
+        return error_422("AniList OAuth is not configured on this server (set REDSPINE_ANILIST_CLIENT_ID and REDSPINE_ANILIST_CLIENT_SECRET)")
+    }
+    let state: str = match new_uuid() { .Some(v) => v, .None => return error_500() }
+    let key = "tracker_oauth_state_"
+    key.push(state.clone())
+    let now: i64 = now_ms()
+    if !tracker_setting_put(key, user.id.clone(), now) { return error_500() }
+    let url = "https://anilist.co/api/v2/oauth/authorize?client_id="
+    url.push(url_encode_value(client_id.clone()))
+    url.push("&redirect_uri=")
+    url.push(url_encode_value(tracker_redirect_uri()))
+    url.push("&response_type=code&state=")
+    url.push(url_encode_value(state.clone()))
+    http.Response.json(200u16, TrackerAuthorizeResponse { url: url, state: state, configured: true })
+}
+
+fn tracker_complete_oauth(user_id: str, code: str) -> Result<TrackerConnectResponse, http.Response> needs { sql.Db, std.sys.Env, std.sys.Clock, ServerEnv, std.sys.Fs, TrackerSodium, redspine_egress.TlsNative, std.mem.Arena, std.sys.Random } {
+    let now: i64 = now_ms()
+    let mut_token = "".clone()
+    let mut_username = "AniList user".clone()
+    let mut_expires = 0i64
+    if tracker_fixture() {
+        if code.trim().len() == 0u64 { return Result.Err(error_422("authorization code is required")) }
+        mut_token = "fixture-anilist-token".clone()
+        mut_username = "FixtureUser".clone()
+        mut_expires = now + 2_592_000_000i64
+    } else {
+        match tracker_exchange_token(code.trim().clone()) {
+            .Ok(pair) => {
+                mut_token = pair.0
+                mut_expires = if pair.1 > 0i64 { now + pair.1 * 1000i64 } else { 0i64 }
+            }
+            .Err(detail) => return Result.Err(problem_response(502u16, "Bad Gateway", "tracker_oauth_failed", detail)),
+        }
+    }
+    if !tracker_store_account(user_id.clone(), "anilist".clone(), mut_token, mut_username.clone(), mut_expires, now) {
+        return Result.Err(error_500())
+    }
+    Result.Ok(TrackerConnectResponse { provider: "anilist".clone(), connected: true, username: mut_username })
+}
+
+/// GET /api/v1/tracker/anilist/callback?code=&state= — OAuth callback.
+pub fn handle_tracker_callback(req: http.Request) -> http.Response needs { sql.Db, std.sys.Env, std.sys.Clock, ServerEnv, std.sys.Fs, TrackerSodium, redspine_egress.TlsNative, std.mem.Arena, std.sys.Random } {
+    let pairs = match tracker_query_pairs(req) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let mut_code = "".clone()
+    let mut_state = "".clone()
+    for i in 0..pairs.len() {
+        if pairs[i].0 == "code" { mut_code = pairs[i].1.clone() }
+        if pairs[i].0 == "state" { mut_state = pairs[i].1.trim().clone() }
+    }
+    if mut_state.len() == 0u64 { return error_400("invalid_state", "OAuth state is missing") }
+    let key = "tracker_oauth_state_"
+    key.push(mut_state.clone())
+    let owner = match tracker_setting_get(key.clone()) { .Some(v) => v, .None => return error_400("invalid_state", "OAuth state is unknown or expired") }
+    let _ = try { sql.exec("DELETE FROM app_setting WHERE key = ?", [sql.text(key)])?; true } catch { _ => false }
+    if mut_code.trim().len() == 0u64 { return error_400("invalid_request", "OAuth code is missing") }
+    match tracker_complete_oauth(owner, mut_code) {
+        .Ok(res) => http.Response.json(200u16, res),
+        .Err(r) => r,
+    }
+}
+
+/// POST /api/v1/tracker/anilist/token — exchange an OAuth code sent back by a deep link.
+pub fn handle_tracker_token(req: http.Request) -> http.Response needs { sql.Db, std.sys.Env, std.sys.Clock, ServerEnv, std.sys.Fs, TrackerSodium, redspine_egress.TlsNative, std.mem.Arena, std.sys.Random } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let text: str = match read_json_limited(req, 4096u64) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body too large"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: TrackerTokenRequest = try { std.json.decode<TrackerTokenRequest>(text.clone())? } catch { _ => return decode_failure(text, "invalid tracker token field") }
+    if input.state is .Some(st) {
+        let st_trim = st.trim().clone()
+        if st_trim.len() > 0u64 {
+            let key = "tracker_oauth_state_"
+            key.push(st_trim.clone())
+            match tracker_setting_get(key.clone()) {
+                .Some(owner) => if owner != user.id {
+                    return problem_response(403u16, "Forbidden", "invalid_state", "OAuth state belongs to another account")
+                },
+                .None => return error_400("invalid_state", "OAuth state is unknown or expired"),
+            }
+            let _ = try { sql.exec("DELETE FROM app_setting WHERE key = ?", [sql.text(key)])?; true } catch { _ => false }
+        }
+    }
+    match tracker_complete_oauth(user.id, input.code) {
+        .Ok(res) => http.Response.json(200u16, res),
+        .Err(r) => r,
+    }
+}
+
+/// GET /api/v1/tracker/search?q=&work_id= — search AniList entries.
+pub fn handle_tracker_search(req: http.Request) -> http.Response needs { sql.Db, std.sys.Env, std.sys.Clock, ServerEnv, std.sys.Fs, TrackerSodium, redspine_egress.TlsNative, std.mem.Arena } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let pairs = match tracker_query_pairs(req) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let mut_q = "".clone()
+    let mut_work_id = "".clone()
+    for i in 0..pairs.len() {
+        if pairs[i].0 == "q" { mut_q = pairs[i].1.trim().clone() }
+        if pairs[i].0 == "work_id" { mut_work_id = pairs[i].1.trim().clone() }
+    }
+    if mut_q.len() == 0u64 && mut_work_id.len() > 0u64 {
+        mut_q = try { sql.scalar<str>("SELECT title FROM works WHERE id = ? AND deleted_at IS NULL LIMIT 1", [sql.text(mut_work_id)])? } catch { _ => "".clone() }
+    }
+    if mut_q.len() == 0u64 { return error_422("query or work_id is required") }
+    if tracker_fixture() {
+        return http.Response.json(200u16, TrackerSearchResponse { items: tracker_fixture_candidates(mut_q) })
+    }
+    let token = match tracker_account_token(user.id.clone(), "anilist".clone()) {
+        .Some(t) => t,
+        .None => return error_409("tracker_not_connected", "Connect AniList before searching"),
+    }
+    match tracker_candidates_live(token, mut_q) {
+        .Ok(items) => http.Response.json(200u16, TrackerSearchResponse { items: items }),
+        .Err(detail) => problem_response(502u16, "Bad Gateway", "tracker_search_failed", detail),
+    }
+}
+
+/// GET /api/v1/tracker/works/{id} — linked tracker entry and conflict state for a work.
+pub fn handle_tracker_work_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    if !tracker_work_exists(work_id.clone()) { return error_404_detail("work not found") }
+    match tracker_work_entry_row(user.id, work_id) {
+        .Some(row) => http.Response.json(200u16, TrackerWorkResponse { linked: true, entry: Option.Some(tracker_entry_view(row)) }),
+        .None => http.Response.json(200u16, TrackerWorkResponse { linked: false, entry: Option.None }),
+    }
+}
+
+/// POST /api/v1/tracker/works/{id}/link — link a work to a tracker entry and queue sync.
+pub fn handle_tracker_link(req: http.Request) -> http.Response needs { sql.Db, std.sys.Env, std.sys.Clock, std.sys.Random, ServerEnv, std.sys.Fs, TrackerSodium, redspine_egress.TlsNative, std.mem.Arena } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    if !tracker_work_exists(work_id.clone()) { return error_404_detail("work not found") }
+    let text: str = match read_json_limited(req, 8192u64) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body too large"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: TrackerLinkRequest = try { std.json.decode<TrackerLinkRequest>(text.clone())? } catch { _ => return decode_failure(text, "invalid tracker link field") }
+    let provider = std.text.ascii_lower_str(input.provider.trim().clone())
+    if provider != "anilist" { return error_422("provider must be anilist") }
+    let remote_id = input.remote_id.trim().clone()
+    if remote_id.len() == 0u64 || remote_id.len() > 64u64 { return error_422("remote_id is required") }
+    let mut_status = "reading".clone()
+    if input.status is .Some(st) {
+        let sv = st.trim().clone()
+        if !tracker_status_valid(sv.clone()) { return error_422("invalid tracker status") }
+        mut_status = sv
+    }
+    let score: f64 = match input.score { .Some(v) => if v < 0.0 || v > 10.0 { return error_422("score must be between 0 and 10") } else { v }, .None => 0.0 }
+    if tracker_account_token(user.id.clone(), provider.clone()) is .None {
+        return error_409("tracker_not_connected", "Connect AniList before linking works")
+    }
+    let now: i64 = now_ms()
+    let existing = tracker_work_entry_row(user.id.clone(), work_id.clone())
+    let entry_id: str = match existing.clone() {
+        .Some(row) => {
+            if row.remote_id != remote_id && !(input.force ?? false) {
+                return error_409("tracker_match_conflict", "work is already linked to a different tracker entry; pass force to replace")
+            }
+            row.id
+        }
+        .None => match new_uuid() { .Some(v) => v, .None => return error_500() },
+    }
+    let remote_title: str = match input.remote_title { .Some(v) => v.trim().clone(), .None => match existing.clone() { .Some(row) => row.remote_title, .None => "".clone() } }
+    let progress: u64 = match input.progress { .Some(v) => v, .None => match existing.clone() { .Some(row) => if row.progress > 0i64 { row.progress.to_u64() } else { 0u64 }, .None => 0u64 } }
+    let private_flag: bool = match input.private_flag { .Some(v) => v, .None => match existing.clone() { .Some(row) => row.private_flag != 0i64, .None => false } }
+    let start_date: str = match input.start_date { .Some(v) => v.trim().clone(), .None => match existing.clone() { .Some(row) => row.start_date, .None => "".clone() } }
+    let finish_date: str = match input.finish_date { .Some(v) => v.trim().clone(), .None => match existing.clone() { .Some(row) => row.finish_date, .None => "".clone() } }
+    let saved = try {
+        let _ = sql.exec(
+            "INSERT INTO tracker_entry (id, user_id, work_id, provider, remote_id, remote_title, status, progress, score, private_flag, start_date, finish_date, last_synced_at, last_error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?) ON CONFLICT(user_id, work_id, provider) DO UPDATE SET remote_id = excluded.remote_id, remote_title = excluded.remote_title, status = excluded.status, progress = excluded.progress, score = excluded.score, private_flag = excluded.private_flag, start_date = excluded.start_date, finish_date = excluded.finish_date, last_error = '', updated_at = excluded.updated_at",
+            [sql.text(entry_id.clone()), sql.text(user.id.clone()), sql.text(work_id.clone()), sql.text(provider), sql.text(remote_id), sql.text(remote_title), sql.text(mut_status), sql.int(progress.to_i64()), sql.real(score), sql.int(if private_flag { 1i64 } else { 0i64 }), sql.text(start_date), sql.text(finish_date), sql.int(now)],
+        )?
+        true
+    } catch { _ => false }
+    if !saved { return error_500() }
+    let had_existing = existing is .Some(_)
+    let entry = match tracker_work_entry_row(user.id, work_id) { .Some(r) => r, .None => return error_500() }
+    let _ = tracker_try_push(entry.id.clone(), now)
+    let view = match tracker_entry_view_by_id(entry.id) { .Some(v) => v, .None => return error_500() }
+    if had_existing {
+        http.Response.json(200u16, view)
+    } else {
+        http.Response.json(201u16, view)
+    }
+}
+
+/// PATCH /api/v1/tracker/works/{id} — update tracker status/progress/score/dates/private and sync.
+pub fn handle_tracker_work_patch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Env, std.sys.Clock, std.sys.Random, ServerEnv, std.sys.Fs, TrackerSodium, redspine_egress.TlsNative, std.mem.Arena } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let existing = match tracker_work_entry_row(user.id.clone(), work_id.clone()) {
+        .Some(r) => r,
+        .None => return error_404_detail("work is not linked to a tracker"),
+    }
+    let text: str = match read_json_limited(req, 8192u64) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body too large"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: TrackerEntryPatch = try { std.json.decode<TrackerEntryPatch>(text.clone())? } catch { _ => return decode_failure(text, "invalid tracker entry field") }
+    let mut_status = existing.status.clone()
+    if input.status is .Some(st) {
+        let sv = st.trim().clone()
+        if !tracker_status_valid(sv.clone()) { return error_422("invalid tracker status") }
+        mut_status = sv
+    }
+    let progress: u64 = match input.progress { .Some(v) => v, .None => if existing.progress > 0i64 { existing.progress.to_u64() } else { 0u64 } }
+    let score: f64 = match input.score { .Some(v) => if v < 0.0 || v > 10.0 { return error_422("score must be between 0 and 10") } else { v }, .None => existing.score }
+    let private_flag = match input.private_flag { .Some(v) => v, .None => existing.private_flag != 0i64 }
+    let remote_title = match input.remote_title { .Some(v) => v.trim().clone(), .None => existing.remote_title.clone() }
+    let mut_start = existing.start_date.clone()
+    if input.start_date is .Some(v) { mut_start = v.trim().clone() }
+    let mut_finish = existing.finish_date.clone()
+    if input.finish_date is .Some(v) { mut_finish = v.trim().clone() }
+    let now: i64 = now_ms()
+    let ok = try {
+        let _ = sql.exec(
+            "UPDATE tracker_entry SET remote_title = ?, status = ?, progress = ?, score = ?, private_flag = ?, start_date = ?, finish_date = ?, last_error = '', updated_at = ? WHERE id = ? AND user_id = ?",
+            [sql.text(remote_title), sql.text(mut_status), sql.int(progress.to_i64()), sql.real(score), sql.int(if private_flag { 1i64 } else { 0i64 }), sql.text(mut_start), sql.text(mut_finish), sql.int(now), sql.text(existing.id.clone()), sql.text(user.id)],
+        )?
+        true
+    } catch { _ => false }
+    if !ok { return error_500() }
+    let _ = tracker_try_push(existing.id.clone(), now)
+    match tracker_entry_view_by_id(existing.id) {
+        .Some(v) => http.Response.json(200u16, v),
+        .None => error_500(),
+    }
+}
+
+/// DELETE /api/v1/tracker/works/{id} — unlink a work from its tracker entry.
+pub fn handle_tracker_work_delete(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let existing = match tracker_work_entry_row(user.id.clone(), work_id) {
+        .Some(r) => r,
+        .None => return error_404_detail("work is not linked to a tracker"),
+    }
+    let _ = try {
+        let _ = sql.exec("DELETE FROM tracker_outbox WHERE entry_id = ?", [sql.text(existing.id.clone())])?
+        let _ = sql.exec("DELETE FROM tracker_entry WHERE id = ?", [sql.text(existing.id)])?
+        true
+    } catch { _ => return error_500() }
+    http.Response.no_content()
+}
+
+/// POST /api/v1/tracker/sync — retry queued tracker operations with exponential backoff.
+pub fn handle_tracker_sync(req: http.Request) -> http.Response needs { sql.Db, std.sys.Env, std.sys.Clock, ServerEnv, std.sys.Fs, TrackerSodium, redspine_egress.TlsNative, std.mem.Arena } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let rows: Vec<TrackerOutboxRow> = match (try sql.query_as<TrackerOutboxRow>(
+        "SELECT id AS id, user_id AS user_id, entry_id AS entry_id, provider AS provider, op AS op, payload_json AS payload_json, attempts AS attempts, run_after AS run_after FROM tracker_outbox WHERE user_id = ? AND completed_at = 0 ORDER BY created_at ASC LIMIT 50",
+        [sql.text(user.id.clone())],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let now: i64 = now_ms()
+    let mut_attempted: u64 = 0u64
+    let mut_synced: u64 = 0u64
+    let mut_errors: u64 = 0u64
+    for i in 0..rows.len() {
+        mut_attempted += 1u64
+        let row = rows[i].clone()
+        let entry = match tracker_entry_row(row.entry_id.clone()) { .Some(e) => e, .None => { mut_errors += 1u64; continue } }
+        let token = tracker_account_token(user.id.clone(), row.provider.clone())
+        let mut_err = "".clone()
+        let mut_ok = false
+        if token is .None {
+            mut_err = "Not connected to AniList; reconnect first".clone()
+        } else {
+            let tok = match token { .Some(v) => v, .None => "".clone() }
+            match tracker_push_live(tok, entry.clone()) {
+                .Ok(_) => { mut_ok = true }
+                .Err(e) => { mut_err = e }
+            }
+        }
+        if mut_ok {
+            let _ = try {
+                let _ = sql.exec("UPDATE tracker_outbox SET completed_at = ?, last_error = '' WHERE id = ?", [sql.int(now), sql.text(row.id.clone())])?
+                let _ = sql.exec("UPDATE tracker_entry SET last_synced_at = ?, last_error = '', updated_at = ? WHERE id = ?", [sql.int(now), sql.int(now), sql.text(row.entry_id.clone())])?
+                true
+            } catch { _ => false }
+            mut_synced += 1u64
+        } else {
+            let attempts: i64 = row.attempts + 1i64
+            let backoff_s: i64 = if attempts <= 1i64 { 60i64 } else if attempts == 2i64 { 120i64 } else if attempts == 3i64 { 240i64 } else if attempts == 4i64 { 480i64 } else if attempts == 5i64 { 960i64 } else { 1800i64 }
+            let run_after: i64 = now + backoff_s * 1000i64
+            let _ = try {
+                let _ = sql.exec("UPDATE tracker_outbox SET attempts = ?, run_after = ?, last_error = ? WHERE id = ?", [sql.int(attempts), sql.int(run_after), sql.text(mut_err.clone()), sql.text(row.id.clone())])?
+                let _ = sql.exec("UPDATE tracker_entry SET last_error = ?, updated_at = ? WHERE id = ?", [sql.text(mut_err.clone()), sql.int(now), sql.text(row.entry_id.clone())])?
+                true
+            } catch { _ => false }
+            mut_errors += 1u64
+        }
+    }
+    let pending_i: i64 = try { sql.scalar<i64>("SELECT count(*) FROM tracker_outbox WHERE user_id = ? AND completed_at = 0", [sql.text(user.id)])? } catch { _ => 0i64 }
+    http.Response.json(200u16, TrackerSyncResponse {
+        attempted: mut_attempted,
+        synced: mut_synced,
+        pending: if pending_i > 0i64 { pending_i.to_u64() } else { 0u64 },
+        errors: mut_errors,
+    })
+}

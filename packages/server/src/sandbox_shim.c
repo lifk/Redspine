@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <sodium.h>
 
 #ifndef SYS_landlock_create_ruleset
 #define SYS_landlock_create_ruleset 444
@@ -173,4 +174,37 @@ int32_t redspine_landlock_confine(
     }
     close(ruleset_fd);
     return 0;
+}
+
+/* libsodium secretbox helpers for encrypting tracker OAuth tokens at rest. */
+void redspine_tracker_random(uint8_t *out, size_t len) {
+    if (out == NULL || len == 0u) return;
+    randombytes_buf(out, len);
+}
+
+int redspine_tracker_seal(
+    uint8_t *out, size_t out_len,
+    const uint8_t *msg, size_t msg_len,
+    const uint8_t *nonce, size_t nonce_len,
+    const uint8_t *key, size_t key_len
+) {
+    if (out == NULL || nonce == NULL || key == NULL) return -1;
+    if (nonce_len != crypto_secretbox_NONCEBYTES || key_len != crypto_secretbox_KEYBYTES) return -1;
+    if (out_len < msg_len + crypto_secretbox_MACBYTES) return -1;
+    if (msg_len > 0u && msg == NULL) return -1;
+    if (sodium_init() < 0) return -1;
+    return crypto_secretbox_easy(out, msg, (unsigned long long)msg_len, nonce, key) == 0 ? 0 : -1;
+}
+
+int redspine_tracker_open(
+    uint8_t *out, size_t out_len,
+    const uint8_t *cipher, size_t cipher_len,
+    const uint8_t *nonce, size_t nonce_len,
+    const uint8_t *key, size_t key_len
+) {
+    if (out == NULL || cipher == NULL || nonce == NULL || key == NULL) return -2;
+    if (nonce_len != crypto_secretbox_NONCEBYTES || key_len != crypto_secretbox_KEYBYTES) return -2;
+    if (cipher_len < crypto_secretbox_MACBYTES || out_len < cipher_len - crypto_secretbox_MACBYTES) return -2;
+    if (sodium_init() < 0) return -2;
+    return crypto_secretbox_open_easy(out, cipher, (unsigned long long)cipher_len, nonce, key) == 0 ? 0 : -1;
 }

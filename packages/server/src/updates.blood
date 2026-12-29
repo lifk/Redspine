@@ -1,0 +1,374 @@
+/// New-chapter updates feed backed by work_update rows.
+namespace redspine_server
+
+@derive(std.Json)
+pub struct UpdateItemView {
+    pub id: str,
+    pub work_id: str,
+    pub work_title: str,
+    pub chapter_id: str,
+    pub chapter_label: str,
+    pub chapter_number: f64,
+    pub created_at: i64,
+    pub read: bool,
+    pub read_at: i64,
+    pub media_kind: str,
+    pub source_id: str,
+    pub source_name: str,
+    pub page_count: u64,
+    pub has_asset: bool,
+}
+
+@derive(std.Json)
+pub struct UpdatesResponse {
+    pub items: Vec<UpdateItemView>,
+    pub unread: u64,
+    pub next_before: Option<i64>,
+    pub upcoming: Vec<UpcomingItemView> = [],
+}
+
+@derive(sql.Row)
+struct UpdateRow {
+    id: str,
+    work_id: str,
+    work_title: str,
+    chapter_id: str,
+    chapter_label: str,
+    chapter_number: f64,
+    created_at: i64,
+    read_at: i64,
+    media_kind: str,
+    source_id: str,
+    source_name: str,
+    page_count: i64,
+    has_asset: i64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct UpdateReadPatch {
+    read: bool,
+}
+
+/// Record a newly discovered chapter in the updates feed (deduplicated per work+chapter).
+pub fn record_work_update(work_id: str, chapter_id: str, chapter_label: str, chapter_number: f64, now_ms: u64) needs { sql.Db } {
+    if work_id.len() == 0u64 || chapter_id.len() == 0u64 { return }
+    let _ = try {
+        sql.exec(
+            "INSERT OR IGNORE INTO work_update (id, work_id, chapter_id, chapter_label, chapter_number, created_at, read_at) VALUES (?, ?, ?, ?, ?, ?, 0)",
+            [
+                sql.text(chapter_id.clone()),
+                sql.text(work_id.clone()),
+                sql.text(chapter_id.clone()),
+                sql.text(chapter_label),
+                sql.real(chapter_number),
+                sql.int(now_ms.to_i64()),
+            ],
+        )?
+        true
+    } catch { _ => false }
+}
+
+/// GET /api/v1/updates?limit=&before=&unread=1&work_id= — dated feed of newly added chapters.
+pub fn handle_updates_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let _ = user
+    let raw: str = match (try std.text.from_utf8_slice(req.query())) {
+        .Ok(s) => s,
+        .Err(_) => return error_400("malformed_request", "query string is not valid UTF-8"),
+    }
+    let pairs: Vec<(str, str)> = match (try http.parse_query_pairs(raw)) {
+        .Ok(v) => v,
+        .Err(_) => return error_400("malformed_request", "malformed query string"),
+    }
+    let mut_limit: u64 = 50u64
+    let mut_before: Option<i64> = Option.None
+    let mut_only_unread = false
+    let mut_work_id = "".clone()
+    for i in 0..pairs.len() {
+        let k = pairs[i].0.clone()
+        let v = pairs[i].1.trim().clone()
+        if k == "limit" {
+            let n = try { std.num.parse_u64(v)? } catch { _ => 50u64 }
+            mut_limit = if n == 0u64 { 50u64 } else if n > 200u64 { 200u64 } else { n }
+        } else if k == "before" {
+            let n = try { std.num.parse_i64(v)? } catch { _ => 0i64 }
+            if n > 0i64 { mut_before = Option.Some(n) }
+        } else if k == "unread" || k == "only_unread" {
+            mut_only_unread = v == "1" || v.eq_ignore_ascii_case("true")
+        } else if k == "work_id" {
+            mut_work_id = v
+        }
+    }
+    let rows: Vec<UpdateRow> = if mut_before is .Some(before) && mut_only_unread && mut_work_id.len() > 0u64 {
+        try {
+            sql.query_as<UpdateRow>(
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.read_at = 0 AND u.created_at < ? AND u.work_id = ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                [sql.int(before), sql.text(mut_work_id.clone()), sql.int(mut_limit.to_i64())],
+            )?
+        } catch { _ => return error_500() }
+    } else if mut_before is .Some(before) && mut_only_unread {
+        try {
+            sql.query_as<UpdateRow>(
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.read_at = 0 AND u.created_at < ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                [sql.int(before), sql.int(mut_limit.to_i64())],
+            )?
+        } catch { _ => return error_500() }
+    } else if mut_before is .Some(before) && mut_work_id.len() > 0u64 {
+        try {
+            sql.query_as<UpdateRow>(
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.created_at < ? AND u.work_id = ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                [sql.int(before), sql.text(mut_work_id.clone()), sql.int(mut_limit.to_i64())],
+            )?
+        } catch { _ => return error_500() }
+    } else if mut_before is .Some(before) {
+        try {
+            sql.query_as<UpdateRow>(
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.created_at < ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                [sql.int(before), sql.int(mut_limit.to_i64())],
+            )?
+        } catch { _ => return error_500() }
+    } else if mut_only_unread && mut_work_id.len() > 0u64 {
+        try {
+            sql.query_as<UpdateRow>(
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.read_at = 0 AND u.work_id = ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                [sql.text(mut_work_id.clone()), sql.int(mut_limit.to_i64())],
+            )?
+        } catch { _ => return error_500() }
+    } else if mut_only_unread {
+        try {
+            sql.query_as<UpdateRow>(
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.read_at = 0 ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                [sql.int(mut_limit.to_i64())],
+            )?
+        } catch { _ => return error_500() }
+    } else if mut_work_id.len() > 0u64 {
+        try {
+            sql.query_as<UpdateRow>(
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.work_id = ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                [sql.text(mut_work_id.clone()), sql.int(mut_limit.to_i64())],
+            )?
+        } catch { _ => return error_500() }
+    } else {
+        try {
+            sql.query_as<UpdateRow>(
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                [sql.int(mut_limit.to_i64())],
+            )?
+        } catch { _ => return error_500() }
+    }
+    let items: Vec<UpdateItemView> = Vec.with_capacity<UpdateItemView>(rows.len())
+    let last_ts = 0i64
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        last_ts = r.created_at
+        items.push(UpdateItemView {
+            id: r.id,
+            work_id: r.work_id,
+            work_title: r.work_title,
+            chapter_id: r.chapter_id,
+            chapter_label: r.chapter_label,
+            chapter_number: r.chapter_number,
+            created_at: r.created_at,
+            read: r.read_at > 0i64,
+            read_at: r.read_at,
+            media_kind: if r.media_kind.len() > 0u64 { r.media_kind } else { "book".clone() },
+            source_id: r.source_id,
+            source_name: r.source_name,
+            page_count: if r.page_count > 0i64 { r.page_count.to_u64() } else { 0u64 },
+            has_asset: r.has_asset > 0i64,
+        })
+    }
+    let unread_count: i64 = try {
+        sql.scalar<i64>("SELECT count(*) FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL WHERE u.read_at = 0", [])?
+    } catch { _ => 0i64 }
+    let next_before: Option<i64> = if rows.len() >= mut_limit && last_ts > 0i64 { Option.Some(last_ts) } else { Option.None }
+    let upcoming_items: Vec<UpcomingItemView> = if upcoming_enabled() { compute_upcoming(now_ms(), 30u64) } else { Vec.new<UpcomingItemView>() }
+    http.Response.json(200u16, UpdatesResponse {
+        items: items,
+        unread: if unread_count > 0i64 { unread_count.to_u64() } else { 0u64 },
+        next_before: next_before,
+        upcoming: upcoming_items,
+    })
+}
+
+/// PATCH /api/v1/updates/{id} — mark one feed entry read or unread.
+pub fn handle_update_patch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    match require_write_auth(req) {
+        .Allowed(_) => (),
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("update not found") }
+    let text: str = match read_json_limited(req, 20_000u64) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body too large"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: UpdateReadPatch = try { std.json.decode<UpdateReadPatch>(text.clone())? } catch { _ => return decode_failure(text, "invalid update field") }
+    let now: i64 = if input.read { now_ms() } else { 0i64 }
+    let changed: i64 = try { sql.exec("UPDATE work_update SET read_at = ? WHERE id = ?", [sql.int(now), sql.text(id.clone())])? } catch { _ => return error_500() }
+    if changed == 0i64 { return error_404_detail("update not found") }
+    http.Response.no_content()
+}
+
+/// POST /api/v1/updates/read-all — mark every feed entry read.
+pub fn handle_updates_read_all(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    match require_write_auth(req) {
+        .Allowed(_) => (),
+        .Denied(r) => return r,
+    }
+    let now: i64 = now_ms()
+    let _ = try { sql.exec("UPDATE work_update SET read_at = ? WHERE read_at = 0", [sql.int(now)])?; true } catch { _ => return error_500() }
+    http.Response.no_content()
+}
+
+@derive(std.Json)
+pub struct UpcomingItemView {
+    pub work_id: str,
+    pub work_title: str,
+    pub predicted_at: i64,
+    pub average_interval_days: f64,
+    pub basis: str,
+    pub estimated: bool,
+}
+
+@derive(std.Json)
+pub struct UpcomingResponse {
+    pub items: Vec<UpcomingItemView>,
+    pub window_days: u64,
+}
+
+@derive(sql.Row)
+struct UpcomingChapterRow {
+    published_at: str,
+    created_at: i64,
+}
+
+@derive(sql.Row)
+struct UpcomingWorkRow {
+    work_id: str,
+    title: str,
+}
+
+fn upcoming_day_ms(raw: str) -> Option<i64> {
+    let t: str = raw.trim().clone()
+    if t.len() < 10u64 { return Option.None }
+    if t.byte(4u64) != 45u8 || t.byte(7u64) != 45u8 { return Option.None }
+    let y_raw: Option<u64> = try { Option.Some(std.num.parse_u64(t[0..4u64].clone())?) } catch { _ => Option.None }
+    let m_raw: Option<u64> = try { Option.Some(std.num.parse_u64(t[5u64..7u64].clone())?) } catch { _ => Option.None }
+    let d_raw: Option<u64> = try { Option.Some(std.num.parse_u64(t[8u64..10u64].clone())?) } catch { _ => Option.None }
+    let y_in: u64 = match y_raw { .Some(v) => v, .None => return Option.None }
+    let mo_in: u64 = match m_raw { .Some(v) => v, .None => return Option.None }
+    let d_in: u64 = match d_raw { .Some(v) => v, .None => return Option.None }
+    if y_in < 1900u64 || mo_in < 1u64 || mo_in > 12u64 || d_in < 1u64 || d_in > 31u64 { return Option.None }
+    let y: i64 = y_in.to_i64() - if mo_in <= 2u64 { 1i64 } else { 0i64 }
+    let era: i64 = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe: i64 = y - era * 400i64
+    let m2: i64 = if mo_in > 2u64 { mo_in.to_i64() - 3i64 } else { mo_in.to_i64() + 9i64 }
+    let doy: i64 = (153i64 * m2 + 2i64) / 5i64 + d_in.to_i64() - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days: i64 = era * 146097i64 + doe - 719468i64
+    Option.Some(days * 86_400_000i64)
+}
+
+/// Computes clearly-labelled chapter cadence estimates for linked works.
+pub fn compute_upcoming(now: i64, days: u64) -> Vec<UpcomingItemView> needs { sql.Db, std.sys.Clock } {
+    let mut_days: u64 = days
+    let works: Vec<UpcomingWorkRow> = match (try sql.query_as<UpcomingWorkRow>(
+        "SELECT DISTINCT l.work_id AS work_id, w.title AS title FROM work_source_link l JOIN works w ON w.id = l.work_id AND w.deleted_at IS NULL ORDER BY w.title ASC LIMIT 200",
+        [],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => return Vec.new<UpcomingItemView>(),
+    }
+    let out: Vec<UpcomingItemView> = Vec.new<UpcomingItemView>()
+    let window_ms: i64 = mut_days.to_i64() * 86_400_000i64
+    for wi in 0..works.len() {
+        let rows: Vec<UpcomingChapterRow> = match (try sql.query_as<UpcomingChapterRow>(
+            "SELECT COALESCE(published_at, '') AS published_at, created_at AS created_at FROM work_chapter WHERE work_id = ? ORDER BY chapter_number DESC, created_at DESC LIMIT 6",
+            [sql.text(works[wi].work_id.clone())],
+        )) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<UpcomingChapterRow>(),
+        }
+        if rows.len() < 2u64 { continue }
+        let stamps: Vec<i64> = Vec.new<i64>()
+        for ri in 0..rows.len() {
+            match upcoming_day_ms(rows[ri].published_at.clone()) {
+                .Some(v) => if v > 0i64 { stamps.push(v) },
+                .None => (),
+            }
+        }
+        if stamps.len() < 2u64 {
+            for ri in 0..rows.len() {
+                let ms: i64 = rows[ri].created_at
+                if ms > 0i64 { stamps.push(ms) }
+            }
+        }
+        if stamps.len() < 2u64 { continue }
+        stamps.sort()
+        let mut_delta_sum: i64 = 0i64
+        let mut_count: u64 = 0u64
+        for si in 1..stamps.len() {
+            let delta: i64 = stamps[si] - stamps[si - 1u64]
+            if delta > 0i64 && delta < 3_650i64 * 86_400_000i64 {
+                mut_delta_sum += delta
+                mut_count += 1u64
+            }
+        }
+        if mut_count == 0u64 { continue }
+        let avg_ms_i: i64 = mut_delta_sum / mut_count.to_i64()
+        if avg_ms_i <= 0i64 { continue }
+        let latest: i64 = stamps[stamps.len() - 1u64]
+        let predicted: i64 = latest + avg_ms_i
+        if predicted + window_ms < now { continue }
+        if predicted > now + window_ms * 2i64 { continue }
+        let avg_days: f64 = avg_ms_i.to_f64() / 86_400_000.0
+        out.push(UpcomingItemView {
+            work_id: works[wi].work_id.clone(),
+            work_title: works[wi].title.clone(),
+            predicted_at: predicted,
+            average_interval_days: avg_days,
+            basis: "Chapter release cadence".clone(),
+            estimated: true,
+        })
+    }
+    out.sort_by(|a: UpcomingItemView, b: UpcomingItemView| -> std.Ordering {
+        if a.predicted_at < b.predicted_at { return .Less }
+        if a.predicted_at > b.predicted_at { return .Greater }
+        .Equal
+    })
+    out
+}
+
+/// GET /api/v1/updates/upcoming?days=30 — clearly-labelled chapter cadence estimate.
+pub fn handle_updates_upcoming(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let raw: str = match (try std.text.from_utf8_slice(req.query())) {
+        .Ok(s) => s,
+        .Err(_) => return error_400("malformed_request", "query string is not valid UTF-8"),
+    }
+    let pairs: Vec<(str, str)> = match (try http.parse_query_pairs(raw)) {
+        .Ok(v) => v,
+        .Err(_) => return error_400("malformed_request", "malformed query string"),
+    }
+    let mut_days: u64 = 30u64
+    for i in 0..pairs.len() {
+        if pairs[i].0 == "days" {
+            let n = try { std.num.parse_u64(pairs[i].1.trim())? } catch { _ => 30u64 }
+            if n >= 1u64 && n <= 365u64 { mut_days = n }
+        }
+    }
+    let items: Vec<UpcomingItemView> = if upcoming_enabled() { compute_upcoming(now_ms(), mut_days) } else { Vec.new<UpcomingItemView>() }
+    http.Response.json(200u16, UpcomingResponse { items: items, window_days: mut_days })
+}

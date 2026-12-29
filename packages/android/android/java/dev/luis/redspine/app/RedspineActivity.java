@@ -1,11 +1,19 @@
 package dev.luis.redspine.app;
 
 import android.animation.ValueAnimator;
+import android.app.AlertDialog;
+import android.app.KeyguardManager;
 import android.app.NativeActivity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
@@ -20,6 +28,7 @@ import android.os.Environment;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
+import android.text.InputType;
 import android.view.DisplayCutout;
 import android.view.GestureDetector;
 import android.view.MotionEvent;
@@ -29,6 +38,7 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.EditText;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -50,6 +60,10 @@ import javax.net.ssl.HttpsURLConnection;
  */
 public class RedspineActivity extends NativeActivity {
     private static final int RP_REQ_PICK = 4201;
+    private static final int RP_REQ_NOTIFY = 4202;
+    private static final int RP_REQ_DEVICE_UNLOCK = 4203;
+    private static final String RP_LOCK_PREFS = "redspine_lock";
+    private static final String RP_NOTIFY_CHANNEL = "redspine_updates";
     private static final long RP_BOOK_MAX = 32L * 1024L * 1024L;
     private static final long RP_COVER_MAX = 2L * 1024L * 1024L;
     private static final long RP_UPDATE_MAX = 100L * 1024L * 1024L;
@@ -61,6 +75,14 @@ public class RedspineActivity extends NativeActivity {
     private static final int RP_UPDATE_ERROR = 3;
     private static final int RP_UPDATE_NEEDS_PERMISSION = 4;
 
+    private volatile String rpNotificationTarget = "";
+    private volatile String rpOAuthResult = "";
+    private volatile String rpDeepLink = "";
+    private volatile boolean rpSharePending = false;
+    private final Object rpShareLock = new Object();
+    private volatile boolean rpUnlocked = true;
+    private volatile long rpLastPauseMs = 0L;
+    private AlertDialog rpLockDialog;
     private volatile boolean rpPickReady = false;
     private volatile String rpPickKind = "book";
     private volatile boolean rpFullscreen = false;
@@ -143,9 +165,441 @@ public class RedspineActivity extends NativeActivity {
         }
     }
 
+    private void rpCaptureNotificationIntent(Intent intent) {
+        if (intent == null) return;
+        String target = intent.getStringExtra("redspine_notify_target");
+        if (target != null && !target.isEmpty()) rpNotificationTarget = target;
+        try {
+            Uri data = intent.getData();
+            if (data != null && "redspine".equals(data.getScheme())) {
+                String host = data.getHost() == null ? "" : data.getHost();
+                String path = data.getPath() == null ? "" : data.getPath();
+                String code = data.getQueryParameter("code");
+                String state = data.getQueryParameter("state");
+                if ("tracker".equals(host) && code != null && !code.isEmpty()) {
+                    rpOAuthResult = code + "|" + (state == null ? "" : state);
+                } else if (!"tracker".equals(host)) {
+                    rpDeepLink = host + path;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            String action = intent.getAction();
+            if (Intent.ACTION_SEND.equals(action)) {
+                Uri shared = null;
+                Object extra = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+                if (extra instanceof Uri) shared = (Uri) extra;
+                if (shared == null) {
+                    ClipData clip = intent.getClipData();
+                    if (clip != null && clip.getItemCount() > 0) shared = clip.getItemAt(0).getUri();
+                }
+                if (shared != null) rpQueueShare(shared);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void rpQueueShare(final Uri uri) {
+        if (uri == null) return;
+        synchronized (rpShareLock) {
+            if (rpSharePending) return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                File meta = new File(getFilesDir(), "bridge_share.txt");
+                File bin = new File(getFilesDir(), "bridge_share.bin");
+                File tmp = new File(getFilesDir(), "bridge_share.tmp");
+                String name = "";
+                String mime = "";
+                long declaredSize = 0;
+                Cursor c = null;
+                try {
+                    ContentResolver cr = getContentResolver();
+                    c = cr.query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null);
+                    if (c != null && c.moveToFirst()) {
+                        int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                        if (ni >= 0 && !c.isNull(ni)) name = c.getString(ni);
+                        int si = c.getColumnIndex(OpenableColumns.SIZE);
+                        if (si >= 0 && !c.isNull(si)) declaredSize = c.getLong(si);
+                    }
+                    mime = cr.getType(uri);
+                } catch (Throwable ignored) {
+                } finally {
+                    if (c != null) c.close();
+                }
+                if (name == null || name.trim().isEmpty()) {
+                    String last = uri.getLastPathSegment();
+                    name = last != null ? last : "shared-file";
+                }
+                name = metaLine(name).trim();
+                if (mime == null || mime.trim().isEmpty()) mime = "application/octet-stream";
+                String status = "ok";
+                String detail = "";
+                long total = 0;
+                if (declaredSize > RP_BOOK_MAX) {
+                    status = "too_large";
+                    detail = "File is larger than 32 MiB";
+                } else {
+                    InputStream in = null;
+                    FileOutputStream out = null;
+                    try {
+                        ContentResolver cr = getContentResolver();
+                        in = cr.openInputStream(uri);
+                        if (in == null) throw new Exception("Could not open shared file");
+                        out = new FileOutputStream(tmp, false);
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            total += n;
+                            if (total > RP_BOOK_MAX) {
+                                status = "too_large";
+                                detail = "File is larger than 32 MiB";
+                                break;
+                            }
+                            out.write(buf, 0, n);
+                        }
+                        out.flush();
+                        out.close();
+                        out = null;
+                        in.close();
+                        in = null;
+                        if ("ok".equals(status) && total <= 0) {
+                            status = "empty";
+                            detail = "Shared file is empty";
+                        }
+                    } catch (Throwable e) {
+                        status = "error";
+                        detail = "Could not read shared file";
+                    } finally {
+                        try { if (out != null) out.close(); } catch (Throwable ignored) {}
+                        try { if (in != null) in.close(); } catch (Throwable ignored) {}
+                    }
+                }
+                try {
+                    if ("ok".equals(status)) {
+                        if (!tmp.renameTo(bin)) {
+                            FileInputStream fin = new FileInputStream(tmp);
+                            FileOutputStream fout = new FileOutputStream(bin, false);
+                            byte[] buf = new byte[65536];
+                            int n;
+                            while ((n = fin.read(buf)) > 0) fout.write(buf, 0, n);
+                            fin.close();
+                            fout.close();
+                            tmp.delete();
+                        }
+                    } else {
+                        tmp.delete();
+                        bin.delete();
+                    }
+                    String text = "status=" + metaLine(status) + "\n"
+                            + "name=" + metaLine(name) + "\n"
+                            + "mime=" + metaLine(mime) + "\n"
+                            + "size=" + total + "\n"
+                            + "detail=" + metaLine(detail) + "\n";
+                    try (FileOutputStream mout = new FileOutputStream(meta, false)) {
+                        mout.write(text.getBytes(StandardCharsets.UTF_8));
+                        mout.flush();
+                    }
+                    synchronized (rpShareLock) {
+                        rpSharePending = true;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "redspine-share").start();
+    }
+
+    public String rpSystemLocale() {
+        try {
+            String lang = java.util.Locale.getDefault().getLanguage();
+            return lang == null ? "en" : lang;
+        } catch (Throwable ignored) {
+            return "en";
+        }
+    }
+
+    public void rpHaptic(int kind) {
+        try {
+            final int k = kind;
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        Window win = getWindow();
+                        if (win == null) return;
+                        int constant = android.view.HapticFeedbackConstants.VIRTUAL_KEY;
+                        if (k == 2) constant = android.view.HapticFeedbackConstants.LONG_PRESS;
+                        else if (k == 3) constant = android.view.HapticFeedbackConstants.CONFIRM;
+                        win.getDecorView().performHapticFeedback(constant);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public boolean rpSharePending() {
+        return rpSharePending;
+    }
+
+    public void rpShareClear() {
+        synchronized (rpShareLock) {
+            rpSharePending = false;
+        }
+        try { new File(getFilesDir(), "bridge_share.txt").delete(); } catch (Throwable ignored) {}
+        try { new File(getFilesDir(), "bridge_share.bin").delete(); } catch (Throwable ignored) {}
+        try { new File(getFilesDir(), "bridge_share.tmp").delete(); } catch (Throwable ignored) {}
+    }
+
+    public String rpTakeDeepLink() {
+        String value = rpDeepLink;
+        rpDeepLink = "";
+        return value == null ? "" : value;
+    }
+
+    public String rpTakeOAuthResult() {
+        String value = rpOAuthResult;
+        rpOAuthResult = "";
+        return value == null ? "" : value;
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        rpCaptureNotificationIntent(intent);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (rpAppLockEnabled() && !rpUnlocked) {
+            long elapsed = rpLastPauseMs > 0L ? System.currentTimeMillis() - rpLastPauseMs : Long.MAX_VALUE;
+            if (rpLastPauseMs == 0L || elapsed >= rpAppLockDelayMs()) {
+                rpPromptUnlock();
+            } else {
+                rpUnlocked = true;
+            }
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        rpLastPauseMs = System.currentTimeMillis();
+        if (rpAppLockEnabled()) rpUnlocked = false;
+    }
+
+    public String rpTakeNotificationTarget() {
+        String value = rpNotificationTarget;
+        rpNotificationTarget = "";
+        return value == null ? "" : value;
+    }
+
+    public boolean rpCopyText(String text) {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm == null) return false;
+            cm.setPrimaryClip(ClipData.newPlainText("Redspine diagnostics", text == null ? "" : text));
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public boolean rpShareText(String text, String title) {
+        try {
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("text/plain");
+            send.putExtra(Intent.EXTRA_SUBJECT, title == null ? "Redspine" : title);
+            send.putExtra(Intent.EXTRA_TEXT, text == null ? "" : text);
+            startActivity(Intent.createChooser(send, title == null ? "Share" : title));
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public void rpSetSecureScreen(final boolean enabled) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Window win = getWindow();
+                if (win == null) return;
+                if (enabled) win.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                else win.clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            }
+        });
+    }
+
+    public void rpSetAppLockDelay(final int seconds) {
+        int safe = seconds < 0 ? 0 : (seconds > 3600 ? 3600 : seconds);
+        try {
+            SharedPreferences sp = getSharedPreferences(RP_LOCK_PREFS, MODE_PRIVATE);
+            sp.edit().putInt("delay_s", safe).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public void rpSetAppLock(final String pin) {
+        try {
+            SharedPreferences sp = getSharedPreferences(RP_LOCK_PREFS, MODE_PRIVATE);
+            if (pin == null || pin.isEmpty()) {
+                sp.edit().putBoolean("enabled", false).remove("pin_hash").apply();
+                rpUnlocked = true;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (rpLockDialog != null) {
+                            try { rpLockDialog.dismiss(); } catch (Throwable ignored) {}
+                            rpLockDialog = null;
+                        }
+                    }
+                });
+                return;
+            }
+            sp.edit().putBoolean("enabled", true).putString("pin_hash", rpHex(MessageDigest.getInstance("SHA-256").digest(pin.getBytes(StandardCharsets.UTF_8)))).apply();
+            rpUnlocked = true;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private boolean rpAppLockEnabled() {
+        try {
+            return getSharedPreferences(RP_LOCK_PREFS, MODE_PRIVATE).getBoolean("enabled", false);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private long rpAppLockDelayMs() {
+        try {
+            int s = getSharedPreferences(RP_LOCK_PREFS, MODE_PRIVATE).getInt("delay_s", 30);
+            if (s < 0) s = 0;
+            if (s > 3600) s = 3600;
+            return s * 1000L;
+        } catch (Throwable ignored) {
+            return 30000L;
+        }
+    }
+
+    private void rpPromptUnlock() {
+        if (rpLockDialog != null) return;
+        final EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        input.setHint("PIN");
+        AlertDialog.Builder b = new AlertDialog.Builder(this);
+        b.setTitle("Redspine locked");
+        b.setMessage("Enter your PIN or use device unlock to continue.");
+        b.setView(input);
+        b.setCancelable(false);
+        b.setPositiveButton("Unlock", null);
+        KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+        final Intent deviceIntent = km != null && km.isDeviceSecure() ? km.createConfirmDeviceCredentialIntent("Unlock Redspine", null) : null;
+        if (deviceIntent != null) {
+            b.setNeutralButton("Device unlock", new android.content.DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(android.content.DialogInterface d, int which) {
+                    try {
+                        startActivityForResult(deviceIntent, RP_REQ_DEVICE_UNLOCK);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+        }
+        final AlertDialog dlg = b.create();
+        rpLockDialog = dlg;
+        dlg.setOnShowListener(new android.content.DialogInterface.OnShowListener() {
+            @Override
+            public void onShow(android.content.DialogInterface d) {
+                android.widget.Button btn = dlg.getButton(AlertDialog.BUTTON_POSITIVE);
+                if (btn == null) return;
+                btn.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View view) {
+                        String pin = input.getText() == null ? "" : input.getText().toString();
+                        if (rpCheckPin(pin)) {
+                            rpUnlocked = true;
+                            try { dlg.dismiss(); } catch (Throwable ignored) {}
+                            rpLockDialog = null;
+                        } else {
+                            input.setError("Incorrect PIN");
+                            input.setText("");
+                        }
+                    }
+                });
+            }
+        });
+        dlg.show();
+    }
+
+    private boolean rpCheckPin(String pin) {
+        try {
+            SharedPreferences sp = getSharedPreferences(RP_LOCK_PREFS, MODE_PRIVATE);
+            String want = sp.getString("pin_hash", "");
+            if (want == null || want.isEmpty()) return true;
+            String got = rpHex(MessageDigest.getInstance("SHA-256").digest(pin.getBytes(StandardCharsets.UTF_8)));
+            return want.equals(got);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public boolean rpNotify(String title, String body, String tag) {
+        try {
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, RP_REQ_NOTIFY);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                return false;
+            }
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null) return false;
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel channel = new NotificationChannel(
+                        RP_NOTIFY_CHANNEL,
+                        "Chapter updates & downloads",
+                        NotificationManager.IMPORTANCE_DEFAULT);
+                channel.setDescription("New chapters, completed downloads and refresh errors");
+                nm.createNotificationChannel(channel);
+            }
+            Intent open = new Intent(this, RedspineActivity.class);
+            open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            open.putExtra("redspine_notify_target", tag == null || tag.isEmpty() ? "updates" : tag);
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+            PendingIntent pending = PendingIntent.getActivity(this, 1, open, flags);
+            Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+                    ? new Notification.Builder(this, RP_NOTIFY_CHANNEL)
+                    : new Notification.Builder(this);
+            builder.setSmallIcon(android.R.drawable.stat_notify_sync)
+                    .setContentTitle(title == null ? "Redspine" : title)
+                    .setContentText(body == null ? "" : body)
+                    .setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setAutoCancel(true)
+                    .setContentIntent(pending);
+            nm.notify((int) ((System.currentTimeMillis() / 1000L) & 0x7fffffff), builder.build());
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        rpCaptureNotificationIntent(getIntent());
+        if (rpAppLockEnabled()) { rpUnlocked = false; rpLastPauseMs = 0L; }
         rpScaleDetector = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
             public boolean onScale(ScaleGestureDetector detector) {
@@ -646,6 +1100,16 @@ public class RedspineActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == RP_REQ_DEVICE_UNLOCK) {
+            if (resultCode == RESULT_OK) {
+                rpUnlocked = true;
+                if (rpLockDialog != null) {
+                    try { rpLockDialog.dismiss(); } catch (Throwable ignored) {}
+                    rpLockDialog = null;
+                }
+            }
+            return;
+        }
         if (requestCode != RP_REQ_PICK) return;
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             writePickResult("canceled", "", "", 0, "No file selected");

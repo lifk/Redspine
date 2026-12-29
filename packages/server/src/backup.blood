@@ -1,0 +1,44 @@
+/// Backup status and safe CLI instructions (no arbitrary filesystem paths exposed).
+namespace redspine_server
+
+@derive(std.Json)
+pub struct BackupStatusView {
+    pub database_bytes: u64,
+    pub blob_bytes: u64,
+    pub blob_files: u64,
+    pub backup_command: str,
+    pub verify_command: str,
+    pub restore_command: str,
+    pub backup_download_supported: bool,
+    pub notes: str,
+}
+
+/// GET /api/v1/backup/status — sizes and safe backup/restore instructions.
+pub fn handle_backup_status(req: http.Request) -> http.Response needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let db_path: str = match std.sys.Env.var("REDSPINE_DB") {
+        .Some(v) => if v.trim().len() > 0u64 { v.trim().clone() } else { "./data/redspine.db".clone() },
+        .None => "./data/redspine.db".clone(),
+    }
+    let db_bytes: u64 = try { std.sys.Fs.stat(db_path)?.len } catch { _ => 0u64 }
+    let asset_sum: i64 = try { sql.scalar<i64>("SELECT COALESCE(sum(byte_size), 0) FROM assets WHERE deleted_at IS NULL", [])? } catch { _ => 0i64 }
+    let asset_count: i64 = try { sql.scalar<i64>("SELECT count(*) FROM assets WHERE deleted_at IS NULL", [])? } catch { _ => 0i64 }
+    let image_sum: i64 = try { sql.scalar<i64>("SELECT COALESCE(sum(byte_size), 0) FROM image", [])? } catch { _ => 0i64 }
+    let image_count: i64 = try { sql.scalar<i64>("SELECT count(*) FROM image", [])? } catch { _ => 0i64 }
+    let blob_total_i: i64 = asset_sum + image_sum
+    let blob_count_i: i64 = asset_count + image_count
+    http.Response.json(200u16, BackupStatusView {
+        database_bytes: db_bytes,
+        blob_bytes: if blob_total_i > 0i64 { blob_total_i.to_u64() } else { 0u64 },
+        blob_files: if blob_count_i > 0i64 { blob_count_i.to_u64() } else { 0u64 },
+        backup_command: "python3 scripts/backup.py backup --data-dir <server data directory> --out ./backups/latest".clone(),
+        verify_command: "python3 scripts/backup.py verify --backup ./backups/latest".clone(),
+        restore_command: "python3 scripts/backup.py restore --backup ./backups/latest --data-dir <fresh server data directory>".clone(),
+        backup_download_supported: false,
+        notes: "Backups include the SQLite database (with provider/IRC secrets) and content-addressed blobs. Store them with restrictive permissions; Redspine does not encrypt backup archives. Restore requires server restart and rotates the sync log epoch.".clone(),
+    })
+}

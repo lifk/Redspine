@@ -1,0 +1,333 @@
+/// External media tracker integration: AniList OAuth, encrypted tokens, per-work entries,
+/// outbound sync queue with backoff and conflict checks (provider-agnostic schema).
+namespace redspine_server
+
+pub shareable extern service TrackerSodium {
+    priv fn random(mut out: [u8]) = "redspine_tracker_random";
+    priv fn seal(mut out: [u8], msg: [u8], nonce: [u8], key: [u8]) -> i32 = "redspine_tracker_seal";
+    priv fn open(mut out: [u8], cipher: [u8], nonce: [u8], key: [u8]) -> i32 = "redspine_tracker_open";
+}
+
+@derive(std.Json)
+pub struct TrackerProviderStatus {
+    pub id: str,
+    pub name: str,
+    pub configured: bool,
+    pub connected: bool,
+    pub username: str,
+    pub token_expires_at: i64,
+}
+
+@derive(std.Json)
+pub struct TrackerStatusResponse {
+    pub providers: Vec<TrackerProviderStatus>,
+    pub linked_works: u64,
+    pub pending_ops: u64,
+}
+
+@derive(std.Json)
+pub struct TrackerCandidate {
+    pub remote_id: str,
+    pub title: str,
+    pub format: str,
+    pub total_chapters: u64,
+    pub cover_url: str,
+}
+
+@derive(std.Json)
+pub struct TrackerSearchResponse {
+    pub items: Vec<TrackerCandidate>,
+}
+
+@derive(std.Json)
+pub struct TrackerAuthorizeResponse {
+    pub url: str,
+    pub state: str,
+    pub configured: bool,
+}
+
+@derive(std.Json)
+pub struct TrackerConnectResponse {
+    pub provider: str,
+    pub connected: bool,
+    pub username: str,
+}
+
+@derive(std.Json)
+pub struct TrackerEntryView {
+    pub id: str,
+    pub work_id: str,
+    pub provider: str,
+    pub remote_id: str,
+    pub remote_title: str,
+    pub status: str,
+    pub progress: u64,
+    pub score: f64,
+    pub private_flag: bool,
+    pub start_date: str,
+    pub finish_date: str,
+    pub synced: bool,
+    pub last_synced_at: i64,
+    pub last_error: str,
+    pub conflict: bool,
+    pub local_status: str,
+    pub local_score: u64,
+    pub updated_at: i64,
+}
+
+@derive(std.Json)
+pub struct TrackerSyncResponse {
+    pub attempted: u64,
+    pub synced: u64,
+    pub pending: u64,
+    pub errors: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct TrackerTokenRequest {
+    code: str,
+    state: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TrackerLinkRequest {
+    provider: str = "anilist",
+    remote_id: str,
+    remote_title: Option<str> = Option.None,
+    status: Option<str> = Option.None,
+    progress: Option<u64> = Option.None,
+    score: Option<f64> = Option.None,
+    private_flag: Option<bool> = Option.None,
+    start_date: Option<str> = Option.None,
+    finish_date: Option<str> = Option.None,
+    force: Option<bool> = Option.None,
+}
+
+@derive(sql.Row)
+struct TrackerAccountRow {
+    access_token_enc: str,
+    token_nonce: str,
+    username: str,
+    token_expires_at: i64,
+}
+
+@derive(sql.Row, std.Json)
+struct TrackerEntryRow {
+    id: str,
+    user_id: str,
+    work_id: str,
+    provider: str,
+    remote_id: str,
+    remote_title: str,
+    status: str,
+    progress: i64,
+    score: f64,
+    private_flag: i64,
+    start_date: str,
+    finish_date: str,
+    last_synced_at: i64,
+    last_error: str,
+    updated_at: i64,
+}
+
+@derive(sql.Row)
+struct TrackerLocalRow {
+    status: str,
+    score: i64,
+}
+
+@derive(sql.Row)
+struct TrackerOutboxRow {
+    id: str,
+    user_id: str,
+    entry_id: str,
+    provider: str,
+    op: str,
+    payload_json: str,
+    attempts: i64,
+    run_after: i64,
+}
+
+fn tracker_env_trim(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v.trim().clone(),
+        .None => "".clone(),
+    }
+}
+
+fn tracker_fixture() -> bool needs { std.sys.Env } {
+    let v = std.text.ascii_lower_str(tracker_env_trim("REDSPINE_TRACKER_FIXTURE".clone()))
+    v == "1" || v == "true" || v == "yes"
+}
+
+fn tracker_anilist_client_id() -> str needs { std.sys.Env } {
+    if tracker_fixture() { return "fixture-client-id".clone() }
+    tracker_env_trim("REDSPINE_ANILIST_CLIENT_ID".clone())
+}
+
+fn tracker_anilist_client_secret() -> str needs { std.sys.Env } {
+    tracker_env_trim("REDSPINE_ANILIST_CLIENT_SECRET".clone())
+}
+
+fn tracker_redirect_uri() -> str needs { std.sys.Env } {
+    let v = tracker_env_trim("REDSPINE_TRACKER_REDIRECT_URI".clone())
+    if v.len() > 0u64 { v } else { "http://127.0.0.1:8080/api/v1/tracker/anilist/callback".clone() }
+}
+
+fn tracker_setting_get(key: str) -> Option<str> needs { sql.Db } {
+    let row: Option<str> = try { sql.scalar_opt<str>("SELECT value AS value FROM app_setting WHERE key = ? LIMIT 1", [sql.text(key)])? } catch { _ => Option.None }
+    row
+}
+
+fn tracker_setting_put(key: str, value: str, now: i64) -> bool needs { sql.Db } {
+    try {
+        let _ = sql.exec("INSERT OR REPLACE INTO app_setting (key, value, updated_at) VALUES (?, ?, ?)", [sql.text(key), sql.text(value), sql.int(now)])?
+        true
+    } catch { _ => false }
+}
+
+fn tracker_key() -> Option<Vec<u8>> needs { ServerEnv, std.sys.Fs, TrackerSodium } {
+    let path = "${ServerEnv.blob_dir()}/tracker.key"
+    let existing: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { _ => Vec.new<u8>() }
+    if existing.len() == 32u64 { return Option.Some(existing) }
+    let buf = std.bytes.Bytes.zeroed(32u64)
+    TrackerSodium.random(mut buf.slice_mut(0u64, 32u64))
+    let _ = try { std.sys.Fs.make_dir_all(ServerEnv.blob_dir())?; true } catch { _ => false }
+    let _ = try { std.sys.Fs.write_atomic(path, buf.view_of())?; true } catch { _ => false }
+    Option.Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+fn tracker_encrypt_token(token: str) -> Option<(str, str)> needs { ServerEnv, std.sys.Fs, TrackerSodium } {
+    let key: Vec<u8> = match tracker_key() {
+        .Some(k) => k,
+        .None => return Option.None,
+    }
+    let nonce_buf = std.bytes.Bytes.zeroed(24u64)
+    TrackerSodium.random(mut nonce_buf.slice_mut(0u64, 24u64))
+    let msg_b: [u8] = token
+    let out = std.bytes.Bytes.zeroed(token.len() + 16u64)
+    let rc: i32 = TrackerSodium.seal(mut out.slice_mut(0u64, token.len() + 16u64), msg_b, nonce_buf.view_of(), key.view_of())
+    if rc != 0i32 { return Option.None }
+    Option.Some((std.enc.hex_str(out.view_of()), std.enc.hex_str(nonce_buf.view_of())))
+}
+
+fn tracker_decrypt_token(cipher_hex: str, nonce_hex: str) -> Option<str> needs { ServerEnv, std.sys.Fs, TrackerSodium } {
+    let key: Vec<u8> = match tracker_key() {
+        .Some(k) => k,
+        .None => return Option.None,
+    }
+    let nonce: Vec<u8> = try { std.enc.hex_decode_vec(nonce_hex)? } catch { _ => return Option.None }
+    let cipher: Vec<u8> = try { std.enc.hex_decode_vec(cipher_hex)? } catch { _ => return Option.None }
+    if cipher.len() < 16u64 || nonce.len() != 24u64 { return Option.None }
+    let plain_len = cipher.len() - 16u64
+    let out = std.bytes.Bytes.zeroed(plain_len)
+    let rc: i32 = TrackerSodium.open(mut out.slice_mut(0u64, plain_len), cipher.view_of(), nonce.view_of(), key.view_of())
+    if rc != 0i32 { return Option.None }
+    try { Option.Some(std.text.from_utf8_slice(out.view_of())?.clone()) } catch { _ => Option.None }
+}
+
+fn tracker_account_row(user_id: str, provider: str) -> Option<TrackerAccountRow> needs { sql.Db } {
+    try {
+        sql.query_opt<TrackerAccountRow>(
+            "SELECT access_token_enc AS access_token_enc, token_nonce AS token_nonce, username AS username, token_expires_at AS token_expires_at FROM tracker_account WHERE user_id = ? AND provider = ? LIMIT 1",
+            [sql.text(user_id), sql.text(provider)],
+        )?
+    } catch { _ => Option.None }
+}
+
+fn tracker_store_account(user_id: str, provider: str, token: str, username: str, expires_at: i64, now: i64) -> bool needs { sql.Db, ServerEnv, std.sys.Fs, TrackerSodium } {
+    let enc = match tracker_encrypt_token(token) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    try {
+        let _ = sql.exec(
+            "INSERT INTO tracker_account (user_id, provider, access_token_enc, token_nonce, username, token_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, provider) DO UPDATE SET access_token_enc = excluded.access_token_enc, token_nonce = excluded.token_nonce, username = excluded.username, token_expires_at = excluded.token_expires_at, updated_at = excluded.updated_at",
+            [sql.text(user_id), sql.text(provider), sql.text(enc.0), sql.text(enc.1), sql.text(username), sql.int(expires_at), sql.int(now), sql.int(now)],
+        )?
+        true
+    } catch { _ => false }
+}
+
+fn tracker_account_token(user_id: str, provider: str) -> Option<str> needs { sql.Db, ServerEnv, std.sys.Fs, TrackerSodium } {
+    let row = match tracker_account_row(user_id, provider) {
+        .Some(r) => r,
+        .None => return Option.None,
+    }
+    tracker_decrypt_token(row.access_token_enc, row.token_nonce)
+}
+
+fn tracker_status_valid(status: str) -> bool {
+    status == "plan_to_read" || status == "reading" || status == "completed" || status == "on_hold" || status == "dropped" || status == "re_reading"
+}
+
+fn tracker_local_to_tracker(status: str) -> str {
+    if status == "plan-to-read" { "plan_to_read".clone() }
+    else if status == "on-hold" { "on_hold".clone() }
+    else if status == "completed" || status == "dropped" || status == "reading" { status.clone() }
+    else { "".clone() }
+}
+
+fn tracker_entry_row(id: str) -> Option<TrackerEntryRow> needs { sql.Db } {
+    try {
+        sql.query_opt<TrackerEntryRow>(
+            "SELECT id AS id, user_id AS user_id, work_id AS work_id, provider AS provider, remote_id AS remote_id, COALESCE(remote_title, '') AS remote_title, status AS status, progress AS progress, score AS score, private_flag AS private_flag, COALESCE(start_date, '') AS start_date, COALESCE(finish_date, '') AS finish_date, last_synced_at AS last_synced_at, COALESCE(last_error, '') AS last_error, updated_at AS updated_at FROM tracker_entry WHERE id = ? LIMIT 1",
+            [sql.text(id)],
+        )?
+    } catch { _ => Option.None }
+}
+
+fn tracker_entry_view(row: TrackerEntryRow) -> TrackerEntryView needs { sql.Db } {
+    let local_status = "".clone()
+    let local_score = 0u64
+    let local_row: Option<TrackerLocalRow> = try { sql.query_opt<TrackerLocalRow>("SELECT status AS status, score AS score FROM work_personal_state WHERE user_id = ? AND work_id = ? LIMIT 1", [sql.text(row.user_id.clone()), sql.text(row.work_id.clone())])? } catch { _ => Option.None }
+    match local_row {
+        .Some(l) => {
+            local_status = l.status
+            local_score = if l.score > 0i64 { l.score.to_u64() } else { 0u64 }
+        }
+        .None => ()
+    }
+    let mapped_local = tracker_local_to_tracker(local_status.clone())
+    let status_diff = mapped_local.len() > 0u64 && mapped_local != row.status
+    let score_diff = local_score > 0u64 && (row.score - local_score.to_f64()).abs() > 0.01
+    TrackerEntryView {
+        id: row.id.clone(),
+        work_id: row.work_id.clone(),
+        provider: row.provider.clone(),
+        remote_id: row.remote_id.clone(),
+        remote_title: row.remote_title.clone(),
+        status: row.status.clone(),
+        progress: if row.progress > 0i64 { row.progress.to_u64() } else { 0u64 },
+        score: row.score,
+        private_flag: row.private_flag != 0i64,
+        start_date: row.start_date.clone(),
+        finish_date: row.finish_date.clone(),
+        synced: row.last_synced_at > 0i64 && row.last_error.len() == 0u64,
+        last_synced_at: row.last_synced_at,
+        last_error: row.last_error.clone(),
+        conflict: status_diff || score_diff,
+        local_status: local_status,
+        local_score: local_score,
+        updated_at: row.updated_at,
+    }
+}
+
+fn tracker_entry_view_by_id(id: str) -> Option<TrackerEntryView> needs { sql.Db } {
+    match tracker_entry_row(id) {
+        .Some(r) => Option.Some(tracker_entry_view(r)),
+        .None => Option.None,
+    }
+}
+
+fn tracker_entry_queue(entry: TrackerEntryRow, op: str, now: i64) needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let oid: str = match new_uuid() { .Some(v) => v, .None => return }
+    let payload = std.json.encode(entry.clone())
+    let _ = try {
+        let _ = sql.exec("DELETE FROM tracker_outbox WHERE entry_id = ? AND completed_at = 0", [sql.text(entry.id.clone())])?
+        let _ = sql.exec("INSERT INTO tracker_outbox (id, user_id, entry_id, provider, op, payload_json, attempts, run_after, last_error, created_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, '', ?, 0)", [sql.text(oid), sql.text(entry.user_id), sql.text(entry.id), sql.text(entry.provider), sql.text(op), sql.text(payload), sql.int(now), sql.int(now)])?
+        true
+    } catch { _ => false }
+}

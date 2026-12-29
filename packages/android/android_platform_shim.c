@@ -1804,6 +1804,145 @@ uint64_t redspine_android_platform_pick_clear(void) {
     return ok;
 }
 
+uint64_t redspine_android_platform_system_locale(uint8_t *out, size_t out_cap) {
+    uint64_t copied = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 16) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpSystemLocale", "()Ljava/lang/String;");
+            if (mid != NULL) {
+                jstring res = (jstring)(*env)->CallObjectMethod(env, activity, mid);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && res != NULL) {
+                    const char *utf = (*env)->GetStringUTFChars(env, res, NULL);
+                    if (utf != NULL) {
+                        size_t len = strlen(utf);
+                        if (out != NULL && out_cap > 0u) {
+                            size_t limit = len < out_cap ? len : out_cap;
+                            if (limit > 0u) memcpy(out, utf, limit);
+                            copied = (uint64_t)limit;
+                        }
+                        (*env)->ReleaseStringUTFChars(env, res, utf);
+                    }
+                    (*env)->DeleteLocalRef(env, res);
+                }
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return copied;
+}
+
+uint64_t redspine_android_platform_haptic(uint32_t kind) {
+    uint64_t ok = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 16) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpHaptic", "(I)V");
+            if (mid != NULL) {
+                (*env)->CallVoidMethod(env, activity, mid, (jint)kind);
+                if (!rp_exc_text(env, NULL, 0u, NULL)) ok = 1u;
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ok;
+}
+
+uint64_t redspine_android_platform_share_pending(void) {
+    uint64_t ready = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpSharePending", "()Z");
+            if (mid != NULL) {
+                jboolean value = (*env)->CallBooleanMethod(env, activity, mid);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && value == JNI_TRUE) ready = 1u;
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ready;
+}
+
+uint64_t redspine_android_platform_share_clear(void) {
+    uint64_t ok = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpShareClear", "()V");
+            if (mid != NULL) {
+                (*env)->CallVoidMethod(env, activity, mid);
+                if (!rp_exc_text(env, NULL, 0u, NULL)) ok = 1u;
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ok;
+}
+
+uint64_t redspine_android_platform_deep_link(uint8_t *out, size_t out_cap) {
+    uint64_t copied = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 16) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpTakeDeepLink", "()Ljava/lang/String;");
+            if (mid != NULL) {
+                jstring res = (jstring)(*env)->CallObjectMethod(env, activity, mid);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && res != NULL) {
+                    const char *utf = (*env)->GetStringUTFChars(env, res, NULL);
+                    if (utf != NULL) {
+                        size_t len = strlen(utf);
+                        if (out != NULL && out_cap > 0u) {
+                            size_t limit = len < out_cap ? len : out_cap;
+                            if (limit > 0u) memcpy(out, utf, limit);
+                            copied = (uint64_t)limit;
+                        }
+                        (*env)->ReleaseStringUTFChars(env, res, utf);
+                    }
+                    (*env)->DeleteLocalRef(env, res);
+                }
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return copied;
+}
+
 uint64_t redspine_android_platform_save_download(
     const uint8_t *name_ptr, size_t name_len,
     const uint8_t *mime_ptr, size_t mime_len,
@@ -2239,6 +2378,240 @@ uint64_t redspine_android_platform_cutout_top(void) {
     (void)(*env)->PopLocalFrame(env, NULL);
     rp_detach_env(attached);
     return quarter_dp;
+}
+
+uint64_t redspine_android_platform_notify(
+    const uint8_t *title,
+    size_t title_len,
+    const uint8_t *body,
+    size_t body_len,
+    const uint8_t *tag,
+    size_t tag_len
+) {
+    uint64_t ok = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 16) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jstring jt = rp_new_jstring(env, title, title_len);
+            jstring jb = rp_new_jstring(env, body, body_len);
+            jstring jg = rp_new_jstring(env, tag, tag_len);
+            jmethodID mid = rp_mid(env, cls, "rpNotify", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z");
+            if (mid != NULL && jt != NULL && jb != NULL && jg != NULL) {
+                jboolean ret = (*env)->CallBooleanMethod(env, activity, mid, jt, jb, jg);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && ret == JNI_TRUE) ok = 1u;
+            }
+            if (jt != NULL) (*env)->DeleteLocalRef(env, jt);
+            if (jb != NULL) (*env)->DeleteLocalRef(env, jb);
+            if (jg != NULL) (*env)->DeleteLocalRef(env, jg);
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ok;
+}
+
+uint64_t redspine_android_platform_set_secure_screen(uint64_t enabled) {
+    uint64_t ok = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 16) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpSetSecureScreen", "(Z)V");
+            if (mid != NULL) {
+                (*env)->CallVoidMethod(env, activity, mid, enabled != 0u ? JNI_TRUE : JNI_FALSE);
+                if (!rp_exc_text(env, NULL, 0u, NULL)) ok = 1u;
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ok;
+}
+
+uint64_t redspine_android_platform_set_app_lock(const uint8_t *pin, size_t pin_len) {
+    uint64_t ok = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 16) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jstring jp = rp_new_jstring(env, pin, pin_len);
+            jmethodID mid = rp_mid(env, cls, "rpSetAppLock", "(Ljava/lang/String;)V");
+            if (mid != NULL && jp != NULL) {
+                (*env)->CallVoidMethod(env, activity, mid, jp);
+                if (!rp_exc_text(env, NULL, 0u, NULL)) ok = 1u;
+            }
+            if (jp != NULL) (*env)->DeleteLocalRef(env, jp);
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ok;
+}
+
+uint64_t redspine_android_platform_set_app_lock_delay(uint64_t seconds) {
+    uint64_t ok = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 16) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpSetAppLockDelay", "(I)V");
+            if (mid != NULL) {
+                (*env)->CallVoidMethod(env, activity, mid, (jint)seconds);
+                if (!rp_exc_text(env, NULL, 0u, NULL)) ok = 1u;
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ok;
+}
+
+uint64_t redspine_android_platform_copy_text(const uint8_t *text, size_t text_len) {
+    uint64_t ok = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 16) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jstring jt = rp_new_jstring(env, text, text_len);
+            jmethodID mid = rp_mid(env, cls, "rpCopyText", "(Ljava/lang/String;)Z");
+            if (mid != NULL && jt != NULL) {
+                jboolean ret = (*env)->CallBooleanMethod(env, activity, mid, jt);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && ret == JNI_TRUE) ok = 1u;
+            }
+            if (jt != NULL) (*env)->DeleteLocalRef(env, jt);
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ok;
+}
+
+uint64_t redspine_android_platform_share_text(
+    const uint8_t *text,
+    size_t text_len,
+    const uint8_t *title,
+    size_t title_len
+) {
+    uint64_t ok = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 16) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jstring jt = rp_new_jstring(env, text, text_len);
+            jstring jtitle = rp_new_jstring(env, title, title_len);
+            jmethodID mid = rp_mid(env, cls, "rpShareText", "(Ljava/lang/String;Ljava/lang/String;)Z");
+            if (mid != NULL && jt != NULL && jtitle != NULL) {
+                jboolean ret = (*env)->CallBooleanMethod(env, activity, mid, jt, jtitle);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && ret == JNI_TRUE) ok = 1u;
+            }
+            if (jt != NULL) (*env)->DeleteLocalRef(env, jt);
+            if (jtitle != NULL) (*env)->DeleteLocalRef(env, jtitle);
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return ok;
+}
+
+uint64_t redspine_android_platform_oauth_result(uint8_t *out, size_t out_cap) {
+    uint64_t copied = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 16) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpTakeOAuthResult", "()Ljava/lang/String;");
+            if (mid != NULL) {
+                jstring res = (jstring)(*env)->CallObjectMethod(env, activity, mid);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && res != NULL) {
+                    const char *utf = (*env)->GetStringUTFChars(env, res, NULL);
+                    if (utf != NULL) {
+                        size_t len = strlen(utf);
+                        if (out != NULL && out_cap > 0u) {
+                            size_t limit = len < out_cap ? len : out_cap;
+                            if (limit > 0u) memcpy(out, utf, limit);
+                            copied = (uint64_t)limit;
+                        }
+                        (*env)->ReleaseStringUTFChars(env, res, utf);
+                    }
+                    (*env)->DeleteLocalRef(env, res);
+                }
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return copied;
+}
+
+uint64_t redspine_android_platform_notification_target(uint8_t *out, size_t out_cap) {
+    uint64_t copied = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 16) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpTakeNotificationTarget", "()Ljava/lang/String;");
+            if (mid != NULL) {
+                jstring target = (jstring)(*env)->CallObjectMethod(env, activity, mid);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && target != NULL) {
+                    const char *utf = (*env)->GetStringUTFChars(env, target, NULL);
+                    if (utf != NULL) {
+                        size_t len = strlen(utf);
+                        if (out != NULL && out_cap > 0u) {
+                            size_t limit = len < out_cap ? len : out_cap;
+                            if (limit > 0u) memcpy(out, utf, limit);
+                            copied = (uint64_t)limit;
+                        }
+                        (*env)->ReleaseStringUTFChars(env, target, utf);
+                    }
+                    (*env)->DeleteLocalRef(env, target);
+                }
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return copied;
 }
 
 /* ------------------------------------------------------------------------- */
