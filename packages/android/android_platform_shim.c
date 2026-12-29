@@ -1739,7 +1739,48 @@ uint64_t redspine_android_platform_window_insets(void) {
     return packed;
 }
 
+static pthread_mutex_t g_reader_gesture_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_reader_fullscreen = 0;
+static int g_reader_zoom_pct = 100;
+static int g_reader_zoom_dirty = 0;
+static int g_reader_pan_x_dp = 0;
+static int g_reader_pan_dirty = 0;
+
+int redspine_android_reader_fullscreen_is_active(void) {
+    pthread_mutex_lock(&g_reader_gesture_mu);
+    int v = g_reader_fullscreen;
+    pthread_mutex_unlock(&g_reader_gesture_mu);
+    return v;
+}
+
+void redspine_android_reader_gesture_set(int zoom_pct, int pan_x_dp) {
+    if (zoom_pct < 100) zoom_pct = 100;
+    if (zoom_pct > 250) zoom_pct = 250;
+    if (pan_x_dp < -1000) pan_x_dp = -1000;
+    if (pan_x_dp > 1000) pan_x_dp = 1000;
+    pthread_mutex_lock(&g_reader_gesture_mu);
+    if (zoom_pct != g_reader_zoom_pct || !g_reader_zoom_dirty) {
+        g_reader_zoom_pct = zoom_pct;
+        g_reader_zoom_dirty = 1;
+    }
+    if (zoom_pct <= 100) pan_x_dp = 0;
+    if (pan_x_dp != g_reader_pan_x_dp || !g_reader_pan_dirty) {
+        g_reader_pan_x_dp = pan_x_dp;
+        g_reader_pan_dirty = 1;
+    }
+    pthread_mutex_unlock(&g_reader_gesture_mu);
+}
+
 uint64_t redspine_android_platform_set_fullscreen(uint64_t enabled) {
+    pthread_mutex_lock(&g_reader_gesture_mu);
+    g_reader_fullscreen = enabled != 0u ? 1 : 0;
+    if (!g_reader_fullscreen) {
+        g_reader_zoom_pct = 100;
+        g_reader_zoom_dirty = 0;
+        g_reader_pan_x_dp = 0;
+        g_reader_pan_dirty = 0;
+    }
+    pthread_mutex_unlock(&g_reader_gesture_mu);
     uint64_t ok = 0u;
     bool attached = false;
     JNIEnv *env = NULL;
@@ -1764,51 +1805,26 @@ uint64_t redspine_android_platform_set_fullscreen(uint64_t enabled) {
 
 uint64_t redspine_android_platform_poll_reader_zoom(void) {
     uint64_t zoom = 0u;
-    bool attached = false;
-    JNIEnv *env = NULL;
-    if (!rp_attach_env(&env, &attached)) return 0u;
-    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
-    jobject activity = rp_activity_for(env);
-    if (activity != NULL) {
-        jclass cls = (*env)->GetObjectClass(env, activity);
-        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
-            jmethodID mid = rp_mid(env, cls, "rpPollReaderZoom", "()I");
-            if (mid != NULL) {
-                jint val = (*env)->CallIntMethod(env, activity, mid);
-                if (!rp_exc_text(env, NULL, 0u, NULL) && val >= 100 && val <= 250) {
-                    zoom = (uint64_t)val;
-                }
-            }
-            (*env)->DeleteLocalRef(env, cls);
-        }
+    pthread_mutex_lock(&g_reader_gesture_mu);
+    if (g_reader_zoom_dirty) {
+        g_reader_zoom_dirty = 0;
+        zoom = (uint64_t)g_reader_zoom_pct;
     }
-    (void)(*env)->PopLocalFrame(env, NULL);
-    rp_detach_env(attached);
+    pthread_mutex_unlock(&g_reader_gesture_mu);
     return zoom;
 }
 
 uint64_t redspine_android_platform_poll_reader_pan_x(void) {
     uint64_t pan = 0u;
-    bool attached = false;
-    JNIEnv *env = NULL;
-    if (!rp_attach_env(&env, &attached)) return 0u;
-    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
-    jobject activity = rp_activity_for(env);
-    if (activity != NULL) {
-        jclass cls = (*env)->GetObjectClass(env, activity);
-        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
-            jmethodID mid = rp_mid(env, cls, "rpPollReaderPanX", "()I");
-            if (mid != NULL) {
-                jint val = (*env)->CallIntMethod(env, activity, mid);
-                if (!rp_exc_text(env, NULL, 0u, NULL) && val >= 1000 && val <= 3000) {
-                    pan = (uint64_t)val;
-                }
-            }
-            (*env)->DeleteLocalRef(env, cls);
-        }
+    pthread_mutex_lock(&g_reader_gesture_mu);
+    if (g_reader_pan_dirty) {
+        g_reader_pan_dirty = 0;
+        int v = g_reader_pan_x_dp;
+        if (v < -1000) v = -1000;
+        if (v > 1000) v = 1000;
+        pan = (uint64_t)(v + 2000);
     }
-    (void)(*env)->PopLocalFrame(env, NULL);
-    rp_detach_env(attached);
+    pthread_mutex_unlock(&g_reader_gesture_mu);
     return pan;
 }
 
@@ -2031,6 +2047,12 @@ static void *rp_imgq_worker_main(void *arg) {
                         img_bytes = http_res->body;
                         img_len = http_res->body_len;
                     }
+                } else {
+                    __android_log_print(ANDROID_LOG_WARN, RP_LOG_TAG,
+                        "imgq HTTP failed slot=%u status=%lld len=%zu err=%s",
+                        job.slot, http_res != NULL ? (long long)http_res->status : -1LL,
+                        http_res != NULL ? http_res->body_len : 0u,
+                        http_res != NULL ? http_res->error : "null");
                 }
             }
             if (img_bytes != NULL && img_len > 0u && scratch != NULL && scratch_cap >= max_bytes) {
@@ -2045,6 +2067,11 @@ static void *rp_imgq_worker_main(void *arg) {
                 } else {
                     packed = redspine_android_decode_image(
                         img_bytes, img_len, scratch, (uint64_t)max_bytes, max_dim);
+                }
+                if (packed == 0u) {
+                    __android_log_print(ANDROID_LOG_WARN, RP_LOG_TAG,
+                        "imgq decode failed slot=%u y=%u h=%u len=%zu",
+                        job.slot, job.crop_y, job.crop_h, img_len);
                 }
                 if (packed != 0u) {
                     uint32_t w = (uint32_t)((packed >> 32u) & 0xFFFFFFFFu);
