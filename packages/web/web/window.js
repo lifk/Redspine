@@ -191,6 +191,8 @@ export async function openWindow(bytes, width, height, reduced) {
     return out
   }
 
+  // Redspine external cover slots: decodes surface image instances so host.js can paint
+  // server-backed cover images over the quads while keeping accessibility labels in sync.
   function readImages(buffer, count) {
     const out = []
     for (let i = 0; i < count; i++) {
@@ -330,7 +332,7 @@ export async function openWindow(bytes, width, height, reduced) {
         }
       })
     },
-    // Pulls the next queued API request from Blood. Returns a JSON envelope string or null.
+    // Redspine host bridge: pulls the next queued API request from Blood as JSON text.
     apiPoll() {
       if (dead) return null
       if (typeof e.api_poll !== 'function') return null
