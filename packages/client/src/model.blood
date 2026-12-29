@@ -2170,6 +2170,17 @@ pub struct Model {
     pub library_profiles: Vec<LibraryTabProfile> = []
     pub default_library_id: str = ""
     pub catalog_default_checked: bool = false
+    pub library_manage_open: bool = false
+    pub library_manage_kind: str = ""
+    pub library_manage_id: str = ""
+    pub library_manage_name: str = ""
+    pub library_tab_press_kind: str = ""
+    pub library_tab_press_id: str = ""
+    pub library_tab_press_token: u64 = 0u64
+    pub library_tab_press_x: f32 = 0.0
+    pub library_tab_press_y: f32 = 0.0
+    pub library_tab_press_moved: bool = false
+    pub library_tab_press_fired: bool = false
     pub organize_panel_open: bool = false
     pub new_collection_name: str = ""
     pub organize_busy: bool = false
@@ -2413,6 +2424,14 @@ pub fn work_body_full(
     publisher: str, published_date: str, language: str, page_count: u64,
     isbn10: str, isbn13: str, series_name: str, series_position: str, genres_raw: str,
 ) -> str {
+    work_body_full_library(title, authors_raw, subtitle, description, publisher, published_date, language, page_count, isbn10, isbn13, series_name, series_position, genres_raw, "")
+}
+
+pub fn work_body_full_library(
+    title: str, authors_raw: str, subtitle: str, description: str,
+    publisher: str, published_date: str, language: str, page_count: u64,
+    isbn10: str, isbn13: str, series_name: str, series_position: str, genres_raw: str, library_id: str,
+) -> str {
     let o = std.json.object()
     o.push("title", json_str(title.trim()))
     let authors = split_authors(authors_raw)
@@ -2446,6 +2465,8 @@ pub fn work_body_full(
         for g in genres { std.buf.push(mut glist, json_str(g)) }
         o.push("genres", std.json.Value.List { items: move glist })
     }
+    let lid = library_id.trim()
+    if lid.len() > 0u64 { o.push("library_id", json_str(lid)) }
     o.finish().encode()
 }
 
@@ -2536,15 +2557,27 @@ pub fn import_patch_body(title: str, authors_raw: str, language: str, publisher:
 }
 
 pub fn approve_new_body() -> str {
+    approve_new_body_library("")
+}
+
+pub fn approve_new_body_library(library_id: str) -> str {
     let o = std.json.object()
     o.push("mode", json_str("new"))
+    let lid = library_id.trim()
+    if lid.len() > 0u64 { o.push("library_id", json_str(lid)) }
     o.finish().encode()
 }
 
 pub fn approve_existing_body(work_id: str) -> str {
+    approve_existing_body_library(work_id, "")
+}
+
+pub fn approve_existing_body_library(work_id: str, library_id: str) -> str {
     let o = std.json.object()
     o.push("mode", json_str("existing"))
     o.push("work_id", json_str(work_id.trim()))
+    let lid = library_id.trim()
+    if lid.len() > 0u64 { o.push("library_id", json_str(lid)) }
     o.finish().encode()
 }
 
@@ -2800,7 +2833,13 @@ pub fn source_add_to_library_path(id: str) -> str {
 }
 
 pub fn source_add_to_library_body(item: SourceSearchResult, chapters: Vec<SourceChapterResult>, include_chapters: bool) -> str {
+    source_add_to_library_body_library(item, chapters, include_chapters, "")
+}
+
+pub fn source_add_to_library_body_library(item: SourceSearchResult, chapters: Vec<SourceChapterResult>, include_chapters: bool, library_id: str) -> str {
     let o = std.json.object()
+    let lid = library_id.trim()
+    if lid.len() > 0u64 { o.push("library_id", json_str(lid)) }
     o.push("remote_id", json_str(item.remote_id.trim()))
     o.push("title", json_str(item.title.trim()))
     let author = item.author.trim()
@@ -7779,7 +7818,7 @@ pub fn Model.add_source_result_to_library(mut m: Model, remote_id: str) {
     m.source_add_busy = true
     m.source_add_remote_id = rid.clone()
     let include_chapters = m.source_chapters.len() > 0u64 && (m.source_chapters_remote_id.len() == 0u64 || m.source_chapters_remote_id == rid)
-    let body = source_add_to_library_body(item.clone(), m.source_chapters.clone(), include_chapters)
+    let body = source_add_to_library_body_library(item.clone(), m.source_chapters.clone(), include_chapters, m.default_library_id.clone())
     let path = source_add_to_library_path(sid)
     let req_id = m.outbox.enqueue("POST", path, body, m.csrf.clone(), .SourceAddToLibrary)
     if req_id == 0u64 {
@@ -8256,6 +8295,93 @@ pub fn Model.toggle_default_library(mut m: Model, id: str) {
         m.default_library_id = lid
     }
     m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.begin_library_tab_press(mut m: Model, kind: str, id: str, x: f32, y: f32) {
+    let rid = id.trim().clone()
+    if rid.len() == 0u64 { return }
+    m.library_tab_press_token = m.library_tab_press_token + 1u64
+    m.library_tab_press_kind = kind.trim().clone()
+    m.library_tab_press_id = rid
+    m.library_tab_press_x = x
+    m.library_tab_press_y = y
+    m.library_tab_press_moved = false
+    m.library_tab_press_fired = false
+}
+
+pub fn Model.move_library_tab_press(mut m: Model, x: f32, y: f32) {
+    if m.library_tab_press_id.len() == 0u64 || m.library_tab_press_fired || m.library_tab_press_moved { return }
+    let dx = x - m.library_tab_press_x
+    let dy = y - m.library_tab_press_y
+    if dx * dx + dy * dy > 144.0 { m.library_tab_press_moved = true }
+}
+
+pub fn Model.long_press_library_tab(mut m: Model, token: u64) {
+    if token == 0u64 || token != m.library_tab_press_token || m.library_tab_press_id.len() == 0u64 { return }
+    if m.library_tab_press_moved || m.library_tab_press_fired { return }
+    m.library_tab_press_fired = true
+    let kind = m.library_tab_press_kind.clone()
+    let id = m.library_tab_press_id.clone()
+    m.open_library_manage(kind, id)
+    m.request_haptic(1u64)
+}
+
+pub fn Model.release_library_tab_press(mut m: Model) {
+    let kind = m.library_tab_press_kind.clone()
+    let id = m.library_tab_press_id.clone()
+    let fired = m.library_tab_press_fired
+    let moved = m.library_tab_press_moved
+    m.library_tab_press_kind = ""
+    m.library_tab_press_id = ""
+    m.library_tab_press_moved = false
+    m.library_tab_press_fired = false
+    m.library_tab_press_token = m.library_tab_press_token + 1u64
+    if id.len() == 0u64 || fired || moved { return }
+    if kind == "library" {
+        m.toggle_library_filter(id)
+    } else {
+        m.toggle_collection_filter(id)
+    }
+}
+
+pub fn Model.cancel_library_tab_press(mut m: Model) {
+    m.library_tab_press_kind = ""
+    m.library_tab_press_id = ""
+    m.library_tab_press_moved = false
+    m.library_tab_press_fired = false
+    m.library_tab_press_token = m.library_tab_press_token + 1u64
+}
+
+pub fn Model.open_library_manage(mut m: Model, kind: str, id: str) {
+    let rid = id.trim().clone()
+    if rid.len() == 0u64 { return }
+    let k = if kind.trim() == "collection" { "collection".clone() } else { "library".clone() }
+    let name = rid.clone()
+    if k == "library" {
+        for i in 0..m.facets.libraries.len() {
+            if m.facets.libraries[i].id == rid { name = m.facets.libraries[i].name.clone() }
+        }
+    } else {
+        for i in 0..m.facets.collections.len() {
+            if m.facets.collections[i].id == rid { name = m.facets.collections[i].name.clone() }
+        }
+    }
+    m.library_manage_open = true
+    m.library_manage_kind = k
+    m.library_manage_id = rid
+    m.library_manage_name = name
+    m.library_tab_press_kind = ""
+    m.library_tab_press_id = ""
+    m.library_tab_press_moved = false
+    m.library_tab_press_fired = false
+    m.library_tab_press_token = m.library_tab_press_token + 1u64
+}
+
+pub fn Model.close_library_manage(mut m: Model) {
+    m.library_manage_open = false
+    m.library_manage_kind = ""
+    m.library_manage_id = ""
+    m.library_manage_name = ""
 }
 
 pub fn Model.toggle_library_filter(mut m: Model, id: str) {
@@ -8884,7 +9010,7 @@ pub fn Model.submit_add(mut m: Model) {
     }
     m.add_error = ""
     m.add_busy = true
-    let body = work_body_full(m.new_title, m.new_authors, m.new_subtitle, m.new_description, m.new_publisher, m.new_published_date, m.new_language, pc, m.new_isbn10, m.new_isbn13, m.new_series, m.new_series_position, m.new_genres)
+    let body = work_body_full_library(m.new_title, m.new_authors, m.new_subtitle, m.new_description, m.new_publisher, m.new_published_date, m.new_language, pc, m.new_isbn10, m.new_isbn13, m.new_series, m.new_series_position, m.new_genres, m.default_library_id.clone())
     let id = m.outbox.enqueue("POST", "/api/v1/works", body, m.csrf, .CreateWork)
     if id == 0u64 {
         m.add_busy = false
@@ -9439,9 +9565,9 @@ pub fn Model.approve_import(mut m: Model, mode: str, work_id: str) {
             m.import_approve_error = "Choose a catalog work to approve into"
             return
         }
-        body = approve_existing_body(wid)
+        body = approve_existing_body_library(wid, m.default_library_id.clone())
     } else {
-        body = approve_new_body()
+        body = approve_new_body_library(m.default_library_id.clone())
     }
     m.import_approve_error = ""
     m.import_notice = ""
@@ -12309,6 +12435,14 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.work_shelves_open = false
     m.request_sheet_open = false
     m.catalog_sort = ""
+    m.library_manage_open = false
+    m.library_manage_kind = ""
+    m.library_manage_id = ""
+    m.library_manage_name = ""
+    m.library_tab_press_kind = ""
+    m.library_tab_press_id = ""
+    m.library_tab_press_moved = false
+    m.library_tab_press_fired = false
     m.organize_panel_open = false
     m.new_collection_name = ""
     m.organize_busy = false
@@ -12349,6 +12483,10 @@ pub fn Model.handle_back(mut m: Model) -> bool {
     }
     if m.request_sheet_open {
         m.request_sheet_open = false
+        return true
+    }
+    if m.library_manage_open {
+        m.close_library_manage()
         return true
     }
     if m.quick_actions_work_id.len() > 0u64 {
@@ -14366,6 +14504,7 @@ pub fn Model.close_all_overlays(mut m: Model) {
     m.palette_open = false
     m.palette_query = ""
     m.more_open = false
+    m.close_library_manage()
     m.quick_actions_work_id = ""
     m.work_actions_open = false
     m.work_shelves_open = false

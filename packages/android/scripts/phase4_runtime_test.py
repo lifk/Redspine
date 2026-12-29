@@ -291,6 +291,14 @@ def main():
             "notify_quiet_start": 0, "notify_quiet_end": 0, "upcoming_enabled": True,
         })
         check("server options allow background updates outside quiet hours", s_opt == 200, f"status={s_opt}")
+        s, _, b = api.req("POST", "/api/v1/libraries", {"name": "Nightstand"})
+        check("create second library tab", s == 201, f"status={s}")
+        nightstand_id = json.loads(b)["id"]
+        s, _, b = api.req("POST", "/api/v1/collections", {"name": "Favorites"})
+        check("create shelf tab", s == 201, f"status={s}")
+        favorites_id = json.loads(b)["id"]
+        s, _, b = api.req("GET", "/api/v1/libraries")
+        qa_id = next(x["id"] for x in json.loads(b)["items"] if x["name"] == "QA")
         s, _, b = api.req("POST", "/api/v1/works", {"title": "The Quiet River", "authors": ["Ursula K. Le Guin"]})
         check("create work", s == 201, f"status={s}")
         w1 = json.loads(b)["id"]
@@ -311,6 +319,31 @@ def main():
                          "paired shared home")
         check("auto-pair opens shared Home shell", st.get("shared_works") == "1", st.get("shared_screen", ""))
         shot("01-home.png")
+
+        # P3.2: long-press library/shelf tabs opens manage sheet; normal tap selects.
+        tap(400, 2288, 0.8)
+        wait_status(lambda x: x.get("shared_screen") == "catalog", "library for tab manage")
+        shot("01b-library-tabs.png")
+        sh("input", "swipe", "248", "891", "248", "891", "900")
+        st = wait_status(lambda x: x.get("shared_library_manage_open") == "1" and x.get("shared_library_manage_id") == nightstand_id, "long-press library tab")
+        check("long-press library tab opens manage sheet", st.get("shared_library_manage_kind") == "library" and st.get("shared_library_manage_name") == "Nightstand",
+              f"{st.get('shared_library_manage_kind')} {st.get('shared_library_manage_name')}")
+        shot("01c-library-manage.png")
+        tap(540, 1791, 0.8)
+        st = wait_status(lambda x: x.get("shared_default_library_id") == nightstand_id and x.get("shared_library_manage_open") == "0", "set default library")
+        check("manage sheet sets default library", st.get("shared_default_library_id") == nightstand_id, st.get("shared_default_library_id", ""))
+        sh("input", "swipe", "561", "891", "561", "891", "900")
+        st = wait_status(lambda x: x.get("shared_library_manage_open") == "1" and x.get("shared_library_manage_id") == favorites_id, "long-press shelf tab")
+        check("long-press shelf tab opens manage sheet", st.get("shared_library_manage_kind") == "collection" and st.get("shared_library_manage_name") == "Favorites",
+              f"{st.get('shared_library_manage_kind')} {st.get('shared_library_manage_name')}")
+        sh("input", "keyevent", "4")
+        wait_status(lambda x: x.get("shared_library_manage_open") == "0", "Back closes manage sheet")
+        tap(407, 891, 0.8)
+        st = wait_status(lambda x: x.get("shared_filter_library_id") == qa_id, "tap library tab selects")
+        check("normal tap selects library tab", st.get("shared_filter_library_id") == qa_id, st.get("shared_filter_library_id", ""))
+        tap(80, 891, 0.8)
+        st = wait_status(lambda x: x.get("shared_filter_library_id") == "", "tap All tab")
+        check("tap All clears library filter", st.get("shared_filter_library_id") == "" and st.get("shared_default_library_id") == nightstand_id)
 
         # Deep links
         for uri, screen in [("redspine://updates", "updates"), ("redspine://history", "history"), ("redspine://imports", "imports")]:

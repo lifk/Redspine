@@ -356,6 +356,12 @@ enum Msg {
     DeleteShelf(str)
     FilterLibrary(str)
     ToggleDefaultLibrary(str)
+    LibraryTabPress(str, str, f32, f32)
+    LibraryTabMove(f32, f32)
+    LibraryTabRelease
+    LibraryTabCancel
+    LibraryTabLongPress(u64)
+    CloseLibraryManage
     FilterCollection(str)
     OpenLibrary(str)
     OpenLibraryShelf(str, str)
@@ -3964,6 +3970,29 @@ priv fn ui_media_kind_label(kind: str) -> str {
     "All".clone()
 }
 
+priv fn ui_pressable_tab(mut v: ui.View<Msg>, key: str, label: str, kind: str, id: str, selected: bool, style: ui.StyleId) {
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, if selected { 2u8 } else { 1u8 }),
+        color: .Some(if selected { redspine_client.theme.ink() } else { redspine_client.theme.ink_muted() })
+    })
+    v.col(key, ui.Box { w: .Hug, h: .Fixed { pt: 38.0 }, style: style, align: .Center, justify: .Center }, |mut v| {
+        v.text("${key}-label", label, lbl_st)
+    })
+    let pkind = kind.clone()
+    let pid = id.clone()
+    v.on_input(|move e| {
+        let px = e.x
+        let py = e.y
+        match e.kind {
+            .Down { button: ui.Button.Left, .. } => ui.Reply.Send(Msg.LibraryTabPress(pkind.clone(), pid.clone(), px, py)),
+            .Move => ui.Reply.Send(Msg.LibraryTabMove(px, py)),
+            .Up { button: ui.Button.Left } => ui.Reply.Send(Msg.LibraryTabRelease),
+            .Cancel => ui.Reply.Send(Msg.LibraryTabCancel),
+            _ => ui.Reply.Pass,
+        }
+    })
+}
+
 priv fn ui_library_tabs_strip(mut v: ui.View<Msg>, s: redspine_client.model.Model, vw: f32) {
     let libs = redspine_client.model.ordered_libraries(s)
     let cols = s.facets.collections.clone()
@@ -4006,7 +4035,7 @@ priv fn ui_library_tabs_strip(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                 let lb2 = lbl.clone()
                 let mut_text = if lib.work_count > 0u64 { let s2 = lbl.clone(); s2.push(" "); s2.push_u64(lib.work_count); s2 } else { lbl.clone() }
                 if s.default_library_id == lib.id { mut_text.push(" ★") }
-                v.button_box("library-tab-${i}", mut_text, .Hug, .Fixed { pt: 38.0 }, if selected { tab_on_st } else { tab_st }, Msg.FilterLibrary(lib.id.clone()))
+                ui_pressable_tab(mut v, "library-tab-${i}", mut_text, "library".clone(), lib.id.clone(), selected, if selected { tab_on_st } else { tab_st })
                 shown = shown + 1u64
             }
         }
@@ -4016,7 +4045,7 @@ priv fn ui_library_tabs_strip(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                 let selected = s.filter_collection_id == col.id
                 let lbl = short_title(col.name.clone(), 18u64)
                 let text_lbl = if col.work_count > 0u64 { let s2 = lbl.clone(); s2.push(" "); s2.push_u64(col.work_count); s2 } else { lbl.clone() }
-                v.button_box("shelf-tab-${i}", text_lbl, .Hug, .Fixed { pt: 38.0 }, if selected { tab_on_st } else { tab_st }, Msg.FilterCollection(col.id.clone()))
+                ui_pressable_tab(mut v, "shelf-tab-${i}", text_lbl, "collection".clone(), col.id.clone(), selected, if selected { tab_on_st } else { tab_st })
                 shown = shown + 1u64
             }
         }
@@ -6802,6 +6831,35 @@ priv fn ui_filter_sheet(mut v: ui.View<Msg>, s: redspine_client.model.Model, vw:
             v.button_box("filters-clear", "Clear all", .Fill, .Fixed { pt: 44.0 }, clear_st, Msg.ClearCatalogFilters)
             v.button_box("filters-show", show, .Fill, .Fixed { pt: 44.0 }, show_st, Msg.ToggleCatalogFilters)
         })
+    })
+}
+
+priv fn ui_library_manage_sheet(mut v: ui.View<Msg>, s: redspine_client.model.Model, mobile: bool) {
+    if !s.library_manage_open { return }
+    let is_lib = s.library_manage_kind == "library"
+    let title = if s.library_manage_name.len() > 0u64 { s.library_manage_name.clone() } else if is_lib { "Library".clone() } else { "Shelf".clone() }
+    let id = s.library_manage_id.clone()
+    ui_overlay_sheet(mut v, s.clone(), "library-manage-sheet", title, mobile, Msg.CloseLibraryManage, |mut v| {
+        let body_st = v.style(ui.Style { font: redspine_client.theme.font_body(), color: .Some(redspine_client.theme.ink_soft()) })
+        let overline_st = v.style(ui.Style { font: redspine_client.theme.font_overline(), color: .Some(redspine_client.theme.ink_faint()) })
+        let secondary_st = ui_secondary_style(mut v)
+        let danger_st = ui_danger_style(mut v)
+        let primary_st = ui_primary_style(mut v)
+        v.text("library-manage-kind", if is_lib { "LIBRARY TAB" } else { "SHELF TAB" }, overline_st)
+        ui_sheet_para(mut v, "library-manage-help", "Pin, set the default library or remove this tab. Long-press any library or shelf tab to open this menu again.", body_st, mobile, 0.86)
+        v.button_box("library-manage-open", if is_lib { "Open library" } else { "Open shelf" }, .Fill, .Fixed { pt: 44.0 }, secondary_st, if is_lib { Msg.FilterLibrary(id.clone()) } else { Msg.FilterCollection(id.clone()) })
+        if is_lib {
+            let is_default = s.default_library_id == id
+            v.button_box("library-manage-default", if is_default { "Clear default library" } else { "Set as default library" }, .Fill, .Fixed { pt: 44.0 }, secondary_st, Msg.ToggleDefaultLibrary(if is_default { "".clone() } else { id.clone() }))
+            let pinned = redspine_client.model.library_is_pinned(s.clone(), id.clone())
+            v.button_box("library-manage-pin", if pinned { "Unpin tab" } else { "Pin tab" }, .Fill, .Fixed { pt: 44.0 }, secondary_st, Msg.TogglePinnedLibrary(id.clone()))
+            if s.facets.libraries.len() > 1u64 {
+                v.button_box("library-manage-delete", "Delete library", .Fill, .Fixed { pt: 44.0 }, danger_st, Msg.DeleteLibrary(id.clone()))
+            }
+        } else {
+            v.button_box("library-manage-delete", "Delete shelf", .Fill, .Fixed { pt: 44.0 }, danger_st, Msg.DeleteShelf(id.clone()))
+        }
+        v.button_box("library-manage-close", "Cancel", .Fill, .Fixed { pt: 44.0 }, primary_st, Msg.CloseLibraryManage)
     })
 }
 
@@ -13187,6 +13245,9 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
     if s.quick_actions_work_id.len() > 0u64 && s.screen == .Catalog {
         ui_quick_actions_sheet(mut v, s.clone(), is_phone)
     }
+    if s.library_manage_open && s.screen == .Catalog {
+        ui_library_manage_sheet(mut v, s.clone(), is_phone)
+    }
     if s.palette_open && s.screen != .Boot && s.screen != .Setup && s.screen != .Login {
         ui_command_palette(mut v, s.clone(), is_phone)
     }
@@ -13200,6 +13261,7 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
     if s.work_shelves_open && s.screen == .WorkDetail { overlay_open = true }
     if s.request_sheet_open && s.screen != .Boot && s.screen != .Setup && s.screen != .Login { overlay_open = true }
     if s.quick_actions_work_id.len() > 0u64 && s.screen == .Catalog { overlay_open = true }
+    if s.library_manage_open && s.screen == .Catalog { overlay_open = true }
     if s.palette_open && s.screen != .Boot && s.screen != .Setup && s.screen != .Login { overlay_open = true }
     if s.more_open && !is_desktop && s.screen != .Boot && s.screen != .Setup && s.screen != .Login { overlay_open = true }
     if s.notice is .Some && !overlay_open && s.screen != .Boot && s.screen != .Setup && s.screen != .Login {
@@ -13800,11 +13862,38 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.NewCollectionName(value) => s.set_new_collection_name(value)
         Msg.CreateLibrary => s.create_personal_collection("library".clone())
         Msg.CreateShelf => s.create_personal_collection("collection".clone())
-        Msg.DeleteLibrary(id) => s.delete_personal_collection("library".clone(), id)
-        Msg.DeleteShelf(id) => s.delete_personal_collection("collection".clone(), id)
-        Msg.FilterLibrary(id) => s.toggle_library_filter(id)
-        Msg.ToggleDefaultLibrary(id) => s.toggle_default_library(id)
-        Msg.FilterCollection(id) => s.toggle_collection_filter(id)
+        Msg.DeleteLibrary(id) => {
+            s.delete_personal_collection("library".clone(), id)
+            s.close_library_manage()
+        }
+        Msg.DeleteShelf(id) => {
+            s.delete_personal_collection("collection".clone(), id)
+            s.close_library_manage()
+        }
+        Msg.FilterLibrary(id) => {
+            s.toggle_library_filter(id)
+            s.close_library_manage()
+        }
+        Msg.ToggleDefaultLibrary(id) => {
+            s.toggle_default_library(id)
+            s.close_library_manage()
+        }
+        Msg.LibraryTabPress(kind, id, x, y) => {
+            s.begin_library_tab_press(kind, id, x, y)
+            let tok = s.library_tab_press_token
+            if tok > 0u64 {
+                cmds.after(std.time.Duration { ns: 450_000_000i64 }, Msg.LibraryTabLongPress(tok))
+            }
+        }
+        Msg.LibraryTabMove(x, y) => s.move_library_tab_press(x, y)
+        Msg.LibraryTabRelease => s.release_library_tab_press()
+        Msg.LibraryTabCancel => s.cancel_library_tab_press()
+        Msg.LibraryTabLongPress(token) => s.long_press_library_tab(token)
+        Msg.CloseLibraryManage => s.close_library_manage()
+        Msg.FilterCollection(id) => {
+            s.toggle_collection_filter(id)
+            s.close_library_manage()
+        }
         Msg.OpenLibrary(id) => s.open_library_filter(id)
         Msg.OpenLibraryShelf(library_id, collection_id) => s.open_library_shelf_filter(library_id, collection_id)
         Msg.OpenAllBooks => s.open_all_books()
@@ -13822,7 +13911,10 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.SetCatalogLanguageFilter(lang) => s.set_catalog_language_filter(lang)
         Msg.ResetCatalogView => s.reset_catalog_view()
         Msg.ToggleWorkFavorite => s.toggle_favorite_work(s.work_detail_id.clone())
-        Msg.TogglePinnedLibrary(id) => s.toggle_pinned_library(id)
+        Msg.TogglePinnedLibrary(id) => {
+            s.toggle_pinned_library(id)
+            s.close_library_manage()
+        }
         Msg.SortNext => s.cycle_catalog_sort()
         Msg.ClearCatalogSearch => s.clear_catalog_search()
         Msg.ClearCatalogFilters => s.clear_catalog_filters()

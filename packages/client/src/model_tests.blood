@@ -4832,3 +4832,96 @@ test "library tab profiles default library and storage warnings" {
     restored.storage_free_bytes = 100_000_000u64
     assert redspine_client.model.storage_low_warning(restored)
 }
+test "default library is forwarded on book add, import approve and source add" {
+    let mv = parse_val(redspine_client.model.work_body_full_library("T", "A", "", "", "", "", "", 0u64, "", "", "", "", "", " lib-default "))
+    assert redspine_client.model.field_str(mv, "library_id") == "lib-default"
+    let plain_v = parse_val(redspine_client.model.work_body_full("T", "A", "", "", "", "", "", 0u64, "", "", "", "", ""))
+    assert plain_v.get_view("library_id") is .None
+    let nv = parse_val(redspine_client.model.approve_new_body_library("lib-default".clone()))
+    assert redspine_client.model.field_str(nv, "mode") == "new" && redspine_client.model.field_str(nv, "library_id") == "lib-default"
+    let ev = parse_val(redspine_client.model.approve_existing_body_library("w-1".clone(), "lib-default".clone()))
+    assert redspine_client.model.field_str(ev, "mode") == "existing" && redspine_client.model.field_str(ev, "work_id") == "w-1" && redspine_client.model.field_str(ev, "library_id") == "lib-default"
+    let src = redspine_client.model.SourceSearchResult { source_id: "asura-scans".clone(), remote_id: "r1".clone(), title: "One Piece".clone(), author: "Oda".clone() }
+    let sv = parse_val(redspine_client.model.source_add_to_library_body_library(src.clone(), [], false, "lib-default".clone()))
+    assert redspine_client.model.field_str(sv, "remote_id") == "r1" && redspine_client.model.field_str(sv, "library_id") == "lib-default"
+
+    let addm = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c1".clone(), default_library_id: "lib-default".clone() }
+    addm.new_title = "Piranesi".clone()
+    addm.new_authors = "Susanna Clarke".clone()
+    addm.submit_add()
+    let areq = unwrap_req(move addm.outbox.take())
+    assert redspine_client.model.field_str(parse_val(areq.body), "library_id") == "lib-default"
+
+    let imp_body = "{\"id\":\"imp-1\",\"state\":\"needs_review\",\"title\":\"The Quiet River\",\"authors\":[\"Ursula K. Le Guin\"]}"
+    let nimp = redspine_client.model.Model { screen: redspine_client.model.Screen.Imports, csrf: "c2".clone(), default_library_id: "lib-default".clone() }
+    nimp.selected_import_id = "imp-1".clone()
+    nimp.selected_import = redspine_client.model.parse_single_import(imp_body)
+    nimp.approve_import("new", "")
+    let nreq = unwrap_req(move nimp.outbox.take())
+    assert redspine_client.model.field_str(parse_val(nreq.body), "library_id") == "lib-default"
+
+    let eimp = redspine_client.model.Model { screen: redspine_client.model.Screen.Imports, csrf: "c3".clone(), default_library_id: "lib-default".clone() }
+    eimp.selected_import_id = "imp-1".clone()
+    eimp.selected_import = redspine_client.model.parse_single_import(imp_body)
+    eimp.approve_import("existing", "w-77".clone())
+    let ereq = unwrap_req(move eimp.outbox.take())
+    assert redspine_client.model.field_str(parse_val(ereq.body), "work_id") == "w-77" && redspine_client.model.field_str(parse_val(ereq.body), "library_id") == "lib-default"
+
+    let srcm = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse, csrf: "c4".clone(), default_library_id: "lib-default".clone() }
+    srcm.source_active_id = "asura-scans".clone()
+    srcm.source_results = [src.clone()]
+    srcm.add_source_result_to_library("r1".clone())
+    let sreq = unwrap_req(move srcm.outbox.take())
+    assert redspine_client.model.field_str(parse_val(sreq.body), "library_id") == "lib-default"
+}
+
+test "library tab long-press opens manage menu and normal tap selects" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c-lib".clone() }
+    m.facets.libraries = [
+        redspine_client.model.PersonalCollection { id: "l1".clone(), kind: "library".clone(), name: "Main".clone(), work_count: 3u64 },
+        redspine_client.model.PersonalCollection { id: "l2".clone(), kind: "library".clone(), name: "Manga".clone(), work_count: 2u64 },
+    ]
+    m.facets.collections = [
+        redspine_client.model.PersonalCollection { id: "s1".clone(), kind: "collection".clone(), name: "Favorites".clone(), work_count: 1u64 },
+    ]
+    m.default_library_id = "l1".clone()
+    // Long-press opens the manage sheet for the pressed tab and suppresses the tap selection.
+    m.begin_library_tab_press("library".clone(), "l2".clone(), 10.0, 10.0)
+    let tok = m.library_tab_press_token
+    assert tok > 0u64
+    m.long_press_library_tab(tok)
+    assert m.library_manage_open && m.library_manage_kind == "library" && m.library_manage_id == "l2" && m.library_manage_name == "Manga"
+    assert m.want_haptic == 1u64
+    m.release_library_tab_press()
+    assert m.filter_library_id == ""
+    assert m.handle_back() && !m.library_manage_open
+    // A short tap selects the library tab.
+    m.begin_library_tab_press("library".clone(), "l2".clone(), 10.0, 10.0)
+    m.release_library_tab_press()
+    assert m.filter_library_id == "l2"
+    // Moving beyond the slop cancels both long-press and tap.
+    m.toggle_library_filter("".clone())
+    m.begin_library_tab_press("library".clone(), "l1".clone(), 10.0, 10.0)
+    let tok2 = m.library_tab_press_token
+    m.move_library_tab_press(40.0, 10.0)
+    m.long_press_library_tab(tok2)
+    assert !m.library_manage_open
+    m.release_library_tab_press()
+    assert m.filter_library_id == ""
+    // A stale timeout token is ignored; the newest press opens the menu.
+    m.begin_library_tab_press("collection".clone(), "s1".clone(), 4.0, 4.0)
+    let old_tok = m.library_tab_press_token
+    m.begin_library_tab_press("collection".clone(), "s1".clone(), 4.0, 4.0)
+    let new_tok = m.library_tab_press_token
+    m.long_press_library_tab(old_tok)
+    assert !m.library_manage_open
+    m.long_press_library_tab(new_tok)
+    assert m.library_manage_open && m.library_manage_kind == "collection" && m.library_manage_name == "Favorites"
+    m.close_library_manage()
+    assert !m.library_manage_open
+    // Explicit cancel clears the active press.
+    m.begin_library_tab_press("library".clone(), "l1".clone(), 1.0, 1.0)
+    m.cancel_library_tab_press()
+    m.release_library_tab_press()
+    assert m.filter_library_id == ""
+}
