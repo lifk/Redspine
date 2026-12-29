@@ -25,7 +25,7 @@ The clearest remaining gaps are **no longer missing architecture** — they are 
 
 | # | Status | Gap | Why it matters | Approach | Effort |
 |---|---|---|---|---|---|
-| 1.1 | `[TODO]` | **Async background HTTP + decode queue** | `sync_client_covers` still runs blocking HTTP + WebP decode on the Android UI thread, causing stutter while scrolling. | Pure-C `pthread` worker pool in `android_platform_shim.c` (matching `rpDownloadUpdateApk` pattern); UI thread only uploads ready RGBA buffers. | M |
+| 1.1 | `[DONE]` | **Async background HTTP + decode queue** | Detached `pthread` worker (`AndroidImgQ` in `android_platform_shim.c`) runs HTTPS fetches + `BitmapRegionDecoder` decodes off the UI thread with a 4-entry strip byte cache and generation-based cancellation. Blood (`abi.blood`) manages slot policy, stale-result filtering, and non-blocking GPU texture uploads (up to 2/frame, including during scroll). | — | M |
 | 1.2 | `[DONE]` | **True tall-strip tiling (`BitmapRegionDecoder`)** | Client slices strips `> 2200px` tall into `1500px` vertical tiles (`&y=&h=`), Android decodes each via `BitmapRegionDecoder` at native width (`5.4 MiB` RGBA under Blood's `16 MiB` cap) with a 1-entry raw byte cache in `abi.blood`. | — | L |
 | 1.3 | `[DONE]` | **Pan-while-zoomed + double-tap-drag lock** | Pinch & double-tap-hold zoom bridge (`c714702`), scroll suppression during pinch/double-tap-hold drag, and horizontal `reader_pan_x` offset when zoomed above `100%`. | — | M |
 | 1.4 | `[DONE]` | **`{offset}` pagination & `is_premium` skip (`e50366d`)** | Implemented in `sources.blood` + `asura-scans` **v1.4.0** (`offset={offset}`, skips `is_premium == true`). Remaining follow-up: optional source filter sheets (genre/status/order). | — | S–M |

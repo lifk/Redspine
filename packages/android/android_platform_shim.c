@@ -1834,3 +1834,445 @@ uint64_t redspine_android_platform_cutout_top(void) {
     rp_detach_env(attached);
     return quarter_dp;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Async background pthread image fetch + decode queue                       */
+/* ------------------------------------------------------------------------- */
+
+#define RP_IMGQ_CAP 48u
+#define RP_IMGQ_STRIP_CACHE 4u
+#define RP_IMGQ_KEY_MAX 1024u
+
+typedef struct RpImgJob {
+    bool used;
+    uint64_t gen;
+    uint32_t slot;
+    char key[RP_IMGQ_KEY_MAX];
+    char *url;
+    char *bearer;
+    char *ca_file;
+    uint32_t max_dim;
+    uint32_t crop_y;
+    uint32_t crop_h;
+} RpImgJob;
+
+typedef struct RpImgResult {
+    uint64_t gen;
+    uint32_t slot;
+    uint32_t ok;
+    uint32_t w;
+    uint32_t h;
+    char key[RP_IMGQ_KEY_MAX];
+    uint8_t *rgba;
+    uint64_t rgba_len;
+} RpImgResult;
+
+typedef struct RpStripCacheEntry {
+    char *url;
+    uint8_t *data;
+    size_t len;
+    uint64_t used_seq;
+} RpStripCacheEntry;
+
+static pthread_mutex_t g_imgq_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_imgq_cv = PTHREAD_COND_INITIALIZER;
+static bool g_imgq_started = false;
+static uint64_t g_imgq_gen = 1u;
+static RpImgJob g_imgq_pending[RP_IMGQ_CAP];
+static size_t g_imgq_head = 0u;
+static size_t g_imgq_count = 0u;
+static bool g_imgq_inflight = false;
+static uint64_t g_imgq_inflight_gen = 0u;
+static uint32_t g_imgq_inflight_slot = 0u;
+static char g_imgq_inflight_key[RP_IMGQ_KEY_MAX];
+static RpImgResult *g_imgq_ready[RP_IMGQ_CAP];
+static size_t g_imgq_ready_head = 0u;
+static size_t g_imgq_ready_count = 0u;
+
+/* Worker-thread-only strip byte cache (no lock required). */
+static RpStripCacheEntry g_strip_cache[RP_IMGQ_STRIP_CACHE];
+static uint64_t g_strip_seq = 0u;
+
+static char *rp_dup_bytes_cstr(const uint8_t *ptr, size_t len) {
+    char *s = (char *)malloc(len + 1u);
+    if (s == NULL) return NULL;
+    if (ptr != NULL && len > 0u) memcpy(s, ptr, len);
+    s[len] = '\0';
+    return s;
+}
+
+static void rp_imgq_job_clear(RpImgJob *j) {
+    if (j == NULL) return;
+    free(j->url);
+    free(j->bearer);
+    free(j->ca_file);
+    memset(j, 0, sizeof(*j));
+}
+
+static void rp_imgq_res_free_internal(RpImgResult *r) {
+    if (r == NULL) return;
+    free(r->rgba);
+    free(r);
+}
+
+static const uint8_t *rp_strip_cache_find(const char *url, size_t *out_len) {
+    if (url == NULL || out_len == NULL) return NULL;
+    for (size_t i = 0u; i < RP_IMGQ_STRIP_CACHE; i++) {
+        if (g_strip_cache[i].url != NULL && g_strip_cache[i].data != NULL &&
+            strcmp(g_strip_cache[i].url, url) == 0) {
+            g_strip_cache[i].used_seq = ++g_strip_seq;
+            *out_len = g_strip_cache[i].len;
+            return g_strip_cache[i].data;
+        }
+    }
+    return NULL;
+}
+
+static void rp_strip_cache_put(const char *url, uint8_t *owned_data, size_t len) {
+    if (url == NULL || owned_data == NULL || len == 0u) {
+        free(owned_data);
+        return;
+    }
+    size_t victim = 0u;
+    uint64_t oldest = UINT64_MAX;
+    for (size_t i = 0u; i < RP_IMGQ_STRIP_CACHE; i++) {
+        if (g_strip_cache[i].url == NULL) {
+            victim = i;
+            break;
+        }
+        if (strcmp(g_strip_cache[i].url, url) == 0) {
+            victim = i;
+            break;
+        }
+        if (g_strip_cache[i].used_seq < oldest) {
+            oldest = g_strip_cache[i].used_seq;
+            victim = i;
+        }
+    }
+    free(g_strip_cache[victim].url);
+    free(g_strip_cache[victim].data);
+    g_strip_cache[victim].url = strdup(url);
+    if (g_strip_cache[victim].url == NULL) {
+        free(owned_data);
+        g_strip_cache[victim].data = NULL;
+        g_strip_cache[victim].len = 0u;
+        g_strip_cache[victim].used_seq = 0u;
+        return;
+    }
+    g_strip_cache[victim].data = owned_data;
+    g_strip_cache[victim].len = len;
+    g_strip_cache[victim].used_seq = ++g_strip_seq;
+}
+
+static void *rp_imgq_worker_main(void *arg) {
+    (void)arg;
+    uint8_t *scratch = NULL;
+    size_t scratch_cap = 0u;
+    for (;;) {
+        RpImgJob job;
+        memset(&job, 0, sizeof(job));
+        pthread_mutex_lock(&g_imgq_mu);
+        while (g_imgq_count == 0u) {
+            pthread_cond_wait(&g_imgq_cv, &g_imgq_mu);
+        }
+        job = g_imgq_pending[g_imgq_head];
+        memset(&g_imgq_pending[g_imgq_head], 0, sizeof(RpImgJob));
+        g_imgq_head = (g_imgq_head + 1u) % RP_IMGQ_CAP;
+        g_imgq_count--;
+        g_imgq_inflight = true;
+        g_imgq_inflight_gen = job.gen;
+        g_imgq_inflight_slot = job.slot;
+        snprintf(g_imgq_inflight_key, sizeof(g_imgq_inflight_key), "%s", job.key);
+        pthread_mutex_unlock(&g_imgq_mu);
+
+        RpImgResult *res = (RpImgResult *)calloc(1u, sizeof(*res));
+        if (res != NULL) {
+            res->gen = job.gen;
+            res->slot = job.slot;
+            snprintf(res->key, sizeof(res->key), "%s", job.key);
+            uint32_t max_dim = job.max_dim;
+            if (max_dim == 0u) max_dim = 256u;
+            if (max_dim > 1600u) max_dim = 1600u;
+            size_t max_bytes = (size_t)max_dim * (size_t)max_dim * 4u;
+            if (max_bytes > scratch_cap) {
+                uint8_t *grown = (uint8_t *)realloc(scratch, max_bytes);
+                if (grown != NULL) {
+                    scratch = grown;
+                    scratch_cap = max_bytes;
+                }
+            }
+            const uint8_t *img_bytes = NULL;
+            size_t img_len = 0u;
+            RpHttpResult *http_res = NULL;
+            if (job.crop_h > 0u && job.url != NULL) {
+                img_bytes = rp_strip_cache_find(job.url, &img_len);
+            }
+            if (img_bytes == NULL && job.url != NULL && job.url[0] != '\0') {
+                size_t url_len = strlen(job.url);
+                size_t bearer_len = job.bearer != NULL ? strlen(job.bearer) : 0u;
+                size_t ca_len = job.ca_file != NULL ? strlen(job.ca_file) : 0u;
+                http_res = (RpHttpResult *)rp_https_request_do(
+                    (const uint8_t *)"GET", 3u,
+                    (const uint8_t *)job.url, url_len,
+                    (const uint8_t *)(job.bearer != NULL ? job.bearer : ""), bearer_len,
+                    NULL, 0u,
+                    20000u,
+                    (const uint8_t *)(job.ca_file != NULL ? job.ca_file : ""), ca_len,
+                    NULL, 0u, NULL, 0u);
+                if (http_res != NULL && http_res->status == 200 && http_res->body != NULL && http_res->body_len > 0u) {
+                    if (job.crop_h > 0u) {
+                        uint8_t *owned = http_res->body;
+                        size_t owned_len = http_res->body_len;
+                        http_res->body = NULL;
+                        http_res->body_len = 0u;
+                        rp_strip_cache_put(job.url, owned, owned_len);
+                        img_bytes = rp_strip_cache_find(job.url, &img_len);
+                    } else {
+                        img_bytes = http_res->body;
+                        img_len = http_res->body_len;
+                    }
+                }
+            }
+            if (img_bytes != NULL && img_len > 0u && scratch != NULL && scratch_cap >= max_bytes) {
+                uint64_t packed = 0u;
+                if (job.crop_h > 0u) {
+                    packed = redspine_android_decode_image_region(
+                        img_bytes, img_len, scratch, (uint64_t)max_bytes, max_dim, job.crop_y, job.crop_h);
+                    if (packed == 0u && job.crop_y == 0u) {
+                        packed = redspine_android_decode_image(
+                            img_bytes, img_len, scratch, (uint64_t)max_bytes, max_dim);
+                    }
+                } else {
+                    packed = redspine_android_decode_image(
+                        img_bytes, img_len, scratch, (uint64_t)max_bytes, max_dim);
+                }
+                if (packed != 0u) {
+                    uint32_t w = (uint32_t)((packed >> 32u) & 0xFFFFFFFFu);
+                    uint32_t h = (uint32_t)(packed & 0xFFFFFFFFu);
+                    uint64_t need = (uint64_t)w * (uint64_t)h * 4u;
+                    if (w > 0u && h > 0u && need <= (uint64_t)max_bytes) {
+                        uint8_t *copy = (uint8_t *)malloc((size_t)need);
+                        if (copy != NULL) {
+                            memcpy(copy, scratch, (size_t)need);
+                            res->ok = 1u;
+                            res->w = w;
+                            res->h = h;
+                            res->rgba = copy;
+                            res->rgba_len = need;
+                        }
+                    }
+                }
+            }
+            if (http_res != NULL) redspine_android_https_free(http_res);
+        }
+        rp_imgq_job_clear(&job);
+
+        pthread_mutex_lock(&g_imgq_mu);
+        g_imgq_inflight = false;
+        g_imgq_inflight_gen = 0u;
+        g_imgq_inflight_slot = 0u;
+        g_imgq_inflight_key[0] = '\0';
+        if (res != NULL && res->gen == g_imgq_gen && g_imgq_ready_count < RP_IMGQ_CAP) {
+            size_t tail = (g_imgq_ready_head + g_imgq_ready_count) % RP_IMGQ_CAP;
+            g_imgq_ready[tail] = res;
+            g_imgq_ready_count++;
+            res = NULL;
+        }
+        pthread_mutex_unlock(&g_imgq_mu);
+        if (res != NULL) rp_imgq_res_free_internal(res);
+    }
+    return NULL;
+}
+
+static bool rp_imgq_ensure_started_locked(void) {
+    if (g_imgq_started) return true;
+    pthread_t th;
+    if (pthread_create(&th, NULL, rp_imgq_worker_main, NULL) != 0) {
+        return false;
+    }
+    (void)pthread_detach(th);
+    g_imgq_started = true;
+    return true;
+}
+
+uint64_t redspine_android_imgq_enqueue(
+    uint32_t slot,
+    const uint8_t *url_key, size_t url_key_len,
+    const uint8_t *full_url, size_t full_url_len,
+    const uint8_t *bearer, size_t bearer_len,
+    const uint8_t *ca_file, size_t ca_file_len,
+    uint32_t max_dim, uint32_t crop_y, uint32_t crop_h) {
+    if (slot == 0u || url_key == NULL || url_key_len == 0u || url_key_len >= RP_IMGQ_KEY_MAX ||
+        full_url == NULL || full_url_len == 0u) {
+        return 0u;
+    }
+    char key_buf[RP_IMGQ_KEY_MAX];
+    memcpy(key_buf, url_key, url_key_len);
+    key_buf[url_key_len] = '\0';
+
+    pthread_mutex_lock(&g_imgq_mu);
+    if (!rp_imgq_ensure_started_locked()) {
+        pthread_mutex_unlock(&g_imgq_mu);
+        return 0u;
+    }
+    if (g_imgq_inflight && g_imgq_inflight_gen == g_imgq_gen &&
+        g_imgq_inflight_slot == slot && strcmp(g_imgq_inflight_key, key_buf) == 0) {
+        pthread_mutex_unlock(&g_imgq_mu);
+        return 1u;
+    }
+    for (size_t i = 0u; i < g_imgq_ready_count; i++) {
+        RpImgResult *r = g_imgq_ready[(g_imgq_ready_head + i) % RP_IMGQ_CAP];
+        if (r != NULL && r->gen == g_imgq_gen && r->slot == slot && strcmp(r->key, key_buf) == 0) {
+            pthread_mutex_unlock(&g_imgq_mu);
+            return 1u;
+        }
+    }
+    for (size_t i = 0u; i < g_imgq_count; i++) {
+        RpImgJob *p = &g_imgq_pending[(g_imgq_head + i) % RP_IMGQ_CAP];
+        if (p->used && p->slot == slot) {
+            if (strcmp(p->key, key_buf) == 0) {
+                pthread_mutex_unlock(&g_imgq_mu);
+                return 1u;
+            }
+            /* Slot moved to a new URL: replace pending job in place. */
+            char *nu = rp_dup_bytes_cstr(full_url, full_url_len);
+            char *nb = rp_dup_bytes_cstr(bearer, bearer_len);
+            char *nc = rp_dup_bytes_cstr(ca_file, ca_file_len);
+            if (nu == NULL || nb == NULL || nc == NULL) {
+                free(nu); free(nb); free(nc);
+                pthread_mutex_unlock(&g_imgq_mu);
+                return 0u;
+            }
+            free(p->url); free(p->bearer); free(p->ca_file);
+            p->gen = g_imgq_gen;
+            snprintf(p->key, sizeof(p->key), "%s", key_buf);
+            p->url = nu;
+            p->bearer = nb;
+            p->ca_file = nc;
+            p->max_dim = max_dim;
+            p->crop_y = crop_y;
+            p->crop_h = crop_h;
+            pthread_cond_signal(&g_imgq_cv);
+            pthread_mutex_unlock(&g_imgq_mu);
+            return 1u;
+        }
+    }
+    if (g_imgq_count >= RP_IMGQ_CAP) {
+        pthread_mutex_unlock(&g_imgq_mu);
+        return 0u;
+    }
+    char *nu = rp_dup_bytes_cstr(full_url, full_url_len);
+    char *nb = rp_dup_bytes_cstr(bearer, bearer_len);
+    char *nc = rp_dup_bytes_cstr(ca_file, ca_file_len);
+    if (nu == NULL || nb == NULL || nc == NULL) {
+        free(nu); free(nb); free(nc);
+        pthread_mutex_unlock(&g_imgq_mu);
+        return 0u;
+    }
+    size_t tail = (g_imgq_head + g_imgq_count) % RP_IMGQ_CAP;
+    RpImgJob *j = &g_imgq_pending[tail];
+    j->used = true;
+    j->gen = g_imgq_gen;
+    j->slot = slot;
+    snprintf(j->key, sizeof(j->key), "%s", key_buf);
+    j->url = nu;
+    j->bearer = nb;
+    j->ca_file = nc;
+    j->max_dim = max_dim;
+    j->crop_y = crop_y;
+    j->crop_h = crop_h;
+    g_imgq_count++;
+    pthread_cond_signal(&g_imgq_cv);
+    pthread_mutex_unlock(&g_imgq_mu);
+    return 1u;
+}
+
+void *redspine_android_imgq_poll(void) {
+    pthread_mutex_lock(&g_imgq_mu);
+    RpImgResult *r = NULL;
+    while (g_imgq_ready_count > 0u) {
+        RpImgResult *cand = g_imgq_ready[g_imgq_ready_head];
+        g_imgq_ready[g_imgq_ready_head] = NULL;
+        g_imgq_ready_head = (g_imgq_ready_head + 1u) % RP_IMGQ_CAP;
+        g_imgq_ready_count--;
+        if (cand != NULL && cand->gen == g_imgq_gen) {
+            r = cand;
+            break;
+        }
+        rp_imgq_res_free_internal(cand);
+    }
+    pthread_mutex_unlock(&g_imgq_mu);
+    return r;
+}
+
+uint32_t redspine_android_imgq_res_slot(void *h) {
+    RpImgResult *r = (RpImgResult *)h;
+    return r != NULL ? r->slot : 0u;
+}
+
+uint64_t redspine_android_imgq_res_ok(void *h) {
+    RpImgResult *r = (RpImgResult *)h;
+    return r != NULL ? (uint64_t)r->ok : 0u;
+}
+
+uint32_t redspine_android_imgq_res_w(void *h) {
+    RpImgResult *r = (RpImgResult *)h;
+    return r != NULL ? r->w : 0u;
+}
+
+uint32_t redspine_android_imgq_res_h(void *h) {
+    RpImgResult *r = (RpImgResult *)h;
+    return r != NULL ? r->h : 0u;
+}
+
+uint64_t redspine_android_imgq_res_key(void *h, uint8_t *out, uint64_t out_cap) {
+    RpImgResult *r = (RpImgResult *)h;
+    if (r == NULL || out == NULL || out_cap == 0u) return 0u;
+    size_t n = strlen(r->key);
+    size_t copy = n < (size_t)out_cap ? n : (size_t)out_cap;
+    if (copy > 0u) memcpy(out, r->key, copy);
+    return (uint64_t)copy;
+}
+
+uint64_t redspine_android_imgq_res_rgba_len(void *h) {
+    RpImgResult *r = (RpImgResult *)h;
+    return r != NULL ? r->rgba_len : 0u;
+}
+
+uint64_t redspine_android_imgq_res_rgba_copy(void *h, uint8_t *out, uint64_t out_cap) {
+    RpImgResult *r = (RpImgResult *)h;
+    if (r == NULL || r->rgba == NULL || out == NULL || out_cap == 0u) return 0u;
+    uint64_t copy = r->rgba_len < out_cap ? r->rgba_len : out_cap;
+    memcpy(out, r->rgba, (size_t)copy);
+    return copy;
+}
+
+void redspine_android_imgq_res_free(void *h) {
+    rp_imgq_res_free_internal((RpImgResult *)h);
+}
+
+uint64_t redspine_android_imgq_busy(void) {
+    pthread_mutex_lock(&g_imgq_mu);
+    uint64_t n = (uint64_t)g_imgq_count + (uint64_t)g_imgq_ready_count + (g_imgq_inflight ? 1u : 0u);
+    pthread_mutex_unlock(&g_imgq_mu);
+    return n;
+}
+
+void redspine_android_imgq_clear(void) {
+    pthread_mutex_lock(&g_imgq_mu);
+    g_imgq_gen++;
+    for (size_t i = 0u; i < g_imgq_count; i++) {
+        size_t idx = (g_imgq_head + i) % RP_IMGQ_CAP;
+        rp_imgq_job_clear(&g_imgq_pending[idx]);
+    }
+    g_imgq_head = 0u;
+    g_imgq_count = 0u;
+    for (size_t i = 0u; i < g_imgq_ready_count; i++) {
+        size_t idx = (g_imgq_ready_head + i) % RP_IMGQ_CAP;
+        rp_imgq_res_free_internal(g_imgq_ready[idx]);
+        g_imgq_ready[idx] = NULL;
+    }
+    g_imgq_ready_head = 0u;
+    g_imgq_ready_count = 0u;
+    pthread_mutex_unlock(&g_imgq_mu);
+}
