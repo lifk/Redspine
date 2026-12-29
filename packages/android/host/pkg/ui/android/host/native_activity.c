@@ -1821,11 +1821,7 @@ static int blood_android_handle_motion(
                     host->fling_active = false;
                     host->dragging = false;
                     blood_android_reset_pointer(host);
-                    (void)blood_android_dispatch_pinned(
-                        host, BLOOD_ANDROID_EV_TICK, 0u,
-                        blood_android_fixed16_dp((float)host->width_px / scale),
-                        blood_android_fixed16_dp((float)host->height_px / scale),
-                        now_ns, NULL, 0, false);
+                    blood_android_post_frame(host);
                     return 1;
                 }
                 g_rp_last_tap_ns = now_ns;
@@ -1895,8 +1891,8 @@ static int blood_android_handle_motion(
                 float cx = (x0 + x1) * 0.5f;
                 if (g_rp_pinch_prev_dist > 8.0f && dist > 8.0f) {
                     g_rp_zoom_f *= (dist / g_rp_pinch_prev_dist);
-                    if (g_rp_zoom_f < 100.0f) g_rp_zoom_f = 100.0f;
-                    if (g_rp_zoom_f > 250.0f) g_rp_zoom_f = 250.0f;
+                    if (g_rp_zoom_f < 50.0f) g_rp_zoom_f = 50.0f;
+                    if (g_rp_zoom_f > 300.0f) g_rp_zoom_f = 300.0f;
                 }
                 if (g_rp_zoom_f > 105.0f) {
                     g_rp_pan_x_dp += (cx - g_rp_pinch_prev_cx);
@@ -1908,11 +1904,7 @@ static int blood_android_handle_motion(
                 g_rp_pinch_prev_dist = dist;
                 g_rp_pinch_prev_cx = cx;
                 redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp));
-                (void)blood_android_dispatch_pinned(
-                    host, BLOOD_ANDROID_EV_TICK, 0u,
-                    blood_android_fixed16_dp((float)host->width_px / scale),
-                    blood_android_fixed16_dp((float)host->height_px / scale),
-                    now_ns, NULL, 0, false);
+                blood_android_post_frame(host);
                 return 1;
             }
             if (g_rp_dtap_drag && count >= 1 && redspine_android_reader_fullscreen_is_active()) {
@@ -1922,9 +1914,9 @@ static int blood_android_handle_motion(
                 float dy = y_dp - g_rp_dtap_last_y;
                 g_rp_dtap_last_x = x_dp;
                 g_rp_dtap_last_y = y_dp;
-                g_rp_zoom_f += dy * 0.45f;
-                if (g_rp_zoom_f < 100.0f) g_rp_zoom_f = 100.0f;
-                if (g_rp_zoom_f > 250.0f) g_rp_zoom_f = 250.0f;
+                g_rp_zoom_f += dy * 1.2f;
+                if (g_rp_zoom_f < 50.0f) g_rp_zoom_f = 50.0f;
+                if (g_rp_zoom_f > 300.0f) g_rp_zoom_f = 300.0f;
                 if (g_rp_zoom_f > 105.0f) {
                     g_rp_pan_x_dp += dx;
                     if (g_rp_pan_x_dp < -1000.0f) g_rp_pan_x_dp = -1000.0f;
@@ -1933,11 +1925,7 @@ static int blood_android_handle_motion(
                     g_rp_pan_x_dp = 0.0f;
                 }
                 redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp));
-                (void)blood_android_dispatch_pinned(
-                    host, BLOOD_ANDROID_EV_TICK, 0u,
-                    blood_android_fixed16_dp((float)host->width_px / scale),
-                    blood_android_fixed16_dp((float)host->height_px / scale),
-                    now_ns, NULL, 0, false);
+                blood_android_post_frame(host);
                 return 1;
             }
             int32_t ptr_id = host->active_pointer_id;

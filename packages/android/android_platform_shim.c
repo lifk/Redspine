@@ -1754,8 +1754,8 @@ int redspine_android_reader_fullscreen_is_active(void) {
 }
 
 void redspine_android_reader_gesture_set(int zoom_pct, int pan_x_dp) {
-    if (zoom_pct < 100) zoom_pct = 100;
-    if (zoom_pct > 250) zoom_pct = 250;
+    if (zoom_pct < 50) zoom_pct = 50;
+    if (zoom_pct > 300) zoom_pct = 300;
     if (pan_x_dp < -1000) pan_x_dp = -1000;
     if (pan_x_dp > 1000) pan_x_dp = 1000;
     pthread_mutex_lock(&g_reader_gesture_mu);

@@ -7,7 +7,7 @@
 // The activity owns the pixels, not the swapchain. Only its event thread accesses
 // this table. Bound both the number of IDs and the packed copy per frame slot.
 #define ANDROID_IMAGE_SLOTS 1024u
-#define ANDROID_IMAGE_BYTES (16u * 1024u * 1024u)
+#define ANDROID_IMAGE_BYTES (160u * 1024u * 1024u)
 
 typedef struct AndroidImage {
     uint8_t *rgba;
