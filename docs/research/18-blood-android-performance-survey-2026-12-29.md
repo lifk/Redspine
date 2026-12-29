@@ -37,7 +37,7 @@ Survey of Blood-language Android projects, apps, libraries and frameworks, done 
 Adopted immediately from the survey and Mihon/AndroidX reference behavior:
 - native OverScroller spline fling matching Mihon/AOSP (including min/max fling velocity);
 - historical touch samples for velocity (Hyvel/official host practice);
-- priority-ranked image queue with out-of-window abort and current-page-first download;
+- priority-ranked image queue with out-of-window abort and current-page-first download, now prefetching 8 ahead / 4 behind with a matching 13-page render band;
 - direct `ui.WindowHost` external uploads/clears instead of per-image `Window.adopt`/`detach`;
 - paint-only `.Paint` frame scheduling for image-only texture updates (no full rebuild);
 - 1536 px reader page decode cap so 25 retained slots fit inside the 160 MiB host image budget;
