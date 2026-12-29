@@ -1951,7 +1951,7 @@ static void rp_strip_cache_put(const char *url, uint8_t *owned_data, size_t len)
     }
     free(g_strip_cache[victim].url);
     free(g_strip_cache[victim].data);
-    g_strip_cache[victim].url = strdup(url);
+    g_strip_cache[victim].url = rp_dup_bytes_cstr((const uint8_t *)url, strlen(url));
     if (g_strip_cache[victim].url == NULL) {
         free(owned_data);
         g_strip_cache[victim].data = NULL;
