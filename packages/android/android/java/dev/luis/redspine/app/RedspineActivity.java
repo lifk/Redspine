@@ -24,12 +24,14 @@ import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.graphics.Rect;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Looper;
 import android.os.Environment;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
@@ -40,10 +42,17 @@ import android.view.GestureDetector;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityManager;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
+import android.view.accessibility.AccessibilityNodeProvider;
 import android.widget.EditText;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -62,10 +71,15 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLConnection;
 import java.net.URLEncoder;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.HashMap;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.crypto.Cipher;
@@ -103,6 +117,18 @@ public class RedspineActivity extends NativeActivity {
     private volatile boolean rpSharePending = false;
     private final Object rpShareLock = new Object();
     private volatile boolean rpUnlocked = true;
+    private static final int RP_A11Y_ROLE_GROUP = 0, RP_A11Y_ROLE_GRID = 1, RP_A11Y_ROLE_SCROLL = 2,
+            RP_A11Y_ROLE_LIST = 3, RP_A11Y_ROLE_LIST_ITEM = 4, RP_A11Y_ROLE_HEADING = 5,
+            RP_A11Y_ROLE_LABEL = 6, RP_A11Y_ROLE_BUTTON = 7, RP_A11Y_ROLE_TEXT_FIELD = 8,
+            RP_A11Y_ROLE_SWITCH = 9, RP_A11Y_ROLE_DIALOG = 10, RP_A11Y_ROLE_EMBED = 11,
+            RP_A11Y_ROLE_RADIO = 12, RP_A11Y_ROLE_IMAGE = 13;
+    private static final int RP_A11Y_NODE_BYTES = 64;
+    private View rpA11yHost;
+    private final List<RpA11yNode> rpA11yNodes = new ArrayList<>();
+    private final HashMap<Long, Integer> rpA11yVirtualIds = new HashMap<>();
+    private final RpA11yNodeProvider rpA11yProvider = new RpA11yNodeProvider();
+    private int rpA11yFocusVirtual = View.NO_ID;
+    private int rpA11yHoverVirtual = View.NO_ID;
     private volatile long rpLastPauseMs = 0L;
     private AlertDialog rpLockDialog;
     private volatile boolean rpPickReady = false;
@@ -186,6 +212,326 @@ public class RedspineActivity extends NativeActivity {
             return false;
         }
     }
+
+    private static final class RpA11yNode {
+        long id;
+        int virtualId;
+        int role;
+        int flags;
+        final Rect bounds = new Rect();
+        String label = "";
+        String value = "";
+    }
+
+    private void rpInstallAccessibility() {
+        try {
+            View decor = getWindow().getDecorView();
+            if (decor == null) return;
+            rpA11yHost = decor;
+            decor.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+            disableRealChildAccessibility(decor);
+            decor.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+                @Override
+                public AccessibilityNodeProvider getAccessibilityNodeProvider(View host) {
+                    return rpA11yProvider;
+                }
+            });
+            decor.setFocusable(true);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void disableRealChildAccessibility(View view) {
+        try {
+            if (view == null) return;
+            if (view instanceof ViewGroup) {
+                ViewGroup vg = (ViewGroup) view;
+                for (int i = 0; i < vg.getChildCount(); i++) {
+                    View child = vg.getChildAt(i);
+                    child.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                    disableRealChildAccessibility(child);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void rpSendA11yEvent(int type, int virtualId, int contentChange) {
+        try {
+            View host = rpA11yHost;
+            if (host == null) return;
+            AccessibilityManager am = (AccessibilityManager) getSystemService(ACCESSIBILITY_SERVICE);
+            if (am == null || !am.isEnabled()) return;
+            AccessibilityEvent ev = AccessibilityEvent.obtain(type);
+            if (virtualId != View.NO_ID) ev.setSource(host, virtualId);
+            else ev.setSource(host);
+            ev.setPackageName(getPackageName());
+            if (contentChange != 0) {
+                try { ev.setContentChangeTypes(contentChange); } catch (Throwable ignored) {}
+            }
+            RpA11yNode node = rpA11yNode(virtualId);
+            if (node != null && node.label != null && !node.label.isEmpty()) ev.getText().add(node.label);
+            ViewParent parent = host.getParent();
+            if (parent != null) parent.requestSendAccessibilityEvent(host, ev);
+            else host.sendAccessibilityEvent(type);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private RpA11yNode rpA11yNode(int virtualId) {
+        for (RpA11yNode n : rpA11yNodes) if (n.virtualId == virtualId) return n;
+        return null;
+    }
+
+    /** Called from native_activity.c with packed [focus u64][count u32][textLen u32][A11yNode*count][text]. */
+    public void rpApplyA11yNodes(final byte[] raw) {
+        if (raw == null || raw.length < 16) return;
+        Runnable apply = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ByteBuffer b = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+                    long focusId = b.getLong(0);
+                    int count = b.getInt(8);
+                    if (count < 0 || count > 65536) return;
+                    int textAt = 16 + count * RP_A11Y_NODE_BYTES;
+                    if (textAt > raw.length) return;
+                    float density = getResources().getDisplayMetrics().density;
+                    if (!(density > 0f)) density = 1f;
+                    List<RpA11yNode> next = new ArrayList<>(count);
+                    for (int i = 0; i < count; i++) {
+                        int at = 16 + i * RP_A11Y_NODE_BYTES;
+                        RpA11yNode n = new RpA11yNode();
+                        n.id = b.getLong(at);
+                        Integer existing = rpA11yVirtualIds.get(n.id);
+                        if (existing == null) {
+                            existing = rpA11yVirtualIds.size() + 1;
+                            rpA11yVirtualIds.put(n.id, existing);
+                        }
+                        n.virtualId = existing;
+                        float x = b.getFloat(at + 16), y = b.getFloat(at + 20);
+                        float w = b.getFloat(at + 24), h = b.getFloat(at + 28);
+                        n.bounds.set(Math.round(x * density), Math.round(y * density),
+                                Math.round((x + w) * density), Math.round((y + h) * density));
+                        int labelAt = b.getInt(at + 32), labelLen = b.getInt(at + 36);
+                        int valueAt = b.getInt(at + 40), valueLen = b.getInt(at + 44);
+                        if (labelAt >= 0 && labelLen >= 0 && textAt + labelAt + labelLen <= raw.length) {
+                            n.label = new String(raw, textAt + labelAt, labelLen, StandardCharsets.UTF_8);
+                        }
+                        if (valueAt >= 0 && valueLen >= 0 && textAt + valueAt + valueLen <= raw.length) {
+                            n.value = new String(raw, textAt + valueAt, valueLen, StandardCharsets.UTF_8);
+                        }
+                        n.role = raw[at + 56] & 0xff;
+                        n.flags = raw[at + 57] & 0xff;
+                        next.add(n);
+                    }
+                    rpA11yNodes.clear();
+                    rpA11yNodes.addAll(next);
+                    if (focusId == 0L) {
+                        // Keep the previous accessibility focus virtual id if still present.
+                        if (rpA11yNode(rpA11yFocusVirtual) == null) rpA11yFocusVirtual = View.NO_ID;
+                    } else {
+                        Integer focusVirtual = rpA11yVirtualIds.get(focusId);
+                        if (focusVirtual != null) rpA11yFocusVirtual = focusVirtual;
+                    }
+                    if (rpA11yNode(rpA11yHoverVirtual) == null) rpA11yHoverVirtual = View.NO_ID;
+                    rpSendA11yEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, View.NO_ID,
+                            AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+                } catch (Throwable ignored) {
+                }
+            }
+        };
+        try {
+            if (Looper.myLooper() == Looper.getMainLooper()) apply.run();
+            else runOnUiThread(apply);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public void rpA11yAnnounceRaw(byte[] raw) {
+        if (raw == null || raw.length == 0) return;
+        try {
+            rpA11yAnnounce(new String(raw, StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public void rpA11yAnnounce(final String text) {
+        if (text == null || text.isEmpty()) return;
+        try {
+            Runnable r = new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        View host = rpA11yHost;
+                        if (host != null) host.announceForAccessibility(text);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            };
+            if (Looper.myLooper() == Looper.getMainLooper()) r.run();
+            else runOnUiThread(r);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String rpA11yClassName(int role) {
+        switch (role) {
+            case RP_A11Y_ROLE_GROUP: return "android.view.ViewGroup";
+            case RP_A11Y_ROLE_GRID: return "android.widget.GridView";
+            case RP_A11Y_ROLE_SCROLL: return "android.widget.ScrollView";
+            case RP_A11Y_ROLE_LIST: return "android.widget.ListView";
+            case RP_A11Y_ROLE_LIST_ITEM: return "android.widget.ListView";
+            case RP_A11Y_ROLE_HEADING: return "android.widget.TextView";
+            case RP_A11Y_ROLE_BUTTON: return "android.widget.Button";
+            case RP_A11Y_ROLE_TEXT_FIELD: return "android.widget.EditText";
+            case RP_A11Y_ROLE_SWITCH: return "android.widget.Switch";
+            case RP_A11Y_ROLE_DIALOG: return "android.app.Dialog";
+            case RP_A11Y_ROLE_RADIO: return "android.widget.RadioButton";
+            case RP_A11Y_ROLE_IMAGE: return "android.widget.ImageView";
+            default: return "android.widget.TextView";
+        }
+    }
+
+    private final class RpA11yNodeProvider extends AccessibilityNodeProvider {
+        @Override
+        public AccessibilityNodeInfo createAccessibilityNodeInfo(int virtualViewId) {
+            View host = rpA11yHost;
+            if (host == null) return null;
+            try {
+                if (virtualViewId == HOST_VIEW_ID) {
+                    AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain(host);
+                    host.onInitializeAccessibilityNodeInfo(info);
+                    info.setClassName("android.view.ViewGroup");
+                    info.setPackageName(getPackageName());
+                    info.setContentDescription("Redspine");
+                    info.setScrollable(true);
+                    int[] loc = new int[2];
+                    host.getLocationOnScreen(loc);
+                    Rect rootRect = new Rect(loc[0], loc[1], loc[0] + Math.max(host.getWidth(), 1), loc[1] + Math.max(host.getHeight(), 1));
+                    info.setBoundsInScreen(rootRect);
+                    for (RpA11yNode n : rpA11yNodes) info.addChild(host, n.virtualId);
+                    return info;
+                }
+                RpA11yNode n = rpA11yNode(virtualViewId);
+                if (n == null) return null;
+                AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain(host, virtualViewId);
+                info.setParent(host);
+                info.setPackageName(getPackageName());
+                if (n.role == RP_A11Y_ROLE_TEXT_FIELD && !n.value.isEmpty()) {
+                    info.setText(n.value);
+                    if (!n.label.isEmpty()) info.setHintText(n.label);
+                } else {
+                    info.setText(n.label);
+                    if (!n.value.isEmpty()) {
+                        if (Build.VERSION.SDK_INT >= 30) info.setStateDescription(n.value);
+                        else info.setText(n.label + ", " + n.value);
+                    }
+                }
+                info.setClassName(rpA11yClassName(n.role));
+                info.setHeading(n.role == RP_A11Y_ROLE_HEADING);
+                info.setCheckable(n.role == RP_A11Y_ROLE_SWITCH || n.role == RP_A11Y_ROLE_RADIO);
+                info.setChecked((n.flags & 1) != 0);
+                info.setSelected((n.flags & 4) != 0);
+                info.setEnabled((n.flags & 8) == 0);
+                info.setVisibleToUser(host.isShown());
+                info.setFocusable(true);
+                boolean clickable = n.role == RP_A11Y_ROLE_BUTTON || n.role == RP_A11Y_ROLE_SWITCH
+                        || n.role == RP_A11Y_ROLE_TEXT_FIELD || n.role == RP_A11Y_ROLE_RADIO;
+                if (clickable) {
+                    info.setClickable(true);
+                    if ((n.flags & 8) == 0) info.addAction(AccessibilityAction.ACTION_CLICK);
+                }
+                int[] loc = new int[2];
+                host.getLocationOnScreen(loc);
+                Rect r = new Rect(n.bounds);
+                r.offset(loc[0], loc[1]);
+                info.setBoundsInScreen(r);
+                info.setAccessibilityFocused(virtualViewId == rpA11yFocusVirtual);
+                info.addAction(virtualViewId == rpA11yFocusVirtual
+                        ? AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS
+                        : AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS);
+                return info;
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+
+        @Override
+        public boolean performAction(int virtualViewId, int action, Bundle arguments) {
+            View host = rpA11yHost;
+            if (host == null) return false;
+            try {
+                if (virtualViewId == HOST_VIEW_ID) {
+                    return host.performAccessibilityAction(action, arguments);
+                }
+                RpA11yNode n = rpA11yNode(virtualViewId);
+                if (n == null) return false;
+                if (action == AccessibilityNodeInfo.ACTION_CLICK) {
+                    if ((n.flags & 8) != 0) return false;
+                    rpNativeA11yAction(n.id, 1);
+                    rpSendA11yEvent(AccessibilityEvent.TYPE_VIEW_CLICKED, virtualViewId, 0);
+                    return true;
+                }
+                if (action == AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS) {
+                    if (rpA11yFocusVirtual == virtualViewId) return false;
+                    rpA11yFocusVirtual = virtualViewId;
+                    rpNativeA11yAction(n.id, 2);
+                    rpSendA11yEvent(AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED, virtualViewId, 0);
+                    return true;
+                }
+                if (action == AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS) {
+                    if (rpA11yFocusVirtual != virtualViewId) return false;
+                    rpA11yFocusVirtual = View.NO_ID;
+                    rpSendA11yEvent(AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED, virtualViewId, 0);
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+            return false;
+        }
+    }
+
+    private int rpA11yNodeAt(float screenX, float screenY) {
+        View host = rpA11yHost;
+        if (host == null) return View.NO_ID;
+        int[] loc = new int[2];
+        host.getLocationOnScreen(loc);
+        for (int i = rpA11yNodes.size() - 1; i >= 0; i--) {
+            RpA11yNode n = rpA11yNodes.get(i);
+            Rect r = new Rect(n.bounds);
+            r.offset(loc[0], loc[1]);
+            if (r.contains(Math.round(screenX), Math.round(screenY))) return n.virtualId;
+        }
+        return View.NO_ID;
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent ev) {
+        try {
+            if (ev != null && rpA11yHost != null) {
+                AccessibilityManager am = (AccessibilityManager) getSystemService(ACCESSIBILITY_SERVICE);
+                int action = ev.getActionMasked();
+                if (am != null && am.isTouchExplorationEnabled()
+                        && (action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE
+                        || action == MotionEvent.ACTION_HOVER_EXIT)) {
+                    int hit = View.NO_ID;
+                    if (action != MotionEvent.ACTION_HOVER_EXIT) hit = rpA11yNodeAt(ev.getX(), ev.getY());
+                    if (hit != rpA11yHoverVirtual) {
+                        int old = rpA11yHoverVirtual;
+                        rpA11yHoverVirtual = hit;
+                        if (old != View.NO_ID) rpSendA11yEvent(AccessibilityEvent.TYPE_VIEW_HOVER_EXIT, old, 0);
+                        if (hit != View.NO_ID) rpSendA11yEvent(AccessibilityEvent.TYPE_VIEW_HOVER_ENTER, hit, 0);
+                    }
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return super.dispatchGenericMotionEvent(ev);
+    }
+
+    private native boolean rpNativeA11yAction(long nodeId, int action);
 
     private void rpCaptureNotificationIntent(Intent intent) {
         if (intent == null) return;
@@ -657,6 +1003,7 @@ public class RedspineActivity extends NativeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         rpInstallPredictiveBack();
+        rpInstallAccessibility();
         rpCaptureNotificationIntent(getIntent());
         rpScheduleBackgroundRefresh();
         if (rpAppLockEnabled()) { rpUnlocked = false; rpLastPauseMs = 0L; }

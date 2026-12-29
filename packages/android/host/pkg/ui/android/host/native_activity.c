@@ -171,6 +171,8 @@ typedef struct BloodAndroidHost {
     BloodAndroidRetiredNode    *retired_tail;
     uint8_t                    *saved_state;
     size_t                      saved_state_len;
+    uint8_t                    *a11y_payload;
+    size_t                      a11y_payload_len;
     uint32_t                    width_px;
     uint32_t                    height_px;
     float                       scale;
@@ -595,6 +597,9 @@ static bool blood_android_unpin(BloodAndroidHost *host) {
             free(host->saved_state);
             host->saved_state = NULL;
             host->saved_state_len = 0;
+            free(host->a11y_payload);
+            host->a11y_payload = NULL;
+            host->a11y_payload_len = 0;
             for (uint32_t id = 1; id <= ANDROID_IMAGE_SLOTS; id++) android_image_release(&host->images, id);
             free(host);
             return false;
@@ -946,6 +951,93 @@ static JNIEnv *blood_android_jni_env(ANativeActivity *activity, bool *attached) 
     }
     *attached = true;
     return env;
+}
+
+static BloodAndroidHost *blood_android_host_for_handle(uint64_t handle) {
+    if (handle == 0uLL) return NULL;
+    BloodAndroidHost *found = NULL;
+    pthread_mutex_lock(&g_slot_mu);
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        BloodAndroidHost *host = g_host_slots[i].host;
+        if (host != NULL && g_host_slots[i].gen != 0u && host->handle == handle) {
+            found = host;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_slot_mu);
+    return found;
+}
+
+static bool blood_android_jni_a11y_apply(ANativeActivity *activity, const uint8_t *payload, size_t len) {
+    if (activity == NULL || activity->clazz == NULL || payload == NULL || len > (16u << 20)) return false;
+    bool attached = false;
+    JNIEnv *env = blood_android_jni_env(activity, &attached);
+    if (env == NULL) return false;
+    bool ok = false;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+    if (arr != NULL) {
+        (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)payload);
+        if (!blood_android_jni_clear_exception(env)) {
+            jmethodID mid = blood_android_jni_method(env, activity->clazz, "rpApplyA11yNodes", "([B)V");
+            if (mid != NULL) {
+                (*env)->CallVoidMethod(env, activity->clazz, mid, arr);
+                ok = !blood_android_jni_clear_exception(env);
+            }
+        }
+        (*env)->DeleteLocalRef(env, arr);
+    }
+    if (attached && activity->vm != NULL) (*activity->vm)->DetachCurrentThread(activity->vm);
+    return ok;
+}
+
+static bool blood_android_jni_a11y_announce(ANativeActivity *activity, const uint8_t *text, size_t len) {
+    if (activity == NULL || activity->clazz == NULL || text == NULL || len == 0u || len > 65536u) return false;
+    bool attached = false;
+    JNIEnv *env = blood_android_jni_env(activity, &attached);
+    if (env == NULL) return false;
+    bool ok = false;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+    if (arr != NULL) {
+        (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)text);
+        if (!blood_android_jni_clear_exception(env)) {
+            jmethodID mid = blood_android_jni_method(env, activity->clazz, "rpA11yAnnounceRaw", "([B)V");
+            if (mid != NULL) {
+                (*env)->CallVoidMethod(env, activity->clazz, mid, arr);
+                ok = !blood_android_jni_clear_exception(env);
+            }
+        }
+        (*env)->DeleteLocalRef(env, arr);
+    }
+    if (attached && activity->vm != NULL) (*activity->vm)->DetachCurrentThread(activity->vm);
+    return ok;
+}
+
+static jboolean blood_android_jni_a11y_action(JNIEnv *env, jobject thiz, jlong node_id, jint action) {
+    BloodAndroidHost *host = NULL;
+    pthread_mutex_lock(&g_slot_mu);
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        BloodAndroidHost *h = g_host_slots[i].host;
+        if (h != NULL && g_host_slots[i].gen != 0u && h->activity != NULL && h->activity->clazz != NULL &&
+            (*env)->IsSameObject(env, h->activity->clazz, thiz)) {
+            host = h;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_slot_mu);
+    if (host == NULL) return JNI_FALSE;
+    blood_android_pin(host);
+    bool dispatched = false;
+    if (!host->destroyed && !host->stopped && !host->trapped && host->configured && host->window != NULL &&
+        host->handle != 0uLL && !host->event_in_flight && !host->configure_in_flight && !host->draining_retired) {
+        uint64_t id = (uint64_t)node_id;
+        int32_t lo = (int32_t)(uint32_t)(id & 0xffffffffu);
+        int32_t hi = (int32_t)(uint32_t)(id >> 32);
+        dispatched = blood_android_dispatch_pinned(
+            host, BLOOD_ANDROID_EV_A11Y_ACTION, (uint32_t)action, lo, hi,
+            blood_android_mono_ns(), NULL, 0, false);
+    }
+    (void)blood_android_unpin(host);
+    return dispatched ? JNI_TRUE : JNI_FALSE;
 }
 
 static bool blood_android_read_reduce_motion(BloodAndroidHost *host) {
@@ -1923,16 +2015,56 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_a11y_update(
     uint64_t text_bytes_len,
     uint64_t focus_id,
     uint64_t focus_changed) {
-    (void)host;
-    (void)nodes_ptr;
-    (void)nodes_len;
     (void)removed_ptr;
     (void)removed_len;
-    (void)text_bytes_ptr;
-    (void)text_bytes_len;
-    (void)focus_id;
     (void)focus_changed;
-    return 0uLL;
+    if (nodes_len > 65536u || text_bytes_len > (16u << 20) ||
+        (nodes_len > 0u && nodes_ptr == NULL) || (text_bytes_len > 0u && text_bytes_ptr == NULL)) {
+        return 0uLL;
+    }
+    BloodAndroidHost *h = blood_android_host_for_handle(host);
+    if (h == NULL || h->destroyed || h->activity == NULL) return 0uLL;
+    uint64_t payload_len = 16u + nodes_len * sizeof(A11yNode) + text_bytes_len;
+    if (payload_len > (size_t)(16u << 20)) return 0uLL;
+    if (h->a11y_payload_len != (size_t)payload_len) {
+        uint8_t *grown = (uint8_t *)realloc(h->a11y_payload, (size_t)payload_len);
+        if (grown == NULL) return 0uLL;
+        h->a11y_payload = grown;
+        h->a11y_payload_len = (size_t)payload_len;
+    } else if (h->a11y_payload != NULL) {
+        uint8_t *old = h->a11y_payload;
+        uint64_t old_focus = 0u;
+        uint32_t old_count = 0u, old_text = 0u;
+        memcpy(&old_focus, old, 8u);
+        memcpy(&old_count, old + 8u, 4u);
+        memcpy(&old_text, old + 12u, 4u);
+        if (old_focus == focus_id && (uint64_t)old_count == nodes_len && (uint64_t)old_text == text_bytes_len &&
+            (nodes_len == 0u || memcmp(old + 16u, nodes_ptr, (size_t)nodes_len * sizeof(A11yNode)) == 0) &&
+            (text_bytes_len == 0u || memcmp(old + 16u + (size_t)nodes_len * sizeof(A11yNode), text_bytes_ptr, (size_t)text_bytes_len) == 0)) {
+            return 1uLL;
+        }
+    }
+    memcpy(h->a11y_payload, &focus_id, 8u);
+    uint32_t count32 = (uint32_t)nodes_len;
+    uint32_t text32 = (uint32_t)text_bytes_len;
+    memcpy(h->a11y_payload + 8u, &count32, 4u);
+    memcpy(h->a11y_payload + 12u, &text32, 4u);
+    if (nodes_len > 0u) memcpy(h->a11y_payload + 16u, nodes_ptr, (size_t)nodes_len * sizeof(A11yNode));
+    if (text_bytes_len > 0u) memcpy(h->a11y_payload + 16u + (size_t)nodes_len * sizeof(A11yNode), text_bytes_ptr, (size_t)text_bytes_len);
+    if (!blood_android_jni_a11y_apply(h->activity, h->a11y_payload, (size_t)payload_len)) return 0uLL;
+    return 1uLL;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_a11y_announce(
+    uint64_t host,
+    const uint8_t *text_ptr,
+    uint64_t text_len,
+    uint64_t polite) {
+    (void)polite;
+    if (text_ptr == NULL || text_len == 0u || text_len > 65536u) return 0uLL;
+    BloodAndroidHost *h = blood_android_host_for_handle(host);
+    if (h == NULL || h->destroyed || h->activity == NULL) return 0uLL;
+    return blood_android_jni_a11y_announce(h->activity, text_ptr, (size_t)text_len) ? 1uLL : 0uLL;
 }
 
 // --- Input translation ---
@@ -3296,11 +3428,12 @@ BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
         // register the inset-listener callback explicitly against this Activity class.
         jclass activity_cls = (*activity->env)->GetObjectClass(activity->env, activity->clazz);
         if (activity_cls != NULL) {
-            JNINativeMethod inset_methods[2] = {
+            JNINativeMethod inset_methods[3] = {
                 { (char *)"rpNativeInsetsChanged", (char *)"()V", (void *)blood_android_jni_insets_changed },
-                { (char *)"rpNativeBackPressed", (char *)"()Z", (void *)blood_android_jni_back_pressed }
+                { (char *)"rpNativeBackPressed", (char *)"()Z", (void *)blood_android_jni_back_pressed },
+                { (char *)"rpNativeA11yAction", (char *)"(JI)Z", (void *)blood_android_jni_a11y_action }
             };
-            if ((*activity->env)->RegisterNatives(activity->env, activity_cls, inset_methods, 2) != JNI_OK) {
+            if ((*activity->env)->RegisterNatives(activity->env, activity_cls, inset_methods, 3) != JNI_OK) {
                 __android_log_print(ANDROID_LOG_ERROR, BLOOD_ANDROID_LOG_TAG,
                     "RegisterNatives failed for RedspineActivity callbacks");
                 (*activity->env)->ExceptionClear(activity->env);

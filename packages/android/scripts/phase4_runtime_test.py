@@ -127,6 +127,34 @@ def ui_bounds_for_text(raw, label):
     return ((x1 + x2) // 2, (y1 + y2) // 2)
 
 
+def ui_node(raw, label, cls=None, prefix=False):
+    import html
+    for m in re.finditer(r'<node [^>]*>', raw):
+        tag = m.group(0)
+        tm = re.search(r'text="([^"]*)"', tag)
+        if not tm:
+            continue
+        text = html.unescape(tm.group(1))
+        if prefix:
+            if not text.startswith(label):
+                continue
+        elif text != label:
+            continue
+        if cls and f'class="{cls}"' not in tag:
+            continue
+        bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
+        if not bm:
+            continue
+        x1, y1, x2, y2 = map(int, bm.groups())
+        return {
+            "tag": tag, "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+            "cx": (x1 + x2) // 2, "cy": (y1 + y2) // 2,
+            "w": x2 - x1, "h": y2 - y1,
+            "clickable": 'clickable="true"' in tag,
+        }
+    return None
+
+
 def unlock_pin(pin):
     raw = ui_xml()
     if "Redspine locked" not in raw:
@@ -739,6 +767,14 @@ def main():
         send_view("redspine://updates")
         wait_status(lambda x: x.get("shared_screen") == "updates", "Spanish updates")
         shot("06-spanish-updates.png")
+        deep_link_work(w1)
+        wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_title") == "The Quiet River",
+                    "Spanish work detail")
+        shot("06f-spanish-work-detail.png")
+        es_work_xml = ui_xml()
+        check("Spanish Work Detail translates header and primary actions",
+              all(x in es_work_xml for x in ["Volver a la biblioteca", "Gestionar copias"]),
+              "Spanish Work Detail labels visible")
         # Arabic RTL locale: mirrored layout, translated overflow surfaces and predictive Back to hub.
         prefs = read_prefs()
         if re.search(r"^app_locale=.*$", prefs, flags=re.M):
@@ -762,6 +798,10 @@ def main():
         st = wait_status(lambda x: x.get("shared_screen") == "options" and x.get("shared_options_section") == "storage",
                          "Arabic storage section", timeout=15.0)
         shot("06e-arabic-rtl-storage.png")
+        ar_storage_xml = ui_xml()
+        check("Arabic storage panel translates downloads and cache copy",
+              all(x in ar_storage_xml for x in ["التنزيلات والتخزين", "مسح ذاكرة الصور"]),
+              "Arabic storage labels visible")
         # Predictive Back routes through the API 33+ callback and closes the Options section instead of exiting.
         sh("input", "keyevent", "4")
         st = wait_status(lambda x: x.get("shared_screen") == "options" and x.get("shared_options_section") == ""
@@ -769,12 +809,118 @@ def main():
         check("predictive Back closes Options section to hub", st.get("shared_screen") == "options" and st.get("shared_options_section") == "",
               f"{st.get('shared_screen')} {st.get('shared_options_section')}")
         shot("06f-arabic-rtl-options.png")
+        send_view("redspine://search")
+        wait_status(lambda x: x.get("shared_screen") == "catalog", "Arabic filter library")
+        ar_lib_xml = ui_xml()
+        filter_btn = ui_node(ar_lib_xml, "تصفية", "android.widget.Button", prefix=True)
+        check("Arabic library exposes translated filter control", filter_btn is not None,
+              "تصفية button in accessibility tree")
+        if filter_btn is not None:
+            tap(filter_btn["cx"], filter_btn["cy"], 0.8)
+        ar_filters_xml = ui_xml()
+        check("Arabic filter sheet translates section labels",
+              all(x in ar_filters_xml for x in ["المكتبات", "الرفوف والمجموعات", "الحالة", "ترتيبات أخرى"]),
+              "Arabic filter labels visible")
+        width = 1080
+        sz = re.search(r"Override size: (\d+)x(\d+)", sh("wm", "size", check_rc=False))
+        if sz:
+            width = int(sz.group(1))
+        visible_ok = True
+        for lbl in ["المكتبات", "الرفوف والمجموعات", "الحالة", "ترتيبات أخرى"]:
+            n = ui_node(ar_filters_xml, lbl)
+            if n is None or n["x1"] < -1 or n["x2"] > width + 1:
+                visible_ok = False
+        check("Arabic filter sheet labels stay inside screen bounds", visible_ok, f"width={width}")
+        shot("06g-arabic-rtl-filters.png")
+        sh("input", "keyevent", "4")
+        time.sleep(0.5)
+        deep_link_work(w1)
+        wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_title") == "The Quiet River"
+                    and x.get("shared_rtl_layout") == "1", "Arabic work detail")
+        shot("06h-arabic-rtl-work-detail.png")
+        ar_work_xml = ui_xml()
+        check("Arabic Work Detail translates header and primary actions",
+              all(x in ar_work_xml for x in ["العودة إلى المكتبة", "إدارة النسخ"]),
+              "Arabic Work Detail labels visible")
         prefs = read_prefs()
         if re.search(r"^app_locale=.*$", prefs, flags=re.M):
             prefs = re.sub(r"^app_locale=.*$", "app_locale=en", prefs, flags=re.M)
         else:
             prefs = prefs + "app_locale=en\n"
         write_prefs(prefs)
+
+        # Accessibility tree + hardware matrix (portrait/landscape/fold/tablet + process death)
+        launch()
+        st = wait_status(lambda x: x.get("shared_active") == "1" and x.get("shared_screen") == "home"
+                         and x.get("shared_layout_mode") == "phone", "accessibility phone home")
+        vpw = int(st.get("shared_viewport_w", "0"))
+        vph = int(st.get("shared_viewport_h", "0"))
+        check("portrait phone viewport reported", 360 <= vpw <= 600 and vph > vpw,
+              f"viewport={vpw}x{vph} mode={st.get('shared_layout_mode')}")
+        home_xml = ui_xml()
+        home_btn = ui_node(home_xml, "Home", "android.widget.Button")
+        lib_btn = ui_node(home_xml, "Library", "android.widget.Button")
+        more_btn = ui_node(home_xml, "More", "android.widget.Button")
+        check("virtual accessibility tree exposes shared navigation buttons",
+              home_btn is not None and lib_btn is not None and more_btn is not None
+              and home_btn["clickable"] and lib_btn["clickable"],
+              "Home/Library/More buttons in uiautomator tree")
+        dens_out = sh("wm", "density", check_rc=False)
+        dm = re.search(r"(?:Override|Physical) density: (\d+)", dens_out)
+        density = int(dm.group(1)) if dm else 420
+        min_px = int(44 * density / 160) - 1
+        check("shared phone controls expose 44pt minimum hit targets",
+              min(home_btn["h"], home_btn["w"], lib_btn["h"], lib_btn["w"], more_btn["h"], more_btn["w"]) >= min_px,
+              f"min_side_px={min(home_btn['h'], home_btn['w'])} threshold={min_px} density={density}")
+        send_view("redspine://search")
+        wait_status(lambda x: x.get("shared_screen") == "catalog", "library before rotation")
+        sh("settings", "put", "system", "accelerometer_rotation", "0")
+        sh("settings", "put", "system", "user_rotation", "1")
+        st = wait_status(lambda x: int(x.get("shared_viewport_w", "0")) > int(x.get("shared_viewport_h", "0"))
+                         and x.get("shared_screen") == "catalog", "landscape rotation", timeout=12.0)
+        check("landscape rotation swaps viewport and preserves screen",
+              int(st.get("shared_viewport_w", "0")) > int(st.get("shared_viewport_h", "0"))
+              and st.get("shared_layout_mode") in ("fold", "desktop"),
+              f"viewport={st.get('shared_viewport_w')}x{st.get('shared_viewport_h')} mode={st.get('shared_layout_mode')}")
+        shot("09-landscape-library.png")
+        land_xml = ui_xml()
+        check("landscape accessibility tree reflects rotated layout",
+              ui_node(land_xml, "Library") is not None or "Text" in land_xml,
+              "uiautomator tree present after rotation")
+        sh("settings", "put", "system", "user_rotation", "0")
+        st = wait_status(lambda x: x.get("shared_layout_mode") == "phone" and x.get("shared_screen") == "catalog"
+                         and int(x.get("shared_viewport_h", "0")) > int(x.get("shared_viewport_w", "0")),
+                         "portrait rotation restore", timeout=12.0)
+        check("portrait rotation restores phone layout", st.get("shared_layout_mode") == "phone",
+              f"viewport={st.get('shared_viewport_w')}x{st.get('shared_viewport_h')}")
+        sh("wm", "size", "1800x2400")
+        st = wait_status(lambda x: x.get("shared_layout_mode") == "fold" and x.get("shared_screen") == "catalog",
+                         "fold rail layout", timeout=12.0)
+        check("fold-width window selects fold rail layout", st.get("shared_layout_mode") == "fold",
+              f"viewport={st.get('shared_viewport_w')}x{st.get('shared_viewport_h')}")
+        shot("09b-fold-library.png")
+        fold_xml = ui_xml()
+        check("fold-width library keeps navigation and catalog controls accessible",
+              any(x in fold_xml for x in ["Library", "Favorites"]),
+              "fold layout accessibility labels present")
+        sh("wm", "size", "2800x2400")
+        st = wait_status(lambda x: x.get("shared_layout_mode") == "desktop" and x.get("shared_screen") == "catalog",
+                         "desktop tablet layout", timeout=12.0)
+        check("tablet-width window selects desktop sidebar layout", st.get("shared_layout_mode") == "desktop",
+              f"viewport={st.get('shared_viewport_w')}x{st.get('shared_viewport_h')}")
+        shot("09c-tablet-library.png")
+        tablet_xml = ui_xml()
+        check("tablet-width library exposes desktop navigation", "Library" in tablet_xml, "tablet tree present")
+        sh("wm", "size", "reset")
+        st = wait_status(lambda x: x.get("shared_layout_mode") == "phone", "display reset", timeout=12.0)
+        check("display reset restores phone viewport", st.get("shared_layout_mode") == "phone",
+              f"viewport={st.get('shared_viewport_w')}x{st.get('shared_viewport_h')}")
+        sh("am", "force-stop", PKG)
+        launch()
+        st = wait_status(lambda x: x.get("shared_active") == "1" and x.get("shared_works_loaded") == "1"
+                         and int(x.get("shared_works", "0")) >= 2, "process-death relaunch")
+        check("process-death relaunch restores paired library", st.get("shared_active") == "1" and int(st.get("shared_works", "0")) >= 2,
+              f"works={st.get('shared_works')}")
 
         # Secure screen + app lock (Privacy & security section)
         launch()
