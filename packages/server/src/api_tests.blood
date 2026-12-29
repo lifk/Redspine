@@ -2243,3 +2243,69 @@ test "work create attaches to owned library and ignores unknown library ids" {
         }
     }
 }
+
+test "per-work and per-library refresh overrides validate persist and resolve" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 22u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            assert login.status == 200u16
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+            let default_lib_id: str = srv.call(http.TestReq.get("/api/v1/libraries").header("Cookie", cookie.clone())).json<CollectionList>()?.items[0u64].id.clone()
+            let work_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Override Book".clone(),
+                authors: ["Author".clone()],
+                library_id: Option.Some(default_lib_id.clone()),
+            }))
+            assert work_res.status == 201u16
+            let work_id: str = work_res.json<WorkView>()?.id.clone()
+
+            let work_path = "/api/v1/works/${work_id}/refresh-override"
+            let lib_path = "/api/v1/libraries/${default_lib_id}/refresh-override"
+            assert srv.call(http.TestReq.put(work_path.clone()).header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":1800}")).status == 200u16
+            let no_csrf: http.TestRes = srv.call(http.TestReq.put(work_path.clone()).header("Cookie", cookie.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":1800}"))
+            assert no_csrf.status == 403u16
+            let bad_body: http.TestRes = srv.call(http.TestReq.put(work_path.clone()).header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":10}"))
+            assert bad_body.status == 422u16
+            let unknown_field: http.TestRes = srv.call(http.TestReq.put(work_path.clone()).header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":1800,\"extra\":true}"))
+            assert unknown_field.status == 422u16
+            let missing_work: http.TestRes = srv.call(http.TestReq.put("/api/v1/works/019b0000-0000-7000-8000-000000000000/refresh-override").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":1800}"))
+            assert missing_work.status == 404u16
+
+            let set_work: http.TestRes = srv.call(http.TestReq.put(work_path.clone()).header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":3600}"))
+            assert set_work.status == 200u16
+            let set_work_body: RefreshOverrideResponse = set_work.json<RefreshOverrideResponse>()?
+            assert set_work_body.target_id == work_id && set_work_body.interval_s == 3600u64
+            let work_after: WorkDetail = srv.call(http.TestReq.get("/api/v1/works/${work_id}").header("Cookie", cookie.clone())).json<WorkDetail>()?
+            assert work_after.refresh_interval_s == 3600u64
+            assert refresh_effective_work_interval(work_id.clone(), 1800u64) == 3600u64
+            assert refresh_overrides_min_interval(1800u64) == 1800u64
+
+            let set_lib: http.TestRes = srv.call(http.TestReq.put(lib_path.clone()).header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":900}"))
+            assert set_lib.status == 200u16
+            let set_lib_body: RefreshOverrideResponse = set_lib.json<RefreshOverrideResponse>()?
+            assert set_lib_body.target_id == default_lib_id && set_lib_body.interval_s == 900u64
+            let libs: CollectionList = srv.call(http.TestReq.get("/api/v1/libraries").header("Cookie", cookie.clone())).json<CollectionList>()?
+            assert libs.items[0u64].refresh_interval_s == 900u64
+            assert refresh_effective_work_interval(work_id.clone(), 1800u64) == 3600u64
+            assert refresh_overrides_min_interval(1800u64) == 900u64
+
+            let clear_work: http.TestRes = srv.call(http.TestReq.put(work_path.clone()).header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":0}"))
+            assert clear_work.status == 200u16
+            let work_cleared: WorkDetail = srv.call(http.TestReq.get("/api/v1/works/${work_id}").header("Cookie", cookie.clone())).json<WorkDetail>()?
+            assert work_cleared.refresh_interval_s == 0u64
+            assert refresh_effective_work_interval(work_id.clone(), 1800u64) == 900u64
+            let clear_lib: http.TestRes = srv.call(http.TestReq.put(lib_path.clone()).header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":0}"))
+            assert clear_lib.status == 200u16
+            let libs_cleared: CollectionList = srv.call(http.TestReq.get("/api/v1/libraries").header("Cookie", cookie.clone())).json<CollectionList>()?
+            assert libs_cleared.items[0u64].refresh_interval_s == 0u64
+            assert refresh_effective_work_interval(work_id, 1800u64) == 1800u64
+            assert refresh_overrides_min_interval(1800u64) == 1800u64
+        }
+    }
+}

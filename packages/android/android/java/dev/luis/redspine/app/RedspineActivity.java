@@ -599,10 +599,11 @@ public class RedspineActivity extends NativeActivity {
             }
             Intent open = new Intent(this, RedspineActivity.class);
             open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            open.putExtra("redspine_notify_target", tag == null || tag.isEmpty() ? "updates" : tag);
+            String notifyTarget = tag == null || tag.isEmpty() ? "updates" : tag;
+            open.putExtra("redspine_notify_target", notifyTarget);
             int flags = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
-            PendingIntent pending = PendingIntent.getActivity(this, 1, open, flags);
+            PendingIntent pending = PendingIntent.getActivity(this, notifyTarget.hashCode() & 0x3fffffff, open, flags);
             Notification.Builder builder = Build.VERSION.SDK_INT >= 26
                     ? new Notification.Builder(this, RP_NOTIFY_CHANNEL)
                     : new Notification.Builder(this);
@@ -1779,10 +1780,11 @@ public class RedspineActivity extends NativeActivity {
                 }
                 Intent open = new Intent(ctx, RedspineActivity.class);
                 open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-                open.putExtra("redspine_notify_target", tag == null || tag.isEmpty() ? "updates" : tag);
+                String notifyTarget = tag == null || tag.isEmpty() ? "updates" : tag;
+                open.putExtra("redspine_notify_target", notifyTarget);
                 int flags = PendingIntent.FLAG_UPDATE_CURRENT;
                 if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
-                PendingIntent pending = PendingIntent.getActivity(ctx, 2, open, flags);
+                PendingIntent pending = PendingIntent.getActivity(ctx, notifyTarget.hashCode() & 0x3fffffff, open, flags);
                 Notification.Builder builder = Build.VERSION.SDK_INT >= 26
                         ? new Notification.Builder(ctx, "redspine_updates")
                         : new Notification.Builder(ctx);
@@ -1814,6 +1816,8 @@ public class RedspineActivity extends NativeActivity {
             String opts = rpHttpJson(server + "api/v1/options", "GET", token, null, 15000);
             if (!rpJsonBool(opts, "refresh_enabled", true)) return;
             long interval = rpJsonLong(opts, "refresh_interval_s", 1800L);
+            long overrideInterval = rpJsonLong(opts, "refresh_override_min_interval_s", 0L);
+            if (overrideInterval >= 900L && overrideInterval < interval) interval = overrideInterval;
             if (interval < 900L) interval = 900L;
             if (interval > 604800L) interval = 604800L;
             if (rpJsonBool(opts, "refresh_wifi_only", false) && rpMetered(ctx)) return;
@@ -1830,7 +1834,9 @@ public class RedspineActivity extends NativeActivity {
                 int lastUnread = sp.getInt("last_unread", 0);
                 if (rpJsonBool(opts, "notify_new_chapters", true) && unread > lastUnread && !quiet) {
                     String body = unread == 1L ? "1 new chapter is available" : (unread + " new chapters are available");
-                    if (rpNotify(ctx, "New chapters", body, "updates")) {
+                    String firstWork = rpJsonString(upd, "work_id");
+                    String target = firstWork.isEmpty() ? "updates" : ("work/" + firstWork);
+                    if (rpNotify(ctx, "New chapters", body, target)) {
                         sp.edit().putInt("last_unread", (int) unread).apply();
                     }
                 } else if (unread < lastUnread) {

@@ -4981,3 +4981,60 @@ test "storage server status, delete range and bulk delete confirmation" {
     m.confirm_storage_delete()
     assert m.offline_downloads.len() == 0u64 && m.offline_notice == "Downloads cleared" && m.storage_delete_confirm == ""
 }
+
+test "refresh override parsing paths validation and response handlers" {
+    assert redspine_client.model.refresh_override_work_path("w 1") == "/api/v1/works/w%201/refresh-override"
+    assert redspine_client.model.refresh_override_library_path("l/2") == "/api/v1/libraries/l%2F2/refresh-override"
+    let bv = parse_val(redspine_client.model.refresh_override_body(3600u64))
+    assert redspine_client.model.field_u64(bv, "interval_s") == 3600u64
+    assert redspine_client.model.parse_refresh_override_input("0") is .Some(v) && v == 0u64
+    assert redspine_client.model.parse_refresh_override_input(" 900 ") is .Some(v) && v == 900u64
+    assert redspine_client.model.parse_refresh_override_input("604800") is .Some(v) && v == 604800u64
+    assert redspine_client.model.parse_refresh_override_input("899") is .None
+    assert redspine_client.model.parse_refresh_override_input("604801") is .None
+    assert redspine_client.model.parse_refresh_override_input("abc") is .None
+    assert redspine_client.model.parse_refresh_override_response("{\"target_id\":\"w1\",\"interval_s\":1800}") is .Some(v) && v == 1800u64
+    assert redspine_client.model.parse_refresh_override_response("{}") is .None
+
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, csrf: "c-r".clone(), work_detail_id: "w1".clone() }
+    m.set_work_refresh_override_input(" 899 ")
+    m.save_work_refresh_override()
+    assert m.work_refresh_override_error.contains("900") && m.outbox.take() is .None
+    m.set_work_refresh_override_input("3600".clone())
+    m.save_work_refresh_override()
+    assert m.work_refresh_override_busy
+    let wreq = unwrap_req(move m.outbox.take())
+    assert wreq.method == "PUT" && wreq.path == "/api/v1/works/w1/refresh-override"
+    assert redspine_client.model.field_u64(parse_val(wreq.body), "interval_s") == 3600u64
+    m.on_response(200u32, "{\"target_id\":\"w1\",\"interval_s\":3600}")
+    assert !m.work_refresh_override_busy && m.work_refresh_override_notice == "Per-work refresh override saved" && m.work_refresh_override_input == "3600"
+    m.set_work_refresh_override_input("0".clone())
+    m.save_work_refresh_override()
+    let wreq0 = unwrap_req(move m.outbox.take())
+    m.on_response(200u32, "{\"target_id\":\"w1\",\"interval_s\":0}")
+    assert m.work_refresh_override_notice == "Per-work refresh uses the global schedule"
+
+    let lm = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c-l".clone() }
+    lm.facets.libraries = [
+        redspine_client.model.PersonalCollection { id: "l1".clone(), kind: "library".clone(), name: "Main".clone(), refresh_interval_s: 1800u64 },
+    ]
+    lm.open_library_manage("library".clone(), "l1".clone())
+    assert lm.library_manage_refresh_override == "1800"
+    lm.set_library_refresh_override_input("900".clone())
+    lm.save_library_refresh_override()
+    let lreq = unwrap_req(move lm.outbox.take())
+    assert lreq.method == "PUT" && lreq.path == "/api/v1/libraries/l1/refresh-override"
+    assert redspine_client.model.field_u64(parse_val(lreq.body), "interval_s") == 900u64
+    lm.on_response(200u32, "{\"target_id\":\"l1\",\"interval_s\":900}")
+    assert lm.library_manage_refresh_notice == "Library refresh override saved" && lm.facets.libraries[0u64].refresh_interval_s == 900u64 && !lm.library_manage_refresh_busy
+    lm.open_library_manage("collection".clone(), "s1".clone())
+    lm.set_library_refresh_override_input("900".clone())
+    lm.save_library_refresh_override()
+    assert lm.library_manage_refresh_error.contains("library") && lm.outbox.take() is .None
+    // Work detail parse carries the per-work refresh value.
+    let wd_json = "{\"id\":\"w1\",\"title\":\"Dune\",\"authors\":[\"Frank Herbert\"],\"revision\":1,\"cover_image_id\":\"\",\"cover_url\":\"\",\"cover_thumb_url\":\"\",\"cover_large_url\":\"\",\"rating\":0,\"rating_count\":0,\"refresh_interval_s\":5400}"
+    match redspine_client.model.parse_work_info(wd_json) {
+        .Some(wd) => assert wd.refresh_interval_s == 5400u64,
+        .None => assert false,
+    }
+}

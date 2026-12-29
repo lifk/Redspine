@@ -117,6 +117,7 @@ struct AppHost {
     last_notification_poll_ns: u64
     last_notified_error: str
     notified_downloads_complete: u64
+    notified_downloads_valid: bool
 }
 
 // Matches BLOOD_ANDROID_EV_SCROLL_TOUCH in host/pkg/ui/android/host/native_activity.c:
@@ -3080,11 +3081,16 @@ priv fn shared_status_text(h: AppHost) -> str {
     out.push("shared_work_detail_id=${h.client.work_detail_id}\n")
     out.push("shared_work_detail_loaded=${if h.client.work_detail_loaded { "1" } else { "0" }}\n")
     let wd_title = ""
+    let mut_wd_refresh = 0u64
     match h.client.work_detail.clone() {
-        .Some(wd) => { wd_title = wd.title.clone() }
+        .Some(wd) => {
+            wd_title = wd.title.clone()
+            mut_wd_refresh = wd.refresh_interval_s
+        }
         .None => {}
     }
     out.push("shared_work_detail_title=${redspine_android_core.one_line(wd_title)}\n")
+    out.push("shared_work_detail_refresh=${mut_wd_refresh}\n")
     out.push("shared_work_detail_error=${redspine_android_core.one_line(h.client.work_detail_error.clone())}\n")
     out.push("shared_work_edit_open=${if h.client.work_edit_open { "1" } else { "0" }}\n")
     out.push("shared_work_tab=${h.client.work_tab}\n")
@@ -3160,6 +3166,14 @@ priv fn shared_status_text(h: AppHost) -> str {
     out.push("shared_library_manage_kind=${h.client.library_manage_kind}\n")
     out.push("shared_library_manage_id=${h.client.library_manage_id}\n")
     out.push("shared_library_manage_name=${redspine_android_core.one_line(h.client.library_manage_name.clone())}\n")
+    out.push("shared_library_manage_refresh=${redspine_android_core.one_line(h.client.library_manage_refresh_override.clone())}\n")
+    out.push("shared_library_manage_refresh_busy=${if h.client.library_manage_refresh_busy { "1" } else { "0" }}\n")
+    out.push("shared_library_manage_refresh_error=${redspine_android_core.one_line(h.client.library_manage_refresh_error.clone())}\n")
+    out.push("shared_library_manage_refresh_notice=${redspine_android_core.one_line(h.client.library_manage_refresh_notice.clone())}\n")
+    out.push("shared_work_refresh_override=${redspine_android_core.one_line(h.client.work_refresh_override_input.clone())}\n")
+    out.push("shared_work_refresh_override_busy=${if h.client.work_refresh_override_busy { "1" } else { "0" }}\n")
+    out.push("shared_work_refresh_override_error=${redspine_android_core.one_line(h.client.work_refresh_override_error.clone())}\n")
+    out.push("shared_work_refresh_override_notice=${redspine_android_core.one_line(h.client.work_refresh_override_notice.clone())}\n")
     out.push("shared_filter_library_id=${h.client.filter_library_id}\n")
     out.push("shared_filter_collection_id=${h.client.filter_collection_id}\n")
     out.push("shared_filter_tag=${redspine_android_core.one_line(h.client.filter_tag.clone())}\n")
@@ -4139,13 +4153,26 @@ priv fn android_maybe_notify(mut h: AppHost) needs { std.sys.Clock, AndroidPlatf
                 body.push(" new update")
                 if diff != 1u64 { body.push("s") }
                 body.push(" from your library")
-                let _ = AndroidPlatform.notify(title.clone(), body.clone(), "updates".clone())
+                let target = "updates".clone()
+                for i in 0..h.client.updates_items.len() {
+                    let e = h.client.updates_items[i].clone()
+                    if !e.read && e.work_id.len() > 0u64 {
+                        let wt = "work/"
+                        wt.push(e.work_id)
+                        target = wt
+                        break
+                    }
+                }
+                let _ = AndroidPlatform.notify(title.clone(), body.clone(), target)
             }
             h.notified_updates_unread = h.client.updates_unread
         }
     }
     let completed = redspine_client.model.offline_complete_count(h.client)
-    if completed > h.notified_downloads_complete {
+    if !h.notified_downloads_valid {
+        h.notified_downloads_valid = true
+        h.notified_downloads_complete = completed
+    } else if completed > h.notified_downloads_complete {
         let diff = completed - h.notified_downloads_complete
         if h.client.opt_notify_downloads && android_can_notify(h) {
             let title = "Chapter download complete"
@@ -4154,7 +4181,7 @@ priv fn android_maybe_notify(mut h: AppHost) needs { std.sys.Clock, AndroidPlatf
             body.push(" downloaded chapter")
             if diff != 1u64 { body.push("s") }
             body.push(" ready offline")
-            let _ = AndroidPlatform.notify(title.clone(), body.clone(), "downloads".clone())
+            let _ = AndroidPlatform.notify(title.clone(), body.clone(), "storage".clone())
         }
         h.notified_downloads_complete = completed
     } else if completed < h.notified_downloads_complete {
@@ -4185,6 +4212,12 @@ priv fn android_poll_notifications(mut h: AppHost) needs { std.sys.Fs, std.sys.C
                 h.client.enter_updates()
             } else if target == "history" {
                 h.client.enter_history()
+            } else if target == "downloads" || target == "storage" {
+                h.client.enter_options()
+                h.client.open_options_section("storage".clone())
+            } else if target.starts_with("work/") && target.len() > 5u64 {
+                let wid = target[5u64..target.len].trim().clone()
+                if wid.len() > 0u64 { h.client.open_work(wid) }
             }
         }
         let obuf = std.bytes.Bytes.zeroed(512u64)
@@ -4661,6 +4694,7 @@ pub fn android_open(snapshot: [u8]) -> u64 {
         last_notification_poll_ns: 0u64,
         last_notified_error: "".clone(),
         notified_downloads_complete: 0u64,
+        notified_downloads_valid: false,
     }
     match std.hot.try_box_new<AppHost>(move host) {
         .Ok(handle) => handle

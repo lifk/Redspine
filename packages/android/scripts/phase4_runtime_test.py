@@ -145,6 +145,7 @@ def unlock_pin(pin):
 def launch(clear_logcat=False):
     if clear_logcat:
         adb("logcat", "-c", check_rc=False)
+    sh("cmd", "statusbar", "collapse", check_rc=False)
     sh("am", "force-stop", PKG, check_rc=False)
     adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}", check_rc=False)
     sh("am", "start", "-W", "-n", ACT, timeout=60)
@@ -305,6 +306,20 @@ def main():
         s, _, b = api.req("POST", f"/api/v1/works/{w1}/chapters", {"chapter_number": 1, "chapter_label": "Ch. 1"})
         check("create chapter", s == 201, f"status={s}")
         ch1 = json.loads(b)["id"]
+        # P3.8: per-work and per-library refresh overrides persist and are returned by GET endpoints.
+        s, _, b = api.req("PUT", f"/api/v1/works/{w1}/refresh-override", {"interval_s": 3600})
+        check("set per-work refresh override", s == 200 and json.loads(b)["interval_s"] == 3600, f"status={s}")
+        s, _, b = api.req("GET", f"/api/v1/works/{w1}")
+        check("work detail reports per-work refresh override", s == 200 and json.loads(b).get("refresh_interval_s") == 3600, f"status={s}")
+        s, _, b = api.req("PUT", f"/api/v1/libraries/{qa_id}/refresh-override", {"interval_s": 1800})
+        check("set per-library refresh override", s == 200 and json.loads(b)["interval_s"] == 1800, f"status={s}")
+        s, _, b = api.req("PUT", f"/api/v1/libraries/{nightstand_id}/refresh-override", {"interval_s": 1800})
+        check("set Nightstand refresh override", s == 200, f"status={s}")
+        s, _, b = api.req("GET", "/api/v1/libraries")
+        libs = {x["name"]: x.get("refresh_interval_s") for x in json.loads(b)["items"]}
+        check("library list reports refresh overrides", libs.get("QA") == 1800 and libs.get("Nightstand") == 1800, str(libs))
+        s, _, b = api.req("PUT", f"/api/v1/libraries/{qa_id}/refresh-override", {"interval_s": 15})
+        check("refresh override rejects invalid interval", s == 422, f"status={s}")
         code = api.pairing_code()
         db_path = RUN_DIR / "redspine.db"
 
@@ -335,8 +350,9 @@ def main():
         st = wait_status(lambda x: x.get("shared_library_manage_open") == "1" and x.get("shared_library_manage_id") == nightstand_id, "long-press library tab")
         check("long-press library tab opens manage sheet", st.get("shared_library_manage_kind") == "library" and st.get("shared_library_manage_name") == "Nightstand",
               f"{st.get('shared_library_manage_kind')} {st.get('shared_library_manage_name')}")
+        check("manage sheet exposes per-library refresh override", st.get("shared_library_manage_refresh") == "1800", st.get("shared_library_manage_refresh", ""))
         shot("01c-library-manage.png")
-        tap(540, 1791, 0.8)
+        tap(540, 1655, 0.8)
         st = wait_status(lambda x: x.get("shared_default_library_id") == nightstand_id and x.get("shared_library_manage_open") == "0", "set default library")
         check("manage sheet sets default library", st.get("shared_default_library_id") == nightstand_id, st.get("shared_default_library_id", ""))
         sh("input", "swipe", "561", "891", "561", "891", "900")
@@ -351,6 +367,27 @@ def main():
         tap(80, 891, 0.8)
         st = wait_status(lambda x: x.get("shared_filter_library_id") == "", "tap All tab")
         check("tap All clears library filter", st.get("shared_filter_library_id") == "" and st.get("shared_default_library_id") == nightstand_id)
+        # Save a per-library refresh override from the manage sheet.
+        sh("input", "swipe", "248", "891", "248", "891", "900")
+        wait_status(lambda x: x.get("shared_library_manage_open") == "1" and x.get("shared_library_manage_id") == nightstand_id, "manage sheet for override save")
+        tap(400, 1945, 0.5)
+        sh("input", "keyevent", "KEYCODE_MOVE_END")
+        for _ in range(4):
+            sh("input", "keyevent", "67")
+        sh("input", "text", "900")
+        time.sleep(0.3)
+        sh("input", "keyevent", "4")
+        time.sleep(0.4)
+        tap(966, 1945, 0.8)
+        st = wait_status(lambda x: x.get("shared_library_manage_refresh") == "900"
+                         and "saved" in x.get("shared_library_manage_refresh_notice", "").lower()
+                         and x.get("shared_library_manage_refresh_busy") == "0", "save library refresh override")
+        s, _, b = api.req("GET", "/api/v1/libraries")
+        libs = {x["name"]: x.get("refresh_interval_s") for x in json.loads(b)["items"]}
+        check("manage sheet saves per-library refresh override", libs.get("Nightstand") == 900,
+              f"notice={st.get('shared_library_manage_refresh_notice')} libs={libs}")
+        sh("input", "keyevent", "4")
+        wait_status(lambda x: x.get("shared_library_manage_open") == "0", "Back closes manage sheet after save")
 
         # P2.4: storage panel server status, range delete and bulk confirmation.
         tap(963, 2288, 0.8)
@@ -416,8 +453,8 @@ def main():
         wait_status(lambda x: x.get("shared_more_open") == "1", "More sheet")
         tap(540, 2095)
         wait_status(lambda x: x.get("shared_screen") == "options" and x.get("shared_options_loaded") == "1", "Options menu")
-        swipe(540, 1900, 540, 800, 0.8)
-        tap(400, 1810)
+        time.sleep(0.6)
+        tap(540, 2040)
         st = wait_status(lambda x: x.get("shared_options_section") == "tracking", "Tracking section")
         tap(540, 1050)
         state = None
@@ -448,17 +485,15 @@ def main():
         wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1", "work detail for tracker")
         for _ in range(5):
             swipe(540, 1800, 540, 700, 0.4)
-        tap(300, 880)
-        sh("input", "keyevent", "4")
-        tap(300, 880)
-        time.sleep(0.5)
+        tap(420, 738, 0.4)
+        time.sleep(0.4)
         sh("input", "text", "The%sQuiet%sRiver")
         time.sleep(0.4)
         sh("input", "keyevent", "4")
         time.sleep(0.3)
-        tap(900, 880, 0.5)
+        tap(900, 738, 0.5)
         time.sleep(1.2)
-        tap(916, 1105, 1.0)
+        tap(917, 955, 1.0)
         st = wait_status(lambda x: x.get("shared_work_tracker_linked") == "1", "tracker linked", timeout=10.0)
         con = sqlite3.connect(str(db_path))
         ent = con.execute("select remote_id, remote_title, status, progress from tracker_entry").fetchone()
@@ -466,8 +501,8 @@ def main():
         check("tracker search and link succeeded", ent == ("1001", "The Quiet River", "reading", 0), str(ent))
         check("Work Detail reflects linked tracker", st.get("shared_work_tracker_linked") == "1")
         # Complete tracker entry via UI
-        tap(848, 1064, 0.5)
-        tap(268, 1766, 1.0)
+        tap(848, 928, 0.5)
+        tap(269, 1657, 1.0)
         wait_status(lambda x: "Tracker entry saved" in x.get("shared_notice_text", ""), "tracker save", timeout=10.0)
         con = sqlite3.connect(str(db_path))
         tstat = con.execute("select status, progress from tracker_entry").fetchone()
@@ -518,7 +553,30 @@ def main():
         check("background refresh posts private new-chapter notification",
               "New chapters" in notif and "new chapter" in notif and "vis=PRIVATE" in notif,
               "notification dump checked")
-        log("background job prefs: " + bg.replace("\n", " "))
+        log("background job prefs: " + bg.replace("\n", " ").strip())
+        # P3.8: tapping the notification while the activity is alive routes via onNewIntent to the update's work.
+        sh("cmd", "statusbar", "expand-notifications")
+        time.sleep(1.5)
+        pt = None
+        shade_deadline = time.time() + 6.0
+        while time.time() < shade_deadline and pt is None:
+            shade = ui_xml()
+            for label in ("New chapters", "1 new chapter is available", "Redspine"):
+                pt = ui_bounds_for_text(shade, label)
+                if pt:
+                    break
+            if pt is None:
+                time.sleep(0.5)
+        check("notification shade exposes tappable New chapters row", pt is not None, "uiautomator bounds found" if pt else "row not found in shade")
+        tap(pt[0], pt[1], 1.0)
+        st = wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_id") == w1,
+                         "notification tap opens work detail", timeout=15.0)
+        check("notification tap-through opens updated work via onNewIntent",
+              st.get("shared_screen") == "work" and st.get("shared_work_detail_title") == "The Quiet River",
+              f"{st.get('shared_screen')} {st.get('shared_work_detail_title')}")
+        check("work detail exposes per-work refresh override", st.get("shared_work_detail_refresh") == "3600" and st.get("shared_work_refresh_override") == "3600",
+              f"{st.get('shared_work_detail_refresh')} {st.get('shared_work_refresh_override')}")
+        shot("04b-notification-work.png")
 
         # 200% system font screenshot
         sh("settings", "put", "system", "font_scale", "2.0")

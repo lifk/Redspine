@@ -132,6 +132,8 @@ priv const ROUTE_TRACKER_WORK_LINK: u32 = 129u32
 priv const ROUTE_TRACKER_WORK_PATCH: u32 = 130u32
 priv const ROUTE_TRACKER_WORK_DELETE: u32 = 131u32
 priv const ROUTE_TRACKER_SYNC: u32 = 132u32
+priv const ROUTE_WORK_REFRESH_OVERRIDE: u32 = 133u32
+priv const ROUTE_LIBRARY_REFRESH_OVERRIDE: u32 = 134u32
 
 priv const API_CSP: str = "default-src 'none'; frame-ancestors 'none'"
 priv const ADMIN_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
@@ -464,6 +466,8 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         b.add_with_plan(http.Method.Patch, "/api/v1/tracker/works/{id}", ROUTE_TRACKER_WORK_PATCH, work_buf)?
         b.add_with_plan(http.Method.Delete, "/api/v1/tracker/works/{id}", ROUTE_TRACKER_WORK_DELETE, discard)?
         b.add_with_plan(http.Method.Post, "/api/v1/tracker/sync", ROUTE_TRACKER_SYNC, discard)?
+        b.add_with_plan(http.Method.Put, "/api/v1/works/{id}/refresh-override", ROUTE_WORK_REFRESH_OVERRIDE, work_buf)?
+        b.add_with_plan(http.Method.Put, "/api/v1/libraries/{id}/refresh-override", ROUTE_LIBRARY_REFRESH_OVERRIDE, work_buf)?
         b.add_with_plan(http.Method.Post, "/api/v1/updates/read-all", ROUTE_UPDATES_READ_ALL, discard)?
         b.add_with_plan(http.Method.Patch, "/api/v1/updates/{id}", ROUTE_UPDATE_PATCH, json_buf)?
         b.add_with_plan(http.Method.Get, "/api/v1/genres", ROUTE_GENRES_GET, discard)?
@@ -848,6 +852,12 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         }
         if rid == ROUTE_OPTIONS_PUT {
             return http.Outcome.Reply(handle_options_put(req))
+        }
+        if rid == ROUTE_WORK_REFRESH_OVERRIDE {
+            return http.Outcome.Reply(handle_work_refresh_override(req))
+        }
+        if rid == ROUTE_LIBRARY_REFRESH_OVERRIDE {
+            return http.Outcome.Reply(handle_library_refresh_override(req))
         }
         if rid == ROUTE_WORK_COVER_DELETE {
             return http.Outcome.Reply(handle_work_cover_delete(req))
@@ -1367,6 +1377,73 @@ fn handle_work_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.C
         .Some(d) => http.Response.json(200u16, d),
         .None => error_404_detail("work not found"),
     }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct RefreshOverrideRequest {
+    interval_s: u64,
+}
+
+@derive(std.Json)
+pub struct RefreshOverrideResponse {
+    pub target_id: str,
+    pub interval_s: u64,
+}
+
+fn refresh_override_from_request(req: http.Request) -> Result<u64, http.Response> needs { std.sys.Env } {
+    if !has_json_content_type(req) { return Result.Err(error_415()) }
+    let text: str = try { req.body_bytes().to_str()? } catch { _ => return Result.Err(error_400("malformed_json", "request body must be UTF-8 JSON")) }
+    let input: RefreshOverrideRequest = try {
+        std.json.decode<RefreshOverrideRequest>(text.clone())?
+    } catch {
+        _ => return Result.Err(decode_failure(text, "invalid or unknown refresh override field")),
+    }
+    if !refresh_override_validate(input.interval_s) {
+        return Result.Err(error_422("refresh interval must be 0 (inherit) or between 900 and 604800 seconds"))
+    }
+    Result.Ok(input.interval_s)
+}
+
+fn handle_work_refresh_override(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Env } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v.trim().clone(), .None => return error_404_detail("work not found") }
+    let exists: i64 = match (try sql.scalar<i64>("SELECT count(*) FROM works WHERE id = ? AND deleted_at IS NULL", [sql.text(work_id.clone())])) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    if exists == 0i64 { return error_404_detail("work not found") }
+    let interval_s: u64 = match refresh_override_from_request(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    if !refresh_override_set("work".clone(), work_id.clone(), interval_s) { return error_500() }
+    http.Response.json(200u16, RefreshOverrideResponse { target_id: work_id, interval_s: interval_s })
+}
+
+fn handle_library_refresh_override(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Env } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let library_id: str = match req.param(0) { .Some(v) => v.trim().clone(), .None => return error_404_detail("library not found") }
+    let owned: i64 = match (try sql.scalar<i64>(
+        "SELECT count(*) FROM personal_collection WHERE id = ? AND user_id = ? AND kind = 'library' AND deleted_at IS NULL",
+        [sql.text(library_id.clone()), sql.text(user.id.clone())],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    if owned == 0i64 { return error_404_detail("library not found") }
+    let interval_s: u64 = match refresh_override_from_request(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    if !refresh_override_set("library".clone(), library_id.clone(), interval_s) { return error_500() }
+    http.Response.json(200u16, RefreshOverrideResponse { target_id: library_id, interval_s: interval_s })
 }
 
 fn handle_works_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
@@ -2898,7 +2975,7 @@ pub fn refresh_all_source_links_with_smart(now_ms_val: u64, apply_smart: bool) -
     let errors: u64 = 0u64
     let skipped: u64 = 0u64
     let smart_on: bool = apply_smart && refresh_smart_skip_enabled()
-    let interval_s: u64 = refresh_interval_effective()
+    let base_interval_s: u64 = refresh_interval_effective()
     for i in 0..links.len() {
         let link: WorkSourceLink = links[i].clone()
         let source: StoredSource = match get_source(link.source_id.clone()) {
@@ -2908,6 +2985,7 @@ pub fn refresh_all_source_links_with_smart(now_ms_val: u64, apply_smart: bool) -
         if !source.enabled {
             continue
         }
+        let interval_s: u64 = refresh_effective_work_interval(link.work_id.clone(), base_interval_s)
         if smart_on && refresh_link_smart_skip(link.clone(), now_ms_val, interval_s) {
             skipped += 1u64
             continue

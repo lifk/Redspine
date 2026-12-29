@@ -28,6 +28,7 @@ pub struct SettingsView {
     pub metadata_fixture: bool,
     pub refresh_enabled: bool,
     pub refresh_interval_s: u64,
+    pub refresh_override_min_interval_s: u64,
     pub refresh_smart_skip: bool,
     pub refresh_wifi_only: bool,
     pub notify_new_chapters: bool,
@@ -242,6 +243,94 @@ pub fn refresh_smart_skip_enabled() -> bool needs { sql.Db } {
     setting_bool_default("refresh_smart_skip".clone(), false)
 }
 
+@derive(sql.Row)
+struct RefreshOverrideRow {
+    value: str,
+}
+
+@derive(sql.Row)
+struct RefreshLibIdRow {
+    id: str,
+}
+
+fn refresh_override_key(scope: str, id: str) -> str {
+    let out = "refresh_override_"
+    out.push(scope)
+    out.push("_")
+    out.push(id)
+    out
+}
+
+pub fn refresh_override_validate(interval_s: u64) -> bool {
+    interval_s == 0u64 || (interval_s >= 900u64 && interval_s <= 604_800u64)
+}
+
+pub fn refresh_override_get(scope: str, id: str) -> u64 needs { sql.Db } {
+    match setting_get(refresh_override_key(scope, id.trim().clone())) {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() == 0u64 { return 0u64 }
+            try { std.num.parse_u64(t)? } catch { _ => 0u64 }
+        }
+        .None => 0u64,
+    }
+}
+
+pub fn refresh_override_set(scope: str, id: str, interval_s: u64) -> bool needs { sql.Db, std.sys.Clock } {
+    let key = refresh_override_key(scope, id.trim().clone())
+    if interval_s == 0u64 {
+        return try {
+            let _ = sql.exec("DELETE FROM app_setting WHERE key = ?", [sql.text(key)])?
+            true
+        } catch { _ => false }
+    }
+    let val = ""
+    val.push_u64(interval_s)
+    setting_put(key, val, now_ms())
+}
+
+/// Smallest positive override interval across all work/library overrides, capped by the global interval.
+pub fn refresh_overrides_min_interval(global_s: u64) -> u64 needs { sql.Db } {
+    if global_s == 0u64 { return 0u64 }
+    let mut_best: u64 = global_s
+    let rows: Vec<RefreshOverrideRow> = try {
+        sql.query_as<RefreshOverrideRow>(
+            "SELECT value AS value FROM app_setting WHERE key LIKE 'refresh_override_%'",
+            [],
+        )?
+    } catch { _ => Vec.new<RefreshOverrideRow>() }
+    for i in 0..rows.len() {
+        let t: str = rows[i].value.trim().clone()
+        if t.len() == 0u64 { continue }
+        let n: u64 = try { std.num.parse_u64(t)? } catch { _ => 0u64 }
+        if n >= 900u64 && n <= 604_800u64 && n < mut_best { mut_best = n }
+    }
+    mut_best
+}
+
+fn refresh_valid_override_value(v: u64) -> u64 {
+    if v >= 900u64 && v <= 604_800u64 { v } else { 0u64 }
+}
+
+/// Effective refresh interval for one work: work override, else the smallest positive library
+/// override among libraries containing it, else the global interval.
+pub fn refresh_effective_work_interval(work_id: str, global_s: u64) -> u64 needs { sql.Db } {
+    let wv: u64 = refresh_valid_override_value(refresh_override_get("work".clone(), work_id.clone()))
+    if wv > 0u64 { return wv }
+    let libs: Vec<RefreshLibIdRow> = try {
+        sql.query_as<RefreshLibIdRow>(
+            "SELECT c.id AS id FROM personal_collection c JOIN personal_collection_item i ON i.collection_id = c.id WHERE i.work_id = ? AND c.kind = 'library' AND c.deleted_at IS NULL",
+            [sql.text(work_id)],
+        )?
+    } catch { _ => Vec.new<RefreshLibIdRow>() }
+    let best = 0u64
+    for i in 0..libs.len() {
+        let lv: u64 = refresh_valid_override_value(refresh_override_get("library".clone(), libs[i].id.clone()))
+        if lv > 0u64 && (best == 0u64 || lv < best) { best = lv }
+    }
+    if best > 0u64 { best } else { global_s }
+}
+
 pub fn upcoming_enabled() -> bool needs { sql.Db } {
     setting_bool_default("upcoming_enabled".clone(), true)
 }
@@ -335,6 +424,7 @@ pub fn settings_effective() -> SettingsView needs { sql.Db, std.sys.Env } {
         metadata_fixture: fixture,
         refresh_enabled: refresh_on,
         refresh_interval_s: refresh_s,
+        refresh_override_min_interval_s: refresh_overrides_min_interval(refresh_s),
         refresh_smart_skip: smart_skip,
         refresh_wifi_only: wifi_only,
         notify_new_chapters: notify_chapters,

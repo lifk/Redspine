@@ -102,6 +102,8 @@ pub enum Await {
     TagList
     TaxonomyAction
     WorkMerge
+    WorkRefreshOverride
+    LibraryRefreshOverride
     JobCancel
     JobRetry
     JobsRun
@@ -162,6 +164,7 @@ pub struct PersonalCollection {
     pub sort_order: u64 = 0u64
     pub work_count: u64 = 0u64
     pub work_ids: Vec<str> = []
+    pub refresh_interval_s: u64 = 0u64
 }
 
 pub struct FacetCount {
@@ -400,6 +403,7 @@ pub struct WorkInfo {
     pub alt_titles: str = ""
     pub last_checked_at: i64 = 0i64
     pub last_error: str = ""
+    pub refresh_interval_s: u64 = 0u64
     pub editions: Vec<DetailEdition> = []
 }
 
@@ -2342,6 +2346,14 @@ pub struct Model {
     pub library_manage_kind: str = ""
     pub library_manage_id: str = ""
     pub library_manage_name: str = ""
+    pub work_refresh_override_input: str = "0"
+    pub work_refresh_override_busy: bool = false
+    pub work_refresh_override_error: str = ""
+    pub work_refresh_override_notice: str = ""
+    pub library_manage_refresh_override: str = "0"
+    pub library_manage_refresh_busy: bool = false
+    pub library_manage_refresh_error: str = ""
+    pub library_manage_refresh_notice: str = ""
     pub library_tab_press_kind: str = ""
     pub library_tab_press_id: str = ""
     pub library_tab_press_token: u64 = 0u64
@@ -3415,6 +3427,40 @@ pub fn work_read_status_path(id: str) -> str {
     s
 }
 
+pub fn refresh_override_work_path(id: str) -> str {
+    let s = "/api/v1/works/"
+    s.push(encode_query(id))
+    s.push("/refresh-override")
+    s
+}
+
+pub fn refresh_override_library_path(id: str) -> str {
+    let s = "/api/v1/libraries/"
+    s.push(encode_query(id))
+    s.push("/refresh-override")
+    s
+}
+
+pub fn refresh_override_body(interval_s: u64) -> str {
+    let o = std.json.object()
+    o.push("interval_s", std.json.Value.from_u64(interval_s))
+    o.finish().encode()
+}
+
+pub fn parse_refresh_override_input(raw: str) -> Option<u64> {
+    let t = raw.trim().clone()
+    if t.len() == 0u64 { return Option.None }
+    let n: u64 = try { std.num.parse_u64(t)? } catch { _ => return Option.None }
+    if n == 0u64 || (n >= 900u64 && n <= 604_800u64) { Option.Some(n) } else { Option.None }
+}
+
+pub fn parse_refresh_override_response(body: str) -> Option<u64> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return Option.None }
+    if !(v is .Object) { return Option.None }
+    if v.get_view("interval_s") is .None { return Option.None }
+    Option.Some(field_u64(v, "interval_s"))
+}
+
 pub fn reading_overview_path() -> str {
     "/api/v1/reading/overview"
 }
@@ -4302,6 +4348,7 @@ fn parse_personal_collection(v: std.json.Value) -> Option<PersonalCollection> {
         sort_order: field_u64(v, "sort_order"),
         work_count: field_u64(v, "work_count"),
         work_ids: field_list(v, "work_ids"),
+        refresh_interval_s: field_u64(v, "refresh_interval_s"),
     })
 }
 
@@ -5146,6 +5193,7 @@ pub fn parse_work_info(body: str) -> Option<WorkInfo> {
         alt_titles: field_str(v, "alt_titles"),
         last_checked_at: field_u64(v, "last_checked_at").to_i64(),
         last_error: field_str(v, "last_error"),
+        refresh_interval_s: field_u64(v, "refresh_interval_s"),
         editions: move editions,
     })
 }
@@ -8534,6 +8582,22 @@ pub fn Model.open_library_manage(mut m: Model, kind: str, id: str) {
             if m.facets.collections[i].id == rid { name = m.facets.collections[i].name.clone() }
         }
     }
+    let mut_refresh = 0u64
+    if k == "library" {
+        for i in 0..m.facets.libraries.len() {
+            if m.facets.libraries[i].id == rid { mut_refresh = m.facets.libraries[i].refresh_interval_s }
+        }
+    } else {
+        for i in 0..m.facets.collections.len() {
+            if m.facets.collections[i].id == rid { mut_refresh = m.facets.collections[i].refresh_interval_s }
+        }
+    }
+    let refresh_txt = ""
+    refresh_txt.push_u64(mut_refresh)
+    m.library_manage_refresh_override = refresh_txt
+    m.library_manage_refresh_busy = false
+    m.library_manage_refresh_error = ""
+    m.library_manage_refresh_notice = ""
     m.library_manage_open = true
     m.library_manage_kind = k
     m.library_manage_id = rid
@@ -8550,6 +8614,73 @@ pub fn Model.close_library_manage(mut m: Model) {
     m.library_manage_kind = ""
     m.library_manage_id = ""
     m.library_manage_name = ""
+    m.library_manage_refresh_busy = false
+    m.library_manage_refresh_error = ""
+    m.library_manage_refresh_notice = ""
+}
+
+pub fn Model.set_work_refresh_override_input(mut m: Model, value: str) {
+    m.work_refresh_override_input = value.trim().clone()
+    m.work_refresh_override_error = ""
+    m.work_refresh_override_notice = ""
+}
+
+pub fn Model.save_work_refresh_override(mut m: Model) {
+    if m.work_refresh_override_busy { return }
+    let wid = m.work_detail_id.trim().clone()
+    if wid.len() == 0u64 {
+        m.work_refresh_override_error = "Open a book before saving its refresh interval".clone()
+        return
+    }
+    let iv = match parse_refresh_override_input(m.work_refresh_override_input.clone()) {
+        .Some(v) => v,
+        .None => {
+            m.work_refresh_override_error = "Use 0 (global) or 900–604800 seconds".clone()
+            return
+        }
+    }
+    m.work_refresh_override_busy = true
+    m.work_refresh_override_error = ""
+    m.work_refresh_override_notice = ""
+    let path = refresh_override_work_path(wid)
+    let body = refresh_override_body(iv)
+    let id = m.outbox.enqueue("PUT", path, body, m.csrf.clone(), .WorkRefreshOverride)
+    if id == 0u64 {
+        m.work_refresh_override_busy = false
+        m.work_refresh_override_error = "A request is already in progress".clone()
+    }
+}
+
+pub fn Model.set_library_refresh_override_input(mut m: Model, value: str) {
+    m.library_manage_refresh_override = value.trim().clone()
+    m.library_manage_refresh_error = ""
+    m.library_manage_refresh_notice = ""
+}
+
+pub fn Model.save_library_refresh_override(mut m: Model) {
+    if m.library_manage_refresh_busy { return }
+    let lid = m.library_manage_id.trim().clone()
+    if lid.len() == 0u64 || m.library_manage_kind != "library" {
+        m.library_manage_refresh_error = "Open a library tab to set its refresh interval".clone()
+        return
+    }
+    let iv = match parse_refresh_override_input(m.library_manage_refresh_override.clone()) {
+        .Some(v) => v,
+        .None => {
+            m.library_manage_refresh_error = "Use 0 (global) or 900–604800 seconds".clone()
+            return
+        }
+    }
+    m.library_manage_refresh_busy = true
+    m.library_manage_refresh_error = ""
+    m.library_manage_refresh_notice = ""
+    let path = refresh_override_library_path(lid)
+    let body = refresh_override_body(iv)
+    let id = m.outbox.enqueue("PUT", path, body, m.csrf.clone(), .LibraryRefreshOverride)
+    if id == 0u64 {
+        m.library_manage_refresh_busy = false
+        m.library_manage_refresh_error = "A request is already in progress".clone()
+    }
 }
 
 pub fn Model.toggle_library_filter(mut m: Model, id: str) {
@@ -9939,6 +10070,10 @@ pub fn Model.open_work(mut m: Model, id: str) {
     m.work_detail_loading = true
     m.work_detail_loaded = false
     m.work_detail_error = ""
+    m.work_refresh_override_input = "0".clone()
+    m.work_refresh_override_busy = false
+    m.work_refresh_override_error = ""
+    m.work_refresh_override_notice = ""
     m.reset_chapter_state()
     m.work_reading = .None
     m.work_reading_loading = false
@@ -12785,6 +12920,8 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .TagList => m.on_tags_admin(status, body)
         .TaxonomyAction => m.on_taxonomy_action(status, body)
         .WorkMerge => m.on_merge_duplicate(status, body)
+        .WorkRefreshOverride => m.on_work_refresh_override(status, body)
+        .LibraryRefreshOverride => m.on_library_refresh_override(status, body)
         .JobCancel => m.on_job_action(status, body, "Job canceled")
         .JobRetry => m.on_job_action(status, body, "Job queued for retry")
         .JobsRun => m.on_job_action(status, body, "Processed queued jobs")
@@ -12829,6 +12966,66 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .TrackerSync => m.on_tracker_sync(status, body)
         .None => {}
     }
+}
+
+priv fn Model.on_work_refresh_override(mut m: Model, status: u32, body: str) {
+    m.work_refresh_override_busy = false
+    if status == 200u32 {
+        match parse_refresh_override_response(body) {
+            .Some(iv) => {
+                let txt = ""
+                txt.push_u64(iv)
+                m.work_refresh_override_input = txt
+                m.work_refresh_override_error = ""
+                m.work_refresh_override_notice = if iv == 0u64 { "Per-work refresh uses the global schedule".clone() } else { "Per-work refresh override saved".clone() }
+                match m.work_detail.clone() {
+                    .Some(wd) => {
+                        let d = wd
+                        d.refresh_interval_s = iv
+                        m.work_detail = .Some(d)
+                    }
+                    .None => ()
+                }
+            }
+            .None => { m.work_refresh_override_error = "Unexpected refresh override response from server".clone() }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.work_refresh_override_error = problem_message(status, body, "Could not save per-work refresh override")
+}
+
+priv fn Model.on_library_refresh_override(mut m: Model, status: u32, body: str) {
+    m.library_manage_refresh_busy = false
+    if status == 200u32 {
+        match parse_refresh_override_response(body) {
+            .Some(iv) => {
+                let txt = ""
+                txt.push_u64(iv)
+                m.library_manage_refresh_override = txt
+                m.library_manage_refresh_error = ""
+                m.library_manage_refresh_notice = if iv == 0u64 { "Library refresh uses the global schedule".clone() } else { "Library refresh override saved".clone() }
+                let lid = m.library_manage_id.clone()
+                for i in 0..m.facets.libraries.len() {
+                    if m.facets.libraries[i].id == lid {
+                        let lib = m.facets.libraries[i].clone()
+                        lib.refresh_interval_s = iv
+                        m.facets.libraries[i] = lib
+                    }
+                }
+            }
+            .None => { m.library_manage_refresh_error = "Unexpected refresh override response from server".clone() }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.library_manage_refresh_error = problem_message(status, body, "Could not save library refresh override")
 }
 
 priv fn Model.on_boot(mut m: Model, status: u32, body: str) {
@@ -13387,6 +13584,12 @@ priv fn Model.on_work_detail(mut m: Model, status: u32, body: str) {
                 m.work_edit_external_links = d.external_links.clone()
                 m.work_edit_alt_titles = d.alt_titles.clone()
                 m.work_edit_genres = join_authors(d.genres.clone())
+                let rif_txt = ""
+                rif_txt.push_u64(d.refresh_interval_s)
+                m.work_refresh_override_input = rif_txt
+                m.work_refresh_override_busy = false
+                m.work_refresh_override_error = ""
+                m.work_refresh_override_notice = ""
                 m.work_detail = .Some(move d)
                 m.work_detail_loaded = true
                 m.work_detail_error = ""
