@@ -29,6 +29,7 @@ struct AppHost {
     client_cover_slots: Vec<str>
     client_covers_payload: str
     client_covers_retry: bool
+    update_check_req: u64
     last_src_fetch_url: str
     last_src_fetch_bytes: Vec<u8>
     reader_scroll_y: f32
@@ -1709,6 +1710,16 @@ priv fn do_check_update(mut s: redspine_android_core.AppState) needs { std.sys.N
     }
 }
 
+priv fn start_client_update_check(mut h: AppHost) -> bool needs { AndroidHttps } {
+    let method_b: [u8] = "GET"
+    let url_b: [u8] = "https://github.com/lifk/Redspine/releases/download/edge/update.json"
+    let empty_b: [u8] = ""
+    let rid = AndroidHttps.start(method_b, url_b, empty_b, empty_b, 15000u32, empty_b, empty_b, empty_b)
+    if rid == 0u64 { return false }
+    h.update_check_req = rid
+    true
+}
+
 priv fn platform_update_text(use_error: bool) -> str needs { AndroidPlatform } {
     let buf = std.bytes.Bytes.zeroed(512u64)
     let n = if use_error {
@@ -2877,6 +2888,10 @@ priv fn reset_client_session(mut h: AppHost) needs { AndroidHttps } {
         AndroidHttps.cancel(h.client_req_pending)
         h.client_req_pending = 0u64
     }
+    if h.update_check_req != 0u64 {
+        AndroidHttps.cancel(h.update_check_req)
+        h.update_check_req = 0u64
+    }
     if h.open_stage != 0u8 && h.open_req_id != 0u64 {
         AndroidHttps.cancel(h.open_req_id)
     }
@@ -3221,6 +3236,35 @@ priv fn client_auth_lost(mut h: AppHost, handle: u64, message: str) -> u32 needs
 }
 
 priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, Pdfium } {
+    if h.update_check_req != 0u64 {
+        match AndroidHttps.poll(h.update_check_req) {
+            .Some(req_handle) => {
+                h.update_check_req = 0u64
+                let reply = native_https_finish(req_handle)
+                if !reply.connected {
+                    let detail = if reply.error.len > 0u64 { reply.error.clone() } else { "HTTPS request failed".clone() }
+                    redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateCheckFailed("Update check failed: ${detail}"))
+                } else if reply.status != 200u16 {
+                    redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateCheckFailed("Update check failed: server returned HTTP ${reply.status}"))
+                } else {
+                    match redspine_android_core.parse_update_manifest(reply.body.view_of()) {
+                        .Some(manifest) => {
+                            let current = AndroidPlatform.version_code()
+                            let available = redspine_android_core.update_is_available(manifest.clone(), current)
+                            redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateChecked(manifest, available))
+                        }
+                        .None => {
+                            redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateCheckFailed("Update check failed: invalid update manifest".clone()))
+                        }
+                    }
+                }
+                sync_client_platform_fields(mut h)
+                write_shared_status_if_changed(mut h)
+                h.client_surface.inner.window.invalidate()
+            }
+            .None => {}
+        }
+    }
     if poll_update_download(mut h) {
         sync_client_platform_fields(mut h)
         write_status(h.state)
@@ -3268,10 +3312,19 @@ priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.Win
     }
     if h.client.want_app_update_check {
         h.client.want_app_update_check = false
-        do_check_update(mut h.state)
-        sync_client_platform_fields(mut h)
-        write_status(h.state)
-        h.client_surface.inner.window.invalidate()
+        if h.update_check_req == 0u64 {
+            h.state.update_checking = true
+            h.state.update_checked = false
+            h.state.update_available = false
+            h.state.update_error = ""
+            h.state.want_check_update = false
+            if !start_client_update_check(mut h) {
+                redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateCheckFailed("Update check failed: could not start request".clone()))
+            }
+            sync_client_platform_fields(mut h)
+            write_shared_status_if_changed(mut h)
+            h.client_surface.inner.window.invalidate()
+        }
     }
     if h.client.want_app_update_open {
         h.client.want_app_update_open = false
@@ -3367,7 +3420,7 @@ priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: boo
         h.client_surface.step(h.client, handle)
         h.client_surface.show(handle)
         let req = client_surface_requests(mut h)
-        if quiet_scroll || cover_pending || h.client_req_pending != 0u64 || h.open_stage != 0u8 {
+        if quiet_scroll || cover_pending || h.client_req_pending != 0u64 || h.open_stage != 0u8 || h.update_check_req != 0u64 {
             req = req | ui.android.REQ_WANTS_FRAME
         }
         if h.media_stage != MediaStage.None { req = req | ui.android.REQ_WANTS_FRAME }
@@ -3386,7 +3439,7 @@ priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: boo
     if is_tick && still_moving && !media_active {
         // Animation frames only advance motion: skip network, covers, media and status work.
         let anim_req = client_surface_requests(mut h)
-        if h.client_req_pending != 0u64 { return anim_req | ui.android.REQ_WANTS_FRAME }
+        if h.client_req_pending != 0u64 || h.update_check_req != 0u64 { return anim_req | ui.android.REQ_WANTS_FRAME }
         return anim_req
     }
     let pre_drawn = zoom_changed || pan_changed
@@ -3437,7 +3490,7 @@ priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: boo
     }
     if post_changed { h.client_surface.inner.window.invalidate() }
     let out_req = client_surface_requests(mut h)
-    if post_changed || cover_pending || h.client_req_pending != 0u64 || h.open_stage != 0u8 { out_req = out_req | ui.android.REQ_WANTS_FRAME }
+    if post_changed || cover_pending || h.client_req_pending != 0u64 || h.open_stage != 0u8 || h.update_check_req != 0u64 { out_req = out_req | ui.android.REQ_WANTS_FRAME }
     if h.media_stage != MediaStage.None { out_req = out_req | ui.android.REQ_WANTS_FRAME }
     if h.state.update_downloading || h.client.app_update_downloading {
         out_req = out_req | ui.android.REQ_WANTS_FRAME
@@ -3535,6 +3588,7 @@ pub fn android_open(snapshot: [u8]) -> u64 {
         client_cover_slots: Vec.new<str>(),
         client_covers_payload: "".clone(),
         client_covers_retry: false,
+        update_check_req: 0u64,
         last_src_fetch_url: "".clone(),
         last_src_fetch_bytes: Vec.new<u8>(),
         reader_scroll_y: 0.0,

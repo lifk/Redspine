@@ -693,6 +693,27 @@ done:
     return res;
 }
 
+typedef struct RpSyncHttpCall {
+    const uint8_t *method_ptr; size_t method_len;
+    const uint8_t *url_ptr; size_t url_len;
+    const uint8_t *bearer_ptr; size_t bearer_len;
+    const uint8_t *body_ptr; size_t body_len;
+    uint32_t timeout_ms;
+    const uint8_t *ca_file_ptr; size_t ca_file_len;
+    const uint8_t *content_type_ptr; size_t content_type_len;
+    const uint8_t *extra_headers_ptr; size_t extra_headers_len;
+} RpSyncHttpCall;
+
+static void *rp_sync_http_worker(void *arg) {
+    RpSyncHttpCall *c = (RpSyncHttpCall *)arg;
+    return rp_https_request_do(
+        c->method_ptr, c->method_len, c->url_ptr, c->url_len,
+        c->bearer_ptr, c->bearer_len, c->body_ptr, c->body_len,
+        c->timeout_ms, c->ca_file_ptr, c->ca_file_len,
+        c->content_type_ptr, c->content_type_len,
+        c->extra_headers_ptr, c->extra_headers_len, NULL);
+}
+
 void *redspine_android_https_request(
     const uint8_t *method_ptr, size_t method_len,
     const uint8_t *url_ptr, size_t url_len,
@@ -702,13 +723,37 @@ void *redspine_android_https_request(
     const uint8_t *ca_file_ptr, size_t ca_file_len,
     const uint8_t *content_type_ptr, size_t content_type_len,
     const uint8_t *extra_headers_ptr, size_t extra_headers_len) {
-    RpHttpResult *res = rp_https_request_do(
+    RpSyncHttpCall call = {
         method_ptr, method_len, url_ptr, url_len,
         bearer_ptr, bearer_len, body_ptr, body_len,
         timeout_ms, ca_file_ptr, ca_file_len,
         content_type_ptr, content_type_len,
-        extra_headers_ptr, extra_headers_len, NULL);
-    return res;
+        extra_headers_ptr, extra_headers_len,
+    };
+    pthread_t th;
+    if (pthread_create(&th, NULL, rp_sync_http_worker, &call) != 0) {
+        RpHttpResult *res = calloc(1u, sizeof(*res));
+        if (res != NULL) {
+            res->status = -1;
+            snprintf(res->error, sizeof(res->error), "Could not start HTTPS worker");
+        }
+        return res;
+    }
+    void *out = NULL;
+    if (pthread_join(th, &out) != 0 || out == NULL) {
+        if (out != NULL) {
+            RpHttpResult *stale = (RpHttpResult *)out;
+            free(stale->body);
+            free(stale);
+        }
+        RpHttpResult *res = calloc(1u, sizeof(*res));
+        if (res != NULL) {
+            res->status = -1;
+            snprintf(res->error, sizeof(res->error), "HTTPS worker failed");
+        }
+        return res;
+    }
+    return out;
 }
 
 /* Asynchronous HTTPS queue: submit from the UI thread, poll on app ticks, cancel by id. */
