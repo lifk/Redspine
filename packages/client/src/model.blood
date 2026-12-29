@@ -446,6 +446,7 @@ pub struct OfflineDownload {
     pub asset_id: str = ""
     pub source_id: str = ""
     pub source_chapter_id: str = ""
+    pub remote_series_id: str = ""
     pub state: str = "queued"
     pub pages: Vec<CbzPageItem> = []
     pub total: u64 = 0u64
@@ -539,6 +540,7 @@ pub fn offline_downloads_json(s: Model) -> str {
         o.push("asset_id", json_str(d.asset_id))
         o.push("source_id", json_str(d.source_id))
         o.push("source_chapter_id", json_str(d.source_chapter_id))
+        o.push("remote_series_id", json_str(d.remote_series_id))
         o.push("state", json_str(d.state))
         o.push("total", std.json.Value.from_u64(d.total))
         o.push("done", std.json.Value.from_u64(d.done))
@@ -599,6 +601,7 @@ pub fn parse_offline_downloads(body: str) -> Vec<OfflineDownload> {
                 asset_id: field_str(d, "asset_id"),
                 source_id: field_str(d, "source_id"),
                 source_chapter_id: field_str(d, "source_chapter_id"),
+                remote_series_id: field_str(d, "remote_series_id"),
                 state: if state == "downloading" { "queued".clone() } else { state },
                 pages: move pages,
                 total: field_u64(d, "total"),
@@ -624,7 +627,7 @@ pub fn Model.offline_apply_downloads(mut m: Model, body: str) {
 
 priv fn Model.offline_touch(mut m: Model) { m.offline_dirty = true }
 
-priv fn Model.offline_ensure_entry(mut m: Model, chapter_id: str, work_id: str, label: str, asset_id: str, source_id: str, source_chapter_id: str) -> Option<u64> {
+priv fn Model.offline_ensure_entry(mut m: Model, chapter_id: str, work_id: str, label: str, asset_id: str, source_id: str, source_chapter_id: str, remote_series_id: str) -> Option<u64> {
     let cid = chapter_id.trim().clone()
     if cid.len() == 0u64 { return Option.None }
     match offline_download_index(m, cid.clone()) {
@@ -637,6 +640,7 @@ priv fn Model.offline_ensure_entry(mut m: Model, chapter_id: str, work_id: str, 
                 asset_id: if asset_id.len() > 0u64 { asset_id } else { d.asset_id },
                 source_id: if source_id.len() > 0u64 { source_id } else { d.source_id },
                 source_chapter_id: if source_chapter_id.len() > 0u64 { source_chapter_id } else { d.source_chapter_id },
+                remote_series_id: if remote_series_id.len() > 0u64 { remote_series_id } else { d.remote_series_id },
                 state: "queued".clone(), pages: d.pages, total: d.total, done: d.done,
                 bytes: d.bytes, error: "".clone(), local_dir: d.local_dir,
             }
@@ -646,7 +650,7 @@ priv fn Model.offline_ensure_entry(mut m: Model, chapter_id: str, work_id: str, 
             let idx = m.offline_downloads.len()
             m.offline_downloads.push(OfflineDownload {
                 chapter_id: cid, work_id: work_id.clone(), label: label.clone(), asset_id: asset_id.clone(),
-                source_id: source_id.clone(), source_chapter_id: source_chapter_id.clone(),
+                source_id: source_id.clone(), source_chapter_id: source_chapter_id.clone(), remote_series_id: remote_series_id.clone(),
             })
             Option.Some(idx)
         }
@@ -675,7 +679,16 @@ pub fn Model.offline_queue_chapter(mut m: Model, chapter_id: str) {
             found = true
             let lbl = if ch.chapter_label.len() > 0u64 { ch.chapter_label.clone() } else if ch.title.len() > 0u64 { ch.title.clone() } else { "Chapter".clone() }
             let wid = if ch.work_id.len() > 0u64 { ch.work_id.clone() } else { m.work_detail_id.clone() }
-            let _ = m.offline_ensure_entry(cid.clone(), wid, lbl, ch.asset_id.clone(), ch.source_id.clone(), ch.source_chapter_id.clone())
+            let mut_series = "".clone()
+            match m.work_detail.clone() {
+                .Some(wd) => {
+                    if ch.source_id.len() > 0u64 && (wd.source_id.trim().len() == 0u64 || wd.source_id.trim() == ch.source_id.trim()) {
+                        mut_series = wd.remote_series_id.trim().clone()
+                    }
+                }
+                .None => {}
+            }
+            let _ = m.offline_ensure_entry(cid.clone(), wid, lbl, ch.asset_id.clone(), ch.source_id.clone(), ch.source_chapter_id.clone(), mut_series)
         }
     }
     if !found {
@@ -699,7 +712,16 @@ pub fn Model.offline_queue_unread(mut m: Model) {
         if ch.status == "unread" || ch.status == "reading" {
             let lbl = if ch.chapter_label.len() > 0u64 { ch.chapter_label.clone() } else if ch.title.len() > 0u64 { ch.title.clone() } else { "Chapter".clone() }
             let wid = if ch.work_id.len() > 0u64 { ch.work_id.clone() } else { m.work_detail_id.clone() }
-            let _ = m.offline_ensure_entry(ch.id.clone(), wid, lbl, ch.asset_id.clone(), ch.source_id.clone(), ch.source_chapter_id.clone())
+            let mut_series = "".clone()
+            match m.work_detail.clone() {
+                .Some(wd) => {
+                    if ch.source_id.len() > 0u64 && (wd.source_id.trim().len() == 0u64 || wd.source_id.trim() == ch.source_id.trim()) {
+                        mut_series = wd.remote_series_id.trim().clone()
+                    }
+                }
+                .None => {}
+            }
+            let _ = m.offline_ensure_entry(ch.id.clone(), wid, lbl, ch.asset_id.clone(), ch.source_id.clone(), ch.source_chapter_id.clone(), mut_series)
         }
     }
     m.offline_error = ""
@@ -1041,7 +1063,19 @@ pub fn Model.offline_pump(mut m: Model) {
                 m.offline_touch()
                 return
             }
-            let rid = m.outbox.enqueue("OFFLINE_PAGE", pg.url.clone(), "", "", .OfflinePage)
+            let fetch_path = if mut_d.source_id.len() > 0u64 && (pg.url.starts_with("https://") || pg.url.starts_with("http://")) {
+                source_page_proxy_url(mut_d.source_id.clone(), pg.clone())
+            } else {
+                pg.url.clone()
+            }
+            if fetch_path.len() == 0u64 {
+                mut_d.state = "error".clone()
+                mut_d.error = "Page has no source URL".clone()
+                m.offline_downloads[i] = mut_d
+                m.offline_touch()
+                return
+            }
+            let rid = m.outbox.enqueue("OFFLINE_PAGE", fetch_path, "", "", .OfflinePage)
             if rid == 0u64 {
                 mut_d.state = "error".clone()
                 mut_d.error = "A request is already in progress".clone()

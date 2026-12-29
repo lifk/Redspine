@@ -5101,3 +5101,38 @@ test "rtl locale translations and launcher shortcut model routing" {
     em.shortcut_continue()
     assert em.screen == redspine_client.model.Screen.Dashboard && em.read_request_id == ""
 }
+
+test "offline source download stores remote series and fetches through image proxy" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w-src".clone(), csrf: "csrf-src".clone(), work_detail_loaded: true }
+    model.work_detail = .Some(redspine_client.model.WorkInfo {
+        id: "w-src".clone(),
+        title: "Source Book".clone(),
+        source_id: "asura-scans".clone(),
+        remote_series_id: "series-42".clone(),
+    })
+    model.work_chapters = [
+        redspine_client.model.ChapterItem {
+            id: "c-src".clone(),
+            work_id: "w-src".clone(),
+            chapter_label: "Ch. 9".clone(),
+            source_id: "asura-scans".clone(),
+            source_chapter_id: "chapter-9".clone(),
+        },
+    ]
+    model.offline_queue_chapter("c-src")
+    let mreq = unwrap_req(move model.outbox.take())
+    assert mreq.kind == redspine_client.model.Await.OfflineManifest
+    assert mreq.method == "POST" && mreq.path == "/api/v1/sources/asura-scans/pages"
+    let mb = parse_val(mreq.body)
+    assert redspine_client.model.field_str(mb, "series_id") == "series-42" && redspine_client.model.field_str(mb, "chapter_id") == "chapter-9"
+    assert model.offline_downloads[0u64].remote_series_id == "series-42"
+    model.on_response(200u32, "{\"pages\":[{\"url\":\"https://cdn.example.com/page one.jpg\",\"width\":800,\"height\":1200}]}")
+    let preq = unwrap_req(move model.outbox.take())
+    assert preq.kind == redspine_client.model.Await.OfflinePage
+    assert preq.path.starts_with("/api/v1/sources/asura-scans/image?url=https%3A%2F%2Fcdn.example.com%2Fpage%20one.jpg")
+    let json = redspine_client.model.offline_downloads_json(model)
+    assert json.contains("\"remote_series_id\":\"series-42\"")
+    let restored = redspine_client.model.Model {}
+    restored.offline_apply_downloads(json)
+    assert restored.offline_downloads[0u64].remote_series_id == "series-42"
+}

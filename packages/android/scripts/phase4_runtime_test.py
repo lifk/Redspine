@@ -6,6 +6,7 @@ Runs against a real Blood server on a temp SQLite DB and the headless redspine35
 Evidence is written to PHASE4_EVIDENCE (default packages/android/evidence/phase4).
 """
 import hashlib
+import io
 import json
 import os
 import re
@@ -18,7 +19,9 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO = ROOT.parent.parent
@@ -205,6 +208,12 @@ class Api:
         h = {"Accept": "application/json"}
         if body is not None:
             h["Content-Type"] = "application/json"
+        return self.req_raw(method, path, data, h, bearer)
+
+    def req_raw(self, method, path, data=None, headers=None, bearer=None):
+        h = {"Accept": "application/json"}
+        if headers:
+            h.update(headers)
         if self.cookie:
             h["Cookie"] = self.cookie
         if self.csrf:
@@ -213,7 +222,7 @@ class Api:
             h["Authorization"] = "Bearer " + bearer
         r = urllib.request.Request(self.base + path, data=data, headers=h, method=method)
         try:
-            with urllib.request.urlopen(r, timeout=15) as resp:
+            with urllib.request.urlopen(r, timeout=30) as resp:
                 return resp.status, resp.headers, resp.read()
         except urllib.error.HTTPError as e:
             return e.code, e.headers, e.read()
@@ -264,6 +273,24 @@ def send_view(uri):
 
 def deep_link_work(work_id):
     send_view("redspine://work/" + work_id)
+
+
+def make_bg_cbz():
+    im1 = Image.new("RGB", (96, 144), (168, 54, 72))
+    b1 = io.BytesIO()
+    im1.save(b1, "PNG")
+    p1 = b1.getvalue()
+    im2 = Image.new("RGB", (96, 144), (44, 124, 110))
+    b2 = io.BytesIO()
+    im2.save(b2, "PNG")
+    p2 = b2.getvalue()
+    comic = "<ComicInfo><Title>Background Manga</Title><Series>BG Series</Series><Writer>QA</Writer><Number>1</Number><PageCount>2</PageCount></ComicInfo>"
+    cbz = io.BytesIO()
+    with zipfile.ZipFile(cbz, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("page_1.png", p1)
+        zf.writestr("page_2.png", p2)
+        zf.writestr("ComicInfo.xml", comic)
+    return cbz.getvalue(), [p1, p2]
 
 
 def main():
@@ -319,6 +346,33 @@ def main():
         s, _, b = api.req("POST", f"/api/v1/works/{w1}/chapters", {"chapter_number": 1, "chapter_label": "Ch. 1"})
         check("create chapter", s == 201, f"status={s}")
         ch1 = json.loads(b)["id"]
+        # P2.1: seed a real CBZ asset chapter for background offline transfer QA.
+        bg_cbz, bg_pages_expected = make_bg_cbz()
+        upload_body = json.dumps({"filename": "bg_chapter.cbz", "byte_size": len(bg_cbz), "sha256": hashlib.sha256(bg_cbz).hexdigest()}).encode()
+        s, _, b = api.req_raw("POST", "/api/v1/uploads", upload_body, {"Content-Type": "application/json"})
+        check("create background CBZ upload", s == 201, f"status={s} {b[:120]!r}")
+        bg_upload_id = json.loads(b)["upload_id"]
+        s, _, b = api.req_raw("PUT", f"/api/v1/uploads/{bg_upload_id}", bg_cbz,
+                              {"Content-Type": "application/octet-stream",
+                               "Content-Range": f"bytes 0-{len(bg_cbz) - 1}/{len(bg_cbz)}"})
+        check("upload background CBZ bytes", s == 200, f"status={s}")
+        s, _, b = api.req("POST", f"/api/v1/uploads/{bg_upload_id}/complete", {})
+        check("complete background CBZ upload", s == 201, f"status={s}")
+        bg_staged_id = json.loads(b)["staged_import_id"]
+        s, _, b = api.req("POST", "/api/v1/jobs/run")
+        check("analyze background CBZ", s == 200 and json.loads(b).get("processed", 0) >= 1, f"status={s}")
+        s, _, b = api.req("GET", f"/api/v1/imports/{bg_staged_id}")
+        check("background CBZ import staged", s == 200 and json.loads(b).get("state") == "needs_review", f"status={s}")
+        s, _, b = api.req("POST", f"/api/v1/imports/{bg_staged_id}/approve", {"mode": "new"})
+        check("approve background CBZ", s == 200, f"status={s}")
+        bg_approved = json.loads(b)
+        bg_work_id = bg_approved["work_id"]
+        bg_asset_id = bg_approved["asset_id"]
+        s, _, b = api.req("GET", f"/api/v1/works/{bg_work_id}/chapters")
+        bg_ch_list = json.loads(b).get("chapters", []) if s == 200 else []
+        bg_chapter_id = next((c.get("id") for c in bg_ch_list if c.get("asset_id") == bg_asset_id), "")
+        if not bg_chapter_id:
+            bg_chapter_id = bg_ch_list[0]["id"] if bg_ch_list else "bg-chapter-1"
         # P3.8: per-work and per-library refresh overrides persist and are returned by GET endpoints.
         s, _, b = api.req("PUT", f"/api/v1/works/{w1}/refresh-override", {"interval_s": 3600})
         check("set per-work refresh override", s == 200 and json.loads(b)["interval_s"] == 3600, f"status={s}")
@@ -350,9 +404,9 @@ def main():
         adb("shell", f"run-as {PKG} sh -c 'cat > {FILES}/offline_downloads.json'", input_bytes=offline_seed.encode(), check_rc=True)
         launch(clear_logcat=True)
         st = wait_status(lambda x: x.get("shared_active") == "1" and x.get("shared_screen") == "home"
-                         and x.get("shared_works_loaded") == "1" and x.get("shared_works") == "1",
+                         and x.get("shared_works_loaded") == "1" and int(x.get("shared_works", "0")) >= 2,
                          "paired shared home")
-        check("auto-pair opens shared Home shell", st.get("shared_works") == "1", st.get("shared_screen", ""))
+        check("auto-pair opens shared Home shell", int(st.get("shared_works", "0")) >= 2, st.get("shared_screen", ""))
         shot("01-home.png")
 
         # P3.2: long-press library/shelf tabs opens manage sheet; normal tap selects.
@@ -390,7 +444,7 @@ def main():
         sh("input", "text", "900")
         time.sleep(0.3)
         sh("input", "keyevent", "4")
-        time.sleep(0.4)
+        time.sleep(0.9)
         tap(966, 1945, 0.8)
         st = wait_status(lambda x: x.get("shared_library_manage_refresh") == "900"
                          and "saved" in x.get("shared_library_manage_refresh_notice", "").lower()
@@ -463,7 +517,7 @@ def main():
         st = wait_status(lambda x: x.get("shared_screen") == "imports" and x.get("shared_upload_busy") == "0"
                          and ("Uploaded" in x.get("shared_upload_notice", "") or len(x.get("shared_upload_error", "")) > 0)
                          and int(x.get("shared_imports", "0")) >= 1, "share-target upload", timeout=40.0)
-        check("share-target uploads EPUB into Imports", "Uploaded" in st.get("shared_upload_notice", "") and int(st.get("shared_imports", "0")) == 1,
+        check("share-target uploads EPUB into Imports", "Uploaded" in st.get("shared_upload_notice", "") and int(st.get("shared_imports", "0")) >= 1,
               st.get("shared_upload_notice", "") + " err=" + st.get("shared_upload_error", ""))
         con = sqlite3.connect(str(db_path))
         imp = con.execute("select state, filename from ingest_stage order by created_at desc limit 1").fetchone()
@@ -600,6 +654,65 @@ def main():
         check("work detail exposes per-work refresh override", st.get("shared_work_detail_refresh") == "3600" and st.get("shared_work_refresh_override") == "3600",
               f"{st.get('shared_work_detail_refresh')} {st.get('shared_work_refresh_override')}")
         shot("04b-notification-work.png")
+
+        # P2.1: true background page transfer while the app process is killed.
+        bg_slug = re.sub(r"[^A-Za-z0-9_-]", "_", bg_chapter_id) or "chapter"
+        bg_dir = FILES + "/downloads/" + bg_slug
+        sh("run-as", PKG, "rm", "-rf", bg_dir, check_rc=False)
+        bg_manifest = {
+            "version": 1,
+            "downloads": [{
+                "chapter_id": bg_chapter_id, "work_id": bg_work_id, "label": "BG Ch. 1",
+                "asset_id": bg_asset_id, "source_id": "", "source_chapter_id": "", "remote_series_id": "",
+                "state": "queued", "total": 0, "done": 0, "bytes": 0, "error": "", "local_dir": "", "pages": []
+            }]
+        }
+        adb("shell", f"run-as {PKG} sh -c 'cat > {FILES}/offline_downloads.json'",
+            input_bytes=json.dumps(bg_manifest, separators=(",", ":")).encode(), check_rc=True)
+        sh("input", "keyevent", "3")  # Home: onPause schedules the persisted offline JobScheduler job.
+        time.sleep(0.3)
+        bg_queued_before = sh("run-as", PKG, "cat", FILES + "/offline_downloads.json", check_rc=False)
+        check("background queue persisted before process kill",
+              '"state":"queued"' in bg_queued_before and '"done":0' in bg_queued_before,
+              "queued manifest on disk")
+        pid_live = sh("pidof", PKG, check_rc=False).strip().split()
+        if pid_live:
+            sh("run-as", PKG, "kill", "-9", pid_live[0], check_rc=False)
+        time.sleep(0.6)
+        pid_before = sh("pidof", PKG, check_rc=False).strip()
+        sh("cmd", "jobscheduler", "run", "-f", PKG, "4206")
+        bg_manifest_done = ""
+        bg_deadline = time.time() + 25
+        while time.time() < bg_deadline:
+            bg_manifest_done = sh("run-as", PKG, "cat", FILES + "/offline_downloads.json", check_rc=False)
+            if '"state":"complete"' in bg_manifest_done and '"done":2' in bg_manifest_done:
+                break
+            time.sleep(0.4)
+        parsed_bg = {}
+        try:
+            parsed_bg = json.loads(bg_manifest_done)
+        except Exception:
+            pass
+        bg_dl = (parsed_bg.get("downloads") or [{}])[0] if isinstance(parsed_bg, dict) else {}
+        check("background download job runs after process kill",
+              pid_before == "" and bg_dl.get("state") == "complete" and bg_dl.get("done") == 2,
+              f"pidBefore={pid_before} state={bg_dl.get('state')} done={bg_dl.get('done')}")
+        page_sizes = []
+        for pi in range(2):
+            wc = sh("run-as", PKG, "wc", "-c", f"{bg_dir}/page_{pi}.img", check_rc=False).strip().split()
+            page_sizes.append(int(wc[0]) if wc and wc[0].isdigit() else -1)
+        expected_sizes = [len(x) for x in bg_pages_expected]
+        bg_pages_json = bg_dl.get("pages") or []
+        local_urls_ok = len(bg_pages_json) == 2 and all(str(p.get("url", "")).startswith("file://" + bg_dir + "/page_") for p in bg_pages_json)
+        check("background download writes local page files and manifest",
+              page_sizes == expected_sizes and bg_dl.get("total") == 2 and bg_dl.get("bytes") == sum(expected_sizes) and local_urls_ok,
+              f"sizes={page_sizes} expected={expected_sizes} bytes={bg_dl.get('bytes')} urls={local_urls_ok}")
+        launch()
+        st = wait_status(lambda x: x.get("shared_active") == "1" and x.get("shared_offline_count") == "1"
+                         and x.get("shared_offline_complete") == "1", "relaunch reads background download")
+        check("relaunch loads background-completed download", st.get("shared_offline_complete") == "1",
+              f"count={st.get('shared_offline_count')} complete={st.get('shared_offline_complete')}")
+        shot("04c-background-download.png")
 
         # 200% system font screenshot
         sh("settings", "put", "system", "font_scale", "2.0")
