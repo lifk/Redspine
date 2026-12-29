@@ -5,6 +5,37 @@
 **Source:** three read-only comparison audits against Mihon `main` (`/tmp/opencode/mihon`) and LNReader `master` (2.1.5 + plugin repo), synthesized with the current Redspine codebase.  
 **Related:** [15-unified-roadmap.md](15-unified-roadmap.md), [14-manga-and-light-novels.md](14-manga-and-light-novels.md), [13-screen-catalog.md](13-screen-catalog.md), [11-visual-revamp-obsidian-crimson.md](11-visual-revamp-obsidian-crimson.md), [18-blood-android-performance-survey-2026-12-29.md](../research/18-blood-android-performance-survey-2026-12-29.md).
 
+## Implementation status (2026-12-29 session)
+
+**Phase 1 — core implemented (partial where noted):**
+- **P1.1/P1.2 done in model + Android host:** per-chapter local progress/debounce/flush on close and scroll stop, restore saved page/scroll, combined-index spans with per-span local counters and titles, on-demand next-chapter append near the last 5 pages, per-chapter finished writes, HUD Next without completion, transition card/loading/error/retry, offline outbox progress writes; model tests cover restore, debounce payload, local vs combined indices, close flush, completion, paged transition.
+- **P1.3 done in model + Android persistence:** shared reader prefs file (`shared_reader_prefs.txt`) with theme (Obsidian/Sepia/Paper/OLED/Warm), typeface, real font size, line/paragraph/margin/alignment, default manga mode, per-work mode overrides, double-tap toggle, keep-awake, progress visibility, tap-zone scheme, auto-scroll, Wi-Fi-only prefetch, haptics/reduce-motion, pinned/favorite/catalog view state; shared Options wired live and reset; native reader prefs stay compatible.
+- **P1.4 done in model + shared scene:** horizontal paged reader with drag/swipe snap, edge resistance, tap zones/keys, RTL/LTR mapping, spread pairing only on wide/landscape/foldable viewports, transition page, logical-page preservation. (Pinch/pan within paged mode uses the shared zoom model; device polish still needs a dedicated pass.)
+- **P1.5 implemented:** unified 50–300% zoom, pan X/Y clamping to edges, anchored double-tap, pan while zoomed, native pinch pan Y plumbing, 2048px active-page decode when zoomed (1536px otherwise), resize/fold pan clamp and scroll anchor. Host/Java gesture bridges updated; emulator measurement pass still pending.
+- **P1.6 implemented (except long-press):** HUD chapters drawer, scrubbable progress bar, chapter/download/page actions sheet, settings sheet (tap zones, volume invert, auto-scroll, keep awake, progress visibility, brightness dim), one-time tap hint, theme/background, hardware keys/volume mapping, keep-awake flag, host auto-scroll, bookmark toggle (local persisted). Long-press context actions and cover-from-page/source-browser open remain follow-ups.
+- **P1.7 implemented:** per-page loading/error/retry state wired to image queue failures, tried-key cleanup, immediate manual retry, metered-network detection + Wi-Fi-only ahead window (3/1 vs 8/4) and HUD notice.
+- **P1.8 partial:** system font scale plumbed to reader text with clamp, labels on reader controls/images, width/fold re-anchor and cutout-aware HUD insets; full app-wide font scale and TalkBack checklist remain.
+- **Verification:** `blood check` OK; client model **132/132**; Android core **56/56**; offline gate **PASS=20 FAIL=0** (web real smoke OK); Android APK/Cdylib build compiled successfully (artifacts restored to pre-existing dirty state).
+
+**Phase 2 — substantial first pass:**
+- **P2.1 client/host v1:** persistent chapter download queue/manifest (queued/downloading/paused/error/complete), page-by-page download via `OFFLINE_PAGE` into app-private `downloads/`, per-row and reader download/remove/pause/retry actions, offline chapter open using local `file://` pages, download-unread, JSON persistence across restart; image queue reads local files. Partial-file directory GC and background notification polish remain.
+- **P2.2 implemented:** bounded on-device image disk cache (atomic writes, 7-day TTL, 200 MiB LRU prune, clear + usage), local `file://` support, storage summary/clear UI. Server ETag/Cache-Control honoring remains a follow-up.
+- **P2.3 implemented (host GET mirror):** successful GETs for works/overview/collections/libraries are mirrored per path; offline/failed requests fall back to cached JSON (used for Library/Work Detail/Chapters when server unreachable). Offline banner styling and mutation queue UX remain.
+- **P2.4 partial:** storage summary + clear cache/delete downloads in Options; files freed on cache clear; download folder removal/free-space warning still pending.
+
+**Phase 3 — first pass:**
+- **P3.1 implemented:** unread/reading/finished/started/downloaded/has-chapters/favorite/source/language filters, field search tokens (`author:`, `series:`, `genre:`, `source:`, `lang:`, `unread:`, `downloaded:`, `reading:`, `finished:`, `rating:`), plain search sanitized for server, expanded sorts (title/author/series/rating/unread/updated/random + direction), persisted view state, clear/reset.
+- **P3.2 partial:** library top tabs, pin ordering, favorites toggle/filter persisted; per-tab separate sort/filter profiles and default library setting remain.
+- **P3.3 implemented on phone/fold:** selection mode toggle, select page, invert page, bulk mark read/unread, add to library/shelf, delete with confirm/undo-ready notices; mobile bulk bar now visible.
+- **P3.4 implemented (client):** chapter search/filter/sort, volume/scanlator parsing/display, gap detection notice, bookmark indicator/filter, multi-select and sequential batch mark read/unread, mark-previous, download action. Server-side scanlator/group schema and 1000-row virtualization still to verify.
+- **P3.5–P3.8 not yet implemented:** personal work-level status/rating/notes/tags editing, History screen/API, Updates feed and scheduled refresh/notifications remain TODO.
+
+**Phase 4 — partial:**
+- **P4.1 partial:** Options search index/jump, reader/storage/offline/export/diagnostics/accessibility controls, haptics/reduce-motion persisted; full section reorganization/theme choice/system font toggle remain.
+- **P4.4 partial:** Export JSON/CSV via Android download/share bridge, diagnostics report redacting secrets, storage summary; backup restore UI flow/diagnostics copy/share polish remain.
+- **P4.5 partial:** incognito reading skips progress writes, chapter status changes, outbox and history; app lock/biometric/secure screen/deep links/share-target remain.
+- **P4.2/P4.3/P4.6 not yet implemented:** top-level Updates/History IA + pull-to-refresh/haptics polish, tracker integration, localization/TalkBack/hardware soak remain TODO.
+
 ## Ordering rule
 
 **Do the app/reader experience first; leave the plugin/source ecosystem for last.** The three existing descriptors (`asura-scans`, `novgo-net`, `gutendex-books`) plus CBZ/EPUB/PDF fixtures are enough to build and verify everything in Phases 1–4. Specific plugin ports are owned by the user after they are happy with the app; Phase 5 defines the source/plugin platform and handoff gates so plugin work is not blocked by — or blocking — app polish.

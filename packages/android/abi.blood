@@ -39,6 +39,7 @@ struct AppHost {
     last_reader_retry_nonce: u64
     keep_awake_applied: bool
     last_auto_scroll_ns: u64
+    last_storage_scan_ns: u64
     reader_scroll_key: str
     reader_scroll_track_chapter: str
     reader_scroll_track_preview: str
@@ -84,6 +85,8 @@ struct AppHost {
     covers_pending: bool
     last_status_tick_ns: u64
     client_req_pending: u64
+    client_req_path: str
+    client_req_mirror_ok: bool
     open_stage: u8
     open_req_id: u64
     open_work_id: str
@@ -188,6 +191,9 @@ pub shareable extern service AndroidImgQ {
     priv fn retain(payload: [u8]) = "redspine_android_imgq_retain";
     priv fn busy() -> u64 = "redspine_android_imgq_busy";
     priv fn clear() = "redspine_android_imgq_clear";
+    priv fn set_cache_dir(dir: [u8]) = "redspine_android_imgq_set_cache_dir";
+    priv fn cache_bytes() -> u64 = "redspine_android_imgq_cache_bytes";
+    priv fn cache_clear() -> u64 = "redspine_android_imgq_cache_clear";
 }
 
 /// GPU external-slot upload that adopts an async-queue RGBA allocation (zero copy).
@@ -320,6 +326,18 @@ priv fn status_path() -> str needs { AndroidPlatform } { app_path("status.txt") 
 priv fn outbox_path() -> str needs { AndroidPlatform } { app_path("outbox.txt") }
 
 priv fn shared_prefs_path() -> str needs { AndroidPlatform } { app_path("shared_reader_prefs.txt") }
+priv fn offline_manifest_path() -> str needs { AndroidPlatform } { app_path("offline_downloads.json") }
+priv fn offline_root_dir() -> str needs { AndroidPlatform } { app_path("downloads") }
+
+priv fn offline_chapter_slug(id: str) -> str {
+    let out = ""
+    for i in 0..id.len {
+        let b = id.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8
+        if ok { out.push(id[i..i + 1u64].clone()) } else { out.push("_") }
+    }
+    if out.len() == 0u64 { "chapter".clone() } else { out }
+}
 priv fn books_dir() -> str needs { AndroidPlatform } { app_path("books") }
 
 priv fn ensure_files_dir() needs { std.sys.Fs, AndroidPlatform } {
@@ -328,6 +346,38 @@ priv fn ensure_files_dir() needs { std.sys.Fs, AndroidPlatform } {
     let books = books_dir()
     let _: bool = try { std.sys.Fs.make_dir_all(books)?; true } catch { _ => false }
     let _: bool = try { std.sys.Fs.create_dir(books)?; true } catch { _ => false }
+    let mirror = app_path("mirror")
+    let _: bool = try { std.sys.Fs.make_dir_all(mirror)?; true } catch { _ => false }
+    let downloads = offline_root_dir()
+    let _: bool = try { std.sys.Fs.make_dir_all(downloads)?; true } catch { _ => false }
+}
+
+priv fn mirror_slug(path: str) -> str {
+    let h = 1469598103934665603u64
+    for i in 0..path.len {
+        h = (h ^ path.byte(i).to_u64()) * 1099511628211u64
+    }
+    let out = ""
+    let digits = "0123456789abcdef"
+    let shift = 60i64
+    while shift >= 0i64 {
+        let nib = (h >> shift.to_u64()) & 15u64
+        out.push(digits[nib..nib + 1u64].clone())
+        shift = shift - 4i64
+    }
+    out
+}
+
+priv fn mirror_path(path: str) -> str needs { AndroidPlatform } {
+    let out = app_path("mirror")
+    out.push("/")
+    out.push(mirror_slug(path))
+    out.push(".json")
+    out
+}
+
+priv fn mirrorable_get_path(path: str) -> bool {
+    path.starts_with("/api/v1/works") || path.starts_with("/api/v1/overview") || path.starts_with("/api/v1/collections") || path.starts_with("/api/v1/libraries") || path.starts_with("/api/v1/shelves")
 }
 
 priv fn read_config_text() -> Option<str> needs { std.sys.Fs, AndroidPlatform } {
@@ -2782,6 +2832,52 @@ priv fn advance_client_media(mut h: AppHost) -> bool needs { std.sys.Net, std.sy
     }
 }
 
+priv fn handle_offline_page_request(mut h: AppHost, path: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidPlatform } {
+    let cid = h.client.offline_active_id.clone()
+    let pi = h.client.offline_active_page
+    if cid.len() == 0u64 {
+        h.client.on_response(0u32, "No active download".clone())
+        return
+    }
+    let dir = offline_root_dir()
+    dir.push("/")
+    dir.push(offline_chapter_slug(cid))
+    let root = offline_root_dir()
+    let _: bool = try { std.sys.Fs.make_dir_all(root.clone())?; true } catch { _ => false }
+    let _: bool = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+    let file = dir.clone()
+    file.push("/page_")
+    file.push_u64(pi)
+    file.push(".img")
+    let reply = http_request("GET", h.state.server_url.clone(), path.clone(), h.state.token.clone(), "", h.state.ca_file.clone())
+    if !reply.connected {
+        let err_body = std.json.encode(MediaProblem { code: "network_error".clone(), detail: "Download failed: ${reply.error}".clone() })
+        h.client.on_response(0u32, err_body)
+        return
+    }
+    if reply.status != 200u16 || reply.body.len() == 0u64 {
+        let status = if reply.status >= 100u16 { reply.status.to_u32() } else { 500u32 }
+        h.client.on_response(status, "Could not download page".clone())
+        return
+    }
+    let wrote = try { std.sys.Fs.write_atomic(file.clone(), reply.body.view_of())?; true } catch { _ => false }
+    if !wrote {
+        h.client.on_response(500u32, "Could not save downloaded page".clone())
+        return
+    }
+    let local = "file://"
+    local.push(file.clone())
+    let body = ""
+    body.push("{\"local_path\":\"")
+    body.push(local.clone())
+    body.push("\",\"local_dir\":\"")
+    body.push(dir.clone())
+    body.push("\",\"bytes\":")
+    body.push_u64(reply.body.len())
+    body.push("}")
+    h.client.on_response(200u32, body)
+}
+
 priv fn handle_download_request(mut h: AppHost, path: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidPlatform } {
     let name = if h.client.download_asset_name.len() > 0u64 { h.client.download_asset_name.clone() } else { "redspine-download.bin".clone() }
     let mime = if h.client.download_asset_mime.len() > 0u64 { h.client.download_asset_mime.clone() } else { "application/octet-stream".clone() }
@@ -3071,7 +3167,7 @@ priv fn sync_client_platform_fields(mut h: AppHost) needs { AndroidPlatform } {
     h.client.app_update_download_error = h.state.update_download_error.clone()
 }
 
-priv fn start_client_session(mut h: AppHost) needs { AndroidPlatform, std.sys.Fs } {
+priv fn start_client_session(mut h: AppHost) needs { AndroidPlatform, std.sys.Fs, AndroidImgQ } {
     if h.client_started { return }
     h.client_started = true
     h.client = redspine_client.model.Model {}
@@ -3090,6 +3186,14 @@ priv fn start_client_session(mut h: AppHost) needs { AndroidPlatform, std.sys.Fs
         .None => {}
     }
     h.client.app_reader_prefs_dirty = false
+    match read_text_path(offline_manifest_path()) {
+        .Some(t) => { h.client.offline_apply_downloads(t) }
+        .None => {}
+    }
+    let cache_dir = app_files_dir()
+    cache_dir.push("/image_cache")
+    let cache_dir_b: [u8] = cache_dir
+    AndroidImgQ.set_cache_dir(cache_dir_b)
     h.client.inset_top = 24.0
     h.client.inset_bottom = 0.0
     h.client.inset_left = 0.0
@@ -3179,7 +3283,7 @@ priv fn apply_client_reader_prefs(mut h: AppHost) needs { std.sys.Fs, AndroidKey
     let _ = write_file(shared_prefs_path(), redspine_client.model.shared_reader_prefs_text(h.client))
 }
 
-priv fn complete_client_request(mut h: AppHost, handle: std.ffi.MutPtr<u8>) needs { AndroidHttps } {
+priv fn complete_client_request(mut h: AppHost, handle: std.ffi.MutPtr<u8>) needs { AndroidHttps, std.sys.Fs, AndroidPlatform } {
     let status_i = AndroidHttps.status(handle)
     let blen = AndroidHttps.body_len(handle)
     let body_buf = std.bytes.Bytes.zeroed(if blen > 0u64 { blen } else { 1u64 })
@@ -3187,11 +3291,30 @@ priv fn complete_client_request(mut h: AppHost, handle: std.ffi.MutPtr<u8>) need
         let _ = AndroidHttps.body_copy(handle, mut body_buf.slice_mut(0u64, blen))
     }
     AndroidHttps.release(handle)
+    let mut_mirror_ok = h.client_req_mirror_ok
+    let mut_req_path = h.client_req_path.clone()
+    h.client_req_path = ""
+    h.client_req_mirror_ok = false
     let status: u32 = if status_i >= 100i64 && status_i <= 599i64 { status_i.to_u64().to_u32() } else { 0u32 }
     let body_text: str = if status_i >= 100i64 && blen > 0u64 {
         try { std.bytes.to_str(body_buf.view_of()[0..blen])? } catch { _ => "".clone() }
     } else {
         "".clone()
+    }
+    if mut_mirror_ok && mut_req_path.len() > 0u64 {
+        if status == 200u32 {
+            let _ = write_file(mirror_path(mut_req_path.clone()), body_text.clone())
+            h.client.offline_mirror_used = false
+        } else {
+            match read_text_path(mirror_path(mut_req_path.clone())) {
+                .Some(cached) => {
+                    status = 200u32
+                    body_text = cached
+                    h.client.offline_mirror_used = true
+                }
+                .None => { h.client.offline_mirror_used = false }
+            }
+        }
     }
     h.client.on_response(status, body_text)
 }
@@ -3238,6 +3361,11 @@ priv fn service_client_requests(mut h: AppHost) -> bool needs { std.sys.Net, std
             changed = true
             continue
         }
+        if method == "OFFLINE_PAGE" {
+            handle_offline_page_request(mut h, path.clone())
+            changed = true
+            continue
+        }
         if path == "/api/v1/auth/web-logout" {
             h.client.on_response(204u32, "".clone())
             changed = true
@@ -3246,6 +3374,7 @@ priv fn service_client_requests(mut h: AppHost) -> bool needs { std.sys.Net, std
                 .Some(a) => a.tls
                 .None => false,
             }
+            let mirror_ok = method == "GET" && mirrorable_get_path(path.clone())
             if tls {
                 let full_url = "${h.state.server_url}${path}"
                 let method_b: [u8] = method
@@ -3256,17 +3385,38 @@ priv fn service_client_requests(mut h: AppHost) -> bool needs { std.sys.Net, std
                 let empty_b: [u8] = ""
                 let rid = AndroidHttps.start(method_b, url_b, token_b, body_b, 15000u32, ca_b, empty_b, empty_b)
                 if rid == 0u64 {
-                    h.client.on_response(0u32, "".clone())
+                    let mut_status = 0u32
+                    let mut_body = "".clone()
+                    if mirror_ok {
+                        match read_text_path(mirror_path(path.clone())) {
+                            .Some(cached) => { mut_status = 200u32; mut_body = cached; h.client.offline_mirror_used = true }
+                            .None => {}
+                        }
+                    }
+                    h.client.on_response(mut_status, mut_body)
                     changed = true
                 } else {
                     h.client_req_pending = rid
+                    h.client_req_path = path.clone()
+                    h.client_req_mirror_ok = mirror_ok
                     return true
                 }
             } else {
                 let reply = http_request(method.clone(), h.state.server_url.clone(), path.clone(), h.state.token.clone(), req.body.clone(), h.state.ca_file.clone())
                 if reply.connected {
                     let body_text = try { std.bytes.to_str(reply.body.view_of())? } catch { _ => "".clone() }
+                    if mirror_ok {
+                        if reply.status == 200u16 {
+                            let _ = write_file(mirror_path(path.clone()), body_text.clone())
+                            h.client.offline_mirror_used = false
+                        }
+                    }
                     h.client.on_response(reply.status.to_u32(), body_text)
+                } else if mirror_ok {
+                    match read_text_path(mirror_path(path.clone())) {
+                        .Some(cached) => { h.client.offline_mirror_used = true; h.client.on_response(200u32, cached) }
+                        .None => { h.client.offline_mirror_used = false; h.client.on_response(0u32, "".clone()) }
+                    }
                 } else {
                     h.client.on_response(0u32, "".clone())
                 }
@@ -3570,7 +3720,7 @@ priv fn client_auth_lost(mut h: AppHost, handle: u64, message: str) -> u32 needs
     native_surface_requests(mut h) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
 }
 
-priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, Pdfium } {
+priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, AndroidImgQ, Pdfium } {
     if h.update_check_req != 0u64 {
         match AndroidHttps.poll(h.update_check_req) {
             .Some(req_handle) => {
@@ -3606,6 +3756,25 @@ priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.Win
         h.client_surface.inner.window.invalidate()
     }
     apply_client_reader_prefs(mut h)
+    if h.client.offline_dirty {
+        let text = redspine_client.model.offline_downloads_json(h.client)
+        if write_file(offline_manifest_path(), text) { h.client.offline_dirty = false }
+    }
+    if h.client.want_clear_image_cache {
+        let freed = AndroidImgQ.cache_clear()
+        h.client.want_clear_image_cache = false
+        h.client.storage_cache_bytes = AndroidImgQ.cache_bytes()
+        let note = "Cleared image cache ("
+        note.push_u64(freed / 1024u64 / 1024u64)
+        note.push(" MiB)")
+        h.client.cache_clear_notice = note
+        h.covers_dirty = true
+    }
+    let scan_now = h.state.now_ns
+    if scan_now >= h.last_storage_scan_ns + 2000000000u64 {
+        h.last_storage_scan_ns = scan_now
+        h.client.storage_cache_bytes = AndroidImgQ.cache_bytes()
+    }
     if h.client.read_request_id.len() > 0u64 {
         let id = h.client.read_request_id.clone()
         h.client.read_request_id = ""
@@ -4028,6 +4197,7 @@ pub fn android_open(snapshot: [u8]) -> u64 {
         last_reader_retry_nonce: 0u64,
         keep_awake_applied: false,
         last_auto_scroll_ns: 0u64,
+        last_storage_scan_ns: 0u64,
         reader_scroll_key: "".clone(),
         reader_scroll_track_chapter: "".clone(),
         reader_scroll_track_preview: "".clone(),
@@ -4073,6 +4243,8 @@ pub fn android_open(snapshot: [u8]) -> u64 {
         covers_pending: false,
         last_status_tick_ns: 0u64,
         client_req_pending: 0u64,
+        client_req_path: "".clone(),
+        client_req_mirror_ok: false,
         open_stage: 0u8,
         open_req_id: 0u64,
         open_work_id: "",

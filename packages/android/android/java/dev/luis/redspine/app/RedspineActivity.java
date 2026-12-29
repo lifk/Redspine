@@ -188,8 +188,11 @@ public class RedspineActivity extends NativeActivity {
                             rpFocusValid = false;
                         } else {
                             rpReaderZoomF = 175.0f;
-                            float dx = (e != null ? e.getRawX() : getWidth() * 0.5f) - getWidth() * 0.5f;
-                            float dy = (e != null ? e.getRawY() : getHeight() * 0.5f) - getHeight() * 0.5f;
+                            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+                            float screenW = dm != null && dm.widthPixels > 0 ? (float) dm.widthPixels : 720.0f;
+                            float screenH = dm != null && dm.heightPixels > 0 ? (float) dm.heightPixels : 1280.0f;
+                            float dx = (e != null ? e.getRawX() : screenW * 0.5f) - screenW * 0.5f;
+                            float dy = (e != null ? e.getRawY() : screenH * 0.5f) - screenH * 0.5f;
                             rpReaderPanX = -dx * 0.75f / rpDensity();
                             rpReaderPanY = -dy * 0.75f / rpDensity();
                             rpReaderPanDirty = true;

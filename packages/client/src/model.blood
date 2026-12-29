@@ -57,6 +57,8 @@ pub enum Await {
     ChapterProgress
     ReaderProgress
     ReaderManifest
+    OfflineManifest
+    OfflinePage
     SourceReaderPages
     ReadStatus
     DeleteWork
@@ -128,6 +130,7 @@ pub struct Work {
     pub unread_chapters: u64 = 0u64
     pub source_id: str = ""
     pub source_name: str = ""
+    pub language: str = ""
 }
 
 pub struct PersonalCollection {
@@ -385,6 +388,8 @@ pub struct ChapterItem {
     pub source_id: str = ""
     pub source_chapter_id: str = ""
     pub published_at: str = ""
+    pub volume_number: f64 = 0.0
+    pub scanlator: str = ""
 }
 
 pub struct CbzPageItem {
@@ -398,6 +403,576 @@ pub struct CbzPageItem {
     pub crop_y: u64 = 0u64
     pub crop_h: u64 = 0u64
     pub asset_id: str = ""
+}
+
+pub struct OfflineDownload {
+    pub chapter_id: str = ""
+    pub work_id: str = ""
+    pub label: str = ""
+    pub asset_id: str = ""
+    pub source_id: str = ""
+    pub source_chapter_id: str = ""
+    pub state: str = "queued"
+    pub pages: Vec<CbzPageItem> = []
+    pub total: u64 = 0u64
+    pub done: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub error: str = ""
+    pub local_dir: str = ""
+}
+
+pub fn offline_download_index(s: Model, chapter_id: str) -> Option<u64> {
+    let cid = chapter_id.trim()
+    if cid.len() == 0u64 { return Option.None }
+    for i in 0..s.offline_downloads.len() {
+        if s.offline_downloads[i].chapter_id == cid { return Option.Some(i) }
+    }
+    Option.None
+}
+
+pub fn offline_is_downloaded(s: Model, chapter_id: str) -> bool {
+    match offline_download_index(s, chapter_id) {
+        .Some(i) => s.offline_downloads[i].state == "complete" && s.offline_downloads[i].pages.len() > 0u64,
+        .None => false,
+    }
+}
+
+pub fn offline_download_state(s: Model, chapter_id: str) -> str {
+    match offline_download_index(s, chapter_id) {
+        .Some(i) => s.offline_downloads[i].state.clone(),
+        .None => "".clone(),
+    }
+}
+
+pub fn offline_chapter_progress(s: Model, chapter_id: str) -> u64 {
+    match offline_download_index(s, chapter_id) {
+        .Some(i) => {
+            let d = s.offline_downloads[i]
+            if d.total == 0u64 { 0u64 } else if d.done >= d.total { 100u64 } else { (d.done * 100u64) / d.total }
+        }
+        .None => 0u64,
+    }
+}
+
+pub fn offline_total_bytes(s: Model) -> u64 {
+    let total = 0u64
+    for i in 0..s.offline_downloads.len() {
+        total = total + s.offline_downloads[i].bytes
+    }
+    total
+}
+
+pub fn offline_complete_count(s: Model) -> u64 {
+    let n = 0u64
+    for i in 0..s.offline_downloads.len() {
+        if s.offline_downloads[i].state == "complete" { n = n + 1u64 }
+    }
+    n
+}
+
+pub fn offline_active_count(s: Model) -> u64 {
+    let n = 0u64
+    for i in 0..s.offline_downloads.len() {
+        let st = s.offline_downloads[i].state
+        if st == "queued" || st == "downloading" || st == "paused" { n = n + 1u64 }
+    }
+    n
+}
+
+pub fn offline_page_json(p: CbzPageItem) -> std.json.Value {
+    let o = std.json.object()
+    o.push("index", std.json.Value.from_u64(p.index))
+    o.push("name", json_str(p.name))
+    o.push("content_type", json_str(p.content_type))
+    o.push("byte_size", std.json.Value.from_u64(p.byte_size))
+    o.push("width", std.json.Value.from_u64(p.width))
+    o.push("height", std.json.Value.from_u64(p.height))
+    o.push("url", json_str(p.url))
+    o.push("crop_y", std.json.Value.from_u64(p.crop_y))
+    o.push("crop_h", std.json.Value.from_u64(p.crop_h))
+    o.push("asset_id", json_str(p.asset_id))
+    o.finish()
+}
+
+pub fn offline_downloads_json(s: Model) -> str {
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..s.offline_downloads.len() {
+        let d = s.offline_downloads[i]
+        let o = std.json.object()
+        o.push("chapter_id", json_str(d.chapter_id))
+        o.push("work_id", json_str(d.work_id))
+        o.push("label", json_str(d.label))
+        o.push("asset_id", json_str(d.asset_id))
+        o.push("source_id", json_str(d.source_id))
+        o.push("source_chapter_id", json_str(d.source_chapter_id))
+        o.push("state", json_str(d.state))
+        o.push("total", std.json.Value.from_u64(d.total))
+        o.push("done", std.json.Value.from_u64(d.done))
+        o.push("bytes", std.json.Value.from_u64(d.bytes))
+        o.push("error", json_str(d.error))
+        o.push("local_dir", json_str(d.local_dir))
+        let plist: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for pi in 0..d.pages.len() { std.buf.push(mut plist, offline_page_json(d.pages[pi].clone())) }
+        o.push("pages", std.json.Value.List { items: move plist })
+        std.buf.push(mut list, o.finish())
+    }
+    let root = std.json.object()
+    root.push("version", std.json.Value.from_u64(1u64))
+    root.push("downloads", std.json.Value.List { items: move list })
+    root.finish().encode()
+}
+
+pub fn parse_offline_page(v: std.json.Value) -> CbzPageItem {
+    CbzPageItem {
+        index: field_u64(v, "index"),
+        name: field_str(v, "name"),
+        content_type: field_str(v, "content_type"),
+        byte_size: field_u64(v, "byte_size"),
+        width: field_u64(v, "width"),
+        height: field_u64(v, "height"),
+        url: field_str(v, "url"),
+        crop_y: field_u64(v, "crop_y"),
+        crop_h: field_u64(v, "crop_h"),
+        asset_id: field_str(v, "asset_id"),
+    }
+}
+
+pub fn parse_offline_downloads(body: str) -> Vec<OfflineDownload> {
+    let out: Vec<OfflineDownload> = []
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return out }
+    if !(v is .Object) { return out }
+    let list_opt = v.get_view("downloads") ?? std.json.Value.Null
+    if list_opt is .List {
+        let n = list_opt.len()
+        for i in 0..n {
+            let d = list_opt.at(i) ?? std.json.Value.Null
+            if !(d is .Object) { continue }
+            let cid = field_str(d, "chapter_id")
+            if cid.len() == 0u64 { continue }
+            let pages: Vec<CbzPageItem> = []
+            if d.get_view("pages") is .Some(pl) && pl is .List {
+                for pi in 0..pl.len() {
+                    let pv = pl.at(pi) ?? std.json.Value.Null
+                    if pv is .Object { pages.push(parse_offline_page(pv)) }
+                }
+            }
+            let st = field_str(d, "state")
+            let state = if st == "complete" || st == "error" || st == "paused" { st } else { "queued".clone() }
+            out.push(OfflineDownload {
+                chapter_id: cid,
+                work_id: field_str(d, "work_id"),
+                label: field_str(d, "label"),
+                asset_id: field_str(d, "asset_id"),
+                source_id: field_str(d, "source_id"),
+                source_chapter_id: field_str(d, "source_chapter_id"),
+                state: if state == "downloading" { "queued".clone() } else { state },
+                pages: move pages,
+                total: field_u64(d, "total"),
+                done: field_u64(d, "done"),
+                bytes: field_u64(d, "bytes"),
+                error: field_str(d, "error"),
+                local_dir: field_str(d, "local_dir"),
+            })
+        }
+    }
+    out
+}
+
+pub fn Model.offline_apply_downloads(mut m: Model, body: str) {
+    if body.trim().len() == 0u64 { return }
+    let parsed = parse_offline_downloads(body)
+    if parsed.len() > 0u64 {
+        m.offline_downloads = move parsed
+        m.offline_dirty = false
+        m.offline_pump()
+    }
+}
+
+priv fn Model.offline_touch(mut m: Model) { m.offline_dirty = true }
+
+priv fn Model.offline_ensure_entry(mut m: Model, chapter_id: str, work_id: str, label: str, asset_id: str, source_id: str, source_chapter_id: str) -> Option<u64> {
+    let cid = chapter_id.trim().clone()
+    if cid.len() == 0u64 { return Option.None }
+    match offline_download_index(m, cid.clone()) {
+        .Some(i) => {
+            if m.offline_downloads[i].state == "complete" { return Option.Some(i) }
+            let d = m.offline_downloads[i].clone()
+            m.offline_downloads[i] = OfflineDownload {
+                chapter_id: d.chapter_id, work_id: if work_id.len() > 0u64 { work_id } else { d.work_id },
+                label: if label.len() > 0u64 { label } else { d.label },
+                asset_id: if asset_id.len() > 0u64 { asset_id } else { d.asset_id },
+                source_id: if source_id.len() > 0u64 { source_id } else { d.source_id },
+                source_chapter_id: if source_chapter_id.len() > 0u64 { source_chapter_id } else { d.source_chapter_id },
+                state: "queued".clone(), pages: d.pages, total: d.total, done: d.done,
+                bytes: d.bytes, error: "".clone(), local_dir: d.local_dir,
+            }
+            Option.Some(i)
+        }
+        .None => {
+            let idx = m.offline_downloads.len()
+            m.offline_downloads.push(OfflineDownload {
+                chapter_id: cid, work_id: work_id.clone(), label: label.clone(), asset_id: asset_id.clone(),
+                source_id: source_id.clone(), source_chapter_id: source_chapter_id.clone(),
+            })
+            Option.Some(idx)
+        }
+    }
+}
+
+pub fn Model.offline_queue_chapter(mut m: Model, chapter_id: str) {
+    let cid = chapter_id.trim().clone()
+    if cid.len() == 0u64 { return }
+    let found = false
+    for i in 0..m.work_chapters.len() {
+        let ch = m.work_chapters[i].clone()
+        if ch.id == cid {
+            found = true
+            let lbl = if ch.chapter_label.len() > 0u64 { ch.chapter_label.clone() } else if ch.title.len() > 0u64 { ch.title.clone() } else { "Chapter".clone() }
+            let wid = if ch.work_id.len() > 0u64 { ch.work_id.clone() } else { m.work_detail_id.clone() }
+            let _ = m.offline_ensure_entry(cid.clone(), wid, lbl, ch.asset_id.clone(), ch.source_id.clone(), ch.source_chapter_id.clone())
+        }
+    }
+    if !found {
+        m.offline_error = "Chapter is no longer in this book".clone()
+        return
+    }
+    m.offline_error = ""
+    m.offline_notice = "Queued for download".clone()
+    m.offline_touch()
+    m.offline_pump()
+}
+
+pub fn Model.offline_queue_unread(mut m: Model) {
+    let count = m.work_chapters.len()
+    for i in 0..count {
+        let ch = m.work_chapters[i].clone()
+        if ch.status == "unread" || ch.status == "reading" {
+            let lbl = if ch.chapter_label.len() > 0u64 { ch.chapter_label.clone() } else if ch.title.len() > 0u64 { ch.title.clone() } else { "Chapter".clone() }
+            let wid = if ch.work_id.len() > 0u64 { ch.work_id.clone() } else { m.work_detail_id.clone() }
+            let _ = m.offline_ensure_entry(ch.id.clone(), wid, lbl, ch.asset_id.clone(), ch.source_id.clone(), ch.source_chapter_id.clone())
+        }
+    }
+    m.offline_error = ""
+    m.offline_notice = "Queued unread chapters".clone()
+    m.offline_touch()
+    m.offline_pump()
+}
+
+pub fn Model.offline_retry(mut m: Model, chapter_id: str) {
+    match offline_download_index(m, chapter_id.clone()) {
+        .Some(i) => {
+            let d = m.offline_downloads[i].clone()
+            if d.state == "error" || d.state == "paused" {
+                m.offline_downloads[i] = OfflineDownload {
+                    chapter_id: d.chapter_id, work_id: d.work_id, label: d.label,
+                    asset_id: d.asset_id, source_id: d.source_id, source_chapter_id: d.source_chapter_id,
+                    state: "queued".clone(), pages: d.pages, total: d.total, done: d.done,
+                    bytes: d.bytes, error: "".clone(), local_dir: d.local_dir,
+                }
+                m.offline_error = ""
+                m.offline_touch()
+                m.offline_pump()
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn Model.offline_pause(mut m: Model, chapter_id: str) {
+    match offline_download_index(m, chapter_id.clone()) {
+        .Some(i) => {
+            let d = m.offline_downloads[i].clone()
+            if d.state == "queued" || d.state == "downloading" {
+                let mut_state = if d.state == "downloading" { "paused".clone() } else { "paused".clone() }
+                m.offline_downloads[i] = OfflineDownload {
+                    chapter_id: d.chapter_id, work_id: d.work_id, label: d.label,
+                    asset_id: d.asset_id, source_id: d.source_id, source_chapter_id: d.source_chapter_id,
+                    state: mut_state, pages: d.pages, total: d.total, done: d.done,
+                    bytes: d.bytes, error: d.error, local_dir: d.local_dir,
+                }
+                if m.offline_active_id == chapter_id { m.offline_active_id = "" }
+                m.offline_busy = false
+                m.offline_touch()
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn Model.offline_delete(mut m: Model, chapter_id: str) {
+    let cid = chapter_id.trim().clone()
+    if cid.len() == 0u64 { return }
+    if m.offline_active_id == cid {
+        m.offline_active_id = ""
+        m.offline_busy = false
+    }
+    let next: Vec<OfflineDownload> = []
+    for i in 0..m.offline_downloads.len() {
+        if m.offline_downloads[i].chapter_id != cid {
+            next.push(m.offline_downloads[i].clone())
+        }
+    }
+    m.offline_downloads = move next
+    m.offline_touch()
+    m.offline_pump()
+}
+
+pub fn Model.offline_clear_all(mut m: Model) {
+    m.offline_downloads.clear()
+    m.offline_active_id = ""
+    m.offline_busy = false
+    m.offline_error = ""
+    m.offline_notice = "Downloads cleared".clone()
+    m.offline_touch()
+}
+
+pub fn Model.offline_pump(mut m: Model) {
+    if m.offline_busy || m.offline_active_id.len() > 0u64 { return }
+    let n = m.offline_downloads.len()
+    let mut_i: Option<u64> = Option.None
+    for i in 0..n {
+        let st = m.offline_downloads[i].state
+        if st == "queued" {
+            mut_i = Option.Some(i)
+            break
+        }
+    }
+    match mut_i {
+        .None => {}
+        .Some(i) => {
+            let mut_d = m.offline_downloads[i].clone()
+            if mut_d.total > 0u64 && mut_d.done >= mut_d.total && mut_d.pages.len() >= mut_d.total {
+                let mut_done = mut_d.clone()
+                mut_done.state = "complete".clone()
+                mut_done.error = "".clone()
+                m.offline_downloads[i] = mut_done
+                m.offline_notice = "Download complete".clone()
+                m.offline_touch()
+                m.offline_pump()
+                return
+            }
+            if mut_d.pages.len() == 0u64 || mut_d.total == 0u64 {
+                let aid = mut_d.asset_id.clone()
+                if aid.len() > 0u64 {
+                    let path = cbz_manifest_path(aid)
+                    let rid = m.outbox.enqueue("GET", path, "", "", .OfflineManifest)
+                    if rid == 0u64 {
+                        mut_d.state = "error".clone()
+                        mut_d.error = "A request is already in progress".clone()
+                        m.offline_downloads[i] = mut_d
+                        m.offline_touch()
+                        return
+                    }
+                    mut_d.state = "downloading".clone()
+                    mut_d.error = "".clone()
+                    m.offline_downloads[i] = mut_d
+                    m.offline_active_id = m.offline_downloads[i].chapter_id.clone()
+                    m.offline_busy = true
+                    m.offline_active_page = 0u64
+                    m.offline_touch()
+                    return
+                }
+                let sid = mut_d.source_id.clone()
+                let sci = mut_d.source_chapter_id.clone()
+                let mut_series = "".clone()
+                match m.work_detail.clone() {
+                    .Some(wd) => {
+                        if wd.remote_series_id.len() > 0u64 && (wd.source_id.len() == 0u64 || wd.source_id.trim() == sid) {
+                            mut_series = wd.remote_series_id.trim().clone()
+                        }
+                    }
+                    .None => {}
+                }
+                if sid.len() == 0u64 || sci.len() == 0u64 || mut_series.len() == 0u64 {
+                    mut_d.state = "error".clone()
+                    mut_d.error = "No readable source is attached to this chapter".clone()
+                    m.offline_downloads[i] = mut_d
+                    m.offline_touch()
+                    return
+                }
+                let body = source_pages_body(mut_series, sci)
+                let rid = m.outbox.enqueue("POST", source_pages_path(sid), body, m.csrf.clone(), .OfflineManifest)
+                if rid == 0u64 {
+                    mut_d.state = "error".clone()
+                    mut_d.error = "A request is already in progress".clone()
+                    m.offline_downloads[i] = mut_d
+                    m.offline_touch()
+                    return
+                }
+                mut_d.state = "downloading".clone()
+                mut_d.error = "".clone()
+                m.offline_downloads[i] = mut_d
+                m.offline_active_id = m.offline_downloads[i].chapter_id.clone()
+                m.offline_busy = true
+                m.offline_active_page = 0u64
+                m.offline_touch()
+                return
+            }
+            // Download the next page using its source URL (until replaced by a local path).
+            let pi = mut_d.done
+            if pi >= mut_d.pages.len() {
+                mut_d.total = mut_d.pages.len()
+                mut_d.done = mut_d.total
+                m.offline_downloads[i] = mut_d
+                m.offline_touch()
+                m.offline_pump()
+                return
+            }
+            let pg = mut_d.pages[pi].clone()
+            if pg.url.len() == 0u64 {
+                mut_d.state = "error".clone()
+                mut_d.error = "Page has no source URL".clone()
+                m.offline_downloads[i] = mut_d
+                m.offline_touch()
+                return
+            }
+            let rid = m.outbox.enqueue("OFFLINE_PAGE", pg.url.clone(), "", "", .OfflinePage)
+            if rid == 0u64 {
+                mut_d.state = "error".clone()
+                mut_d.error = "A request is already in progress".clone()
+                m.offline_downloads[i] = mut_d
+                m.offline_touch()
+                return
+            }
+            mut_d.state = "downloading".clone()
+            mut_d.error = "".clone()
+            m.offline_downloads[i] = mut_d
+            m.offline_active_id = m.offline_downloads[i].chapter_id.clone()
+            m.offline_active_page = pi
+            m.offline_busy = true
+            m.offline_touch()
+        }
+    }
+}
+
+priv fn Model.on_offline_manifest(mut m: Model, status: u32, body: str) {
+    m.offline_busy = false
+    let cid = m.offline_active_id.clone()
+    m.offline_active_id = ""
+    if status == 401u32 { m.clear_session("Session expired. Please sign in again."); return }
+    match offline_download_index(m, cid.clone()) {
+        .Some(i) => {
+            let mut_d = m.offline_downloads[i].clone()
+            if status == 200u32 || status == 201u32 {
+                let (cnt, mut_pages) = if mut_d.asset_id.len() > 0u64 {
+                    parse_cbz_manifest(body)
+                } else {
+                    let ps = parse_source_pages(body)
+                    (ps.len(), ps)
+                }
+                if mut_pages.len() == 0u64 {
+                    mut_d.state = "error".clone()
+                    mut_d.error = "No pages found in this chapter".clone()
+                    m.offline_downloads[i] = mut_d
+                    m.offline_touch()
+                    m.offline_pump()
+                    return
+                }
+                for pi in 0..mut_pages.len() {
+                    if mut_pages[pi].asset_id.len() == 0u64 { mut_pages[pi].asset_id = mut_d.asset_id.clone() }
+                    if mut_pages[pi].url.len() == 0u64 && mut_d.asset_id.len() > 0u64 {
+                        mut_pages[pi].url = cbz_page_url(mut_d.asset_id.clone(), mut_pages[pi].index)
+                    }
+                }
+                let total = if cnt > 0u64 && cnt >= mut_pages.len() { cnt } else { mut_pages.len() }
+                mut_d.pages = move mut_pages
+                mut_d.total = mut_d.pages.len()
+                mut_d.done = 0u64
+                mut_d.state = "queued".clone()
+                mut_d.error = "".clone()
+                let _ = total
+                m.offline_downloads[i] = mut_d
+                m.offline_touch()
+                m.offline_pump()
+                return
+            }
+            if mut_d.state != "paused" {
+                mut_d.state = "error".clone()
+                mut_d.error = problem_message(status, body, "Could not download chapter manifest")
+                m.offline_error = mut_d.error.clone()
+                m.offline_downloads[i] = mut_d
+            }
+            m.offline_touch()
+            m.offline_pump()
+        }
+        .None => { m.offline_pump() }
+    }
+}
+
+priv fn Model.on_offline_page(mut m: Model, status: u32, body: str) {
+    m.offline_busy = false
+    let cid = m.offline_active_id.clone()
+    let pi = m.offline_active_page
+    m.offline_active_id = ""
+    if status == 401u32 { m.clear_session("Session expired. Please sign in again."); return }
+    match offline_download_index(m, cid.clone()) {
+        .Some(i) => {
+            let mut_d = m.offline_downloads[i].clone()
+            // Paused/cancelled downloads ignore an in-flight page response.
+            if mut_d.state == "paused" || mut_d.chapter_id.len() == 0u64 {
+                m.offline_downloads[i] = mut_d
+                m.offline_touch()
+                m.offline_pump()
+                return
+            }
+            if status == 200u32 || status == 201u32 {
+                let parsed = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+                let local_path = if parsed is .Object { field_str(parsed, "local_path") } else { "".clone() }
+                let local_dir = if parsed is .Object { field_str(parsed, "local_dir") } else { "".clone() }
+                let b = if parsed is .Object { field_u64(parsed, "bytes") } else { 0u64 }
+                if local_dir.len() > 0u64 { mut_d.local_dir = local_dir }
+                if local_path.len() == 0u64 {
+                    mut_d.state = "error".clone()
+                    mut_d.error = "Could not save downloaded page".clone()
+                    m.offline_downloads[i] = mut_d
+                    m.offline_touch()
+                    m.offline_pump()
+                    return
+                }
+                if pi < mut_d.pages.len() {
+                    mut_d.pages[pi].url = local_path
+                }
+                mut_d.done = if pi + 1u64 > mut_d.done { pi + 1u64 } else { mut_d.done }
+                mut_d.bytes = mut_d.bytes + b
+                mut_d.state = if mut_d.total > 0u64 && mut_d.done >= mut_d.total { "complete".clone() } else { "queued".clone() }
+                if mut_d.state == "complete" {
+                    mut_d.error = "".clone()
+                    m.offline_notice = "Download complete".clone()
+                }
+                m.offline_downloads[i] = mut_d
+                m.offline_touch()
+                m.offline_pump()
+                return
+            }
+            if mut_d.state != "paused" {
+                mut_d.state = "error".clone()
+                mut_d.error = problem_message(status, body, "Could not download page")
+                m.offline_error = mut_d.error.clone()
+                m.offline_downloads[i] = mut_d
+            }
+            m.offline_touch()
+            m.offline_pump()
+        }
+        .None => { m.offline_pump() }
+    }
+}
+
+pub fn Model.request_clear_image_cache(mut m: Model) {
+    if m.want_clear_image_cache { return }
+    m.want_clear_image_cache = true
+    m.cache_clear_notice = "".clone()
+}
+
+pub fn Model.offline_remove_after_read_if_needed(mut m: Model) {
+    if !m.offline_remove_after_read || m.incognito_reading { return }
+    let cid = reader_active_chapter_id(m)
+    if cid.len() == 0u64 { return }
+    if !offline_is_downloaded(m, cid.clone()) { return }
+    let total = reader_active_page_total(m)
+    let local = reader_active_local_page(m)
+    if total > 0u64 && local + 1u64 >= total {
+        m.offline_delete(cid)
+    }
 }
 
 pub struct ReaderWorkPrefs {
@@ -998,6 +1573,25 @@ pub struct Model {
     pub reader_page_errors: Vec<u64> = []
     pub reader_page_loading: Vec<u64> = []
     pub reader_retry_nonce: u64 = 0u64
+    pub offline_downloads: Vec<OfflineDownload> = []
+    pub offline_active_id: str = ""
+    pub offline_active_page: u64 = 0u64
+    pub offline_busy: bool = false
+    pub offline_dirty: bool = false
+    pub offline_error: str = ""
+    pub offline_notice: str = ""
+    pub offline_policy_wifi_only: bool = true
+    pub offline_auto_next: u64 = 0u64
+    pub offline_remove_after_read: bool = false
+    pub storage_cache_bytes: u64 = 0u64
+    pub want_clear_image_cache: bool = false
+    pub cache_clear_notice: str = ""
+    pub offline_mirror_used: bool = false
+    pub options_search: str = ""
+    pub incognito_reading: bool = false
+    pub diagnostics_open: bool = false
+    pub app_haptics: bool = true
+    pub app_reduce_motion: bool = false
     pub reader_work_prefs: Vec<ReaderWorkPrefs> = []
     pub reader_resume_page: u64 = 0u64
     pub reader_resume_scroll_y: f32 = 0.0
@@ -1211,6 +1805,13 @@ pub struct Model {
     pub chapters_sync_busy: bool = false
     pub chapters_sync_note: str = ""
     pub chapters_sync_error: str = ""
+    pub chapter_sort: str = ""
+    pub chapter_filter: str = "all"
+    pub chapter_search: str = ""
+    pub chapter_select_mode: bool = false
+    pub selected_chapter_ids: Vec<str> = []
+    pub chapter_batch_ids: Vec<str> = []
+    pub chapter_batch_status: str = ""
     /// Incremented on screen navigation / content-changing actions so scroll containers remount at top.
     pub view_rev: u64 = 0u64
     /// Library browser state: page index, view mode (0=Grid, 1=List, 2=Table).
@@ -1246,7 +1847,19 @@ pub struct Model {
     pub filter_min_rating: str = ""
     pub filter_has_file: bool = false
     pub filter_physical_only: bool = false
+    pub filter_unread: bool = false
+    pub filter_reading: bool = false
+    pub filter_finished: bool = false
+    pub filter_started: bool = false
+    pub filter_downloaded: bool = false
+    pub filter_has_chapters: bool = false
+    pub filter_favorite: bool = false
+    pub favorite_work_ids: Vec<str> = []
+    pub pinned_library_ids: Vec<str> = []
+    pub filter_source_id: str = ""
+    pub filter_language: str = ""
     pub catalog_sort: str = ""
+    pub catalog_sort_desc: bool = true
     pub organize_panel_open: bool = false
     pub new_collection_name: str = ""
     pub organize_busy: bool = false
@@ -2888,6 +3501,7 @@ pub fn parse_work(v: std.json.Value) -> Option<Work> {
         unread_chapters: field_u64(v, "unread_chapters"),
         source_id: field_str(v, "source_id"),
         source_name: field_str(v, "source_name"),
+        language: field_str(v, "language"),
     })
 }
 
@@ -3044,6 +3658,26 @@ pub fn Model.active_filter_count(m: Model) -> u64 {
     if m.media_kind_filter.len() > 0u64 { n += 1u64 }
     if m.filter_has_file { n += 1u64 }
     if m.filter_physical_only { n += 1u64 }
+    if m.filter_unread { n += 1u64 }
+    if m.filter_reading { n += 1u64 }
+    if m.filter_finished { n += 1u64 }
+    if m.filter_started { n += 1u64 }
+    if m.filter_downloaded { n += 1u64 }
+    if m.filter_has_chapters { n += 1u64 }
+    if m.filter_favorite { n += 1u64 }
+    if m.filter_source_id.len() > 0u64 { n += 1u64 }
+    if m.filter_language.len() > 0u64 { n += 1u64 }
+    let q = parse_catalog_query(m.search_query.clone())
+    if q.author.len() > 0u64 { n += 1u64 }
+    if q.series.len() > 0u64 { n += 1u64 }
+    if q.genre.len() > 0u64 { n += 1u64 }
+    if q.source.len() > 0u64 { n += 1u64 }
+    if q.language.len() > 0u64 { n += 1u64 }
+    if q.unread && !m.filter_unread { n += 1u64 }
+    if q.downloaded && !m.filter_downloaded { n += 1u64 }
+    if q.reading && !m.filter_reading { n += 1u64 }
+    if q.finished && !m.filter_finished { n += 1u64 }
+    if q.rating_min > 0u64 { n += 1u64 }
     n
 }
 
@@ -3053,6 +3687,9 @@ pub fn Model.has_active_filters(m: Model) -> bool {
         || m.filter_genre.len() > 0u64 || m.filter_min_rating.len() > 0u64
         || m.media_kind_filter.len() > 0u64
         || m.filter_has_file || m.filter_physical_only || m.catalog_sort.len() > 0u64
+        || m.filter_unread || m.filter_reading || m.filter_finished || m.filter_started
+        || m.filter_downloaded || m.filter_has_chapters || m.filter_favorite || m.filter_source_id.len() > 0u64
+        || m.filter_language.len() > 0u64 || catalog_plain_query(m.search_query.clone()).len() > 0u64
 }
 
 /// Truthful reading-status summary derived from WorkReading assets and reading_states.
@@ -3792,6 +4429,8 @@ fn parse_chapter_item(v: std.json.Value) -> Option<ChapterItem> {
         source_id: field_str(v, "source_id"),
         source_chapter_id: field_str(v, "source_chapter_id"),
         published_at: field_str(v, "published_at"),
+        volume_number: field_f64(v, "volume_number"),
+        scanlator: field_str(v, "scanlator"),
     })
 }
 
@@ -4444,7 +5083,7 @@ pub fn Model.restore_session(mut m: Model, info: LoginInfo) {
     m.organize_notice = ""
     m.organize_busy = false
     m.new_collection_name = ""
-    let path = works_path_filtered(m.search_query, m.filter_library_id.clone(), m.filter_collection_id.clone(), m.filter_author.clone(), m.filter_series.clone(), m.filter_genre.clone(), m.filter_min_rating.clone(), m.catalog_sort.clone(), m.filter_has_file, m.filter_physical_only)
+    let path = works_path_filtered(catalog_plain_query(m.search_query.clone()), m.filter_library_id.clone(), m.filter_collection_id.clone(), m.filter_author.clone(), m.filter_series.clone(), m.filter_genre.clone(), m.filter_min_rating.clone(), m.catalog_sort.clone(), m.filter_has_file, m.filter_physical_only)
     let id = m.outbox.enqueue("GET", path, "", "", .Works)
     if id == 0u64 {
         m.works_loading = false
@@ -5323,6 +5962,119 @@ pub fn Model.app_reader_brightness_step(mut m: Model, delta: i64) {
 pub fn reader_supports_auto_scroll(s: Model) -> bool {
     !reader_mode_is_paged(s.reader_mode.clone())
 }
+pub struct OptionsSearchHit {
+    pub id: str = ""
+    pub title: str = ""
+    pub desc: str = ""
+    pub section: str = ""
+}
+
+pub const OPTIONS_SEARCH_HITS: u64 = 15u64
+
+pub fn options_search_hits(query: str) -> Vec<OptionsSearchHit> {
+    let q = std.text.lower(query.trim())
+    let out: Vec<OptionsSearchHit> = Vec.new<OptionsSearchHit>()
+    if q.len() == 0u64 { return out }
+    let all = options_search_catalog()
+    for i in 0..all.len() {
+        let h = all[i].clone()
+        let hay_raw = "${h.title} ${h.desc}"
+        let hay = std.text.lower(hay_raw)
+        if std.text.contains(hay, q.clone()) { out.push(h) }
+    }
+    out
+}
+
+pub fn options_search_catalog() -> Vec<OptionsSearchHit> {
+    let out: Vec<OptionsSearchHit> = Vec.new<OptionsSearchHit>()
+    out.push(OptionsSearchHit { id: "reader_theme", title: "Reader theme & background", desc: "Obsidian, Sepia, Paper, OLED, Warm and display brightness", section: "general".clone() })
+    out.push(OptionsSearchHit { id: "reader_font", title: "Reader font, size and spacing", desc: "Typeface, font size, line spacing, margins, paragraph gap and alignment", section: "general".clone() })
+    out.push(OptionsSearchHit { id: "reader_manga", title: "Manga reading mode and tap zones", desc: "Default vertical, RTL, LTR, spread mode, double-tap zoom, volume keys, auto-scroll", section: "general".clone() })
+    out.push(OptionsSearchHit { id: "reader_keep_awake", title: "Keep screen awake while reading", desc: "Prevent screen sleep during reading", section: "general".clone() })
+    out.push(OptionsSearchHit { id: "reader_wifi", title: "Wi-Fi only ahead prefetch", desc: "Limit page prefetch on mobile data", section: "general".clone() })
+    out.push(OptionsSearchHit { id: "downloads", title: "Offline downloads and storage", desc: "Download chapters, cached pages, delete downloads, clear image cache", section: "general".clone() })
+    out.push(OptionsSearchHit { id: "export", title: "Export catalog and reading progress", desc: "Export library catalog as JSON or CSV", section: "general".clone() })
+    out.push(OptionsSearchHit { id: "diagnostics", title: "Diagnostics report", desc: "App version, server status and recent errors (secrets redacted)", section: "general".clone() })
+    out.push(OptionsSearchHit { id: "incognito", title: "Incognito reading", desc: "Read without saving progress or history", section: "general".clone() })
+    out.push(OptionsSearchHit { id: "haptics", title: "Haptics and reduced motion", desc: "Touch feedback and motion accessibility", section: "general".clone() })
+    out.push(OptionsSearchHit { id: "updates", title: "App updates", desc: "Check for in-app updates and install", section: "general".clone() })
+    out.push(OptionsSearchHit { id: "account", title: "Account and paired devices", desc: "Server, pairing code, devices and sign out", section: "general".clone() })
+    out.push(OptionsSearchHit { id: "sources", title: "Sources and plugins", desc: "Install, update, enable and remove manga and light novel sources", section: "sources".clone() })
+    out.push(OptionsSearchHit { id: "irc", title: "IRC book requests", desc: "Request ebook bots, channel, server host, port and TLS verification", section: "metadata".clone() })
+    out.push(OptionsSearchHit { id: "metadata_keys", title: "Metadata providers", desc: "Google Books, Hardcover, Open Library, Amazon and Goodreads keys", section: "metadata".clone() })
+    out
+}
+
+pub fn diagnostics_report_text(s: Model) -> str {
+    let out = "Redspine diagnostics\\n"
+    out.push("Platform: ")
+    out.push(if s.platform == .AndroidApp { "Android" } else { "Web" })
+    out.push("\\nApp: ")
+    out.push(s.app_version.clone())
+    out.push(" (")
+    out.push_u64(s.app_version_code)
+    out.push(")\\nServer: ")
+    out.push(if s.app_server_url.len() > 0u64 { s.app_server_url.clone() } else { s.app_server_url.clone() })
+    out.push("\\nUser: ")
+    out.push(s.user_name.clone())
+    out.push("\\nWorks loaded: ")
+    out.push_u64(s.works.len())
+    out.push("\\nOffline downloads: ")
+    out.push_u64(s.offline_downloads.len())
+    out.push("\\nReader: mode=")
+    out.push(s.reader_mode.clone())
+    out.push(" incognito=")
+    out.push(if s.incognito_reading { "yes" } else { "no" })
+    out.push("\\nFlags: reduce_motion=")
+    out.push(if s.app_reduce_motion { "on" } else { "off" })
+    out.push("\\nLast errors: ")
+    out.push(if s.works_error.len() > 0u64 { s.works_error.clone() } else { "none".clone() })
+    out.push(" | ")
+    out.push(if s.reader_error.len() > 0u64 { s.reader_error.clone() } else { "none".clone() })
+    out.push(" | ")
+    out.push(if s.offline_error.len() > 0u64 { s.offline_error.clone() } else { "none".clone() })
+    out.push("\\n")
+    out
+}
+
+pub fn Model.toggle_incognito(mut m: Model) {
+    m.incognito_reading = !m.incognito_reading
+}
+
+pub fn Model.set_app_haptics(mut m: Model, enabled: bool) {
+    if m.app_haptics == enabled { return }
+    m.app_haptics = enabled
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.set_app_reduce_motion(mut m: Model, enabled: bool) {
+    if m.app_reduce_motion == enabled { return }
+    m.app_reduce_motion = enabled
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.export_catalog(mut m: Model, format: str) {
+    if m.download_busy { return }
+    let fmt = if format == "csv" { "csv".clone() } else { "json".clone() }
+    let name = if fmt == "csv" { "redspine-progress.csv".clone() } else { "redspine-catalog.json".clone() }
+    let mime = if fmt == "csv" { "text/csv".clone() } else { "application/json".clone() }
+    m.download_asset_id = "export".clone()
+    m.download_saved_name = ""
+    m.download_saved_uri = ""
+    m.want_share_download = false
+    m.download_busy = true
+    m.download_error = ""
+    m.download_notice = ""
+    m.download_asset_name = name
+    m.download_asset_mime = mime
+    let path = "/api/v1/export?format="
+    path.push(fmt)
+    let req_id = m.outbox.enqueue("DOWNLOAD", path, "", "", .Download)
+    if req_id == 0u64 {
+        m.download_busy = false
+        m.download_error = "A request is already in progress"
+    }
+}
 pub fn reader_action_font_pt(base_pt: f32, scale_milli: u64) -> f32 {
     let s = if scale_milli < 800u64 { 800u64 } else if scale_milli > 2000u64 { 2000u64 } else { scale_milli }
     base_pt * s.to_f32() / 1000.0
@@ -5448,9 +6200,25 @@ pub fn shared_reader_prefs_text(s: Model) -> str {
     out.push("tap_hint_seen=${if s.app_reader_tap_hint_seen { "1" } else { "0" }}\n")
     out.push("volume_invert=${if s.app_reader_volume_invert { "1" } else { "0" }}\n")
     out.push("brightness=${s.app_reader_brightness_pct}\n")
+    out.push("app_haptics=${if s.app_haptics { "1" } else { "0" }}\n")
+    out.push("app_reduce_motion=${if s.app_reduce_motion { "1" } else { "0" }}\n")
+    out.push("catalog_sort=${s.catalog_sort}\n")
+    out.push("catalog_sort_desc=${if s.catalog_sort_desc { "1" } else { "0" }}\n")
+    out.push("catalog_flags=${if s.filter_unread { "u" } else { "" }}${if s.filter_reading { "r" } else { "" }}${if s.filter_finished { "f" } else { "" }}${if s.filter_started { "s" } else { "" }}${if s.filter_downloaded { "d" } else { "" }}${if s.filter_has_chapters { "c" } else { "" }}${if s.filter_favorite { "v" } else { "" }}${if s.filter_has_file { "F" } else { "" }}${if s.filter_physical_only { "P" } else { "" }}\n")
+    out.push("catalog_media_kind=${s.media_kind_filter}\n")
+    out.push("catalog_source=${s.filter_source_id}\n")
+    out.push("catalog_language=${s.filter_language}\n")
     for i in 0..s.reader_bookmarked_chapters.len() {
         let b = s.reader_bookmarked_chapters[i]
         if b.len() > 0u64 { out.push("bookmark=${b}\n") }
+    }
+    for i in 0..s.favorite_work_ids.len() {
+        let f = s.favorite_work_ids[i]
+        if f.len() > 0u64 { out.push("favorite=${f}\n") }
+    }
+    for i in 0..s.pinned_library_ids.len() {
+        let p = s.pinned_library_ids[i]
+        if p.len() > 0u64 { out.push("pinned_library=${p}\n") }
     }
     for i in 0..s.reader_work_prefs.len() {
         let wp = s.reader_work_prefs[i]
@@ -5532,8 +6300,36 @@ pub fn Model.apply_shared_reader_prefs_text(mut m: Model, raw: str) {
         } else if key == "brightness" {
             let b = prefs_u64(val, 100u64)
             m.app_reader_brightness_pct = if b < 30u64 { 30u64 } else if b > 100u64 { 100u64 } else { b }
+        } else if key == "app_haptics" {
+            m.app_haptics = prefs_bool(val)
+        } else if key == "app_reduce_motion" {
+            m.app_reduce_motion = prefs_bool(val)
+        } else if key == "catalog_sort" {
+            m.catalog_sort = val.clone()
+        } else if key == "catalog_sort_desc" {
+            m.catalog_sort_desc = prefs_bool(val)
+        } else if key == "catalog_flags" {
+            m.filter_unread = val.contains("u")
+            m.filter_reading = val.contains("r")
+            m.filter_finished = val.contains("f")
+            m.filter_started = val.contains("s")
+            m.filter_downloaded = val.contains("d")
+            m.filter_has_chapters = val.contains("c")
+            m.filter_favorite = val.contains("v")
+            m.filter_has_file = val.contains("F")
+            m.filter_physical_only = val.contains("P")
+        } else if key == "catalog_media_kind" {
+            m.media_kind_filter = val.clone()
+        } else if key == "catalog_source" {
+            m.filter_source_id = val.clone()
+        } else if key == "catalog_language" {
+            m.filter_language = val.clone()
         } else if key == "bookmark" {
             if val.len() > 0u64 { m.reader_bookmarked_chapters.push(val.clone()) }
+        } else if key == "favorite" {
+            if val.len() > 0u64 { m.favorite_work_ids.push(val.clone()) }
+        } else if key == "pinned_library" {
+            if val.len() > 0u64 { m.pinned_library_ids.push(val.clone()) }
         } else if key == "override" {
             let kv: Vec<str> = std.text.split(val, "|")
             if kv.len() >= 2u64 {
@@ -6241,6 +7037,310 @@ pub fn Model.toggle_min_rating_filter(mut m: Model, rating: str) {
     m.refresh_works()
 }
 
+pub struct CatalogQuery {
+    pub plain: str = ""
+    pub author: str = ""
+    pub series: str = ""
+    pub genre: str = ""
+    pub source: str = ""
+    pub language: str = ""
+    pub unread: bool = false
+    pub downloaded: bool = false
+    pub reading: bool = false
+    pub finished: bool = false
+    pub rating_min: u64 = 0u64
+}
+
+pub fn parse_catalog_query(raw: str) -> CatalogQuery {
+    let q = CatalogQuery {}
+    let parts: Vec<str> = std.text.split(raw.trim(), " ")
+    for i in 0..parts.len() {
+        let tok = parts[i].trim()
+        if tok.len() == 0u64 { continue }
+        let colon = tok.find(":") ?? tok.len
+        if colon > 0u64 && colon < tok.len {
+            let key = std.text.lower(tok[0..colon].clone())
+            let val = tok[colon + 1u64..tok.len].trim().clone()
+            if key == "author" { q.author = val }
+            else if key == "series" { q.series = val }
+            else if key == "genre" { q.genre = val }
+            else if key == "source" { q.source = val }
+            else if key == "lang" || key == "language" { q.language = std.text.lower(val) }
+            else if key == "unread" { q.unread = val == "1" || std.text.lower(val) == "yes" || std.text.lower(val) == "true" }
+            else if key == "downloaded" || key == "offline" { q.downloaded = val == "1" || std.text.lower(val) == "yes" || std.text.lower(val) == "true" }
+            else if key == "reading" { q.reading = val == "1" || std.text.lower(val) == "yes" }
+            else if key == "finished" || key == "read" { q.finished = val == "1" || std.text.lower(val) == "yes" }
+            else if key == "rating" {
+                let n = try { std.num.parse_u64(val)? } catch { _ => 0u64 }
+                q.rating_min = n
+            } else {
+                if q.plain.len() > 0u64 { q.plain.push(" ") }
+                q.plain.push(tok)
+            }
+        } else {
+            if q.plain.len() > 0u64 { q.plain.push(" ") }
+            q.plain.push(tok)
+        }
+    }
+    q
+}
+
+pub fn catalog_plain_query(raw: str) -> str {
+    parse_catalog_query(raw).plain
+}
+
+fn text_contains_ci(haystack: str, needle: str) -> bool {
+    let n = needle.trim()
+    if n.len() == 0u64 { return true }
+    std.text.contains(std.text.lower(haystack), std.text.lower(n))
+}
+
+pub fn work_is_favorite(s: Model, work_id: str) -> bool {
+    for i in 0..s.favorite_work_ids.len() {
+        if s.favorite_work_ids[i] == work_id { return true }
+    }
+    false
+}
+
+pub fn Model.toggle_favorite_work(mut m: Model, work_id: str) {
+    let wid = work_id.trim().clone()
+    if wid.len() == 0u64 { return }
+    let next: Vec<str> = Vec.new<str>()
+    let existed = false
+    for i in 0..m.favorite_work_ids.len() {
+        let id = m.favorite_work_ids[i].clone()
+        if id == wid { existed = true } else { next.push(id) }
+    }
+    if !existed { next.push(wid) }
+    m.favorite_work_ids = move next
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn library_is_pinned(s: Model, library_id: str) -> bool {
+    for i in 0..s.pinned_library_ids.len() {
+        if s.pinned_library_ids[i] == library_id { return true }
+    }
+    false
+}
+
+pub fn Model.toggle_pinned_library(mut m: Model, library_id: str) {
+    let id = library_id.trim().clone()
+    if id.len() == 0u64 { return }
+    let next: Vec<str> = Vec.new<str>()
+    let existed = false
+    for i in 0..m.pinned_library_ids.len() {
+        let cur = m.pinned_library_ids[i].clone()
+        if cur == id { existed = true } else { next.push(cur) }
+    }
+    if !existed { next.push(id) }
+    m.pinned_library_ids = move next
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn ordered_libraries(s: Model) -> Vec<PersonalCollection> {
+    let out: Vec<PersonalCollection> = Vec.new<PersonalCollection>()
+    for i in 0..s.pinned_library_ids.len() {
+        let pid = s.pinned_library_ids[i].clone()
+        for j in 0..s.facets.libraries.len() {
+            if s.facets.libraries[j].id == pid {
+                let lib = s.facets.libraries[j].clone()
+                let mut_seen = false
+                for k in 0..out.len() { if out[k].id == lib.id { mut_seen = true } }
+                if !mut_seen { out.push(lib) }
+            }
+        }
+    }
+    for j in 0..s.facets.libraries.len() {
+        let lib = s.facets.libraries[j].clone()
+        let seen = false
+        for k in 0..out.len() { if out[k].id == lib.id { seen = true } }
+        if !seen { out.push(lib) }
+    }
+    out
+}
+
+pub fn work_downloaded(s: Model, work_id: str) -> bool {
+    for i in 0..s.offline_downloads.len() {
+        let d = s.offline_downloads[i]
+        if d.work_id == work_id && d.state == "complete" { return true }
+    }
+    false
+}
+
+pub fn catalog_work_matches(m: Model, w: Work, q: CatalogQuery) -> bool {
+    if m.media_kind_filter.len() > 0u64 && w.media_kind != m.media_kind_filter { return false }
+    if m.filter_has_file && !w.has_file { return false }
+    if m.filter_physical_only && !w.is_physical { return false }
+    if m.filter_unread && !(w.read_status == "unread" || w.read_status.len() == 0u64) { return false }
+    if m.filter_reading && w.read_status != "reading" { return false }
+    if m.filter_finished && w.read_status != "finished" { return false }
+    if m.filter_started && !(w.read_status == "reading" || w.read_status == "finished") { return false }
+    if m.filter_downloaded && !work_downloaded(m, w.id.clone()) { return false }
+    if m.filter_favorite && !work_is_favorite(m, w.id.clone()) { return false }
+    if m.filter_has_chapters && w.unread_chapters == 0u64 && w.read_status != "reading" { return false }
+    if m.filter_source_id.len() > 0u64 && w.source_id != m.filter_source_id && w.source_name != m.filter_source_id { return false }
+    if m.filter_language.len() > 0u64 && std.text.lower(w.language.clone()) != std.text.lower(m.filter_language.clone()) { return false }
+    if q.unread && !(w.read_status == "unread" || w.read_status.len() == 0u64) { return false }
+    if q.reading && w.read_status != "reading" { return false }
+    if q.finished && w.read_status != "finished" { return false }
+    if q.downloaded && !work_downloaded(m, w.id.clone()) { return false }
+    if q.rating_min > 0u64 && w.rating < q.rating_min.to_f64() { return false }
+    if q.author.len() > 0u64 {
+        let joined = ""
+        for i in 0..w.authors.len() {
+            if i > 0u64 { joined.push(" ") }
+            joined.push(w.authors[i].clone())
+        }
+        if !text_contains_ci(joined, q.author.clone()) { return false }
+    }
+    if q.series.len() > 0u64 && !text_contains_ci(w.series_name.clone(), q.series.clone()) { return false }
+    if q.genre.len() > 0u64 {
+        let matched = false
+        for i in 0..w.genres.len() {
+            if text_contains_ci(w.genres[i].clone(), q.genre.clone()) { matched = true }
+        }
+        if !matched { return false }
+    }
+    if q.source.len() > 0u64 && !text_contains_ci(w.source_id.clone(), q.source.clone()) && !text_contains_ci(w.source_name.clone(), q.source.clone()) { return false }
+    if q.language.len() > 0u64 && std.text.lower(w.language.clone()) != q.language { return false }
+    if q.plain.len() > 0u64 {
+        let hay = ""
+        hay.push(w.title.clone())
+        hay.push(" ")
+        hay.push(w.subtitle.clone())
+        hay.push(" ")
+        hay.push(w.series_name.clone())
+        hay.push(" ")
+        hay.push(w.source_name.clone())
+        for i in 0..w.authors.len() { hay.push(" "); hay.push(w.authors[i].clone()) }
+        for i in 0..w.genres.len() { hay.push(" "); hay.push(w.genres[i].clone()) }
+        if !text_contains_ci(hay, q.plain.clone()) { return false }
+    }
+    true
+}
+
+pub fn stable_text_hash(s: str) -> u64 {
+    let h = 1469598103934665603u64
+    for i in 0..s.len { h = (h ^ s.byte(i).to_u64()) * 1099511628211u64 }
+    h
+}
+
+fn work_author_joined(w: Work) -> str {
+    let out = ""
+    for i in 0..w.authors.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(w.authors[i].clone())
+    }
+    out
+}
+
+fn work_sort_cmp(a: Work, b: Work, sort: str) -> std.Ordering {
+    if sort == "title" { return std.text.cmp(std.text.lower(a.title.clone()), std.text.lower(b.title.clone())) }
+    if sort == "author" { return std.text.cmp(std.text.lower(work_author_joined(a)), std.text.lower(work_author_joined(b))) }
+    if sort == "series" { return std.text.cmp(std.text.lower(a.series_name.clone()), std.text.lower(b.series_name.clone())) }
+    if sort == "rating" {
+        if a.rating > b.rating { return .Greater }
+        if a.rating < b.rating { return .Less }
+        return .Equal
+    }
+    if sort == "unread" || sort == "chapters" {
+        if a.unread_chapters > b.unread_chapters { return .Greater }
+        if a.unread_chapters < b.unread_chapters { return .Less }
+        return .Equal
+    }
+    if sort == "updated" {
+        if a.revision > b.revision { return .Greater }
+        if a.revision < b.revision { return .Less }
+        return .Equal
+    }
+    if sort == "random" {
+        let ah = stable_text_hash(a.id.clone())
+        let bh = stable_text_hash(b.id.clone())
+        if ah > bh { return .Greater }
+        if ah < bh { return .Less }
+        return .Equal
+    }
+    std.Ordering.Equal
+}
+
+pub fn visible_catalog_works(m: Model) -> Vec<Work> {
+    let q = parse_catalog_query(m.search_query.clone())
+    let out: Vec<Work> = []
+    for i in 0..m.works.len() {
+        let w = m.works[i].clone()
+        if catalog_work_matches(m, w.clone(), q.clone()) { out.push(w) }
+    }
+    let sort = m.catalog_sort.clone()
+    if sort.len() > 0u64 && sort != "recent" {
+        out.sort_by(|a: Work, b: Work| -> std.Ordering {
+            let c: std.Ordering = work_sort_cmp(a.clone(), b.clone(), sort.clone())
+            if m.catalog_sort_desc {
+                match c {
+                    .Less => std.Ordering.Greater
+                    .Greater => std.Ordering.Less
+                    .Equal => std.Ordering.Equal
+                }
+            } else {
+                c
+            }
+        })
+    }
+    out
+}
+
+pub fn catalog_sort_label(sort: str, desc: bool) -> str {
+    let base = if sort == "title" { "Title" }
+    else if sort == "author" { "Author" }
+    else if sort == "series" { "Series" }
+    else if sort == "rating" { "Rating" }
+    else if sort == "unread" { "Unread" }
+    else if sort == "chapters" { "Chapters" }
+    else if sort == "updated" { "Updated" }
+    else if sort == "random" { "Random" }
+    else { "Recent" }
+    let out = base.clone()
+    if sort.len() > 0u64 && sort != "recent" && sort != "random" {
+        out.push(if desc { " ▾" } else { " ▴" })
+    }
+    out
+}
+
+pub fn Model.toggle_catalog_flag(mut m: Model, flag: str) {
+    if flag == "unread" { m.filter_unread = !m.filter_unread }
+    else if flag == "reading" { m.filter_reading = !m.filter_reading }
+    else if flag == "finished" { m.filter_finished = !m.filter_finished }
+    else if flag == "started" { m.filter_started = !m.filter_started }
+    else if flag == "downloaded" { m.filter_downloaded = !m.filter_downloaded }
+    else if flag == "has_chapters" { m.filter_has_chapters = !m.filter_has_chapters }
+    else if flag == "favorite" { m.filter_favorite = !m.filter_favorite }
+    m.catalog_page = 0u64
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.set_catalog_source_filter(mut m: Model, source: str) {
+    let next = if m.filter_source_id == source { "".clone() } else { source.trim().clone() }
+    m.filter_source_id = next
+    m.catalog_page = 0u64
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.set_catalog_language_filter(mut m: Model, lang: str) {
+    let next = if m.filter_language == lang { "".clone() } else { std.text.lower(lang.trim()) }
+    m.filter_language = next
+    m.catalog_page = 0u64
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.toggle_catalog_sort_direction(mut m: Model) {
+    m.catalog_sort_desc = !m.catalog_sort_desc
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.reset_catalog_view(mut m: Model) {
+    m.clear_catalog_filters()
+    m.catalog_sort_desc = true
+    m.app_reader_prefs_dirty = true
+}
 pub fn Model.set_catalog_sort(mut m: Model, sort: str) {
     if m.catalog_sort == sort { m.catalog_sort = "" } else { m.catalog_sort = sort.clone() }
     m.catalog_page = 0u64
@@ -6274,7 +7374,17 @@ pub fn Model.clear_catalog_filters(mut m: Model) {
     m.media_kind_filter = ""
     m.filter_has_file = false
     m.filter_physical_only = false
+    m.filter_unread = false
+    m.filter_reading = false
+    m.filter_finished = false
+    m.filter_started = false
+    m.filter_downloaded = false
+    m.filter_has_chapters = false
+    m.filter_favorite = false
+    m.filter_source_id = ""
+    m.filter_language = ""
     m.catalog_sort = ""
+    m.catalog_sort_desc = true
     m.catalog_page = 0u64
     m.refresh_works()
 }
@@ -7441,6 +8551,13 @@ pub fn Model.reset_chapter_state(mut m: Model) {
     m.chapter_error = ""
     m.chapter_pending_id = ""
     m.chapter_pending_status = ""
+    m.chapter_batch_ids.clear()
+    m.chapter_batch_status = ""
+    m.chapter_select_mode = false
+    m.selected_chapter_ids.clear()
+    m.chapter_filter = "all".clone()
+    m.chapter_sort = ""
+    m.chapter_search = ""
     m.chapters_sync_busy = false
     m.chapters_sync_note = ""
     m.chapters_sync_error = ""
@@ -7545,6 +8662,218 @@ pub fn Model.delete_chapter(mut m: Model, chapter_id: str) {
     }
 }
 
+pub struct ChapterGap {
+    pub after_number: f64 = 0.0
+    pub before_number: f64 = 0.0
+    pub missing: u64 = 0u64
+    pub start_label: u64 = 0u64
+    pub end_label: u64 = 0u64
+}
+
+pub fn chapter_gaps(chapters: Vec<ChapterItem>) -> Vec<ChapterGap> {
+    let out: Vec<ChapterGap> = Vec.new<ChapterGap>()
+    let nums: Vec<f64> = Vec.new<f64>()
+    for i in 0..chapters.len() {
+        let n = chapters[i].chapter_number
+        if n > 0.0 { nums.push(n) }
+    }
+    nums.sort_by(|a: f64, b: f64| -> std.Ordering {
+        if a > b { .Greater } else if a < b { .Less } else { .Equal }
+    })
+    let mut_last = 0.0f64
+    let have_last = false
+    for i in 0..nums.len() {
+        let n = nums[i]
+        if n == mut_last { continue }
+        if have_last && n - mut_last > 1.001 {
+            let a = mut_last.to_u64()
+            let b = n.to_u64()
+            if a + 1u64 < b {
+                out.push(ChapterGap {
+                    after_number: mut_last,
+                    before_number: n,
+                    missing: b - a - 1u64,
+                    start_label: a + 1u64,
+                    end_label: b - 1u64,
+                })
+            }
+        }
+        mut_last = n
+        have_last = true
+    }
+    out
+}
+
+pub fn visible_work_chapters(s: Model) -> Vec<ChapterItem> {
+    let out: Vec<ChapterItem> = Vec.new<ChapterItem>()
+    let q = std.text.lower(s.chapter_search.trim().clone())
+    for i in 0..s.work_chapters.len() {
+        let ch = s.work_chapters[i].clone()
+        if s.chapter_filter == "unread" && ch.status != "unread" { continue }
+        if s.chapter_filter == "read" && ch.status != "finished" { continue }
+        if s.chapter_filter == "reading" && ch.status != "reading" { continue }
+        if s.chapter_filter == "downloaded" && !offline_is_downloaded(s, ch.id.clone()) { continue }
+        if s.chapter_filter == "bookmarked" && !reader_is_bookmarked(s, ch.id.clone()) { continue }
+        if q.len() > 0u64 {
+            let hay = ""
+            hay.push(ch.chapter_label.clone())
+            hay.push(" ")
+            hay.push(ch.title.clone())
+            if !std.text.contains(std.text.lower(hay), q.clone()) { continue }
+        }
+        out.push(ch)
+    }
+    let sort = s.chapter_sort.clone()
+    if sort == "number_asc" {
+        out.sort_by(|a: ChapterItem, b: ChapterItem| -> std.Ordering {
+            if a.chapter_number > b.chapter_number { .Greater } else if a.chapter_number < b.chapter_number { .Less } else { .Equal }
+        })
+    } else if sort == "number_desc" {
+        out.sort_by(|a: ChapterItem, b: ChapterItem| -> std.Ordering {
+            if a.chapter_number < b.chapter_number { .Greater } else if a.chapter_number > b.chapter_number { .Less } else { .Equal }
+        })
+    } else if sort == "title" {
+        out.sort_by(|a: ChapterItem, b: ChapterItem| -> std.Ordering {
+            std.text.cmp(std.text.lower(a.chapter_label.clone()), std.text.lower(b.chapter_label.clone()))
+        })
+    } else if sort == "date_asc" {
+        out.sort_by(|a: ChapterItem, b: ChapterItem| -> std.Ordering { std.text.cmp(a.published_at.clone(), b.published_at.clone()) })
+    } else if sort == "date_desc" {
+        out.sort_by(|a: ChapterItem, b: ChapterItem| -> std.Ordering { std.text.cmp(b.published_at.clone(), a.published_at.clone()) })
+    } else {
+        return sort_work_chapters(out, s.work_chapters_newest_first)
+    }
+    out
+}
+
+pub fn Model.set_chapter_sort(mut m: Model, sort: str) {
+    let next = if m.chapter_sort == sort { "".clone() } else { sort.trim().clone() }
+    m.chapter_sort = next
+}
+
+pub fn Model.cycle_chapter_sort(mut m: Model) {
+    let next = if m.chapter_sort == "" { "number_desc".clone() }
+    else if m.chapter_sort == "number_desc" { "number_asc".clone() }
+    else if m.chapter_sort == "number_asc" { "date_desc".clone() }
+    else if m.chapter_sort == "date_desc" { "title".clone() }
+    else { "".clone() }
+    m.chapter_sort = next
+}
+
+pub fn Model.cycle_chapter_filter(mut m: Model) {
+    let next = if m.chapter_filter == "all" || m.chapter_filter.len() == 0u64 { "unread".clone() }
+    else if m.chapter_filter == "unread" { "read".clone() }
+    else if m.chapter_filter == "read" { "reading".clone() }
+    else if m.chapter_filter == "reading" { "downloaded".clone() }
+    else if m.chapter_filter == "downloaded" { "bookmarked".clone() }
+    else { "all".clone() }
+    m.chapter_filter = next
+}
+
+pub fn chapter_is_selected(s: Model, id: str) -> bool {
+    for i in 0..s.selected_chapter_ids.len() {
+        if s.selected_chapter_ids[i] == id { return true }
+    }
+    false
+}
+
+pub fn Model.toggle_chapter_select_mode(mut m: Model) {
+    m.chapter_select_mode = !m.chapter_select_mode
+    if !m.chapter_select_mode { m.selected_chapter_ids.clear() }
+}
+
+pub fn Model.toggle_chapter_selection(mut m: Model, id: str) {
+    let next: Vec<str> = Vec.new<str>()
+    let existed = false
+    for i in 0..m.selected_chapter_ids.len() {
+        if m.selected_chapter_ids[i] == id { existed = true } else { next.push(m.selected_chapter_ids[i].clone()) }
+    }
+    if !existed { next.push(id.clone()) }
+    m.selected_chapter_ids = move next
+}
+
+pub fn Model.select_all_chapters(mut m: Model) {
+    let vis = visible_work_chapters(m.clone())
+    m.selected_chapter_ids.clear()
+    for i in 0..vis.len() { m.selected_chapter_ids.push(vis[i].id.clone()) }
+}
+
+pub fn Model.clear_chapter_selection(mut m: Model) {
+    m.selected_chapter_ids.clear()
+}
+
+priv fn Model.chapter_batch_send_next(mut m: Model) {
+    if m.chapter_batch_ids.len() == 0u64 {
+        m.chapter_busy = false
+        m.chapter_pending_id = ""
+        m.chapter_pending_status = ""
+        m.work_chapters_loaded = false
+        if !m.work_chapters_loading { m.request_work_chapters() }
+        return
+    }
+    let cid = m.chapter_batch_ids[0u64].clone()
+    let next_ids: Vec<str> = Vec.with_capacity(m.chapter_batch_ids.len())
+    for i in 1u64..m.chapter_batch_ids.len() { next_ids.push(m.chapter_batch_ids[i].clone()) }
+    m.chapter_batch_ids = move next_ids
+    let st = m.chapter_batch_status.clone()
+    let mut_pi = 0u64
+    let mut_pt = 0u64
+    let mut_sy = 0.0f64
+    for i in 0..m.work_chapters.len() {
+        if m.work_chapters[i].id == cid {
+            mut_pi = m.work_chapters[i].page_index
+            mut_pt = m.work_chapters[i].page_total
+            mut_sy = m.work_chapters[i].scroll_y
+        }
+    }
+    m.chapter_busy = true
+    m.chapter_pending_id = cid.clone()
+    m.chapter_pending_status = st.clone()
+    let body = chapter_progress_body(mut_pi, mut_pt, mut_sy, st)
+    let path = work_chapter_progress_path(m.work_detail_id.clone(), cid.clone())
+    let req_id = m.outbox.enqueue("PUT", path, body, m.csrf, .ChapterProgress)
+    if req_id == 0u64 {
+        m.chapter_busy = false
+        m.chapter_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.mark_chapters_status(mut m: Model, ids: Vec<str>, status: str) {
+    let st = status.trim().clone()
+    if !(st == "unread" || st == "reading" || st == "finished") {
+        m.chapter_error = "Chapter status must be unread, reading or finished"
+        return
+    }
+    if m.chapter_busy || ids.len() == 0u64 || m.work_detail_id.len() == 0u64 { return }
+    m.chapter_batch_ids.clear()
+    for i in 0..ids.len() {
+        m.chapter_batch_ids.push(ids[i].clone())
+        m.set_local_chapter_status(ids[i].clone(), st.clone())
+    }
+    m.chapter_batch_status = st
+    m.chapter_busy = true
+    m.chapter_error = ""
+    m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
+    m.chapter_batch_send_next()
+}
+
+pub fn Model.mark_previous_chapters(mut m: Model, chapter_id: str, status: str) {
+    let target_num = 0.0f64
+    let found = false
+    for i in 0..m.work_chapters.len() {
+        if m.work_chapters[i].id == chapter_id {
+            target_num = m.work_chapters[i].chapter_number
+            found = true
+        }
+    }
+    if !found { return }
+    let ids: Vec<str> = Vec.new<str>()
+    for i in 0..m.work_chapters.len() {
+        let ch = m.work_chapters[i]
+        if ch.chapter_number < target_num && ch.id != chapter_id { ids.push(ch.id.clone()) }
+    }
+    m.mark_chapters_status(ids, status)
+}
 pub fn Model.toggle_chapter_status(mut m: Model, chapter_id: str, next_status: str) {
     if m.chapter_busy || m.work_detail_id.len() == 0 || chapter_id.len() == 0 { return }
     let st = next_status.trim().clone()
@@ -7818,6 +9147,7 @@ priv fn Model.reader_queue_current_latest(mut m: Model) {
 }
 
 pub fn Model.reader_note_progress(mut m: Model, now_ns: u64, span: u64, page: u64, total: u64, scroll_y: f32) {
+    if m.incognito_reading { return }
     if !m.reader_open || m.reader_work_id.len() == 0u64 || m.reader_chapter_id.len() == 0u64 { return }
     let scroll_v: f64 = if std.f32.is_finite(scroll_y) && scroll_y > 0.0 { scroll_y.to_f64() } else { 0.0 }
     let t = if total > 0u64 { total } else { 1u64 }
@@ -7913,6 +9243,10 @@ pub fn Model.reader_progress_flush(mut m: Model, now_ns: u64, force: bool) {
 }
 
 priv fn Model.reader_flush_before_switch(mut m: Model, now_ns: u64) {
+    if m.incognito_reading {
+        m.reader_progress_reset_latest()
+        return
+    }
     if m.reader_open && m.reader_work_id.len() > 0u64 && m.reader_chapter_id.len() > 0u64 {
         if m.reader_latest_valid && m.reader_latest_dirty {
             m.reader_queue_current_latest()
@@ -7947,7 +9281,7 @@ priv fn Model.reader_begin_pages(mut m: Model, np: u64) {
     m.reader_restore_token = m.reader_restore_token + 1u64
     m.reader_resume_page = 0u64
     m.reader_resume_scroll_y = 0.0
-    if np > 0u64 && m.reader_work_id.len() > 0u64 && m.reader_chapter_id.len() > 0u64 {
+    if !m.incognito_reading && np > 0u64 && m.reader_work_id.len() > 0u64 && m.reader_chapter_id.len() > 0u64 {
         m.reader_note_progress(0u64, 0u64, rp, np, sy)
         if m.reader_latest_valid { m.reader_latest_due_ns = 0u64 }
         m.reader_progress_flush(0u64, true)
@@ -8103,7 +9437,7 @@ pub fn Model.open_chapter_reader(mut m: Model, chapter_id: str) {
             m.reader_chapter_label = lbl
             m.reader_resume_page = ch.page_index
             m.reader_resume_scroll_y = ch.scroll_y.to_f32()
-            if ch.status != "reading" && ch.status != "finished" {
+            if !m.incognito_reading && ch.status != "reading" && ch.status != "finished" {
                 m.set_local_chapter_status(cid.clone(), "reading")
                 m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
             }
@@ -8111,6 +9445,31 @@ pub fn Model.open_chapter_reader(mut m: Model, chapter_id: str) {
     }
     let load_work_id = m.reader_work_id.clone()
     m.reader_mode = reader_mode_for_work(m, load_work_id)
+    let offline_opened = false
+    match offline_download_index(m, cid.clone()) {
+        .Some(oi) => {
+            let od = m.offline_downloads[oi].clone()
+            if od.state == "complete" && od.pages.len() > 0u64 {
+                m.reader_pages = move od.pages
+                m.reader_page_count = m.reader_pages.len()
+                m.reader_error = ""
+                m.reader_loading = false
+                if od.asset_id.len() > 0u64 { m.reader_asset_id = od.asset_id.clone() }
+                if od.source_id.len() > 0u64 { m.reader_source_id = od.source_id.clone() }
+                m.reader_spans.clear()
+                m.reader_spans.push(ReaderChapterSpan {
+                    chapter_id: cid.clone(),
+                    chapter_label: m.reader_chapter_label.clone(),
+                    first_page: 0u64,
+                    page_count: m.reader_page_count,
+                })
+                m.reader_begin_pages(m.reader_page_count)
+                offline_opened = true
+            }
+        }
+        .None => {}
+    }
+    if !offline_opened {
     if m.reader_asset_id.len() > 0u64 {
         m.reader_loading = true
         let path = cbz_manifest_path(m.reader_asset_id.clone())
@@ -8148,6 +9507,7 @@ pub fn Model.open_chapter_reader(mut m: Model, chapter_id: str) {
         } else {
             m.reader_error = "No CBZ file is attached to this chapter"
         }
+    }
     }
     let _ = found
 }
@@ -8246,7 +9606,7 @@ pub fn Model.close_chapter_reader(mut m: Model) {
     m.reader_window_start = 0u64
     m.reader_status_synced = false
     m.reset_reader_append_state()
-    if has_library_chapter { m.refresh_work_chapters() }
+    if has_library_chapter && !m.incognito_reading { m.refresh_work_chapters() }
 }
 
 pub fn reader_zoom_clamp(z: u64) -> u64 {
@@ -8665,6 +10025,17 @@ pub fn Model.reader_mark_finished_and_next(mut m: Model) {
     let cid = reader_active_chapter_id(m)
     if cid.len() == 0u64 || wid.len() == 0u64 {
         m.close_chapter_reader()
+        return
+    }
+    if m.incognito_reading {
+        let next_id = ""
+        let n = m.work_chapters.len()
+        for i in 0..n {
+            if m.work_chapters[i].id == cid && i + 1u64 < n {
+                next_id = m.work_chapters[i + 1u64].id.clone()
+            }
+        }
+        if next_id.len() > 0u64 { m.open_chapter_reader(next_id) } else { m.close_chapter_reader() }
         return
     }
     let local_page = reader_active_local_page(m)
@@ -9316,6 +10687,8 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .ChapterProgress => m.on_chapter_progress(status, body)
         .ReaderProgress => m.on_reader_progress(status, body)
         .ReaderManifest => m.on_reader_manifest(status, body)
+        .OfflineManifest => m.on_offline_manifest(status, body)
+        .OfflinePage => m.on_offline_page(status, body)
         .SourceReaderPages => m.on_source_reader_pages(status, body)
         .ReadStatus => m.on_work_read_status(status, body)
         .DeleteWork => m.on_delete_work(status, body)
@@ -9477,7 +10850,7 @@ priv fn Model.on_login(mut m: Model, status: u32, body: str) {
                 m.organize_notice = ""
                 m.organize_busy = false
                 m.new_collection_name = ""
-                let path = works_path_filtered(m.search_query, m.filter_library_id.clone(), m.filter_collection_id.clone(), m.filter_author.clone(), m.filter_series.clone(), m.filter_genre.clone(), m.filter_min_rating.clone(), m.catalog_sort.clone(), m.filter_has_file, m.filter_physical_only)
+                let path = works_path_filtered(catalog_plain_query(m.search_query.clone()), m.filter_library_id.clone(), m.filter_collection_id.clone(), m.filter_author.clone(), m.filter_series.clone(), m.filter_genre.clone(), m.filter_min_rating.clone(), m.catalog_sort.clone(), m.filter_has_file, m.filter_physical_only)
                 let id = m.outbox.enqueue("GET", path, "", "", .Works)
                 if id == 0u64 {
                     m.works_loading = false
@@ -10141,12 +11514,27 @@ priv fn Model.on_chapter_progress(mut m: Model, status: u32, body: str) {
         m.chapter_pending_id = ""
         m.chapter_pending_status = ""
         m.chapter_error = ""
+        if m.chapter_batch_ids.len() > 0u64 {
+            m.chapter_busy = true
+            m.chapter_batch_send_next()
+            return
+        }
         m.work_chapters_loaded = false
         if !m.work_chapters_loading { m.request_work_chapters() }
         return
     }
     if status == 401u32 {
         m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    if m.chapter_batch_ids.len() > 0u64 {
+        m.chapter_batch_ids.clear()
+        m.chapter_busy = false
+        m.chapter_pending_id = ""
+        m.chapter_pending_status = ""
+        m.chapter_error = problem_message(status, body, "Could not update chapter progress")
+        m.work_chapters_loaded = false
+        if !m.work_chapters_loading { m.request_work_chapters() }
         return
     }
     m.chapter_pending_id = ""
@@ -10468,7 +11856,8 @@ pub fn Model.toggle_bulk_select_mode(mut m: Model) {
 }
 
 pub fn Model.select_all_works_on_page(mut m: Model, page_size: u64) {
-    let total = m.works.len()
+    let visible = visible_catalog_works(m.clone())
+    let total = visible.len()
     if total == 0u64 || page_size == 0u64 { return }
     let pages = (total + page_size - 1u64) / page_size
     let page = if m.catalog_page < pages { m.catalog_page } else { pages - 1u64 }
@@ -10477,7 +11866,7 @@ pub fn Model.select_all_works_on_page(mut m: Model, page_size: u64) {
     if end > total { end = total }
     let all_selected = true
     for i in start..end {
-        if !m.is_work_selected(m.works[i].id.clone()) {
+        if !m.is_work_selected(visible[i].id.clone()) {
             all_selected = false
         }
     }
@@ -10488,7 +11877,7 @@ pub fn Model.select_all_works_on_page(mut m: Model, page_size: u64) {
             let sid = m.selected_work_ids[j].clone()
             let on_page = false
             for i in start..end {
-                if m.works[i].id == sid { on_page = true }
+                if visible[i].id == sid { on_page = true }
             }
             if !on_page { next.push(sid) }
         }
@@ -10497,10 +11886,25 @@ pub fn Model.select_all_works_on_page(mut m: Model, page_size: u64) {
         return
     }
     for i in start..end {
-        let wid = m.works[i].id.clone()
+        let wid = visible[i].id.clone()
         if !m.is_work_selected(wid.clone()) {
             m.selected_work_ids.push(wid)
         }
+    }
+}
+
+pub fn Model.invert_works_on_page(mut m: Model, page_size: u64) {
+    let visible = visible_catalog_works(m.clone())
+    let total = visible.len()
+    if total == 0u64 || page_size == 0u64 { return }
+    let pages = (total + page_size - 1u64) / page_size
+    let page = if m.catalog_page < pages { m.catalog_page } else { pages - 1u64 }
+    let start = page * page_size
+    let end = start + page_size
+    if end > total { end = total }
+    for i in start..end {
+        let wid = visible[i].id.clone()
+        if m.is_work_selected(wid.clone()) { m.toggle_select_work(wid) } else { m.toggle_select_work(wid) }
     }
 }
 
@@ -10566,6 +11970,18 @@ pub fn Model.start_bulk_collection(mut m: Model, kind: str, collection_id: str, 
     m.step_bulk_queue()
 }
 
+pub fn Model.start_bulk_read(mut m: Model, read: bool) {
+    if m.bulk_busy || m.selected_work_ids.len() == 0u64 { return }
+    let pending: Vec<str> = Vec.new<str>()
+    for i in 0..m.selected_work_ids.len() { pending.push(m.selected_work_ids[i].clone()) }
+    m.bulk_pending_ids = move pending
+    m.bulk_action_kind = if read { "mark_read".clone() } else { "mark_unread".clone() }
+    m.bulk_target_id = ""
+    m.bulk_done_count = 0u64
+    m.bulk_busy = true
+    m.step_bulk_queue()
+}
+
 pub fn Model.arm_bulk_delete(mut m: Model) {
     if m.bulk_busy || m.selected_work_ids.len() == 0u64 { return }
     m.bulk_confirm_delete = true
@@ -10615,6 +12031,10 @@ pub fn Model.step_bulk_queue(mut m: Model) {
     let req_id = if m.bulk_action_kind == "delete" {
         let path = work_detail_path(wid.clone())
         m.outbox.enqueue("DELETE", path, "", m.csrf.clone(), .BulkStep)
+    } else if m.bulk_action_kind == "mark_read" || m.bulk_action_kind == "mark_unread" {
+        let path = work_read_status_path(wid.clone())
+        let body = read_status_body(if m.bulk_action_kind == "mark_read" { "read".clone() } else { "unread".clone() })
+        m.outbox.enqueue("PATCH", path, body, m.csrf.clone(), .BulkStep)
     } else {
         let kind = if m.bulk_action_kind == "add_library" { "library".clone() } else { "collection".clone() }
         let present = m.bulk_action_kind != "remove_shelf"

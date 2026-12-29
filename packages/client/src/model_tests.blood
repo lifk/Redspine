@@ -3395,6 +3395,180 @@ test "explore and source filter toggles cycle through their states" {
     assert model.explore_shelf_sort == "name"
 }
 
+test "favorites pins chapter workflow gaps batching incognito export and settings search" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-cw".clone(), work_detail_loaded: true }
+    m.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "unread".clone(), asset_id: "a1".clone(), published_at: "2026-01-01".clone(), volume_number: 1.0, scanlator: "Group A".clone() },
+        redspine_client.model.ChapterItem { id: "c2".clone(), work_id: "w1".clone(), chapter_number: 2.0, chapter_label: "Ch. 2".clone(), title: "Two".clone(), status: "reading".clone(), asset_id: "a2".clone(), published_at: "2026-01-02".clone() },
+        redspine_client.model.ChapterItem { id: "c5".clone(), work_id: "w1".clone(), chapter_number: 5.0, chapter_label: "Ch. 5".clone(), status: "finished".clone(), asset_id: "a5".clone(), published_at: "2026-01-05".clone() },
+    ]
+    let gaps = redspine_client.model.chapter_gaps(m.work_chapters.clone())
+    assert gaps.len() == 1u64 && gaps[0u64].missing == 2u64 && gaps[0u64].start_label == 3u64 && gaps[0u64].end_label == 4u64
+    let parsed = redspine_client.model.parse_chapters("{\"chapters\":[{\"id\":\"c1\",\"chapter_number\":1.0,\"chapter_label\":\"Ch. 1\",\"volume_number\":2.0,\"scanlator\":\"Scan\"}]}")
+    assert parsed.1.len() == 1u64 && parsed.1[0u64].volume_number == 2.0 && parsed.1[0u64].scanlator == "Scan"
+    // Filter and sort chapters, then batch mark read sequentially.
+    m.chapter_filter = "unread".clone()
+    let unread = redspine_client.model.visible_work_chapters(m)
+    assert unread.len() == 1u64 && unread[0u64].id == "c1"
+    m.chapter_filter = "all".clone()
+    m.chapter_search = "two".clone()
+    assert redspine_client.model.visible_work_chapters(m).len() == 1u64
+    m.chapter_search = "".clone()
+    m.chapter_sort = "number_desc".clone()
+    let desc = redspine_client.model.visible_work_chapters(m)
+    assert desc[0u64].id == "c5" && desc[2u64].id == "c1"
+    m.toggle_chapter_select_mode()
+    m.toggle_chapter_selection("c1".clone())
+    m.toggle_chapter_selection("c5".clone())
+    assert m.selected_chapter_ids.len() == 2u64
+    m.mark_chapters_status(m.selected_chapter_ids.clone(), "finished".clone())
+    assert m.chapter_busy
+    let r1 = unwrap_req(move m.outbox.take())
+    assert r1.method == "PUT" && r1.path == "/api/v1/works/w1/chapters/c1/progress"
+    m.on_response(200u32, "{\"chapter_id\":\"c1\",\"status\":\"finished\"}")
+    let r2 = unwrap_req(move m.outbox.take())
+    assert r2.method == "PUT" && r2.path == "/api/v1/works/w1/chapters/c5/progress"
+    m.on_response(200u32, "{\"chapter_id\":\"c5\",\"status\":\"finished\"}")
+    assert !m.chapter_busy && !m.work_chapters_loaded
+    let refetch = unwrap_req(move m.outbox.take())
+    assert refetch.path == "/api/v1/works/w1/chapters"
+    // Favorites and pinned libraries persist through shared prefs.
+    m.toggle_favorite_work("w1".clone())
+    assert redspine_client.model.work_is_favorite(m, "w1")
+    m.facets.libraries = [
+        redspine_client.model.PersonalCollection { id: "l1".clone(), kind: "library".clone(), name: "Main".clone(), work_count: 3u64 },
+        redspine_client.model.PersonalCollection { id: "l2".clone(), kind: "library".clone(), name: "Manga".clone(), work_count: 2u64 },
+    ]
+    m.toggle_pinned_library("l2".clone())
+    let ordered = redspine_client.model.ordered_libraries(m)
+    assert ordered[0u64].id == "l2" && ordered[1u64].id == "l1"
+    m.set_app_haptics(false)
+    m.set_app_reduce_motion(true)
+    let prefs = redspine_client.model.shared_reader_prefs_text(m)
+    let restored = redspine_client.model.Model {}
+    restored.apply_shared_reader_prefs_text(prefs)
+    assert redspine_client.model.work_is_favorite(restored, "w1")
+    assert redspine_client.model.library_is_pinned(restored, "l2")
+    assert !restored.app_haptics && restored.app_reduce_motion
+    // Incognito reading never queues progress or changes chapter status.
+    let inc = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-inc".clone(), work_detail_loaded: true }
+    inc.incognito_reading = true
+    inc.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "unread".clone(), asset_id: "a1".clone() },
+    ]
+    inc.open_chapter_reader("c1")
+    let open_r = unwrap_req(move inc.outbox.take())
+    assert open_r.path == "/api/v1/assets/a1/pages"
+    inc.on_response(200u32, "{\"page_count\":2,\"pages\":[{\"index\":0,\"width\":800,\"height\":1200},{\"index\":1,\"width\":800,\"height\":1200}]}")
+    assert !inc.outbox.has_pending() && inc.work_chapters[0u64].status == "unread"
+    inc.reader_mark_finished_and_next()
+    assert !inc.outbox.has_pending() && !inc.reader_open && inc.work_chapters[0u64].status == "unread"
+    // Export and diagnostics are safe and queued through the download bridge.
+    let ex = redspine_client.model.Model { csrf: "csrf-secret".clone() }
+    ex.export_catalog("csv".clone())
+    let dl = unwrap_req(move ex.outbox.take())
+    assert dl.method == "DOWNLOAD" && dl.path == "/api/v1/export?format=csv" && ex.download_asset_name == "redspine-progress.csv"
+    ex.works = [redspine_client.model.Work { id: "w9".clone(), title: "Title".clone(), subtitle: "".clone(), authors: ["Author".clone()], revision: 1u64 }]
+    let diag = redspine_client.model.diagnostics_report_text(ex)
+    assert diag.contains("Redspine diagnostics") && diag.contains("Works loaded: 1")
+    assert !diag.contains("csrf-secret")
+    let hits = redspine_client.model.options_search_hits("theme".clone())
+    assert hits.len() >= 1u64
+    let irc_hits = redspine_client.model.options_search_hits("irc".clone())
+    assert irc_hits.len() >= 1u64 && irc_hits[0u64].section == "metadata"
+    let all_hits = redspine_client.model.options_search_hits("reader".clone())
+    assert all_hits.len() >= 2u64
+}
+test "library filter tokens sorting and direction produce a stable catalog view" {
+    let model = redspine_client.model.Model {}
+    assert redspine_client.model.catalog_plain_query("dune author:herbert genre:sci unread:yes rating:4".clone()) == "dune"
+    let q = redspine_client.model.parse_catalog_query("dune author:herbert genre:sci unread:yes rating:4".clone())
+    assert q.plain == "dune" && q.author == "herbert" && q.genre == "sci" && q.unread && q.rating_min == 4u64
+    let no_lang = redspine_client.model.Work { id: "w1".clone(), title: "Dune".clone(), subtitle: "".clone(), authors: ["Frank Herbert".clone()], revision: 1u64, series_name: "Dune".clone(), genres: ["Sci-Fi".clone()], rating: 4.5, read_status: "reading".clone(), media_kind: "book".clone(), unread_chapters: 3u64, language: "en".clone(), source_id: "local".clone() }
+    let wolf = redspine_client.model.Work { id: "w2".clone(), title: "Wolf Hall".clone(), subtitle: "".clone(), authors: ["Hilary Mantel".clone()], revision: 2u64, series_name: "".clone(), genres: ["Historical".clone()], rating: 3.0, read_status: "finished".clone(), media_kind: "book".clone(), unread_chapters: 0u64, language: "en".clone(), source_id: "local".clone() }
+    let manga = redspine_client.model.Work { id: "w3".clone(), title: "Dune Manga".clone(), subtitle: "".clone(), authors: ["Frank Herbert".clone()], revision: 3u64, series_name: "Dune".clone(), genres: ["Sci-Fi".clone()], rating: 5.0, read_status: "unread".clone(), media_kind: "manga".clone(), unread_chapters: 12u64, language: "ja".clone(), source_id: "asura-scans".clone(), source_name: "Asura".clone(), has_file: true }
+    model.works = [no_lang.clone(), wolf.clone(), manga.clone()]
+    assert redspine_client.model.visible_catalog_works(model).len() == 3u64
+    model.search_query = "author:herbert unread:yes".clone()
+    let herbert_unread = redspine_client.model.visible_catalog_works(model)
+    assert herbert_unread.len() == 1u64 && herbert_unread[0u64].id == "w3"
+    model.search_query = "dune genre:sci lang:ja".clone()
+    let lang_filtered = redspine_client.model.visible_catalog_works(model)
+    assert lang_filtered.len() == 1u64 && lang_filtered[0u64].id == "w3"
+    model.search_query = "".clone()
+    model.toggle_catalog_flag("reading".clone())
+    let reading_only = redspine_client.model.visible_catalog_works(model)
+    assert reading_only.len() == 1u64 && reading_only[0u64].id == "w1"
+    model.toggle_catalog_flag("reading".clone())
+    model.set_media_kind_filter("manga".clone())
+    assert redspine_client.model.visible_catalog_works(model).len() == 1u64
+    model.set_media_kind_filter("manga".clone())
+    model.set_catalog_sort("rating".clone())
+    let desc = redspine_client.model.visible_catalog_works(model)
+    assert desc[0u64].id == "w3" && desc[2u64].id == "w2"
+    model.toggle_catalog_sort_direction()
+    let asc = redspine_client.model.visible_catalog_works(model)
+    assert asc[0u64].id == "w2" && asc[2u64].id == "w3"
+    assert redspine_client.model.catalog_sort_label(model.catalog_sort.clone(), model.catalog_sort_desc) == "Rating ▴"
+    model.offline_downloads = [redspine_client.model.OfflineDownload { chapter_id: "c9".clone(), work_id: "w2".clone(), state: "complete".clone() }]
+    model.toggle_catalog_flag("downloaded".clone())
+    let downloaded = redspine_client.model.visible_catalog_works(model)
+    assert downloaded.len() == 1u64 && downloaded[0u64].id == "w2"
+    let ptext = redspine_client.model.shared_reader_prefs_text(model)
+    let restored = redspine_client.model.Model {}
+    restored.apply_shared_reader_prefs_text(ptext)
+    assert restored.filter_downloaded && restored.catalog_sort == "rating" && !restored.catalog_sort_desc
+    model.reset_catalog_view()
+    assert !model.filter_downloaded && model.catalog_sort == "" && model.catalog_sort_desc
+}
+test "offline chapter download queue manifest pages persistence and offline reader path" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-off".clone(), work_detail_loaded: true }
+    model.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "reading".clone(), asset_id: "a1".clone() },
+        redspine_client.model.ChapterItem { id: "c2".clone(), work_id: "w1".clone(), chapter_number: 2.0, chapter_label: "Ch. 2".clone(), status: "unread".clone(), asset_id: "a2".clone() },
+    ]
+    model.offline_queue_chapter("c1")
+    assert redspine_client.model.offline_download_state(model, "c1") == "downloading"
+    let mreq = unwrap_req(move model.outbox.take())
+    assert mreq.kind == redspine_client.model.Await.OfflineManifest && mreq.path == "/api/v1/assets/a1/pages"
+    model.on_response(200u32, "{\"page_count\":2,\"pages\":[{\"index\":0,\"width\":800,\"height\":1200},{\"index\":1,\"width\":800,\"height\":1200}]}")
+    assert redspine_client.model.offline_download_state(model, "c1") == "downloading" && model.offline_active_page == 0u64
+    let p0 = unwrap_req(move model.outbox.take())
+    assert p0.method == "OFFLINE_PAGE" && p0.path == "/api/v1/assets/a1/pages/0" && p0.kind == redspine_client.model.Await.OfflinePage
+    model.on_response(200u32, "{\"local_path\":\"file:///files/downloads/c1/page_0.img\",\"local_dir\":\"/files/downloads/c1\",\"bytes\":120}")
+    assert model.offline_downloads[0u64].done == 1u64
+    let p1 = unwrap_req(move model.outbox.take())
+    assert p1.path == "/api/v1/assets/a1/pages/1"
+    model.on_response(200u32, "{\"local_path\":\"file:///files/downloads/c1/page_1.img\",\"bytes\":80}")
+    assert redspine_client.model.offline_download_state(model, "c1") == "complete" && redspine_client.model.offline_chapter_progress(model, "c1") == 100u64
+    assert redspine_client.model.offline_total_bytes(model) == 200u64
+    assert redspine_client.model.offline_is_downloaded(model, "c1")
+    assert model.offline_downloads[0u64].pages[0u64].url == "file:///files/downloads/c1/page_0.img"
+    assert model.offline_downloads[0u64].local_dir == "/files/downloads/c1"
+    let json = redspine_client.model.offline_downloads_json(model)
+    let restored = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-off".clone(), work_detail_loaded: true }
+    restored.work_chapters = model.work_chapters.clone()
+    restored.offline_apply_downloads(json)
+    assert restored.offline_downloads.len() == 1u64 && redspine_client.model.offline_download_state(restored, "c1") == "complete"
+    assert restored.offline_downloads[0u64].pages.len() == 2u64 && restored.offline_downloads[0u64].pages[1u64].url == "file:///files/downloads/c1/page_1.img"
+    restored.open_chapter_reader("c1")
+    assert restored.reader_open && restored.reader_pages.len() == 2u64 && restored.reader_pages[0u64].url == "file:///files/downloads/c1/page_0.img"
+    assert restored.reader_page_count == 2u64 && !restored.reader_loading
+    let prog = unwrap_req(move restored.outbox.take())
+    assert prog.kind == redspine_client.model.Await.ReaderProgress
+    model.offline_queue_chapter("c2")
+    let req2 = unwrap_req(move model.outbox.take())
+    assert req2.path == "/api/v1/assets/a2/pages"
+    model.on_response(500u32, "{\"detail\":\"offline\"}")
+    assert redspine_client.model.offline_download_state(model, "c2") == "error" && model.offline_error.len() > 0u64
+    model.offline_retry("c2")
+    let retry_req = unwrap_req(move model.outbox.take())
+    assert retry_req.path == "/api/v1/assets/a2/pages"
+    model.offline_pause("c2")
+    assert redspine_client.model.offline_download_state(model, "c2") == "paused"
+    model.offline_delete("c1")
+    assert !redspine_client.model.offline_is_downloaded(model, "c1") && redspine_client.model.offline_total_bytes(model) == 0u64
+}
 test "reader page load state retries and metered prefetch policy" {
     let model = redspine_client.model.Model {}
     assert redspine_client.model.reader_prefetch_window(model).0 == 8u64 && redspine_client.model.reader_prefetch_window(model).1 == 4u64
