@@ -1,6 +1,6 @@
 # 14 — Manga, Webtoons & Light Novels Architecture
 
-**Status:** Phases 1–3 largely **implemented** (updated 2026-12-28, `e50366d`) — see [15-unified-roadmap.md](15-unified-roadmap.md) for remaining TODOs.  
+**Status:** Phases 1–3 largely **implemented** (updated 2026-12-29) — see [15-unified-roadmap.md](15-unified-roadmap.md) for remaining TODOs.  
 **Related:** [ideas.md](../ideas.md), [08-roadmap.md](08-roadmap.md), [15-unified-roadmap.md](15-unified-roadmap.md), [02-domain-model.md](02-domain-model.md), [16-blood-ecosystem-2026-12-28.md](../research/16-blood-ecosystem-2026-12-28.md)
 
 ## Locked Product Decisions (2026-12-28)
@@ -38,19 +38,21 @@ From [research note 16](../research/16-blood-ecosystem-2026-12-28.md) and GitHub
 - `[x]` Server CBZ ingest (`cbz.blood`, `ComicInfo.xml`, natural sort, dimension sniff, page-serving API).
 - `[x]` Infinite-scrolling reader for CBZ/Manga/Webtoon + **online source chapters** (cached image proxy, fullscreen center-tap overlay HUD, pinch/double-tap-hold zoom bridge, 2-pass `inSampleSize` decode).
 - `[x]` Pure-Blood **online Light Novel text chapter reader** (`e50366d`).
-- `[ ]` Background `pthread` HTTP + decode queue & `BitmapRegionDecoder` tall-strip tiling (see roadmap 1.1, 1.2).
+- `[x]` Background `pthread` HTTP + decode queue & `BitmapRegionDecoder` tall-strip tiling (roadmap 1.1, 1.2: `AndroidImgQ` with 4-entry strip cache, generation cancellation, 1500px tiles decoded via `BitmapRegionDecoder`).
 - `[x]` Pan-while-zoomed + double-tap-drag scroll lock (roadmap 1.3).
 - `[ ]` Seamless next-chapter scroll & offline chapter downloads (roadmap 1.5).
-- `[ ]` Illustration tap-to-zoom lightbox for EPUB/LN images (roadmap 2.4).
+- `[ ]` Paged RTL/LTR manga mode & foldable 2-page spread (roadmap 1.6).
+- `[x]` Illustration tap-to-zoom lightbox for EPUB/LN images (roadmap 2.4): tap an embedded image in the native EPUB/LN reader for a full-screen 50–400% zoom/pan lightbox, Back/Escape close, pinch/double-tap-drag bridge and on-demand 1024px hi-res decode.
 
 ## Phase 3 — Declarative-First Source Plugins — `[MOSTLY DONE]`
 
 - `[x]` Typed server-first Source API (`manifest`, `search`, `popular`, `latest`, `chapters`, `pages`, `add-to-library`, `refresh-chapters`, cached `GET /api/v1/sources/{id}/image` with 1000-file eviction).
-- `[x]` Declarative JSON & HTML descriptors (`sources.blood`, `sources_html.blood`), opt-in `asura-scans` **v1.4.0** (JSON API, `{offset}`, `is_premium` skipped) and `novgo-net` **v1.2.0** (`div.con` covers).
+- `[x]` Declarative JSON & HTML descriptors (`sources.blood`, `sources_html.blood`), opt-in `asura-scans` **v1.4.0** (JSON API, `{offset}`, `is_premium` skipped) and `novgo-net` **v1.3.0** (`div.con` covers).
 - `[x]` Mihon-style `SourceBrowse` cover grid, Library origin badges, cover persistence + HTML stripping on add-to-library, external-source Work Detail cleanup.
 - `[x]` Repo porting skill at [`.agents/skills/port-source-plugin/SKILL.md`](../../.agents/skills/port-source-plugin/SKILL.md).
 - `[x]` Two-step AJAX chapter fetching (`ajax-chapter-option`) for NovGo **v1.3.0** (roadmap 2.2).
 - `[x]` New-chapter unread count badge on Library cover cards (roadmap 2.3).
 - `[x]` Built-in public-domain source `gutendex-books` **v1.0.0** (roadmap 4.3).
-- `[ ]` Source filter sheets (genre/status/order) (roadmap 1.4 follow-up).
-- `[ ]` PsychoScript escape hatch (only if declarative descriptors hit a real blocker; re-verify on Blood v0.0.25+).
+- `[x]` Declarative source filter sheets (genre/status/order) (roadmap 1.4 follow-up): `filters` choices in descriptors, `{genre}`/`{status}`/`{order}` URL placeholders, filtered search/popular/latest requests, and shared `SourceBrowse` filter sheet.
+
+*(Not a current roadmap TODO: the PsychoScript escape hatch is only considered if declarative descriptors hit a real blocker, and must be re-verified on Blood v0.0.25+ before adoption.)*

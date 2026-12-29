@@ -188,7 +188,7 @@
 
 ## 7. Quick reference list (local clone paths for follow-up)
 
-Cloned during this check under `/tmp/opencode/ui-survey-1226/` (ephemeral; earlier survey cache remains at `/home/luis/.cache/opencode/blood-ui-survey/repos/`):
+Cloned during this check under `/tmp/opencode/ui-survey-1226/` (ephemeral; earlier survey cache remains at `$HOME/.cache/opencode/blood-ui-survey/repos/`):
 
 - `goamaan_Vein/src/{look,window,sheets}.blood` — palette/type scale, ⌘K command, toast+Undo, sheets, contrast-audited constants
 - `ferdousbhai_omashop/src/{theme,app_view,app_runner}.blood` — `ui.View` palette dark/light, contrast helper, grid keyboard nav, overlays, help

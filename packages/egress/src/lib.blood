@@ -36,6 +36,7 @@ fn connect_error(code: i32, detail: str) -> EgressError {
     if code == ERR_CERT_VERIFY { return EgressError.Certificate { detail: detail.clone() } }
     if code == ERR_HOSTNAME { return EgressError.Hostname { detail: detail.clone() } }
     if code == ERR_INVALID_ARG { return EgressError.InvalidRequest { detail: detail.clone() } }
+    if code == ERR_BLOCKED { return EgressError.InvalidRequest { detail: detail.clone() } }
     EgressError.Handshake { detail: detail.clone() }
 }
 
@@ -59,6 +60,42 @@ pub fn connect(host: str, port: u32, timeout_ms: u32, ca_file: str) -> TlsStream
     let host_bytes: [u8] = host
     let ca_bytes: [u8] = ca_file
     let handle = TlsNative.connect(
+        host_bytes,
+        port,
+        timeout_ms,
+        ca_bytes,
+        mut err_code,
+        mut err_buf.slice_mut(0u64, 512u64),
+        mut err_len,
+    )
+    let .Some(h) = handle else {
+        let detail = err_bytes_to_str(err_buf.view_of(), err_len.to_u64(), "TLS connect failed")
+        fail connect_error(err_code, detail)
+    }
+    let summary_buf = std.bytes.Bytes.zeroed(200u64)
+    let n = TlsNative.peer_summary(h, mut summary_buf.slice_mut(0u64, 200u64))
+    let peer = if n > 0i64 {
+        err_bytes_to_str(summary_buf.view_of(), n.to_u64(), "TLS")
+    } else {
+        "TLS".clone()
+    }
+    TlsStream { handle: .Some(h), peer: peer }
+}
+
+/// Same as `connect` but rejects hosts whose resolved addresses are all non-public
+/// (loopback, RFC1918, CGNAT, link-local, multicast/reserved, IPv6 ULA/link-local).
+/// Used by untrusted source-plugin fetches to block SSRF, including DNS answers that map
+/// an allowlisted hostname to an internal address.
+pub fn connect_public(host: str, port: u32, timeout_ms: u32, ca_file: str) -> TlsStream needs { TlsNative, std.mem.Arena } fails { EgressError } {
+    if host.len == 0u64 || host.len > 253u64 || port == 0u32 || port > 65535u32 || timeout_ms == 0u32 {
+        fail EgressError.InvalidRequest { detail: "invalid TLS connect arguments" }
+    }
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let err_len = std.ffi.CSize.from_u64(0u64)
+    let err_code: i32 = 0i32
+    let host_bytes: [u8] = host
+    let ca_bytes: [u8] = ca_file
+    let handle = TlsNative.connect_public(
         host_bytes,
         port,
         timeout_ms,

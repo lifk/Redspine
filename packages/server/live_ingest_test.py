@@ -107,7 +107,9 @@ def main():
     ap = argparse.ArgumentParser(); ap.add_argument("--binary", default=os.path.join(tempfile.gettempdir(), "redspine-server")); ap.add_argument("--port", type=int, default=18089)
     a = ap.parse_args(); root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
     tmp = tempfile.mkdtemp(prefix="redspine-ingest-live-"); db = os.path.join(tmp, "redspine.db"); p = a.port
-    env = dict(os.environ, REDSPINE_DB=db, REDSPINE_WEB_DIR=os.path.join(root, "packages", "web", "web"))
+    inbox_dir = os.path.join(tmp, "inbox"); os.makedirs(inbox_dir, exist_ok=True)
+    env = dict(os.environ, REDSPINE_DB=db, REDSPINE_WEB_DIR=os.path.join(root, "packages", "web", "web"),
+               REDSPINE_INBOX_DIR=inbox_dir, REDSPINE_INBOX_SETTLE_MS="150")
     lf = open(db + ".log", "wb"); srv = subprocess.Popen([a.binary, "--port", str(p)], env=env, stdout=lf, stderr=subprocess.STDOUT)
     passed = 0; failed = 0; lines = []
     def check(name, cond, detail=""):
@@ -187,6 +189,7 @@ def main():
         check("approved work visible in catalog with author", st == 200 and w and w["title"] == "The Quiet River" and w["authors"] == ["Ursula K. Le Guin"] and w["revision"] == 1, str(w))
         st, hd, raw, _, _ = req(p, "GET", f"/api/v1/assets/{asset_id}/file", headers=cookie_h)
         check("asset file download matches uploaded bytes", st == 200 and raw == epub and "epub+zip" in hd.get("content-type", "") and hd.get("etag") == f'"{sha_epub}"', f"status={st} len={len(raw)}")
+        check("asset full GET streams chunked without Content-Length", st == 200 and hd.get("transfer-encoding") == "chunked" and "content-length" not in hd, f"hd={hd}")
         st, _, raw2, _, _ = req(p, "GET", f"/api/v1/assets/{asset_id}/file", headers=bearer)
         check("asset file download via bearer", st == 200 and raw2 == epub, f"status={st}")
         st, hdh, rawh, _, _ = req(p, "HEAD", f"/api/v1/assets/{asset_id}/file", headers=cookie_h)
@@ -420,6 +423,106 @@ def main():
         st, comp2 = upload_complete(p, dup_epub, "auto_duplicate_title.epub", bearer, complete_body={"auto_approve": True}, wait_async=True)
         check("auto-approve skips duplicate title/author and lands in needs_review", st == 201 and (comp2 or {}).get("state") == "needs_review", str(comp2)[:220])
 
+        # Watched inbox folder: drop a book, wait for automatic staged import + analysis, approve it.
+        inbox_book = build_epub_with_cover("Inbox Imported", "Inbox Author", body="Dropped into the watched inbox.")
+        open(os.path.join(inbox_dir, "inbox_book.epub"), "wb").write(inbox_book)
+        open(os.path.join(inbox_dir, "junk.txt"), "wb").write(b"not a book")
+        inbox_moved = None
+        for _ in range(60):
+            st, _, _, _, ilst = req(p, "GET", "/api/v1/imports?state=needs_review", headers=cookie_h)
+            if st == 200:
+                for it in (ilst or {}).get("items", []):
+                    if it.get("filename") == "inbox_book.epub":
+                        inbox_moved = it; break
+            if inbox_moved is not None:
+                break
+            time.sleep(0.15)
+        check("watched inbox stages and analyzes dropped EPUB", inbox_moved is not None and inbox_moved.get("title") == "Inbox Imported" and inbox_moved.get("format") == "epub", str(inbox_moved)[:260])
+        processed_dir = os.path.join(inbox_dir, ".processed")
+        rejected_dir = os.path.join(inbox_dir, ".rejected")
+        check("watched inbox moves handled and unsupported files aside",
+              os.path.isdir(processed_dir) and any("inbox_book.epub" in n for n in os.listdir(processed_dir))
+              and os.path.isdir(rejected_dir) and any("junk.txt" in n for n in os.listdir(rejected_dir)),
+              f"processed={os.listdir(processed_dir) if os.path.isdir(processed_dir) else []} rejected={os.listdir(rejected_dir) if os.path.isdir(rejected_dir) else []}")
+        inbox_id = (inbox_moved or {}).get("id", "")
+        st, _, _, text, inbox_appr = req(p, "POST", f"/api/v1/imports/{inbox_id}/approve", {"mode": "new"}, headers=web)
+        check("approve watched-inbox import creates work", st == 200 and (inbox_appr or {}).get("work_id"), f"status={st} {text[:180]}")
+
+        # Catalog + reading-progress export endpoints (JSON and CSV).
+        st, _, _, _, _ = req(p, "GET", "/api/v1/export?format=json", wait_async=False)
+        check("export requires authentication", st == 401, f"status={st}")
+        st, ehd, raw_exp, _, ej = req(p, "GET", "/api/v1/export?format=json", headers=cookie_h)
+        works_exp = (ej or {}).get("works", []) if isinstance(ej, dict) else []
+        iw = next((w for w in works_exp if w.get("title") == "Inbox Imported"), None)
+        check("JSON catalog export includes works and reading fields", st == 200 and "application/json" in ehd.get("content-type", "") and "attachment" in ehd.get("content-disposition", "") and iw and iw.get("authors") == ["Inbox Author"] and "covered_units" in iw and "progression_milli" in iw, f"status={st} n={len(works_exp)} iw={iw}")
+        st, chd, craw, ctext, _ = req(p, "GET", "/api/v1/export?format=csv", headers=cookie_h)
+        clines = ctext.splitlines()
+        check("CSV catalog export has header and exported work row", st == 200 and "text/csv" in chd.get("content-type", "") and len(clines) >= 2 and clines[0].startswith("id,title,authors,") and any("Inbox Imported" in line for line in clines), f"status={st} lines={len(clines)}")
+        st, _, _, _, _ = req(p, "GET", "/api/v1/export?format=xml", headers=cookie_h, wait_async=False)
+        check("export invalid format -> 422", st == 422, f"status={st}")
+
+        # Duplicate Center similarity groups + merge API.
+        st, _, _, _, d1 = req(p, "POST", "/api/v1/works", {"title": "The Duplicate Book!", "authors": ["Dup Author"], "publisher": "Press", "isbn13": "9780143127550"}, headers=web)
+        st2, _, _, _, d2 = req(p, "POST", "/api/v1/works", {"title": "the duplicate book", "authors": ["Dup Author"], "publisher": "Press"}, headers=web)
+        dup1 = (d1 or {}).get("id", ""); dup2 = (d2 or {}).get("id", "")
+        check("create duplicate candidate works", st == 201 and st2 == 201 and dup1 and dup2, f"st={st}/{st2}")
+        st, _, _, _, dres = req(p, "GET", "/api/v1/duplicates", headers=cookie_h)
+        dgroups = (dres or {}).get("groups", []) if isinstance(dres, dict) else []
+        dgroup = next((g for g in dgroups if any(w.get("id") == dup1 for w in g.get("works", [])) and any(w.get("id") == dup2 for w in g.get("works", []))), None)
+        check("duplicate center groups similar works", st == 200 and dgroup is not None and dgroup.get("reason") in ("isbn", "title_author") and len(dgroup.get("works", [])) >= 2, str(dgroups)[:260])
+        st, _, _, _, _ = req(p, "POST", f"/api/v1/works/{dup1}/merge", {"duplicate_work_id": dup2}, headers=cookie_h)
+        check("merge without CSRF -> 403", st == 403, f"status={st}")
+        st, _, _, text, merged = req(p, "POST", f"/api/v1/works/{dup1}/merge", {"duplicate_work_id": dup2}, headers=web)
+        check("merge duplicate work into survivor", st == 200 and (merged or {}).get("survivor_id") == dup1 and (merged or {}).get("merged_id") == dup2 and int((merged or {}).get("moved_editions", 0)) >= 1, f"status={st} {text[:240]}")
+        st, _, _, _, gone = req(p, "GET", f"/api/v1/works/{dup2}", headers=cookie_h)
+        check("merged duplicate work is no longer readable", st == 404, f"status={st}")
+        st, _, _, _, surv = req(p, "GET", f"/api/v1/works/{dup1}", headers=cookie_h)
+        check("survivor keeps merged editions and deduped authors", st == 200 and len((surv or {}).get("editions", [])) >= 2 and (surv or {}).get("authors") == ["Dup Author"], str(surv)[:260])
+        st, _, _, _, dres2 = req(p, "GET", "/api/v1/duplicates", headers=cookie_h)
+        dgroups2 = (dres2 or {}).get("groups", []) if isinstance(dres2, dict) else []
+        still = any(any(w.get("id") in (dup1, dup2) for w in g.get("works", [])) and len(g.get("works", [])) >= 2 for g in dgroups2)
+        check("merged works leave duplicate center", st == 200 and not still, str(dgroups2)[:220])
+        # Genre and tag admin (list/create/rename/merge/delete).
+        st, _, _, _, ga = req(p, "POST", "/api/v1/genres", {"name": "Genre A"}, headers=web)
+        st2, _, _, _, gb = req(p, "POST", "/api/v1/genres", {"name": "Genre B"}, headers=web)
+        ga_id = (ga or {}).get("id", ""); gb_id = (gb or {}).get("id", "")
+        check("create genres with slug", st == 201 and st2 == 201 and ga_id and gb_id and (ga or {}).get("slug") == "genre-a", f"st={st}/{st2} {str(ga)[:120]}")
+        st_dup, _, _, _, _ = req(p, "POST", "/api/v1/genres", {"name": "genre a"}, headers=web)
+        check("duplicate genre conflict 409", st_dup == 409, f"status={st_dup}")
+        st, _, _, _, gr = req(p, "POST", "/api/v1/works", {"title": "Taxonomy Book", "authors": ["Tax Author"], "genres": ["Genre A", "Genre B"]}, headers=web)
+        tax_work = (gr or {}).get("id", "")
+        st_del, _, _, _, _ = req(p, "DELETE", f"/api/v1/genres/{ga_id}", headers=cookie_h)
+        check("genre delete requires CSRF", st_del == 403 or st_del == 405, f"status={st_del}")
+        st, _, _, _, _ = req(p, "DELETE", f"/api/v1/genres/{ga_id}", headers=web)
+        check("in-use genre delete rejected 409", st == 409, f"status={st}")
+        st, _, _, _, gp = req(p, "PATCH", f"/api/v1/genres/{gb_id}", {"name": "Genre B2"}, headers=web)
+        check("rename genre", st == 200 and (gp or {}).get("slug") == "genre-b2", f"status={st} {str(gp)[:120]}")
+        st, _, _, _, gm = req(p, "POST", f"/api/v1/genres/{ga_id}/merge", {"target_id": gb_id}, headers=web)
+        check("merge genre moves work links", st == 200 and (gm or {}).get("id") == gb_id and (gm or {}).get("work_count", 0) >= 1, f"status={st} {str(gm)[:160]}")
+        st, _, _, _, wd_tax = req(p, "GET", f"/api/v1/works/{tax_work}", headers=cookie_h)
+        tax_genres = (wd_tax or {}).get("genres", [])
+        check("surviving genre applies to merged work", st == 200 and "Genre B2" in tax_genres and "Genre A" not in tax_genres, str(tax_genres))
+        st, _, _, _, _ = req(p, "DELETE", f"/api/v1/genres/{ga_id}", headers=web)
+        check("merged source genre is gone", st == 404 or st == 204, f"status={st}")
+        st, _, _, _, gnew = req(p, "POST", "/api/v1/genres", {"name": "Unused Genre"}, headers=web)
+        gnew_id = (gnew or {}).get("id", "")
+        st, _, _, _, _ = req(p, "DELETE", f"/api/v1/genres/{gnew_id}", headers=web)
+        check("unused genre deletes 204", st == 204, f"status={st}")
+        st, _, _, _, ta = req(p, "POST", "/api/v1/tags", {"name": "Tag One"}, headers=web)
+        st2, _, _, _, tb = req(p, "POST", "/api/v1/tags", {"name": "Tag Two"}, headers=web)
+        ta_id = (ta or {}).get("id", ""); tb_id = (tb or {}).get("id", "")
+        check("create tags", st == 201 and st2 == 201 and ta_id and tb_id and (ta or {}).get("normalized") == "tag one", f"st={st}/{st2}")
+        st_dup, _, _, _, _ = req(p, "POST", "/api/v1/tags", {"name": " tag one "}, headers=web)
+        check("duplicate tag conflict 409", st_dup == 409, f"status={st_dup}")
+        st, _, _, _, tp = req(p, "PATCH", f"/api/v1/tags/{tb_id}", {"name": "Tag Renamed"}, headers=web)
+        check("rename tag", st == 200 and (tp or {}).get("normalized") == "tag renamed", f"status={st} {str(tp)[:120]}")
+        st, _, _, _, tm = req(p, "POST", f"/api/v1/tags/{ta_id}/merge", {"target_id": tb_id}, headers=web)
+        check("merge tag into target", st == 200 and (tm or {}).get("id") == tb_id, f"status={st}")
+        st, _, _, _, tl = req(p, "GET", "/api/v1/tags", headers=cookie_h)
+        tnames = [x.get("name") for x in (tl or {}).get("items", [])]
+        check("tag list reflects rename/merge", st == 200 and "Tag Renamed" in tnames and "Tag One" not in tnames, str(tnames))
+        st, _, _, _, _ = req(p, "DELETE", f"/api/v1/tags/{tb_id}", headers=web)
+        check("unused tag deletes 204", st == 204, f"status={st}")
         check("server log has no secrets", "redspine-pass-123" not in log and tok not in log)
     finally:
         srv.terminate()

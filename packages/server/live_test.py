@@ -363,7 +363,7 @@ def run_flow(client, state, start_owned, restart=None):
     csp = header(h, "content-security-policy")
     check("admin fallback 200 html", st == 200 and header(h, "content-type").startswith("text/html")
           and "id=\"login-form\"" in text and "id=\"work-form\"" in text and "id=\"works-list\"" in text, f"{st} {raw[:200]!r}")
-    check("admin CSP allows wasm host and inline styles", csp == "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'", csp)
+    check("admin CSP allows wasm host and inline styles", csp == "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'", csp)
     check("admin security headers", header(h, "x-content-type-options") == "nosniff" and header(h, "x-frame-options") == "DENY"
           and header(h, "cache-control") == "no-cache", str({k: h.get(k) for k in ("x-content-type-options", "x-frame-options", "cache-control")}))
     st, h, raw = client.get("/admin/fallback.js")

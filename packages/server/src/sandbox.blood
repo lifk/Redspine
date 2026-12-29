@@ -1,0 +1,80 @@
+/// Linux Landlock filesystem confinement for detached job worker subprocesses.
+namespace redspine_server
+
+pub shareable extern service LandlockShim {
+    pub fn confine(rw_paths: [u8], ro_paths: [u8], mut err_buf: [u8]) -> i32 = "redspine_landlock_confine";
+}
+
+fn sandbox_parent_dir(path: str) -> str {
+    let last: u64 = 0u64
+    let found = false
+    for i in 0..path.len {
+        if path.byte(i) == '/' {
+            last = i
+            found = true
+        }
+    }
+    if !found { return ".".clone() }
+    if last == 0u64 { return "/".clone() }
+    path[0..last].clone()
+}
+
+fn sandbox_append(mut out: str, path: str) {
+    if path.len == 0u64 { return }
+    std.text.push(mut out, path)
+    std.text.push(mut out, "\n")
+}
+
+/// Applies Landlock to the current worker process. Allowed RW paths: DB directory, blob
+/// directory (including per-job quarantine and CBZ/cover caches), /dev/null, and optional
+/// REDSPINE_WORKER_RW_PATHS (newline-separated). Allowed RO paths: system cert/DNS config,
+/// runtime libraries, /dev random, IRC CA file env, and REDSPINE_WORKER_RO_PATHS.
+pub fn worker_sandbox_confine(db_path: str, blob_dir: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, LandlockShim } {
+    let rw: str = ""
+    sandbox_append(mut rw, sandbox_parent_dir(db_path))
+    sandbox_append(mut rw, blob_dir)
+    sandbox_append(mut rw, "/dev/null".clone())
+    match std.sys.Env.var("REDSPINE_WORKER_RW_PATHS") {
+        .Some(v) => sandbox_append(mut rw, "\n${v}\n".clone()),
+        .None => {}
+    }
+    let ro: str = ""
+    sandbox_append(mut ro, "/etc".clone())
+    sandbox_append(mut ro, "/usr/lib".clone())
+    sandbox_append(mut ro, "/lib".clone())
+    sandbox_append(mut ro, "/usr/lib64".clone())
+    sandbox_append(mut ro, "/usr/share/ca-certificates".clone())
+    sandbox_append(mut ro, "/dev/urandom".clone())
+    sandbox_append(mut ro, "/dev/random".clone())
+    match std.sys.Env.var("REDSPINE_IRC_CA_FILE") {
+        .Some(v) => sandbox_append(mut ro, v.trim().clone()),
+        .None => {}
+    }
+    match std.sys.Env.var("SSL_CERT_FILE") {
+        .Some(v) => sandbox_append(mut ro, v.trim().clone()),
+        .None => {}
+    }
+    match std.sys.Env.var("REDSPINE_WORKER_RO_PATHS") {
+        .Some(v) => sandbox_append(mut ro, "\n${v}\n".clone()),
+        .None => {}
+    }
+    let err = std.bytes.Bytes.zeroed(512u64)
+    let rw_bytes: [u8] = rw
+    let ro_bytes: [u8] = ro
+    let rc: i32 = LandlockShim.confine(rw_bytes, ro_bytes, mut err.slice_mut(0u64, 512u64))
+    if rc != 0i32 {
+        let msg: str = try { std.text.from_utf8_slice(err.view_of())? } catch { _ => "unknown error".clone() }
+        std.sys.Stdio.eprintln("redspine_server: worker Landlock confinement failed: ${msg}")
+        return false
+    }
+    // Fail closed unless an unlisted path is actually denied after restrict_self.
+    let outside_denied: bool = try {
+        let _ = std.sys.Fs.read("/proc/version".clone())?
+        false
+    } catch { _ => true }
+    if !outside_denied {
+        std.sys.Stdio.eprintln("redspine_server: worker Landlock confinement self-check failed")
+        return false
+    }
+    true
+}

@@ -55,6 +55,20 @@ static float g_rp_last_tap_y = 0.0f;
 static float g_rp_dtap_last_x = 0.0f;
 static float g_rp_dtap_last_y = 0.0f;
 
+void blood_android_reader_gesture_reset(void) {
+    g_rp_pinch_active = false;
+    g_rp_pinch_prev_dist = 0.0f;
+    g_rp_pinch_prev_cx = 0.0f;
+    g_rp_zoom_f = 100.0f;
+    g_rp_pan_x_dp = 0.0f;
+    g_rp_dtap_drag = false;
+    g_rp_last_tap_ns = 0uLL;
+    g_rp_last_tap_x = 0.0f;
+    g_rp_last_tap_y = 0.0f;
+    g_rp_dtap_last_x = 0.0f;
+    g_rp_dtap_last_y = 0.0f;
+}
+
 #define BLOOD_ANDROID_LOG_TAG            "BloodAndroid"
 // Keep instance-state snapshots safely below Android's shared ~1 MiB per-process Binder
 // transaction buffer (TransactionTooLargeException); persist larger state externally under
@@ -2512,6 +2526,8 @@ static void blood_android_on_stop(ANativeActivity *activity) {
     (void)blood_android_unpin(host);
 }
 
+extern void redspine_android_platform_clear_activity(JNIEnv *env);
+
 static void blood_android_on_destroy(ANativeActivity *activity) {
     BloodAndroidHost *host = blood_android_host(activity);
     if (host == NULL) return;
@@ -2557,6 +2573,7 @@ static void blood_android_on_destroy(ANativeActivity *activity) {
         AInputQueue_detachLooper(queue);
     }
     (void)blood_android_unpin(host);
+    redspine_android_platform_clear_activity(activity->env);
 }
 
 static void blood_android_on_window_focus_changed(ANativeActivity *activity, int has_focus) {
@@ -2735,8 +2752,11 @@ static void blood_android_on_configuration_changed(ANativeActivity *activity) {
     (void)blood_android_unpin(host);
 }
 
+extern void redspine_android_imgq_clear(void);
+
 static void blood_android_on_low_memory(ANativeActivity *activity) {
     (void)activity;
+    redspine_android_imgq_clear();
 }
 
 // JNI bridge called from RedspineActivity's OnApplyWindowInsetsListener (after a view
@@ -2828,6 +2848,7 @@ static jboolean blood_android_jni_back_pressed(JNIEnv *env, jobject thiz) {
 
 extern void redspine_android_platform_set_vm(JavaVM *vm);
 extern void redspine_android_platform_set_activity(JNIEnv *env, jobject activity);
+extern void redspine_android_platform_clear_activity(JNIEnv *env);
 
 BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
     ANativeActivity *activity, void *saved_state, size_t saved_state_size) {

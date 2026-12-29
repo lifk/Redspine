@@ -2,8 +2,9 @@
  *
  * Trust boundary: OpenSSL executes as trusted native code. Blood owns URLs, HTTP framing,
  * policy and limits; this shim owns DNS/TCP connect, SNI, certificate-chain and hostname
- * verification, and the TLS record layer. There is NO insecure/skip-verify mode and NO
- * plaintext fallback: a failed handshake or verification always fails the connect.
+ * verification, and the TLS record layer. The default export always verifies the chain and
+ * hostname with no plaintext fallback. A separate legacy opt-in export exists solely for
+ * explicitly configured self-signed IRC servers; HTTPS callers must use the verified path.
  *
  * Public C ABI consumed by src/tls_ffi.blood.
  */
@@ -37,6 +38,7 @@
 #define TLSE_HOSTNAME -8
 #define TLSE_IO -9
 #define TLSE_CLOSED -10
+#define TLSE_BLOCKED -11
 
 typedef struct {
     int fd;
@@ -99,7 +101,44 @@ static int64_t now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
 }
 
-static int connect_with_timeout(const char *host, uint32_t port, uint32_t timeout_ms, int *out_fd, char *err_buf, size_t err_cap, size_t *err_len) {
+static int sockaddr_is_public(const struct sockaddr *sa) {
+    if (!sa) return 0;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        uint32_t ip = ntohl(sin->sin_addr.s_addr);
+        uint32_t a = (ip >> 24) & 0xffu;
+        uint32_t b = (ip >> 16) & 0xffu;
+        if (a == 0u || a == 10u || a == 127u) return 0;
+        if (a == 100u && b >= 64u && b <= 127u) return 0;
+        if (a == 169u && b == 254u) return 0;
+        if (a == 172u && b >= 16u && b <= 31u) return 0;
+        if (a == 192u && b == 168u) return 0;
+        if (a == 192u && b == 0u) return 0;
+        if (a == 198u && (b == 18u || b == 19u)) return 0;
+        if (a == 198u && b == 51u) return 0;
+        if (a == 203u && b == 0u) return 0;
+        if (a >= 224u) return 0;
+        return 1;
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        const struct in6_addr *ip = &sin6->sin6_addr;
+        if (IN6_IS_ADDR_V4MAPPED(ip)) {
+            struct sockaddr_in v4;
+            memset(&v4, 0, sizeof(v4));
+            v4.sin_family = AF_INET;
+            memcpy(&v4.sin_addr, &ip->s6_addr[12], 4);
+            return sockaddr_is_public((const struct sockaddr *)&v4);
+        }
+        if (IN6_IS_ADDR_UNSPECIFIED(ip) || IN6_IS_ADDR_LOOPBACK(ip) || IN6_IS_ADDR_MULTICAST(ip) || IN6_IS_ADDR_LINKLOCAL(ip)) return 0;
+        if ((ip->s6_addr[0] & 0xfeu) == 0xfcu) return 0;
+        if (ip->s6_addr[0] == 0xffu) return 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int connect_with_timeout(const char *host, uint32_t port, uint32_t timeout_ms, int *out_fd, char *err_buf, size_t err_cap, size_t *err_len, int require_public) {
     char portstr[16];
     snprintf(portstr, sizeof(portstr), "%u", port);
     struct addrinfo hints;
@@ -117,8 +156,10 @@ static int connect_with_timeout(const char *host, uint32_t port, uint32_t timeou
     int64_t deadline = now_ms() + (int64_t)timeout_ms;
     int last_rc = TLSE_CONNECT;
     int last_errno = 0;
+    int seen_blocked = 0;
     int fd = -1;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (require_public && !sockaddr_is_public(ai->ai_addr)) { seen_blocked = 1; continue; }
         fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) { last_errno = errno; continue; }
         if (set_nonblocking(fd) != 0) { last_errno = errno; close(fd); fd = -1; continue; }
@@ -143,6 +184,14 @@ static int connect_with_timeout(const char *host, uint32_t port, uint32_t timeou
     freeaddrinfo(res);
     if (last_rc != TLSE_OK || fd < 0) {
         char msg[240];
+        if (require_public && seen_blocked && last_rc == TLSE_CONNECT && fd < 0) {
+            /* Distinguish a host whose addresses were all non-public from a normal connect failure. */
+            if (last_errno == 0) {
+                snprintf(msg, sizeof(msg), "host %s resolves only to non-public addresses", host);
+                set_err(err_buf, err_cap, err_len, msg);
+                return TLSE_BLOCKED;
+            }
+        }
         if (last_rc == TLSE_TIMEOUT) snprintf(msg, sizeof(msg), "connect %s:%u timed out", host, port);
         else snprintf(msg, sizeof(msg), "connect %s:%u failed: %s", host, port, strerror(last_errno ? last_errno : ECONNREFUSED));
         set_err(err_buf, err_cap, err_len, msg);
@@ -207,6 +256,7 @@ static void *redspine_tls_connect_impl(
     const uint8_t *ca_file_ptr,
     size_t ca_file_len,
     int verify_peer,
+    int require_public,
     int32_t *out_err_code,
     uint8_t *err_buf,
     size_t err_cap,
@@ -255,7 +305,7 @@ static void *redspine_tls_connect_impl(
 
     ERR_clear_error();
     int fd = -1;
-    int crc = connect_with_timeout(host, port, timeout_ms, &fd, err_buf, err_cap, err_len);
+    int crc = connect_with_timeout(host, port, timeout_ms, &fd, err_buf, err_cap, err_len, require_public);
     if (crc != TLSE_OK) { *out_err_code = crc; return NULL; }
 
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
@@ -371,7 +421,24 @@ void *redspine_tls_connect(
     size_t *err_len
 ) {
     return redspine_tls_connect_impl(
-        host_ptr, host_len, port, timeout_ms, ca_file_ptr, ca_file_len, 1, out_err_code, err_buf, err_cap, err_len
+        host_ptr, host_len, port, timeout_ms, ca_file_ptr, ca_file_len, 1, 0, out_err_code, err_buf, err_cap, err_len
+    );
+}
+
+void *redspine_tls_connect_public(
+    const uint8_t *host_ptr,
+    size_t host_len,
+    uint32_t port,
+    uint32_t timeout_ms,
+    const uint8_t *ca_file_ptr,
+    size_t ca_file_len,
+    int32_t *out_err_code,
+    uint8_t *err_buf,
+    size_t err_cap,
+    size_t *err_len
+) {
+    return redspine_tls_connect_impl(
+        host_ptr, host_len, port, timeout_ms, ca_file_ptr, ca_file_len, 1, 1, out_err_code, err_buf, err_cap, err_len
     );
 }
 
@@ -386,7 +453,7 @@ void *redspine_tls_connect_unverified(
     size_t *err_len
 ) {
     return redspine_tls_connect_impl(
-        host_ptr, host_len, port, timeout_ms, NULL, 0u, 0, out_err_code, err_buf, err_cap, err_len
+        host_ptr, host_len, port, timeout_ms, NULL, 0u, 0, 0, out_err_code, err_buf, err_cap, err_len
     );
 }
 

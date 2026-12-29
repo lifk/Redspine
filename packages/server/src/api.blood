@@ -98,9 +98,23 @@ priv const ROUTE_SOURCES_REFRESH_CHAPTERS: u32 = 95u32
 priv const ROUTE_SOURCE_POPULAR: u32 = 96u32
 priv const ROUTE_SOURCE_LATEST: u32 = 97u32
 priv const ROUTE_SOURCE_IMAGE: u32 = 98u32
+priv const ROUTE_EXPORT: u32 = 99u32
+priv const ROUTE_DUPLICATES: u32 = 100u32
+priv const ROUTE_WORK_MERGE: u32 = 101u32
+priv const ROUTE_READING_STATS: u32 = 102u32
+priv const ROUTE_GENRES_GET: u32 = 103u32
+priv const ROUTE_GENRES_POST: u32 = 104u32
+priv const ROUTE_GENRE_PATCH: u32 = 105u32
+priv const ROUTE_GENRE_MERGE: u32 = 106u32
+priv const ROUTE_GENRE_DELETE: u32 = 107u32
+priv const ROUTE_TAGS_GET: u32 = 108u32
+priv const ROUTE_TAGS_POST: u32 = 109u32
+priv const ROUTE_TAG_PATCH: u32 = 110u32
+priv const ROUTE_TAG_MERGE: u32 = 111u32
+priv const ROUTE_TAG_DELETE: u32 = 112u32
 
 priv const API_CSP: str = "default-src 'none'; frame-ancestors 'none'"
-priv const ADMIN_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+priv const ADMIN_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
 priv const PAIRING_ALPHABET: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 priv const SOURCE_IMAGE_CACHE_MAX_FILES: u64 = 1000u64
 
@@ -302,8 +316,23 @@ fn trim_optional_text(v: Option<str>) -> Option<str> {
     }
 }
 
+struct AssetStream {
+    path: str
+    offset: u64
+    total: u64
+}
+
+struct AssetStreamState {
+    streams: Map<str, AssetStream>
+}
+
+fn asset_stream_key(meta: http.RequestMeta) -> str {
+    "${meta.conn_id.raw()}:${meta.request_id}"
+}
+
 /// The Redspine API + admin static hosting exchange.
-pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, ServerEnv, SodiumSys, redspine_egress.TlsNative, std.mem.Arena } {
+pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, ServerEnv, SodiumSys, redspine_egress.TlsNative, std.mem.Arena } {
+    let asset_streams: std.sync.Mutex<AssetStreamState> = std.sync.Mutex.new<AssetStreamState>(AssetStreamState { streams: Map.new<str, AssetStream>() })
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let discard: http.BodyPlan = http.BodyPlan.Discard
         // Bodies are buffered up to the server-wide 4 MiB limit and each handler enforces its
@@ -393,6 +422,20 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         b.add_with_plan(http.Method.Delete, "/api/v1/works/{id}/cover", ROUTE_WORK_COVER_DELETE, discard)?
         b.add_with_plan(http.Method.Get, "/api/v1/annotations", ROUTE_ANNOTATIONS, discard)?
         b.add_with_plan(http.Method.Get, "/api/v1/reading/overview", ROUTE_READING_OVERVIEW, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/export", ROUTE_EXPORT, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/duplicates", ROUTE_DUPLICATES, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/works/{id}/merge", ROUTE_WORK_MERGE, work_buf)?
+        b.add_with_plan(http.Method.Get, "/api/v1/reading/stats", ROUTE_READING_STATS, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/genres", ROUTE_GENRES_GET, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/genres", ROUTE_GENRES_POST, json_buf)?
+        b.add_with_plan(http.Method.Patch, "/api/v1/genres/{id}", ROUTE_GENRE_PATCH, json_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/genres/{id}/merge", ROUTE_GENRE_MERGE, json_buf)?
+        b.add_with_plan(http.Method.Delete, "/api/v1/genres/{id}", ROUTE_GENRE_DELETE, discard)?
+        b.add_with_plan(http.Method.Get, "/api/v1/tags", ROUTE_TAGS_GET, discard)?
+        b.add_with_plan(http.Method.Post, "/api/v1/tags", ROUTE_TAGS_POST, json_buf)?
+        b.add_with_plan(http.Method.Patch, "/api/v1/tags/{id}", ROUTE_TAG_PATCH, json_buf)?
+        b.add_with_plan(http.Method.Post, "/api/v1/tags/{id}/merge", ROUTE_TAG_MERGE, json_buf)?
+        b.add_with_plan(http.Method.Delete, "/api/v1/tags/{id}", ROUTE_TAG_DELETE, discard)?
         b.add_with_plan(http.Method.Get, "/api/v1/libraries", ROUTE_LIBRARIES_GET, discard)?
         b.add_with_plan(http.Method.Post, "/api/v1/libraries", ROUTE_LIBRARIES_POST, work_buf)?
         b.add_with_plan(http.Method.Patch, "/api/v1/libraries/{id}", ROUTE_LIBRARY_PATCH, work_buf)?
@@ -527,6 +570,18 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
             return http.Outcome.Reply(handle_import_reject(req))
         }
         if rid == ROUTE_ASSET_FILE {
+            if req.method() is http.Method.Get && req.header("Range") is .None {
+                match asset_file_stream_plan(req) {
+                    .Ok(plan) => {
+                        let key = asset_stream_key(meta)
+                        std.sync.Mutex.with<AssetStreamState, ()>(asset_streams, |mut st: AssetStreamState| {
+                            st.streams.insert(key, AssetStream { path: plan.path.clone(), offset: 0u64, total: plan.total })
+                        })
+                        return http.Outcome.Pull { head: plan.head, flight: http.FlightId.new(meta.request_id) }
+                    }
+                    .Err(resp) => return http.Outcome.Reply(resp),
+                }
+            }
             return http.Outcome.Reply(handle_asset_file(req))
         }
         if rid == ROUTE_ASSET_PAGES {
@@ -582,6 +637,48 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
         }
         if rid == ROUTE_READING_OVERVIEW {
             return http.Outcome.Reply(handle_reading_overview(req))
+        }
+        if rid == ROUTE_EXPORT {
+            return http.Outcome.Reply(handle_export(req))
+        }
+        if rid == ROUTE_DUPLICATES {
+            return http.Outcome.Reply(handle_duplicates_list(req))
+        }
+        if rid == ROUTE_WORK_MERGE {
+            return http.Outcome.Reply(handle_work_merge(req))
+        }
+        if rid == ROUTE_READING_STATS {
+            return http.Outcome.Reply(handle_reading_stats(req))
+        }
+        if rid == ROUTE_GENRES_GET {
+            return http.Outcome.Reply(handle_genres_list(req))
+        }
+        if rid == ROUTE_GENRES_POST {
+            return http.Outcome.Reply(handle_genres_create(req))
+        }
+        if rid == ROUTE_GENRE_PATCH {
+            return http.Outcome.Reply(handle_genre_patch(req))
+        }
+        if rid == ROUTE_GENRE_MERGE {
+            return http.Outcome.Reply(handle_genre_merge(req))
+        }
+        if rid == ROUTE_GENRE_DELETE {
+            return http.Outcome.Reply(handle_genre_delete(req))
+        }
+        if rid == ROUTE_TAGS_GET {
+            return http.Outcome.Reply(handle_tags_list(req))
+        }
+        if rid == ROUTE_TAGS_POST {
+            return http.Outcome.Reply(handle_tags_create(req))
+        }
+        if rid == ROUTE_TAG_PATCH {
+            return http.Outcome.Reply(handle_tag_patch(req))
+        }
+        if rid == ROUTE_TAG_MERGE {
+            return http.Outcome.Reply(handle_tag_merge(req))
+        }
+        if rid == ROUTE_TAG_DELETE {
+            return http.Outcome.Reply(handle_tag_delete(req))
         }
         if rid == ROUTE_WORK_DELETE {
             return http.Outcome.Reply(handle_work_delete(req))
@@ -699,6 +796,70 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
             return http.Outcome.Reply(serve_admin_file(file))
         }
         http.Outcome.Reply(error_404())
+    }
+
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let key = asset_stream_key(meta)
+        let result: (Vec<u8>, http.PullStep) = std.sync.Mutex.with<AssetStreamState, (Vec<u8>, http.PullStep)>(asset_streams, |mut st: AssetStreamState| -> (Vec<u8>, http.PullStep) {
+            let path = ""
+            let offset: u64 = 0u64
+            let total: u64 = 0u64
+            let found = false
+            match st.streams.get_view(key) {
+                .Some(rec) => {
+                    path = rec.path.clone()
+                    offset = rec.offset
+                    total = rec.total
+                    found = true
+                }
+                .None => {}
+            }
+            if !found { return (Vec.new<u8>(), http.PullStep.Done) }
+            if offset >= total {
+                let _ = st.streams.remove(key)
+                return (Vec.new<u8>(), http.PullStep.Done)
+            }
+            let remaining = total - offset
+            let want: u64 = if remaining > 65536u64 { 65536u64 } else { remaining }
+            let chunk: Vec<u8> = try {
+                let fd = std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)?
+                let data: Vec<u8> = try {
+                    std.sys.Fs.read_exact_at(fd, offset, want)?
+                } catch { _ => {
+                    std.sys.Fs.close_quiet(move fd)
+                    let _ = st.streams.remove(key)
+                    return (Vec.new<u8>(), http.PullStep.Abort)
+                } }
+                std.sys.Fs.close_quiet(move fd)
+                data
+            } catch { _ => {
+                let _ = st.streams.remove(key)
+                return (Vec.new<u8>(), http.PullStep.Abort)
+            } }
+            if chunk.len() == 0u64 {
+                let _ = st.streams.remove(key)
+                return (Vec.new<u8>(), http.PullStep.Abort)
+            }
+            let next_offset = offset + chunk.len()
+            if next_offset >= total {
+                let _ = st.streams.remove(key)
+                (chunk, http.PullStep.Done)
+            } else {
+                st.streams.insert(key, AssetStream { path: path, offset: next_offset, total: total })
+                (chunk, http.PullStep.More)
+            }
+        })
+        if result.0.len() > 0u64 {
+            out.push_bytes(result.0.view_of())
+        }
+        result.1
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let key = asset_stream_key(meta)
+        std.sync.Mutex.with<AssetStreamState, ()>(asset_streams, |mut st: AssetStreamState| {
+            let _ = st.streams.remove(key)
+        })
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -935,11 +1096,11 @@ fn handle_logout(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clo
 }
 
 fn handle_me(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
-    let sess: AuthedSession = match authenticate_session(req) {
-        .Ok(s) => s,
-        .Unauthenticated => return error_401(),
+    let body: MeResponse = match authenticate_any(req) {
+        .Web(sess) => MeResponse { user: sess.user, auth: "web_session".clone(), expires_at: sess.expires_at, csrf_token: sess.csrf_token.clone() },
+        .Device(dev) => MeResponse { user: dev.user, auth: "device".clone(), expires_at: "".clone(), csrf_token: "".clone() },
+        .None => return error_401(),
     }
-    let body: MeResponse = MeResponse { user: sess.user, auth: "web_session".clone(), expires_at: sess.expires_at, csrf_token: sess.csrf_token.clone() }
     http.Response.json(200u16, body)
 }
 
@@ -1027,11 +1188,30 @@ fn handle_works_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.
                 return error_422("limit must be a positive integer")
             }
             fq.limit = if parsed > 200u64 { 200u64 } else { parsed }
+        } else if key == "cursor" || key == "offset" {
+            let v: str = val.trim().clone()
+            let parsed: u64 = try {
+                std.num.parse_u64(v)?
+            } catch {
+                _ => return error_422("cursor must be a non-negative integer offset"),
+            }
+            fq.offset = parsed
         }
     }
-    let items: Vec<WorkView> = match (try query_works(user_id.clone(), fq)) {
+    let request_limit: u64 = fq.limit
+    fq.limit = request_limit + 1u64
+    let all_items: Vec<WorkView> = match (try query_works(user_id.clone(), fq)) {
         .Ok(v) => v,
         .Err(_) => return error_500(),
+    }
+    let has_more: bool = all_items.len() > request_limit
+    let items: Vec<WorkView> = if has_more { all_items.slice(0u64, request_limit) } else { all_items }
+    let next_cursor: Option<str> = if has_more {
+        let cur = ""
+        cur.push_u64(fq.offset + request_limit)
+        Option.Some(cur)
+    } else {
+        Option.None
     }
     let source_views: Vec<SourcePluginView> = list_source_views()
     for i in 0..items.len() {
@@ -1060,7 +1240,7 @@ fn handle_works_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.
         .Some(v) => v,
         .None => return error_500(),
     }
-    let page: CatalogPage = CatalogPage { items, next_cursor: Option.None, facets: facets }
+    let page: CatalogPage = CatalogPage { items, next_cursor: next_cursor, facets: facets }
     http.Response.json(200u16, page)
 }
 
@@ -1285,7 +1465,10 @@ fn handle_pairing_codes_post(req: http.Request) -> http.Response needs { sql.Db,
     http.Response.json(200u16, body)
 }
 
-fn handle_pair_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+fn handle_pair_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, ServerEnv } {
+    if ServerEnv.login_blocked("pairing".clone(), now_s()) {
+        return error_429()
+    }
     if req.body_bytes().len > AUTH_BODY_MAX {
         return error_413("request body exceeds 4 KiB")
     }
@@ -1347,8 +1530,12 @@ fn handle_pair_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.
         _ => return error_500(),
     }
     match outcome {
-        .InvalidCode => error_401_code("invalid_pairing_code", "invalid, used or expired pairing code"),
+        .InvalidCode => {
+            ServerEnv.note_login_failure("pairing".clone(), now_s())
+            error_401_code("invalid_pairing_code", "invalid, used or expired pairing code")
+        },
         .Paired(u) => {
+            ServerEnv.clear_login_failures("pairing".clone())
             let body: PairResponse = PairResponse {
                 token,
                 device_id,
@@ -1688,6 +1875,7 @@ struct SourceInstallRequest {
     pub html_latest: Option<HtmlEndpointSpec> = Option.None,
     pub html_chapters: Option<HtmlEndpointSpec> = Option.None,
     pub html_pages: Option<HtmlEndpointSpec> = Option.None,
+    pub filters: Option<SourceFilterSpec> = Option.None,
     pub enabled: Option<bool> = Option.None,
 }
 
@@ -1700,11 +1888,27 @@ struct SourceToggleRequest {
 @derive(std.Json)
 struct SourceSearchRequest {
     pub query: Option<str> = Option.None,
+    pub genre: Option<str> = Option.None,
+    pub status: Option<str> = Option.None,
+    pub order: Option<str> = Option.None,
 }
 
 @derive(std.Json)
 struct SourceFeedRequest {
     pub page: Option<u64> = Option.None,
+    pub genre: Option<str> = Option.None,
+    pub status: Option<str> = Option.None,
+    pub order: Option<str> = Option.None,
+}
+
+fn source_filter_request_value(raw: Option<str>, label: str) -> Result<str, http.Response> {
+    let v: str = trim_optional_text(raw) ?? "".clone()
+    if v.len() > 80u64 { return Result.Err(error_422("${label} is too long")) }
+    for i in 0..v.len() {
+        let c: u8 = v.byte(i)
+        if c < 32u8 || c == 127u8 { return Result.Err(error_422("${label} contains control characters")) }
+    }
+    Result.Ok(v)
 }
 
 @derive(std.Json)
@@ -1977,6 +2181,7 @@ fn handle_sources_post(req: http.Request) -> http.Response needs { sql.Db, std.s
         html_latest: input.html_latest,
         html_chapters: input.html_chapters,
         html_pages: input.html_pages,
+        filters: input.filters,
     }
     match validate_source_descriptor(descriptor) {
         .Ok(()) => (),
@@ -2051,10 +2256,9 @@ fn handle_source_delete(req: http.Request) -> http.Response needs { sql.Db, std.
 /// POST /api/v1/sources/{id}/search — execute search through validated host HTTPS egress.
 fn handle_source_search(req: http.Request) -> http.Response
     needs { sql.Db, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
-    match authenticate_any(req) {
-        .Web(_) => (),
-        .Device(_) => (),
-        .None => return error_401(),
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
     }
     let source_id: str = match req.param(0) {
         .Some(v) => v,
@@ -2074,6 +2278,9 @@ fn handle_source_search(req: http.Request) -> http.Response
         _ => return decode_failure(text, "invalid search request"),
     }
     let query: str = trim_optional_text(input.query.clone()) ?? "".clone()
+    let genre: str = match source_filter_request_value(input.genre.clone(), "genre") { .Ok(v) => v, .Err(r) => return r }
+    let status: str = match source_filter_request_value(input.status.clone(), "status") { .Ok(v) => v, .Err(r) => return r }
+    let order: str = match source_filter_request_value(input.order.clone(), "order") { .Ok(v) => v, .Err(r) => return r }
     let desc: SourceDescriptor = match source_decode_descriptor(source) {
         .Some(d) => d,
         .None => return error_500(),
@@ -2091,7 +2298,7 @@ fn handle_source_search(req: http.Request) -> http.Response
         .Some(s) => s.url.clone(),
         .None => desc.search.url.clone(),
     }
-    let rendered: str = render_url_template(endpoint_url, query, "".clone(), "".clone())
+    let rendered: str = render_filtered_url_template(endpoint_url, query, "".clone(), "".clone(), genre, status, order)
     let body: str = match fetch_source_text_typed(rendered, source.allowed_hosts.clone(), dtype == "html") {
         .Ok(b) => b,
         .Err(e) => return source_fetch_problem(e),
@@ -2117,10 +2324,9 @@ fn handle_source_search(req: http.Request) -> http.Response
 /// POST /api/v1/sources/{id}/popular|latest — browse Popular/Latest through validated HTTPS egress.
 fn handle_source_feed(req: http.Request, feed: str) -> http.Response
     needs { sql.Db, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
-    match authenticate_any(req) {
-        .Web(_) => (),
-        .Device(_) => (),
-        .None => return error_401(),
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
     }
     let source_id: str = match req.param(0) {
         .Some(v) => v,
@@ -2144,6 +2350,9 @@ fn handle_source_feed(req: http.Request, feed: str) -> http.Response
         .None => 0u64,
     }
     let page: u64 = if requested_page == 0u64 { 1u64 } else { requested_page }
+    let genre: str = match source_filter_request_value(input.genre.clone(), "genre") { .Ok(v) => v, .Err(r) => return r }
+    let status: str = match source_filter_request_value(input.status.clone(), "status") { .Ok(v) => v, .Err(r) => return r }
+    let order: str = match source_filter_request_value(input.order.clone(), "order") { .Ok(v) => v, .Err(r) => return r }
     let desc: SourceDescriptor = match source_decode_descriptor(source) {
         .Some(d) => d,
         .None => return error_500(),
@@ -2163,7 +2372,7 @@ fn handle_source_feed(req: http.Request, feed: str) -> http.Response
                 .None => return problem_response(404u16, "Not Found", "source_feed_unavailable", "source does not define a ${feed} feed"),
             },
         }
-        let rendered: str = render_browse_url_template(render_url_template(spec.url.clone(), "".clone(), "".clone(), "".clone()), page)
+        let rendered: str = render_browse_url_template(render_filtered_url_template(spec.url.clone(), "".clone(), "".clone(), "".clone(), genre.clone(), status.clone(), order.clone()), page)
         let body: str = match fetch_source_text_typed(rendered, source.allowed_hosts.clone(), dtype == "html") {
             .Ok(b) => b,
             .Err(e) => return source_fetch_problem(e),
@@ -2194,7 +2403,7 @@ fn handle_source_feed(req: http.Request, feed: str) -> http.Response
             desc.search.clone()
         },
     }
-    let rendered_json: str = render_browse_url_template(render_url_template(spec_json.url.clone(), "".clone(), "".clone(), "".clone()), page)
+    let rendered_json: str = render_browse_url_template(render_filtered_url_template(spec_json.url.clone(), "".clone(), "".clone(), "".clone(), genre.clone(), status.clone(), order.clone()), page)
     let body_json: str = match fetch_source_text_typed(rendered_json, source.allowed_hosts.clone(), dtype == "html") {
         .Ok(b) => b,
         .Err(e) => return source_fetch_problem(e),
@@ -2215,10 +2424,9 @@ fn handle_source_feed(req: http.Request, feed: str) -> http.Response
 /// POST /api/v1/sources/{id}/chapters — execute chapter listing through validated HTTPS egress.
 fn handle_source_chapters(req: http.Request) -> http.Response
     needs { sql.Db, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
-    match authenticate_any(req) {
-        .Web(_) => (),
-        .Device(_) => (),
-        .None => return error_401(),
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
     }
     let source_id: str = match req.param(0) {
         .Some(v) => v,
@@ -2296,10 +2504,9 @@ fn handle_source_chapters(req: http.Request) -> http.Response
 /// POST /api/v1/sources/{id}/pages — execute page listing through validated HTTPS egress.
 fn handle_source_pages(req: http.Request) -> http.Response
     needs { sql.Db, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
-    match authenticate_any(req) {
-        .Web(_) => (),
-        .Device(_) => (),
-        .None => return error_401(),
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
     }
     let source_id: str = match req.param(0) {
         .Some(v) => v,
@@ -2906,6 +3113,25 @@ fn load_cbz_asset(asset_id: str) -> Result<AssetPagesRow, http.Response> needs {
     Result.Ok(asset)
 }
 
+fn cbz_cache_dir() -> str needs { ServerEnv } { "${ServerEnv.blob_dir()}/cbz-cache" }
+fn cbz_manifest_cache_path(sha: str) -> str needs { ServerEnv } { "${cbz_cache_dir()}/${sha}.manifest.json" }
+fn cbz_page_cache_path(sha: str, index: u64) -> str needs { ServerEnv } {
+    let out = "${cbz_cache_dir()}/${sha}-p"
+    out.push_u64(index)
+    out.push(".bin")
+    out
+}
+fn cbz_page_type_cache_path(sha: str, index: u64) -> str needs { ServerEnv } {
+    let out = "${cbz_cache_dir()}/${sha}-p"
+    out.push_u64(index)
+    out.push(".type")
+    out
+}
+fn cbz_cache_write(path: str, data: [u8]) needs { std.sys.Fs, ServerEnv } {
+    let _ = try { std.sys.Fs.make_dir_all(cbz_cache_dir())?; true } catch { _ => false }
+    let _ = try { std.sys.Fs.write_atomic(path, data)?; true } catch { _ => false }
+}
+
 /// GET /api/v1/assets/{id}/pages — CBZ page manifest with natural page order and dimensions.
 pub fn handle_asset_pages(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, ServerEnv } {
     match authenticate_any(req) {
@@ -2921,13 +3147,36 @@ pub fn handle_asset_pages(req: http.Request) -> http.Response needs { sql.Db, st
         .Ok(a) => a,
         .Err(r) => return r,
     }
+    let cache_path = cbz_manifest_cache_path(asset.sha256.clone())
+    let cached_manifest: Option<Vec<u8>> = try {
+        let raw = std.sys.Fs.read(cache_path.clone())?
+        if raw.len() > 0u64 { Option.Some(raw) } else { Option.None }
+    } catch { _ => Option.None }
+    match cached_manifest {
+        .Some(raw) => {
+            let decoded: Option<CbzManifest> = try {
+                let text = std.text.from_utf8_slice(raw.view_of())?
+                Option.Some(std.json.decode<CbzManifest>(text)?)
+            } catch { _ => Option.None }
+            match decoded {
+                .Some(manifest) => return http.Response.json(200u16, manifest),
+                .None => {},
+            }
+        }
+        .None => {},
+    }
     let data: Vec<u8> = try {
         std.sys.Fs.read(blob_path(asset.sha256.clone()))?
     } catch {
         _ => return error_500(),
     }
     match inspect_cbz(data.view_of()) {
-        .Ok(manifest) => http.Response.json(200u16, manifest),
+        .Ok(manifest) => {
+            let encoded = std.json.encode(manifest.clone())
+            let raw: [u8] = encoded
+            cbz_cache_write(cache_path, raw)
+            http.Response.json(200u16, manifest)
+        }
         .Err(e) => problem_response(400u16, "Bad Request", "invalid_cbz", "asset could not be read as a CBZ archive: ${e}"),
     }
 }
@@ -2960,21 +3209,41 @@ pub fn handle_asset_page(req: http.Request) -> http.Response needs { sql.Db, std
         .Ok(a) => a,
         .Err(r) => return r,
     }
-    let data: Vec<u8> = try {
-        std.sys.Fs.read(blob_path(asset.sha256.clone()))?
-    } catch {
-        _ => return error_500(),
-    }
-    let count: u64 = match cbz_page_count(data.view_of()) {
-        .Ok(n) => n,
-        .Err(e) => return problem_response(400u16, "Bad Request", "invalid_cbz", "asset could not be read as a CBZ archive: ${e}"),
-    }
-    if index >= count {
-        return error_404_detail("page not found")
-    }
-    let (content_type, bytes): (str, Vec<u8>) = match extract_cbz_page(data.view_of(), index) {
-        .Ok(v) => v,
-        .Err(e) => return problem_response(400u16, "Bad Request", "invalid_cbz", "asset page could not be read: ${e}"),
+    let cache_path = cbz_page_cache_path(asset.sha256.clone(), index)
+    let type_path = cbz_page_type_cache_path(asset.sha256.clone(), index)
+    let cached_bytes: Option<Vec<u8>> = try {
+        let b = std.sys.Fs.read(cache_path.clone())?
+        if b.len() > 0u64 { Option.Some(b) } else { Option.None }
+    } catch { _ => Option.None }
+    let cached_type: Option<str> = try {
+        let raw = std.sys.Fs.read(type_path.clone())?
+        Option.Some(try { std.text.from_utf8_slice(raw.view_of())? } catch { _ => "".clone() })
+    } catch { _ => Option.None }
+    let content_type = ""
+    let bytes: Vec<u8> = Vec.new<u8>()
+    if cached_bytes is .Some(_) && cached_type is .Some(_) {
+        bytes = match cached_bytes { .Some(b) => b, .None => Vec.new<u8>() }
+        content_type = match cached_type { .Some(t) => t, .None => "application/octet-stream".clone() }
+    } else {
+        let data: Vec<u8> = try {
+            std.sys.Fs.read(blob_path(asset.sha256.clone()))?
+        } catch {
+            _ => return error_500(),
+        }
+        let extracted = match extract_cbz_page_with_count(data.view_of(), index) {
+            .Ok(v) => v,
+            .Err(e) => {
+                if e.contains("index out of range") { return error_404_detail("page not found") }
+                return problem_response(400u16, "Bad Request", "invalid_cbz", "asset page could not be read: ${e}")
+            },
+        }
+        let count = extracted.0
+        content_type = extracted.1
+        bytes = extracted.2
+        if index >= count { return error_404_detail("page not found") }
+        cbz_cache_write(cache_path, bytes.view_of())
+        let ct_raw: [u8] = content_type
+        cbz_cache_write(type_path, ct_raw)
     }
     let digest: str = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
     let etag: str = "\"sha256:${digest}\""

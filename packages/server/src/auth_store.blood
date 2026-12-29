@@ -11,21 +11,41 @@ struct RateState {
     failures: Map<str, FailureBucket>,
 }
 
+struct QuarantineState {
+    dir: str,
+}
+
 pub service ServerEnv {
     fn port() -> u16;
     fn secure_cookie() -> bool;
     fn web_dir() -> str;
     fn blob_dir() -> str;
+    fn jobs_subprocess() -> bool;
+    fn quarantine_dir() -> str;
+    fn set_quarantine_dir(path: str);
     fn login_blocked(key: str, now_s: u64) -> bool;
     fn note_login_failure(key: str, now_s: u64);
     fn clear_login_failures(key: str);
 }
 
-pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: str): ServerEnv {
+pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: str, jobs_subprocess: bool): ServerEnv {
     let state: std.sync.Mutex<RateState> = std.sync.Mutex.new<RateState>(RateState { failures: Map.new<str, FailureBucket>() })
+    let quarantine: std.sync.Mutex<QuarantineState> = std.sync.Mutex.new<QuarantineState>(QuarantineState { dir: "" })
 
     fn port() -> u16 {
         port
+    }
+
+    fn jobs_subprocess() -> bool {
+        jobs_subprocess
+    }
+
+    fn quarantine_dir() -> str {
+        std.sync.Mutex.with<QuarantineState, str>(quarantine, |mut q: QuarantineState| -> str { q.dir.clone() })
+    }
+
+    fn set_quarantine_dir(path: str) {
+        std.sync.Mutex.with<QuarantineState, ()>(quarantine, |mut q: QuarantineState| { q.dir = path.clone() })
     }
 
     fn secure_cookie() -> bool {
@@ -57,6 +77,7 @@ pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: 
 
     fn note_login_failure(key: str, now_s: u64) {
         std.sync.Mutex.with<RateState, ()>(state, |mut s: RateState| {
+            if s.failures.len() > 4096u64 { s.failures.clear() }
             let next: FailureBucket = match s.failures.get_view(key) {
                 .Some(b) => {
                     if now_s >= b.window_start_s && now_s - b.window_start_s < 60u64 {

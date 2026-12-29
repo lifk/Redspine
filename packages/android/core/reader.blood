@@ -256,6 +256,116 @@ pub fn build_reader_book_viewport(
     }
 }
 
+
+/// Incremental EPUB page builder: lays out a bounded number of spine items per call so a
+/// large book does not block the Android event thread in one frame.
+pub struct ReaderBookBuilder {
+    pub work_id: str = ""
+    pub asset_id: str = ""
+    pub title: str = ""
+    pub authors: str = ""
+    pub total: u64 = 0u64
+    pub coord_version: str = ""
+    pub model_hash: str = ""
+    pub cfg: redspine_android_core.layout.LayoutConfig
+    pub pages: Vec<ReaderPage> = []
+    pub spine_first_page: Vec<u64> = []
+    pub book: redspine_android_core.epub.EpubBook
+    pub next_spine: u64 = 0u64
+}
+
+pub fn start_reader_book_build(
+    work_id: str,
+    asset_id: str,
+    title: str,
+    authors: str,
+    move book: redspine_android_core.epub.EpubBook,
+    prefs: ReaderPrefs,
+    viewport_w: u64,
+    viewport_h: u64,
+) -> ReaderBookBuilder {
+    let cfg = reader_layout_viewport(prefs, viewport_w, viewport_h)
+    ReaderBookBuilder {
+        work_id: work_id.clone()
+        asset_id: asset_id.clone()
+        title: title.clone()
+        authors: authors.clone()
+        total: book.model.total
+        coord_version: book.model.version.clone()
+        model_hash: book.model.text_model_hash.clone()
+        cfg: cfg
+        pages: Vec.new<ReaderPage>()
+        spine_first_page: Vec.new<u64>()
+        book: book
+        next_spine: 0u64
+    }
+}
+
+pub fn reader_book_build_done(b: ReaderBookBuilder) -> bool {
+    let n: u64 = if b.book.spine.len() < b.book.flows.len() { b.book.spine.len() } else { b.book.flows.len() }
+    b.next_spine >= n
+}
+
+pub fn step_reader_book_build(mut b: ReaderBookBuilder, max_spine: u64) -> bool {
+    let n: u64 = if b.book.spine.len() < b.book.flows.len() { b.book.spine.len() } else { b.book.flows.len() }
+    let limit: u64 = if max_spine == 0u64 { 1u64 } else { max_spine }
+    let start = b.next_spine
+    let stop: u64 = if start + limit > n { n } else { start + limit }
+    for i in start..stop {
+        b.spine_first_page.push(b.pages.len())
+        let base: u64 = b.book.spine[i].cumulative
+        let layout = redspine_android_core.layout.lay_out(b.book.flows[i], b.cfg)
+        for p in 0..layout.page_count {
+            let ranges = redspine_android_core.layout.page_ranges_global(layout, p, base)
+            let lines = page_lines(layout, p)
+            let line_ranges = page_line_ranges(layout, p, base)
+            let images = page_images(layout, p, redspine_android_core.epub.path_dir(b.book.spine[i].path.clone()))
+            let gs: u64 = if ranges.len() > 0u64 { ranges[0].start } else { base }
+            let ge: u64 = if ranges.len() > 0u64 { ranges[ranges.len() - 1u64].end } else { base + b.book.spine[i].weight }
+            b.pages.push(ReaderPage {
+                flow_index: i
+                page_index: p
+                flow_href: b.book.spine[i].href.clone()
+                global_start: gs
+                global_end: ge
+                progression_milli: page_progression_milli(gs, b.total)
+                ranges
+                lines
+                line_ranges
+                images
+            })
+        }
+    }
+    b.next_spine = stop
+    stop >= n
+}
+
+pub fn finish_reader_book_build(mut b: ReaderBookBuilder) -> ReaderBook {
+    let toc: Vec<ReaderTocEntry> = []
+    for ti in 0..b.book.toc.len() {
+        let t = b.book.toc[ti]
+        if t.spine_index < b.spine_first_page.len() {
+            toc.push(ReaderTocEntry { title: t.title.clone(), page: b.spine_first_page[t.spine_index], depth: t.depth })
+        }
+    }
+    ReaderBook {
+        work_id: b.work_id.clone()
+        asset_id: b.asset_id.clone()
+        title: if b.title.len > 0u64 { b.title.clone() } else { b.book.title.clone() }
+        authors: b.authors.clone()
+        coord_total: b.total
+        coord_version: b.coord_version.clone()
+        model_hash: b.model_hash.clone()
+        kind: "epub".clone()
+        source_path: "".clone()
+        pages: b.pages.clone()
+        toc
+        resources: b.book.resources.clone()
+        layout_width: b.cfg.viewport_width
+        layout_height: b.cfg.viewport_height
+    }
+}
+
 /// Build the fixed-page coordinate space: PDF page p (0-based) is canonical unit [p, p+1).
 pub fn pdf_reader_pages(page_count: u64) -> Vec<ReaderPage> {
     let pages: Vec<ReaderPage> = []

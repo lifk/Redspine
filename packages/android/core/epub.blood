@@ -255,122 +255,189 @@ priv fn first_heading(dom: redspine_android_core.dom.Dom) -> str {
     "".clone()
 }
 
-pub fn open_epub(data: [u8]) -> EpubBook fails { EpubError } {
-    let archive = try {
-        zip.Archive.from_bytes(data)?
-    } catch {
-        _ => fail EpubError.BadZip
+/// Incremental EPUB parser: start copies the input bytes; step phases parse the ZIP archive
+/// and container XML, then OPF metadata/manifest/spine refs, then bounded spine XHTML entries
+/// across calls so a large book does not block the Android event thread. finish finalizes the
+/// text model, TOC and bounded image resources.
+pub struct EpubParser {
+    pub title: str = ""
+    pub opf_path: str = ""
+    pub manifest: Vec<ManifestItem> = []
+    pub next_index: u64 = 0u64
+    pub phase: u8 = 0u8
+    priv raw: Vec<u8> = []
+    priv archive: zip.Archive
+    priv opf_bytes: Vec<u8> = []
+    priv ref_items: Vec<ManifestItem> = []
+    priv nav_path: str = ""
+    priv ncx_path: str = ""
+    priv spine: Vec<SpineItem> = []
+    priv flows: Vec<redspine_android_core.flow.ChapterFlow> = []
+    priv infos: Vec<redspine_android_core.text.SpineInfo> = []
+    priv headings: Vec<str> = []
+    priv cumulative: u64 = 0u64
+}
+
+pub fn epub_parse_done(p: EpubParser) -> bool {
+    p.phase >= 2u8 && p.next_index >= p.ref_items.len()
+}
+
+pub fn start_epub_parse(data: [u8]) -> EpubParser {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    for i in 0..data.len() { raw.push(data[i]) }
+    EpubParser {
+        title: "".clone()
+        opf_path: "".clone()
+        manifest: Vec.new<ManifestItem>()
+        next_index: 0u64
+        phase: 0u8
+        raw: raw
+        archive: zip.Archive.new()
+        opf_bytes: Vec.new<u8>()
+        ref_items: Vec.new<ManifestItem>()
+        nav_path: "".clone()
+        ncx_path: "".clone()
+        spine: Vec.new<SpineItem>()
+        flows: Vec.new<redspine_android_core.flow.ChapterFlow>()
+        infos: Vec.new<redspine_android_core.text.SpineInfo>()
+        headings: Vec.new<str>()
+        cumulative: 0u64
     }
-    // Container XML -> OPF path.
-    let container_bytes = entry_bytes(archive, "META-INF/container.xml")?
-    let cdom = try {
-        redspine_android_core.dom.parse(container_bytes.view_of())?
-    } catch {
-        _ => fail EpubError.BadContainer
-    }
-    let rootfile_id: Option<u64> = cdom.find("rootfile")
-    let opf_path: str = match rootfile_id {
-        .None => fail EpubError.BadContainer,
-        .Some(id) => cdom.nodes[id].attr("full-path") ?? "",
-    }
-    if opf_path.is_empty() { fail EpubError.BadContainer }
-    let opf_bytes = entry_bytes(archive, opf_path)?
-    let opf = try {
-        redspine_android_core.dom.parse(opf_bytes.view_of())?
-    } catch {
-        _ => fail EpubError.BadOpf
-    }
-    let opf_dir: str = path_dir(opf_path)
-    // Title from first dc:title.
-    let title_ids = opf.elements("title")
-    let title: str = if title_ids.len() > 0u64 { opf.text_of(title_ids[0]) } else { "" }
-    // Refuse fixed-layout OPF (rendition:layout = pre-paginated).
-    for mid in opf.elements("meta") {
-        let mnode = opf.nodes[mid]
-        if mnode.attr("property") is .Some(prop) && prop == "rendition:layout" {
-            if opf.text_of(mid) == "pre-paginated" { fail EpubError.FixedLayout }
+}
+
+pub fn step_epub_parse(mut p: EpubParser, max_spine: u64) -> bool fails { EpubError } {
+    if p.phase == 0u8 {
+        let archive = try {
+            zip.Archive.from_bytes(p.raw.view_of())?
+        } catch {
+            _ => fail EpubError.BadZip
         }
+        let container_bytes = entry_bytes(archive, "META-INF/container.xml")?
+        let cdom = try {
+            redspine_android_core.dom.parse(container_bytes.view_of())?
+        } catch {
+            _ => fail EpubError.BadContainer
+        }
+        let rootfile_id: Option<u64> = cdom.find("rootfile")
+        let opf_path: str = match rootfile_id {
+            .None => fail EpubError.BadContainer,
+            .Some(id) => cdom.nodes[id].attr("full-path") ?? "",
+        }
+        if opf_path.is_empty() { fail EpubError.BadContainer }
+        let opf_bytes = entry_bytes(archive, opf_path.clone())?
+        p.archive = archive
+        p.opf_path = opf_path
+        p.opf_bytes = opf_bytes
+        p.phase = 1u8
+        return false
     }
-    // Manifest.
-    let manifest: Vec<ManifestItem> = []
-    let nav_path: str = ""
-    let ncx_path: str = ""
-    for iid in opf.elements("item") {
-        let inode = opf.nodes[iid]
-        let id: str = inode.attr("id") ?? ""
-        let href: str = inode.attr("href") ?? ""
-        let media_type: str = inode.attr("media-type") ?? ""
-        if !id.is_empty() && !href.is_empty() {
-            if media_type == "application/x-dtbncx+xml" { ncx_path = join_path(opf_dir.clone(), href.clone()) }
-            match inode.attr("properties") {
-                .Some(props) => { if props_has_nav(props) { nav_path = join_path(opf_dir.clone(), href.clone()) } }
-                .None => {}
+    if p.phase == 1u8 {
+        let opf_data = p.opf_bytes.clone()
+        let opf = try {
+            redspine_android_core.dom.parse(opf_data.view_of())?
+        } catch {
+            _ => fail EpubError.BadOpf
+        }
+        let opf_dir: str = path_dir(p.opf_path.clone())
+        let title_ids = opf.elements("title")
+        let title: str = if title_ids.len() > 0u64 { opf.text_of(title_ids[0]) } else { "" }
+        for mid in opf.elements("meta") {
+            let mnode = opf.nodes[mid]
+            if mnode.attr("property") is .Some(prop) && prop == "rendition:layout" {
+                if opf.text_of(mid) == "pre-paginated" { fail EpubError.FixedLayout }
             }
-            manifest.push(ManifestItem { id, href: href.clone(), path: join_path(opf_dir, href), media_type })
         }
-    }
-    // Spine.
-    let refs = opf.elements("itemref")
-    if refs.len() == 0u64 { fail EpubError.EmptySpine }
-    let spine: Vec<SpineItem> = []
-    let flows: Vec<redspine_android_core.flow.ChapterFlow> = []
-    let infos: Vec<redspine_android_core.text.SpineInfo> = []
-    let headings: Vec<str> = []
-    let cumulative: u64 = 0u64
-    let sindex: u64 = 0u64
-    for rid in refs {
-        let rnode = opf.nodes[rid]
-        let idref: str = rnode.attr("idref") ?? ""
-        let found: Option<ManifestItem> = .None
-        for it in manifest {
-            if it.id == idref {
-                found = .Some(ManifestItem { id: it.id.clone(), href: it.href.clone(), path: it.path.clone(), media_type: it.media_type.clone() })
-                break
+        let manifest: Vec<ManifestItem> = []
+        let nav_path: str = ""
+        let ncx_path: str = ""
+        for iid in opf.elements("item") {
+            let inode = opf.nodes[iid]
+            let id: str = inode.attr("id") ?? ""
+            let href: str = inode.attr("href") ?? ""
+            let media_type: str = inode.attr("media-type") ?? ""
+            if !id.is_empty() && !href.is_empty() {
+                if media_type == "application/x-dtbncx+xml" { ncx_path = join_path(opf_dir.clone(), href.clone()) }
+                match inode.attr("properties") {
+                    .Some(props) => { if props_has_nav(props) { nav_path = join_path(opf_dir.clone(), href.clone()) } }
+                    .None => {}
+                }
+                manifest.push(ManifestItem { id, href: href.clone(), path: join_path(opf_dir.clone(), href), media_type })
             }
         }
-        let mitem: ManifestItem = match found {
-            .None => fail EpubError.MissingManifestItem,
-            .Some(m) => m,
+        let refs = opf.elements("itemref")
+        if refs.len() == 0u64 { fail EpubError.EmptySpine }
+        let ref_items: Vec<ManifestItem> = []
+        for rid in refs {
+            let rnode = opf.nodes[rid]
+            let idref: str = rnode.attr("idref") ?? ""
+            let found: Option<ManifestItem> = .None
+            for it in manifest {
+                if it.id == idref {
+                    found = .Some(ManifestItem { id: it.id.clone(), href: it.href.clone(), path: it.path.clone(), media_type: it.media_type.clone() })
+                    break
+                }
+            }
+            match found {
+                .None => fail EpubError.MissingManifestItem,
+                .Some(m) => ref_items.push(m),
+            }
         }
-        let xhtml_bytes = entry_bytes(archive, mitem.path)?
+        p.title = title
+        p.manifest = manifest
+        p.nav_path = nav_path
+        p.ncx_path = ncx_path
+        p.ref_items = ref_items
+        p.phase = 2u8
+        return false
+    }
+    let n: u64 = p.ref_items.len()
+    let limit: u64 = if max_spine == 0u64 { 1u64 } else { max_spine }
+    let start: u64 = if p.next_index > n { n } else { p.next_index }
+    let stop: u64 = if start + limit > n { n } else { start + limit }
+    for i in start..stop {
+        let mitem: ManifestItem = p.ref_items[i].clone()
+        let xhtml_bytes = entry_bytes(p.archive, mitem.path.clone())?
         let d = parse_xhtml_dom(xhtml_bytes.view_of())?
         let heading = first_heading(d)
-        headings.push(if heading.len > 0u64 { heading } else { mitem.href.clone() })
+        p.headings.push(if heading.len > 0u64 { heading } else { mitem.href.clone() })
         let ch = redspine_android_core.flow.build_from_dom(d, mitem.href.clone())
-        infos.push(redspine_android_core.text.spine_info(sindex, mitem.href.clone(), ch.text))
-        spine.push(SpineItem {
-            index: sindex,
+        p.infos.push(redspine_android_core.text.spine_info(i, mitem.href.clone(), ch.text))
+        p.spine.push(SpineItem {
+            index: i,
             href: mitem.href.clone(),
             path: mitem.path.clone(),
             weight: ch.weight,
-            cumulative,
+            cumulative: p.cumulative,
             text: ch.text.clone(),
         })
-        cumulative += ch.weight
-        flows.push(ch)
-        sindex += 1u64
+        p.cumulative = p.cumulative + ch.weight
+        p.flows.push(ch)
     }
-    let model = redspine_android_core.text.TextModel.finalize(redspine_android_core.text.MODEL_VERSION, infos.view_of())
+    p.next_index = stop
+    stop >= n
+}
+
+pub fn finish_epub_parse(mut p: EpubParser) -> EpubBook {
+    let model = redspine_android_core.text.TextModel.finalize(redspine_android_core.text.MODEL_VERSION, p.infos.view_of())
     let toc: Vec<EpubTocItem> = []
-    if nav_path.len > 0u64 {
-        toc = try { parse_nav_toc(archive, nav_path.clone(), spine.clone())? } catch { _ => Vec.new<EpubTocItem>() }
+    if p.nav_path.len > 0u64 {
+        toc = try { parse_nav_toc(p.archive, p.nav_path.clone(), p.spine.clone())? } catch { _ => Vec.new<EpubTocItem>() }
     }
-    if toc.len() == 0u64 && ncx_path.len > 0u64 {
-        toc = try { parse_ncx_toc(archive, ncx_path.clone(), spine.clone())? } catch { _ => Vec.new<EpubTocItem>() }
+    if toc.len() == 0u64 && p.ncx_path.len > 0u64 {
+        toc = try { parse_ncx_toc(p.archive, p.ncx_path.clone(), p.spine.clone())? } catch { _ => Vec.new<EpubTocItem>() }
     }
     if toc.len() == 0u64 {
-        for i in 0..spine.len() {
-            toc.push(EpubTocItem { title: headings[i].clone(), spine_index: i, depth: 0u64 })
+        for i in 0..p.spine.len() {
+            toc.push(EpubTocItem { title: p.headings[i].clone(), spine_index: i, depth: 0u64 })
         }
     }
-    // Extract referenced image resources (bounded so one huge illustrated book cannot exhaust memory).
     let resources: Vec<EpubResource> = []
     let seen_images: Vec<str> = []
     let total_bytes: u64 = 0u64
-    for i in 0..flows.len() {
-        if i >= spine.len() || resources.len() >= 24u64 { break }
-        let base = path_dir(spine[i].path.clone())
-        let blocks = flows[i].blocks.clone()
+    for i in 0..p.flows.len() {
+        if i >= p.spine.len() || resources.len() >= 24u64 { break }
+        let base = path_dir(p.spine[i].path.clone())
+        let blocks = p.flows[i].blocks.clone()
         for bi in 0..blocks.len() {
             if resources.len() >= 24u64 { break }
             let runs = blocks[bi].runs.clone()
@@ -386,11 +453,11 @@ pub fn open_epub(data: [u8]) -> EpubBook fails { EpubError } {
                 if already { continue }
                 seen_images.push(resolved.clone())
                 let media: str = ""
-                for m in manifest {
+                for m in p.manifest {
                     if m.path == resolved { media = m.media_type.clone(); break }
                 }
                 if !std.text.starts_with(media.clone(), "image/") { continue }
-                let img_bytes: Option<Vec<u8>> = try { Option.Some(entry_bytes(archive, resolved.clone())?) } catch { _ => Option.None }
+                let img_bytes: Option<Vec<u8>> = try { Option.Some(entry_bytes(p.archive, resolved.clone())?) } catch { _ => Option.None }
                 match img_bytes {
                     .Some(data) => {
                         let n = data.len()
@@ -404,7 +471,24 @@ pub fn open_epub(data: [u8]) -> EpubBook fails { EpubError } {
             }
         }
     }
-    EpubBook { title, opf_path, manifest, spine, flows, model, toc, resources }
+    EpubBook {
+        title: p.title.clone()
+        opf_path: p.opf_path.clone()
+        manifest: p.manifest.clone()
+        spine: p.spine.clone()
+        flows: p.flows.clone()
+        model: model
+        toc: toc
+        resources: resources
+    }
+}
+
+pub fn open_epub(data: [u8]) -> EpubBook fails { EpubError } {
+    let parser = start_epub_parse(data)
+    while !epub_parse_done(parser) {
+        let _ = step_epub_parse(mut parser, 1_000_000u64)?
+    }
+    finish_epub_parse(mut parser)
 }
 
 /// Compare the locally recomputed model with a server manifest. Returns the first mismatch

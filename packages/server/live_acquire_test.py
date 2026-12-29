@@ -101,7 +101,8 @@ def main():
                    REDSPINE_IRC_HOST="127.0.0.1", REDSPINE_IRC_PORT=str(mock_port),
                    REDSPINE_IRC_CHANNEL="#ebooks", REDSPINE_IRC_BOT="search", REDSPINE_IRC_NICK="Redspine",
                    REDSPINE_IRC_CA_FILE=str(certs / "ca.crt"), REDSPINE_IRC_ALLOW_LOOPBACK="1",
-                   REDSPINE_IRC_TIMEOUT_MS="5000", REDSPINE_IRC_JOIN_DELAY_MS="50")
+                   REDSPINE_IRC_TIMEOUT_MS="5000", REDSPINE_IRC_JOIN_DELAY_MS="50",
+                   REDSPINE_ACQUISITION_RETENTION_S="60")
         lf = open(tmp / "server.log", "wb")
         srv = subprocess.Popen([a.binary, "--port", str(a.port)], env=env, stdout=lf, stderr=subprocess.STDOUT)
         if not wait_health(a.port):
@@ -176,10 +177,35 @@ def main():
         check("jobs API lists succeeded acquire.irc job", st == 200 and len(acq_jobs) == 1 and acq_jobs[0].get("state") == "succeeded" and acq_jobs[0].get("progress") == 100, str(acq_jobs)[:260])
         ingest_jobs = [j for j in (jobs or {}).get("items", []) if j.get("kind") == "ingest.analyze" and j.get("state") == "succeeded"]
         check("jobs API lists succeeded ingest.analyze job", st == 200 and any(j.get("dedupe_key") == f"ingest.analyze:{staged_id}" for j in ingest_jobs), str(jobs)[:260])
+        qroot = data_dir / "blobs" / "quarantine"
+        qfiles = [str(p.relative_to(data_dir)) for p in qroot.rglob("*") if p.is_file()] if qroot.exists() else []
+        check("per-job quarantine cleaned after acquire job", len(qfiles) == 0 and not (data_dir / "blobs" / "acquire-tmp").exists(), f"leftover={qfiles}")
         st, _, _, _, nc = req(a.port, "POST", f"/api/v1/acquisition/requests/{rid}/cancel", b"", headers=web)
         check("cancel completed acquisition -> 409", st == 409, f"status={st}")
         st, _, _, _, nr = req(a.port, "POST", f"/api/v1/acquisition/requests/{rid}/retry", b"", headers=web)
         check("retry completed acquisition -> 409", st == 409, f"status={st}")
+        import sqlite3
+        old_id = "019b0000-0000-7000-8000-000000000123"
+        now_ms = int(time.time() * 1000)
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "INSERT INTO acquisition_request_v2 (id, user_id, state, query, author, channel, server_host, server_port, searchbot, selected_json, results_json, result_json, error, job_id, staged_import_id, created_at, updated_at) VALUES (?, (SELECT id FROM users WHERE deleted_at IS NULL LIMIT 1), 'failed', 'old', '', '#ebooks', 'irc', 6697, 'search', '{}', '[]', '{}', 'boom', '', '', ?, ?)",
+            (old_id, now_ms - 3600_000, now_ms - 3600_000),
+        )
+        conn.commit(); conn.close()
+        stale_dir = data_dir / "blobs" / "quarantine" / "stale-job"
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        stale_file = stale_dir / "leftover.bin"; stale_file.write_bytes(b"x")
+        old_ts = time.time() - 3600
+        os.utime(stale_dir, (old_ts, old_ts))
+        cleaned = False; st_old = 0
+        for _ in range(40):
+            time.sleep(0.15)
+            st_old, _, _, _, _ = req(a.port, "GET", f"/api/v1/acquisition/requests/{old_id}", headers=cookie_h)
+            if st_old == 404 and not stale_file.exists():
+                cleaned = True; break
+        st_live, _, _, _, _ = req(a.port, "GET", f"/api/v1/acquisition/requests/{rid}", headers=cookie_h)
+        check("acquisition retention TTL removes old request and stale quarantine dir", cleaned and st_live == 200, f"old_status={st_old} stale_file={stale_file.exists()} live_status={st_live}")
 
         st, _, _, text, opts = req(a.port, "GET", "/api/v1/options", headers=cookie_h)
         expected_version = os.environ.get("REDSPINE_VERSION_NAME", "")

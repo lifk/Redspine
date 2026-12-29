@@ -3,7 +3,100 @@
 namespace redspine_server
 
 pub const JOB_KIND_ACQUIRE_IRC: str = "acquire.irc"
-pub const ACQ_IRC_VERSION: str = "0.19"
+pub const ACQ_SEARCH_SPACING_MIN_MS: u64 = 10_000u64
+
+fn acq_pace_wait_ms(last_ms: i64, current_ms: i64, spacing_ms: u64) -> u64 {
+    if last_ms <= 0i64 || current_ms <= last_ms { return 0u64 }
+    let due: i64 = last_ms + spacing_ms.to_i64()
+    if current_ms < due { (due - current_ms).to_u64() } else { 0u64 }
+}
+
+fn acq_search_spacing_ms() -> u64 needs { std.sys.Env } {
+    let raw: Option<str> = acq_env_opt("REDSPINE_IRC_SEARCH_SPACING_MS")
+    match raw {
+        .Some(v) => {
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(v)?) } catch { _ => Option.None }
+            match parsed {
+                .Some(ms) => if ms < ACQ_SEARCH_SPACING_MIN_MS { ACQ_SEARCH_SPACING_MIN_MS } else if ms > 600_000u64 { 600_000u64 } else { ms },
+                .None => ACQ_SEARCH_SPACING_MIN_MS,
+            }
+        }
+        .None => ACQ_SEARCH_SPACING_MIN_MS,
+    }
+}
+
+/// Process-wide persisting search pacing: records the last search start timestamp in app_setting
+/// so separate worker subprocesses still honor the >=10 s channel etiquette spacing.
+fn acq_wait_search_slot() needs { sql.Db, std.sys.Env, std.sys.Clock } {
+    let spacing: u64 = acq_search_spacing_ms()
+    let last: i64 = match setting_get("acquisition_last_search_ms".clone()) {
+        .Some(raw) => try { std.num.parse_u64(raw.trim().clone())?.to_i64() } catch { _ => 0i64 },
+        .None => 0i64,
+    }
+    let now: i64 = now_ms()
+    let wait = acq_pace_wait_ms(last, now, spacing)
+    if wait > 0u64 {
+        std.time.sleep(std.time.millis(wait.to_i64()))
+    }
+    let stamp: i64 = now_ms()
+    let _ = setting_put("acquisition_last_search_ms".clone(), "${stamp}", stamp)
+}
+
+pub const ACQ_RETENTION_DEFAULT_S: u64 = 604_800u64
+
+fn acq_retention_ttl_s() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("REDSPINE_ACQUISITION_RETENTION_S") {
+        .Some(raw) => {
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(raw.trim().clone())?) } catch { _ => Option.None }
+            match parsed {
+                .Some(n) => if n > 0u64 { n } else { ACQ_RETENTION_DEFAULT_S },
+                .None => ACQ_RETENTION_DEFAULT_S,
+            }
+        }
+        .None => ACQ_RETENTION_DEFAULT_S,
+    }
+}
+
+/// Removes terminal acquisition requests older than the retention TTL, expires stale
+/// awaiting_selection result sets, and cleans leftover per-job quarantine directories older than
+/// the TTL. Returns the number of rows/directories cleaned.
+pub fn acquisition_retention_cleanup(now_ms: i64) -> u64 needs { sql.Db, std.sys.Env, std.sys.Fs, ServerEnv } {
+    let ttl_s: u64 = acq_retention_ttl_s()
+    let ttl_ms: i64 = (ttl_s * 1000u64).to_i64()
+    let cutoff: i64 = now_ms - ttl_ms
+    let removed: u64 = 0u64
+    let deleted: i64 = try {
+        sql.exec(
+            "DELETE FROM acquisition_request_v2 WHERE state IN ('import_queued', 'failed', 'canceled') AND updated_at < ?",
+            [sql.int(cutoff)],
+        )?
+    } catch { _ => 0i64 }
+    if deleted > 0i64 { removed = removed + deleted.to_u64() }
+    let expired: i64 = try {
+        sql.exec(
+            "UPDATE acquisition_request_v2 SET state = 'canceled', error = 'search results expired', results_json = '[]', selected_json = '{}', updated_at = ? WHERE state = 'awaiting_selection' AND updated_at < ?",
+            [sql.int(now_ms), sql.int(cutoff)],
+        )?
+    } catch { _ => 0i64 }
+    if expired > 0i64 { removed = removed + expired.to_u64() }
+    let qroot = "${ServerEnv.blob_dir()}/quarantine"
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(qroot)? } catch { _ => Vec.new<std.sys.DirEntry>() }
+    let cutoff_ns: i64 = now_ms * 1_000_000i64 - (ttl_s * 1_000_000_000u64).to_i64()
+    for i in 0..entries.len() {
+        let p = "${qroot}/${entries[i].name}"
+        let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(p.clone())?) } catch { _ => Option.None }
+        match st_opt {
+            .Some(st) => {
+                if st.modified.ns < cutoff_ns {
+                    quarantine_cleanup(p.clone())
+                    removed = removed + 1u64
+                }
+            }
+            .None => {}
+        }
+    }
+    removed
+}
 
 @derive(std.Json)
 pub struct AcquisitionOptions {
@@ -347,6 +440,9 @@ fn acq_tls_read_line(
             fail AcqError.Eof { phase: phase.clone() }
         }
         lb.buf.push_bytes(rbuf.view_of()[0..n.to_u64()])
+        if lb.buf.len() > 65_536u64 {
+            fail AcqError.Protocol { reason: "IRC line exceeds 64 KiB" }
+        }
     }
     ""
 }
@@ -359,7 +455,7 @@ fn acq_handle_control_lines(stream: redspine_egress.TlsStream, line: IrccLine) -
         }
     }
     if ctcp_version_requester(line) is .Some(who) {
-        acq_tls_send(stream, format_ctcp_version_reply(who, ACQ_IRC_VERSION))?
+        acq_tls_send(stream, format_ctcp_version_reply(who, SERVICE_VERSION))?
         return true
     }
     false
@@ -641,7 +737,7 @@ fn acq_join_delay_ms() -> u64 needs { std.sys.Env } {
 fn acq_join_channel(cfg: AcqConfig, stream: redspine_egress.TlsStream) -> (AcqTlsBuf, NamesTracker) needs { redspine_egress.TlsNative, std.sys.Clock, std.sys.Env } fails { AcqError } {
     let lb = acq_tls_buf_new()
     let tracker = NamesTracker.new()
-    acq_tls_send(stream, "NICK ${cfg.nick}\r\nUSER ${cfg.nick} 0 * :Redspine ${ACQ_IRC_VERSION}\r\n")?
+    acq_tls_send(stream, "NICK ${cfg.nick}\r\nUSER ${cfg.nick} 0 * :Redspine ${SERVICE_VERSION}\r\n")?
     let registered = false
     while !registered {
         let raw = acq_tls_read_line(stream, mut lb, 5_000u64, "register")?
@@ -683,8 +779,17 @@ fn acq_search_results(
     let offer_wait = (cfg.timeout_ms.to_u64() + 4_000u64) * 1_000_000u64
     let results_offer = acq_wait_offer(stream, mut lb, mut tracker, offer_wait / 1_000_000u64, true)?
     let results_sender = results_offer.sender ?? ""
-    DccPolicy.check(policy, results_offer, results_sender.clone(), tracker.clone(), Vec.new<str>()) catch { e => fail AcqError.Policy { reason: std.text.show(e) } }
-    let results_dl = acq_dcc_receive(results_offer, policy, "results")?
+    let results_policy: DccPolicy = DccPolicy {
+        min_port: policy.min_port,
+        max_port: policy.max_port,
+        max_bytes: 4_194_304u64,
+        connect_timeout_ms: policy.connect_timeout_ms,
+        read_timeout_ms: policy.read_timeout_ms,
+        total_timeout_ms: policy.total_timeout_ms,
+        test_allow_loopback: policy.test_allow_loopback,
+    }
+    DccPolicy.check(results_policy, results_offer, results_sender.clone(), tracker.clone(), Vec.new<str>()) catch { e => fail AcqError.Policy { reason: std.text.show(e) } }
+    let results_dl = acq_dcc_receive(results_offer, results_policy, "results")?
     let results_text = decode_results_text(results_dl.data.view_of())
     let allowed = acq_allowed_formats()
     let out: Vec<SearchResult> = Vec.with_capacity<SearchResult>(8u64)
@@ -744,7 +849,8 @@ fn acq_download_selected(
     let book_dl = acq_dcc_receive(book_offer, policy, "book")?
     let limits = ExtractLimits.default()
     let allowed = acq_allowed_formats()
-    let out_dir = "${ServerEnv.blob_dir()}/acquire-tmp/${request_id}"
+    let qdir = ServerEnv.quarantine_dir()
+    let out_dir = if qdir.len() > 0u64 { qdir } else { "${ServerEnv.blob_dir()}/acquire-tmp/${request_id}" }
     let outcome = process_download(book_offer.offered_name.clone(), book_dl.data.clone(), out_dir, limits, allowed) catch { _ => fail AcqError.Extract { reason: "download rejected by archive safety or extraction policy" } }
     match outcome {
         ExtractOutcome.Extracted { path, entry_name, ext, size, sha256 } => {
@@ -796,6 +902,7 @@ pub fn acquire_run_request(request_id: str, result_index: Option<u64>, now_ms: i
     match result_index {
         .None => {
             acq_update_state(run.id.clone(), "searching".clone(), "".clone(), now_ms)
+            acq_wait_search_slot()
             let stream = try { acq_tls_connect(cfg.clone())? } catch { e => return Result.Err(e) }
             let res: Result<Vec<SearchResult>, AcqError> = try { Result.Ok(acq_search_results(run.clone(), cfg.clone(), policy, stream, now_ms)?) } catch { e => Result.Err(e) }
             redspine_egress.close(mut stream)

@@ -1,0 +1,293 @@
+/// Duplicate Center: similarity groups (ISBN or normalized title+author) and work merge.
+namespace redspine_server
+
+@derive(std.Json)
+pub struct DuplicateWorkView {
+    pub id: str,
+    pub title: str,
+    pub authors: Vec<str>,
+    pub series_name: str,
+    pub genres: Vec<str>,
+    pub formats: Vec<str>,
+    pub is_physical: bool,
+    pub media_kind: str,
+    pub revision: u64,
+    pub edition_count: u64,
+    pub copy_count: u64,
+}
+
+@derive(std.Json)
+pub struct DuplicateGroupView {
+    pub key: str,
+    pub reason: str,
+    pub works: Vec<DuplicateWorkView>,
+}
+
+@derive(std.Json)
+pub struct DuplicateCenterView {
+    pub groups: Vec<DuplicateGroupView>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct MergeWorkRequest {
+    duplicate_work_id: str,
+}
+
+@derive(std.Json)
+pub struct MergeWorkResponse {
+    pub survivor_id: str,
+    pub merged_id: str,
+    pub moved_editions: u64,
+    pub revision: u64,
+}
+
+fn dup_norm_text(raw: str) -> str {
+    let lower: str = std.text.ascii_lower_str(raw.trim().clone())
+    let out: str = ""
+    let pending_space: bool = false
+    for c in lower.chars() {
+        let cp: u32 = c
+        let is_alnum: bool = (cp >= 97u32 && cp <= 122u32) || (cp >= 48u32 && cp <= 57u32)
+        if is_alnum {
+            if pending_space && out.len() > 0u64 { std.text.push(mut out, " ") }
+            pending_space = false
+            out.push_scalar(cp)
+        } else {
+            pending_space = true
+        }
+    }
+    out
+}
+
+fn dup_title_author_key(w: WorkView) -> str {
+    let title = dup_norm_text(w.title.clone())
+    if title.len() == 0u64 { return "".clone() }
+    let authors: Vec<str> = Vec.with_capacity<str>(w.authors.len())
+    for i in 0..w.authors.len() {
+        let a = dup_norm_text(w.authors[i].clone())
+        if a.len() > 0u64 { authors.push(a) }
+    }
+    authors.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    let auth = ""
+    for i in 0..authors.len() {
+        if i > 0u64 { std.text.push(mut auth, "+") }
+        std.text.push(mut auth, authors[i])
+    }
+    "ta:${title}|${auth}"
+}
+
+fn dup_sig(ids: Vec<str>) -> str {
+    let out: Vec<str> = Vec.with_capacity<str>(ids.len())
+    for i in 0..ids.len() { out.push(ids[i].clone()) }
+    out.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    let s = ""
+    for i in 0..out.len() {
+        if i > 0u64 { std.text.push(mut s, ",") }
+        std.text.push(mut s, out[i])
+    }
+    s
+}
+
+fn dup_work_view(w: WorkView) -> DuplicateWorkView needs { sql.Db } {
+    let editions: i64 = try { sql.scalar<i64>("SELECT count(*) FROM editions WHERE work_id = ? AND deleted_at IS NULL", [sql.text(w.id.clone())])? } catch { _ => 0i64 }
+    let copies: i64 = try {
+        sql.scalar<i64>("SELECT count(*) FROM copies c JOIN editions e ON e.id = c.edition_id WHERE e.work_id = ? AND e.deleted_at IS NULL AND c.deleted_at IS NULL", [sql.text(w.id.clone())])?
+    } catch { _ => 0i64 }
+    DuplicateWorkView {
+        id: w.id.clone(),
+        title: w.title.clone(),
+        authors: w.authors.clone(),
+        series_name: w.series_name.clone(),
+        genres: w.genres.clone(),
+        formats: w.formats.clone(),
+        is_physical: w.is_physical,
+        media_kind: w.media_kind.clone(),
+        revision: w.revision,
+        edition_count: if editions > 0i64 { editions.to_u64() } else { 0u64 },
+        copy_count: if copies > 0i64 { copies.to_u64() } else { 0u64 },
+    }
+}
+
+@derive(sql.Row)
+struct DupIsbnRow {
+    work_id: str,
+    normalized: str,
+}
+
+struct DupKeyIndex {
+    key: str,
+    index: u64,
+}
+
+/// GET /api/v1/duplicates — groups of works sharing an ISBN or normalized title+author.
+pub fn handle_duplicates_list(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let all_works: Vec<WorkView> = try { list_works(100_000u64)? } catch { _ => return error_500() }
+    let by_id: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..all_works.len() { by_id.insert(all_works[i].id.clone(), i) }
+    let groups: Vec<DuplicateGroupView> = Vec.new<DuplicateGroupView>()
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    // 1) ISBN groups (work or edition identifiers).
+    let isbn_rows: Vec<DupIsbnRow> = try {
+        sql.query_as<DupIsbnRow>(
+            "SELECT DISTINCT w.id AS work_id, i.normalized AS normalized FROM identifiers i LEFT JOIN editions e ON i.entity_type = 'edition' AND e.id = i.entity_id JOIN works w ON w.deleted_at IS NULL AND ((i.entity_type = 'work' AND w.id = i.entity_id) OR (i.entity_type = 'edition' AND e.work_id = w.id)) WHERE i.scheme IN ('isbn10', 'isbn13') AND i.normalized != '' ORDER BY i.normalized ASC, w.id ASC",
+            [],
+        )?
+    } catch { _ => Vec.new<DupIsbnRow>() }
+    let last_norm = ""
+    let run: Vec<u64> = Vec.new<u64>()
+    let push_run: bool = true
+    let _ = push_run
+    for i in 0..isbn_rows.len() + 1u64 {
+        let done = i >= isbn_rows.len()
+        let norm = if done { "".clone() } else { isbn_rows[i].normalized.clone() }
+        if !done && norm == last_norm {
+            match by_id.get_view(isbn_rows[i].work_id.clone()) {
+                .Some(idx) => {
+                    let wi = idx.to_owned()
+                    let exists = false
+                    for j in 0..run.len() { if run[j] == wi { exists = true; break } }
+                    if !exists { run.push(wi) }
+                }
+                .None => ()
+            }
+            continue
+        }
+        if last_norm.len() > 0u64 && run.len() >= 2u64 {
+            let ids: Vec<str> = Vec.with_capacity<str>(run.len())
+            for j in 0..run.len() { ids.push(all_works[run[j]].id.clone()) }
+            let sig = dup_sig(ids.clone())
+            if seen.get_view(sig.clone()) is .None {
+                seen.insert(sig, true)
+                let members: Vec<DuplicateWorkView> = Vec.with_capacity<DuplicateWorkView>(run.len())
+                for j in 0..run.len() { members.push(dup_work_view(all_works[run[j]].clone())) }
+                groups.push(DuplicateGroupView { key: "isbn:${last_norm}", reason: "isbn".clone(), works: members })
+            }
+        }
+        run.clear()
+        last_norm = norm
+        if !done {
+            match by_id.get_view(isbn_rows[i].work_id.clone()) {
+                .Some(idx) => run.push(idx.to_owned()),
+                .None => ()
+            }
+        }
+    }
+    // 2) Normalized title+author groups.
+    let entries: Vec<DupKeyIndex> = Vec.with_capacity<DupKeyIndex>(all_works.len())
+    for i in 0..all_works.len() {
+        let key = dup_title_author_key(all_works[i].clone())
+        if key.len() > 0u64 { entries.push(DupKeyIndex { key: key, index: i }) }
+    }
+    entries.sort_by(|a: DupKeyIndex, b: DupKeyIndex| -> std.Ordering { a.key.cmp(b.key) })
+    let pos: u64 = 0u64
+    while pos < entries.len() {
+        let key = entries[pos].key.clone()
+        let end = pos + 1u64
+        while end < entries.len() && entries[end].key == key { end = end + 1u64 }
+        if end - pos >= 2u64 {
+            let ids: Vec<str> = Vec.with_capacity<str>(end - pos)
+            for j in pos..end { ids.push(all_works[entries[j].index].id.clone()) }
+            let sig = dup_sig(ids)
+            if seen.get_view(sig.clone()) is .None {
+                seen.insert(sig, true)
+                let members: Vec<DuplicateWorkView> = Vec.with_capacity<DuplicateWorkView>(end - pos)
+                for j in pos..end { members.push(dup_work_view(all_works[entries[j].index].clone())) }
+                groups.push(DuplicateGroupView { key: key, reason: "title_author".clone(), works: members })
+            }
+        }
+        pos = end
+    }
+    http.Response.json(200u16, DuplicateCenterView { groups: groups })
+}
+
+/// Merge duplicate work into survivor: moves editions/copies/assets, chapters, authors,
+/// series/genres/tags, collections/libraries, reading status, scores and metadata claims/locks,
+/// then soft-deletes the duplicate with catalog log entries.
+pub fn merge_work_into(survivor_id: str, duplicate_id: str, now: i64) -> Result<MergeWorkResponse, str> needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    if survivor_id == duplicate_id { return Result.Err("survivor and duplicate must be different works") }
+    let survivor_opt: Option<WorkView> = try { get_work(survivor_id.clone())? } catch { _ => Option.None }
+    let survivor: WorkView = match survivor_opt { .Some(w) => w, .None => return Result.Err("survivor work not found") }
+    let duplicate_opt: Option<WorkView> = try { get_work(duplicate_id.clone())? } catch { _ => Option.None }
+    let duplicate: WorkView = match duplicate_opt { .Some(w) => w, .None => return Result.Err("duplicate work not found") }
+    let moved_editions: u64 = try { sql.scalar<i64>("SELECT count(*) FROM editions WHERE work_id = ? AND deleted_at IS NULL", [sql.text(duplicate_id.clone())])?.to_u64() } catch { _ => 0u64 }
+    let new_rev: u64 = survivor.revision + 1u64
+    let dup_rev: u64 = duplicate.revision + 1u64
+    let ok: bool = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let _ = tx.exec(spike_store.q("UPDATE editions SET work_id = ?, updated_at = ? WHERE work_id = ?", [sql.text(survivor_id.clone()), sql.int(now), sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM contributions WHERE work_id = ? AND EXISTS (SELECT 1 FROM contributions st JOIN contributors sc ON sc.id = st.contributor_id JOIN contributors dc ON dc.id = contributions.contributor_id WHERE st.work_id = ? AND sc.name = dc.name COLLATE NOCASE AND st.role = contributions.role)", [sql.text(duplicate_id.clone()), sql.text(survivor_id.clone())]))?
+            let _ = tx.exec(spike_store.q("UPDATE OR IGNORE contributions SET work_id = ? WHERE work_id = ?", [sql.text(survivor_id.clone()), sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM contributions WHERE work_id = ?", [sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("UPDATE OR IGNORE work_series SET work_id = ? WHERE work_id = ?", [sql.text(survivor_id.clone()), sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM work_series WHERE work_id = ?", [sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("UPDATE OR IGNORE work_genre SET work_id = ? WHERE work_id = ?", [sql.text(survivor_id.clone()), sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM work_genre WHERE work_id = ?", [sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("UPDATE OR IGNORE work_tag SET work_id = ? WHERE work_id = ?", [sql.text(survivor_id.clone()), sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM work_tag WHERE work_id = ?", [sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("UPDATE OR IGNORE personal_collection_item SET work_id = ? WHERE work_id = ?", [sql.text(survivor_id.clone()), sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM personal_collection_item WHERE work_id = ?", [sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("UPDATE OR IGNORE work_read_status SET work_id = ? WHERE work_id = ?", [sql.text(survivor_id.clone()), sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM work_read_status WHERE work_id = ?", [sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("UPDATE OR IGNORE work_metadata_score SET work_id = ? WHERE work_id = ?", [sql.text(survivor_id.clone()), sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM work_metadata_score WHERE work_id = ?", [sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("UPDATE OR IGNORE metadata_claim SET entity_id = ? WHERE entity_type = 'work' AND entity_id = ?", [sql.text(survivor_id.clone()), sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM metadata_claim WHERE entity_type = 'work' AND entity_id = ?", [sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("UPDATE OR IGNORE metadata_lock SET entity_id = ? WHERE entity_type = 'work' AND entity_id = ?", [sql.text(survivor_id.clone()), sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM metadata_lock WHERE entity_type = 'work' AND entity_id = ?", [sql.text(duplicate_id.clone())]))?
+            let dup_mk: i64 = tx.scalar(spike_store.q("SELECT count(*) FROM work_media_kind WHERE work_id = ?", [sql.text(duplicate_id.clone())]))?
+            let surv_mk: i64 = tx.scalar(spike_store.q("SELECT count(*) FROM work_media_kind WHERE work_id = ?", [sql.text(survivor_id.clone())]))?
+            if dup_mk > 0i64 {
+                if surv_mk > 0i64 {
+                    let _ = tx.exec(spike_store.q("DELETE FROM work_media_kind WHERE work_id = ?", [sql.text(duplicate_id.clone())]))?
+                } else {
+                    let _ = tx.exec(spike_store.q("UPDATE work_media_kind SET work_id = ?, updated_at = ? WHERE work_id = ?", [sql.text(survivor_id.clone()), sql.int(now), sql.text(duplicate_id.clone())]))?
+                }
+            }
+            let _ = tx.exec(spike_store.q("UPDATE OR IGNORE work_chapter SET work_id = ? WHERE work_id = ?", [sql.text(survivor_id.clone()), sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("UPDATE user_chapter_progress SET work_id = ? WHERE work_id = ?", [sql.text(survivor_id.clone()), sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM work_chapter WHERE work_id = ?", [sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("UPDATE OR IGNORE work_source_link SET work_id = ? WHERE work_id = ?", [sql.text(survivor_id.clone()), sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM work_source_link WHERE work_id = ?", [sql.text(duplicate_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM work_search WHERE work_id = ?", [sql.text(duplicate_id.clone())]))?
+            let changed: i64 = tx.exec(spike_store.q("UPDATE works SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ? AND revision = ? AND deleted_at IS NULL", [sql.int(now), sql.int(dup_rev.to_i64()), sql.int(now), sql.text(duplicate_id.clone()), sql.int(duplicate.revision.to_i64())]))?
+            if changed != 1i64 { return false }
+            let changed_s: i64 = tx.exec(spike_store.q("UPDATE works SET revision = ?, updated_at = ? WHERE id = ? AND revision = ? AND deleted_at IS NULL", [sql.int(new_rev.to_i64()), sql.int(now), sql.text(survivor_id.clone()), sql.int(survivor.revision.to_i64())]))?
+            if changed_s != 1i64 { return false }
+            let _ = tx.exec(spike_store.q("INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'delete', ?, ?)", [sql.text(duplicate_id.clone()), sql.int(dup_rev.to_i64()), sql.int(now)]))?
+            let _ = tx.exec(spike_store.q("INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'upsert', ?, ?)", [sql.text(survivor_id.clone()), sql.int(new_rev.to_i64()), sql.int(now)]))?
+            true
+        })?
+    } catch { _ => false }
+    if !ok { return Result.Err("merge failed") }
+    Result.Ok(MergeWorkResponse { survivor_id: survivor_id.clone(), merged_id: duplicate_id.clone(), moved_editions: moved_editions, revision: new_rev })
+}
+
+/// POST /api/v1/works/{id}/merge — merge duplicate work into the path work.
+pub fn handle_work_merge(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    match require_write_auth(req) {
+        .Allowed(_) => (),
+        .Denied(r) => return r,
+    }
+    let survivor_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let body: str = match read_json_limited(req, 1_024u64) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "invalid JSON"),
+        .TooLarge => return error_413("request body exceeds 1 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: MergeWorkRequest = try { std.json.decode<MergeWorkRequest>(body.clone())? } catch { _ => return error_400("malformed_json", "invalid or unknown merge field") }
+    match merge_work_into(survivor_id, input.duplicate_work_id.trim().clone(), now_ms()) {
+        .Ok(resp) => http.Response.json(200u16, resp),
+        .Err(msg) => {
+            if msg.contains("not found") { return error_404_detail(msg) }
+            error_409("merge_failed", msg)
+        }
+    }
+}

@@ -251,7 +251,7 @@ priv fn persist_push_impl(
             let cid = op_collection_id(op)
             let anid = op_annotation_id(op)
             let sid = op_session_id(op)
-            let _ = tx.exec(q(
+            let inserted_op: i64 = tx.exec(q(
                 "INSERT OR IGNORE INTO sync_op (user_id, seq, op_id, type, asset_id, collection_id, annotation_id, session_id, hlc, base_seq, payload_json, server_received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     sql.text(user_id), sql.int(stored.seq.to_i64()), sql.text(op.op_id),
@@ -260,14 +260,28 @@ priv fn persist_push_impl(
                     sql.int(stored.server_received_at_ms.to_i64()),
                 ],
             ))?
+            if inserted_op != 1i64 {
+                let same_seq = tx.scalar_opt<i64>(q("SELECT seq FROM sync_op WHERE user_id = ? AND op_id = ? LIMIT 1", [sql.text(user_id), sql.text(op.op_id.clone())]))?
+                match same_seq {
+                    .Some(s) => if s != stored.seq.to_i64() { fail sql.Error.Usage },
+                    .None => fail sql.Error.Usage,
+                }
+            }
             let rj = result_json(true, "", fp)
-            let _ = tx.exec(q(
+            let inserted_proc: i64 = tx.exec(q(
                 "INSERT OR IGNORE INTO processed_op (user_id, op_id, type, result_json, seq, accepted_at) VALUES (?, ?, ?, ?, ?, ?)",
                 [
                     sql.text(user_id), sql.text(op.op_id), sql.text(op_type),
                     sql.text(rj), sql.int(stored.seq.to_i64()), sql.int(now_ms.to_i64()),
                 ],
             ))?
+            if inserted_proc != 1i64 {
+                let same_proc = tx.scalar_opt<i64>(q("SELECT seq FROM processed_op WHERE user_id = ? AND op_id = ? LIMIT 1", [sql.text(user_id), sql.text(op.op_id.clone())]))?
+                match same_proc {
+                    .Some(s) => if s != stored.seq.to_i64() { fail sql.Error.Usage },
+                    .None => fail sql.Error.Usage,
+                }
+            }
         }
         // New permanent rejections are stored in processed_op; retryable clock_out_of_range and
         // op_id_conflict are not recorded by S6 Server.record_rejection and must stay unrecorded.

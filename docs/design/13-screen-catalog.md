@@ -178,7 +178,7 @@ Reached from More / fold rail / desktop MANAGE / palette.
 
 Reached from More / fold rail / desktop MANAGE / palette.
 
-- **Android app options panel** (app shell only): shared native-backed app options/settings (reader/app preferences, update status/check, etc. from `ui_app_options_panel`) rendered above server panels.
+- **Android app options panel** (app shell only): shared native-backed app options/settings (reader/app preferences, update status/check and download/install status from `ui_app_options_panel`) rendered above server panels.
 - **Server version panel**: `Server version` with `Running Redspine server <version>` line and update hint.
 - **Book requests (IRC acquisition) panel**: status/source copy (environment/options/off), edit toggle (`Edit settings`/`Done`), server/credentials fields and TLS verify/timeout controls in edit mode, Save/Cancel, inline validation/errors/busy; non-edit mode shows summary and enabled/disabled state. Request action here launches sheet separately.
 - **Metadata providers panel**: fixture/built-in provider, Google Books, Hardcover, Amazon, Goodreads cards with enable/disable toggles and capability notes; narrow layout stacks provider toggles to their own row; save/busy/error states.
@@ -277,10 +277,10 @@ These are product decisions from the mockup review, not accidental omissions:
 
 ## 9. Verification pointers
 
-- Root check: `/home/luis/.blood/bin/blood check`.
+- Root check: `$HOME/.blood/bin/blood check`.
 - Shared client model tests: `cd packages/client && blood test src/model_tests.blood --engine vm`.
 - Server tests: `blood test packages/server`.
-- Android core tests: `BLOOD_BIN=/home/luis/.blood/bin/blood bash packages/android/run-tests.sh`.
+- Android core tests: `BLOOD_BIN=$HOME/.blood/bin/blood bash packages/android/run-tests.sh`.
 - Web wasm: `cd packages/web && blood build redspine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm`.
 - Visual phone/fold/desktop evidence: `python3 packages/web/scripts/web_phone_shots.py` (outputs `packages/web/evidence/phone-*.png` and `web-phone-shots.txt`).
 - Real-server smoke: `REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 python3 packages/web/scripts/web_real_smoke.py` (outputs `phone-real-*.png`, `real-*.png`, `web-real-smoke.txt`).

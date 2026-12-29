@@ -538,3 +538,296 @@ void redspine_pdfium_close(void *handle) {
     free(sd->bytes);
     free(sd);
 }
+
+typedef struct PdfRenderJob {
+    int used, done, ok, cancel;
+    pthread_t th;
+    uint64_t id;
+    void *doc;
+    uint32_t page, zoom, px, py, w, h;
+    uint8_t *rgba;
+    size_t len;
+} PdfRenderJob;
+static pthread_mutex_t g_rjobs_mu = PTHREAD_MUTEX_INITIALIZER;
+static PdfRenderJob g_rjobs[4];
+static uint64_t g_rjob_seq = 1u;
+
+static void *pdf_render_worker(void *arg) {
+    PdfRenderJob *j = (PdfRenderJob *)arg;
+    if (__atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) != 0) return NULL;
+    size_t len = (size_t)j->w * (size_t)j->h * 4u;
+    uint8_t *buf = (uint8_t *)malloc(len);
+    if (buf == NULL) return NULL;
+    uint64_t ok = redspine_pdfium_render_view(j->doc, j->page, j->zoom, j->px, j->py, j->w, j->h, buf, (uint64_t)len);
+    pthread_mutex_lock(&g_rjobs_mu);
+    if (__atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0 && ok != 0u) { j->rgba = buf; j->len = len; j->ok = 1; }
+    else free(buf);
+    j->done = 1;
+    pthread_mutex_unlock(&g_rjobs_mu);
+    return NULL;
+}
+
+uint64_t redspine_pdfium_async_render_start(void *doc, uint32_t page, uint32_t zoom, uint32_t px, uint32_t py, uint32_t w, uint32_t h) {
+    if (doc == NULL || w == 0u || h == 0u) return 0u;
+    pthread_mutex_lock(&g_rjobs_mu);
+    PdfRenderJob *j = NULL;
+    for (int i = 0; i < 4; i++) if (!g_rjobs[i].used) { j = &g_rjobs[i]; break; }
+    if (j == NULL) { pthread_mutex_unlock(&g_rjobs_mu); return 0u; }
+    memset(j, 0, sizeof(*j));
+    j->used = 1; j->id = g_rjob_seq++; j->doc = doc; j->page = page; j->zoom = zoom; j->px = px; j->py = py; j->w = w; j->h = h;
+    if (pthread_create(&j->th, NULL, pdf_render_worker, j) != 0) { memset(j, 0, sizeof(*j)); pthread_mutex_unlock(&g_rjobs_mu); return 0u; }
+    uint64_t id = j->id;
+    pthread_mutex_unlock(&g_rjobs_mu);
+    return id;
+}
+int32_t redspine_pdfium_async_render_poll(uint64_t id) {
+    int32_t r = -1;
+    pthread_mutex_lock(&g_rjobs_mu);
+    for (int i = 0; i < 4; i++) if (g_rjobs[i].used && g_rjobs[i].id == id) {
+        r = g_rjobs[i].done ? (g_rjobs[i].ok ? 1 : -1) : 0; break;
+    }
+    pthread_mutex_unlock(&g_rjobs_mu);
+    return r;
+}
+uint64_t redspine_pdfium_async_render_copy(uint64_t id, uint8_t *out, uint64_t cap) {
+    uint64_t n = 0u;
+    pthread_mutex_lock(&g_rjobs_mu);
+    for (int i = 0; i < 4; i++) if (g_rjobs[i].used && g_rjobs[i].id == id && g_rjobs[i].done && g_rjobs[i].ok && cap >= g_rjobs[i].len) {
+        memcpy(out, g_rjobs[i].rgba, g_rjobs[i].len); n = g_rjobs[i].len; break;
+    }
+    pthread_mutex_unlock(&g_rjobs_mu);
+    return n;
+}
+void redspine_pdfium_async_render_cancel_wait(uint64_t id) {
+    pthread_t th; int found = 0;
+    pthread_mutex_lock(&g_rjobs_mu);
+    for (int i = 0; i < 4; i++) if (g_rjobs[i].used && g_rjobs[i].id == id) { __atomic_store_n(&g_rjobs[i].cancel, 1, __ATOMIC_RELEASE); th = g_rjobs[i].th; found = 1; break; }
+    pthread_mutex_unlock(&g_rjobs_mu);
+    if (found) pthread_join(th, NULL);
+}
+void redspine_pdfium_async_render_release(uint64_t id) {
+    pthread_t th; int found = 0; uint8_t *rgba = NULL;
+    pthread_mutex_lock(&g_rjobs_mu);
+    for (int i = 0; i < 4; i++) if (g_rjobs[i].used && g_rjobs[i].id == id) { __atomic_store_n(&g_rjobs[i].cancel, 1, __ATOMIC_RELEASE); th = g_rjobs[i].th; found = 1; break; }
+    pthread_mutex_unlock(&g_rjobs_mu);
+    if (!found) return;
+    pthread_join(th, NULL);
+    pthread_mutex_lock(&g_rjobs_mu);
+    for (int i = 0; i < 4; i++) if (g_rjobs[i].used && g_rjobs[i].id == id) { rgba = g_rjobs[i].rgba; memset(&g_rjobs[i], 0, sizeof(g_rjobs[i])); break; }
+    pthread_mutex_unlock(&g_rjobs_mu);
+    free(rgba);
+}
+
+typedef struct PdfOpenJob {
+    int used, done, ok, cancel;
+    pthread_t th;
+    uint64_t id;
+    char *path;
+    void *doc;
+} PdfOpenJob;
+static pthread_mutex_t g_ojobs_mu = PTHREAD_MUTEX_INITIALIZER;
+static PdfOpenJob g_ojobs[2];
+static uint64_t g_ojob_seq = 1u;
+
+static void *pdf_open_worker(void *arg) {
+    PdfOpenJob *j = (PdfOpenJob *)arg;
+    void *doc = NULL;
+    if (__atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0 && j->path != NULL) {
+        FILE *f = fopen(j->path, "rb");
+        if (f != NULL) {
+            if (fseek(f, 0, SEEK_END) == 0) {
+                long sz = ftell(f);
+                if (sz > 0 && (uint64_t)sz <= REDSPINE_PDFIUM_MAX_FILE_BYTES) {
+                    rewind(f);
+                    uint8_t *data = (uint8_t *)malloc((size_t)sz);
+                    if (data != NULL) {
+                        if (fread(data, 1u, (size_t)sz, f) == (size_t)sz && __atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0) {
+                            doc = redspine_pdfium_open(data, (uint64_t)sz);
+                        }
+                        free(data);
+                    }
+                }
+            }
+            fclose(f);
+        }
+    }
+    pthread_mutex_lock(&g_ojobs_mu);
+    j->doc = doc; j->ok = doc != NULL ? 1 : 0; j->done = 1;
+    pthread_mutex_unlock(&g_ojobs_mu);
+    return NULL;
+}
+
+uint64_t redspine_pdfium_async_open_path(const uint8_t *path, uint64_t len) {
+    if (path == NULL || len == 0u || len > 4000u) return 0u;
+    pthread_mutex_lock(&g_ojobs_mu);
+    PdfOpenJob *j = NULL;
+    for (int i = 0; i < 2; i++) if (!g_ojobs[i].used) { j = &g_ojobs[i]; break; }
+    if (j == NULL) { pthread_mutex_unlock(&g_ojobs_mu); return 0u; }
+    memset(j, 0, sizeof(*j));
+    j->path = (char *)malloc((size_t)len + 1u);
+    if (j->path == NULL) { pthread_mutex_unlock(&g_ojobs_mu); return 0u; }
+    memcpy(j->path, path, (size_t)len); j->path[len] = '\0';
+    j->used = 1; j->id = g_ojob_seq++;
+    if (pthread_create(&j->th, NULL, pdf_open_worker, j) != 0) { free(j->path); memset(j, 0, sizeof(*j)); pthread_mutex_unlock(&g_ojobs_mu); return 0u; }
+    uint64_t id = j->id;
+    pthread_mutex_unlock(&g_ojobs_mu);
+    return id;
+}
+
+void *redspine_pdfium_async_open_poll(uint64_t id, int32_t *out_status) {
+    if (out_status) *out_status = -1;
+    pthread_t th; int found = 0; int done = 0; int ok = 0; void *doc = NULL;
+    pthread_mutex_lock(&g_ojobs_mu);
+    for (int i = 0; i < 2; i++) if (g_ojobs[i].used && g_ojobs[i].id == id) {
+        done = g_ojobs[i].done; ok = g_ojobs[i].ok; th = g_ojobs[i].th; found = 1; break;
+    }
+    pthread_mutex_unlock(&g_ojobs_mu);
+    if (!found) return NULL;
+    if (!done) { if (out_status) *out_status = 0; return NULL; }
+    pthread_join(th, NULL);
+    pthread_mutex_lock(&g_ojobs_mu);
+    for (int i = 0; i < 2; i++) if (g_ojobs[i].used && g_ojobs[i].id == id) {
+        doc = g_ojobs[i].doc; free(g_ojobs[i].path); memset(&g_ojobs[i], 0, sizeof(g_ojobs[i])); break;
+    }
+    pthread_mutex_unlock(&g_ojobs_mu);
+    if (out_status) *out_status = ok ? 1 : -1;
+    return ok ? doc : NULL;
+}
+
+void redspine_pdfium_async_open_cancel_wait(uint64_t id) {
+    pthread_t th; int found = 0;
+    pthread_mutex_lock(&g_ojobs_mu);
+    for (int i = 0; i < 2; i++) if (g_ojobs[i].used && g_ojobs[i].id == id) { __atomic_store_n(&g_ojobs[i].cancel, 1, __ATOMIC_RELEASE); th = g_ojobs[i].th; found = 1; break; }
+    pthread_mutex_unlock(&g_ojobs_mu);
+    if (found) {
+        pthread_join(th, NULL);
+        pthread_mutex_lock(&g_ojobs_mu);
+        for (int i = 0; i < 2; i++) if (g_ojobs[i].used && g_ojobs[i].id == id) { free(g_ojobs[i].path); memset(&g_ojobs[i], 0, sizeof(g_ojobs[i])); break; }
+        pthread_mutex_unlock(&g_ojobs_mu);
+    }
+}
+
+typedef struct PdfContentJob {
+    int used, done, ok, cancel;
+    pthread_t th;
+    uint64_t id;
+    void *doc;
+    uint32_t pages;
+    uint8_t *buf;
+    size_t len;
+} PdfContentJob;
+static pthread_mutex_t g_cjobs_mu = PTHREAD_MUTEX_INITIALIZER;
+static PdfContentJob g_cjobs[2];
+static uint64_t g_cjob_seq = 1u;
+
+static int cj_u32(uint8_t **buf, size_t *len, size_t *cap, uint32_t v) {
+    if (*len + 4u > *cap) {
+        size_t nc = *cap == 0u ? 1024u : *cap * 2u;
+        while (nc < *len + 4u) nc *= 2u;
+        uint8_t *nb = (uint8_t *)realloc(*buf, nc);
+        if (nb == NULL) return 0;
+        *buf = nb; *cap = nc;
+    }
+    (*buf)[(*len)++] = (uint8_t)(v & 0xFFu); (*buf)[(*len)++] = (uint8_t)((v >> 8) & 0xFFu);
+    (*buf)[(*len)++] = (uint8_t)((v >> 16) & 0xFFu); (*buf)[(*len)++] = (uint8_t)((v >> 24) & 0xFFu);
+    return 1;
+}
+static int cj_bytes(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *src, size_t n) {
+    if (n == 0u) return 1;
+    if (*len + n > *cap) {
+        size_t nc = *cap == 0u ? 1024u : *cap * 2u;
+        while (nc < *len + n) nc *= 2u;
+        uint8_t *nb = (uint8_t *)realloc(*buf, nc);
+        if (nb == NULL) return 0;
+        *buf = nb; *cap = nc;
+    }
+    memcpy(*buf + *len, src, n); *len += n; return 1;
+}
+
+static void *pdf_content_worker(void *arg) {
+    PdfContentJob *j = (PdfContentJob *)arg;
+    uint8_t *buf = NULL; size_t len = 0u, cap = 0u;
+    int ok = 1;
+    uint64_t toc_need = redspine_pdfium_toc(j->doc, NULL, 0u);
+    uint8_t *toc = NULL; uint32_t toc_len = 0u;
+    if (toc_need > 0u && toc_need <= 1048576u) {
+        toc = (uint8_t *)malloc((size_t)toc_need);
+        if (toc != NULL) {
+            uint64_t got = redspine_pdfium_toc(j->doc, toc, toc_need);
+            if (got > 0u && got <= toc_need) toc_len = (uint32_t)got;
+            else { free(toc); toc = NULL; }
+        }
+    }
+    if (!cj_u32(&buf, &len, &cap, toc_len)) ok = 0;
+    if (ok && toc_len > 0u && !cj_bytes(&buf, &len, &cap, toc, toc_len)) ok = 0;
+    free(toc);
+    for (uint32_t p = 0u; ok && p < j->pages; p++) {
+        uint64_t need = redspine_pdfium_page_text(j->doc, p, NULL, 0u);
+        uint32_t tlen = 0u; uint8_t *tb = NULL;
+        if (need > 0u && need <= 1048576u) {
+            tb = (uint8_t *)malloc((size_t)need);
+            if (tb != NULL) {
+                uint64_t got = redspine_pdfium_page_text(j->doc, p, tb, need);
+                if (got > 0u && got <= need) tlen = (uint32_t)got;
+            }
+        }
+        if (!cj_u32(&buf, &len, &cap, tlen)) ok = 0;
+        if (ok && tlen > 0u && !cj_bytes(&buf, &len, &cap, tb, tlen)) ok = 0;
+        free(tb);
+    }
+    pthread_mutex_lock(&g_cjobs_mu);
+    if (ok && __atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0) { j->buf = buf; j->len = len; j->ok = 1; }
+    else free(buf);
+    j->done = 1;
+    pthread_mutex_unlock(&g_cjobs_mu);
+    return NULL;
+}
+
+uint64_t redspine_pdfium_async_content_start(void *doc, uint32_t pages) {
+    if (doc == NULL || pages == 0u) return 0u;
+    pthread_mutex_lock(&g_cjobs_mu);
+    PdfContentJob *j = NULL;
+    for (int i = 0; i < 2; i++) if (!g_cjobs[i].used) { j = &g_cjobs[i]; break; }
+    if (j == NULL) { pthread_mutex_unlock(&g_cjobs_mu); return 0u; }
+    memset(j, 0, sizeof(*j)); j->used = 1; j->id = g_cjob_seq++; j->doc = doc; j->pages = pages;
+    if (pthread_create(&j->th, NULL, pdf_content_worker, j) != 0) { memset(j, 0, sizeof(*j)); pthread_mutex_unlock(&g_cjobs_mu); return 0u; }
+    uint64_t id = j->id;
+    pthread_mutex_unlock(&g_cjobs_mu);
+    return id;
+}
+int32_t redspine_pdfium_async_content_poll(uint64_t id) {
+    int32_t r = -1;
+    pthread_mutex_lock(&g_cjobs_mu);
+    for (int i = 0; i < 2; i++) if (g_cjobs[i].used && g_cjobs[i].id == id) { r = g_cjobs[i].done ? (g_cjobs[i].ok ? 1 : -1) : 0; break; }
+    pthread_mutex_unlock(&g_cjobs_mu);
+    return r;
+}
+uint64_t redspine_pdfium_async_content_len(uint64_t id) {
+    uint64_t n = 0u;
+    pthread_mutex_lock(&g_cjobs_mu);
+    for (int i = 0; i < 2; i++) if (g_cjobs[i].used && g_cjobs[i].id == id && g_cjobs[i].done && g_cjobs[i].ok) n = (uint64_t)g_cjobs[i].len;
+    pthread_mutex_unlock(&g_cjobs_mu);
+    return n;
+}
+uint64_t redspine_pdfium_async_content_copy(uint64_t id, uint8_t *out, uint64_t cap) {
+    uint64_t n = 0u;
+    pthread_mutex_lock(&g_cjobs_mu);
+    for (int i = 0; i < 2; i++) if (g_cjobs[i].used && g_cjobs[i].id == id && g_cjobs[i].done && g_cjobs[i].ok && cap >= (uint64_t)g_cjobs[i].len) {
+        memcpy(out, g_cjobs[i].buf, g_cjobs[i].len); n = (uint64_t)g_cjobs[i].len; break;
+    }
+    pthread_mutex_unlock(&g_cjobs_mu);
+    return n;
+}
+void redspine_pdfium_async_content_release(uint64_t id) {
+    pthread_t th; int found = 0; uint8_t *buf = NULL;
+    pthread_mutex_lock(&g_cjobs_mu);
+    for (int i = 0; i < 2; i++) if (g_cjobs[i].used && g_cjobs[i].id == id) { __atomic_store_n(&g_cjobs[i].cancel, 1, __ATOMIC_RELEASE); th = g_cjobs[i].th; found = 1; break; }
+    pthread_mutex_unlock(&g_cjobs_mu);
+    if (!found) return;
+    pthread_join(th, NULL);
+    pthread_mutex_lock(&g_cjobs_mu);
+    for (int i = 0; i < 2; i++) if (g_cjobs[i].used && g_cjobs[i].id == id) { buf = g_cjobs[i].buf; memset(&g_cjobs[i], 0, sizeof(g_cjobs[i])); break; }
+    pthread_mutex_unlock(&g_cjobs_mu);
+    free(buf);
+}
+void redspine_pdfium_async_content_cancel_wait(uint64_t id) { redspine_pdfium_async_content_release(id); }

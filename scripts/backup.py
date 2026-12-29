@@ -19,6 +19,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 FORMAT = "redspine-backup-v1"
@@ -61,6 +62,43 @@ def sqlite_check(db_path):
             con.close()
     except sqlite3.Error as e:
         raise BackupError(f"cannot open SQLite database {db_path}: {e}")
+
+
+def check_db_blob_refs(db_path, listed_paths):
+    """Every live/retained asset blob must be present in the backup manifest."""
+    base_names = {Path(rel).name for rel in listed_paths}
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "assets" not in tables:
+                return
+            for (sha,) in con.execute("SELECT sha256 FROM assets WHERE sha256 IS NOT NULL AND sha256 != ''"):
+                if sha not in base_names:
+                    raise BackupError(f"database references missing asset blob: {sha}")
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        raise BackupError(f"cannot verify asset blob references in {db_path}: {e}")
+
+
+def rotate_log_epoch(db_path):
+    """Restore must rotate the sync log epoch so clients never advance across restored logs."""
+    try:
+        con = sqlite3.connect(str(db_path))
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "server_meta" in tables:
+                con.execute(
+                    "INSERT INTO server_meta(key, value) VALUES('log_epoch', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (str(uuid.uuid4()),),
+                )
+                con.commit()
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        raise BackupError(f"cannot rotate sync log epoch on restore: {e}")
 
 
 def list_blobs(blobs_dir):
@@ -170,6 +208,7 @@ def load_and_verify(backup):
         listed[rel] = True
     if len(listed) != blob_info.get("count"):
         raise BackupError(f"blob count mismatch: manifest says {blob_info.get('count')}, listed {len(listed)}")
+    check_db_blob_refs(db_path, listed.keys())
     if blobs_root.exists():
         for p in blobs_root.rglob("*"):
             if p.is_file():
@@ -214,7 +253,74 @@ def cmd_restore(args):
     for suffix in ("-wal", "-shm"):
         Path(str(dest_db) + suffix).unlink(missing_ok=True)
     sqlite_check(dest_db)
-    print(f"restore_ok data_dir={data_dir} db_bytes={manifest['db']['bytes']} blobs={manifest['blobs']['count']} (make sure the server is stopped before restoring; start it after)")
+    rotate_log_epoch(dest_db)
+    print(f"restore_ok data_dir={data_dir} db_bytes={manifest['db']['bytes']} blobs={manifest['blobs']['count']} (sync log epoch rotated; make sure the server is stopped before restoring, start it after)")
+
+
+def cmd_gc(args):
+    data_dir = Path(args.data_dir)
+    db = data_dir / args.db_name
+    blobs = data_dir / args.blobs_name
+    if not db.is_file():
+        raise BackupError(f"database not found: {db}")
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        refs = set()
+        if "assets" in tables:
+            refs.update(r[0] for r in con.execute("SELECT sha256 FROM assets WHERE sha256 IS NOT NULL AND sha256 != ''"))
+        if "ingest_stage" in tables:
+            refs.update(r[0] for r in con.execute("SELECT blob_sha256 FROM ingest_stage WHERE state != 'rejected' AND blob_sha256 IS NOT NULL AND blob_sha256 != ''"))
+        if "image" in tables:
+            refs.update(r[0] for r in con.execute("SELECT sha256 FROM image WHERE sha256 IS NOT NULL AND sha256 != ''"))
+    finally:
+        con.close()
+    removed = 0
+    removed_bytes = 0
+    kept = 0
+    candidates = []
+    for sub in ("sha256", "covers"):
+        root = blobs / sub
+        if not root.is_dir():
+            continue
+        for p in root.rglob("*"):
+            if not p.is_file():
+                continue
+            name = p.name
+            if len(name) != 64 or any(c not in "0123456789abcdef" for c in name.lower()):
+                continue
+            if name in refs:
+                kept += 1
+            else:
+                candidates.append(p)
+    for p in candidates:
+        size = p.stat().st_size
+        removed += 1
+        removed_bytes += size
+        if not args.dry_run:
+            p.unlink()
+    # Clean persistent CBZ index/page caches whose source blob was collected.
+    cbz_removed = 0
+    cbz_cache = blobs / "cbz-cache"
+    if cbz_cache.is_dir():
+        for p in cbz_cache.iterdir():
+            if not p.is_file():
+                continue
+            stem = p.name[:64]
+            if len(stem) == 64 and all(c in "0123456789abcdef" for c in stem.lower()) and stem not in refs:
+                cbz_removed += 1
+                if not args.dry_run:
+                    p.unlink()
+    # Clean unreferenced cover variants keyed by image sha.
+    variants_removed = 0
+    vroot = blobs / "cover_variants"
+    if vroot.is_dir():
+        for p in vroot.rglob("*.jpg"):
+            if p.stem not in refs:
+                variants_removed += 1
+                if not args.dry_run:
+                    p.unlink()
+    print(f"gc_ok {'dry_run' if args.dry_run else 'removed'} orphan_blobs={removed} bytes={removed_bytes} kept={kept} orphan_variants={variants_removed} cbz_cache={cbz_removed}")
 
 
 def main():
@@ -230,6 +336,10 @@ def main():
     v = sub.add_parser("verify")
     v.add_argument("--backup", required=True)
     v.set_defaults(func=cmd_verify)
+    g = sub.add_parser("gc")
+    g.add_argument("--data-dir", required=True)
+    g.add_argument("--dry-run", action="store_true")
+    g.set_defaults(func=cmd_gc)
     r = sub.add_parser("restore")
     r.add_argument("--backup", required=True)
     r.add_argument("--data-dir", required=True)

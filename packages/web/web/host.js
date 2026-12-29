@@ -624,7 +624,44 @@ function initPagePolish({ surface, access, accessOverlay, getState }) {
     const coverInput = doc.getElementById('cover-file')
     if (bar && (bookInput || coverInput)) {
       let dragDepth = 0
-      const setDragging = on => bar.classList.toggle('is-dragover', !!on)
+      const setDragging = on => {
+        bar.classList.toggle('is-dragover', !!on)
+        doc.body?.classList.toggle('is-dragover', !!on)
+      }
+      listen(doc, 'dragenter', e => {
+        if (!e.dataTransfer) return
+        dragDepth++
+        e.preventDefault()
+        setDragging(true)
+      }, true)
+      listen(doc, 'dragover', e => {
+        if (!e.dataTransfer) return
+        e.preventDefault()
+        try { e.dataTransfer.dropEffect = 'copy' } catch {}
+        setDragging(true)
+      }, true)
+      listen(doc, 'dragleave', () => {
+        dragDepth = Math.max(0, dragDepth - 1)
+        if (dragDepth === 0) setDragging(false)
+      }, true)
+      listen(doc, 'drop', e => {
+        dragDepth = 0
+        setDragging(false)
+        const files = e.dataTransfer?.files
+        if (!files || !files.length) return
+        e.preventDefault()
+        const file = files[0]
+        const looksImage = !!((file.type && file.type.startsWith('image/')) || /\.(png|jpe?g|webp)$/i.test(file.name || ''))
+        const input = looksImage && coverInput ? coverInput : (bookInput || coverInput)
+        if (!input) return
+        try {
+          if (typeof DataTransfer !== 'function') return
+          const dt = new DataTransfer()
+          dt.items.add(file)
+          input.files = dt.files
+          input.dispatchEvent(new Event('change', { bubbles: true }))
+        } catch {}
+      }, true)
       listen(bar, 'dragenter', e => {
         if (!e.dataTransfer) return
         dragDepth++
@@ -1446,6 +1483,8 @@ export async function start(opts = {}) {
   let pagePolish = null
   let lastShellKey = ''
   let lastAnnouncedScreen = null
+  let historyReady = false
+  let suppressHistoryPush = false
   const shellState = { screen: 'unknown', viewing: '', label: '', title: 'Redspine · Your library', nav: '' }
   let showShapes = el('back-toggle')?.checked !== false, showLabels = el('labels-toggle')?.checked !== false, lastInterleaved = false
   function applyShapesVis() {
@@ -1511,7 +1550,15 @@ export async function start(opts = {}) {
       if (bar <= 0) continue
       const slot = Number(part.slice(0, bar))
       const url = part.slice(bar + 1)
-      if (Number.isInteger(slot) && slot > 0 && url.startsWith('/')) next.set(slot, url)
+      if (!Number.isInteger(slot) || slot <= 0) continue
+      if (url.startsWith('/') && !url.startsWith('//')) {
+        next.set(slot, url)
+      } else {
+        try {
+          const parsed = new URL(url)
+          if (parsed.protocol === 'https:') next.set(slot, parsed.href)
+        } catch {}
+      }
     }
     coverMap = next
   }
@@ -1635,16 +1682,30 @@ export async function start(opts = {}) {
       if (key !== lastShellKey) {
         lastShellKey = key
         pagePolish?.notifyScreen?.(shellState)
-        if (lastAnnouncedScreen !== null && lastAnnouncedScreen !== next.screen && typeof CustomEvent === 'function') {
-          window.dispatchEvent(new CustomEvent('redspine:screenchange', {
-            detail: {
-              screen: next.screen,
-              label: next.label,
-              title: next.title,
-              viewing: next.viewing,
-              previous: lastAnnouncedScreen,
-            },
-          }))
+        if (typeof window !== 'undefined' && window.history && typeof window.history.pushState === 'function' && !suppressHistoryPush) {
+          try {
+            const state = { redspineScreen: next.screen, viewing: next.viewing }
+            if (!historyReady) {
+              window.history.replaceState(state, '', window.location.href)
+              historyReady = true
+            } else if (prevScreen !== next.screen) {
+              window.history.pushState(state, '', '#' + encodeURIComponent(next.screen.toLowerCase()))
+            }
+          } catch {}
+        }
+        if (lastAnnouncedScreen !== null && lastAnnouncedScreen !== next.screen) {
+          try { announcer.announce(next.label || next.title || next.screen, true) } catch {}
+          if (typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('redspine:screenchange', {
+              detail: {
+                screen: next.screen,
+                label: next.label,
+                title: next.title,
+                viewing: next.viewing,
+                previous: lastAnnouncedScreen,
+              },
+            }))
+          }
         }
         lastAnnouncedScreen = next.screen
       }
@@ -1757,6 +1818,7 @@ export async function start(opts = {}) {
   // triggers a step so any follow-up queued request is polled immediately.
   function deliverApi(id, status, text) {
     apiInFlight = false
+    if (typeof document !== 'undefined' && document.body) document.body.classList.toggle('is-offline', status === 0)
     if (tornDown || ui.dead) return
     try { ui.apiDeliver(id, status, text) } catch (err) { failRuntime(err, serial === 0); return }
     if (!tornDown && !ui.dead) send()
@@ -1809,7 +1871,16 @@ export async function start(opts = {}) {
       if (chunkSize > 524288) chunkSize = 524288
       const uploadPath = '/api/v1/uploads/' + encodeURIComponent(uploadId)
       let offset = 0
+      const cancelled = () => { try { return !!(ui && typeof ui.uploadCancelled === 'function' && ui.uploadCancelled()) } catch { return false } }
+      const reportProgress = (pct, phase) => { try { if (ui && typeof ui.uploadProgress === 'function') ui.uploadProgress(pct, phase) } catch {} }
+      const abortUpload = async () => {
+        try { await fetch(uploadPath, { method: 'DELETE', credentials: 'same-origin', cache: 'no-store', headers: { ...csrfHeaders, Accept: 'application/json' } }) } catch {}
+        deliverApi(id, 0, uploadProblem('upload_canceled', 'Upload canceled'))
+      }
+      if (cancelled()) { await abortUpload(); return }
+      reportProgress(1, 1)
       while (offset < file.size) {
+        if (cancelled()) { await abortUpload(); return }
         const end = Math.min(offset + chunkSize, file.size)
         res = await fetch(uploadPath, {
           method: 'PUT',
@@ -1840,7 +1911,10 @@ export async function start(opts = {}) {
           return
         }
         offset = next
+        reportProgress(Math.max(1, Math.min(95, Math.round(offset * 95 / file.size))), 1)
+        if (cancelled()) { await abortUpload(); return }
       }
+      reportProgress(96, 3)
       const completeBody = typeof req?.body === 'string' ? req.body : ''
       const completeHeaders = { ...csrfHeaders, Accept: 'application/json' }
       if (completeBody) completeHeaders['Content-Type'] = 'application/json'
@@ -1856,6 +1930,7 @@ export async function start(opts = {}) {
         let complete = null
         try { complete = JSON.parse(text) } catch {}
         if (complete && complete.state === 'awaiting_analysis' && complete.staged_import_id) {
+          reportProgress(97, 2)
           const importPath = '/api/v1/imports/' + encodeURIComponent(complete.staged_import_id)
           for (let attempt = 0; attempt < 80; attempt++) {
             await new Promise(resolve => setTimeout(resolve, 250))
@@ -1968,13 +2043,19 @@ export async function start(opts = {}) {
       headers['Content-Type'] = 'application/json'
       init.body = body
     }
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 20000) : 0
+    if (controller) init.signal = controller.signal
     fetch(path, init).then(async res => {
       const text = await res.text()
       return { status: res.status, text }
     }).catch(err => ({
       status: 0,
       text: JSON.stringify({ code: 'network_error', detail: 'Network request failed: ' + (err?.message || String(err)) }),
-    })).then(({ status, text }) => deliverApi(id, status, text))
+    })).then(({ status, text }) => {
+      if (timeoutId) clearTimeout(timeoutId)
+      deliverApi(id, status, text)
+    })
   }
 
   function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now(), render = true) {
@@ -2449,6 +2530,12 @@ export async function start(opts = {}) {
       } else {
         syncKeyMode()
       }
+    })
+    listen(window, 'popstate', () => {
+      if (tornDown || ui.dead) return
+      suppressHistoryPush = true
+      send(ev.key, 0, 27)
+      setTimeout(() => { suppressHistoryPush = false }, 120)
     })
     listen(window, 'blur', () => { releasePointer(); send(ev.cancel) })
     observer = new ResizeObserver(resize)

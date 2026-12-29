@@ -19,7 +19,7 @@ Redspine separates four layers:
 Work      "The Left Hand of Darkness" (the book as an idea)
  └─ Edition    "Ace 2019 paperback", "Library of America 2017 ebook", ...
      └─ Copy        one owned object: my paperback on shelf B2, my EPUB file
-         └─ Asset       one file backing a digital copy: epub / pdf (CBZ/CBR reserved post-v1)
+         └─ Asset       one file backing a digital copy: epub / pdf / cbz (CBR reserved post-v1)
 ```
 
 Metadata attaches to the layer it describes: titles and authors primarily to the **Work**; publisher, date, language, ISBN, page count and translator credits to the **Edition**; condition, location, price, lending and acquisition source to the **Copy**; hash, format, byte size and reading coordinate space to the **Asset**.

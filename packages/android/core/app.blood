@@ -73,6 +73,16 @@ pub enum Msg {
     PdfPanUp
     PdfPanDown
     PdfToggleDim
+    OpenIllustration(str)
+    CloseIllustration
+    IllustrationZoomIn
+    IllustrationZoomOut
+    IllustrationZoomReset
+    IllustrationPanLeft
+    IllustrationPanRight
+    IllustrationPanUp
+    IllustrationPanDown
+    IllustrationHiReady(str, ui.ImageId, u64, u64)
     ReadingAnnotationsLoaded(Vec<ReadingAnnotation>, u64)
     ReaderRefreshFailed(str)
     EnterHighlightMode
@@ -525,6 +535,17 @@ pub struct AppState {
     pub pdf_dim: bool = false
     pub pdf_has_text: bool = false
     pub pdf_content_loaded: bool = false
+    // --- Embedded illustration lightbox (EPUB / Light Novel) ------------------
+    pub illustration_open: bool = false
+    pub illustration_src: str = ""
+    pub illustration_zoom_percent: u64 = 100u64
+    pub illustration_pan_x: u64 = 500u64
+    pub illustration_pan_y: u64 = 500u64
+    pub illustration_hi_pending: bool = false
+    pub illustration_hi_src: str = ""
+    pub illustration_hi_image: ui.ImageId = ui.ImageId.none()
+    pub illustration_hi_w: u64 = 0u64
+    pub illustration_hi_h: u64 = 0u64
     pub reader_evidence_disabled: bool = false
     pub reader_diagnostic: str = ""
     // --- Highlights / notes (annotations) -----------------------------------
@@ -1686,6 +1707,24 @@ pub fn clear_reader(mut s: AppState) {
     s.pdf_content_loaded = false
     s.reader_evidence_disabled = false
     s.reader_diagnostic = ""
+    clear_illustration(mut s)
+}
+
+pub fn hide_illustration(mut s: AppState) {
+    s.illustration_open = false
+    s.illustration_src = ""
+    s.illustration_zoom_percent = 100u64
+    s.illustration_pan_x = 500u64
+    s.illustration_pan_y = 500u64
+    s.illustration_hi_pending = false
+}
+
+pub fn clear_illustration(mut s: AppState) {
+    hide_illustration(mut s)
+    s.illustration_hi_src = ""
+    s.illustration_hi_image = ui.ImageId.none()
+    s.illustration_hi_w = 0u64
+    s.illustration_hi_h = 0u64
 }
 
 fn reader_line_box_height(s: AppState) -> f32 {
@@ -2130,6 +2169,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.pdf_content_loaded = false
             s.reader_evidence_disabled = false
             s.reader_diagnostic = ""
+            clear_illustration(mut s)
             s.error = ""
             s.loading = true
             // Show the catalog title while loading; ABI replaces it from work detail.
@@ -2147,7 +2187,9 @@ pub fn update(mut s: AppState, move msg: Msg) {
         }
         Msg.Back => {
             if s.screen is Screen.Reader {
-                if s.highlight_mode {
+                if s.illustration_open {
+                    hide_illustration(mut s)
+                } else if s.highlight_mode {
                     update(mut s, Msg.CancelHighlight)
                 } else if s.reader_display_open {
                     s.reader_display_open = false
@@ -2225,6 +2267,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.pdf_content_loaded = false
             s.reader_evidence_disabled = false
             s.reader_diagnostic = ""
+            clear_illustration(mut s)
             if s.outbox.len() > 0u64 { s.want_sync = true }
         }
         Msg.NextPage => { step_reader_page(mut s, 1i64) }
@@ -2437,6 +2480,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.pdf_position_reason = if resumed { "jump".clone() } else { "open".clone() }
             s.reader_evidence_disabled = false
             s.reader_diagnostic = ""
+            clear_illustration(mut s)
             let page: u64 = if s.reader_pages.len() == 0u64 || start_page >= s.reader_pages.len() { 0u64 } else { start_page }
             s.reader_page = page
             reader_scroll_anchor(mut s)
@@ -2536,6 +2580,7 @@ pub fn update(mut s: AppState, move msg: Msg) {
             s.pdf_zoom_percent = 100u64
             s.pdf_pan_x = 500u64
             s.pdf_pan_y = 500u64
+            clear_illustration(mut s)
         }
         Msg.PdfDocumentReady => {
             if s.reader_kind != "pdf" || !s.reader_loaded { return }
@@ -2637,6 +2682,73 @@ pub fn update(mut s: AppState, move msg: Msg) {
         }
         Msg.PdfToggleDim => {
             s.pdf_dim = !s.pdf_dim
+        }
+        Msg.OpenIllustration(src) => {
+            if s.screen is Screen.Reader && s.reader_loaded && s.reader_kind != "pdf" && src.len > 0u64 && !ui.ImageId.is_none(reader_image_for(s, src.clone())) {
+                s.illustration_open = true
+                s.illustration_src = src
+                s.illustration_zoom_percent = 100u64
+                s.illustration_pan_x = 500u64
+                s.illustration_pan_y = 500u64
+                s.illustration_hi_pending = false
+                s.reader_chrome_open = false
+                s.reader_display_open = false
+                s.epub_toc_open = false
+                s.epub_search_open = false
+                s.bookmark_panel_open = false
+            }
+        }
+        Msg.CloseIllustration => {
+            if s.illustration_open { hide_illustration(mut s) }
+        }
+        Msg.IllustrationZoomIn => {
+            if s.illustration_open && s.illustration_zoom_percent < 400u64 {
+                s.illustration_zoom_percent = s.illustration_zoom_percent + 25u64
+            }
+        }
+        Msg.IllustrationZoomOut => {
+            if s.illustration_open && s.illustration_zoom_percent > 50u64 {
+                let next = if s.illustration_zoom_percent <= 75u64 { 50u64 } else { s.illustration_zoom_percent - 25u64 }
+                s.illustration_zoom_percent = next
+                if next <= 100u64 {
+                    s.illustration_pan_x = 500u64
+                    s.illustration_pan_y = 500u64
+                }
+            }
+        }
+        Msg.IllustrationZoomReset => {
+            if s.illustration_open {
+                s.illustration_zoom_percent = 100u64
+                s.illustration_pan_x = 500u64
+                s.illustration_pan_y = 500u64
+            }
+        }
+        Msg.IllustrationPanLeft => {
+            if s.illustration_open && s.illustration_zoom_percent > 100u64 {
+                s.illustration_pan_x = if s.illustration_pan_x >= 50u64 { s.illustration_pan_x - 50u64 } else { 0u64 }
+            }
+        }
+        Msg.IllustrationPanRight => {
+            if s.illustration_open && s.illustration_zoom_percent > 100u64 {
+                s.illustration_pan_x = if s.illustration_pan_x <= 950u64 { s.illustration_pan_x + 50u64 } else { 1000u64 }
+            }
+        }
+        Msg.IllustrationPanUp => {
+            if s.illustration_open && s.illustration_zoom_percent > 100u64 {
+                s.illustration_pan_y = if s.illustration_pan_y >= 50u64 { s.illustration_pan_y - 50u64 } else { 0u64 }
+            }
+        }
+        Msg.IllustrationPanDown => {
+            if s.illustration_open && s.illustration_zoom_percent > 100u64 {
+                s.illustration_pan_y = if s.illustration_pan_y <= 950u64 { s.illustration_pan_y + 50u64 } else { 1000u64 }
+            }
+        }
+        Msg.IllustrationHiReady(src, image, w, h) => {
+            s.illustration_hi_pending = false
+            s.illustration_hi_src = src
+            s.illustration_hi_image = image
+            s.illustration_hi_w = w
+            s.illustration_hi_h = h
         }
         Msg.ReadingAnnotationsLoaded(annotations, covered_units) => {
             s.reader_covered_units = covered_units
@@ -3469,6 +3581,13 @@ pub fn status_summary(s: AppState) -> str {
     out.push("pdf_dim=${if s.pdf_dim { "1" } else { "0" }}\n")
     out.push("pdf_has_text=${if s.pdf_has_text { "1" } else { "0" }}\n")
     out.push("pdf_content_loaded=${if s.pdf_content_loaded { "1" } else { "0" }}\n")
+    out.push("illustration_open=${if s.illustration_open { "1" } else { "0" }}\n")
+    out.push("illustration_src=${one_line(s.illustration_src.clone())}\n")
+    out.push("illustration_zoom_percent=${s.illustration_zoom_percent}\n")
+    out.push("illustration_pan_x=${s.illustration_pan_x}\n")
+    out.push("illustration_pan_y=${s.illustration_pan_y}\n")
+    out.push("illustration_hi_ready=${if s.illustration_hi_src == s.illustration_src && !ui.ImageId.is_none(s.illustration_hi_image) { "1" } else { "0" }}\n")
+    out.push("illustration_hi_pending=${if s.illustration_hi_pending { "1" } else { "0" }}\n")
     out.push("reader_error=${one_line(s.reader_error)}\n")
     out.push("highlights=${s.highlights.len()}\n")
     out.push("highlights_on_page=${highlights_on_page(s)}\n")
@@ -3674,6 +3793,18 @@ fn reader_image_slot_dims(s: AppState, src: str) -> (u64, u64) {
         if s.reader_images[i].src == src { return (s.reader_images[i].w, s.reader_images[i].h) }
     }
     (0u64, 0u64)
+}
+
+/// Image + pixel dimensions shown by the illustration lightbox, preferring the hi-res
+/// on-demand decode for the open illustration and falling back to the inline reader image.
+pub fn illustration_display_image(s: AppState) -> (ui.ImageId, u64, u64) {
+    if s.illustration_src.len > 0u64 && s.illustration_hi_src == s.illustration_src &&
+        !ui.ImageId.is_none(s.illustration_hi_image) && s.illustration_hi_w > 0u64 && s.illustration_hi_h > 0u64 {
+        return (s.illustration_hi_image, s.illustration_hi_w, s.illustration_hi_h)
+    }
+    let img = reader_image_for(s, s.illustration_src.clone())
+    let dims = reader_image_slot_dims(s, s.illustration_src.clone())
+    (img, dims.0, dims.1)
 }
 
 priv fn android_facet_chip(
@@ -3914,8 +4045,95 @@ priv fn draw_epub_page_lines(mut v: ui.View<Msg>, s: AppState, st: ReaderStyles,
         let sc = if sw < sh { sw } else { sh }
         v.col("${key_prefix}page_img_wrap_${ii}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }, |mut v| {
             v.image("${key_prefix}page_img_${ii}", ui.Size { w: iw * sc, h: ih * sc }, img)
+            v.on_click(Msg.OpenIllustration(pim.src.clone()))
+            v.describe_click_label("Open illustration")
         })
     }
+}
+
+priv fn draw_illustration_lightbox(mut v: ui.View<Msg>, s: AppState, st: ReaderStyles, vw: f32, vh: f32) {
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(4u8, 4u8, 6u8, 0.98)),
+        fade_enter: true,
+        fade_exit: true,
+        transition: .Curve(motion.GLIDE.enter)
+    })
+    let stage_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(4u8, 4u8, 6u8, 1.0)),
+        clip_children: true
+    })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(8u8, 8u8, 10u8, 0.96)),
+        border_w: 0.0
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_BOLD), color: .Some(ui.Color.srgb(238u8, 234u8, 230u8, 1.0)) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(ui.Color.srgb(196u8, 190u8, 184u8, 1.0)) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(ui.Color.srgb(156u8, 150u8, 146u8, 1.0)), text_align: .Some(ui.TextAlign.Center) })
+    let (img, img_w_u, img_h_u) = illustration_display_image(s)
+    let zoom: u64 = if s.illustration_zoom_percent < 50u64 { 50u64 } else if s.illustration_zoom_percent > 400u64 { 400u64 } else { s.illustration_zoom_percent }
+    let zoom_lbl = "${zoom}%"
+    let top_h = 54.0
+    let bottom_h: f32 = if zoom > 100u64 { 146.0 } else { 106.0 }
+    let stage_h: f32 = if vh > top_h + bottom_h + 80.0 { vh - top_h - bottom_h } else { 180.0 }
+    let iw: f32 = if img_w_u > 0u64 { img_w_u.to_f32() } else { 1.0 }
+    let ih: f32 = if img_h_u > 0u64 { img_h_u.to_f32() } else { 1.0 }
+    let avail_w: f32 = if vw > 36.0 { vw - 36.0 } else { 220.0 }
+    let avail_h: f32 = if stage_h > 28.0 { stage_h - 28.0 } else { 160.0 }
+    let scale_w = avail_w / iw
+    let scale_h = avail_h / ih
+    let fit = if scale_w < scale_h { scale_w } else { scale_h }
+    let zoom_f = zoom.to_f32() / 100.0
+    let disp_w = iw * fit * zoom_f
+    let disp_h = ih * fit * zoom_f
+    let overflow_x = if disp_w > vw { disp_w - vw } else { 0.0 }
+    let overflow_y = if disp_h > stage_h { disp_h - stage_h } else { 0.0 }
+    let pan_x_f = s.illustration_pan_x.to_f32() / 1000.0
+    let pan_y_f = s.illustration_pan_y.to_f32() / 1000.0
+    let off_x: f32 = if overflow_x > 0.5 { overflow_x * pan_x_f } else if vw > disp_w { (vw - disp_w) * 0.5 } else { 0.0 }
+    let off_y: f32 = if overflow_y > 0.5 { overflow_y * pan_y_f } else if stage_h > disp_h { (stage_h - disp_h) * 0.5 } else { 0.0 }
+    v.stack("illustration_overlay", ui.Box { w: .Fill, h: .Fill, style: scrim_st }, |mut v| {
+        v.col("illustration_stage_pad", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: top_h, right: 0.0, bottom: bottom_h } }, |mut v| {
+            if !ui.ImageId.is_none(img) && img_w_u > 0u64 && img_h_u > 0u64 {
+                v.col("illustration_stage", ui.Box { w: .Fill, h: .Fill, style: stage_st }, |mut v| {
+                    v.col("illustration_stage_inner", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                        v.spacer("illustration_pad_y", .Fill, .Fixed { pt: off_y })
+                        v.row("illustration_row", ui.Box { w: .Fill, h: .Hug, align: .Start }, |mut v| {
+                            v.spacer("illustration_pad_x", .Fixed { pt: off_x }, .Fixed { pt: 1.0 })
+                            v.image("illustration_img", ui.Size { w: disp_w, h: disp_h }, img)
+                        })
+                    })
+                })
+            } else {
+                v.col("illustration_stage", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: stage_st }, |mut v| {
+                    v.text("illustration_missing", "Illustration unavailable", hint_st)
+                })
+            }
+        })
+        v.col("illustration_chrome", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+            v.row("illustration_topbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 8.0 }, style: bar_st }, |mut v| {
+                v.button_box("illustration_close", "Close", .Hug, .Fixed { pt: 36.0 }, st.r_btn_st, Msg.CloseIllustration)
+                v.text_box("illustration_title", "Illustration", .Fill, .Fixed { pt: 20.0 }, title_st)
+                v.text("illustration_zoom_pct", zoom_lbl.clone(), meta_st)
+            })
+            v.col("illustration_chrome_fill", ui.Box { w: .Fill, h: .Fill }, |mut _v| {})
+            v.col("illustration_dock", ui.Box { w: .Fill, h: .Hug, gap: 8.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 18.0 }, style: bar_st }, |mut v| {
+                v.row("illustration_zoom_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                    v.button_box("illustration_zoom_out", "Zoom -", .Fill, .Fixed { pt: 36.0 }, st.r_btn_st, Msg.IllustrationZoomOut)
+                    v.button_box("illustration_zoom_reset", zoom_lbl.clone(), .Fill, .Fixed { pt: 36.0 }, st.r_list_btn_st, Msg.IllustrationZoomReset)
+                    v.button_box("illustration_zoom_in", "Zoom +", .Fill, .Fixed { pt: 36.0 }, st.r_btn_st, Msg.IllustrationZoomIn)
+                })
+                if zoom > 100u64 {
+                    v.row("illustration_pan_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                        v.button_box("illustration_pan_left", "Left", .Fill, .Fixed { pt: 34.0 }, st.r_tool_st, Msg.IllustrationPanLeft)
+                        v.button_box("illustration_pan_right", "Right", .Fill, .Fixed { pt: 34.0 }, st.r_tool_st, Msg.IllustrationPanRight)
+                        v.button_box("illustration_pan_up", "Up", .Fill, .Fixed { pt: 34.0 }, st.r_tool_st, Msg.IllustrationPanUp)
+                        v.button_box("illustration_pan_down", "Down", .Fill, .Fixed { pt: 34.0 }, st.r_tool_st, Msg.IllustrationPanDown)
+                    })
+                }
+                v.text("illustration_hint", "Pinch or double-tap to zoom · Back closes", hint_st)
+            })
+        })
+    })
 }
 
 priv fn draw_reader_canvas(mut v: ui.View<Msg>, s: AppState, st: ReaderStyles, vw: f32, vh: f32) {
@@ -4032,6 +4250,8 @@ priv fn draw_reader_canvas(mut v: ui.View<Msg>, s: AppState, st: ReaderStyles, v
                                         let sc = if sw < sh { sw } else { sh }
                                         v.col("page_img_wrap_${pi}_${ii}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }, |mut v| {
                                             v.image("page_img_${pi}_${ii}", ui.Size { w: iw * sc, h: ih * sc }, img)
+                                            v.on_click(Msg.OpenIllustration(pim.src.clone()))
+                                            v.describe_click_label("Open illustration")
                                         })
                                     }
                                 })
@@ -4762,7 +4982,7 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
         if s.screen is Screen.Pairing {
             draw_pairing_screen(mut v, s, vw, hero_mark_st, hero_title_st, center_sub_st, panel_st, overline_st, heading_st, row_title_st, row_meta_st, label_st, field_st, primary_btn_st, error_box_st, err_txt_st, inner_st, note_st)
         } else if s.screen is Screen.Reader {
-            let show_chrome = s.reader_chrome_open || s.reader_loading || !s.reader_loaded
+            let show_chrome = (s.reader_chrome_open || s.reader_loading || !s.reader_loaded) && !s.illustration_open
             let any_sheet = s.reader_display_open || s.epub_toc_open || s.epub_search_open || s.bookmark_panel_open
             let sheet_w = if vw > 540.0 { 520.0 } else if vw > 36.0 { vw - 20.0 } else { 300.0 }
             if s.reader_loading {
@@ -4798,6 +5018,9 @@ pub fn app_draw(s: AppState, mut v: ui.View<Msg>) {
                                     }
                                 })
                             })
+                        }
+                        if s.illustration_open {
+                            draw_illustration_lightbox(mut v, s, r_styles, vw, vh)
                         }
                     })
                 }

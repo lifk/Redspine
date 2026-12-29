@@ -1,0 +1,176 @@
+/// Reading statistics derived from sync-store sessions, daily stats and reading states.
+namespace redspine_server
+
+@derive(std.Json)
+pub struct ReadingStatDay {
+    pub date: str,
+    pub active_ms: u64,
+    pub sessions: u64,
+    pub units_added: u64,
+}
+
+@derive(std.Json)
+pub struct ReadingStatMonth {
+    pub month: str,
+    pub active_ms: u64,
+    pub sessions: u64,
+    pub units_added: u64,
+}
+
+@derive(std.Json)
+pub struct ReadingStatsResponse {
+    pub total_active_ms: u64,
+    pub total_sessions: u64,
+    pub total_units: u64,
+    pub books_reading: u64,
+    pub books_finished: u64,
+    pub annotations: u64,
+    pub current_streak_days: u64,
+    pub days: Vec<ReadingStatDay>,
+    pub months: Vec<ReadingStatMonth>,
+}
+
+fn stat_date_ordinal(date: str) -> i64 {
+    if date.len() != 10u64 || date.byte(4u64) != 45u8 || date.byte(7u64) != 45u8 { return 0i64 }
+    let y_opt: Option<u64> = try { Option.Some(std.num.parse_u64(date[0..4u64].clone())?) } catch { _ => Option.None }
+    let m_opt: Option<u64> = try { Option.Some(std.num.parse_u64(date[5u64..7u64].clone())?) } catch { _ => Option.None }
+    let d_opt: Option<u64> = try { Option.Some(std.num.parse_u64(date[8u64..10u64].clone())?) } catch { _ => Option.None }
+    let y: u64 = match y_opt { .Some(v) => v, .None => return 0i64 }
+    let m: u64 = match m_opt { .Some(v) => v, .None => return 0i64 }
+    let d: u64 = match d_opt { .Some(v) => v, .None => return 0i64 }
+    if m < 1u64 || m > 12u64 || d < 1u64 || d > 31u64 { return 0i64 }
+    let yy: i64 = if m <= 2u64 { y.to_i64() - 1i64 } else { y.to_i64() }
+    let era: i64 = if yy >= 0i64 { yy / 400i64 } else { (yy - 399i64) / 400i64 }
+    let yoe: i64 = yy - era * 400i64
+    let mm: i64 = m.to_i64()
+    let mp: i64 = if mm > 2i64 { mm - 3i64 } else { mm + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d.to_i64() - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe
+}
+
+pub fn handle_reading_stats(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let epoch: str = match ensure_log_epoch() { .Some(e) => e, .None => return error_500() }
+    let srv: spike_sync.Server = match load_sync_server(user.id.clone(), epoch) { .Some(s) => s, .None => return error_500() }
+    let total_active_ms: u64 = 0u64
+    let total_units: u64 = 0u64
+    for k in srv.state.sessions.keys_view() {
+        match srv.state.sessions.get_view(k.clone()) {
+            .Some(sv) => {
+                let s = sv.to_owned()
+                total_active_ms = total_active_ms + s.active_ms
+                total_units = total_units + s.units_seen
+            }
+            .None => ()
+        }
+    }
+    let total_sessions: u64 = srv.state.sessions.len()
+    let books_reading: u64 = 0u64
+    let books_finished: u64 = 0u64
+    for k in srv.state.reading_states.keys_view() {
+        match srv.state.reading_states.get_view(k.clone()) {
+            .Some(rv) => {
+                let st = rv.to_owned()
+                if st.status.set {
+                    if st.status.value == "finished" { books_finished = books_finished + 1u64 }
+                    else if st.status.value == "reading" { books_reading = books_reading + 1u64 }
+                }
+            }
+            .None => ()
+        }
+    }
+    let annotations: u64 = 0u64
+    for k in srv.state.annotations.keys_view() {
+        match srv.state.annotations.get_view(k.clone()) {
+            .Some(av) => {
+                let a = av.to_owned()
+                if !(a.deleted.set && a.deleted.value) { annotations = annotations + 1u64 }
+            }
+            .None => ()
+        }
+    }
+    let raw_days: Vec<ReadingStatDay> = Vec.with_capacity<ReadingStatDay>(srv.state.daily_stats.len())
+    for k in srv.state.daily_stats.keys_view() {
+        match srv.state.daily_stats.get_view(k.clone()) {
+            .Some(dv) => {
+                let d = dv.to_owned()
+                if d.local_date.len() == 10u64 && d.active_ms > 0u64 {
+                    raw_days.push(ReadingStatDay {
+                        date: d.local_date.clone(),
+                        active_ms: d.active_ms,
+                        sessions: d.sessions,
+                        units_added: d.units_added,
+                    })
+                }
+            }
+            .None => ()
+        }
+    }
+    raw_days.sort_by(|a: ReadingStatDay, b: ReadingStatDay| -> std.Ordering { b.date.cmp(a.date) })
+    let days: Vec<ReadingStatDay> = Vec.new<ReadingStatDay>()
+    for i in 0..raw_days.len() {
+        let d = raw_days[i].clone()
+        if days.len() > 0u64 && days[days.len() - 1u64].date == d.date {
+            let prev = days[days.len() - 1u64].clone()
+            days[days.len() - 1u64] = ReadingStatDay {
+                date: d.date.clone(),
+                active_ms: prev.active_ms + d.active_ms,
+                sessions: prev.sessions + d.sessions,
+                units_added: prev.units_added + d.units_added,
+            }
+        } else {
+            days.push(d)
+        }
+    }
+    // Current streak: consecutive active days ending today or yesterday (UTC server date).
+    let now_str: str = rfc3339_from_ms(now_ms())
+    let today: i64 = if now_str.len() >= 10u64 { stat_date_ordinal(now_str[0..10u64].clone()) } else { 0i64 }
+    let streak: u64 = 0u64
+    if today > 0i64 && days.len() > 0u64 {
+        let newest: i64 = stat_date_ordinal(days[0u64].date.clone())
+        if newest > 0i64 && today - newest <= 1i64 && today - newest >= 0i64 {
+            let mut_expected: i64 = newest
+            for i in 0..days.len() {
+                let ord = stat_date_ordinal(days[i].date.clone())
+                if ord == mut_expected {
+                    streak = streak + 1u64
+                    mut_expected = mut_expected - 1i64
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    let months: Vec<ReadingStatMonth> = Vec.new<ReadingStatMonth>()
+    for i in 0..days.len() {
+        let d = days[i].clone()
+        let mo: str = d.date[0..7u64].clone()
+        if months.len() > 0u64 && months[months.len() - 1u64].month == mo {
+            let prev = months[months.len() - 1u64].clone()
+            months[months.len() - 1u64] = ReadingStatMonth {
+                month: mo,
+                active_ms: prev.active_ms + d.active_ms,
+                sessions: prev.sessions + d.sessions,
+                units_added: prev.units_added + d.units_added,
+            }
+        } else {
+            months.push(ReadingStatMonth { month: mo, active_ms: d.active_ms, sessions: d.sessions, units_added: d.units_added })
+        }
+    }
+    http.Response.json(200u16, ReadingStatsResponse {
+        total_active_ms: total_active_ms,
+        total_sessions: total_sessions,
+        total_units: total_units,
+        books_reading: books_reading,
+        books_finished: books_finished,
+        annotations: annotations,
+        current_streak_days: streak,
+        days: days,
+        months: months,
+    })
+}

@@ -1269,6 +1269,16 @@ test "web jobs screen lists, runs, retries, cancels and signs out on expiry" {
     assert model.jobs_loaded
     assert model.jobs.len() == 1u64
     assert model.jobs[0u64].state == "queued"
+    let dreq = unwrap_req(move model.outbox.take())
+    assert dreq.path == "/api/v1/duplicates" && dreq.kind == redspine_client.model.Await.DuplicatesList
+    model.on_response(200u32, "{\"groups\":[]}")
+    assert model.duplicates_loaded && model.duplicates.len() == 0u64
+    let tgreq = unwrap_req(move model.outbox.take())
+    assert tgreq.path == "/api/v1/genres" && tgreq.kind == redspine_client.model.Await.GenreList
+    model.on_response(200u32, "{\"items\":[]}")
+    let ttreq = unwrap_req(move model.outbox.take())
+    assert ttreq.path == "/api/v1/tags" && ttreq.kind == redspine_client.model.Await.TagList
+    model.on_response(200u32, "{\"items\":[]}")
 
     model.run_jobs()
     assert model.job_busy_id == "run"
@@ -1409,10 +1419,10 @@ test "web work detail manual metadata edit patches work and refreshes metadata" 
     assert model.work_edit_title == "The Quiet River"
     assert model.work_edit_subtitle == "Old Sub"
     assert model.work_edit_authors == "Ursula K. Le Guin"
-    let _ = unwrap_req(move model.outbox.take())
-    let _ = unwrap_req(move model.outbox.take())
+    for _ in 0..8u64 { let _ = model.outbox.take() }
     model.work_reading_loading = false
     model.work_metadata_loading = false
+    model.work_chapters_loading = false
     model.work_edit_title = " "
     model.save_work_edit()
     assert model.work_edit_error == "Title is required"
@@ -1451,8 +1461,7 @@ test "web copy editing adds a physical copy and patches copy metadata" {
     model.open_work("w1")
     let _ = unwrap_req(move model.outbox.take())
     model.on_response(200u32, "{\"id\":\"w1\",\"title\":\"Dune\",\"authors\":[\"Frank Herbert\"],\"subtitle\":\"\",\"revision\":2,\"cover_image_id\":\"\",\"cover_url\":\"\",\"editions\":[{\"id\":\"e1\",\"title\":\"Dune\",\"binding\":\"hardcover\",\"page_count\":null,\"copies\":[{\"id\":\"c1\",\"kind\":\"physical\",\"ownership_status\":\"owned\",\"condition\":\"good\",\"location\":\"Shelf A\",\"notes\":\"First edition\",\"lent_to\":\"\",\"assets\":[]}]}]}")
-    let _ = unwrap_req(move model.outbox.take())
-    let _ = unwrap_req(move model.outbox.take())
+    for _ in 0..8u64 { let _ = model.outbox.take() }
     model.work_reading_loading = false
     model.work_metadata_loading = false
     let wd0 = match model.work_detail { .Some(w) => w, .None => { assert false; redspine_client.model.WorkInfo {} } }
@@ -2121,6 +2130,10 @@ test "source browse uses dedicated screen, opens first source and returns to exp
     full.sources = [redspine_client.model.SourcePluginItem { id: "manga-a".clone(), name: "Manga A".clone(), enabled: true }]
     full.outbox.enqueue("GET", "/api/v1/one", "", "", redspine_client.model.Await.SourcesList)
     full.outbox.enqueue("GET", "/api/v1/two", "", "", redspine_client.model.Await.SourcesList)
+    full.outbox.enqueue("GET", "/api/v1/three", "", "", redspine_client.model.Await.SourcesList)
+    full.outbox.enqueue("GET", "/api/v1/four", "", "", redspine_client.model.Await.SourcesList)
+    full.outbox.enqueue("GET", "/api/v1/five", "", "", redspine_client.model.Await.SourcesList)
+    full.outbox.enqueue("GET", "/api/v1/six", "", "", redspine_client.model.Await.SourcesList)
     full.open_source_search("manga-a")
     assert full.screen == redspine_client.model.Screen.SourceBrowse && !full.source_browse_busy
     assert full.source_browse_error.contains("in progress")
@@ -3558,4 +3571,197 @@ test "source preview chapter opens fullscreen reader without library progress" {
     assert model.outbox.take() is .None
 }
 
+test "catalog follows next_cursor pages and re-runs pending refresh" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, user_name: "luis", csrf: "csrf-xyz", works_loaded: true }
+    model.refresh_works()
+    let r1 = unwrap_req(move model.outbox.take())
+    assert r1.path == "/api/v1/works?q=&limit=200" && r1.kind == redspine_client.model.Await.Works
+    assert model.works_loading
+    model.on_response(200u32, "{\"items\":[{\"id\":\"w1\",\"title\":\"Dune\",\"authors\":[\"Frank Herbert\"],\"revision\":1}],\"next_cursor\":\"200\"}")
+    assert model.works.len() == 1u64 && model.works_loading
+    let r2 = unwrap_req(move model.outbox.take())
+    assert r2.path == "/api/v1/works?q=&limit=200&cursor=200" && r2.kind == redspine_client.model.Await.Works
+    model.refresh_works()
+    assert model.works_reload
+    model.on_response(200u32, "{\"items\":[{\"id\":\"w2\",\"title\":\"Piranesi\",\"authors\":[\"Susanna Clarke\"],\"revision\":1}],\"next_cursor\":null}")
+    assert model.works.len() == 2u64 && model.works[0u64].title == "Dune" && model.works[1u64].title == "Piranesi"
+    let r3 = unwrap_req(move model.outbox.take())
+    assert r3.path == "/api/v1/works?q=&limit=200" && r3.kind == redspine_client.model.Await.Works
+    model.on_response(200u32, "{\"items\":[{\"id\":\"w2\",\"title\":\"Piranesi\",\"authors\":[\"Susanna Clarke\"],\"revision\":1}],\"next_cursor\":null}")
+    assert model.works.len() == 1u64 && model.works[0u64].title == "Piranesi" && model.works_loaded && !model.works_loading
+    assert model.outbox.take() is .None
+}
+
+test "boot session network failure keeps boot error instead of logging out" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Boot }
+    model.outbox.enqueue("GET", "/api/v1/auth/me", "", "", .BootSession)
+    let req = unwrap_req(move model.outbox.take())
+    model.outbox.active_id = req.id
+    model.outbox.active_kind = req.kind
+    model.on_response(0u32, "{\"code\":\"network_error\"}")
+    assert model.screen == redspine_client.model.Screen.Boot
+    assert model.boot_error.len() > 0u64
+}
+
+
+
+test "duplicate center groups parse and merge request is encoded" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Jobs, csrf: "csrf-xyz" }
+    model.refresh_duplicates()
+    let r1 = unwrap_req(move model.outbox.take())
+    assert r1.method == "GET" && r1.path == "/api/v1/duplicates" && r1.kind == redspine_client.model.Await.DuplicatesList
+    model.on_response(200u32, "{\"groups\":[{\"key\":\"ta:dune\",\"reason\":\"title_author\",\"works\":[{\"id\":\"w1\",\"title\":\"Dune\",\"authors\":[\"Frank Herbert\"],\"revision\":2,\"edition_count\":1,\"copy_count\":1},{\"id\":\"w2\",\"title\":\"Dune!\",\"authors\":[\"Frank Herbert\"],\"revision\":1}]}]}")
+    assert model.duplicates_loaded && model.duplicates.len() == 1u64
+    assert model.duplicates[0u64].works.len() == 2u64 && model.duplicates[0u64].works[0u64].title == "Dune"
+    assert model.duplicates[0u64].reason == "title_author"
+    model.merge_duplicate("w1".clone(), "w2".clone())
+    let r2 = unwrap_req(move model.outbox.take())
+    assert r2.method == "POST" && r2.path == "/api/v1/works/w1/merge" && r2.kind == redspine_client.model.Await.WorkMerge
+    let bv = parse_val(r2.body)
+    assert redspine_client.model.field_str(bv, "duplicate_work_id") == "w2"
+    assert model.duplicates_busy_id == "w1:w2"
+    model.on_response(200u32, "{\"survivor_id\":\"w1\",\"merged_id\":\"w2\",\"moved_editions\":1,\"revision\":3}")
+    assert model.duplicates_notice.len() > 0u64 && model.duplicates_busy_id == ""
+    let r3 = unwrap_req(move model.outbox.take())
+    assert r3.path == "/api/v1/duplicates"
+}
+
+
+test "reading stats screen parses totals months and days" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, user_name: "luis" }
+    model.enter_stats()
+    assert model.screen == redspine_client.model.Screen.Stats && model.reading_stats_loading
+    let r = unwrap_req(move model.outbox.take())
+    assert r.method == "GET" && r.path == "/api/v1/reading/stats" && r.kind == redspine_client.model.Await.ReadingStats
+    model.on_response(200u32, "{\"total_active_ms\":3660000,\"total_sessions\":3,\"total_units\":42,\"books_reading\":1,\"books_finished\":2,\"annotations\":4,\"current_streak_days\":5,\"days\":[{\"date\":\"2026-12-29\",\"active_ms\":120000,\"sessions\":1,\"units_added\":10}],\"months\":[{\"month\":\"2026-12\",\"active_ms\":3660000,\"sessions\":3,\"units_added\":42}]}")
+    assert model.reading_stats_loaded && !model.reading_stats_loading && model.reading_stats_error == ""
+    let st = match model.reading_stats { .Some(v) => v, .None => { assert false; return } }
+    assert st.total_active_ms == 3_660_000u64 && st.total_sessions == 3u64 && st.total_units == 42u64
+    assert st.books_reading == 1u64 && st.books_finished == 2u64 && st.annotations == 4u64 && st.current_streak_days == 5u64
+    assert st.days.len() == 1u64 && st.days[0u64].date == "2026-12-29" && st.days[0u64].units_added == 10u64
+    assert st.months.len() == 1u64 && st.months[0u64].month == "2026-12" && st.months[0u64].sessions == 3u64
+}
+
+
+test "genre and tag admin model loads, creates and merges" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Jobs, csrf: "csrf-tax" }
+    model.refresh_genres_admin()
+    let rg = unwrap_req(move model.outbox.take())
+    assert rg.method == "GET" && rg.path == "/api/v1/genres" && rg.kind == redspine_client.model.Await.GenreList
+    model.on_response(200u32, "{\"items\":[{\"id\":\"g1\",\"name\":\"Sci-Fi\",\"slug\":\"sci-fi\",\"parent_id\":null,\"work_count\":2}]}")
+    assert model.genres_loaded && model.genres_admin.len() == 1u64 && model.genres_admin[0u64].name == "Sci-Fi" && model.genres_admin[0u64].work_count == 2u64
+    model.refresh_tags_admin()
+    let rt = unwrap_req(move model.outbox.take())
+    assert rt.path == "/api/v1/tags" && rt.kind == redspine_client.model.Await.TagList
+    model.on_response(200u32, "{\"items\":[{\"id\":\"t1\",\"name\":\"Classic\",\"normalized\":\"classic\",\"work_count\":1}]}")
+    assert model.tags_loaded && model.tags_admin.len() == 1u64 && model.tags_admin[0u64].normalized == "classic"
+    model.tax_genre_name = "New Genre"
+    model.create_genre_admin()
+    let cg = unwrap_req(move model.outbox.take())
+    assert cg.method == "POST" && cg.path == "/api/v1/genres" && cg.kind == redspine_client.model.Await.TaxonomyAction
+    assert redspine_client.model.field_str(parse_val(cg.body), "name") == "New Genre"
+    assert model.taxonomy_busy_id == "genre:new"
+    model.on_response(201u32, "{\"id\":\"g2\",\"name\":\"New Genre\",\"slug\":\"new-genre\",\"work_count\":0}")
+    assert model.taxonomy_busy_id == "" && model.taxonomy_notice.len() > 0u64
+    let _ = model.outbox.take()
+    let _ = model.outbox.take()
+    let _ = model.outbox.take()
+    let _ = model.outbox.take()
+    model.tax_genre_target = "g2"
+    model.merge_genre_into_target("g1")
+    let mg = unwrap_req(move model.outbox.take())
+    assert mg.method == "POST" && mg.path == "/api/v1/genres/g1/merge"
+    assert redspine_client.model.field_str(parse_val(mg.body), "target_id") == "g2"
+    model.taxonomy_busy_id = ""
+    model.tags_admin = [redspine_client.model.TagAdmin { id: "t2".clone(), name: "Unused".clone(), normalized: "unused".clone(), work_count: 0u64 }]
+    model.delete_tag_admin("t2".clone())
+    let dt = unwrap_req(move model.outbox.take())
+    assert dt.method == "DELETE" && dt.path == "/api/v1/tags/t2"
+}
+
+
+test "paged manga modes cycle and step pages in bounded windows" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail }
+    model.reader_pages = [
+        redspine_client.model.CbzPageItem { index: 0u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a/pages/0".clone() },
+        redspine_client.model.CbzPageItem { index: 1u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a/pages/1".clone() },
+        redspine_client.model.CbzPageItem { index: 2u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a/pages/2".clone() },
+        redspine_client.model.CbzPageItem { index: 3u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a/pages/3".clone() },
+        redspine_client.model.CbzPageItem { index: 4u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a/pages/4".clone() },
+    ]
+    model.reader_page_count = 5u64
+    assert model.reader_mode == "vertical" && !model.reader_page_next()
+    model.cycle_reader_mode()
+    assert model.reader_mode == "rtl" && redspine_client.model.reader_mode_label(model.reader_mode) == "RTL paged"
+    assert model.reader_page_next() && model.reader_current_page == 1u64
+    assert model.reader_page_prev() && model.reader_current_page == 0u64
+    assert !model.reader_page_prev()
+    model.cycle_reader_mode()
+    assert model.reader_mode == "ltr"
+    model.cycle_reader_mode()
+    assert model.reader_mode == "spread"
+    assert model.reader_page_next() && model.reader_current_page == 2u64
+    assert model.reader_page_next() && model.reader_current_page == 4u64
+    assert !model.reader_page_next()
+    let pair = redspine_client.model.reader_paged_page_indices("spread".clone(), 2u64, 5u64)
+    assert pair.len() == 2u64 && pair[0u64] == 2u64 && pair[1u64] == 3u64
+    let last = redspine_client.model.reader_paged_page_indices("spread".clone(), 4u64, 5u64)
+    assert last.len() == 1u64 && last[0u64] == 4u64
+    model.cycle_reader_mode()
+    assert model.reader_mode == "vertical"
+    model.set_reader_mode("spread".clone())
+    model.reader_pages = [redspine_client.model.CbzPageItem { index: 0u64, width: 0u64, height: 0u64, url: "Chapter text paragraph".clone() }]
+    model.set_reader_mode("rtl".clone())
+    assert model.reader_mode == "spread"
+}
+
+
+test "source filter specs parse and filtered source requests include selected values" {
+    let body = "{\"items\":[{\"id\":\"filtered\",\"name\":\"Filtered\",\"enabled\":true,\"filters\":{\"genres\":[{\"label\":\"Action\",\"value\":\"action\"},{\"label\":\"Fantasy\"}],\"statuses\":[{\"label\":\"Ongoing\",\"value\":\"ongoing\"}],\"orders\":[{\"label\":\"Popular\",\"value\":\"popular\"},{\"label\":\"Newest\",\"value\":\"newest\"}]}}]}"
+    let items = redspine_client.model.parse_sources(body)
+    assert items.len() == 1u64
+    assert items[0u64].filters.genres.len() == 2u64
+    assert items[0u64].filters.genres[0u64].value == "action"
+    assert items[0u64].filters.genres[1u64].value == "Fantasy"
+    assert items[0u64].filters.statuses.len() == 1u64 && items[0u64].filters.orders.len() == 2u64
+
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse, csrf: "csrf-src".clone() }
+    model.sources = items.clone()
+    model.source_active_id = "filtered".clone()
+    assert redspine_client.model.source_filters_available(model)
+    assert redspine_client.model.active_source_filter_count(model) == 0u64
+    assert !model.source_filter_sheet_open
+    model.toggle_source_filter_sheet()
+    assert model.source_filter_sheet_open
+    model.set_source_filter_genre("action".clone())
+    model.set_source_filter_status("ongoing".clone())
+    model.set_source_filter_order("popular".clone())
+    assert redspine_client.model.active_source_filter_count(model) == 3u64
+    let summary = redspine_client.model.active_source_filters_summary(model)
+    assert summary.contains("Genre: Action") && summary.contains("Status: Ongoing") && summary.contains("Order: Popular")
+    model.apply_source_filters()
+    assert !model.source_filter_sheet_open && model.source_browse_busy
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "POST" && req.path == "/api/v1/sources/filtered/popular"
+    assert req.body.contains("\"page\":1") && req.body.contains("\"genre\":\"action\"")
+    assert req.body.contains("\"status\":\"ongoing\"") && req.body.contains("\"order\":\"popular\"")
+    model.on_response(200u32, "{\"source_id\":\"filtered\",\"feed\":\"popular\",\"page\":1,\"items\":[]}")
+
+    let search_body = redspine_client.model.source_search_body_filtered("dune".clone(), "action".clone(), "".clone(), "popular".clone())
+    assert search_body.contains("\"query\":\"dune\"")
+    assert search_body.contains("\"genre\":\"action\"") && search_body.contains("\"order\":\"popular\"")
+    assert !search_body.contains("status")
+    let plain_feed = redspine_client.model.source_feed_body_filtered(2u64, "".clone(), "".clone(), "".clone())
+    assert plain_feed.contains("\"page\":2") && !plain_feed.contains("genre") && !plain_feed.contains("order")
+
+    model.clear_source_filters()
+    assert redspine_client.model.active_source_filter_count(model) == 0u64
+
+    let plain = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse }
+    plain.sources = [redspine_client.model.SourcePluginItem { id: "plain".clone(), name: "Plain".clone(), enabled: true }]
+    plain.source_active_id = "plain".clone()
+    assert !redspine_client.model.source_filters_available(plain)
+    plain.toggle_source_filter_sheet()
+    assert !plain.source_filter_sheet_open
+}
 

@@ -32,6 +32,19 @@ pub struct SourceManifestSpec {
 }
 
 @derive(std.Json)
+pub struct SourceFilterChoice {
+    pub label: str,
+    pub value: str = "",
+}
+
+@derive(std.Json)
+pub struct SourceFilterSpec {
+    pub genres: Vec<SourceFilterChoice> = [],
+    pub statuses: Vec<SourceFilterChoice> = [],
+    pub orders: Vec<SourceFilterChoice> = [],
+}
+
+@derive(std.Json)
 pub struct SourceSearchItem {
     pub source_id: str,
     pub remote_id: str,
@@ -93,6 +106,7 @@ pub struct SourceDescriptor {
     pub html_latest: Option<HtmlEndpointSpec> = Option.None,
     pub html_chapters: Option<HtmlEndpointSpec> = Option.None,
     pub html_pages: Option<HtmlEndpointSpec> = Option.None,
+    pub filters: Option<SourceFilterSpec> = Option.None,
 }
 
 /// Manifest normalized from a descriptor (defaults version/language and lowercase hosts).
@@ -396,6 +410,15 @@ pub fn render_url_template(tpl: str, query: str, id: str, chapter_id: str) -> st
     let out: str = tpl.replace("{query}", url_encode_value(query))
     let out2: str = out.replace("{id}", url_encode_value(id))
     out2.replace("{chapter_id}", url_encode_value(chapter_id))
+}
+
+/// Substitutes source filter placeholders ({genre}, {status}, {order}) in addition to the
+/// standard query/id/chapter placeholders.
+pub fn render_filtered_url_template(tpl: str, query: str, id: str, chapter_id: str, genre: str, status: str, order: str) -> str {
+    let base: str = render_url_template(tpl, query, id, chapter_id)
+    let out: str = base.replace("{genre}", url_encode_value(genre.trim()))
+    let out2: str = out.replace("{status}", url_encode_value(status.trim()))
+    out2.replace("{order}", url_encode_value(order.trim()))
 }
 
 /// Substitutes the {page} and {offset} placeholders, defaulting an omitted or zero page to 1.
@@ -716,7 +739,7 @@ fn validate_endpoint_url(label: str, url: str, allowed_hosts: Vec<str>) -> Resul
     let raw: str = url.trim().clone()
     if raw.len() == 0u64 { return Result.Err("${label}.url is required".clone()) }
     if raw.len() > 2048u64 { return Result.Err("${label}.url is too long".clone()) }
-    let rendered: str = render_url_template(raw, "test query", "test-id", "chapter-1")
+    let rendered: str = render_filtered_url_template(raw, "test query", "test-id", "chapter-1", "genre-test", "status-test", "order-test")
     let rendered_page: str = render_browse_url_template(rendered, 1u64)
     match url_allowed_for_source(rendered_page, allowed_hosts) {
         .Ok(()) => Result.Ok(()),
@@ -874,6 +897,33 @@ fn validate_html_pages_spec(spec: HtmlEndpointSpec, allowed_hosts: Vec<str>) -> 
     Result.Ok(())
 }
 
+fn validate_filter_choices(choices: Vec<SourceFilterChoice>, field: str) -> Result<(), str> {
+    if choices.len() > 50u64 { return Result.Err("${field} has too many options".clone()) }
+    for i in 0..choices.len() {
+        let label: str = choices[i].label.trim().clone()
+        let raw_value: str = choices[i].value.trim().clone()
+        let value: str = if raw_value.len() == 0u64 { label.clone() } else { raw_value }
+        if label.len() == 0u64 || label.len() > 80u64 { return Result.Err("${field}[${i}].label must be 1..80 characters".clone()) }
+        if value.len() == 0u64 || value.len() > 80u64 { return Result.Err("${field}[${i}].value must be 1..80 characters".clone()) }
+        for j in 0..label.len() {
+            let c: u8 = label.byte(j)
+            if c < 32u8 || c == 127u8 { return Result.Err("${field}[${i}].label contains control characters".clone()) }
+        }
+        for j in 0..value.len() {
+            let c: u8 = value.byte(j)
+            if c < 32u8 || c == 127u8 { return Result.Err("${field}[${i}].value contains control characters".clone()) }
+        }
+    }
+    Result.Ok(())
+}
+
+fn validate_source_filters(spec: SourceFilterSpec) -> Result<(), str> {
+    match validate_filter_choices(spec.genres, "filters.genres") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_filter_choices(spec.statuses, "filters.statuses") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_filter_choices(spec.orders, "filters.orders") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    Result.Ok(())
+}
+
 /// Validates manifest fields, allowlist entries and all three HTTPS endpoint templates.
 pub fn validate_source_descriptor(desc: SourceDescriptor) -> Result<(), str> {
     let manifest: SourceManifest = source_manifest(desc)
@@ -912,6 +962,10 @@ pub fn validate_source_descriptor(desc: SourceDescriptor) -> Result<(), str> {
     }
     if checked_hosts.len() == 0u64 {
         return Result.Err("manifest.allowed_hosts must contain at least one host".clone())
+    }
+    match desc.filters.clone() {
+        .Some(spec) => match validate_source_filters(spec) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
     }
 
     if manifest.descriptor_type == "html" {
@@ -1221,6 +1275,7 @@ pub fn fetch_source_bytes(
             timeout_ms: SOURCE_FETCH_TIMEOUT_MS,
             ca_file: "".clone(),
             max_response_bytes: max_bytes,
+            block_private: true,
         }
         let resp: redspine_egress.HttpsResponse = try {
             redspine_egress.https_request("GET", parts.host.clone(), parts.port, parts.path.clone(), headers.view_of(), empty.view_of(), opts)?
@@ -1376,11 +1431,36 @@ pub struct SourcePluginView {
     pub enabled: bool,
     pub allowed_hosts: Vec<str>,
     pub manifest: SourceManifest,
+    pub filters: SourceFilterSpec,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
+fn normalize_filter_choices(choices: Vec<SourceFilterChoice>) -> Vec<SourceFilterChoice> {
+    let out: Vec<SourceFilterChoice> = Vec.with_capacity<SourceFilterChoice>(choices.len())
+    for i in 0..choices.len() {
+        let label: str = choices[i].label.trim().clone()
+        let raw_value: str = choices[i].value.trim().clone()
+        let value: str = if raw_value.len() == 0u64 { label.clone() } else { raw_value }
+        out.push(SourceFilterChoice { label: label, value: value })
+    }
+    out
+}
+
+fn normalize_source_filters(spec: SourceFilterSpec) -> SourceFilterSpec {
+    SourceFilterSpec {
+        genres: normalize_filter_choices(spec.genres),
+        statuses: normalize_filter_choices(spec.statuses),
+        orders: normalize_filter_choices(spec.orders),
+    }
+}
+
 pub fn source_view(s: StoredSource) -> SourcePluginView {
+    let desc: Option<SourceDescriptor> = try { Option.Some(std.json.decode<SourceDescriptor>(s.descriptor_json.clone())?) } catch { _ => Option.None }
+    let filters: SourceFilterSpec = match desc {
+        .Some(d) => match d.filters { .Some(f) => normalize_source_filters(f), .None => SourceFilterSpec {} },
+        .None => SourceFilterSpec {},
+    }
     SourcePluginView {
         id: s.id.clone(),
         name: s.name.clone(),
@@ -1390,6 +1470,7 @@ pub fn source_view(s: StoredSource) -> SourcePluginView {
         enabled: s.enabled,
         allowed_hosts: s.allowed_hosts.clone(),
         manifest: s.manifest.clone(),
+        filters: filters,
         created_at: s.created_at,
         updated_at: s.updated_at,
     }

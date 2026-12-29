@@ -1,6 +1,6 @@
 # 11 — Visual & UX revamp: Obsidian & Crimson, multi-format, foldable and Web-vs-mobile parity
 
-**Status:** Phases 1–4 implemented & verified (2026-12-27; Phase 5 multi-format ingestion/CBZ/CBR/Manga/Webtoon readers remains post-revamp feature track)  
+**Status:** Phases 1–4 implemented & verified (2026-12-27); Phase 5 multi-format readers are advanced by designs 14–15 (CBZ ingest, online manga/webtoon + LN text readers, paged RTL/LTR mode, EPUB/LN illustration lightbox; CBR and offline chapters remain open)  
 **Supersedes / evolves:** [design 10 — Dark and phone UI system](10-dark-phone-ui-system.md) (keeps dark-only tokens, shared icons, notice/Undo rail and sheet foundations while fixing layout defects, retiring `Manage`/`Done` mode, introducing the Obsidian & Crimson visual system, adding Manga/Webtoon/Light Novel IA, foldable-aware layouts and Web-workbench vs phone-companion differentiation)  
 **Related:** [01 — Product definition](01-product.md), [02 — Domain model](02-domain-model.md), [04 — Reading, progress and sync](04-reading-sync.md), [05 — Android app](05-android-app.md), [09 — Shared Web/Android client parity](09-shared-client-parity.md), [10 — Dark and phone UI system](10-dark-phone-ui-system.md), [research 10 — Scrolling, foldable layout and reader virtualization](../research/10-scrolling-and-reader-patterns.md), [research 12 — Blood UI design survey](../research/12-blood-ui-design-survey-2026-12-25.md), [research 14 — Blood UI patterns](../research/14-blood-ui-patterns-2026-12-26.md)
 

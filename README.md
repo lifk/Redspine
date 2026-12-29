@@ -23,14 +23,13 @@ Screenshots show the built-in preview/demo library (The Quiet River fixture plus
 | **Book detail** | **Mobile library** |
 | ![Book detail with reading progress and highlights](docs/screenshots/web-book-detail.png) | ![Mobile library layout](docs/screenshots/web-mobile-library.png) |
 | **Options** | **Mobile home** |
-|---|---|
 | ![Options for IRC book requests and metadata providers](docs/screenshots/web-options.png) | ![Mobile home dashboard](docs/screenshots/web-mobile-home.png) |
 
 ---
 
 ## Download and try it (no Blood toolchain needed)
 
-Prebuilt Linux and Android artifacts are published on the **[Releases page](../../releases)**:
+Prebuilt Linux and Android artifacts are published on the **[Releases page](https://github.com/lifk/Redspine/releases)**:
 
 | Asset | What it is | Start here |
 |---|---|---|
@@ -99,30 +98,36 @@ Open <http://127.0.0.1:8080/view/>. The first visit creates the owner account an
 
 - Viewing-first WebView: Home and Library are for browsing by default, with a warm near-black Blood Web design (ambient gradient surfaces, line icons, responsive sidebar/nav, cover-forward grid, search/sort/filter, Continue reading and work-detail reading progress). Administrative screens and actions stay out of the way until you open **Manage**: **Manage → Edit book** reveals copy/metadata/cover/delete editing, **Manage → Options → Edit settings** reveals IRC and metadata-provider configuration, and **Manage** reveals Imports, Activity, Devices, Quick actions and Add a book.
 - Add books manually or via Open Library, Google Books, optional Hardcover, plus optional scraped Goodreads and Amazon providers, by title, author or ISBN. Candidate results preview title/subtitle, authors, description, cover, rating, publisher, publish date, language, pages, ISBN-10/13, series and genres; Use result fills the Add book form (core fields plus expandable publisher/date/pages/ISBN/series/genres/description fields) and creating the work stores publisher, date, language, pages, ISBNs, series and genres on its edition/work records. Provider ratings are persisted per work during metadata enrichment and exposed as rating filters/sort and score aggregates in catalog lists and detail.
-- Options page to enable/configure IRC book requests in the browser (host, port, channel, search bot, nick, optional CA file and timeout), save optional Google Books API key and Hardcover API token, toggle the Goodreads and Amazon scraped providers, and inspect metadata-provider status. Settings and keys are stored in the database (never returned to the browser), with environment variables still supported as defaults/fallback. The top **Server version** panel shows the running server version so you can see if it is behind.
+- Options page to enable/configure IRC book requests in the browser (host, port, channel, search bot, nick, optional CA file, TLS certificate verification toggle (off by default; opt in when the IRC server supports verified TLS 1.2+), and timeout), save optional Google Books API key and Hardcover API token, toggle the Goodreads and Amazon scraped providers, and inspect metadata-provider status. Settings and keys are stored in the database (never returned to the browser), with environment variables still supported as defaults/fallback. The top **Server version** panel shows the running server version so you can see if it is behind.
 - Work detail **Import & update metadata** panel: search providers by optional title/author/ISBN (blank fields reuse the book's title and author), re-enrich, review per-field suggestions with confidence and source, accept claims, lock/unlock fields, and edit title/subtitle/authors/description directly.
 - **Personal libraries and shelves:** create/rename/delete personal libraries and curated shelves/collections, toggle work membership from work detail, and filter the catalog by library or shelf. The WebView sidebar shows **All books**, expandable libraries with their intersecting shelves nested beneath them (with per-library counts), and global shelves when no library is selected. Libraries/shelves stay private to the single owner (no sharing).
 - **Automatic classification and score filters:** catalog facets group books by author, series and genre (clickable filters); provider ratings from Goodreads/Amazon (and any provider score persisted on enrichment) feed minimum-rating filters (4.0+/4.5+) and rating sort. Combine text search, library/shelf, author, series, genre, rating and sort in the Web and Android catalogs. A quick **Files only** toggle hides catalog-only works that have no readable ebook asset.
-- Upload EPUB/PDF files through a chunked browser upload; background analysis extracts metadata, contents, text coordinates and embedded covers.
+- Upload EPUB/PDF/CBZ files through a chunked browser upload; background analysis extracts metadata, contents, text coordinates and embedded covers (CBZ ingest extracts `ComicInfo.xml` metadata and natural page order). CBR is not supported.
 - Staged Imports inbox with review/edit/approve/reject, duplicate detection, and an opt-in auto-approve toggle for complete EPUBs.
 - Rich work detail: editions, copies, assets, synced reading progress and annotations, metadata provenance claims with locks/accept/re-enrich, and interactive cover management.
 - Cover pipeline: provider fetch, embedded EPUB/PDF covers, allowlisted URL replace, local PNG/JPEG/WebP upload, authenticated content-addressed serving with ETag/304, and server-generated `thumb` (180×270 max) and `large` (720×1080 max) JPEG variants used by the Web cards and work detail.
 - Physical copy tracking: add physical copies and edit ownership, condition, location, notes and borrower (`lent_to`), with automatic borrower clearing when returned. Works without an ebook asset can be marked **read** or **unread** from work detail; manual physical reads count toward the dashboard Finished and Unread totals.
 - Jobs screen for durable background jobs (metadata enrichment, cover fetch retries, ingest analysis, IRC acquisition) with run/cancel/retry controls.
-- IRC acquisition: request a book from the Imports screen; the background worker connects over verified TLS, runs the search, shows matching EPUB/PDF/CBZ results in a picker, downloads your selected result via DCC with sender/address/size policy, extracts it safely and stages it in Imports for review. Enable and configure it from the Options page (off by default).
+- IRC acquisition: request a book from the Imports screen; the background worker connects over TLS (certificate verification is opt-in and off by default), runs the search, shows matching EPUB/PDF/CBZ results in a picker, downloads your selected result via DCC with sender/address/size policy, extracts it safely and stages it in Imports for review. Enable and configure it from the Options page (off by default).
 - Devices screen to create pairing codes, revoke paired Android readers, and inspect/compact the reading sync log (archived ops + snapshot baseline; older cursors resync from a fresh snapshot).
+- Manga, webtoons and light novels: `media_kind` + ordered chapter model, a source browser with declarative JSON/HTML source plugins (including built-in public-domain Project Gutenberg via Gutendex), declarative genre/status/order filter sheets, add-to-library and chapter refresh, an online infinite-scrolling manga/webtoon chapter reader, and a pure-Blood online light-novel text chapter reader.
 
 **Android reader**
 
 - Pair with the server using a single-use code; stores the token encrypted in Android Keystore.
-- Connects over HTTPS with platform certificate/hostname verification (optional explicit CA file for private CAs).
+- Connects over HTTPS with platform certificate/hostname verification. An explicit CA file (stored in app config) replaces platform trust for private/test CAs; there is no in-app CA picker yet.
 - **Merged shared shell:** when paired, the Android app opens the same `redspine_client` Home/Library/Imports/Activity/Devices/Options shell as the Web app (one skeleton; sidebar on wide screens, mobile top bar + bottom navigation on phones), with a platform-adapted **Redspine Reader** panel in Options for server/device/app info, reader appearance, app update check and Unpair. The app detects Android vs browser: Continue/Read actions hand off to the native reader on the phone, while the browser keeps view-only detail and Download actions. Native pairing appears when the device is unpaired.
 - **Native media bridges:** the shared screen actions use a tiny Android host bridge (`RedspineActivity extends NativeActivity`, no UI) for the system document picker (EPUB/PDF upload with chunked progress and Cancel, cover image upload), MediaStore Downloads save with Share chooser, and the Android share sheet. The superseded native Catalog/Reading/Settings UI is retired; only pairing, the native EPUB/PDF reader, reading sync/outbox and platform bridges remain native.
-- Downloads and reads reflowable EPUB 2/3 books offline with cover and inline illustrations, **immersive text-only reading by default** with **infinite vertical scrolling**, table of contents (nav/NCX/headings), in-book search, page bookmarks, highlights and notes. **Tap the text to open options** (Library, title, Marks, Aa, progress, Contents/Search/Highlight/Bookmark/Refresh) and tap again to hide them; the **Aa Display** panel adjusts font size, line spacing, margins, paragraph spacing, Dark/Sepia/Light theme and Scroll/Pages mode, persisted in app config.
+- Downloads and reads reflowable EPUB 2/3 books offline with cover and inline illustrations (tap any illustration for a full-screen 50–400% zoom/pan lightbox), **immersive text-only reading by default** with **infinite vertical scrolling**, table of contents (nav/NCX/headings), in-book search, page bookmarks, highlights and notes. **Tap the text to open options** (Library, title, Marks, Aa, progress, Contents/Search/Highlight/Bookmark/Refresh) and tap again to hide them; the **Aa Display** panel adjusts font size, line spacing, margins, paragraph spacing, Dark/Sepia/Light theme and Scroll/Pages mode, persisted in app config.
 - Reads PDFs with on-device PDFium rasterization and a Vulkan image pass, plus outline contents, in-book text search, and zoom/pan controls (100–400%); PDF pages open page-first and tap to reveal controls.
 - Syncs reading truth: only content visible for a dwell window counts as read; resume positions are per-device; offline changes queue in a persistent outbox and sync when online.
+- **Paged manga reader:** the shared chapter reader cycles `Vertical` / `RTL paged` / `LTR paged` / `2-page spread` from the HUD, with bounded page slots, Prev/Next page controls and end-of-chapter actions.
+- **Genres & tags admin:** Activity includes a Genres & tags panel to create comma-safe slugs, rename, merge works' genre/tag links into a target, and delete unused entries, backed by `/api/v1/genres` and `/api/v1/tags` CRUD+merge endpoints.
+- **Reading stats:** a dedicated shared Reading stats screen (sidebar/rail/More/palette) shows total time read, current streak, sessions, units read, reading/finished counts, annotations, monthly progress bars and recent active days derived from synced device sessions.
+- **Duplicate Center:** Activity lists duplicate work groups by shared ISBN or normalized title+author and merges a duplicate into the kept work (moving editions/copies/assets, chapters, shelving, reading state and metadata while soft-deleting the duplicate).
+- **Watched inbox & export:** set `REDSPINE_INBOX_DIR` to auto-stage dropped EPUB/PDF/CBZ files into Imports (with `.processed`/`.rejected` move-aside) and download authenticated catalog + reading-progress exports from `/api/v1/export?format=json` or `format=csv`.
 - **Manage** in the shared shell reveals the same admin actions as Web (Imports, Activity, Devices, Options, Add/Edit): catalog add/edit, metadata, libraries/shelves, jobs, acquisition and device pairing codes use the paired device token online.
-- **Options → App updates → Check for updates** checks the public `edge` release `update.json` on GitHub for a newer build and opens the download in the browser. **Unpair device** clears the local token/config and returns to native pairing.
+- **Options → App updates → Check for updates** checks the public `edge` release `update.json` on GitHub for a newer build; **Download & install** downloads and SHA-256-verifies the APK in-app, saves it to Downloads, and opens the Android installer (prompting for "Install unknown apps" permission if needed). **Unpair device** clears the local token/config and returns to native pairing.
 - The shared management screens require a server connection; the native reader and reading-progress sync/outbox continue to work offline and retry when connectivity/shared shell refresh returns.
 
 **Backup helper**
@@ -138,7 +143,7 @@ Open <http://127.0.0.1:8080/view/>. The first visit creates the owner account an
 3. Open the Redspine app, enter the server base URL (for example `http://192.168.1.20:8080`, or your HTTPS reverse-proxy URL) and the pairing code.
 4. The app pairs, stores the token in Keystore, and loads your library.
 
-For HTTPS, use a certificate trusted by Android or supply a CA file in the app. Plain HTTP is only sensible on a trusted LAN for testing.
+For HTTPS, use a certificate trusted by Android. Private/test CAs require an explicit CA bundle in app config (no in-app picker yet). Plain HTTP sends Bearer tokens in clear text and is only sensible on a trusted LAN for testing.
 
 ---
 
@@ -160,6 +165,7 @@ For HTTPS, use a certificate trusted by Android or supply a CA file in the app. 
 | `REDSPINE_IRC_BOT` | `search` | Search bot nick |
 | `REDSPINE_IRC_NICK` | `Redspine` | Client nick |
 | `REDSPINE_IRC_CA_FILE` | system trust | Optional explicit CA bundle for private/test CAs |
+| `REDSPINE_IRC_VERIFY_TLS` | `0` (off) | Verify IRC TLS certificate and hostname; leave off for legacy/self-signed servers, enable with a CA when the server supports verified TLS 1.2+ |
 | `REDSPINE_IRC_TIMEOUT_MS` | `15000` | Connect/offer timeout in milliseconds |
 | `REDSPINE_IRC_JOIN_DELAY_MS` | `8000` | Wait after channel NAMES before sending `@search`/result echo (IRC Highway drops messages sent <~5s after JOIN) |
 | `REDSPINE_IRC_ALLOW_LOOPBACK=1` | off | Allow loopback DCC peers for local mock testing only |
@@ -184,7 +190,7 @@ python3 scripts/backup.py verify --backup ./backups/latest
 python3 scripts/backup.py restore --backup ./backups/latest --data-dir ./data-restored
 ```
 
-A backup contains `redspine.db`, `blobs/`, and a `manifest.json` with SHA-256 checksums and blob count. `verify` checks every checksum, SQLite integrity, expected tables and unlisted files; `restore` refuses non-empty targets without `--force` and clears stale SQLite WAL/SHM files. Inside the `redspine-server` release bundle, use `./scripts/backup.py` with `--data-dir ./data`.
+A backup contains `redspine.db`, `blobs/`, and a `manifest.json` with SHA-256 checksums and blob count. `verify` checks every checksum, SQLite integrity, expected tables and unlisted files; `restore` refuses non-empty targets without `--force`, clears stale SQLite WAL/SHM files, and rotates the sync log epoch so paired clients resnapshot safely. Reclaim unreferenced blobs offline with `python3 scripts/backup.py gc --data-dir ./data [--dry-run]`. Inside the `redspine-server` release bundle, use `./scripts/backup.py` with `--data-dir ./data`.
 
 ---
 
@@ -209,13 +215,14 @@ python3 scripts/calibre_import.py \
 ## Current limits
 
 - **Personal prototype:** single-owner first, no production hardening or multi-user permissions yet. Do not expose it directly to the internet.
-- **PDF reader:** fixed-page reading with outline contents, in-book text search and button/preset zoom-pan (100–400%); PDF rotation, pinch/drag gestures and PDF highlights/notes are not implemented yet.
-- **EPUB reader:** reflowable works; fixed-layout EPUB and comic archives (CBZ/CBR) are not supported.
+- **PDF reader:** fixed-page PDFium reading with outline contents, in-book text search, dynamic fit, button zoom/pan (100–400%), page scrubber and Dim/Bright veil; PDF rotation, pinch/drag zoom gestures, PDF text selection/highlights/notes and TTS are not implemented yet.
+- **EPUB/reader formats:** reflowable EPUB 2/3 and rasterized PDF work in the native reader; fixed-layout EPUB and CBR comic archives are not supported. CBZ ingest and online manga/webtoon/light-novel chapter reading exist through the server and shared client; offline source-chapter downloads and seamless cross-chapter scroll remain open.
 - **Metadata providers:** Open Library, Google Books (optional API key), Hardcover (optional API token), and optional scraped Goodreads + Amazon providers (toggleable in Options, enabled by default with graceful fallback when blocked or layouts change), with automatic fallback between providers, expanded candidate fields (description, publisher, publish date, language, pages, ISBN-10/13, series, genres, rating) and offline test fixtures. Current gaps: edition fields are filled at Add book time and provider enrichment covers work-level fields + cover (edition-level re-enrichment is not exposed in the review UI yet); provider ratings are persisted but not merged into one cross-provider average; paid ISBNdb, audiobook/comic specialists and custom external provider HTTP plugins are not implemented.
-- **Acquisition:** IRC search/DCC acquisition is implemented and stages results in Imports for manual review; searches now return a multi-result picker for EPUB/PDF/CBZ matches before downloading the chosen item, and Options saves the server settings in the database (off by default). It still has no IRC SASL/auth options and is tested against a local mock TLS server rather than public IRC networks.
+- **Acquisition:** IRC search/DCC acquisition is implemented and stages results in Imports for manual review; searches return a multi-result picker for EPUB/PDF/CBZ matches before downloading the chosen item, and Options saves the server settings in the database (off by default). IRC TLS certificate/hostname verification is off by default (opt-in; useful for legacy/self-signed servers). Acquisition jobs run in detached Landlock-confined worker subprocesses with cleaned per-job quarantine directories, retention TTL cleanup, persistent ≥10 s search pacing, and a completed final audit ([design 16](docs/design/16-acquisition-audit.md)). Remaining limits: no IRC SASL/auth options and live validation uses the mock TLS server rather than public networks; IRC TLS verification stays opt-in/off by default.
 - **Covers:** server generates thumbnail and large JPEG variants on demand; no client-side crop, additional sizes, or WebP/AVIF output yet.
-- **Android:** emulator-verified; no physical-device test suite yet, and soft-keyboard/IME polish is open.
+- **Android:** emulator-verified; no physical-device test suite or written TalkBack sign-off yet, and soft-keyboard/IME behavior is covered on the emulator rather than hardware. Catalog/management screens require a server connection (downloaded books and reading sync/outbox work offline); cleartext HTTP is only for trusted LAN/testing, use HTTPS for real use.
 - **Calibre import:** read-only migration covers EPUB/PDF assets, catalog-only records for other formats, covers and core metadata; Calibre custom columns, tags/series/ratings and full identifier mapping are not migrated.
+- **Metadata/sources/operations:** edition-level re-enrichment UI, merged cross-provider ratings, paid ISBNdb/audiobook/comic providers, custom external HTTP provider plugins and the PsychoScript source escape hatch, camera ISBN scanning, full Android offline catalog mirror, and hardware v1 acceptance/TalkBack sign-off remain open. See [design 15](docs/design/15-unified-roadmap.md) for the current TODO list.
 
 ---
 
@@ -227,4 +234,5 @@ python3 scripts/calibre_import.py \
 - [Measurements and milestone evidence](docs/measurements/README.md).
 - [Decisions (ADRs)](docs/decisions.md) and [gap register](docs/gap-register.md).
 - [Research notes](docs/research/) (including the historical naming note 08).
+- [Security policy and threat model](SECURITY.md) and [operations guide](OPERATIONS.md).
 - [Third-party notices](THIRD_PARTY_NOTICES.md). No project license has been chosen yet.

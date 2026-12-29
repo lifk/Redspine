@@ -996,3 +996,83 @@ test "foldable two-column layout splits width across hinge gutter only in pagina
     assert !redspine_android_core.reader.reader_is_two_column(one_col, 712u64)
     assert cfg_1col.viewport_width == 712u64
 }
+
+test "incremental EPUB layout builder matches one-shot build and yields across steps" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let raw = std.sys.Fs.read("fixtures/mini.epub")?
+        let epub = redspine_android_core.epub.open_epub(raw.view_of())?
+        let one = redspine_android_core.reader.build_reader_book("w1".clone(), "a1".clone(), "The Quiet River".clone(), "Ursula K. Le Guin".clone(), epub.clone())
+        let prefs = redspine_android_core.reader.ReaderPrefs {}
+        let builder = redspine_android_core.reader.start_reader_book_build("w1".clone(), "a1".clone(), "The Quiet River".clone(), "Ursula K. Le Guin".clone(), move epub, prefs, 360u64, 520u64)
+        let done_first = redspine_android_core.reader.step_reader_book_build(mut builder, 1u64)
+        assert !done_first
+        assert builder.pages.len() > 0u64
+        let guard: u64 = 0u64
+        while !redspine_android_core.reader.reader_book_build_done(builder) && guard < 32u64 {
+            let _ = redspine_android_core.reader.step_reader_book_build(mut builder, 1u64)
+            guard = guard + 1u64
+        }
+        assert redspine_android_core.reader.reader_book_build_done(builder)
+        let stepped = redspine_android_core.reader.finish_reader_book_build(mut builder)
+        assert stepped.pages.len() == one.pages.len()
+        assert stepped.toc.len() == one.toc.len()
+        for i in 0..one.pages.len() {
+            assert stepped.pages[i].flow_index == one.pages[i].flow_index
+            assert stepped.pages[i].flow_href == one.pages[i].flow_href
+            assert stepped.pages[i].global_start == one.pages[i].global_start
+            assert stepped.pages[i].global_end == one.pages[i].global_end
+            assert stepped.pages[i].lines.len() == one.pages[i].lines.len()
+        }
+    }
+}
+
+
+test "incremental EPUB parser matches one-shot open_epub and yields across container OPF and spine entries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let raw = std.sys.Fs.read("fixtures/mini.epub")?
+        let one = redspine_android_core.epub.open_epub(raw.view_of())?
+        let parser = redspine_android_core.epub.start_epub_parse(raw.view_of())
+        assert !redspine_android_core.epub.epub_parse_done(parser)
+        let done_container = redspine_android_core.epub.step_epub_parse(mut parser, 1u64)?
+        assert !done_container && parser.phase == 1u8 && parser.next_index == 0u64
+        let done_opf = redspine_android_core.epub.step_epub_parse(mut parser, 1u64)?
+        assert !done_opf && parser.phase == 2u8 && parser.next_index == 0u64
+        let done_first = redspine_android_core.epub.step_epub_parse(mut parser, 1u64)?
+        assert !done_first
+        assert parser.next_index == 1u64
+        let guard: u64 = 0u64
+        while !redspine_android_core.epub.epub_parse_done(parser) && guard < 64u64 {
+            let _ = redspine_android_core.epub.step_epub_parse(mut parser, 1u64)?
+            guard = guard + 1u64
+        }
+        assert redspine_android_core.epub.epub_parse_done(parser)
+        let stepped = redspine_android_core.epub.finish_epub_parse(mut parser)
+        assert stepped.title == one.title
+        assert stepped.opf_path == one.opf_path
+        assert stepped.model.version == one.model.version
+        assert stepped.model.total == one.model.total
+        assert stepped.model.text_model_hash == one.model.text_model_hash
+        assert stepped.manifest.len() == one.manifest.len()
+        assert stepped.spine.len() == one.spine.len()
+        assert stepped.flows.len() == one.flows.len()
+        assert stepped.toc.len() == one.toc.len()
+        assert stepped.resources.len() == one.resources.len()
+        for i in 0..one.spine.len() {
+            assert stepped.spine[i].href == one.spine[i].href
+            assert stepped.spine[i].weight == one.spine[i].weight
+            assert stepped.spine[i].cumulative == one.spine[i].cumulative
+            assert stepped.spine[i].text == one.spine[i].text
+        }
+        for i in 0..one.toc.len() {
+            assert stepped.toc[i].title == one.toc[i].title
+            assert stepped.toc[i].spine_index == one.toc[i].spine_index
+            assert stepped.toc[i].depth == one.toc[i].depth
+        }
+        for i in 0..one.resources.len() {
+            assert stepped.resources[i].path == one.resources[i].path
+            assert stepped.resources[i].media_type == one.resources[i].media_type
+            assert stepped.resources[i].data.len() == one.resources[i].data.len()
+        }
+    }
+}
+

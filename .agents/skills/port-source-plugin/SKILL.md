@@ -52,6 +52,7 @@ Prefer `descriptor_type: "json"` whenever a clean public JSON API exists; fall b
 - `manifest`: `id`, `name`, `version` (bump on selector/host changes so installed clients see `Update vX.Y.Z`), `media_kind` (`"manga" | "webtoon" | "light_novel"`), `language`, `allowed_hosts`, `descriptor_type`.
 - **HTML descriptors:** `html_search`, `html_chapters`, `html_pages` (plus optional `html_popular` and `html_latest` with `{page}`).
 - **JSON descriptors:** `search`, `chapters`, `pages` (plus optional `popular` and `latest`).
+- **Optional filter sheets:** top-level `filters: { genres?: [{label, value?}], statuses?: [{label, value?}], orders?: [{label, value?}] }`; use `{genre}`, `{status}`, `{order}` placeholders in search/popular/latest URLs (values are URL-encoded; omitted selections become empty strings).
 
 ### Common Redspine gotchas
 - `render_url_template` **percent-encodes** `{query}`, `{id}`, and `{chapter_id}` (so `/` in an extracted ID becomes `%2F`). Prefer bare slugs or verify how the target server accepts encoded paths.

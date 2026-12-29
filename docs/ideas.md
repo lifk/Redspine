@@ -1,10 +1,10 @@
 # Ideas parking lot
 
-Long-horizon ideas **parked** until the core book library/reader is properly taken care of. Nothing here is scheduled, committed or part of v1; entries record the idea and constraints so it can be picked up later without redoing the thinking.
+Historical idea parking lot: original notes, constraints and still-unscheduled ideas. **This file is not the TODO list.** [Design 15 — unified roadmap](design/15-unified-roadmap.md) is the single source for current Done/TODO work across all active areas; items promoted into active work (notably manga/light-novel source plugins) are implemented and tracked through [design 14](design/14-manga-and-light-novels.md) and design 15 instead of here.
 
 ## Manga / light-novel source plugins (Mihon / LNReader successor)
 
-**Status updated 2026-12-28:** Active roadmap — see [design 14 — Manga, Webtoons & Light Novels](design/14-manga-and-light-novels.md). Build strictly in order:
+**Status updated 2026-12-29:** This idea was promoted to active work and is largely implemented; see [design 14 — Manga, Webtoons & Light Novels](design/14-manga-and-light-novels.md) for architecture and [design 15 — unified roadmap](design/15-unified-roadmap.md) for the single current Done/TODO list. The original phased framing below is retained as history:
 1. **Phase 1:** Real `media_kind` + **one `Work` with ordered chapters inside** (for **both** Manga/Webtoons **and** Light Novels).
 2. **Phase 2:** Server CBZ ingest (`ComicInfo.xml`, natural page sort, safe zip limits) + **infinite-scrolling** reader (priority) + LN illustration tap-to-zoom lightbox.
 3. **Phase 3:** Redspine-native Source Plugin API below, **declarative-first** using `dallas-ng/bsoup` (pure Blood 0.0.25 CSS selector port); PsychoScript only as a later escape hatch after verifying compatibility with Blood v0.0.25+.
@@ -16,7 +16,7 @@ Long-horizon ideas **parked** until the core book library/reader is properly tak
 
 **Goal:** let Redspine fetch manga/light-novel chapters from user-configured sources like Mihon and LNReader do, without breaking the Blood-native, self-hosted, library-of-record architecture.
 
-### Recommended direction (not decided)
+### Recommended direction (original design notes; largely implemented server-first — see designs 14–15)
 
 - **Redspine-native Source Plugin API, not binary compatibility.** Do not load Mihon Kotlin APK extensions or promise drop-in LNReader JS plugin support. Define a small typed source contract (manifest, search/popular/latest, details, chapter list, page/resource list) returning normalised Redspine DTOs. Port source logic/patterns as needed.
 - **Two-tier sources:** declarative URL/selector/JSON-path descriptors first for simple sites; sandboxed JavaScript via **PsychoScript** as the escape hatch for dynamic logic.
@@ -37,4 +37,4 @@ Long-horizon ideas **parked** until the core book library/reader is properly tak
 - Compatibility/performance of the PsychoScript Blood port on server and Android.
 - Optional browser fallback for bot-protected sites; keeping it isolated and user-configured.
 
-See also: [Blood community ecosystem research](research/08-blood-community-ecosystem.md) and [2026-12-24 update](research/09-blood-ecosystem-2026-12-24.md) (PsychoScript/Blade notes), and [roadmap §10](design/08-roadmap.md#10-post-v1-candidates-not-scheduled).
+See also: [design 15 — unified roadmap](design/15-unified-roadmap.md) (single current TODO source), [design 14 — manga and light novels](design/14-manga-and-light-novels.md), [Blood community ecosystem research](research/08-blood-community-ecosystem.md) and [2026-12-24 update](research/09-blood-ecosystem-2026-12-24.md) (PsychoScript/Blade notes); the older [roadmap §10](design/08-roadmap.md#10-post-v1-candidates-not-scheduled) is historical.

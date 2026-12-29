@@ -1,0 +1,425 @@
+/// Genre-tree and tag admin: list/create/rename/merge/delete plus work associations.
+namespace redspine_server
+
+@derive(std.Json)
+pub struct GenreAdminView {
+    pub id: str,
+    pub name: str,
+    pub slug: str,
+    pub parent_id: Option<str>,
+    pub work_count: u64,
+}
+
+@derive(std.Json)
+pub struct GenreAdminList {
+    pub items: Vec<GenreAdminView>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct GenreCreateRequest {
+    name: str,
+    parent_id: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct GenrePatchRequest {
+    name: Option<str> = Option.None,
+    parent_id: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+pub struct TagAdminView {
+    pub id: str,
+    pub name: str,
+    pub normalized: str,
+    pub work_count: u64,
+}
+
+@derive(std.Json)
+pub struct TagAdminList {
+    pub items: Vec<TagAdminView>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct TagCreateRequest {
+    name: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct TagPatchRequest {
+    name: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct TaxonomyMergeRequest {
+    target_id: str,
+}
+
+@derive(sql.Row)
+struct GenreRow {
+    id: str,
+    name: str,
+    slug: str,
+    parent_id: str,
+}
+
+@derive(sql.Row)
+struct TagRow {
+    id: str,
+    name: str,
+    normalized: str,
+}
+
+fn taxonomy_name_ok(raw: str, max_len: u64) -> bool {
+    let t: str = raw.trim().clone()
+    if t.len() == 0u64 || t.len() > max_len { return false }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+fn taxonomy_slug(raw: str) -> str {
+    let lower: str = std.text.ascii_lower_str(raw.trim().clone())
+    let out: str = ""
+    let pending_dash: bool = false
+    for c in lower.chars() {
+        let cp: u32 = c
+        let keep: bool = (cp >= 97u32 && cp <= 122u32) || (cp >= 48u32 && cp <= 57u32)
+        if keep {
+            if pending_dash && out.len() > 0u64 { std.text.push(mut out, "-") }
+            pending_dash = false
+            out.push_scalar(cp)
+        } else {
+            pending_dash = true
+        }
+        if out.len() >= 80u64 { break }
+    }
+    out
+}
+
+fn taxonomy_tag_norm(raw: str) -> str {
+    let lower: str = std.text.ascii_lower_str(raw.trim().clone())
+    let out: str = ""
+    let pending_space: bool = false
+    for c in lower.chars() {
+        let cp: u32 = c
+        if cp <= 32u32 || cp == 127u32 {
+            pending_space = out.len() > 0u64
+            continue
+        }
+        if pending_space && out.len() > 0u64 { std.text.push(mut out, " ") }
+        pending_space = false
+        out.push_scalar(cp)
+    }
+    out
+}
+
+fn genre_view(id: str) -> Option<GenreAdminView> needs { sql.Db } {
+    let row: Option<GenreRow> = try {
+        sql.query_opt<GenreRow>("SELECT id AS id, name AS name, slug AS slug, COALESCE(parent_id, '') AS parent_id FROM genres WHERE id = ? AND deleted_at IS NULL LIMIT 1", [sql.text(id.clone())])?
+    } catch { _ => Option.None }
+    let r: GenreRow = match row { .Some(v) => v, .None => return Option.None }
+    let count: i64 = try { sql.scalar<i64>("SELECT count(DISTINCT wg.work_id) FROM work_genre wg JOIN works w ON w.id = wg.work_id AND w.deleted_at IS NULL WHERE wg.genre_id = ?", [sql.text(id)])? } catch { _ => 0i64 }
+    Option.Some(GenreAdminView { id: r.id, name: r.name, slug: r.slug, parent_id: if r.parent_id.len() > 0u64 { Option.Some(r.parent_id) } else { Option.None }, work_count: if count > 0i64 { count.to_u64() } else { 0u64 } })
+}
+
+fn tag_view(id: str) -> Option<TagAdminView> needs { sql.Db } {
+    let row: Option<TagRow> = try {
+        sql.query_opt<TagRow>("SELECT id AS id, name AS name, normalized AS normalized FROM tags WHERE id = ? LIMIT 1", [sql.text(id.clone())])?
+    } catch { _ => Option.None }
+    let r: TagRow = match row { .Some(v) => v, .None => return Option.None }
+    let count: i64 = try { sql.scalar<i64>("SELECT count(DISTINCT wt.work_id) FROM work_tag wt JOIN works w ON w.id = wt.work_id AND w.deleted_at IS NULL WHERE wt.tag_id = ?", [sql.text(id)])? } catch { _ => 0i64 }
+    Option.Some(TagAdminView { id: r.id, name: r.name, normalized: r.normalized, work_count: if count > 0i64 { count.to_u64() } else { 0u64 } })
+}
+
+pub fn handle_genres_list(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let rows: Vec<GenreRow> = try {
+        sql.query_as<GenreRow>("SELECT id AS id, name AS name, slug AS slug, COALESCE(parent_id, '') AS parent_id FROM genres WHERE deleted_at IS NULL ORDER BY lower(name) ASC, id ASC", [])?
+    } catch { _ => return error_500() }
+    let items: Vec<GenreAdminView> = Vec.with_capacity<GenreAdminView>(rows.len())
+    for i in 0..rows.len() {
+        if genre_view(rows[i].id.clone()) is .Some(v) { items.push(v) }
+    }
+    http.Response.json(200u16, GenreAdminList { items: items })
+}
+
+pub fn handle_genres_create(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    match require_write_auth(req) {
+        .Allowed(_) => (),
+        .Denied(r) => return r,
+    }
+    let body: str = match read_json_limited(req, 2_048u64) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "invalid JSON"),
+        .TooLarge => return error_413("request body exceeds 2 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: GenreCreateRequest = try { std.json.decode<GenreCreateRequest>(body.clone())? } catch { _ => return error_400("malformed_json", "invalid or unknown genre field") }
+    if !taxonomy_name_ok(input.name.clone(), 80u64) { return error_422("genre name must be 1..80 characters") }
+    let name: str = input.name.trim().clone()
+    let slug: str = taxonomy_slug(name.clone())
+    if slug.len() == 0u64 { return error_422("genre name must contain letters or digits") }
+    let parent_id: str = match input.parent_id { .Some(p) => p.trim().clone(), .None => "".clone() }
+    if parent_id.len() > 0u64 {
+        if genre_view(parent_id.clone()) is .None { return error_422("parent genre not found") }
+    } else {
+        // root has no parent
+    }
+    let exists: i64 = try {
+        if parent_id.len() > 0u64 {
+            sql.scalar<i64>("SELECT count(*) FROM genres WHERE slug = ? AND parent_id = ? AND deleted_at IS NULL", [sql.text(slug.clone()), sql.text(parent_id.clone())])?
+        } else {
+            sql.scalar<i64>("SELECT count(*) FROM genres WHERE slug = ? AND parent_id IS NULL AND deleted_at IS NULL", [sql.text(slug.clone())])?
+        }
+    } catch { _ => return error_500() }
+    if exists > 0i64 { return error_409("genre_exists", "a genre with that name already exists at this level") }
+    let id: str = match new_uuid() { .Some(v) => v, .None => return error_500() }
+    let now: i64 = now_ms()
+    let parent_val: sql.Val = if parent_id.len() > 0u64 { sql.text(parent_id.clone()) } else { sql.null() }
+    let ok: bool = try {
+        let _ = sql.exec("INSERT INTO genres (id, parent_id, name, slug, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, 0, ?, ?)", [sql.text(id.clone()), parent_val, sql.text(name.clone()), sql.text(slug.clone()), sql.int(now), sql.int(now)])?
+        true
+    } catch { _ => false }
+    if !ok { return error_500() }
+    match genre_view(id) {
+        .Some(v) => http.Response.json(201u16, v),
+        .None => error_500(),
+    }
+}
+
+pub fn handle_genre_patch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    match require_write_auth(req) {
+        .Allowed(_) => (),
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("genre not found") }
+    let current: GenreAdminView = match genre_view(id.clone()) { .Some(v) => v, .None => return error_404_detail("genre not found") }
+    let body: str = match read_json_limited(req, 2_048u64) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "invalid JSON"),
+        .TooLarge => return error_413("request body exceeds 2 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: GenrePatchRequest = try { std.json.decode<GenrePatchRequest>(body.clone())? } catch { _ => return error_400("malformed_json", "invalid or unknown genre field") }
+    let name: str = current.name.clone()
+    let slug: str = current.slug.clone()
+    match input.name {
+        .Some(raw) => {
+            if !taxonomy_name_ok(raw.clone(), 80u64) { return error_422("genre name must be 1..80 characters") }
+            name = raw.trim().clone()
+            slug = taxonomy_slug(name.clone())
+            if slug.len() == 0u64 { return error_422("genre name must contain letters or digits") }
+        }
+        .None => ()
+    }
+    let parent_id: str = match input.parent_id {
+        .Some(p) => {
+            let np = p.trim().clone()
+            if np.len() > 0u64 {
+                if np == id { return error_422("genre cannot be its own parent") }
+                if genre_view(np.clone()) is .None { return error_422("parent genre not found") }
+            }
+            np
+        }
+        .None => match current.parent_id.clone() { .Some(p) => p, .None => "".clone() }
+    }
+    let dup: i64 = try {
+        if parent_id.len() > 0u64 {
+            sql.scalar<i64>("SELECT count(*) FROM genres WHERE slug = ? AND parent_id = ? AND deleted_at IS NULL AND id != ?", [sql.text(slug.clone()), sql.text(parent_id.clone()), sql.text(id.clone())])?
+        } else {
+            sql.scalar<i64>("SELECT count(*) FROM genres WHERE slug = ? AND parent_id IS NULL AND deleted_at IS NULL AND id != ?", [sql.text(slug.clone()), sql.text(id.clone())])?
+        }
+    } catch { _ => return error_500() }
+    if dup > 0i64 { return error_409("genre_exists", "a genre with that name already exists at this level") }
+    let now: i64 = now_ms()
+    let parent_val: sql.Val = if parent_id.len() > 0u64 { sql.text(parent_id.clone()) } else { sql.null() }
+    let ok: bool = try {
+        let _ = sql.exec("UPDATE genres SET name = ?, slug = ?, parent_id = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL", [sql.text(name.clone()), sql.text(slug.clone()), parent_val, sql.int(now), sql.text(id.clone())])?
+        true
+    } catch { _ => false }
+    if !ok { return error_500() }
+    match genre_view(id) { .Some(v) => http.Response.json(200u16, v), .None => error_404_detail("genre not found") }
+}
+
+pub fn handle_genre_merge(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    match require_write_auth(req) {
+        .Allowed(_) => (),
+        .Denied(r) => return r,
+    }
+    let source_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("genre not found") }
+    if genre_view(source_id.clone()) is .None { return error_404_detail("genre not found") }
+    let body: str = match read_json_limited(req, 1_024u64) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "invalid JSON"),
+        .TooLarge => return error_413("request body exceeds 1 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: TaxonomyMergeRequest = try { std.json.decode<TaxonomyMergeRequest>(body.clone())? } catch { _ => return error_400("malformed_json", "invalid or unknown merge field") }
+    let target_id: str = input.target_id.trim().clone()
+    if target_id == source_id { return error_422("cannot merge a genre into itself") }
+    if genre_view(target_id.clone()) is .None { return error_404_detail("target genre not found") }
+    let now: i64 = now_ms()
+    let ok: bool = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let _ = tx.exec(spike_store.q("UPDATE OR IGNORE work_genre SET genre_id = ? WHERE genre_id = ?", [sql.text(target_id.clone()), sql.text(source_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM work_genre WHERE genre_id = ?", [sql.text(source_id.clone())]))?
+            let _ = tx.exec(spike_store.q("UPDATE genres SET parent_id = ? WHERE parent_id = ? AND deleted_at IS NULL", [sql.text(target_id.clone()), sql.text(source_id.clone())]))?
+            let _ = tx.exec(spike_store.q("UPDATE genres SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL", [sql.int(now), sql.int(now), sql.text(source_id.clone())]))?
+            true
+        })?
+    } catch { _ => false }
+    if !ok { return error_500() }
+    match genre_view(target_id) { .Some(v) => http.Response.json(200u16, v), .None => error_500() }
+}
+
+pub fn handle_genre_delete(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    match require_write_auth(req) {
+        .Allowed(_) => (),
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("genre not found") }
+    let current: GenreAdminView = match genre_view(id.clone()) { .Some(v) => v, .None => return error_404_detail("genre not found") }
+    if current.work_count > 0u64 { return error_409("genre_in_use", "merge this genre into another before deleting it") }
+    let now: i64 = now_ms()
+    let ok: bool = try {
+        let _ = sql.exec("UPDATE genres SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL", [sql.int(now), sql.int(now), sql.text(id.clone())])?
+        true
+    } catch { _ => false }
+    if !ok { return error_500() }
+    http.Response.no_content()
+}
+
+pub fn handle_tags_list(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let rows: Vec<TagRow> = try {
+        sql.query_as<TagRow>("SELECT id AS id, name AS name, normalized AS normalized FROM tags ORDER BY lower(name) ASC, id ASC", [])?
+    } catch { _ => return error_500() }
+    let items: Vec<TagAdminView> = Vec.with_capacity<TagAdminView>(rows.len())
+    for i in 0..rows.len() {
+        if tag_view(rows[i].id.clone()) is .Some(v) { items.push(v) }
+    }
+    http.Response.json(200u16, TagAdminList { items: items })
+}
+
+pub fn handle_tags_create(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let body: str = match read_json_limited(req, 2_048u64) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "invalid JSON"),
+        .TooLarge => return error_413("request body exceeds 2 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: TagCreateRequest = try { std.json.decode<TagCreateRequest>(body.clone())? } catch { _ => return error_400("malformed_json", "invalid or unknown tag field") }
+    if !taxonomy_name_ok(input.name.clone(), 60u64) { return error_422("tag name must be 1..60 characters") }
+    let name: str = input.name.trim().clone()
+    let normalized: str = taxonomy_tag_norm(name.clone())
+    if normalized.len() == 0u64 { return error_422("tag name is empty") }
+    let exists: i64 = try { sql.scalar<i64>("SELECT count(*) FROM tags WHERE normalized = ?", [sql.text(normalized.clone())])? } catch { _ => return error_500() }
+    if exists > 0i64 { return error_409("tag_exists", "a tag with that name already exists") }
+    let id: str = match new_uuid() { .Some(v) => v, .None => return error_500() }
+    let now: i64 = now_ms()
+    let ok: bool = try {
+        let _ = sql.exec("INSERT INTO tags (id, name, normalized, created_at, created_by) VALUES (?, ?, ?, ?, ?)", [sql.text(id.clone()), sql.text(name.clone()), sql.text(normalized.clone()), sql.int(now), sql.text(user.id.clone())])?
+        true
+    } catch { _ => false }
+    if !ok { return error_500() }
+    match tag_view(id) { .Some(v) => http.Response.json(201u16, v), .None => error_500() }
+}
+
+pub fn handle_tag_patch(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    match require_write_auth(req) {
+        .Allowed(_) => (),
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("tag not found") }
+    if tag_view(id.clone()) is .None { return error_404_detail("tag not found") }
+    let body: str = match read_json_limited(req, 2_048u64) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "invalid JSON"),
+        .TooLarge => return error_413("request body exceeds 2 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: TagPatchRequest = try { std.json.decode<TagPatchRequest>(body.clone())? } catch { _ => return error_400("malformed_json", "invalid or unknown tag field") }
+    if !taxonomy_name_ok(input.name.clone(), 60u64) { return error_422("tag name must be 1..60 characters") }
+    let name: str = input.name.trim().clone()
+    let normalized: str = taxonomy_tag_norm(name.clone())
+    if normalized.len() == 0u64 { return error_422("tag name is empty") }
+    let dup: i64 = try { sql.scalar<i64>("SELECT count(*) FROM tags WHERE normalized = ? AND id != ?", [sql.text(normalized.clone()), sql.text(id.clone())])? } catch { _ => return error_500() }
+    if dup > 0i64 { return error_409("tag_exists", "a tag with that name already exists") }
+    let ok: bool = try {
+        let _ = sql.exec("UPDATE tags SET name = ?, normalized = ? WHERE id = ?", [sql.text(name.clone()), sql.text(normalized.clone()), sql.text(id.clone())])?
+        true
+    } catch { _ => false }
+    if !ok { return error_500() }
+    match tag_view(id) { .Some(v) => http.Response.json(200u16, v), .None => error_404_detail("tag not found") }
+}
+
+pub fn handle_tag_merge(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    match require_write_auth(req) {
+        .Allowed(_) => (),
+        .Denied(r) => return r,
+    }
+    let source_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("tag not found") }
+    if tag_view(source_id.clone()) is .None { return error_404_detail("tag not found") }
+    let body: str = match read_json_limited(req, 1_024u64) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "invalid JSON"),
+        .TooLarge => return error_413("request body exceeds 1 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: TaxonomyMergeRequest = try { std.json.decode<TaxonomyMergeRequest>(body.clone())? } catch { _ => return error_400("malformed_json", "invalid or unknown merge field") }
+    let target_id: str = input.target_id.trim().clone()
+    if target_id == source_id { return error_422("cannot merge a tag into itself") }
+    if tag_view(target_id.clone()) is .None { return error_404_detail("target tag not found") }
+    let ok: bool = try {
+        sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let _ = tx.exec(spike_store.q("UPDATE OR IGNORE work_tag SET tag_id = ? WHERE tag_id = ?", [sql.text(target_id.clone()), sql.text(source_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM work_tag WHERE tag_id = ?", [sql.text(source_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM tags WHERE id = ?", [sql.text(source_id.clone())]))?
+            true
+        })?
+    } catch { _ => false }
+    if !ok { return error_500() }
+    match tag_view(target_id) { .Some(v) => http.Response.json(200u16, v), .None => error_500() }
+}
+
+pub fn handle_tag_delete(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    match require_write_auth(req) {
+        .Allowed(_) => (),
+        .Denied(r) => return r,
+    }
+    let id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("tag not found") }
+    let current: TagAdminView = match tag_view(id.clone()) { .Some(v) => v, .None => return error_404_detail("tag not found") }
+    if current.work_count > 0u64 { return error_409("tag_in_use", "remove this tag from works or merge it before deleting") }
+    let ok: bool = try {
+        let _ = sql.exec("DELETE FROM tags WHERE id = ?", [sql.text(id.clone())])?
+        true
+    } catch { _ => false }
+    if !ok { return error_500() }
+    http.Response.no_content()
+}

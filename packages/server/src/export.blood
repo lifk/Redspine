@@ -1,0 +1,177 @@
+/// Catalog + reading-progress export (GET /api/v1/export?format=json|csv).
+namespace redspine_server
+
+@derive(std.Json)
+struct ExportWork {
+    id: str,
+    title: str,
+    authors: Vec<str>,
+    series_name: str,
+    genres: Vec<str>,
+    formats: Vec<str>,
+    media_kind: str,
+    is_physical: bool,
+    read_status: str,
+    rating: f64,
+    rating_count: u64,
+    unread_chapters: u64,
+    covered_units: u64,
+    coord_total: u64,
+    progression_milli: u64,
+}
+
+@derive(std.Json)
+struct ExportCatalog {
+    exported_at: str,
+    count: u64,
+    works: Vec<ExportWork>,
+}
+
+@derive(sql.Row)
+struct ExportAssetRow {
+    id: str,
+    coord_total: i64,
+}
+
+fn export_join(values: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    for i in 0..values.len() {
+        if i > 0u64 { std.text.push(mut out, sep) }
+        std.text.push(mut out, values[i])
+    }
+    out
+}
+
+fn export_csv_cell(raw: str) -> str {
+    let needs = raw.contains(",") || raw.contains("\"") || raw.contains("\n") || raw.contains("\r")
+    if !needs { return raw.clone() }
+    let escaped: str = std.text.replace(raw, "\"", "\"\"")
+    "\"${escaped}\""
+}
+
+fn export_csv_row(e: ExportWork) -> str {
+    let out: str = ""
+    std.text.push(mut out, export_csv_cell(e.id.clone()))
+    std.text.push(mut out, ",")
+    std.text.push(mut out, export_csv_cell(e.title.clone()))
+    std.text.push(mut out, ",")
+    std.text.push(mut out, export_csv_cell(export_join(e.authors.clone(), "; ")))
+    std.text.push(mut out, ",")
+    std.text.push(mut out, export_csv_cell(e.series_name.clone()))
+    std.text.push(mut out, ",")
+    std.text.push(mut out, export_csv_cell(export_join(e.genres.clone(), "; ")))
+    std.text.push(mut out, ",")
+    std.text.push(mut out, export_csv_cell(export_join(e.formats.clone(), "; ")))
+    std.text.push(mut out, ",")
+    std.text.push(mut out, export_csv_cell(e.media_kind.clone()))
+    std.text.push(mut out, ",")
+    std.text.push(mut out, if e.is_physical { "true".clone() } else { "false".clone() })
+    std.text.push(mut out, ",")
+    std.text.push(mut out, export_csv_cell(e.read_status.clone()))
+    std.text.push(mut out, ",")
+    std.text.push(mut out, "${e.rating}")
+    std.text.push(mut out, ",")
+    std.text.push(mut out, "${e.rating_count}")
+    std.text.push(mut out, ",")
+    std.text.push(mut out, "${e.unread_chapters}")
+    std.text.push(mut out, ",")
+    std.text.push(mut out, "${e.covered_units}")
+    std.text.push(mut out, ",")
+    std.text.push(mut out, "${e.coord_total}")
+    std.text.push(mut out, ",")
+    std.text.push(mut out, "${e.progression_milli}")
+    std.text.push(mut out, "\n")
+    out
+}
+
+pub fn handle_export(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let pairs: Vec<(str, str)> = match sync_query_pairs(req) {
+        .Some(p) => p,
+        .None => return error_400("malformed_request", "malformed query string"),
+    }
+    let format: str = "json".clone()
+    for i in 0..pairs.len() {
+        if pairs[i].0 == "format" {
+            format = std.text.ascii_lower_str(pairs[i].1.trim().clone())
+        }
+    }
+    if format != "json" && format != "csv" {
+        return error_422("format must be json or csv")
+    }
+    let epoch: str = match ensure_log_epoch() { .Some(e) => e, .None => return error_500() }
+    let srv: spike_sync.Server = match load_sync_server(user.id.clone(), epoch) { .Some(s) => s, .None => return error_500() }
+    let fq: WorksQuery = WorksQuery {}
+    fq.limit = 100_000u64
+    let works: Vec<WorkView> = try { query_works(user.id.clone(), fq)? } catch { _ => return error_500() }
+    let progress_by_asset: Map<str, u64> = Map.new<str, u64>()
+    let seq_by_asset: Map<str, u64> = Map.new<str, u64>()
+    for k in srv.state.positions.keys_view() {
+        match srv.state.positions.get_view(k.clone()) {
+            .Some(pv) => {
+                let p = pv.to_owned()
+                let mut_seq: u64 = match seq_by_asset.get_view(p.asset_id.clone()) { .Some(v) => v.to_owned(), .None => 0u64 }
+                if p.seq >= mut_seq {
+                    seq_by_asset.insert(p.asset_id.clone(), p.seq)
+                    progress_by_asset.insert(p.asset_id.clone(), p.locator.progression_milli)
+                }
+            }
+            .None => ()
+        }
+    }
+    let rows: Vec<ExportWork> = Vec.with_capacity<ExportWork>(works.len())
+    for i in 0..works.len() {
+        let w: WorkView = works[i].clone()
+        let asset_opt: Option<ExportAssetRow> = try {
+            sql.query_opt<ExportAssetRow>(
+                "SELECT a.id AS id, COALESCE(a.coord_total, 0) AS coord_total FROM assets a JOIN copies c ON c.id = a.copy_id JOIN editions e ON e.id = c.edition_id WHERE e.work_id = ? AND a.state = 'ready' AND a.deleted_at IS NULL AND c.deleted_at IS NULL AND e.deleted_at IS NULL ORDER BY a.created_at DESC, a.id DESC LIMIT 1",
+                [sql.text(w.id.clone())],
+            )?
+        } catch { _ => Option.None }
+        let asset_id: str = match asset_opt.clone() { .Some(a) => a.id, .None => "".clone() }
+        let coord_total: u64 = match asset_opt { .Some(a) => if a.coord_total > 0i64 { a.coord_total.to_u64() } else { 0u64 }, .None => 0u64 }
+        let covered: u64 = if asset_id.len() > 0u64 {
+            match srv.state.read_states.get_view(asset_id.clone()) {
+                .Some(v) => v.to_owned().covered_units,
+                .None => 0u64
+            }
+        } else { 0u64 }
+        let progression: u64 = if asset_id.len() > 0u64 {
+            match progress_by_asset.get_view(asset_id.clone()) { .Some(v) => v.to_owned(), .None => 0u64 }
+        } else { 0u64 }
+        rows.push(ExportWork {
+            id: w.id.clone(),
+            title: w.title.clone(),
+            authors: w.authors.clone(),
+            series_name: w.series_name.clone(),
+            genres: w.genres.clone(),
+            formats: w.formats.clone(),
+            media_kind: w.media_kind.clone(),
+            is_physical: w.is_physical,
+            read_status: w.read_status.clone(),
+            rating: w.rating,
+            rating_count: w.rating_count,
+            unread_chapters: w.unread_chapters,
+            covered_units: covered,
+            coord_total: coord_total,
+            progression_milli: progression,
+        })
+    }
+    if format == "csv" {
+        let header: str = "id,title,authors,series,genres,formats,media_kind,is_physical,read_status,rating,rating_count,unread_chapters,covered_units,coord_total,progression_milli\n"
+        let body: str = ""
+        std.text.push(mut body, header)
+        for i in 0..rows.len() {
+            std.text.push(mut body, export_csv_row(rows[i].clone()))
+        }
+        let r: http.Response = http.Response.text(200u16, body).with_content_type("text/csv; charset=utf-8")
+        return r.with_header("Content-Disposition", "attachment; filename=\"redspine-catalog.csv\"")
+    }
+    let catalog: ExportCatalog = ExportCatalog { exported_at: rfc3339_from_ms(now_ms()), count: rows.len(), works: rows }
+    let r: http.Response = http.Response.json(200u16, catalog)
+    r.with_header("Content-Disposition", "attachment; filename=\"redspine-catalog.json\"")
+}

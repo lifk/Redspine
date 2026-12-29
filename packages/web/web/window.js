@@ -345,6 +345,16 @@ export async function openWindow(bytes, width, height, reduced) {
         return decoder.decode(new Uint8Array(e.memory.buffer, planes.input.ptr, n))
       })
     },
+    uploadProgress(percent, phaseCode = 1) {
+      if (dead) return false
+      if (typeof e.api_upload_progress !== 'function') return false
+      return guard(() => !!e.api_upload_progress(handle, percent >>> 0, phaseCode >>> 0))
+    },
+    uploadCancelled() {
+      if (dead) return false
+      if (typeof e.api_upload_cancelled !== 'function') return false
+      return guard(() => !!e.api_upload_cancelled(handle))
+    },
     covers() {
       if (dead) return ''
       if (typeof e.api_covers !== 'function') return ''

@@ -289,6 +289,11 @@ pub fn handle_work_delete(req: http.Request) -> http.Response needs { sql.Db, st
     let rev: u64 = work.revision + 1u64
     let ok: bool = try {
         sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let changed: i64 = tx.exec(spike_store.q(
+                "UPDATE works SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ? AND revision = ? AND deleted_at IS NULL",
+                [sql.int(now), sql.int(rev.to_i64()), sql.int(now), sql.text(work_id.clone()), sql.int(work.revision.to_i64())],
+            ))?
+            if changed != 1i64 { return false }
             for i in 0..edition_ids.len() {
                 let _ = tx.exec(spike_store.q("UPDATE editions SET deleted_at = ?, updated_at = ? WHERE id = ?", [sql.int(now), sql.int(now), sql.text(edition_ids[i].id.clone())]))?
             }
@@ -296,14 +301,28 @@ pub fn handle_work_delete(req: http.Request) -> http.Response needs { sql.Db, st
                 let _ = tx.exec(spike_store.q("UPDATE copies SET deleted_at = ?, updated_at = ? WHERE id = ?", [sql.int(now), sql.int(now), sql.text(copy_ids[j].clone())]))?
                 let _ = tx.exec(spike_store.q("UPDATE assets SET deleted_at = ?, updated_at = ? WHERE copy_id = ? AND deleted_at IS NULL", [sql.int(now), sql.int(now), sql.text(copy_ids[j].clone())]))?
             }
-            let _ = tx.exec(spike_store.q("UPDATE works SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ?", [sql.int(now), sql.int(rev.to_i64()), sql.int(now), sql.text(work_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM work_media_kind WHERE work_id = ?", [sql.text(work_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM work_chapter WHERE work_id = ?", [sql.text(work_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM user_chapter_progress WHERE work_id = ?", [sql.text(work_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM work_source_link WHERE work_id = ?", [sql.text(work_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM work_read_status WHERE work_id = ?", [sql.text(work_id.clone())]))?
+            let _ = tx.exec(spike_store.q("DELETE FROM personal_collection_item WHERE work_id = ?", [sql.text(work_id.clone())]))?
             let _ = tx.exec(spike_store.q("INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'delete', ?, ?)", [sql.text(work_id.clone()), sql.int(rev.to_i64()), sql.int(now)]))?
             true
         })?
     } catch {
         _ => false,
     }
-    if !ok { return error_500() }
+    if !ok {
+        let latest: Option<WorkView> = try { get_work(work_id.clone())? } catch { _ => Option.None }
+        match latest {
+            .Some(w) => if w.revision != work.revision {
+                return error_409("revision_conflict", "work was modified by another request; reload and retry")
+            },
+            .None => return error_404_detail("work not found"),
+        }
+        return error_500()
+    }
     http.Response.no_content()
 }
 
@@ -402,10 +421,11 @@ pub fn handle_work_patch(req: http.Request) -> http.Response needs { sql.Db, std
     let desc_val: sql.Val = if new_description.len > 0u64 { sql.text(new_description.clone()) } else { sql.null() }
     let ok: bool = try {
         sql.tx_write(|mut tx: sql.Tx| -> bool {
-            let _ = tx.exec(spike_store.q(
-                "UPDATE works SET title = ?, sort_title = ?, subtitle = ?, description = ?, revision = ?, updated_at = ? WHERE id = ?",
-                [sql.text(new_title.clone()), sql.text(sort_title.clone()), sub_val.clone(), desc_val.clone(), sql.int(rev.to_i64()), sql.int(now), sql.text(work_id.clone())],
+            let changed: i64 = tx.exec(spike_store.q(
+                "UPDATE works SET title = ?, sort_title = ?, subtitle = ?, description = ?, revision = ?, updated_at = ? WHERE id = ? AND revision = ? AND deleted_at IS NULL",
+                [sql.text(new_title.clone()), sql.text(sort_title.clone()), sub_val.clone(), desc_val.clone(), sql.int(rev.to_i64()), sql.int(now), sql.text(work_id.clone()), sql.int(current.revision.to_i64())],
             ))?
+            if changed != 1i64 { return false }
             let _ = tx.exec(spike_store.q(
                 "UPDATE work_search SET title = ?, subtitle = ?, authors = ?, description = ?, updated_at = ? WHERE work_id = ?",
                 [sql.text(new_title.clone()), sql.text(new_subtitle.clone()), sql.text(authors_joined.clone()), sql.text(new_description.clone()), sql.int(now), sql.text(work_id.clone())],
@@ -434,7 +454,16 @@ pub fn handle_work_patch(req: http.Request) -> http.Response needs { sql.Db, std
     } catch {
         _ => false,
     }
-    if !ok { return error_500() }
+    if !ok {
+        let latest: Option<WorkDetail> = try { get_work_detail(work_id.clone())? } catch { _ => Option.None }
+        match latest {
+            .Some(d) => if d.revision != current.revision {
+                return error_409("revision_conflict", "work was modified by another request; reload and retry")
+            },
+            .None => (),
+        }
+        return error_500()
+    }
     match patch_media_kind.clone() {
         .Some(kind) => {
             let stored: bool = set_media_kind(work_id.clone(), kind, if now > 0i64 { now.to_u64() } else { 0u64 })

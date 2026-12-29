@@ -120,6 +120,10 @@ def main():
         st, hd, cover_before, _, _ = req(a.port, "GET", cover_url, headers={"Cookie": cookie})
         check("cover download before backup", st == 200 and len(cover_before) == 886, f"status={st} len={len(cover_before)}")
 
+        st, _, _, _, sync_before = req(a.port, "GET", "/api/v1/sync/status", headers={"Cookie": cookie})
+        epoch_before = (sync_before or {}).get("log_epoch", "")
+        check("sync status before backup exposes log epoch", st == 200 and len(epoch_before) > 10, str(sync_before)[:200])
+
         # Online backup while the server is still running.
         py = sys.executable; script = str(HERE / "backup.py")
         r = subprocess.run([py, script, "backup", "--data-dir", str(data), "--out", str(backup)], capture_output=True, text=True)
@@ -149,6 +153,14 @@ def main():
         r = subprocess.run([py, script, "restore", "--backup", str(backup), "--data-dir", str(data2)], capture_output=True, text=True)
         check("restore refuses non-empty target without force", r.returncode != 0 and "--force" in (r.stdout + r.stderr), r.stdout + r.stderr)
 
+        orphan = data2 / "blobs" / "sha256" / "00" / "00" / ("0" * 64)
+        orphan.parent.mkdir(parents=True, exist_ok=True)
+        orphan.write_bytes(b"orphan-blob")
+        r = subprocess.run([py, script, "gc", "--data-dir", str(data2), "--dry-run"], capture_output=True, text=True)
+        check("blob gc dry-run reports orphan without deleting", r.returncode == 0 and "orphan_blobs=1" in r.stdout and orphan.exists(), r.stdout + r.stderr)
+        r = subprocess.run([py, script, "gc", "--data-dir", str(data2)], capture_output=True, text=True)
+        check("blob gc removes orphan and keeps referenced blobs", r.returncode == 0 and "orphan_blobs=1" in r.stdout and not orphan.exists() and (data2 / "blobs" / manifest["blobs"]["files"][0]["path"]).exists(), r.stdout + r.stderr)
+
         srv, lf = start_server(a.binary, a.port, str(data2 / "redspine.db"), str(data2 / "blobs"), str(tmp / "server2.log"))
         st, hd, _, _, js = req(a.port, "POST", "/api/v1/auth/web-login", {"username": "luis", "password": "redspine-pass-123"})
         check("login on restored server", st == 200 and js.get("csrf_token"), f"status={st}")
@@ -163,6 +175,9 @@ def main():
         check("restored cover bytes match", st == 200 and fresh_cover == cover_before, f"status={st} len={len(fresh_cover)}")
         st, _, _, _, detail = req(a.port, "GET", f"/api/v1/works/{work_id}", headers={"Cookie": cookie2})
         check("restored work detail has edition/copy/asset", st == 200 and detail.get("editions") and detail["editions"][0]["copies"][0]["assets"][0]["id"] == asset_id, str(detail)[:200])
+        st, _, _, _, sync_after = req(a.port, "GET", "/api/v1/sync/status", headers={"Cookie": cookie2})
+        epoch_after = (sync_after or {}).get("log_epoch", "")
+        check("restore rotates sync log epoch", st == 200 and len(epoch_after) > 10 and epoch_after != epoch_before, f"before={epoch_before} after={epoch_after}")
         stop_server(srv, lf); srv = lf = None
         print(f"BACKUP_TEST_OK checks={checks}")
         return 0

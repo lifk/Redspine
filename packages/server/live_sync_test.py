@@ -277,6 +277,15 @@ def main():
         check("snapshot personal positions for both devices", len(positions) >= 2 and {p["device_id"] for p in positions} >= {dev1, dev2}, str(positions)[:300])
         check("snapshot annotations include deleted original + conflict copy", anns.get("ann-1", {}).get("note") == "first note" and anns.get("ann-c", {}).get("deleted") is True and conflict_ann_id in anns and anns[conflict_ann_id].get("conflict_of") == "ann-c" and anns[conflict_ann_id].get("deleted") is False and any(c["annotation_id"] == conflict_ann_id for c in personal.get("annotation_conflicts", [])), str(anns)[:500])
         check("snapshot collections/reading/sessions", any(c["id"] == "col-1" and any(it["work_id"] == work_id for it in c["items"]) for c in colls) and personal.get("reading_states") and personal.get("sessions") and personal.get("daily_stats") is not None, str(colls)[:200])
+        st, _, _, _, rstats = req(port, "GET", "/api/v1/reading/stats", headers=bearer(tok1))
+        check("reading stats derives totals, days and months from synced sessions",
+              st == 200 and rstats.get("total_sessions") == 1 and rstats.get("total_active_ms") == 4000
+              and rstats.get("total_units") == 20 and rstats.get("books_reading") == 1
+              and rstats.get("annotations", 0) >= 1 and len(rstats.get("days", [])) >= 1
+              and len(rstats.get("months", [])) >= 1 and "current_streak_days" in rstats,
+              f"status={st} stats={str(rstats)[:260]}")
+        st_unauth, _, _, _, _ = req(port, "GET", "/api/v1/reading/stats")
+        check("reading stats requires auth", st_unauth == 401, f"status={st_unauth}")
         st, hdrs, raw, _, _ = req(port, "GET", "/api/v1/sync/snapshot", headers={"Authorization": f"Bearer {tok1}", "If-None-Match": etag or ""})
         check("snapshot If-None-Match -> 304 empty", st == 304 and raw == b"", f"status={st} len={len(raw)}")
 

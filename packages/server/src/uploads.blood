@@ -946,16 +946,18 @@ pub fn handle_upload_chunk(req: http.Request) -> http.Response needs { sql.Db, s
     if !write_ok || !close_ok { return error_500() }
     let new_received: u64 = up.received_bytes.to_u64() + want_len
     let new_next: u64 = end + 1u64
-    let updated = try {
+    let updated: i64 = try {
         sql.exec(
-            "UPDATE upload_session SET received_bytes = ?, next_offset = ?, byte_size = ? WHERE id = ? AND next_offset = ?",
+            "UPDATE upload_session SET received_bytes = ?, next_offset = ?, byte_size = ? WHERE id = ? AND next_offset = ? AND completed_at IS NULL AND canceled_at IS NULL",
             [sql.int(new_received.to_i64()), sql.int(new_next.to_i64()), sql.int(total.to_i64()), sql.text(upload_id), sql.int(up.next_offset)],
         )?
-        true
     } catch {
-        _ => false,
+        _ => -1i64,
     }
-    if !updated { return error_500() }
+    if updated < 0i64 { return error_500() }
+    if updated != 1i64 {
+        return problem_response(409u16, "Conflict", "upload_offset_conflict", "upload offset changed; reload the upload status and retry")
+    }
     let out: UploadChunkResponse = UploadChunkResponse { received_bytes: new_received, next_offset: new_next }
     http.Response.json(200u16, out)
 }
@@ -1487,6 +1489,11 @@ pub fn handle_import_approve(req: http.Request) -> http.Response needs { sql.Db,
     let new_revision: u64 = if mode == "existing" { existing_revision + 1u64 } else { 1u64 }
     let tx_ok: bool = try {
         sql.tx_write(|mut tx: sql.Tx| -> bool {
+            let claimed: i64 = tx.exec(spike_store.q(
+                "UPDATE ingest_stage SET state = 'approved', work_id = ?, edition_id = ?, copy_id = ?, asset_id = ?, updated_at = ? WHERE id = ? AND user_id = ? AND state = 'needs_review'",
+                [sql.text(work_id.clone()), sql.text(edition_id.clone()), sql.text(copy_id.clone()), sql.text(asset_id.clone()), sql.int(now), sql.text(id.clone()), sql.text(user.id.clone())],
+            ))?
+            if claimed != 1i64 { return false }
             if mode == "new" {
                 let _ = tx.exec(spike_store.q(
                     "INSERT INTO works (id, title, sort_title, subtitle, description, extra, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '{}', 1, ?, ?)",
@@ -1531,16 +1538,20 @@ pub fn handle_import_approve(req: http.Request) -> http.Response needs { sql.Db,
                     sql.text(p.coord_space.clone()), sql.int(p.coord_total.to_i64()), sql.text(p.coord_version.clone()), sql.int(now), sql.int(now),
                 ],
             ))?
-            let _ = tx.exec(spike_store.q(
-                "UPDATE ingest_stage SET state = 'approved', work_id = ?, edition_id = ?, copy_id = ?, asset_id = ?, updated_at = ? WHERE id = ? AND user_id = ? AND state = 'needs_review'",
-                [sql.text(work_id.clone()), sql.text(edition_id.clone()), sql.text(copy_id.clone()), sql.text(asset_id.clone()), sql.int(now), sql.text(id.clone()), sql.text(user.id.clone())],
-            ))?
             true
         })?
     } catch {
         _ => false,
     }
-    if !tx_ok { return error_500() }
+    if !tx_ok {
+        match load_staged(id.clone(), user.id.clone()) {
+            .Some(latest) => if latest.state == "approved" {
+                return problem_response(409u16, "Conflict", "import_already_approved", "staged import was already approved")
+            },
+            .None => (),
+        }
+        return error_500()
+    }
     if mode == "new" {
         metadata_record_initial_claims(work_id.clone(), new_title.clone(), Option.None, Option.None, new_authors.clone(), "import".clone(), now)
     }
@@ -1575,12 +1586,8 @@ pub fn handle_import_reject(req: http.Request) -> http.Response needs { sql.Db, 
             _ => false,
         }
         if !ok { return error_500() }
-        let refs: i64 = try {
-            sql.scalar<i64>("SELECT count(*) FROM assets WHERE sha256 = ? AND deleted_at IS NULL", [sql.text(row.blob_sha256.clone())])?
-        } catch {
-            _ => 0i64,
-        }
-        if refs == 0i64 { remove_file_quiet(blob_path(row.blob_sha256.clone())) }
+        // Blob deletion is deferred to the offline blob-gc tool so the content-addressed
+        // store stays append-only while the server is running (consistent online backups).
     }
     http.Response.no_content()
 }
@@ -1617,6 +1624,67 @@ fn asset_headers(move resp: http.Response, etag: str, safe_display: str) -> http
         .with_header("Cache-Control", "private, no-cache")
 }
 
+/// Streaming plan for a full GET /api/v1/assets/{id}/file response: validated head plus blob
+/// path/length so the exchange can deliver chunks with bounded memory via Outcome.Pull.
+pub struct AssetStreamPlan {
+    pub head: http.ResponseHead
+    pub path: str
+    pub total: u64
+}
+
+fn asset_head_add(move h: http.ResponseHead, name: str, value: str) -> http.ResponseHead {
+    match (try h.with_header(name, value)) {
+        .Ok(v) => v
+        .Err(_) => http.ResponseHead.new(500u16),
+    }
+}
+
+/// Validates auth, asset row, blob stat, conditional GET and builds streaming response headers.
+/// On any non-streaming condition returns the complete Response to send instead.
+pub fn asset_file_stream_plan(req: http.Request) -> Result<AssetStreamPlan, http.Response> needs { sql.Db, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return Result.Err(error_401()),
+    }
+    let asset_id: str = match req.param(0) { .Some(v) => v, .None => return Result.Err(error_404_detail("asset not found")) }
+    let row: Option<AssetFileRow> = try {
+        sql.query_opt<AssetFileRow>(
+            "SELECT id AS id, sha256 AS sha256, byte_size AS byte_size, media_type AS media_type, original_filename AS original_filename, state AS state FROM assets WHERE id = ? AND state = 'ready' AND deleted_at IS NULL LIMIT 1",
+            [sql.text(asset_id)],
+        )?
+    } catch {
+        _ => return Result.Err(error_500()),
+    }
+    let asset: AssetFileRow = match row { .Some(r) => r, .None => return Result.Err(error_404_detail("asset not found")) }
+    let path = blob_path(asset.sha256.clone())
+    let path_stat: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(path.clone())?) } catch { _ => Option.None }
+    let total: u64 = match path_stat {
+        .Some(st) => st.len,
+        .None => return Result.Err(error_500()),
+    }
+    let etag: str = "\"${asset.sha256}\""
+    let display: str = sanitize_upload_filename(asset.original_filename.clone()) ?? { "book.bin".clone() }
+    let safe_display: str = std.text.replace(std.text.replace(display, "\"", "_"), ";", "_")
+    match req.header("If-None-Match") {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t == etag || t == "*" {
+                let r: http.Response = http.Response.empty(304u16)
+                return Result.Err(asset_headers(r, etag.clone(), safe_display.clone()))
+            }
+        },
+        .None => (),
+    }
+    let mut_head: http.ResponseHead = http.ResponseHead.new(200u16)
+    mut_head = asset_head_add(move mut_head, "Content-Type", asset.media_type.clone())
+    mut_head = asset_head_add(move mut_head, "ETag", etag.clone())
+    mut_head = asset_head_add(move mut_head, "Content-Disposition", "inline; filename=\"${safe_display}\"")
+    mut_head = asset_head_add(move mut_head, "Accept-Ranges", "bytes")
+    mut_head = asset_head_add(move mut_head, "Cache-Control", "private, no-cache")
+    Result.Ok(AssetStreamPlan { head: mut_head, path: path, total: total })
+}
+
 /// GET/HEAD /api/v1/assets/{id}/file — original bytes with Range, ETag/304 and Accept-Ranges.
 pub fn handle_asset_file(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, ServerEnv } {
     match authenticate_any(req) {
@@ -1634,8 +1702,12 @@ pub fn handle_asset_file(req: http.Request) -> http.Response needs { sql.Db, std
         _ => return error_500(),
     }
     let asset: AssetFileRow = match row { .Some(r) => r, .None => return error_404_detail("asset not found") }
-    let data: Vec<u8> = try { std.sys.Fs.read(blob_path(asset.sha256.clone()))? } catch { _ => return error_500() }
-    let total: u64 = data.len()
+    let path = blob_path(asset.sha256.clone())
+    let path_stat: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(path.clone())?) } catch { _ => Option.None }
+    let total: u64 = match path_stat {
+        .Some(st) => st.len,
+        .None => return error_500(),
+    }
     let etag: str = "\"${asset.sha256}\""
     let display: str = sanitize_upload_filename(asset.original_filename.clone()) ?? { "book.bin".clone() }
     let safe_display: str = std.text.replace(std.text.replace(display, "\"", "_"), ";", "_")
@@ -1676,8 +1748,12 @@ pub fn handle_asset_file(req: http.Request) -> http.Response needs { sql.Db, std
                     }
                     let end: u64 = if is_suffix { total - 1u64 } else if b == 0u64 || b >= total { total - 1u64 } else { b }
                     let len: u64 = end - start + 1u64
-                    let part: Vec<u8> = Vec.with_capacity_u8(len)
-                    part.push_bytes(data.view_of()[start..end + 1u64])
+                    let fd = try { std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)? } catch { _ => return error_500() }
+                    let part: Vec<u8> = try { std.sys.Fs.read_exact_at(fd, start, len)? } catch { _ => {
+                        std.sys.Fs.close_quiet(move fd)
+                        return error_500()
+                    } }
+                    std.sys.Fs.close_quiet(move fd)
                     let r: http.Response = http.Response.bytes(206u16, part).with_content_type(asset.media_type.clone())
                     let r2: http.Response = asset_headers(r, etag, safe_display)
                     r2.with_header("Content-Range", "bytes ${start}-${end}/${total}")
@@ -1685,6 +1761,16 @@ pub fn handle_asset_file(req: http.Request) -> http.Response needs { sql.Db, std
             }
         },
         .None => {
+            if req.method() is http.Method.Head {
+                let r: http.Response = http.Response {
+                    status: 200u16,
+                    content_type: asset.media_type.clone(),
+                    headers: "",
+                    body: http.Body.SizedEmpty(total),
+                }
+                return asset_headers(r, etag, safe_display)
+            }
+            let data: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { _ => return error_500() }
             let r: http.Response = http.Response.bytes(200u16, data).with_content_type(asset.media_type.clone())
             asset_headers(r, etag, safe_display)
         },

@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define RP_LOG_TAG "RedspinePlatform"
 #define RP_HTTP_MAX_BODY (256u * 1024u * 1024u)
@@ -37,6 +38,14 @@ static pthread_mutex_t g_vm_mu = PTHREAD_MUTEX_INITIALIZER;
 static JavaVM *g_vm = NULL;
 static pthread_mutex_t g_activity_mu = PTHREAD_MUTEX_INITIALIZER;
 static jobject g_activity = NULL;
+
+void redspine_android_platform_clear_activity(JNIEnv *env) {
+    pthread_mutex_lock(&g_activity_mu);
+    jobject old = g_activity;
+    g_activity = NULL;
+    pthread_mutex_unlock(&g_activity_mu);
+    if (old != NULL && env != NULL) (*env)->DeleteGlobalRef(env, old);
+}
 
 void redspine_android_platform_set_activity(JNIEnv *env, jobject activity) {
     if (env == NULL || activity == NULL) return;
@@ -384,6 +393,18 @@ static bool rp_set_extra_headers(JNIEnv *env, jobject conn, jmethodID set_prop,
     return true;
 }
 
+static int64_t rp_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+static bool rp_http_should_abort(volatile int *cancel_flag, int64_t started_ms, uint32_t timeout_ms) {
+    if (cancel_flag != NULL && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0) return true;
+    if (timeout_ms > 0u && rp_mono_ms() - started_ms >= (int64_t)timeout_ms) return true;
+    return false;
+}
+
 static void *rp_https_request_do(
     const uint8_t *method_ptr, size_t method_len,
     const uint8_t *url_ptr, size_t url_len,
@@ -392,7 +413,9 @@ static void *rp_https_request_do(
     uint32_t timeout_ms,
     const uint8_t *ca_file_ptr, size_t ca_file_len,
     const uint8_t *content_type_ptr, size_t content_type_len,
-    const uint8_t *extra_headers_ptr, size_t extra_headers_len) {
+    const uint8_t *extra_headers_ptr, size_t extra_headers_len,
+    volatile int *cancel_flag) {
+    int64_t started_ms = rp_mono_ms();
     RpHttpResult *res = calloc(1u, sizeof(*res));
     if (res == NULL) return NULL;
     res->status = -1;
@@ -605,6 +628,11 @@ static void *rp_https_request_do(
             goto done;
         }
         for (;;) {
+            if (rp_http_should_abort(cancel_flag, started_ms, timeout_ms)) {
+                bool was_cancelled = cancel_flag != NULL && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0;
+                rp_http_set_err(res, was_cancelled ? "request cancelled" : "request timed out");
+                goto done;
+            }
             jint n = (*env)->CallIntMethod(env, in_stream, is_read, chunk);
             if (rp_exc_text(env, errbuf, sizeof(errbuf), "HTTPS read failed")) {
                 snprintf(res->error, sizeof(res->error), "%s", errbuf);
@@ -658,29 +686,6 @@ done:
     return res;
 }
 
-typedef struct RpHttpsJob {
-    const uint8_t *method_ptr; size_t method_len;
-    const uint8_t *url_ptr; size_t url_len;
-    const uint8_t *bearer_ptr; size_t bearer_len;
-    const uint8_t *body_ptr; size_t body_len;
-    uint32_t timeout_ms;
-    const uint8_t *ca_file_ptr; size_t ca_file_len;
-    const uint8_t *content_type_ptr; size_t content_type_len;
-    const uint8_t *extra_headers_ptr; size_t extra_headers_len;
-    void *res;
-} RpHttpsJob;
-
-static void *rp_https_job_main(void *arg) {
-    RpHttpsJob *j = (RpHttpsJob *)arg;
-    j->res = rp_https_request_do(
-        j->method_ptr, j->method_len, j->url_ptr, j->url_len,
-        j->bearer_ptr, j->bearer_len, j->body_ptr, j->body_len,
-        j->timeout_ms, j->ca_file_ptr, j->ca_file_len,
-        j->content_type_ptr, j->content_type_len,
-        j->extra_headers_ptr, j->extra_headers_len);
-    return NULL;
-}
-
 void *redspine_android_https_request(
     const uint8_t *method_ptr, size_t method_len,
     const uint8_t *url_ptr, size_t url_len,
@@ -690,27 +695,145 @@ void *redspine_android_https_request(
     const uint8_t *ca_file_ptr, size_t ca_file_len,
     const uint8_t *content_type_ptr, size_t content_type_len,
     const uint8_t *extra_headers_ptr, size_t extra_headers_len) {
-    RpHttpsJob job = {
-        .method_ptr = method_ptr, .method_len = method_len,
-        .url_ptr = url_ptr, .url_len = url_len,
-        .bearer_ptr = bearer_ptr, .bearer_len = bearer_len,
-        .body_ptr = body_ptr, .body_len = body_len,
-        .timeout_ms = timeout_ms,
-        .ca_file_ptr = ca_file_ptr, .ca_file_len = ca_file_len,
-        .content_type_ptr = content_type_ptr, .content_type_len = content_type_len,
-        .extra_headers_ptr = extra_headers_ptr, .extra_headers_len = extra_headers_len,
-        .res = NULL,
-    };
-    pthread_t th;
-    if (pthread_create(&th, NULL, rp_https_job_main, &job) != 0) {
-        RpHttpResult *res = calloc(1u, sizeof(*res));
-        if (res == NULL) return NULL;
-        res->status = -1;
-        snprintf(res->error, sizeof(res->error), "Could not start HTTPS worker thread");
-        return res;
+    RpHttpResult *res = rp_https_request_do(
+        method_ptr, method_len, url_ptr, url_len,
+        bearer_ptr, bearer_len, body_ptr, body_len,
+        timeout_ms, ca_file_ptr, ca_file_len,
+        content_type_ptr, content_type_len,
+        extra_headers_ptr, extra_headers_len, NULL);
+    return res;
+}
+
+/* Asynchronous HTTPS queue: submit from the UI thread, poll on app ticks, cancel by id. */
+#define RP_HTTPS_SLOTS 16u
+typedef struct RpHttpsSlot {
+    int used;
+    uint64_t id;
+    volatile int cancel;
+    int done;
+    RpHttpResult *result;
+    uint8_t *method; size_t method_len;
+    uint8_t *url; size_t url_len;
+    uint8_t *bearer; size_t bearer_len;
+    uint8_t *body; size_t body_len;
+    uint8_t *ca_file; size_t ca_file_len;
+    uint8_t *content_type; size_t content_type_len;
+    uint8_t *extra_headers; size_t extra_headers_len;
+    uint32_t timeout_ms;
+} RpHttpsSlot;
+
+static pthread_mutex_t g_https_slots_mu = PTHREAD_MUTEX_INITIALIZER;
+static RpHttpsSlot g_https_slots[RP_HTTPS_SLOTS];
+static uint64_t g_https_next_id = 1u;
+
+static uint8_t *rp_copy_bytes(const uint8_t *src, size_t len) {
+    if (len == 0u || src == NULL) return NULL;
+    uint8_t *out = malloc(len);
+    if (out != NULL) memcpy(out, src, len);
+    return out;
+}
+
+static void rp_https_slot_free_inputs(RpHttpsSlot *s) {
+    free(s->method); s->method = NULL;
+    free(s->url); s->url = NULL;
+    free(s->bearer); s->bearer = NULL;
+    free(s->body); s->body = NULL;
+    free(s->ca_file); s->ca_file = NULL;
+    free(s->content_type); s->content_type = NULL;
+    free(s->extra_headers); s->extra_headers = NULL;
+}
+
+static void *rp_https_slot_worker(void *arg) {
+    RpHttpsSlot *s = (RpHttpsSlot *)arg;
+    RpHttpResult *res = rp_https_request_do(
+        s->method, s->method_len, s->url, s->url_len,
+        s->bearer, s->bearer_len, s->body, s->body_len,
+        s->timeout_ms, s->ca_file, s->ca_file_len,
+        s->content_type, s->content_type_len,
+        s->extra_headers, s->extra_headers_len, &s->cancel);
+    pthread_mutex_lock(&g_https_slots_mu);
+    rp_https_slot_free_inputs(s);
+    s->result = res;
+    s->done = 1;
+    pthread_mutex_unlock(&g_https_slots_mu);
+    return NULL;
+}
+
+uint64_t redspine_android_https_start(
+    const uint8_t *method_ptr, size_t method_len,
+    const uint8_t *url_ptr, size_t url_len,
+    const uint8_t *bearer_ptr, size_t bearer_len,
+    const uint8_t *body_ptr, size_t body_len,
+    uint32_t timeout_ms,
+    const uint8_t *ca_file_ptr, size_t ca_file_len,
+    const uint8_t *content_type_ptr, size_t content_type_len,
+    const uint8_t *extra_headers_ptr, size_t extra_headers_len) {
+    RpHttpsSlot *slot = NULL;
+    pthread_mutex_lock(&g_https_slots_mu);
+    for (size_t i = 0u; i < RP_HTTPS_SLOTS; i++) {
+        if (!g_https_slots[i].used) { slot = &g_https_slots[i]; break; }
     }
-    (void)pthread_join(th, NULL);
-    return job.res;
+    if (slot == NULL) { pthread_mutex_unlock(&g_https_slots_mu); return 0u; }
+    memset(slot, 0, sizeof(*slot));
+    slot->used = 1;
+    slot->id = g_https_next_id++;
+    if (g_https_next_id == 0u) g_https_next_id = 1u;
+    slot->timeout_ms = timeout_ms == 0u ? 15000u : timeout_ms;
+    slot->method = rp_copy_bytes(method_ptr, method_len); slot->method_len = method_len;
+    slot->url = rp_copy_bytes(url_ptr, url_len); slot->url_len = url_len;
+    slot->bearer = rp_copy_bytes(bearer_ptr, bearer_len); slot->bearer_len = bearer_len;
+    slot->body = rp_copy_bytes(body_ptr, body_len); slot->body_len = body_len;
+    slot->ca_file = rp_copy_bytes(ca_file_ptr, ca_file_len); slot->ca_file_len = ca_file_len;
+    slot->content_type = rp_copy_bytes(content_type_ptr, content_type_len); slot->content_type_len = content_type_len;
+    slot->extra_headers = rp_copy_bytes(extra_headers_ptr, extra_headers_len); slot->extra_headers_len = extra_headers_len;
+    bool bad_args = (method_len > 0u && slot->method == NULL) || (url_len > 0u && slot->url == NULL) ||
+        (bearer_len > 0u && slot->bearer == NULL) || (body_len > 0u && slot->body == NULL) ||
+        (ca_file_len > 0u && slot->ca_file == NULL) || (content_type_len > 0u && slot->content_type == NULL) ||
+        (extra_headers_len > 0u && slot->extra_headers == NULL);
+    if (bad_args) {
+        rp_https_slot_free_inputs(slot);
+        memset(slot, 0, sizeof(*slot));
+        pthread_mutex_unlock(&g_https_slots_mu);
+        return 0u;
+    }
+    uint64_t id = slot->id;
+    pthread_t th;
+    if (pthread_create(&th, NULL, rp_https_slot_worker, slot) != 0) {
+        rp_https_slot_free_inputs(slot);
+        memset(slot, 0, sizeof(*slot));
+        pthread_mutex_unlock(&g_https_slots_mu);
+        return 0u;
+    }
+    pthread_detach(th);
+    pthread_mutex_unlock(&g_https_slots_mu);
+    return id;
+}
+
+void *redspine_android_https_poll(uint64_t id) {
+    RpHttpResult *res = NULL;
+    pthread_mutex_lock(&g_https_slots_mu);
+    for (size_t i = 0u; i < RP_HTTPS_SLOTS; i++) {
+        RpHttpsSlot *s = &g_https_slots[i];
+        if (s->used && s->id == id && s->done) {
+            res = s->result;
+            memset(s, 0, sizeof(*s));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_https_slots_mu);
+    return res;
+}
+
+void redspine_android_https_cancel(uint64_t id) {
+    pthread_mutex_lock(&g_https_slots_mu);
+    for (size_t i = 0u; i < RP_HTTPS_SLOTS; i++) {
+        RpHttpsSlot *s = &g_https_slots[i];
+        if (s->used && s->id == id && !s->done) {
+            __atomic_store_n(&s->cancel, 1, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_https_slots_mu);
 }
 
 int64_t redspine_android_https_status(void *handle) {
@@ -1431,6 +1554,41 @@ uint64_t redspine_android_platform_version_name(uint8_t *out, size_t out_cap) {
     return need;
 }
 
+
+uint64_t redspine_android_platform_files_dir(uint8_t *out, size_t out_cap) {
+    uint64_t need = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 64) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    jclass context_cls = rp_class(env, "android/content/Context");
+    jmethodID get_files = rp_mid(env, context_cls, "getFilesDir", "()Ljava/io/File;");
+    jclass file_cls = rp_class(env, "java/io/File");
+    jmethodID get_abs = rp_mid(env, file_cls, "getAbsolutePath", "()Ljava/lang/String;");
+    if (activity != NULL && get_files != NULL && get_abs != NULL) {
+        jobject dir = (*env)->CallObjectMethod(env, activity, get_files);
+        if (!rp_exc_text(env, NULL, 0u, NULL) && dir != NULL) {
+            jstring path = (jstring)(*env)->CallObjectMethod(env, dir, get_abs);
+            if (!rp_exc_text(env, NULL, 0u, NULL) && path != NULL) {
+                const char *utf = (*env)->GetStringUTFChars(env, path, NULL);
+                if (utf != NULL) {
+                    size_t n = strlen(utf);
+                    need = (uint64_t)n;
+                    if (out != NULL && out_cap > 0u) {
+                        size_t copy = n < out_cap ? n : out_cap;
+                        memcpy(out, utf, copy);
+                    }
+                    (*env)->ReleaseStringUTFChars(env, path, utf);
+                }
+            }
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return need;
+}
+
 uint64_t redspine_android_platform_open_url(const uint8_t *url_ptr, size_t url_len) {
     if (url_ptr == NULL || url_len == 0u) return 0u;
     uint64_t ok = 0u;
@@ -1828,6 +1986,19 @@ uint64_t redspine_android_platform_poll_reader_pan_x(void) {
     return pan;
 }
 
+extern void blood_android_reader_gesture_reset(void);
+
+uint64_t redspine_android_platform_reset_reader_gesture(void) {
+    pthread_mutex_lock(&g_reader_gesture_mu);
+    g_reader_zoom_pct = 100;
+    g_reader_zoom_dirty = 0;
+    g_reader_pan_x_dp = 0;
+    g_reader_pan_dirty = 0;
+    pthread_mutex_unlock(&g_reader_gesture_mu);
+    blood_android_reader_gesture_reset();
+    return 1u;
+}
+
 uint64_t redspine_android_platform_cutout_top(void) {
     uint64_t quarter_dp = 0u;
     bool attached = false;
@@ -2034,7 +2205,7 @@ static void *rp_imgq_worker_main(void *arg) {
                     NULL, 0u,
                     20000u,
                     (const uint8_t *)(job.ca_file != NULL ? job.ca_file : ""), ca_len,
-                    NULL, 0u, NULL, 0u);
+                    NULL, 0u, NULL, 0u, NULL);
                 if (http_res != NULL && http_res->status == 200 && http_res->body != NULL && http_res->body_len > 0u) {
                     if (job.crop_h > 0u) {
                         uint8_t *owned = http_res->body;

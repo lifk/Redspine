@@ -1,0 +1,134 @@
+/// Watched inbox folder: drops EPUB/PDF/CBZ files into REDSPINE_INBOX_DIR for automatic
+/// staged-import + ingest.analyze processing (disabled when the env var is unset).
+namespace redspine_server
+
+fn inbox_dir_opt() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("REDSPINE_INBOX_DIR") {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() > 0u64 { Option.Some(t) } else { Option.None }
+        }
+        .None => Option.None,
+    }
+}
+
+fn inbox_settle_ms() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("REDSPINE_INBOX_SETTLE_MS") {
+        .Some(v) => {
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(v.trim().clone())?) } catch { _ => Option.None }
+            match parsed {
+                .Some(ms) => if ms > 60_000u64 { 60_000u64 } else { ms },
+                .None => 1_000u64,
+            }
+        }
+        .None => 1_000u64,
+    }
+}
+
+@derive(sql.Row)
+struct InboxOwnerRow {
+    id: str,
+}
+
+fn inbox_owner_id() -> Option<str> needs { sql.Db } {
+    let row: Option<InboxOwnerRow> = try {
+        sql.query_opt<InboxOwnerRow>("SELECT id AS id FROM users WHERE deleted_at IS NULL ORDER BY created_at ASC LIMIT 1", [])?
+    } catch { _ => Option.None }
+    match row {
+        .Some(r) => Option.Some(r.id.clone())
+        .None => Option.None
+    }
+}
+
+fn inbox_move(inbox: str, src: str, sub: str, dest_name: str) -> bool needs { std.sys.Fs } {
+    let dir = "${inbox}/${sub}"
+    let _: bool = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+    let dest = "${dir}/${dest_name}"
+    let ok: bool = try { std.sys.Fs.rename(src.clone(), dest)?; true } catch { _ => false }
+    if !ok {
+        remove_file_quiet(src)
+    }
+    ok
+}
+
+fn inbox_reject(inbox: str, path: str, name: str, now_ms: i64) needs { std.sys.Fs } {
+    let safe: str = sanitize_upload_filename(name.clone()) ?? { "rejected.bin".clone() }
+    let _ = inbox_move(inbox, path, ".rejected", "${now_ms}-${safe}")
+}
+
+/// Scans the configured inbox once, staging complete regular files and moving handled files to
+/// `.processed/` or `.rejected/` (hidden folders are skipped on later scans).
+pub fn inbox_scan_once(now_ms: i64) -> u64 needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs, ServerEnv } {
+    let inbox: str = match inbox_dir_opt() { .Some(v) => v, .None => return 0u64 }
+    let _: bool = try { std.sys.Fs.make_dir_all(inbox.clone())?; true } catch { _ => false }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(inbox.clone())? } catch { _ => return 0u64 }
+    let owner: str = match inbox_owner_id() { .Some(v) => v, .None => return 0u64 }
+    let settle_ms = inbox_settle_ms()
+    let processed: u64 = 0u64
+    for i in 0..entries.len() {
+        let name: str = entries[i].name.clone()
+        if name.len() == 0u64 || name.starts_with(".") { continue }
+        let path = "${inbox}/${name}"
+        let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(path.clone())?) } catch { _ => Option.None }
+        let st: std.sys.Stat = match st_opt { .Some(s) => s, .None => continue }
+        if !(st.kind is std.sys.FileKind.File) { continue }
+        if settle_ms > 0u64 {
+            let quiet_ns: i64 = now_ms * 1_000_000i64 - st.modified.ns
+            if quiet_ns < (settle_ms * 1_000_000u64).to_i64() { continue }
+        }
+        let filename: str = match sanitize_upload_filename(name.clone()) {
+            .Some(f) => f,
+            .None => {
+                inbox_reject(inbox.clone(), path.clone(), name.clone(), now_ms)
+                processed = processed + 1u64
+                continue
+            }
+        }
+        let ext: str = file_extension(filename.clone())
+        if ext != "epub" && ext != "pdf" && ext != "cbz" {
+            inbox_reject(inbox.clone(), path.clone(), filename.clone(), now_ms)
+            processed = processed + 1u64
+            continue
+        }
+        let data: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { _ => continue }
+        if data.len() == 0u64 || data.len() > MAX_UPLOAD_BYTES {
+            inbox_reject(inbox.clone(), path.clone(), filename.clone(), now_ms)
+            processed = processed + 1u64
+            continue
+        }
+        let sha: str = sha256_hex_bytes(data.view_of())
+        let duplicate: Option<AssetRefView> = find_asset_by_sha(sha.clone())
+        let staged_id: str = match new_uuid() { .Some(v) => v, .None => continue }
+        if duplicate is .Some(_) {
+            let dup_val: sql.Val = match duplicate.clone() { .Some(a) => sql.text(a.id), .None => sql.null() }
+            let inserted: bool = try {
+                let _ = sql.exec(
+                    "INSERT INTO ingest_stage (id, user_id, upload_id, blob_sha256, byte_size, filename, media_type, sniffed_format, state, error_code, title, authors_json, proposed_json, analysis_json, duplicate_asset_id, auto_approve, created_at, updated_at) VALUES (?, ?, NULL, ?, ?, ?, ?, '', 'duplicate', NULL, '', '[]', '{}', '{}', ?, 0, ?, ?)",
+                    [sql.text(staged_id.clone()), sql.text(owner.clone()), sql.text(sha.clone()), sql.int(data.len().to_i64()), sql.text(filename.clone()), sql.text("application/octet-stream".clone()), dup_val, sql.int(now_ms), sql.int(now_ms)],
+                )?
+                true
+            } catch { _ => false }
+            if inserted {
+                let _ = inbox_move(inbox.clone(), path.clone(), ".processed", "${now_ms}-${staged_id}-${filename}");
+                processed = processed + 1u64
+            }
+            continue
+        }
+        if !write_blob(sha.clone(), data.view_of()) { continue }
+        let auto_val: i64 = if ingest_auto_approve_default() { 1i64 } else { 0i64 }
+        let inserted: bool = try {
+            let _ = sql.exec(
+                "INSERT INTO ingest_stage (id, user_id, upload_id, blob_sha256, byte_size, filename, media_type, sniffed_format, state, error_code, title, authors_json, proposed_json, analysis_json, duplicate_asset_id, auto_approve, created_at, updated_at) VALUES (?, ?, NULL, ?, ?, ?, ?, '', 'awaiting_analysis', NULL, '', '[]', '{}', '{}', NULL, ?, ?, ?)",
+                [sql.text(staged_id.clone()), sql.text(owner.clone()), sql.text(sha.clone()), sql.int(data.len().to_i64()), sql.text(filename.clone()), sql.text("application/octet-stream".clone()), sql.int(auto_val), sql.int(now_ms), sql.int(now_ms)],
+            )?
+            true
+        } catch { _ => false }
+        if !inserted { continue }
+        let payload: str = std.json.encode(IngestAnalyzePayload { staged_import_id: staged_id.clone() })
+        let dedupe: str = "ingest.analyze:${staged_id}"
+        let _ = job_enqueue(JOB_KIND_INGEST_ANALYZE.clone(), payload, dedupe, 3u64, now_ms)
+        let _ = inbox_move(inbox.clone(), path.clone(), ".processed", "${now_ms}-${staged_id}-${filename}");
+        processed = processed + 1u64
+    }
+    processed
+}
