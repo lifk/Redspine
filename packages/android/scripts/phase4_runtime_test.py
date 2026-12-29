@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""Phase 4 device QA: deep links, share-target import, tracker OAuth/link/sync,
+background JobScheduler refresh, 200% font, locale, secure screen and app lock.
+
+Runs against a real Blood server on a temp SQLite DB and the headless redspine35x AVD.
+Evidence is written to PHASE4_EVIDENCE (default packages/android/evidence/phase4).
+"""
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+REPO = ROOT.parent.parent
+SDK = Path(os.environ.get("ANDROID_HOME", str(Path.home() / ".cache/android-sdk")))
+ADB = Path(os.environ.get("ADB", str(SDK / "platform-tools" / "adb")))
+EMULATOR = SDK / "emulator" / "emulator"
+JAVA_HOME = SDK / "jdk" / "21"
+AVD = os.environ.get("AVD", "redspine35x")
+APK = Path(os.environ.get("PHASE4_APK", str(ROOT / "artifacts" / "redspine-android-debug.apk")))
+SERVER_BIN = Path(os.environ.get("REDSPINE_SERVER", "/tmp/opencode/redspine-server-qa"))
+PKG = "dev.luis.redspine.app"
+ACT = PKG + "/.RedspineActivity"
+FILES = "/data/user/0/dev.luis.redspine.app/files"
+CONF = FILES + "/redspine.conf"
+STATUS = FILES + "/status.txt"
+PORT = int(os.environ.get("PHASE4_PORT", "18120"))
+RUN_DIR = Path(os.environ.get("PHASE4_RUN_DIR", "/tmp/opencode/phase4-runtime"))
+EVIDENCE = Path(os.environ.get("PHASE4_EVIDENCE", str(ROOT / "evidence" / "phase4")))
+SHOTS = EVIDENCE / "shots"
+LOG = []
+
+
+def log(msg=""):
+    print(msg, flush=True)
+    LOG.append(msg)
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    (EVIDENCE / "phase4-runtime.txt").write_text("\n".join(LOG) + "\n")
+
+
+def check(name, cond, detail=""):
+    log(("[PASS] " if cond else "[FAIL] ") + name + (f" — {detail}" if detail else ""))
+    if not cond:
+        raise AssertionError(f"{name}: {detail}")
+
+
+def run(cmd, input_bytes=None, timeout=180, check_rc=True):
+    p = subprocess.run(cmd, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    out = p.stdout.decode("utf-8", "replace")
+    if check_rc and p.returncode != 0:
+        raise RuntimeError(f"command failed: {' '.join(map(str, cmd))}\n{out}")
+    return out
+
+
+def adb(*args, input_bytes=None, timeout=180, check_rc=True):
+    return run([str(ADB), *map(str, args)], input_bytes=input_bytes, timeout=timeout, check_rc=check_rc)
+
+
+def sh(*args, input_bytes=None, timeout=120, check_rc=True):
+    return adb("shell", *args, input_bytes=input_bytes, timeout=timeout, check_rc=check_rc)
+
+
+def status():
+    txt = sh("run-as", PKG, "cat", STATUS, check_rc=False)
+    out = {}
+    for line in txt.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.rstrip("\r")
+    return out if "state" in out else None
+
+
+def wait_status(pred, desc, timeout=25.0):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = status()
+        if last is not None and pred(last):
+            return last
+        time.sleep(0.25)
+    raise AssertionError(f"timeout waiting for {desc}; status={last}")
+
+
+def tap(x, y, wait=0.8):
+    sh("input", "tap", str(x), str(y))
+    time.sleep(wait)
+
+
+def swipe(x1, y1, x2, y2, wait=0.5):
+    sh("input", "swipe", str(x1), str(y1), str(x2), str(y2), "350")
+    time.sleep(wait)
+
+
+def shot(name):
+    time.sleep(0.5)
+    data = subprocess.run([str(ADB), "exec-out", "screencap", "-p"], stdout=subprocess.PIPE, check=True).stdout
+    path = SHOTS / name
+    path.write_bytes(data)
+    return path
+
+
+def ui_xml():
+    sh("uiautomator", "dump", "/sdcard/phase4-ui.xml", check_rc=False, timeout=30)
+    raw = sh("cat", "/sdcard/phase4-ui.xml", check_rc=False)
+    return raw if raw else ""
+
+
+def ui_bounds_for_text(raw, label):
+    m = re.search(r'text="' + re.escape(label) + r'"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', raw)
+    if not m:
+        return None
+    x1, y1, x2, y2 = map(int, m.groups())
+    return ((x1 + x2) // 2, (y1 + y2) // 2)
+
+
+def unlock_pin(pin):
+    raw = ui_xml()
+    if "Redspine locked" not in raw:
+        return False
+    edit = re.search(r'text="•+"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', raw)
+    if edit:
+        x1, y1, x2, y2 = map(int, edit.groups())
+        tap((x1 + x2) // 2, (y1 + y2) // 2, 0.3)
+    sh("input", "text", pin)
+    time.sleep(0.4)
+    raw = ui_xml()
+    pt = ui_bounds_for_text(raw, "Unlock")
+    if not pt:
+        return False
+    tap(pt[0], pt[1], 0.8)
+    raw = ui_xml()
+    return "Redspine locked" not in raw
+
+
+def launch(clear_logcat=False):
+    if clear_logcat:
+        adb("logcat", "-c", check_rc=False)
+    sh("am", "force-stop", PKG, check_rc=False)
+    adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}", check_rc=False)
+    sh("am", "start", "-W", "-n", ACT, timeout=60)
+    time.sleep(2.0)
+
+
+def write_config(url, code):
+    sh("run-as", PKG, "mkdir", "-p", FILES, check_rc=False)
+    text = f"server_url={url}\npair_code={code}\ndevice_name=Phase4 QA\ntoken=\ndevice_id=\n"
+    adb("shell", f"run-as {PKG} sh -c 'cat > {CONF}'", input_bytes=text.encode(), check_rc=True)
+
+
+def read_prefs():
+    txt = sh("run-as", PKG, "cat", FILES + "/shared_reader_prefs.txt", check_rc=False)
+    return txt
+
+
+def write_prefs(text):
+    adb("shell", f"run-as {PKG} sh -c 'cat > {FILES}/shared_reader_prefs.txt'", input_bytes=text.encode(), check_rc=True)
+
+
+def ensure_emulator():
+    out = adb("devices")
+    if "\tdevice" not in out:
+        env = os.environ.copy()
+        env["ANDROID_HOME"] = str(SDK)
+        env["ANDROID_SDK_ROOT"] = str(SDK)
+        env["JAVA_HOME"] = str(JAVA_HOME)
+        env["PATH"] = f"{JAVA_HOME}/bin:{SDK}/emulator:{SDK}/platform-tools:{env.get('PATH','')}"
+        logf = open("/tmp/opencode/phase4-emulator.log", "wb")
+        subprocess.Popen([str(EMULATOR), "-avd", AVD, "-no-window", "-no-audio", "-no-boot-anim",
+                          "-no-snapshot", "-gpu", "swiftshader_indirect", "-memory", "3072", "-cores", "4"],
+                         stdout=logf, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+        adb("wait-for-device", timeout=240)
+    deadline = time.time() + 240
+    while time.time() < deadline:
+        if sh("getprop", "sys.boot_completed", check_rc=False).strip() == "1":
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError("emulator did not boot")
+    sh("settings", "put", "system", "accelerometer_rotation", "0", check_rc=False)
+    sh("settings", "put", "system", "user_rotation", "0", check_rc=False)
+    sh("settings", "put", "system", "font_scale", "1.0", check_rc=False)
+    log(f"emulator ready: Android {sh('getprop', 'ro.build.version.release').strip()} {sh('wm', 'size').strip()}")
+
+
+class Api:
+    def __init__(self, port):
+        self.base = f"http://127.0.0.1:{port}"
+        self.cookie = ""
+        self.csrf = ""
+
+    def req(self, method, path, body=None, bearer=None):
+        data = None if body is None else json.dumps(body).encode()
+        h = {"Accept": "application/json"}
+        if body is not None:
+            h["Content-Type"] = "application/json"
+        if self.cookie:
+            h["Cookie"] = self.cookie
+        if self.csrf:
+            h["X-CSRF-Token"] = self.csrf
+        if bearer:
+            h["Authorization"] = "Bearer " + bearer
+        r = urllib.request.Request(self.base + path, data=data, headers=h, method=method)
+        try:
+            with urllib.request.urlopen(r, timeout=15) as resp:
+                return resp.status, resp.headers, resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read()
+
+    def login(self, username, password):
+        s, h, b = self.req("POST", "/api/v1/auth/web-login", {"username": username, "password": password})
+        if s != 200:
+            raise RuntimeError(f"login failed {s}: {b!r}")
+        import http.cookies
+        c = http.cookies.SimpleCookie()
+        c.load(h.get("Set-Cookie"))
+        self.cookie = "redspine_admin=" + c["redspine_admin"].value
+        self.csrf = json.loads(b)["csrf_token"]
+
+    def pairing_code(self):
+        s, _, b = self.req("POST", "/api/v1/devices/pairing-codes", {})
+        if s != 200:
+            raise RuntimeError(f"pairing failed {s}: {b!r}")
+        return json.loads(b)["code"]
+
+
+def start_server(extra_env):
+    if RUN_DIR.exists():
+        shutil.rmtree(RUN_DIR)
+    RUN_DIR.mkdir(parents=True)
+    env = os.environ.copy()
+    env["REDSPINE_DB"] = str(RUN_DIR / "redspine.db")
+    env["REDSPINE_WEB_DIR"] = str(RUN_DIR / "no-web-assets")
+    env.update(extra_env)
+    logf = open(RUN_DIR / "server.log", "wb")
+    proc = subprocess.Popen([str(SERVER_BIN), "--port", str(PORT)], stdout=logf, stderr=subprocess.STDOUT,
+                            env=env, start_new_session=True)
+    for _ in range(120):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/healthz", timeout=1) as r:
+                if r.status == 200:
+                    return proc
+        except Exception:
+            time.sleep(0.1)
+    raise RuntimeError("server did not become healthy")
+
+
+def send_view(uri):
+    cmd = "am start -a android.intent.action.VIEW -d " + shlex.quote(uri) + " -n " + ACT + " -f 0x20000000 >/dev/null 2>&1 || true"
+    sh(cmd)
+    time.sleep(1.5)
+
+
+def deep_link_work(work_id):
+    send_view("redspine://work/" + work_id)
+
+
+def main():
+    global EVIDENCE, SHOTS
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    if SHOTS.exists():
+        shutil.rmtree(SHOTS)
+    SHOTS.mkdir(parents=True)
+    log("Redspine Phase 4 Android device QA")
+    log(f"APK: {APK} sha256={hashlib.sha256(APK.read_bytes()).hexdigest()[:16]}")
+    check("APK exists", APK.exists(), str(APK))
+    check("server binary exists", SERVER_BIN.exists(), str(SERVER_BIN))
+    ensure_emulator()
+    server = start_server({"REDSPINE_TRACKER_FIXTURE": "1", "REDSPINE_METADATA_FIXTURE": "1"})
+    try:
+        api = Api(PORT)
+        s, _, b = api.req("POST", "/api/v1/setup", {"username": "owner", "password": "correct-horse-battery",
+                                                     "server_name": "Phase4 QA", "library_name": "QA"})
+        check("server setup", s == 201, f"status={s}")
+        api.login("owner", "correct-horse-battery")
+        s_opt, _, _ = api.req("PUT", "/api/v1/options", {
+            "acquisition_enabled": False, "irc_host": "irc.example", "irc_port": 6697,
+            "irc_channel": "#ebooks", "irc_bot": "search", "irc_nick": "Redspine",
+            "irc_ca_file": "", "irc_timeout_ms": 15000, "refresh_enabled": True,
+            "refresh_interval_s": 900, "refresh_smart_skip": True, "refresh_wifi_only": False,
+            "notify_new_chapters": True, "notify_downloads": False, "notify_errors": True,
+            "notify_quiet_start": 0, "notify_quiet_end": 0, "upcoming_enabled": True,
+        })
+        check("server options allow background updates outside quiet hours", s_opt == 200, f"status={s_opt}")
+        s, _, b = api.req("POST", "/api/v1/works", {"title": "The Quiet River", "authors": ["Ursula K. Le Guin"]})
+        check("create work", s == 201, f"status={s}")
+        w1 = json.loads(b)["id"]
+        s, _, b = api.req("POST", f"/api/v1/works/{w1}/chapters", {"chapter_number": 1, "chapter_label": "Ch. 1"})
+        check("create chapter", s == 201, f"status={s}")
+        ch1 = json.loads(b)["id"]
+        code = api.pairing_code()
+        db_path = RUN_DIR / "redspine.db"
+
+        adb("install", "-r", str(APK), timeout=180)
+        sh("pm", "clear", PKG)
+        sh("pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS", check_rc=False)
+        adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}")
+        write_config(f"http://127.0.0.1:{PORT}", code)
+        launch(clear_logcat=True)
+        st = wait_status(lambda x: x.get("shared_active") == "1" and x.get("shared_screen") == "home"
+                         and x.get("shared_works_loaded") == "1" and x.get("shared_works") == "1",
+                         "paired shared home")
+        check("auto-pair opens shared Home shell", st.get("shared_works") == "1", st.get("shared_screen", ""))
+        shot("01-home.png")
+
+        # Deep links
+        for uri, screen in [("redspine://updates", "updates"), ("redspine://history", "history"), ("redspine://imports", "imports")]:
+            send_view(uri)
+            st = wait_status(lambda x, s=screen: x.get("shared_screen") == s, f"deep link {screen}")
+            check(f"deep link opens {screen}", st.get("shared_screen") == screen)
+        deep_link_work(w1)
+        st = wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1", "deep link work")
+        check("deep link opens work detail", st.get("shared_work_detail_title") == "The Quiet River", st.get("shared_work_detail_title", ""))
+        shot("02-deep-link-work.png")
+
+        # Share-target import (app-readable file URI mirrors a granted content:// share)
+        sh("am", "force-stop", PKG, check_rc=False)
+        adb("push", str(REPO / "spikes" / "s1-s2-reader" / "fixtures" / "mini.epub"), "/data/local/tmp/share-mini.epub")
+        sh("chmod", "644", "/data/local/tmp/share-mini.epub")
+        sh("run-as", PKG, "cp", "/data/local/tmp/share-mini.epub", FILES + "/share-mini.epub")
+        sh("am", "start", "-a", "android.intent.action.SEND", "-t", "application/epub+zip",
+           "--eu", "android.intent.extra.STREAM", f"file://{FILES}/share-mini.epub", "-n", ACT)
+        st = wait_status(lambda x: x.get("shared_screen") == "imports" and x.get("shared_upload_busy") == "0"
+                         and ("Uploaded" in x.get("shared_upload_notice", "") or len(x.get("shared_upload_error", "")) > 0)
+                         and int(x.get("shared_imports", "0")) >= 1, "share-target upload", timeout=40.0)
+        check("share-target uploads EPUB into Imports", "Uploaded" in st.get("shared_upload_notice", "") and int(st.get("shared_imports", "0")) == 1,
+              st.get("shared_upload_notice", "") + " err=" + st.get("shared_upload_error", ""))
+        con = sqlite3.connect(str(db_path))
+        imp = con.execute("select state, filename from ingest_stage order by created_at desc limit 1").fetchone()
+        con.close()
+        check("share-target staged an import", imp is not None and imp[0] == "needs_review", str(imp))
+        shot("03-share-import.png")
+
+        # Tracker OAuth via Options, callback deep link, search/link/update/auto-progress
+        tap(963, 2288)
+        wait_status(lambda x: x.get("shared_more_open") == "1", "More sheet")
+        tap(540, 2095)
+        wait_status(lambda x: x.get("shared_screen") == "options" and x.get("shared_options_loaded") == "1", "Options menu")
+        swipe(540, 1900, 540, 800, 0.8)
+        tap(400, 1810)
+        st = wait_status(lambda x: x.get("shared_options_section") == "tracking", "Tracking section")
+        tap(540, 1050)
+        state = None
+        deadline = time.time() + 10
+        while time.time() < deadline and not state:
+            con = sqlite3.connect(str(db_path))
+            row = con.execute("select key from app_setting where key like 'tracker_oauth_state_%' order by value desc limit 1").fetchone()
+            con.close()
+            if row:
+                state = row[0].replace("tracker_oauth_state_", "")
+            else:
+                time.sleep(0.25)
+        check("Connect AniList starts server-side OAuth state", state is not None, str(state))
+        send_view(f"redspine://tracker/anilist/callback?code=fixture-code&state={state}")
+        deadline = time.time() + 10
+        connected = False
+        while time.time() < deadline:
+            con = sqlite3.connect(str(db_path))
+            row = con.execute("select username, length(access_token_enc), length(token_nonce) from tracker_account").fetchone()
+            con.close()
+            if row:
+                connected = True
+                break
+            time.sleep(0.25)
+        check("OAuth deep link connects and encrypts AniList token", connected, str(row))
+        log(f"tracker account row: {row}")
+        deep_link_work(w1)
+        wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1", "work detail for tracker")
+        for _ in range(4):
+            swipe(540, 1800, 540, 700, 0.4)
+        tap(300, 1152)
+        sh("input", "keyevent", "4")
+        tap(300, 1152)
+        time.sleep(0.5)
+        sh("input", "text", "The%sQuiet%sRiver")
+        time.sleep(0.4)
+        sh("input", "keyevent", "4")
+        time.sleep(0.3)
+        tap(900, 1152, 0.5)
+        time.sleep(1.2)
+        tap(918, 1382, 1.0)
+        st = wait_status(lambda x: x.get("shared_work_tracker_linked") == "1", "tracker linked", timeout=10.0)
+        con = sqlite3.connect(str(db_path))
+        ent = con.execute("select remote_id, remote_title, status, progress from tracker_entry").fetchone()
+        con.close()
+        check("tracker search and link succeeded", ent == ("1001", "The Quiet River", "reading", 0), str(ent))
+        check("Work Detail reflects linked tracker", st.get("shared_work_tracker_linked") == "1")
+        # Complete tracker entry via UI
+        tap(846, 1332, 0.5)
+        swipe(540, 1500, 540, 900, 0.6)
+        tap(269, 1478, 1.0)
+        wait_status(lambda x: "Tracker entry saved" in x.get("shared_notice_text", ""), "tracker save", timeout=10.0)
+        con = sqlite3.connect(str(db_path))
+        tstat = con.execute("select status, progress from tracker_entry").fetchone()
+        con.close()
+        check("tracker update saved completed", tstat == ("completed", 0), str(tstat))
+        # Server auto-progress on chapter finish
+        s, _, b = api.req("PUT", f"/api/v1/works/{w1}/chapters/{ch1}/progress",
+                          {"page_index": 10, "page_total": 10, "status": "finished"})
+        con = sqlite3.connect(str(db_path))
+        auto = con.execute("select status, progress from tracker_entry").fetchone()
+        con.close()
+        check("chapter finish auto-pushes tracker progress", s == 200 and auto == ("completed", 1), f"{s} {auto}")
+        shot("04-tracker-linked.png")
+
+        # Background JobScheduler refresh + notification
+        sh("pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS", check_rc=False)
+        # ensure refresh sees an unread update; seed one before triggering the job if needed
+        now_ms = int(time.time() * 1000)
+        con = sqlite3.connect(str(db_path))
+        cur = con.execute("select count(*) from work_update where read_at = 0").fetchone()[0]
+        if cur == 0:
+            con.execute("insert or ignore into work_update (id, work_id, chapter_id, chapter_label, chapter_number, created_at, read_at) values (?, ?, ?, ?, ?, ?, 0)",
+                        ("qa-update-1", w1, ch1, "Ch. 1", 1.0, now_ms))
+            con.commit()
+        con.close()
+        # Force-stop cancels notifications and kills cached SharedPreferences; remove the
+        # background-refresh watermark, relaunch to reschedule, then run the job immediately.
+        sh("am", "force-stop", PKG)
+        sh("run-as", PKG, "rm", "-f", "/data/user/0/dev.luis.redspine.app/shared_prefs/redspine_bg_refresh.xml", check_rc=False)
+        launch()
+        sh("cmd", "jobscheduler", "run", "-f", PKG, "4204")
+        deadline = time.time() + 20
+        bg = ""
+        while time.time() < deadline:
+            bg = sh("run-as", PKG, "cat", "/data/user/0/dev.luis.redspine.app/shared_prefs/redspine_bg_refresh.xml", check_rc=False)
+            if "last_refresh_ms" in bg and ('name="last_error"></string>' in bg or 'name="last_error" value=""' in bg):
+                break
+            time.sleep(0.5)
+        check("JobScheduler background refresh ran and stored last_refresh_ms", "last_refresh_ms" in bg, bg.replace("\n", " "))
+        check("background refresh stored no error", 'name="last_error"></string>' in bg or 'name="last_error" value=""' in bg, bg.replace("\n", " "))
+        notif = ""
+        notif_deadline = time.time() + 8
+        while time.time() < notif_deadline:
+            notif = sh("dumpsys", "notification", "--noredact", check_rc=False)
+            if "New chapters" in notif and "new chapter" in notif and "vis=PRIVATE" in notif:
+                break
+            time.sleep(0.4)
+        check("background refresh posts private new-chapter notification",
+              "New chapters" in notif and "new chapter" in notif and "vis=PRIVATE" in notif,
+              "notification dump checked")
+        log("background job prefs: " + bg.replace("\n", " "))
+
+        # 200% system font screenshot
+        sh("settings", "put", "system", "font_scale", "2.0")
+        launch()
+        st = wait_status(lambda x: x.get("shared_active") == "1", "relaunch at 200% font")
+        check("200% system font scale reported", st.get("shared_system_font_scale_milli") == "2000", st.get("shared_system_font_scale_milli", ""))
+        shot("05-font-200-home.png")
+        send_view("redspine://history")
+        wait_status(lambda x: x.get("shared_screen") == "history", "history at 200% font")
+        shot("05-font-200-history.png")
+        sh("settings", "put", "system", "font_scale", "1.0")
+
+        # Spanish locale screenshot and persistence
+        prefs = read_prefs()
+        if re.search(r"^app_locale=.*$", prefs, flags=re.M):
+            prefs = re.sub(r"^app_locale=.*$", "app_locale=es", prefs, flags=re.M)
+        else:
+            prefs = prefs + "app_locale=es\n"
+        write_prefs(prefs)
+        launch()
+        st = wait_status(lambda x: x.get("shared_effective_locale") == "es" and x.get("shared_active") == "1", "Spanish locale")
+        check("Spanish locale loaded and persisted", st.get("shared_effective_locale") == "es", st.get("shared_effective_locale", ""))
+        shot("06-spanish-home.png")
+        send_view("redspine://updates")
+        wait_status(lambda x: x.get("shared_screen") == "updates", "Spanish updates")
+        shot("06-spanish-updates.png")
+        prefs = read_prefs()
+        if re.search(r"^app_locale=.*$", prefs, flags=re.M):
+            prefs = re.sub(r"^app_locale=.*$", "app_locale=en", prefs, flags=re.M)
+        else:
+            prefs = prefs + "app_locale=en\n"
+        write_prefs(prefs)
+
+        # Secure screen + app lock (Privacy & security section)
+        launch()
+        tap(963, 2288)
+        wait_status(lambda x: x.get("shared_more_open") == "1", "More sheet privacy")
+        tap(540, 2095)
+        wait_status(lambda x: x.get("shared_screen") == "options", "Options for privacy")
+        tap(400, 1240)
+        st = wait_status(lambda x: x.get("shared_options_section") == "privacy", "Privacy section")
+        tap(930, 1238)
+        st = wait_status(lambda x: x.get("shared_app_secure_screen") == "1", "secure screen on")
+        win = sh("dumpsys", "window", "windows", check_rc=False)
+        check("FLAG_SECURE set on activity window", "SECURE" in win, "dumpsys window SECURE flag present")
+        black = shot("07-secure-screen-black.png")
+        from PIL import Image
+        im = Image.open(black).convert("RGB")
+        w, h = im.size
+        px = im.load()
+        nonblack = 0
+        for yy in range(h):
+            for xx in range(w):
+                rr, gg, bb = px[xx, yy]
+                if rr + gg + bb > 30:
+                    nonblack += 1
+        pct = nonblack * 100.0 / (w * h)
+        check("FLAG_SECURE blocks screenshots", px[w // 2, h // 2] == (0, 0, 0) and pct < 2.0, f"center={px[w // 2, h // 2]} nonblack={pct:.2f}%")
+        tap(930, 1238, 0.8)
+        wait_status(lambda x: x.get("shared_app_secure_screen") == "0", "secure screen off")
+        # Enable PIN lock
+        tap(310, 1512, 0.4)
+        time.sleep(0.4)
+        sh("input", "text", "1234")
+        time.sleep(0.3)
+        sh("input", "keyevent", "4")
+        time.sleep(0.5)
+        tap(540, 1670, 1.0)
+        st = wait_status(lambda x: x.get("shared_app_lock_enabled") == "1", "app lock on")
+        lock_xml = sh("run-as", PKG, "cat", "/data/user/0/dev.luis.redspine.app/shared_prefs/redspine_lock.xml", check_rc=False)
+        expected_hash = hashlib.sha256(b"1234").hexdigest()
+        check("app lock stores SHA-256 PIN hash (not plaintext)", expected_hash in lock_xml and "1234" not in lock_xml, lock_xml.replace("\n", " "))
+        shot("08-privacy-lock-enabled.png")
+        # Quick background return stays unlocked; process restart prompts lock
+        sh("input", "keyevent", "3")
+        time.sleep(0.8)
+        sh("am", "start", "-n", ACT)
+        time.sleep(0.8)
+        check("quick background return stays unlocked inside delay", "Redspine locked" not in ui_xml(), "no lock dialog")
+        adb("logcat", "-c", check_rc=False)
+        sh("am", "force-stop", PKG)
+        sh("am", "start", "-W", "-n", ACT)
+        time.sleep(1.5)
+        raw = ui_xml()
+        check("process restart prompts app lock", "Redspine locked" in raw, "lock dialog visible")
+        # Wrong PIN rejected
+        raw = ui_xml()
+        edit = re.search(r'text="•*"[^>]*class="android.widget.EditText"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', raw)
+        sh("input", "text", "0000")
+        time.sleep(0.3)
+        raw = ui_xml()
+        pt = ui_bounds_for_text(raw, "Unlock")
+        tap(pt[0], pt[1], 0.6)
+        raw = ui_xml()
+        check("wrong PIN keeps lock dialog", "Redspine locked" in raw, "dialog still visible")
+        # Clear entry and enter correct PIN
+        for _ in range(4):
+            sh("input", "keyevent", "67")
+        sh("input", "text", "1234")
+        time.sleep(0.3)
+        raw = ui_xml()
+        pt = ui_bounds_for_text(raw, "Unlock")
+        tap(pt[0], pt[1], 0.8)
+        check("correct PIN unlocks app", "Redspine locked" not in ui_xml(), "dialog dismissed")
+        log("crash log empty: " + str("FATAL EXCEPTION" not in adb("logcat", "-d", "-b", "crash", check_rc=False)))
+        log("PHASE4 RUNTIME QA OK")
+    finally:
+        try:
+            server.terminate()
+            server.wait(timeout=5)
+        except Exception:
+            try:
+                server.kill()
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

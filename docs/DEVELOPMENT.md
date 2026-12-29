@@ -80,7 +80,7 @@ More in [product doc §8](design/01-product.md#8-open-product-questions).
   - `.github/workflows/ci.yml` — root workspace check/tests, client model tests, server live tests (offline gate), Android core tests + APK build, plus non-blocking public-network smoke; pinned Blood v0.0.26.
   - `.github/workflows/preview.yml` — builds, smoke-tests and uploads the `redspine-preview-bundle` artifact on every push/PR or manual dispatch.
   - `.github/workflows/release.yml` — builds Linux server/preview bundles + arm64 APK; generates and publishes `update.json` (version/versionCode/commit/APK URL/SHA-256) with every **`edge`** prerelease update (every `main` push) or tagged release (`v*`).
-- **Still open / not production-ready:** full v1 acceptance on physical hardware and written TalkBack sign-off; PDF rotation/pinch zoom, PDF text selection/highlights/notes and TTS; cross-page EPUB selection/note-edit UI; fixed-layout EPUB and CBR; offline source-chapter downloads; camera ISBN scanner/Review scans, PDF reader polish and full Android offline catalog mirror; cover client-side crop/additional sizes; extra metadata providers (paid ISBNdb, audiobook/comic specialists, custom external HTTP provider plugins), edition-level re-enrichment UI and merged cross-provider rating; IRC SASL/auth and public-network live verification; watched inbox staging and CSV/JSON catalog export are implemented and tested; older emulator UX/reader E2E scripts still targeting retired UI. See [design 15](design/15-unified-roadmap.md), [design 05](design/05-android-app.md), [gap register](gap-register.md) and [README Current limits](../README.md#current-limits).
+- **Still open / not production-ready:** full v1 acceptance on physical hardware and written TalkBack sign-off; PDF rotation/pinch zoom, PDF text selection/highlights/notes and TTS; cross-page EPUB selection/note-edit UI; fixed-layout EPUB and CBR; true background page transfer and auto-download-ahead; camera ISBN scanner/Review scans, PDF reader polish and full Android offline catalog mirror; cover client-side crop/additional sizes; extra metadata providers (paid ISBNdb, audiobook/comic specialists, custom external HTTP provider plugins), edition-level re-enrichment UI and merged cross-provider rating; IRC SASL/auth and public-network live verification; watched inbox staging and CSV/JSON catalog export are implemented and tested; older emulator UX/reader E2E scripts still targeting retired UI. See [design 15](design/15-unified-roadmap.md), [design 05](design/05-android-app.md), [gap register](gap-register.md) and [README Current limits](../README.md#current-limits).
 
 ### Local build and verification (requires Blood v0.0.26)
 
@@ -94,7 +94,7 @@ bash scripts/make-release.sh dist/release # build no-Blood Linux bundles
 python3 scripts/backup_test.py --binary <server-binary> --port 18095
 ```
 
-Android emulator runtime suites are separate (need an emulator/device): see comments at the top of `scripts/verify-m2.sh` and `packages/android/scripts/`.
+Android emulator runtime suites are separate (need an emulator/device): see comments at the top of `scripts/verify-m2.sh` and `packages/android/scripts/`. Phase 4 QA (`packages/android/scripts/phase4_runtime_test.py`) covers deep links, share-target, AniList fixture OAuth/tracker, background JobScheduler refresh + notification, 200% font, locale, FLAG_SECURE and PIN app lock.
 
 ---
 

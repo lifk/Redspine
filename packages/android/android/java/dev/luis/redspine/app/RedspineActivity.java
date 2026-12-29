@@ -5,13 +5,19 @@ import android.app.AlertDialog;
 import android.app.KeyguardManager;
 import android.app.NativeActivity;
 import android.app.Notification;
+import android.app.job.JobInfo;
+import android.app.job.JobParameters;
+import android.app.job.JobScheduler;
+import android.app.job.JobService;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentResolver;
+import android.content.ComponentName;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -40,17 +46,26 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.EditText;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLConnection;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.util.Calendar;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
 import javax.net.ssl.HttpsURLConnection;
 
 /**
@@ -309,6 +324,15 @@ public class RedspineActivity extends NativeActivity {
                 }
             }
         }, "redspine-share").start();
+    }
+
+    public long rpFreeBytes() {
+        try {
+            File dir = getFilesDir();
+            return dir == null ? 0L : Math.max(0L, dir.getUsableSpace());
+        } catch (Throwable ignored) {
+            return 0L;
+        }
     }
 
     public String rpSystemLocale() {
@@ -595,10 +619,29 @@ public class RedspineActivity extends NativeActivity {
         }
     }
 
+    private void rpScheduleBackgroundRefresh() {
+        try {
+            JobScheduler js = (JobScheduler) getSystemService(Context.JOB_SCHEDULER_SERVICE);
+            if (js == null) return;
+            ComponentName cn = new ComponentName(this, RedspineActivity.RefreshJobService.class);
+            if (js.getPendingJob(4204) != null) return;
+            JobInfo job = new JobInfo.Builder(4204, cn)
+                    .setPersisted(true)
+                    .setPeriodic(15L * 60L * 1000L)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .build();
+            int rc = js.schedule(job);
+            android.util.Log.i("RedspineJob", "schedule background refresh result=" + rc);
+        } catch (Throwable e) {
+            android.util.Log.w("RedspineJob", "schedule background refresh failed", e);
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         rpCaptureNotificationIntent(getIntent());
+        rpScheduleBackgroundRefresh();
         if (rpAppLockEnabled()) { rpUnlocked = false; rpLastPauseMs = 0L; }
         rpScaleDetector = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
@@ -1540,6 +1583,268 @@ public class RedspineActivity extends NativeActivity {
             return item == null ? null : item.toString();
         } catch (Throwable e) {
             return null;
+        }
+    }
+
+    public static class RefreshJobService extends JobService {
+        private static final String RP_BG_PREFS = "redspine_bg_refresh";
+
+        @Override
+        public boolean onStartJob(final JobParameters params) {
+            Thread worker = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        rpRunBackgroundRefresh(RefreshJobService.this);
+                    } catch (Throwable ignored) {
+                    } finally {
+                        jobFinished(params, false);
+                    }
+                }
+            }, "redspine-bg-refresh");
+            worker.start();
+            return true;
+        }
+
+        @Override
+        public boolean onStopJob(JobParameters params) {
+            return false;
+        }
+
+        private static String rpReadText(File file) {
+            StringBuilder sb = new StringBuilder();
+            BufferedReader br = null;
+            try {
+                br = new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8));
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(line);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                try { if (br != null) br.close(); } catch (Throwable ignored) {}
+            }
+            return sb.toString();
+        }
+
+        private static String rpCfgValue(String raw, String key) {
+            for (String line : raw.split("\n")) {
+                int eq = line.indexOf('=');
+                if (eq > 0 && line.substring(0, eq).trim().equals(key)) {
+                    return line.substring(eq + 1).trim();
+                }
+            }
+            return "";
+        }
+
+        private static byte[] rpHexBytes(String hex) {
+            if ((hex.length() & 1) != 0) return null;
+            byte[] out = new byte[hex.length() / 2];
+            for (int i = 0; i < out.length; i++) {
+                int hi = Character.digit(hex.charAt(i * 2), 16);
+                int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+                if (hi < 0 || lo < 0) return null;
+                out[i] = (byte) ((hi << 4) | lo);
+            }
+            return out;
+        }
+
+        private static String rpDecryptToken(String enc) {
+            try {
+                if (enc == null || !enc.startsWith("v1:")) return "";
+                int colon = enc.indexOf(':', 3);
+                if (colon <= 3 || colon + 1 >= enc.length()) return "";
+                byte[] iv = rpHexBytes(enc.substring(3, colon));
+                byte[] ct = rpHexBytes(enc.substring(colon + 1));
+                if (iv == null || ct == null) return "";
+                KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+                ks.load(null);
+                java.security.Key key = ks.getKey("redspine_token_v1", null);
+                if (key == null) return "";
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
+                return new String(cipher.doFinal(ct), StandardCharsets.UTF_8);
+            } catch (Throwable ignored) {
+                return "";
+            }
+        }
+
+        private static String rpHttpJson(String urlText, String method, String token, String body, int timeoutMs) throws Exception {
+            HttpURLConnection conn = null;
+            InputStream in = null;
+            try {
+                URL url = new URL(urlText);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(timeoutMs);
+                conn.setReadTimeout(timeoutMs);
+                conn.setRequestMethod(method);
+                conn.setRequestProperty("Accept", "application/json");
+                conn.setRequestProperty("User-Agent", "Redspine-Android");
+                if (token != null && !token.isEmpty()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + token);
+                }
+                if (body != null) {
+                    byte[] payload = body.getBytes(StandardCharsets.UTF_8);
+                    conn.setDoOutput(true);
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    conn.setFixedLengthStreamingMode(payload.length);
+                    OutputStream out = conn.getOutputStream();
+                    out.write(payload);
+                    out.flush();
+                    out.close();
+                }
+                int code = conn.getResponseCode();
+                in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                StringBuilder sb = new StringBuilder();
+                if (in != null) {
+                    BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                    br.close();
+                    in = null;
+                }
+                if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
+                return sb.toString();
+            } finally {
+                try { if (in != null) in.close(); } catch (Throwable ignored) {}
+                try { if (conn != null) conn.disconnect(); } catch (Throwable ignored) {}
+            }
+        }
+
+        private static String rpJsonString(String json, String key) {
+            try {
+                Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+                Matcher m = p.matcher(json);
+                if (m.find()) return m.group(1);
+            } catch (Throwable ignored) {
+            }
+            return "";
+        }
+
+        private static boolean rpJsonBool(String json, String key, boolean fallback) {
+            try {
+                Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(true|false)");
+                Matcher m = p.matcher(json);
+                if (m.find()) return "true".equals(m.group(1));
+            } catch (Throwable ignored) {
+            }
+            return fallback;
+        }
+
+        private static long rpJsonLong(String json, String key, long fallback) {
+            try {
+                Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(-?[0-9]+)");
+                Matcher m = p.matcher(json);
+                if (m.find()) return Long.parseLong(m.group(1));
+            } catch (Throwable ignored) {
+            }
+            return fallback;
+        }
+
+        private static boolean rpMetered(Context ctx) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm == null) return false;
+                Network net = cm.getActiveNetwork();
+                if (net == null) return true;
+                NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                if (caps == null) return true;
+                return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+
+        private static boolean rpQuietNow(int start, int end) {
+            if (start == end || (start == 0 && end == 0)) return false;
+            Calendar cal = Calendar.getInstance();
+            int hour = cal.get(Calendar.HOUR_OF_DAY);
+            if (start < end) return hour >= start && hour < end;
+            return hour >= start || hour < end;
+        }
+
+        private static boolean rpNotify(Context ctx, String title, String body, String tag) {
+            try {
+                if (Build.VERSION.SDK_INT >= 33
+                        && ctx.checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                    return false;
+                }
+                NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm == null) return false;
+                if (Build.VERSION.SDK_INT >= 26) {
+                    NotificationChannel ch = new NotificationChannel("redspine_updates", "Redspine updates", NotificationManager.IMPORTANCE_DEFAULT);
+                    ch.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
+                    nm.createNotificationChannel(ch);
+                }
+                Intent open = new Intent(ctx, RedspineActivity.class);
+                open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                open.putExtra("redspine_notify_target", tag == null || tag.isEmpty() ? "updates" : tag);
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+                PendingIntent pending = PendingIntent.getActivity(ctx, 2, open, flags);
+                Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+                        ? new Notification.Builder(ctx, "redspine_updates")
+                        : new Notification.Builder(ctx);
+                builder.setSmallIcon(android.R.drawable.stat_notify_sync)
+                        .setContentTitle(title)
+                        .setContentText(body)
+                        .setVisibility(Notification.VISIBILITY_PRIVATE)
+                        .setAutoCancel(true)
+                        .setContentIntent(pending);
+                nm.notify(4205, builder.build());
+                android.util.Log.i("RedspineJob", "notify posted: " + title);
+                return true;
+            } catch (Throwable e) {
+                android.util.Log.w("RedspineJob", "notify failed", e);
+                return false;
+            }
+        }
+
+        private static void rpRunBackgroundRefresh(Context ctx) throws Exception {
+            File cfgFile = new File(ctx.getFilesDir(), "redspine.conf");
+            String raw = rpReadText(cfgFile);
+            String server = rpCfgValue(raw, "server_url");
+            String tokenEnc = rpCfgValue(raw, "token_enc");
+            if (server.isEmpty() || tokenEnc.isEmpty()) return;
+            if (!server.endsWith("/")) server = server + "/";
+            String token = rpDecryptToken(tokenEnc);
+            if (token.isEmpty()) return;
+            SharedPreferences sp = ctx.getSharedPreferences(RP_BG_PREFS, Context.MODE_PRIVATE);
+            String opts = rpHttpJson(server + "api/v1/options", "GET", token, null, 15000);
+            if (!rpJsonBool(opts, "refresh_enabled", true)) return;
+            long interval = rpJsonLong(opts, "refresh_interval_s", 1800L);
+            if (interval < 900L) interval = 900L;
+            if (interval > 604800L) interval = 604800L;
+            if (rpJsonBool(opts, "refresh_wifi_only", false) && rpMetered(ctx)) return;
+            long now = System.currentTimeMillis();
+            long last = sp.getLong("last_refresh_ms", 0L);
+            if (last > 0L && now >= last && now - last < interval * 1000L) return;
+            int qs = (int) rpJsonLong(opts, "notify_quiet_start", 22L);
+            int qe = (int) rpJsonLong(opts, "notify_quiet_end", 7L);
+            boolean quiet = rpQuietNow(qs, qe);
+            try {
+                rpHttpJson(server + "api/v1/sources/refresh-chapters", "POST", token, "{}", 30000);
+                String upd = rpHttpJson(server + "api/v1/updates?unread=1", "GET", token, null, 15000);
+                long unread = rpJsonLong(upd, "unread", 0L);
+                int lastUnread = sp.getInt("last_unread", 0);
+                if (rpJsonBool(opts, "notify_new_chapters", true) && unread > lastUnread && !quiet) {
+                    String body = unread == 1L ? "1 new chapter is available" : (unread + " new chapters are available");
+                    if (rpNotify(ctx, "New chapters", body, "updates")) {
+                        sp.edit().putInt("last_unread", (int) unread).apply();
+                    }
+                } else if (unread < lastUnread) {
+                    sp.edit().putInt("last_unread", (int) unread).apply();
+                }
+                sp.edit().putLong("last_refresh_ms", now).putString("last_error", "").apply();
+            } catch (Exception e) {
+                String msg = e.getMessage();
+                if (msg == null || msg.trim().isEmpty()) msg = "Background refresh failed";
+                if (rpJsonBool(opts, "notify_errors", true) && !quiet && !msg.equals(sp.getString("last_error", ""))) {
+                    rpNotify(ctx, "Source refresh failed", msg, "updates");
+                }
+                sp.edit().putLong("last_refresh_ms", now).putString("last_error", msg).apply();
+            }
         }
     }
 }

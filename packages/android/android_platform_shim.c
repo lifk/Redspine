@@ -1804,6 +1804,29 @@ uint64_t redspine_android_platform_pick_clear(void) {
     return ok;
 }
 
+uint64_t redspine_android_platform_free_bytes(void) {
+    uint64_t bytes = 0u;
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (!rp_attach_env(&env, &attached)) return 0u;
+    if ((*env)->PushLocalFrame(env, 16) != 0) { rp_detach_env(attached); return 0u; }
+    jobject activity = rp_activity_for(env);
+    if (activity != NULL) {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        if (cls != NULL && !rp_exc_text(env, NULL, 0u, NULL)) {
+            jmethodID mid = rp_mid(env, cls, "rpFreeBytes", "()J");
+            if (mid != NULL) {
+                jlong value = (*env)->CallLongMethod(env, activity, mid);
+                if (!rp_exc_text(env, NULL, 0u, NULL) && value > 0) bytes = (uint64_t)value;
+            }
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    rp_detach_env(attached);
+    return bytes;
+}
+
 uint64_t redspine_android_platform_system_locale(uint8_t *out, size_t out_cap) {
     uint64_t copied = 0u;
     bool attached = false;

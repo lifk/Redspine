@@ -242,6 +242,7 @@ pub shareable extern service AndroidPlatform {
     priv fn share_pending() -> u64 = "redspine_android_platform_share_pending";
     priv fn haptic(kind: u64) -> u64 = "redspine_android_platform_haptic";
     priv fn system_locale(mut out: [u8]) -> u64 = "redspine_android_platform_system_locale";
+    priv fn free_bytes() -> u64 = "redspine_android_platform_free_bytes";
     priv fn share_clear() -> u64 = "redspine_android_platform_share_clear";
     priv fn deep_link(mut out: [u8]) -> u64 = "redspine_android_platform_deep_link";
     priv fn copy_text(text: [u8]) -> u64 = "redspine_android_platform_copy_text";
@@ -375,9 +376,9 @@ priv fn ensure_files_dir() needs { std.sys.Fs, AndroidPlatform } {
 }
 
 priv fn mirror_slug(path: str) -> str {
-    let h = 1469598103934665603u64
+    let h = 14695981039346656037u64
     for i in 0..path.len {
-        h = (h ^ path.byte(i).to_u64()) * 1099511628211u64
+        h = (h ^ path.byte(i).to_u64()).wrapping_mul(1099511628211u64)
     }
     let out = ""
     let digits = "0123456789abcdef"
@@ -3132,6 +3133,33 @@ priv fn shared_status_text(h: AppHost) -> str {
     out.push("shared_metadata_error=${redspine_android_core.one_line(h.client.work_metadata_error.clone())}\n")
     out.push("shared_metadata_notice=${redspine_android_core.one_line(h.client.work_metadata_notice.clone())}\n")
     out.push("shared_options_loaded=${if h.client.options_loaded { "1" } else { "0" }}\n")
+    out.push("shared_options_section=${h.client.options_section}\n")
+    out.push("shared_app_locale=${h.client.app_locale}\n")
+    out.push("shared_system_locale=${h.client.system_locale}\n")
+    let eff_raw = if h.client.app_locale == "system" { h.client.system_locale.clone() } else { h.client.app_locale.clone() }
+    out.push("shared_effective_locale=${redspine_client.i18n.normalize_locale(eff_raw)}\n")
+    out.push("shared_app_use_system_font_scale=${if h.client.app_use_system_font_scale { "1" } else { "0" }}\n")
+    out.push("shared_app_secure_screen=${if h.client.app_secure_screen { "1" } else { "0" }}\n")
+    out.push("shared_app_lock_enabled=${if h.client.app_lock_enabled { "1" } else { "0" }}\n")
+    out.push("shared_app_reduce_motion=${if h.client.app_reduce_motion { "1" } else { "0" }}\n")
+    out.push("shared_app_haptics=${if h.client.app_haptics { "1" } else { "0" }}\n")
+    out.push("shared_app_pull_to_refresh=${if h.client.app_pull_to_refresh { "1" } else { "0" }}\n")
+    out.push("shared_system_font_scale_milli=${h.client.system_font_scale_milli}\n")
+    out.push("shared_storage_free_bytes=${h.client.storage_free_bytes}\n")
+    out.push("shared_offline_error=${redspine_android_core.one_line(h.client.offline_error.clone())}\n")
+    out.push("shared_filter_tracked=${if h.client.filter_tracked { "1" } else { "0" }}\n")
+    out.push("shared_filter_library_id=${h.client.filter_library_id}\n")
+    out.push("shared_filter_collection_id=${h.client.filter_collection_id}\n")
+    out.push("shared_filter_tag=${redspine_android_core.one_line(h.client.filter_tag.clone())}\n")
+    out.push("shared_media_kind_filter=${h.client.media_kind_filter}\n")
+    out.push("shared_catalog_sort=${h.client.catalog_sort}\n")
+    out.push("shared_tracker_auto_sync=${if h.client.tracker_auto_sync { "1" } else { "0" }}\n")
+    let wt_linked = "0"
+    match h.client.work_tracker.clone() {
+        .Some(tw) => { if tw.linked { wt_linked = "1" } }
+        .None => {}
+    }
+    out.push("shared_work_tracker_linked=${wt_linked}\n")
     out.push("shared_options_error=${redspine_android_core.one_line(h.client.options_error.clone())}\n")
     out.push("shared_options_notice=${redspine_android_core.one_line(h.client.options_notice.clone())}\n")
     out.push("shared_options_busy=${if h.client.options_busy { "1" } else { "0" }}\n")
@@ -3251,6 +3279,7 @@ priv fn sync_client_platform_fields(mut h: AppHost) needs { AndroidPlatform } {
     h.client.platform = redspine_client.model.Platform.AndroidApp
     h.client.network_metered = AndroidPlatform.network_metered() != 0u64
     h.client.system_font_scale_milli = AndroidPlatform.font_scale_milli()
+    h.client.storage_free_bytes = AndroidPlatform.free_bytes()
     h.client.app_version = h.app_version.clone()
     h.client.app_version_code = h.app_version_code
     h.client.app_server_url = h.state.server_url.clone()
@@ -3265,6 +3294,31 @@ priv fn sync_client_platform_fields(mut h: AppHost) needs { AndroidPlatform } {
     h.client.app_update_downloading = h.state.update_downloading
     h.client.app_update_download_note = h.state.update_download_note.clone()
     h.client.app_update_download_error = h.state.update_download_error.clone()
+}
+
+priv fn offline_prune_orphans(mut h: AppHost) needs { std.sys.Fs, AndroidPlatform } {
+    let root = offline_root_dir()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(root.clone())? } catch { _ => return }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if name.len() == 0u64 || name == "." || name == ".." { continue }
+        let path = "${root}/${name}"
+        let keep = false
+        for j in 0..h.client.offline_downloads.len() {
+            if offline_chapter_slug(h.client.offline_downloads[j].chapter_id.clone()) == name { keep = true }
+        }
+        if !keep {
+            let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { _ => false }
+        } else {
+            let inner: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(path.clone())? } catch { _ => Vec.new<std.sys.DirEntry>() }
+            for k in 0..inner.len() {
+                let iname = inner[k].name.clone()
+                if iname.starts_with("page_") && iname.ends_with(".img") { continue }
+                let ipath = "${path}/${iname}"
+                let _ = try { std.sys.Fs.remove_tree(ipath)?; true } catch { _ => false }
+            }
+        }
+    }
 }
 
 priv fn start_client_session(mut h: AppHost) needs { AndroidPlatform, std.sys.Fs, AndroidImgQ } {
@@ -3290,6 +3344,7 @@ priv fn start_client_session(mut h: AppHost) needs { AndroidPlatform, std.sys.Fs
         .Some(t) => { h.client.offline_apply_downloads(t) }
         .None => {}
     }
+    offline_prune_orphans(mut h)
     let cache_dir = app_files_dir()
     cache_dir.push("/image_cache")
     let cache_dir_b: [u8] = cache_dir
@@ -3871,7 +3926,10 @@ priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.Win
     apply_client_reader_prefs(mut h)
     if h.client.offline_dirty {
         let text = redspine_client.model.offline_downloads_json(h.client)
-        if write_file(offline_manifest_path(), text) { h.client.offline_dirty = false }
+        if write_file(offline_manifest_path(), text) {
+            h.client.offline_dirty = false
+            offline_prune_orphans(mut h)
+        }
     }
     if h.client.want_clear_image_cache {
         let freed = AndroidImgQ.cache_clear()
