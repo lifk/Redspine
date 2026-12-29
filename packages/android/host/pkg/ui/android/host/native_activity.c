@@ -40,15 +40,17 @@
 #include "font_assets.h"
 
 extern int redspine_android_reader_fullscreen_is_active(void);
-extern void redspine_android_reader_gesture_set(int zoom_pct, int pan_x_dp);
+extern void redspine_android_reader_gesture_set(int zoom_pct, int pan_x_dp, int pan_y_dp);
 extern void redspine_android_platform_reader_gesture_idle(void);
 
 /* Native AInputQueue pinch-to-zoom, 2-finger pan, and double-tap-hold-drag state (UI thread only). */
 static bool g_rp_pinch_active = false;
 static float g_rp_pinch_prev_dist = 0.0f;
 static float g_rp_pinch_prev_cx = 0.0f;
+static float g_rp_pinch_prev_cy = 0.0f;
 static float g_rp_zoom_f = 100.0f;
 static float g_rp_pan_x_dp = 0.0f;
+static float g_rp_pan_y_dp = 0.0f;
 static bool g_rp_dtap_drag = false;
 static uint64_t g_rp_last_tap_ns = 0uLL;
 static float g_rp_last_tap_x = 0.0f;
@@ -69,8 +71,10 @@ void blood_android_reader_gesture_reset(void) {
     g_rp_pinch_active = false;
     g_rp_pinch_prev_dist = 0.0f;
     g_rp_pinch_prev_cx = 0.0f;
+    g_rp_pinch_prev_cy = 0.0f;
     g_rp_zoom_f = 100.0f;
     g_rp_pan_x_dp = 0.0f;
+    g_rp_pan_y_dp = 0.0f;
     g_rp_dtap_drag = false;
     g_rp_last_tap_ns = 0uLL;
     g_rp_last_tap_x = 0.0f;
@@ -2129,6 +2133,7 @@ static int blood_android_handle_motion(
                 g_rp_dtap_drag = false;
                 g_rp_zoom_f = 100.0f;
                 g_rp_pan_x_dp = 0.0f;
+                g_rp_pan_y_dp = 0.0f;
                 g_rp_last_tap_ns = 0uLL;
                 g_rp_tap_candidate = false;
                 g_rp_tap_was_fling = false;
@@ -2173,6 +2178,7 @@ static int blood_android_handle_motion(
                 g_rp_tap_candidate = false;
                 g_rp_pinch_prev_dist = hypotf(x1 - x0, y1 - y0);
                 g_rp_pinch_prev_cx = (x0 + x1) * 0.5f;
+                g_rp_pinch_prev_cy = (y0 + y1) * 0.5f;
                 int32_t ox = blood_android_fixed16_dp(host->origin_x_dp);
                 int32_t oy = blood_android_fixed16_dp(host->origin_y_dp);
                 host->fling_active = false;
@@ -2195,7 +2201,7 @@ static int blood_android_handle_motion(
                         g_rp_dtap_pending = false;
                         g_rp_dtap_drag = true;
                         g_rp_zoom_f = g_rp_zoom_f > 110.0f ? 100.0f : 175.0f;
-                        if (g_rp_zoom_f <= 100.0f) g_rp_pan_x_dp = 0.0f;
+                        if (g_rp_zoom_f <= 100.0f) { g_rp_pan_x_dp = 0.0f; g_rp_pan_y_dp = 0.0f; }
                         float dy0 = y_dp - g_rp_dtap_down_y;
                         float dx0 = x_dp - g_rp_dtap_down_x;
                         g_rp_dtap_last_x = x_dp;
@@ -2205,12 +2211,16 @@ static int blood_android_handle_motion(
                         if (g_rp_zoom_f > 300.0f) g_rp_zoom_f = 300.0f;
                         if (g_rp_zoom_f > 105.0f) {
                             g_rp_pan_x_dp += dx0;
-                            if (g_rp_pan_x_dp < -1000.0f) g_rp_pan_x_dp = -1000.0f;
-                            if (g_rp_pan_x_dp > 1000.0f) g_rp_pan_x_dp = 1000.0f;
+                            g_rp_pan_y_dp += dy0;
+                            if (g_rp_pan_x_dp < -2000.0f) g_rp_pan_x_dp = -2000.0f;
+                            if (g_rp_pan_x_dp > 2000.0f) g_rp_pan_x_dp = 2000.0f;
+                            if (g_rp_pan_y_dp < -3000.0f) g_rp_pan_y_dp = -3000.0f;
+                            if (g_rp_pan_y_dp > 3000.0f) g_rp_pan_y_dp = 3000.0f;
                         } else {
                             g_rp_pan_x_dp = 0.0f;
+                            g_rp_pan_y_dp = 0.0f;
                         }
-                        redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp));
+                        redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp), (int)lroundf(g_rp_pan_y_dp));
                         blood_android_request_reader_frame(host);
                         return 1;
                     }
@@ -2241,6 +2251,7 @@ static int blood_android_handle_motion(
                 float y1 = AMotionEvent_getY(ev, 1) / scale;
                 float dist = hypotf(x1 - x0, y1 - y0);
                 float cx = (x0 + x1) * 0.5f;
+                float cy = (y0 + y1) * 0.5f;
                 if (g_rp_pinch_prev_dist > 8.0f && dist > 8.0f) {
                     g_rp_zoom_f *= (dist / g_rp_pinch_prev_dist);
                     if (g_rp_zoom_f < 50.0f) g_rp_zoom_f = 50.0f;
@@ -2248,16 +2259,21 @@ static int blood_android_handle_motion(
                 }
                 if (g_rp_zoom_f > 105.0f) {
                     g_rp_pan_x_dp += (cx - g_rp_pinch_prev_cx);
-                    if (g_rp_pan_x_dp < -1000.0f) g_rp_pan_x_dp = -1000.0f;
-                    if (g_rp_pan_x_dp > 1000.0f) g_rp_pan_x_dp = 1000.0f;
+                    g_rp_pan_y_dp += (cy - g_rp_pinch_prev_cy);
+                    if (g_rp_pan_x_dp < -2000.0f) g_rp_pan_x_dp = -2000.0f;
+                    if (g_rp_pan_x_dp > 2000.0f) g_rp_pan_x_dp = 2000.0f;
+                    if (g_rp_pan_y_dp < -3000.0f) g_rp_pan_y_dp = -3000.0f;
+                    if (g_rp_pan_y_dp > 3000.0f) g_rp_pan_y_dp = 3000.0f;
                 } else {
                     g_rp_pan_x_dp = 0.0f;
+                    g_rp_pan_y_dp = 0.0f;
                 }
                 g_rp_pinch_prev_dist = dist;
                 g_rp_pinch_prev_cx = cx;
+                g_rp_pinch_prev_cy = cy;
                 g_rp_last_tap_ns = 0uLL;
                 g_rp_tap_candidate = false;
-                redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp));
+                redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp), (int)lroundf(g_rp_pan_y_dp));
                 blood_android_request_reader_frame(host);
                 return 1;
             }
@@ -2273,12 +2289,16 @@ static int blood_android_handle_motion(
                 if (g_rp_zoom_f > 300.0f) g_rp_zoom_f = 300.0f;
                 if (g_rp_zoom_f > 105.0f) {
                     g_rp_pan_x_dp += dx;
-                    if (g_rp_pan_x_dp < -1000.0f) g_rp_pan_x_dp = -1000.0f;
-                    if (g_rp_pan_x_dp > 1000.0f) g_rp_pan_x_dp = 1000.0f;
+                    g_rp_pan_y_dp += dy;
+                    if (g_rp_pan_x_dp < -2000.0f) g_rp_pan_x_dp = -2000.0f;
+                    if (g_rp_pan_x_dp > 2000.0f) g_rp_pan_x_dp = 2000.0f;
+                    if (g_rp_pan_y_dp < -3000.0f) g_rp_pan_y_dp = -3000.0f;
+                    if (g_rp_pan_y_dp > 3000.0f) g_rp_pan_y_dp = 3000.0f;
                 } else {
                     g_rp_pan_x_dp = 0.0f;
+                    g_rp_pan_y_dp = 0.0f;
                 }
-                redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp));
+                redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp), (int)lroundf(g_rp_pan_y_dp));
                 blood_android_request_reader_frame(host);
                 return 1;
             }
@@ -2314,9 +2334,20 @@ static int blood_android_handle_motion(
                 g_rp_dtap_pending = false;
                 uint64_t elapsed = now_ns > g_rp_dtap_down_ns ? (now_ns - g_rp_dtap_down_ns) : 0uLL;
                 if (elapsed <= 400000000uLL) {
-                    g_rp_zoom_f = g_rp_zoom_f > 110.0f ? 100.0f : 175.0f;
-                    if (g_rp_zoom_f <= 100.0f) g_rp_pan_x_dp = 0.0f;
-                    redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp));
+                    if (g_rp_zoom_f > 110.0f) {
+                        g_rp_zoom_f = 100.0f;
+                        g_rp_pan_x_dp = 0.0f;
+                        g_rp_pan_y_dp = 0.0f;
+                    } else {
+                        g_rp_zoom_f = 175.0f;
+                        float vw_dp = host->scale > 0.0f ? (float)host->width_px / host->scale : 360.0f;
+                        float vh_dp = host->scale > 0.0f ? (float)host->height_px / host->scale : 720.0f;
+                        float dx = g_rp_dtap_down_x - vw_dp * 0.5f;
+                        float dy = g_rp_dtap_down_y - vh_dp * 0.5f;
+                        g_rp_pan_x_dp = -dx * 0.75f;
+                        g_rp_pan_y_dp = -dy * 0.75f;
+                    }
+                    redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp), (int)lroundf(g_rp_pan_y_dp));
                     redspine_android_platform_reader_gesture_idle();
                     blood_android_request_reader_frame(host);
                 }
@@ -2645,6 +2676,14 @@ static int blood_android_handle_key(BloodAndroidHost *host, const AInputEvent *e
         case AKEYCODE_DPAD_DOWN:    wire_key = UI_KEY_DOWN; break;
         case AKEYCODE_DPAD_LEFT:    wire_key = UI_KEY_LEFT; break;
         case AKEYCODE_DPAD_RIGHT:   wire_key = UI_KEY_RIGHT; break;
+        case AKEYCODE_PAGE_UP:      wire_key = UI_KEY_PAGE_UP; break;
+        case AKEYCODE_PAGE_DOWN:    wire_key = UI_KEY_PAGE_DOWN; break;
+        case AKEYCODE_VOLUME_UP:
+            if (!redspine_android_reader_fullscreen_is_active()) return 0;
+            wire_key = UI_KEY_F11; break;
+        case AKEYCODE_VOLUME_DOWN:
+            if (!redspine_android_reader_fullscreen_is_active()) return 0;
+            wire_key = UI_KEY_F12; break;
         case AKEYCODE_BACK:         return blood_android_handle_back(host, ev, true);
         default:
             // Leave system keys (Home, Volume, etc.) unhandled for Android.

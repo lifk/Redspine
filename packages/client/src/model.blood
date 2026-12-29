@@ -55,6 +55,7 @@ pub enum Await {
     CreateChapter
     DeleteChapter
     ChapterProgress
+    ReaderProgress
     ReaderManifest
     SourceReaderPages
     ReadStatus
@@ -397,6 +398,11 @@ pub struct CbzPageItem {
     pub crop_y: u64 = 0u64
     pub crop_h: u64 = 0u64
     pub asset_id: str = ""
+}
+
+pub struct ReaderWorkPrefs {
+    pub work_id: str = ""
+    pub mode: str = ""
 }
 
 pub struct ReaderChapterSpan {
@@ -948,6 +954,9 @@ pub struct Model {
     pub reader_chrome_open: bool = false
     pub reader_zoom_pct: u64 = 100u64
     pub reader_pan_x: f32 = 0.0
+    pub reader_pan_y: f32 = 0.0
+    pub reader_paged_drag_last_dx: f32 = 0.0
+    pub reader_paged_drag_last_dy: f32 = 0.0
     pub reader_mode: str = "vertical"
     pub reader_window_start: u64 = 0u64
     pub reader_status_synced: bool = false
@@ -958,6 +967,63 @@ pub struct Model {
     pub reader_next_chapter_label: str = ""
     pub reader_next_asset_id: str = ""
     pub reader_text_theme: u8 = 0u8
+    pub reader_chapter_list_open: bool = false
+    pub reader_settings_open: bool = false
+    pub reader_page_actions_open: bool = false
+    pub reader_tap_hint_open: bool = false
+    pub reader_page_action_notice: str = ""
+    pub reader_jump_token: u64 = 0u64
+    pub reader_jump_page: u64 = 0u64
+    pub reader_bookmarked_chapters: Vec<str> = []
+    pub reader_paged_transition: bool = false
+    pub reader_paged_dragging: bool = false
+    pub reader_paged_drag_dx: f32 = 0.0
+    pub reader_viewport_w: f32 = 0.0
+    pub reader_viewport_h: f32 = 0.0
+    pub app_reader_default_mode: str = "vertical"
+    pub app_reader_align: u64 = 0u64
+    pub app_reader_double_tap: bool = true
+    pub app_reader_keep_awake: bool = true
+    pub app_reader_show_progress: bool = true
+    pub app_reader_tap_zone: str = "default"
+    pub app_reader_fit_mode: str = "fit_width"
+    pub app_reader_auto_scroll: bool = false
+    pub app_reader_auto_scroll_ms: u64 = 3000u64
+    pub app_reader_wifi_only: bool = true
+    pub app_reader_tap_hint_seen: bool = false
+    pub app_reader_volume_invert: bool = false
+    pub app_reader_brightness_pct: u64 = 100u64
+    pub network_metered: bool = false
+    pub system_font_scale_milli: u64 = 1000u64
+    pub reader_page_errors: Vec<u64> = []
+    pub reader_page_loading: Vec<u64> = []
+    pub reader_retry_nonce: u64 = 0u64
+    pub reader_work_prefs: Vec<ReaderWorkPrefs> = []
+    pub reader_resume_page: u64 = 0u64
+    pub reader_resume_scroll_y: f32 = 0.0
+    pub reader_restore_scroll_y: f32 = 0.0
+    pub reader_restore_token: u64 = 0u64
+    pub reader_latest_span: u64 = 0u64
+    pub reader_latest_page: u64 = 0u64
+    pub reader_latest_total: u64 = 0u64
+    pub reader_latest_scroll: f64 = 0.0
+    pub reader_latest_dirty: bool = false
+    pub reader_latest_gen: u64 = 0u64
+    pub reader_latest_due_ns: u64 = 0u64
+    pub reader_latest_valid: bool = false
+    pub reader_pending_span: u64 = 0u64
+    pub reader_pending_page: u64 = 0u64
+    pub reader_pending_total: u64 = 0u64
+    pub reader_pending_scroll: f64 = 0.0
+    pub reader_pending_chapter_id: str = ""
+    pub reader_pending_valid: bool = false
+    pub reader_progress_busy: bool = false
+    pub reader_progress_inflight_pending: bool = false
+    pub reader_progress_inflight_gen: u64 = 0u64
+    pub reader_progress_sending_chapter_id: str = ""
+    pub reader_progress_last_flush_ns: u64 = 0u64
+    pub reader_progress_retry_after_ns: u64 = 0u64
+    pub reader_progress_error: str = ""
     pub work_media_kind_draft: str = ""
     pub new_chapter_number: str = ""
     pub new_chapter_label: str = ""
@@ -4959,9 +5025,527 @@ pub fn Model.toggle_work_chapters_order(mut m: Model) {
     m.work_chapters_newest_first = !m.work_chapters_newest_first
 }
 
+pub fn reader_vec_has(v: Vec<u64>, x: u64) -> bool {
+    for i in 0..v.len() {
+        if v[i] == x { return true }
+    }
+    false
+}
+
+pub fn reader_vec_remove(mut v: Vec<u64>, x: u64) {
+    let next: Vec<u64> = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        if v[i] != x { next.push(v[i]) }
+    }
+    v = move next
+}
+
+pub fn reader_page_is_loading(s: Model, page: u64) -> bool {
+    reader_vec_has(s.reader_page_loading.clone(), page)
+}
+
+pub fn reader_page_has_error(s: Model, page: u64) -> bool {
+    reader_vec_has(s.reader_page_errors.clone(), page)
+}
+
+pub fn Model.reader_page_loading_mark(mut m: Model, page: u64) {
+    if !reader_vec_has(m.reader_page_loading.clone(), page) { m.reader_page_loading.push(page) }
+}
+
+pub fn Model.reader_page_loaded_mark(mut m: Model, page: u64) {
+    reader_vec_remove(mut m.reader_page_loading, page)
+    reader_vec_remove(mut m.reader_page_errors, page)
+}
+
+pub fn Model.reader_page_failed_mark(mut m: Model, page: u64) {
+    reader_vec_remove(mut m.reader_page_loading, page)
+    if !reader_vec_has(m.reader_page_errors.clone(), page) { m.reader_page_errors.push(page) }
+}
+
+pub fn Model.reader_retry_page(mut m: Model, page: u64) {
+    m.reader_retry_nonce = m.reader_retry_nonce + 1u64
+    reader_vec_remove(mut m.reader_page_errors, page)
+    if !reader_vec_has(m.reader_page_loading.clone(), page) { m.reader_page_loading.push(page) }
+}
+
+pub fn Model.reader_retry_visible_pages(mut m: Model) {
+    m.reader_retry_nonce = m.reader_retry_nonce + 1u64
+    m.reader_page_errors.clear()
+    m.reader_page_loading.clear()
+    for i in 0..m.reader_pages.len() {
+        if i >= m.reader_window_start && i < m.reader_window_start + 25u64 {
+            m.reader_page_loading.push(i)
+        }
+    }
+}
+
+pub fn Model.reader_pages_reset_state(mut m: Model) {
+    m.reader_page_errors.clear()
+    m.reader_page_loading.clear()
+}
+
+pub fn reader_prefetch_limited(s: Model) -> bool {
+    s.network_metered && s.app_reader_wifi_only
+}
+
+pub fn reader_prefetch_window(s: Model) -> (u64, u64) {
+    let paged = reader_mode_is_paged(s.reader_mode.clone())
+    if paged { return (2u64, 2u64) }
+    if reader_prefetch_limited(s) { return (3u64, 1u64) }
+    (8u64, 4u64)
+}
+
+pub fn Model.app_set_reader_wifi_only(mut m: Model, enabled: bool) {
+    if m.app_reader_wifi_only == enabled { return }
+    m.app_reader_wifi_only = enabled
+    m.app_reader_prefs_dirty = true
+}
+pub fn Model.reader_close_overlays(mut m: Model) {
+    m.reader_chapter_list_open = false
+    m.reader_settings_open = false
+    m.reader_page_actions_open = false
+}
+
+pub fn Model.reader_open_chapter(mut m: Model, chapter_id: str) {
+    let cid = chapter_id.trim().clone()
+    if cid.len() == 0u64 { return }
+    m.reader_close_overlays()
+    let found = false
+    for i in 0..m.work_chapters.len() {
+        if m.work_chapters[i].id == cid { found = true }
+    }
+    if found {
+        m.open_chapter_reader(cid)
+    } else {
+        m.open_source_preview_chapter(cid)
+    }
+}
+
+pub fn Model.reader_toggle_chapter_list(mut m: Model) {
+    let next = !m.reader_chapter_list_open
+    m.reader_close_overlays()
+    m.reader_chapter_list_open = next
+    m.reader_chrome_open = false
+}
+
+pub fn Model.reader_toggle_settings(mut m: Model) {
+    let next = !m.reader_settings_open
+    m.reader_close_overlays()
+    m.reader_settings_open = next
+    m.reader_chrome_open = false
+}
+
+pub fn Model.reader_toggle_page_actions(mut m: Model) {
+    let next = !m.reader_page_actions_open
+    m.reader_close_overlays()
+    m.reader_page_actions_open = next
+    m.reader_page_action_notice = ""
+    m.reader_chrome_open = false
+}
+
+pub fn Model.reader_dismiss_tap_hint(mut m: Model) {
+    if !m.reader_tap_hint_open { return }
+    m.reader_tap_hint_open = false
+    if !m.app_reader_tap_hint_seen {
+        m.app_reader_tap_hint_seen = true
+        m.app_reader_prefs_dirty = true
+    }
+}
+
+pub fn reader_is_bookmarked(s: Model, chapter_id: str) -> bool {
+    let cid = chapter_id.trim()
+    if cid.len() == 0u64 { return false }
+    for i in 0..s.reader_bookmarked_chapters.len() {
+        if s.reader_bookmarked_chapters[i] == cid { return true }
+    }
+    false
+}
+
+pub fn Model.reader_toggle_bookmark(mut m: Model) {
+    let cid = reader_active_chapter_id(m)
+    if cid.len() == 0u64 { return }
+    let next: Vec<str> = Vec.new<str>()
+    let existed = false
+    for i in 0..m.reader_bookmarked_chapters.len() {
+        let b = m.reader_bookmarked_chapters[i].clone()
+        if b == cid {
+            existed = true
+        } else {
+            next.push(b)
+        }
+    }
+    if !existed { next.push(cid.clone()) }
+    m.reader_bookmarked_chapters = move next
+    m.app_reader_prefs_dirty = true
+    m.reader_page_action_notice = if existed { "Bookmark removed".clone() } else { "Chapter bookmarked".clone() }
+}
+
+pub fn Model.reader_jump_to_global_page(mut m: Model, page: u64) {
+    let np = m.reader_pages.len()
+    if np == 0u64 { return }
+    let target = if page >= np { np - 1u64 } else { page }
+    m.reader_current_page = target
+    m.reader_paged_transition = false
+    m.reader_center_window(1u64)
+    m.reader_note_current_page(0u64)
+    if reader_mode_is_paged(m.reader_mode.clone()) {
+        m.reader_maybe_load_next()
+    } else {
+        m.reader_jump_page = target
+        m.reader_jump_token = m.reader_jump_token + 1u64
+    }
+}
+
+pub fn Model.reader_jump_to_span_page(mut m: Model, local: u64) {
+    let b = reader_active_span_bounds(m)
+    let first = b.0
+    let total = b.1
+    if total == 0u64 { return }
+    let local_c = if local >= total { total - 1u64 } else { local }
+    m.reader_jump_to_global_page(first + local_c)
+}
+
+pub fn Model.reader_jump_fraction(mut m: Model, ratio: f32) {
+    let total = reader_active_page_total(m)
+    if total == 0u64 { return }
+    let r = ui_clamp_ratio(ratio)
+    let local = (r * (total - 1u64).to_f32()).to_u64()
+    m.reader_jump_to_span_page(local)
+}
+
+pub fn Model.reader_step_forward(mut m: Model) -> bool {
+    if reader_mode_is_paged(m.reader_mode.clone()) {
+        return m.reader_page_next()
+    }
+    let total = reader_active_page_total(m)
+    let local = reader_active_local_page(m)
+    if local + 1u64 >= total { return false }
+    m.reader_jump_to_span_page(local + 1u64)
+    true
+}
+
+pub fn Model.reader_step_back(mut m: Model) -> bool {
+    if reader_mode_is_paged(m.reader_mode.clone()) {
+        return m.reader_page_prev()
+    }
+    let local = reader_active_local_page(m)
+    if local == 0u64 { return false }
+    m.reader_jump_to_span_page(local - 1u64)
+    true
+}
+
+pub fn Model.reader_volume_key(mut m: Model, up: bool) {
+    let forward = if m.app_reader_volume_invert { up } else { !up }
+    if forward { let _ = m.reader_step_forward() } else { let _ = m.reader_step_back() }
+}
+
+pub fn reader_current_page_url(s: Model) -> str {
+    let np = s.reader_pages.len()
+    if np == 0u64 { return "".clone() }
+    let pi = if s.reader_current_page < np { s.reader_current_page } else { np - 1u64 }
+    let pg = s.reader_pages[pi]
+    if s.reader_asset_id.len() > 0u64 {
+        let aid = if pg.asset_id.len() > 0u64 { pg.asset_id.clone() } else { s.reader_asset_id.clone() }
+        return cbz_page_url(aid, pg.index)
+    }
+    if s.reader_source_id.len() > 0u64 {
+        return source_page_proxy_url(s.reader_source_id.clone(), pg)
+    }
+    "".clone()
+}
+
+pub fn Model.reader_download_page(mut m: Model) {
+    if m.download_busy { return }
+    let url = reader_current_page_url(m)
+    if url.len() == 0u64 {
+        m.reader_page_action_notice = "No image is available for this page".clone()
+        return
+    }
+    let np = m.reader_pages.len()
+    let pi = if m.reader_current_page < np { m.reader_current_page } else { np - 1u64 }
+    let local = reader_active_local_page(m) + 1u64
+    let name = "page_"
+    name.push_u64(local)
+    name.push(".jpg")
+    m.download_asset_id = "reader-page".clone()
+    m.download_saved_name = ""
+    m.download_saved_uri = ""
+    m.want_share_download = false
+    m.download_busy = true
+    m.download_error = ""
+    m.download_notice = ""
+    m.download_asset_name = name
+    m.download_asset_mime = "image/jpeg".clone()
+    m.reader_page_action_notice = "Saving page image…".clone()
+    let req_id = m.outbox.enqueue("DOWNLOAD", url, "", "", .Download)
+    if req_id == 0u64 {
+        m.download_busy = false
+        m.download_error = "A request is already in progress. Try again."
+    }
+}
+
+pub fn Model.app_set_reader_keep_awake(mut m: Model, enabled: bool) {
+    if m.app_reader_keep_awake == enabled { return }
+    m.app_reader_keep_awake = enabled
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.app_set_reader_volume_invert(mut m: Model, enabled: bool) {
+    if m.app_reader_volume_invert == enabled { return }
+    m.app_reader_volume_invert = enabled
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.app_set_reader_tap_zone(mut m: Model, zone: str) {
+    let next = if zone == "inverted" || zone == "disabled" { zone.clone() } else { "default".clone() }
+    if m.app_reader_tap_zone == next { return }
+    m.app_reader_tap_zone = next
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.app_set_reader_auto_scroll(mut m: Model, enabled: bool) {
+    if m.app_reader_auto_scroll == enabled { return }
+    m.app_reader_auto_scroll = enabled
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.app_reader_brightness_step(mut m: Model, delta: i64) {
+    let cur = m.app_reader_brightness_pct.to_i64()
+    let mut_next = cur + delta
+    if mut_next < 30i64 { mut_next = 30i64 }
+    if mut_next > 100i64 { mut_next = 100i64 }
+    let next = mut_next.to_u64()
+    if next == m.app_reader_brightness_pct { return }
+    m.app_reader_brightness_pct = next
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn reader_supports_auto_scroll(s: Model) -> bool {
+    !reader_mode_is_paged(s.reader_mode.clone())
+}
+pub fn reader_action_font_pt(base_pt: f32, scale_milli: u64) -> f32 {
+    let s = if scale_milli < 800u64 { 800u64 } else if scale_milli > 2000u64 { 2000u64 } else { scale_milli }
+    base_pt * s.to_f32() / 1000.0
+}
+
+pub fn reader_theme_label(theme: u64) -> str {
+    if theme == 1u64 { "Sepia".clone() }
+    else if theme == 2u64 { "Paper".clone() }
+    else if theme == 3u64 { "OLED".clone() }
+    else if theme == 4u64 { "Warm".clone() }
+    else { "Obsidian".clone() }
+}
+
 pub fn Model.cycle_reader_text_theme(mut m: Model) {
-    let next: u8 = if m.reader_text_theme == 0u8 { 1u8 } else if m.reader_text_theme == 1u8 { 2u8 } else { 0u8 }
-    m.reader_text_theme = next
+    let next: u64 = if m.app_reader_theme >= 4u64 { 0u64 } else { m.app_reader_theme + 1u64 }
+    m.app_reader_theme = next
+    m.reader_text_theme = next.to_u8()
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn reader_mode_normalize(mode: str) -> str {
+    if mode == "rtl" || mode == "ltr" || mode == "spread" || mode == "vertical" { return mode.clone() }
+    "vertical".clone()
+}
+
+pub fn reader_mode_for_work(s: Model, work_id: str) -> str {
+    let wid = work_id.trim()
+    if wid.len() > 0u64 {
+        for i in 0..s.reader_work_prefs.len() {
+            let wp = s.reader_work_prefs[i]
+            if wp.work_id == wid && wp.mode.len() > 0u64 { return wp.mode.clone() }
+        }
+    }
+    reader_mode_normalize(s.app_reader_default_mode.clone())
+}
+
+pub fn reader_work_has_override(s: Model, work_id: str) -> bool {
+    let wid = work_id.trim()
+    if wid.len() == 0u64 { return false }
+    for i in 0..s.reader_work_prefs.len() {
+        if s.reader_work_prefs[i].work_id == wid { return true }
+    }
+    false
+}
+
+pub fn Model.set_reader_default_mode(mut m: Model, mode: str) {
+    let norm = reader_mode_normalize(mode)
+    if m.app_reader_default_mode == norm { return }
+    m.app_reader_default_mode = norm
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.clear_reader_work_mode(mut m: Model, work_id: str) {
+    let wid = work_id.trim().clone()
+    if wid.len() == 0u64 { return }
+    let next: Vec<ReaderWorkPrefs> = Vec.with_capacity(m.reader_work_prefs.len())
+    let removed = false
+    for i in 0..m.reader_work_prefs.len() {
+        let wp = m.reader_work_prefs[i].clone()
+        if wp.work_id == wid {
+            removed = true
+        } else {
+            next.push(wp)
+        }
+    }
+    if removed {
+        m.reader_work_prefs = move next
+        m.app_reader_prefs_dirty = true
+        if m.reader_open && m.reader_work_id == wid && !m.reader_is_text_chapter_local() {
+            m.reader_mode = reader_mode_normalize(m.app_reader_default_mode.clone())
+        }
+    }
+}
+
+pub fn Model.reader_set_mode_internal(mut m: Model, mode: str, persist: bool) {
+    let norm = reader_mode_normalize(mode)
+    if norm != "vertical" && m.reader_is_text_chapter_local() { return }
+    m.reader_mode = norm.clone()
+    m.reader_pan_x = 0.0
+    m.reader_pan_y = 0.0
+    if !persist { return }
+    if m.reader_open && m.reader_work_id.len() > 0u64 {
+        let wid = m.reader_work_id.clone()
+        let next: Vec<ReaderWorkPrefs> = Vec.with_capacity(m.reader_work_prefs.len() + 1u64)
+        let found = false
+        for i in 0..m.reader_work_prefs.len() {
+            let wp = m.reader_work_prefs[i].clone()
+            if wp.work_id == wid {
+                next.push(ReaderWorkPrefs { work_id: wp.work_id.clone(), mode: norm.clone() })
+                found = true
+            } else {
+                next.push(wp)
+            }
+        }
+        if !found { next.push(ReaderWorkPrefs { work_id: wid, mode: norm.clone() }) }
+        m.reader_work_prefs = move next
+        m.app_reader_prefs_dirty = true
+        return
+    }
+    m.set_reader_default_mode(norm)
+}
+
+pub fn shared_reader_prefs_text(s: Model) -> str {
+    let out = "version=1\n"
+    out.push("theme=${s.app_reader_theme}\n")
+    out.push("font_family=${s.app_reader_font_family}\n")
+    out.push("two_col=${if s.app_reader_two_col { "1" } else { "0" }}\n")
+    out.push("font=${s.app_reader_font}\n")
+    out.push("line_milli=${s.app_reader_line_milli}\n")
+    out.push("margin=${s.app_reader_margin}\n")
+    out.push("para_milli=${s.app_reader_para_milli}\n")
+    out.push("continuous=${if s.app_reader_continuous { "1" } else { "0" }}\n")
+    out.push("align=${s.app_reader_align}\n")
+    out.push("default_mode=${s.app_reader_default_mode}\n")
+    out.push("double_tap=${if s.app_reader_double_tap { "1" } else { "0" }}\n")
+    out.push("keep_awake=${if s.app_reader_keep_awake { "1" } else { "0" }}\n")
+    out.push("show_progress=${if s.app_reader_show_progress { "1" } else { "0" }}\n")
+    out.push("tap_zone=${s.app_reader_tap_zone}\n")
+    out.push("fit_mode=${s.app_reader_fit_mode}\n")
+    out.push("auto_scroll=${if s.app_reader_auto_scroll { "1" } else { "0" }}\n")
+    out.push("auto_scroll_ms=${s.app_reader_auto_scroll_ms}\n")
+    out.push("wifi_only=${if s.app_reader_wifi_only { "1" } else { "0" }}\n")
+    out.push("tap_hint_seen=${if s.app_reader_tap_hint_seen { "1" } else { "0" }}\n")
+    out.push("volume_invert=${if s.app_reader_volume_invert { "1" } else { "0" }}\n")
+    out.push("brightness=${s.app_reader_brightness_pct}\n")
+    for i in 0..s.reader_bookmarked_chapters.len() {
+        let b = s.reader_bookmarked_chapters[i]
+        if b.len() > 0u64 { out.push("bookmark=${b}\n") }
+    }
+    for i in 0..s.reader_work_prefs.len() {
+        let wp = s.reader_work_prefs[i]
+        if wp.work_id.len() > 0u64 && wp.mode.len() > 0u64 {
+            out.push("override=${wp.work_id}|${wp.mode}\n")
+        }
+    }
+    out
+}
+
+priv fn prefs_u64(v: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(v.trim())? } catch { _ => fallback }
+}
+
+priv fn prefs_bool(v: str) -> bool {
+    v.trim() == "1"
+}
+
+pub fn Model.apply_shared_reader_prefs_text(mut m: Model, raw: str) {
+    if raw.trim().len() == 0u64 { return }
+    let lines: Vec<str> = std.text.split(raw, "\n")
+    let overrides: Vec<ReaderWorkPrefs> = Vec.new<ReaderWorkPrefs>()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 { continue }
+        let parts: Vec<str> = std.text.split(line, "=")
+        if parts.len() < 2u64 { continue }
+        let key = parts[0u64].trim()
+        let val = parts[1u64].trim()
+        if key == "theme" {
+            let t = prefs_u64(val, 0u64)
+            m.app_reader_theme = if t <= 4u64 { t } else { 0u64 }
+            m.reader_text_theme = m.app_reader_theme.to_u8()
+        } else if key == "font_family" {
+            let f = prefs_u64(val, 0u64)
+            m.app_reader_font_family = if f <= 2u64 { f } else { 0u64 }
+        } else if key == "two_col" {
+            m.app_reader_two_col = prefs_bool(val)
+        } else if key == "font" {
+            let f = prefs_u64(val, 16u64)
+            m.app_reader_font = if f < 10u64 { 10u64 } else if f > 36u64 { 36u64 } else { f }
+        } else if key == "line_milli" {
+            let l = prefs_u64(val, 1400u64)
+            m.app_reader_line_milli = if l < 1000u64 { 1000u64 } else if l > 2600u64 { 2600u64 } else { l }
+        } else if key == "margin" {
+            let mg = prefs_u64(val, 16u64)
+            m.app_reader_margin = if mg < 4u64 { 4u64 } else if mg > 64u64 { 64u64 } else { mg }
+        } else if key == "para_milli" {
+            let pg = prefs_u64(val, 500u64)
+            m.app_reader_para_milli = if pg > 2000u64 { 2000u64 } else { pg }
+        } else if key == "continuous" {
+            m.app_reader_continuous = prefs_bool(val)
+        } else if key == "align" {
+            let a = prefs_u64(val, 0u64)
+            m.app_reader_align = if a <= 3u64 { a } else { 0u64 }
+        } else if key == "default_mode" {
+            m.app_reader_default_mode = reader_mode_normalize(val)
+        } else if key == "double_tap" {
+            m.app_reader_double_tap = prefs_bool(val)
+        } else if key == "keep_awake" {
+            m.app_reader_keep_awake = prefs_bool(val)
+        } else if key == "show_progress" {
+            m.app_reader_show_progress = prefs_bool(val)
+        } else if key == "tap_zone" {
+            if val.len() > 0u64 { m.app_reader_tap_zone = val.clone() }
+        } else if key == "fit_mode" {
+            if val.len() > 0u64 { m.app_reader_fit_mode = val.clone() }
+        } else if key == "auto_scroll" {
+            m.app_reader_auto_scroll = prefs_bool(val)
+        } else if key == "auto_scroll_ms" {
+            let ms = prefs_u64(val, 3000u64)
+            m.app_reader_auto_scroll_ms = if ms < 500u64 { 500u64 } else if ms > 20000u64 { 20000u64 } else { ms }
+        } else if key == "wifi_only" {
+            m.app_reader_wifi_only = prefs_bool(val)
+        } else if key == "tap_hint_seen" {
+            m.app_reader_tap_hint_seen = prefs_bool(val)
+        } else if key == "volume_invert" {
+            m.app_reader_volume_invert = prefs_bool(val)
+        } else if key == "brightness" {
+            let b = prefs_u64(val, 100u64)
+            m.app_reader_brightness_pct = if b < 30u64 { 30u64 } else if b > 100u64 { 100u64 } else { b }
+        } else if key == "bookmark" {
+            if val.len() > 0u64 { m.reader_bookmarked_chapters.push(val.clone()) }
+        } else if key == "override" {
+            let kv: Vec<str> = std.text.split(val, "|")
+            if kv.len() >= 2u64 {
+                let wid = kv[0u64].trim().clone()
+                if wid.len() > 0u64 {
+                    overrides.push(ReaderWorkPrefs { work_id: wid, mode: reader_mode_normalize(kv[1u64].trim()) })
+                }
+            }
+        }
+    }
+    if overrides.len() > 0u64 { m.reader_work_prefs = move overrides }
+    m.app_reader_prefs_dirty = false
 }
 
 pub fn Model.toggle_explore_shelf_sort(mut m: Model) {
@@ -7030,23 +7614,9 @@ priv fn Model.set_local_chapter_status(mut m: Model, chapter_id: str, status: st
     m.work_chapters = move next
 }
 
-priv fn Model.sync_reader_reading(mut m: Model) {
-    if !m.reader_open || m.reader_status_synced || m.chapter_busy { return }
-    let cid = m.reader_chapter_id.clone()
-    let wid = if m.reader_work_id.len() > 0u64 { m.reader_work_id.clone() } else { m.work_detail_id.clone() }
-    if cid.len() == 0u64 || wid.len() == 0u64 { return }
-    let body = chapter_progress_body(m.reader_current_page, m.reader_page_count, 0.0, "reading")
-    let path = work_chapter_progress_path(wid, cid.clone())
-    let rid = m.outbox.enqueue("PUT", path, body, m.csrf, .ChapterProgress)
-    if rid == 0u64 { return }
-    m.chapter_busy = true
-    m.chapter_error = ""
-    m.chapter_pending_id = cid
-    m.chapter_pending_status = "reading".clone()
-    m.reader_status_synced = true
-}
-
 fn Model.reset_reader_append_state(mut m: Model) {
+    m.reader_page_errors.clear()
+    m.reader_page_loading.clear()
     m.reader_spans.clear()
     m.reader_next_busy = false
     m.reader_next_error = ""
@@ -7079,6 +7649,54 @@ pub fn reader_has_next_chapter(s: Model) -> bool {
     false
 }
 
+pub fn reader_next_span_label(s: Model) -> str {
+    if s.reader_spans.len() == 0u64 { return "".clone() }
+    let i = reader_active_span_index(s)
+    if i + 1u64 < s.reader_spans.len() {
+        let lbl = s.reader_spans[i + 1u64].chapter_label.trim().clone()
+        if lbl.len() > 0u64 { return lbl }
+        return "Next chapter".clone()
+    }
+    if s.reader_next_chapter_label.len() > 0u64 { return s.reader_next_chapter_label.clone() }
+    let cid = reader_active_chapter_id(s)
+    if cid.len() == 0u64 { return "Next chapter".clone() }
+    if s.reader_work_id.len() == 0u64 && s.reader_preview_chapter_id.len() > 0u64 {
+        for i in 0..s.source_chapters.len() {
+            if s.source_chapters[i].remote_id == cid && i + 1u64 < s.source_chapters.len() {
+                let ch = s.source_chapters[i + 1u64]
+                if ch.chapter_label.len() > 0u64 { return ch.chapter_label.clone() }
+                if ch.title.len() > 0u64 { return ch.title.clone() }
+            }
+        }
+        return "Next chapter".clone()
+    }
+    for i in 0..s.work_chapters.len() {
+        if s.work_chapters[i].id == cid && i + 1u64 < s.work_chapters.len() {
+            let ch = s.work_chapters[i + 1u64]
+            if ch.chapter_label.len() > 0u64 { return ch.chapter_label.clone() }
+            if ch.title.len() > 0u64 { return ch.title.clone() }
+        }
+    }
+    "Next chapter".clone()
+}
+
+pub fn reader_active_has_next(s: Model) -> bool {
+    let cid = reader_active_chapter_id(s)
+    if cid.len() == 0u64 { return false }
+    if s.reader_work_id.len() == 0u64 && s.reader_preview_chapter_id.len() > 0u64 {
+        let n = s.source_chapters.len()
+        for i in 0..n {
+            if s.source_chapters[i].remote_id == cid { return i + 1u64 < n }
+        }
+        return false
+    }
+    let n = s.work_chapters.len()
+    for i in 0..n {
+        if s.work_chapters[i].id == cid { return i + 1u64 < n }
+    }
+    false
+}
+
 pub fn reader_boundary_label(s: Model, page: u64) -> str {
     if page == 0u64 { return "".clone() }
     for i in 0..s.reader_spans.len() {
@@ -7100,6 +7718,251 @@ pub fn reader_last_span_page_info(s: Model) -> (str, u64, u64) {
         return (sp.chapter_id.clone(), clamped, pc)
     }
     (s.reader_chapter_id.clone(), s.reader_current_page, if s.reader_page_count > 0u64 { s.reader_page_count } else { 0u64 })
+}
+
+pub fn reader_active_span_index(s: Model) -> u64 {
+    let n = s.reader_spans.len()
+    if n == 0u64 { return 0u64 }
+    let page = s.reader_current_page
+    for i in 0..n {
+        let sp = s.reader_spans[i]
+        let start = sp.first_page
+        let count = if sp.page_count > 0u64 { sp.page_count } else { 1u64 }
+        if page >= start && page < start + count { return i }
+    }
+    n - 1u64
+}
+
+pub fn reader_active_span_first_page(s: Model) -> u64 {
+    if s.reader_spans.len() == 0u64 { return 0u64 }
+    let i = reader_active_span_index(s)
+    s.reader_spans[i].first_page
+}
+
+pub fn reader_active_chapter_id(s: Model) -> str {
+    if s.reader_spans.len() > 0u64 {
+        let i = reader_active_span_index(s)
+        let id = s.reader_spans[i].chapter_id.clone()
+        if id.len() > 0u64 { return id }
+    }
+    if s.reader_chapter_id.len() > 0u64 { return s.reader_chapter_id.clone() }
+    s.reader_preview_chapter_id.clone()
+}
+
+pub fn reader_active_chapter_label(s: Model) -> str {
+    if s.reader_spans.len() > 0u64 {
+        let i = reader_active_span_index(s)
+        let lbl = s.reader_spans[i].chapter_label.trim().clone()
+        if lbl.len() > 0u64 { return lbl }
+    }
+    if s.reader_chapter_label.len() > 0u64 { return s.reader_chapter_label.clone() }
+    "Chapter".clone()
+}
+
+pub fn reader_active_local_page(s: Model) -> u64 {
+    if s.reader_spans.len() == 0u64 { return s.reader_current_page }
+    let i = reader_active_span_index(s)
+    let first = s.reader_spans[i].first_page
+    if s.reader_current_page >= first { s.reader_current_page - first } else { 0u64 }
+}
+
+pub fn reader_active_page_total(s: Model) -> u64 {
+    if s.reader_spans.len() > 0u64 {
+        let i = reader_active_span_index(s)
+        let pc = s.reader_spans[i].page_count
+        if pc > 0u64 { return pc }
+        return 1u64
+    }
+    if s.reader_page_count > 0u64 { return s.reader_page_count }
+    if s.reader_pages.len() > 0u64 { return s.reader_pages.len() }
+    1u64
+}
+
+pub fn reader_active_span_count(s: Model) -> u64 { s.reader_spans.len() }
+
+pub fn reader_active_is_last_span(s: Model) -> bool {
+    if s.reader_spans.len() == 0u64 { return true }
+    reader_active_span_index(s) + 1u64 == s.reader_spans.len()
+}
+
+priv fn reader_span_chapter_id(s: Model, span: u64) -> str {
+    if span < s.reader_spans.len() {
+        let id = s.reader_spans[span].chapter_id.clone()
+        if id.len() > 0u64 { return id }
+    }
+    if s.reader_chapter_id.len() > 0u64 { return s.reader_chapter_id.clone() }
+    s.reader_preview_chapter_id.clone()
+}
+
+priv fn Model.reader_progress_reset_latest(mut m: Model) {
+    m.reader_latest_span = 0u64
+    m.reader_latest_page = 0u64
+    m.reader_latest_total = 0u64
+    m.reader_latest_scroll = 0.0
+    m.reader_latest_dirty = false
+    m.reader_latest_gen = m.reader_latest_gen + 1u64
+    m.reader_latest_due_ns = 0u64
+    m.reader_latest_valid = false
+}
+
+priv fn Model.reader_queue_current_latest(mut m: Model) {
+    if !m.reader_latest_valid || !m.reader_latest_dirty { return }
+    if m.reader_pending_valid { return }
+    m.reader_pending_valid = true
+    m.reader_pending_span = m.reader_latest_span
+    m.reader_pending_page = m.reader_latest_page
+    m.reader_pending_total = m.reader_latest_total
+    m.reader_pending_scroll = m.reader_latest_scroll
+    m.reader_pending_chapter_id = reader_span_chapter_id(m, m.reader_latest_span)
+    m.reader_latest_dirty = false
+}
+
+pub fn Model.reader_note_progress(mut m: Model, now_ns: u64, span: u64, page: u64, total: u64, scroll_y: f32) {
+    if !m.reader_open || m.reader_work_id.len() == 0u64 || m.reader_chapter_id.len() == 0u64 { return }
+    let scroll_v: f64 = if std.f32.is_finite(scroll_y) && scroll_y > 0.0 { scroll_y.to_f64() } else { 0.0 }
+    let t = if total > 0u64 { total } else { 1u64 }
+    let p = if page >= t { t - 1u64 } else { page }
+    if m.reader_latest_valid && m.reader_latest_span != span && m.reader_latest_dirty {
+        m.reader_queue_current_latest()
+    }
+    let diff = m.reader_latest_scroll - scroll_v
+    let same = m.reader_latest_valid && m.reader_latest_span == span && m.reader_latest_page == p &&
+        m.reader_latest_total == t && diff < 0.5 && diff > -0.5
+    if same { return }
+    m.reader_latest_span = span
+    m.reader_latest_page = p
+    m.reader_latest_total = t
+    m.reader_latest_scroll = scroll_v
+    m.reader_latest_valid = true
+    m.reader_latest_dirty = true
+    m.reader_latest_gen = m.reader_latest_gen + 1u64
+    m.reader_latest_due_ns = now_ns + 1000000000u64
+}
+
+pub fn Model.reader_note_current_page(mut m: Model, now_ns: u64) {
+    if !m.reader_open || m.reader_work_id.len() == 0u64 || m.reader_chapter_id.len() == 0u64 { return }
+    let span = reader_active_span_index(m)
+    let page = reader_active_local_page(m)
+    let total = reader_active_page_total(m)
+    let scroll: f32 = if m.reader_latest_valid && m.reader_latest_span == span && m.reader_latest_page == page {
+        m.reader_latest_scroll.to_f32()
+    } else {
+        0.0
+    }
+    m.reader_note_progress(now_ns, span, page, total, scroll)
+}
+
+pub fn Model.reader_progress_flush(mut m: Model, now_ns: u64, force: bool) {
+    if m.reader_progress_busy { return }
+    if now_ns != 0u64 && m.reader_progress_retry_after_ns != 0u64 && now_ns < m.reader_progress_retry_after_ns { return }
+    if m.reader_pending_valid {
+        let page = m.reader_pending_page
+        let total = m.reader_pending_total
+        let scroll = m.reader_pending_scroll
+        let cid = m.reader_pending_chapter_id.clone()
+        if page < total && total > 0u64 && cid.len() > 0u64 && m.reader_work_id.len() > 0u64 {
+            let status = if page + 1u64 >= total { "finished".clone() } else { "reading".clone() }
+            let body = chapter_progress_body(page, total, scroll, status)
+            let path = work_chapter_progress_path(m.reader_work_id.clone(), cid.clone())
+            let rid = m.outbox.enqueue("PUT", path, body, m.csrf, .ReaderProgress)
+            if rid != 0u64 {
+                m.reader_progress_busy = true
+                m.reader_progress_inflight_pending = true
+                m.reader_progress_inflight_gen = 0u64
+                m.reader_progress_sending_chapter_id = cid
+                m.reader_progress_last_flush_ns = now_ns
+                m.reader_progress_retry_after_ns = 0u64
+                m.reader_progress_error = ""
+                return
+            }
+        } else {
+            m.reader_pending_valid = false
+        }
+        m.reader_progress_error = "Progress save pending"
+        return
+    }
+    if !m.reader_latest_dirty || !m.reader_latest_valid { return }
+    if !force && now_ns < m.reader_latest_due_ns { return }
+    let span = m.reader_latest_span
+    let cid = reader_span_chapter_id(m, span)
+    let page = m.reader_latest_page
+    let total = m.reader_latest_total
+    let scroll = m.reader_latest_scroll
+    if cid.len() == 0u64 || m.reader_work_id.len() == 0u64 {
+        m.reader_latest_dirty = false
+        return
+    }
+    let t = if total > 0u64 { total } else { 1u64 }
+    let p = if page >= t { t - 1u64 } else { page }
+    let status = if p + 1u64 >= t { "finished".clone() } else { "reading".clone() }
+    let body = chapter_progress_body(p, t, scroll, status)
+    let path = work_chapter_progress_path(m.reader_work_id.clone(), cid.clone())
+    let rid = m.outbox.enqueue("PUT", path, body, m.csrf, .ReaderProgress)
+    if rid != 0u64 {
+        m.reader_progress_busy = true
+        m.reader_progress_inflight_pending = false
+        m.reader_progress_inflight_gen = m.reader_latest_gen
+        m.reader_progress_sending_chapter_id = cid
+        m.reader_progress_last_flush_ns = now_ns
+        m.reader_progress_retry_after_ns = 0u64
+        m.reader_progress_error = ""
+    } else {
+        m.reader_latest_due_ns = now_ns + 2000000000u64
+        m.reader_progress_error = "Progress save pending"
+    }
+}
+
+priv fn Model.reader_flush_before_switch(mut m: Model, now_ns: u64) {
+    if m.reader_open && m.reader_work_id.len() > 0u64 && m.reader_chapter_id.len() > 0u64 {
+        if m.reader_latest_valid && m.reader_latest_dirty {
+            m.reader_queue_current_latest()
+        }
+        m.reader_progress_flush(now_ns, true)
+        m.reader_progress_reset_latest()
+    }
+}
+
+priv fn Model.reader_begin_pages(mut m: Model, np: u64) {
+    let rp: u64 = if np == 0u64 {
+        0u64
+    } else if m.reader_resume_page >= np {
+        np - 1u64
+    } else {
+        m.reader_resume_page
+    }
+    m.reader_current_page = rp
+    let win = 25u64
+    if rp < m.reader_window_start || rp + 1u64 > m.reader_window_start + win {
+        let half = 12u64
+        let start = if rp > half { rp - half } else { 0u64 }
+        let max_start = if np > win { np - win } else { 0u64 }
+        m.reader_window_start = if start > max_start { max_start } else { start }
+    }
+    let sy: f32 = if std.f32.is_finite(m.reader_resume_scroll_y) && m.reader_resume_scroll_y > 0.0 {
+        m.reader_resume_scroll_y
+    } else {
+        0.0
+    }
+    m.reader_restore_scroll_y = sy
+    m.reader_restore_token = m.reader_restore_token + 1u64
+    m.reader_resume_page = 0u64
+    m.reader_resume_scroll_y = 0.0
+    if np > 0u64 && m.reader_work_id.len() > 0u64 && m.reader_chapter_id.len() > 0u64 {
+        m.reader_note_progress(0u64, 0u64, rp, np, sy)
+        if m.reader_latest_valid { m.reader_latest_due_ns = 0u64 }
+        m.reader_progress_flush(0u64, true)
+    }
+}
+
+pub fn Model.reader_maybe_load_next(mut m: Model) {
+    if !m.reader_open || m.reader_next_busy || m.reader_next_error.len() > 0u64 { return }
+    if m.reader_spans.len() == 0u64 { return }
+    if !reader_active_is_last_span(m) { return }
+    let total = reader_active_page_total(m)
+    let local = reader_active_local_page(m)
+    if total > 0u64 && (local + 1u64 >= total || (total > 5u64 && local + 5u64 >= total)) {
+        m.load_next_reader_chapter()
+    }
 }
 
 pub fn Model.load_next_reader_chapter(mut m: Model) {
@@ -7190,6 +8053,12 @@ pub fn Model.load_next_reader_chapter(mut m: Model) {
 pub fn Model.open_chapter_reader(mut m: Model, chapter_id: str) {
     let cid = chapter_id.trim().clone()
     if cid.len() == 0u64 { return }
+    m.reader_flush_before_switch(0u64)
+    m.reader_progress_reset_latest()
+    m.reader_resume_page = 0u64
+    m.reader_resume_scroll_y = 0.0
+    m.reader_close_overlays()
+    m.reader_tap_hint_open = false
     m.reader_open = true
     m.reader_work_id = m.work_detail_id.clone()
     m.reader_chapter_id = cid.clone()
@@ -7200,11 +8069,15 @@ pub fn Model.open_chapter_reader(mut m: Model, chapter_id: str) {
     m.reader_pages.clear()
     m.reader_page_count = 0u64
     m.reader_current_page = 0u64
+    m.reader_paged_transition = false
+    m.reader_paged_dragging = false
+    m.reader_paged_drag_dx = 0.0
     m.reader_loading = false
     m.reader_error = ""
     m.reader_chrome_open = false
     m.reader_zoom_pct = 100u64
     m.reader_pan_x = 0.0
+    m.reader_pan_y = 0.0
     m.reader_window_start = 0u64
     m.reader_status_synced = false
     m.reset_reader_append_state()
@@ -7228,12 +8101,16 @@ pub fn Model.open_chapter_reader(mut m: Model, chapter_id: str) {
                 "Chapter".clone()
             }
             m.reader_chapter_label = lbl
-            if ch.status != "reading" {
+            m.reader_resume_page = ch.page_index
+            m.reader_resume_scroll_y = ch.scroll_y.to_f32()
+            if ch.status != "reading" && ch.status != "finished" {
                 m.set_local_chapter_status(cid.clone(), "reading")
                 m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
             }
         }
     }
+    let load_work_id = m.reader_work_id.clone()
+    m.reader_mode = reader_mode_for_work(m, load_work_id)
     if m.reader_asset_id.len() > 0u64 {
         m.reader_loading = true
         let path = cbz_manifest_path(m.reader_asset_id.clone())
@@ -7272,7 +8149,7 @@ pub fn Model.open_chapter_reader(mut m: Model, chapter_id: str) {
             m.reader_error = "No CBZ file is attached to this chapter"
         }
     }
-    if found { m.sync_reader_reading() }
+    let _ = found
 }
 
 /// Opens a chapter from the SourceBrowse preview without adding the series to the library.
@@ -7309,13 +8186,22 @@ pub fn Model.open_source_preview_chapter(mut m: Model, chapter_remote_id: str) {
     m.reader_pages.clear()
     m.reader_page_count = 0u64
     m.reader_current_page = 0u64
+    m.reader_paged_transition = false
+    m.reader_paged_dragging = false
+    m.reader_paged_drag_dx = 0.0
     m.reader_window_start = 0u64
     m.reader_loading = true
     m.reader_error = ""
     m.reader_chrome_open = false
+    m.reader_close_overlays()
+    m.reader_tap_hint_open = false
     m.reader_zoom_pct = 100u64
     m.reader_pan_x = 0.0
+    m.reader_pan_y = 0.0
+    m.reader_resume_page = 0u64
+    m.reader_resume_scroll_y = 0.0
     m.reader_status_synced = true
+    m.reader_progress_reset_latest()
     m.reset_reader_append_state()
     if sid.len() == 0u64 || series_id.len() == 0u64 {
         m.reader_loading = false
@@ -7332,6 +8218,10 @@ pub fn Model.open_source_preview_chapter(mut m: Model, chapter_remote_id: str) {
 
 pub fn Model.close_chapter_reader(mut m: Model) {
     let has_library_chapter = m.work_detail_id.len() > 0u64 && m.reader_chapter_id.len() > 0u64
+    m.reader_flush_before_switch(0u64)
+    m.reader_progress_reset_latest()
+    m.reader_resume_page = 0u64
+    m.reader_resume_scroll_y = 0.0
     m.reader_open = false
     m.reader_work_id = ""
     m.reader_chapter_id = ""
@@ -7342,32 +8232,120 @@ pub fn Model.close_chapter_reader(mut m: Model) {
     m.reader_pages.clear()
     m.reader_page_count = 0u64
     m.reader_current_page = 0u64
+    m.reader_paged_transition = false
+    m.reader_paged_dragging = false
+    m.reader_paged_drag_dx = 0.0
     m.reader_loading = false
     m.reader_error = ""
     m.reader_chrome_open = false
+    m.reader_close_overlays()
+    m.reader_tap_hint_open = false
     m.reader_zoom_pct = 100u64
     m.reader_pan_x = 0.0
+    m.reader_pan_y = 0.0
     m.reader_window_start = 0u64
     m.reader_status_synced = false
     m.reset_reader_append_state()
     if has_library_chapter { m.refresh_work_chapters() }
 }
 
+pub fn reader_zoom_clamp(z: u64) -> u64 {
+    if z < 50u64 { 50u64 } else if z > 300u64 { 300u64 } else { z }
+}
+
 pub fn Model.zoom_reader_in(mut m: Model) {
-    let next = m.reader_zoom_pct + 25u64
-    m.reader_zoom_pct = if next > 300u64 { 300u64 } else { next }
+    m.reader_zoom_pct = reader_zoom_clamp(m.reader_zoom_pct + 25u64)
+    m.reader_clamp_pan_bounds()
 }
 
 pub fn Model.zoom_reader_out(mut m: Model) {
-    if m.reader_zoom_pct <= 75u64 {
-        m.reader_zoom_pct = 50u64
+    let next: u64 = if m.reader_zoom_pct <= 75u64 { 50u64 } else { m.reader_zoom_pct - 25u64 }
+    m.reader_zoom_pct = reader_zoom_clamp(next)
+    if m.reader_zoom_pct <= 100u64 {
         m.reader_pan_x = 0.0
+        m.reader_pan_y = 0.0
     } else {
-        m.reader_zoom_pct = m.reader_zoom_pct - 25u64
-        if m.reader_zoom_pct <= 100u64 { m.reader_pan_x = 0.0 }
+        m.reader_clamp_pan_bounds()
     }
 }
 
+pub fn Model.reset_reader_zoom(mut m: Model) {
+    m.reader_zoom_pct = 100u64
+    m.reader_pan_x = 0.0
+    m.reader_pan_y = 0.0
+}
+
+pub fn reader_pan_max(content: f32, viewport: f32) -> f32 {
+    if !std.f32.is_finite(content) || !std.f32.is_finite(viewport) { return 0.0 }
+    let d = (content - viewport) * 0.5
+    if d > 0.0 { d } else { 0.0 }
+}
+
+pub fn Model.reader_clamp_pan_bounds(mut m: Model) {
+    if !m.reader_open && m.reader_viewport_w <= 0.0 { return }
+    if m.reader_zoom_pct <= 100u64 {
+        m.reader_pan_x = 0.0
+        m.reader_pan_y = 0.0
+        return
+    }
+    let vw = m.reader_viewport_w
+    let vh = m.reader_viewport_h
+    if !std.f32.is_finite(vw) || !std.f32.is_finite(vh) || vw <= 0.0 || vh <= 0.0 { return }
+    let z = m.reader_zoom_pct.to_f32() / 100.0
+    let is_paged = reader_mode_is_paged(m.reader_mode.clone())
+    let spread = reader_paged_spread_allowed(m)
+    let np = m.reader_pages.len()
+    let page_w: f32 = if m.reader_current_page < np { m.reader_pages[m.reader_current_page].width.to_f32() } else { 800.0 }
+    let page_h: f32 = if m.reader_current_page < np { m.reader_pages[m.reader_current_page].height.to_f32() } else { 1200.0 }
+    let aspect: f32 = if page_w > 0.0 && page_h > 0.0 { page_h / page_w } else { 1.5 }
+    let base_avail = if vw < 840.0 { vw } else { 840.0 }
+    let gap: f32 = 8.0
+    let cols: u64 = if spread { 2u64 } else { 1u64 }
+    let col_w: f32 = if spread { (base_avail * z - gap) / 2.0 } else { base_avail * z }
+    let content_w: f32 = col_w * cols.to_f32() + if spread { gap } else { 0.0 }
+    let content_h: f32 = col_w * aspect
+    let max_x = reader_pan_max(content_w, vw)
+    let max_y: f32 = if is_paged {
+        let avail_h = if vh > 90.0 { vh - 90.0 } else { vh }
+        reader_pan_max(content_h, avail_h)
+    } else {
+        0.0
+    }
+    if m.reader_pan_x > max_x { m.reader_pan_x = max_x }
+    if m.reader_pan_x < -max_x { m.reader_pan_x = -max_x }
+    if m.reader_pan_y > max_y { m.reader_pan_y = max_y }
+    if m.reader_pan_y < -max_y { m.reader_pan_y = -max_y }
+}
+
+pub fn Model.reader_double_tap_at(mut m: Model, x_ratio: f32, y_ratio: f32) {
+    if !m.app_reader_double_tap { return }
+    if m.reader_zoom_pct > 100u64 {
+        m.reset_reader_zoom()
+        return
+    }
+    let vw = if std.f32.is_finite(m.reader_viewport_w) && m.reader_viewport_w > 0.0 { m.reader_viewport_w } else { 400.0 }
+    let vh = if std.f32.is_finite(m.reader_viewport_h) && m.reader_viewport_h > 0.0 { m.reader_viewport_h } else { 800.0 }
+    let xr = ui_clamp_ratio(x_ratio)
+    let yr = ui_clamp_ratio(y_ratio)
+    let dx = (xr - 0.5) * vw
+    let dy = (yr - 0.5) * vh
+    m.reader_zoom_pct = 175u64
+    m.reader_pan_x = 0.0 - dx * 0.75
+    m.reader_pan_y = if reader_mode_is_paged(m.reader_mode.clone()) { 0.0 - dy * 0.75 } else { 0.0 }
+    m.reader_clamp_pan_bounds()
+}
+
+priv fn ui_clamp_ratio(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { return 0.5 }
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+pub fn Model.reader_pan_by(mut m: Model, dx: f32, dy: f32) {
+    if m.reader_zoom_pct <= 100u64 { return }
+    if std.f32.is_finite(dx) { m.reader_pan_x = m.reader_pan_x + dx }
+    if std.f32.is_finite(dy) { m.reader_pan_y = m.reader_pan_y + dy }
+    m.reader_clamp_pan_bounds()
+}
 pub fn reader_mode_label(mode: str) -> str {
     if mode == "rtl" { "RTL paged".clone() }
     else if mode == "ltr" { "LTR paged".clone() }
@@ -7380,19 +8358,21 @@ pub fn reader_mode_is_paged(mode: str) -> bool {
 }
 
 pub fn Model.cycle_reader_mode(mut m: Model) {
-    if m.reader_mode == "vertical" { m.reader_mode = "rtl".clone() }
-    else if m.reader_mode == "rtl" { m.reader_mode = "ltr".clone() }
-    else if m.reader_mode == "ltr" { m.reader_mode = "spread".clone() }
-    else { m.reader_mode = "vertical".clone() }
-    m.reader_pan_x = 0.0
-    if m.reader_mode != "vertical" && m.reader_is_text_chapter_local() { m.reader_mode = "vertical".clone() }
+    let next: str = if m.reader_mode == "vertical" {
+        "rtl".clone()
+    } else if m.reader_mode == "rtl" {
+        "ltr".clone()
+    } else if m.reader_mode == "ltr" {
+        "spread".clone()
+    } else {
+        "vertical".clone()
+    }
+    m.reader_set_mode_internal(next, true)
 }
 
 pub fn Model.set_reader_mode(mut m: Model, mode: str) {
     if mode != "vertical" && mode != "rtl" && mode != "ltr" && mode != "spread" { return }
-    if mode != "vertical" && m.reader_is_text_chapter_local() { return }
-    m.reader_mode = mode.clone()
-    m.reader_pan_x = 0.0
+    m.reader_set_mode_internal(mode, true)
 }
 
 fn Model.reader_is_text_chapter_local(s: Model) -> bool {
@@ -7412,10 +8392,6 @@ fn Model.reader_center_window(mut m: Model, span: u64) {
     }
 }
 
-fn Model.reader_paged_step(m: Model) -> u64 {
-    if m.reader_mode == "spread" { 2u64 } else { 1u64 }
-}
-
 pub fn reader_paged_page_indices(mode: str, current: u64, total: u64) -> Vec<u64> {
     let out: Vec<u64> = Vec.new<u64>()
     if total == 0u64 { return out }
@@ -7429,31 +8405,228 @@ pub fn reader_paged_page_indices(mode: str, current: u64, total: u64) -> Vec<u64
     out
 }
 
+pub fn reader_paged_spread_allowed(s: Model) -> bool {
+    if s.reader_mode != "spread" { return false }
+    if !std.f32.is_finite(s.reader_viewport_w) || !std.f32.is_finite(s.reader_viewport_h) { return true }
+    if s.reader_viewport_w <= 0.0 || s.reader_viewport_h <= 0.0 { return true }
+    s.reader_viewport_w >= 640.0 || s.reader_viewport_w > s.reader_viewport_h
+}
+
+pub fn reader_paged_step(m: Model) -> u64 {
+    if reader_paged_spread_allowed(m) { 2u64 } else { 1u64 }
+}
+
+pub fn reader_active_span_bounds(s: Model) -> (u64, u64) {
+    if s.reader_spans.len() > 0u64 {
+        let i = reader_active_span_index(s)
+        let sp = s.reader_spans[i]
+        let count = if sp.page_count > 0u64 { sp.page_count } else { 1u64 }
+        return (sp.first_page, count)
+    }
+    let total = if s.reader_page_count > 0u64 { s.reader_page_count } else { s.reader_pages.len() }
+    (0u64, total)
+}
+
+pub fn reader_paged_local_page(s: Model) -> u64 {
+    let (first, total) = reader_active_span_bounds(s)
+    if total == 0u64 { return 0u64 }
+    let local = if s.reader_current_page >= first { s.reader_current_page - first } else { 0u64 }
+    if local >= total { total - 1u64 } else { local }
+}
+
+pub fn reader_active_has_next_span(s: Model) -> bool {
+    if s.reader_spans.len() == 0u64 { return false }
+    reader_active_span_index(s) + 1u64 < s.reader_spans.len()
+}
+
+pub fn reader_paged_can_next(s: Model) -> bool {
+    if !reader_mode_is_paged(s.reader_mode.clone()) { return false }
+    if s.reader_paged_transition { return reader_active_has_next_span(s) }
+    let (first, total) = reader_active_span_bounds(s)
+    let local = if s.reader_current_page >= first { s.reader_current_page - first } else { 0u64 }
+    let step = reader_paged_step(s)
+    if total == 0u64 { return reader_active_has_next(s) }
+    local + step < total || reader_active_has_next_span(s) || reader_active_has_next(s)
+}
+
+pub fn reader_paged_can_prev(s: Model) -> bool {
+    if !reader_mode_is_paged(s.reader_mode.clone()) { return false }
+    if s.reader_paged_transition { return true }
+    let (first, total) = reader_active_span_bounds(s)
+    let _ = total
+    let local = if s.reader_current_page >= first { s.reader_current_page - first } else { 0u64 }
+    local > 0u64
+}
+
+pub fn reader_paged_page_indices_for(mode: str, current: u64, total: u64, allow_spread: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    if total == 0u64 { return out }
+    let cur: u64 = if current < total { current } else { total - 1u64 }
+    if mode == "spread" && allow_spread && cur + 1u64 < total {
+        out.push(cur)
+        out.push(cur + 1u64)
+    } else {
+        out.push(cur)
+    }
+    out
+}
+
 pub fn Model.reader_page_next(mut m: Model) -> bool {
     if !reader_mode_is_paged(m.reader_mode) { return false }
-    let total: u64 = if m.reader_page_count > 0u64 { m.reader_page_count } else { m.reader_pages.len() }
-    let step = m.reader_paged_step()
-    if m.reader_current_page + step >= total { return false }
-    m.reader_current_page = m.reader_current_page + step
-    m.reader_center_window(step)
+    if m.reader_paged_transition {
+        if m.reader_spans.len() > 0u64 {
+            let i = reader_active_span_index(m)
+            if i + 1u64 < m.reader_spans.len() {
+                let next_first = m.reader_spans[i + 1u64].first_page
+                m.reader_current_page = next_first
+                m.reader_paged_transition = false
+                m.reader_center_window(1u64)
+                m.reader_note_current_page(0u64)
+                m.reader_maybe_load_next()
+                return true
+            }
+        }
+        return false
+    }
+    let (first, total) = reader_active_span_bounds(m)
+    let local = if m.reader_current_page >= first { m.reader_current_page - first } else { 0u64 }
+    let step = reader_paged_step(m)
+    if local + step < total {
+        m.reader_current_page = first + local + step
+        m.reader_center_window(step)
+        m.reader_note_current_page(0u64)
+        m.reader_maybe_load_next()
+        return true
+    }
+    m.reader_paged_transition = true
+    m.reader_paged_drag_dx = 0.0
+    m.reader_maybe_load_next()
     true
 }
 
 pub fn Model.reader_page_prev(mut m: Model) -> bool {
-    if !reader_mode_is_paged(m.reader_mode) || m.reader_current_page == 0u64 { return false }
-    let step = m.reader_paged_step()
-    m.reader_current_page = if m.reader_current_page > step { m.reader_current_page - step } else { 0u64 }
+    if !reader_mode_is_paged(m.reader_mode) { return false }
+    if m.reader_paged_transition {
+        m.reader_paged_transition = false
+        return true
+    }
+    let (first, total) = reader_active_span_bounds(m)
+    let _ = total
+    let local = if m.reader_current_page >= first { m.reader_current_page - first } else { 0u64 }
+    if local == 0u64 { return false }
+    let step = reader_paged_step(m)
+    let next_local = if local > step { local - step } else { 0u64 }
+    m.reader_current_page = first + next_local
     m.reader_center_window(step)
+    m.reader_note_current_page(0u64)
     true
 }
 
-pub fn Model.reset_reader_zoom(mut m: Model) {
-    m.reader_zoom_pct = 100u64
-    m.reader_pan_x = 0.0
+pub fn reader_paged_is_rtl(mode: str) -> bool {
+    mode == "rtl" || mode == "spread"
 }
 
-pub fn Model.reader_next_chapter(mut m: Model) {
-    let cid = m.reader_chapter_id.clone()
+pub fn Model.reader_handle_zone_tap(mut m: Model, zone: u8) {
+    if !m.reader_open { return }
+    if !reader_mode_is_paged(m.reader_mode.clone()) {
+        m.reader_chrome_open = !m.reader_chrome_open
+        return
+    }
+    let disabled = m.app_reader_tap_zone == "disabled"
+    if disabled || zone == 1u8 {
+        m.reader_chrome_open = !m.reader_chrome_open
+        return
+    }
+    let mut_left = zone == 0u8
+    if m.app_reader_tap_zone == "inverted" { mut_left = !mut_left }
+    let rtl = reader_paged_is_rtl(m.reader_mode.clone())
+    let next = if rtl { mut_left } else { !mut_left }
+    if next {
+        let _ = m.reader_page_next()
+    } else {
+        let _ = m.reader_page_prev()
+    }
+}
+
+pub fn Model.reader_paged_drag_start(mut m: Model) {
+    m.reader_paged_dragging = true
+    m.reader_paged_drag_dx = 0.0
+    m.reader_paged_drag_last_dx = 0.0
+    m.reader_paged_drag_last_dy = 0.0
+}
+
+priv fn Model.reader_paged_drag_resistance(mut m: Model, dx: f32) -> f32 {
+    let rtl = reader_paged_is_rtl(m.reader_mode.clone())
+    let next_drag = if rtl { dx > 0.0 } else { dx < 0.0 }
+    if next_drag {
+        if !reader_paged_can_next(m) { return dx * 0.35 }
+    } else {
+        if !reader_paged_can_prev(m) { return dx * 0.35 }
+    }
+    dx
+}
+
+pub fn Model.reader_paged_drag_move(mut m: Model, dx: f32, dy: f32) {
+    if !m.reader_paged_dragging || !std.f32.is_finite(dx) { return }
+    if m.reader_zoom_pct > 100u64 {
+        let dx_step = dx - m.reader_paged_drag_last_dx
+        let dy_step = if std.f32.is_finite(dy) { dy - m.reader_paged_drag_last_dy } else { 0.0 }
+        m.reader_paged_drag_last_dx = dx
+        if std.f32.is_finite(dy) { m.reader_paged_drag_last_dy = dy }
+        m.reader_pan_by(0.0 - dx_step, 0.0 - dy_step)
+        m.reader_paged_drag_dx = 0.0
+        return
+    }
+    m.reader_paged_drag_dx = m.reader_paged_drag_resistance(dx)
+}
+
+pub fn Model.reader_paged_drag_end(mut m: Model, dx: f32, dy: f32, start_ratio: f32, width: f32) {
+    if !m.reader_paged_dragging { return }
+    m.reader_paged_dragging = false
+    m.reader_paged_drag_dx = 0.0
+    let zoomed = m.reader_zoom_pct > 100u64
+    m.reader_paged_drag_last_dx = 0.0
+    m.reader_paged_drag_last_dy = 0.0
+    if !std.f32.is_finite(dx) { return }
+    if zoomed {
+        let adx = if dx < 0.0 { 0.0 - dx } else { dx }
+        let ady = if std.f32.is_finite(dy) && dy < 0.0 { 0.0 - dy } else if std.f32.is_finite(dy) { dy } else { 0.0 }
+        if adx <= 12.0 && ady <= 12.0 {
+            let ratio = if std.f32.is_finite(start_ratio) { start_ratio } else { 0.5 }
+            let zone: u8 = if ratio < 0.34 { 0u8 } else if ratio > 0.66 { 2u8 } else { 1u8 }
+            m.reader_handle_zone_tap(zone)
+        }
+        return
+    }
+    let abs_dx = if dx < 0.0 { 0.0 - dx } else { dx }
+    if abs_dx <= 12.0 {
+        let ratio = if std.f32.is_finite(start_ratio) { start_ratio } else { 0.5 }
+        let zone: u8 = if ratio < 0.34 { 0u8 } else if ratio > 0.66 { 2u8 } else { 1u8 }
+        m.reader_handle_zone_tap(zone)
+        return
+    }
+    let w = if std.f32.is_finite(width) && width > 0.0 { width } else { 400.0 }
+    let mut_threshold = w * 0.18
+    if mut_threshold < 48.0 { mut_threshold = 48.0 }
+    if abs_dx < mut_threshold {
+        return
+    }
+    let rtl = reader_paged_is_rtl(m.reader_mode.clone())
+    let next = if rtl { dx > 0.0 } else { dx < 0.0 }
+    if next {
+        let _ = m.reader_page_next()
+    } else {
+        let _ = m.reader_page_prev()
+    }
+}
+
+pub fn Model.reader_paged_drag_cancel(mut m: Model) {
+    m.reader_paged_dragging = false
+    m.reader_paged_drag_dx = 0.0
+    m.reader_paged_drag_last_dx = 0.0
+    m.reader_paged_drag_last_dy = 0.0
+}pub fn Model.reader_next_chapter(mut m: Model) {
+    let cid = reader_active_chapter_id(m)
     if cid.len() == 0u64 { return }
     let n = m.work_chapters.len()
     for i in 0..n {
@@ -7468,7 +8641,7 @@ pub fn Model.reader_next_chapter(mut m: Model) {
 }
 
 pub fn Model.reader_prev_chapter(mut m: Model) {
-    let cid = m.reader_chapter_id.clone()
+    let cid = reader_active_chapter_id(m)
     if cid.len() == 0u64 { return }
     let n = m.work_chapters.len()
     for i in 0..n {
@@ -7489,52 +8662,26 @@ pub fn Model.reader_mark_finished_and_next(mut m: Model) {
         return
     }
     let wid = if m.reader_work_id.len() > 0u64 { m.reader_work_id.clone() } else { m.work_detail_id.clone() }
-    if m.reader_spans.len() > 0u64 {
-        if wid.len() == 0u64 {
-            m.close_chapter_reader()
-            return
-        }
-        let (target_id, local_page, local_total) = reader_last_span_page_info(m.clone())
-        if target_id.len() == 0u64 {
-            m.close_chapter_reader()
-            return
-        }
-        for i in 0..m.reader_spans.len() {
-            let sid = m.reader_spans[i].chapter_id.clone()
-            if sid.len() > 0u64 { m.set_local_chapter_status(sid, "finished") }
-        }
-        if !m.chapter_busy {
-            let body = chapter_progress_body(local_page, local_total, 0.0, "finished")
-            let path = work_chapter_progress_path(wid, target_id.clone())
-            let rid = m.outbox.enqueue("PUT", path, body, m.csrf, .ChapterProgress)
-            if rid != 0u64 {
-                m.chapter_busy = true
-                m.chapter_error = ""
-                m.chapter_pending_id = target_id.clone()
-                m.chapter_pending_status = "finished".clone()
-            }
-        }
-        m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
-        if reader_has_next_chapter(m.clone()) {
-            m.load_next_reader_chapter()
-        } else {
-            m.close_chapter_reader()
-        }
-        return
-    }
-    let cid = m.reader_chapter_id.clone()
+    let cid = reader_active_chapter_id(m)
     if cid.len() == 0u64 || wid.len() == 0u64 {
         m.close_chapter_reader()
         return
     }
-    let idx: Option<u64> = .None
-    let n = m.work_chapters.len()
-    for i in 0..n {
-        if m.work_chapters[i].id == cid { idx = .Some(i) }
+    let local_page = reader_active_local_page(m)
+    let local_total = reader_active_page_total(m)
+    let scroll: f64 = if m.reader_latest_valid && m.reader_latest_dirty && m.reader_latest_span == reader_active_span_index(m) {
+        m.reader_latest_scroll
+    } else {
+        0.0
     }
+    // Explicit finish supersedes any debounced reading write for this chapter.
+    m.reader_latest_dirty = false
+    if m.reader_pending_valid && m.reader_pending_chapter_id == cid {
+        m.reader_pending_valid = false
+    }
+    m.set_local_chapter_status(cid.clone(), "finished")
     if !m.chapter_busy {
-        let page_total = if m.reader_page_count > 0u64 { m.reader_page_count } else { 0u64 }
-        let body = chapter_progress_body(m.reader_current_page, page_total, 0.0, "finished")
+        let body = chapter_progress_body(local_page, local_total, scroll, "finished")
         let path = work_chapter_progress_path(wid, cid.clone())
         let rid = m.outbox.enqueue("PUT", path, body, m.csrf, .ChapterProgress)
         if rid != 0u64 {
@@ -7544,18 +8691,18 @@ pub fn Model.reader_mark_finished_and_next(mut m: Model) {
             m.chapter_pending_status = "finished".clone()
         }
     }
-    m.set_local_chapter_status(cid, "finished")
     m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
-    match idx {
-        .Some(i) => {
-            if i + 1u64 < n {
-                let next_id = m.work_chapters[i + 1u64].id.clone()
-                m.open_chapter_reader(next_id)
-            } else {
-                m.close_chapter_reader()
-            }
+    let next_id = ""
+    let n = m.work_chapters.len()
+    for i in 0..n {
+        if m.work_chapters[i].id == cid && i + 1u64 < n {
+            next_id = m.work_chapters[i + 1u64].id.clone()
         }
-        .None => m.close_chapter_reader()
+    }
+    if next_id.len() > 0u64 {
+        m.open_chapter_reader(next_id)
+    } else {
+        m.close_chapter_reader()
     }
 }
 
@@ -7687,6 +8834,32 @@ pub fn Model.app_set_reader_two_col(mut m: Model, two_col: bool) {
     m.app_reader_prefs_dirty = true
 }
 
+pub fn Model.app_set_reader_align(mut m: Model, align: u64) {
+    let next = if align <= 3u64 { align } else { 0u64 }
+    if next == m.app_reader_align { return }
+    m.app_reader_align = next
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.app_set_reader_double_tap(mut m: Model, enabled: bool) {
+    if m.app_reader_double_tap == enabled { return }
+    m.app_reader_double_tap = enabled
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.app_set_reader_show_progress(mut m: Model, enabled: bool) {
+    if m.app_reader_show_progress == enabled { return }
+    m.app_reader_show_progress = enabled
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.app_set_reader_fit_mode(mut m: Model, mode: str) {
+    let next = if mode == "fit_height" || mode == "original" { mode.clone() } else { "fit_width".clone() }
+    if m.app_reader_fit_mode == next { return }
+    m.app_reader_fit_mode = next
+    m.app_reader_prefs_dirty = true
+}
+
 pub fn Model.app_reader_font_smaller(mut m: Model) {
     if m.app_reader_font > 12u64 {
         m.app_reader_font = m.app_reader_font - 2u64
@@ -7751,6 +8924,7 @@ pub fn Model.app_reader_continuous(mut m: Model, continuous: bool) {
 
 pub fn Model.app_reader_reset(mut m: Model) {
     m.app_reader_theme = 0u64
+    m.reader_text_theme = 0u8
     m.app_reader_font_family = 0u64
     m.app_reader_two_col = true
     m.app_reader_font = 16u64
@@ -7758,6 +8932,17 @@ pub fn Model.app_reader_reset(mut m: Model) {
     m.app_reader_margin = 16u64
     m.app_reader_para_milli = 500u64
     m.app_reader_continuous = true
+    m.app_reader_align = 0u64
+    m.app_reader_double_tap = true
+    m.app_reader_show_progress = true
+    m.app_reader_fit_mode = "fit_width".clone()
+    m.app_reader_auto_scroll = false
+    m.app_reader_auto_scroll_ms = 3000u64
+    m.app_reader_wifi_only = true
+    m.app_reader_volume_invert = false
+    m.app_reader_brightness_pct = 100u64
+    m.app_reader_keep_awake = true
+    m.reader_bookmarked_chapters.clear()
     m.app_reader_prefs_dirty = true
 }
 
@@ -7773,11 +8958,15 @@ pub fn Model.clear_session(mut m: Model, message: str) {
     m.reader_pages.clear()
     m.reader_page_count = 0u64
     m.reader_current_page = 0u64
+    m.reader_paged_transition = false
+    m.reader_paged_dragging = false
+    m.reader_paged_drag_dx = 0.0
     m.reader_loading = false
     m.reader_error = ""
     m.reader_chrome_open = false
     m.reader_zoom_pct = 100u64
     m.reader_pan_x = 0.0
+    m.reader_pan_y = 0.0
     m.reader_window_start = 0u64
     m.reader_status_synced = false
     m.reset_reader_append_state()
@@ -8008,6 +9197,11 @@ pub fn Model.clear_session(mut m: Model, message: str) {
 /// host can let the system handle Back/exit.
 pub fn Model.handle_back(mut m: Model) -> bool {
     if m.reader_open {
+        if m.reader_chapter_list_open || m.reader_settings_open || m.reader_page_actions_open || m.reader_tap_hint_open {
+            m.reader_close_overlays()
+            if m.reader_tap_hint_open { m.reader_dismiss_tap_hint() }
+            return true
+        }
         m.close_chapter_reader()
         return true
     }
@@ -8120,6 +9314,7 @@ pub fn Model.on_response(mut m: Model, status: u32, body: str) {
         .CreateChapter => m.on_create_chapter(status, body)
         .DeleteChapter => m.on_delete_chapter(status, body)
         .ChapterProgress => m.on_chapter_progress(status, body)
+        .ReaderProgress => m.on_reader_progress(status, body)
         .ReaderManifest => m.on_reader_manifest(status, body)
         .SourceReaderPages => m.on_source_reader_pages(status, body)
         .ReadStatus => m.on_work_read_status(status, body)
@@ -8948,7 +10143,6 @@ priv fn Model.on_chapter_progress(mut m: Model, status: u32, body: str) {
         m.chapter_error = ""
         m.work_chapters_loaded = false
         if !m.work_chapters_loading { m.request_work_chapters() }
-        m.sync_reader_reading()
         return
     }
     if status == 401u32 {
@@ -8958,6 +10152,68 @@ priv fn Model.on_chapter_progress(mut m: Model, status: u32, body: str) {
     m.chapter_pending_id = ""
     m.chapter_pending_status = ""
     m.chapter_error = problem_message(status, body, "Could not update chapter progress")
+}
+
+priv fn Model.on_reader_progress(mut m: Model, status: u32, body: str) {
+    let from_pending = m.reader_progress_inflight_pending
+    m.reader_progress_busy = false
+    m.reader_progress_inflight_pending = false
+    let sending = m.reader_progress_sending_chapter_id.clone()
+    if status == 200u32 || status == 201u32 {
+        let parsed = try { std.json.Value.parse(body)? } catch { _ => std.json.Value.Null }
+        let cid = if parsed is .Object {
+            let x = field_str(parsed, "chapter_id")
+            if x.len() > 0u64 { x } else { sending.clone() }
+        } else { sending.clone() }
+        let has_status = parsed is .Object && field_str(parsed, "status").len() > 0u64
+        let next: Vec<ChapterItem> = Vec.with_capacity<ChapterItem>(m.work_chapters.len())
+        for i in 0..m.work_chapters.len() {
+            let ch = m.work_chapters[i].clone()
+            if ch.id == cid && parsed is .Object {
+                next.push(ChapterItem {
+                    id: ch.id.clone(),
+                    work_id: ch.work_id.clone(),
+                    chapter_number: ch.chapter_number,
+                    chapter_label: ch.chapter_label.clone(),
+                    title: ch.title.clone(),
+                    page_count: ch.page_count,
+                    page_index: field_u64(parsed, "page_index"),
+                    page_total: field_u64(parsed, "page_total"),
+                    scroll_y: field_f64(parsed, "scroll_y"),
+                    status: if has_status { field_str(parsed, "status") } else { ch.status.clone() },
+                    asset_id: ch.asset_id.clone(),
+                    source_id: ch.source_id.clone(),
+                    source_chapter_id: ch.source_chapter_id.clone(),
+                    published_at: ch.published_at.clone(),
+                })
+            } else {
+                next.push(ch)
+            }
+        }
+        m.work_chapters = move next
+        m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
+        if from_pending {
+            m.reader_pending_valid = false
+        } else if m.reader_progress_inflight_gen == m.reader_latest_gen {
+            m.reader_latest_dirty = false
+        }
+        m.reader_progress_inflight_gen = 0u64
+        m.reader_progress_sending_chapter_id = ""
+        m.reader_progress_retry_after_ns = 0u64
+        m.reader_progress_error = ""
+        if m.reader_pending_valid || (m.reader_latest_valid && m.reader_latest_dirty && m.reader_latest_due_ns <= 0u64) {
+            m.reader_progress_flush(0u64, true)
+        }
+        return
+    }
+    m.reader_progress_inflight_gen = 0u64
+    m.reader_progress_sending_chapter_id = ""
+    m.reader_progress_retry_after_ns = m.reader_progress_last_flush_ns + 2000000000u64
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.reader_progress_error = problem_message(status, body, "Could not save reading position")
 }
 
 priv fn Model.on_reader_manifest(mut m: Model, status: u32, body: str) {
@@ -9016,13 +10272,15 @@ priv fn Model.on_reader_manifest(mut m: Model, status: u32, body: str) {
             first_page: 0u64,
             page_count: m.reader_page_count,
         })
+        if reader_mode_is_paged(m.reader_mode.clone()) && !m.app_reader_tap_hint_seen {
+            m.reader_tap_hint_open = true
+        }
         m.reader_next_busy = false
         m.reader_next_error = ""
         m.reader_next_chapter_id = ""
         m.reader_next_chapter_label = ""
         m.reader_next_asset_id = ""
-        m.sync_reader_reading()
-        m.load_next_reader_chapter()
+        m.reader_begin_pages(m.reader_page_count)
         return
     }
     if status == 401u32 {
@@ -9083,13 +10341,15 @@ priv fn Model.on_source_reader_pages(mut m: Model, status: u32, body: str) {
             first_page: 0u64,
             page_count: np,
         })
+        if reader_mode_is_paged(m.reader_mode.clone()) && !m.app_reader_tap_hint_seen {
+            m.reader_tap_hint_open = true
+        }
         m.reader_next_busy = false
         m.reader_next_error = ""
         m.reader_next_chapter_id = ""
         m.reader_next_chapter_label = ""
         m.reader_next_asset_id = ""
-        m.sync_reader_reading()
-        m.load_next_reader_chapter()
+        m.reader_begin_pages(m.reader_page_count)
         return
     }
     if status == 401u32 {

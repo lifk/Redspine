@@ -151,6 +151,10 @@ enum Msg {
     AppReaderParaTighter
     AppReaderParaLooser
     AppReaderContinuous(bool)
+    AppReaderAlign(u64)
+    AppReaderDefaultMode(str)
+    AppReaderToggleDoubleTap
+    AppReaderToggleWifiOnly
     AppReaderReset
     MetadataIsbn(str)
     MetadataQueryChanged(str)
@@ -176,7 +180,27 @@ enum Msg {
     ReaderNextPage
     ReaderPrevPage
     ReaderPageTap(u64)
+    ReaderZoneTap(u8)
+    ReaderPagedDrag(u8, f32, f32, f32, f32)
+    ReaderRetryPage(u64)
+    ReaderToggleChapterList
+    ReaderOpenChapter(str)
+    ReaderToggleSettings
+    ReaderTogglePageActions
+    ReaderDismissTapHint
+    ReaderVolumeUp
+    ReaderVolumeDown
+    ReaderToggleKeepAwake
+    ReaderToggleShowProgress
+    ReaderSetTapZone(str)
+    ReaderToggleAutoScroll
+    ReaderToggleVolumeInvert
+    ReaderBrightnessDelta(i64)
+    ReaderDownloadPage
+    ReaderToggleBookmark
+    ReaderProgressScrub(f32)
     ReaderFinishChapter
+    ReaderNextChapter
     ReaderPrevChapter
     ReaderLoadNextChapter
     ReaderRetry
@@ -5615,7 +5639,7 @@ priv fn ui_app_options_panel(
             }
         })
         v.text("options-app-reading-heading", "Reading appearance", subhead_st)
-        v.text("options-app-reading-help", "Applied when the native reader opens.", caption_st)
+        v.text("options-app-reading-help", "Applied live to the shared manga and light-novel reader, and to the native book reader.", caption_st)
         v.text("options-app-theme-label", "Theme", label_st)
         let seg_txt_off = v.style(ui.Style { font: ui.Font.sized(12.0, 1u8), color: .Some(redspine_client.theme.ink_muted()), text_align: .Some(ui.TextAlign.Center), transition: .Curve(ui_lead()) })
         let seg_txt_on = v.style(ui.Style { font: ui.Font.sized(12.0, 2u8), color: .Some(redspine_client.theme.ink()), text_align: .Some(ui.TextAlign.Center), transition: .Curve(ui_lead()) })
@@ -5666,6 +5690,40 @@ priv fn ui_app_options_panel(
                 v.on_click(Msg.AppReaderContinuous(false))
                 v.text("lbl", "Pages", if s.app_reader_continuous { seg_txt_off } else { seg_txt_on })
             })
+        })
+        v.text("options-app-mode-label", "Default manga mode", label_st)
+        v.row("options-app-mode-row", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center, style: seg_wrap_st }, |mut v| {
+            let modes: [str; 4] = ["vertical".clone(), "rtl".clone(), "ltr".clone(), "spread".clone()]
+            let mode_names: [str; 4] = ["Vertical".clone(), "RTL".clone(), "LTR".clone(), "Spread".clone()]
+            for mi in 0..4u64 {
+                let mval = modes[mi].clone()
+                let on = s.app_reader_default_mode == mval
+                v.col("options-app-mode-${mi}", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, style: if on { seg_on_st } else { seg_st }, align: .Center, justify: .Center }, |mut v| {
+                    v.on_click(Msg.AppReaderDefaultMode(mval.clone()))
+                    v.text("lbl", mode_names[mi].clone(), if on { seg_txt_on } else { seg_txt_off })
+                })
+            }
+        })
+        v.text("options-app-align-label", "Text alignment", label_st)
+        v.row("options-app-align-row", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center, style: seg_wrap_st }, |mut v| {
+            let anames: [str; 4] = ["Left".clone(), "Center".clone(), "Right".clone(), "Justify".clone()]
+            for ai in 0..4u64 {
+                let on = s.app_reader_align == ai
+                v.col("options-app-align-${ai}", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, style: if on { seg_on_st } else { seg_st }, align: .Center, justify: .Center }, |mut v| {
+                    v.on_click(Msg.AppReaderAlign(ai))
+                    v.text("lbl", anames[ai].clone(), if on { seg_txt_on } else { seg_txt_off })
+                })
+            }
+        })
+        v.row("options-app-doubletap-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            v.text_box("options-app-doubletap-label", "Double-tap zoom", .Fill, .Fixed { pt: 20.0 }, body_st)
+            let dt_lbl = if s.app_reader_double_tap { "On".clone() } else { "Off".clone() }
+            v.button_box("options-app-doubletap-toggle", dt_lbl, .Hug, .Fixed { pt: 40.0 }, if s.app_reader_double_tap { seg_on_st } else { seg_st }, Msg.AppReaderToggleDoubleTap)
+        })
+        v.row("options-app-wifi-prefetch-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            v.text_box("options-app-wifi-prefetch-label", "Wi-Fi only ahead prefetch", .Fill, .Fixed { pt: 20.0 }, body_st)
+            let wp_lbl = if s.app_reader_wifi_only { "On".clone() } else { "Off".clone() }
+            v.button_box("options-app-wifi-prefetch-toggle", wp_lbl, .Hug, .Fixed { pt: 40.0 }, if s.app_reader_wifi_only { seg_on_st } else { seg_st }, Msg.AppReaderToggleWifiOnly)
         })
         let line_tenths = s.app_reader_line_milli / 100u64
         let line_lbl = "${line_tenths / 10u64}.${line_tenths % 10u64}x"
@@ -8891,15 +8949,16 @@ priv fn ui_reader_is_text_chapter(pages: Vec<redspine_client.model.CbzPageItem>)
 
 priv fn ui_chapter_reader_screen(mut v: ui.View<Msg>, s: redspine_client.model.Model) {
     let vw = v.width()
+    let vh = v.height()
     let is_phone = vw < 640.0
     let max_page_w: f32 = 840.0
     let base_page_w: f32 = if is_phone || vw < max_page_w { vw } else { max_page_w }
     let zoom_pct: u64 = if s.reader_zoom_pct < 50u64 { 50u64 } else if s.reader_zoom_pct > 300u64 { 300u64 } else { s.reader_zoom_pct }
     let page_w: f32 = base_page_w * (zoom_pct.to_f32() / 100.0)
     let pan_active: bool = zoom_pct > 100u64
-    let pan_overflow: f32 = if pan_active { (page_w - base_page_w) * 0.5 } else { 0.0 }
-    let pan_cap: f32 = vw * 0.25
-    let pan_limit: f32 = if pan_overflow < 0.0 { 0.0 } else if pan_overflow > pan_cap { pan_cap } else { pan_overflow }
+    let pan_span: f32 = page_w - vw
+    let pan_overflow: f32 = if pan_active && pan_span > 0.0 { pan_span * 0.5 } else if pan_active { (page_w - base_page_w) * 0.5 } else { 0.0 }
+    let pan_limit: f32 = if pan_overflow < 0.0 { 0.0 } else { pan_overflow }
     let pan_raw: f32 = if pan_active { s.reader_pan_x } else { 0.0 }
     let pan_x: f32 = if pan_raw > pan_limit { pan_limit } else if pan_raw < -pan_limit { -pan_limit } else { pan_raw }
     let pan_pad = ui.Insets { left: pan_limit + pan_x, top: 0.0, right: pan_limit - pan_x, bottom: 0.0 }
@@ -8909,25 +8968,34 @@ priv fn ui_chapter_reader_screen(mut v: ui.View<Msg>, s: redspine_client.model.M
     let placeholder_bg = ui.Color.srgb(13u8, 13u8, 15u8, 1.0)
     let is_text: bool = ui_reader_is_text_chapter(s.reader_pages.clone())
     let is_paged: bool = !is_text && redspine_client.model.reader_mode_is_paged(s.reader_mode.clone())
+    let app_theme: u64 = s.app_reader_theme
     let theme_bg: ui.Color = if !is_text {
         canvas_bg
-    } else if s.reader_text_theme == 1u8 {
+    } else if app_theme == 1u64 {
         ui.Color.srgb(245u8, 239u8, 230u8, 1.0)
-    } else if s.reader_text_theme == 2u8 {
+    } else if app_theme == 2u64 {
+        ui.Color.srgb(250u8, 250u8, 247u8, 1.0)
+    } else if app_theme == 3u64 {
         ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+    } else if app_theme == 4u64 {
+        ui.Color.srgb(28u8, 22u8, 18u8, 1.0)
     } else {
         ui.Color.srgb(15u8, 15u8, 19u8, 1.0)
     }
     let theme_ink: ui.Color = if !is_text {
         ui.Color.srgb(232u8, 228u8, 224u8, 1.0)
-    } else if s.reader_text_theme == 1u8 {
+    } else if app_theme == 1u64 {
         ui.Color.srgb(38u8, 33u8, 28u8, 1.0)
-    } else if s.reader_text_theme == 2u8 {
-        ui.Color.srgb(226u8, 221u8, 216u8, 1.0)
+    } else if app_theme == 2u64 {
+        ui.Color.srgb(24u8, 24u8, 28u8, 1.0)
+    } else if app_theme == 3u64 {
+        ui.Color.srgb(232u8, 232u8, 232u8, 1.0)
+    } else if app_theme == 4u64 {
+        ui.Color.srgb(232u8, 216u8, 198u8, 1.0)
     } else {
         ui.Color.srgb(232u8, 228u8, 224u8, 1.0)
     }
-    let theme_label: str = if s.reader_text_theme == 1u8 { "Paper".clone() } else if s.reader_text_theme == 2u8 { "OLED".clone() } else { "Obsidian".clone() }
+    let theme_label: str = redspine_client.model.reader_theme_label(app_theme)
     let root_st = v.style(ui.Style {
         bg: .Some(theme_bg),
         pad: ui.Insets.all(0.0)
@@ -8961,32 +9029,60 @@ priv fn ui_chapter_reader_screen(mut v: ui.View<Msg>, s: redspine_client.model.M
         border_w: 0.0,
         transition: .Curve(ui_swift())
     })
+    let nav_active_st = v.style(ui.Style {
+        bg: .Some(redspine_client.theme.bg_wash()),
+        color: .Some(redspine_client.theme.ink()),
+        radius: redspine_client.theme.RADIUS_CONTROL,
+        border_w: 1.0,
+        border: .Some(redspine_client.theme.line_accent()),
+        transition: .Curve(ui_swift()),
+        font: redspine_client.theme.font_control()
+    })
     let topbar_st = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(8u8, 8u8, 10u8, 0.88)),
         border_w: 0.0
     })
     let footer_st = v.style(ui.Style { bg: .Some(theme_bg), border_w: 0.0 })
-    let text_font_pt: f32 = 15.5 * (zoom_pct.to_f32() / 100.0)
+    let text_font_pt: f32 = redspine_client.model.reader_action_font_pt(s.app_reader_font.to_f32(), s.system_font_scale_milli)
+    let text_line_mul: f32 = s.app_reader_line_milli.to_f32() / 1000.0
+    let text_margin: f32 = s.app_reader_margin.to_f32()
+    let text_para_gap: f32 = text_font_pt * s.app_reader_para_milli.to_f32() / 1000.0
+    let text_face: u8 = if s.app_reader_font_family == 1u64 { 1u8 } else if s.app_reader_font_family == 2u64 { 2u8 } else { 0u8 }
+    let text_align_val: ui.TextAlign = if s.app_reader_align == 1u64 { ui.TextAlign.Center } else if s.app_reader_align == 2u64 { ui.TextAlign.Right } else { ui.TextAlign.Left }
     let text_surface_st = v.style(ui.Style { bg: .Some(theme_bg) })
     let paragraph_st = v.style(ui.Style {
-        font: ui.Font { size_pt: text_font_pt, face: 0u8, line_height: text_font_pt * 1.65 },
-        color: .Some(theme_ink)
+        font: ui.Font { size_pt: text_font_pt, face: text_face, line_height: text_font_pt * text_line_mul },
+        color: .Some(theme_ink),
+        text_align: .Some(text_align_val)
     })
     let boundary_title_st = v.style(ui.Style { font: ui.Font.sized(16.0, 3u8), color: .Some(theme_ink), text_align: .Some(ui.TextAlign.Center) })
-    let ch_label = if s.reader_chapter_label.len() > 0u64 { s.reader_chapter_label.clone() } else { "Chapter".clone() }
+    let ch_label = redspine_client.model.reader_active_chapter_label(s)
     let end_label = ch_label.clone()
     if s.reader_spans.len() > 0u64 {
         let sp = s.reader_spans[s.reader_spans.len() - 1u64]
         if sp.chapter_label.len() > 0u64 { end_label = sp.chapter_label.clone() }
     }
-    let page_total = if s.reader_page_count > 0u64 { s.reader_page_count } else { s.reader_pages.len() }
-    let page_shown = if page_total == 0u64 { 0u64 } else if s.reader_current_page < page_total { s.reader_current_page + 1u64 } else { page_total }
+    let active_span_idx = redspine_client.model.reader_active_span_index(s)
+    let active_span_end = if s.reader_spans.len() > active_span_idx {
+        s.reader_spans[active_span_idx].first_page + s.reader_spans[active_span_idx].page_count
+    } else { s.reader_pages.len() }
+    let page_total = redspine_client.model.reader_active_page_total(s)
+    let local_page = redspine_client.model.reader_active_local_page(s)
+    let page_shown = if local_page + 1u64 > page_total { page_total } else { local_page + 1u64 }
     let idx_opt = ui_reader_chapter_index(s.clone())
-    let has_next = redspine_client.model.reader_has_next_chapter(s.clone())
+    let has_next = redspine_client.model.reader_has_next_chapter(s)
+    let active_has_next = redspine_client.model.reader_active_has_next(s)
     let has_prev = match idx_opt {
         .Some(i) => i > 0u64,
         .None => false,
     }
+    v.key(ui.KeyIn.Left, ui.Mods {}, Msg.ReaderZoneTap(0u8))
+    v.key(ui.KeyIn.Right, ui.Mods {}, Msg.ReaderZoneTap(2u8))
+    v.key(ui.KeyIn.PageUp, ui.Mods {}, Msg.ReaderPrevPage)
+    v.key(ui.KeyIn.PageDown, ui.Mods {}, Msg.ReaderNextPage)
+    v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.ToggleReaderChrome)
+    v.key(ui.KeyIn.F { n: 11u8 }, ui.Mods {}, Msg.ReaderVolumeUp)
+    v.key(ui.KeyIn.F { n: 12u8 }, ui.Mods {}, Msg.ReaderVolumeDown)
     v.stack("reader-root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
         v.col("reader-body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
             if s.reader_loading && s.reader_pages.len() == 0u64 {
@@ -9005,8 +9101,8 @@ priv fn ui_chapter_reader_screen(mut v: ui.View<Msg>, s: redspine_client.model.M
                     if is_text {
                         v.col("reader-text-wrap", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
                             v.col("reader-text", ui.Box {
-                                w: .Fill, max_w: 680.0, h: .Hug, gap: 14.0,
-                                pad: ui.Insets { left: if is_phone { 20.0 } else { 32.0 }, top: 48.0, right: if is_phone { 20.0 } else { 32.0 }, bottom: 16.0 }
+                                w: .Fill, max_w: if s.app_reader_two_col && vw >= 900.0 { 960.0 } else { 680.0 }, h: .Hug, gap: text_para_gap,
+                                pad: ui.Insets { left: text_margin + 4.0, top: 48.0, right: text_margin + 4.0, bottom: 16.0 }
                             }, |mut v| {
                                 let np_text = s.reader_pages.len()
                                 for pi in 0..np_text {
@@ -9051,15 +9147,24 @@ priv fn ui_chapter_reader_screen(mut v: ui.View<Msg>, s: redspine_client.model.M
                         })
                     } else if is_paged {
                         let total_pages = s.reader_pages.len()
-                        let cur: u64 = if total_pages == 0u64 {
-                            0u64
-                        } else if s.reader_current_page < total_pages {
-                            s.reader_current_page
+                        let bounds = redspine_client.model.reader_active_span_bounds(s)
+                        let span_first = bounds.0
+                        let span_total = bounds.1
+                        let local_page = redspine_client.model.reader_paged_local_page(s)
+                        let spread: bool = redspine_client.model.reader_paged_spread_allowed(s)
+                        let rtl: bool = redspine_client.model.reader_paged_is_rtl(s.reader_mode.clone())
+                        let idxs: Vec<u64> = redspine_client.model.reader_paged_page_indices_for(s.reader_mode.clone(), local_page, span_total, spread)
+                        let order: Vec<u64> = Vec.new<u64>()
+                        if rtl {
+                            let k = idxs.len()
+                            let mut_i = 0u64
+                            while mut_i < k {
+                                order.push(span_first + idxs[k - 1u64 - mut_i])
+                                mut_i = mut_i + 1u64
+                            }
                         } else {
-                            total_pages - 1u64
+                            for oi in 0..idxs.len() { order.push(span_first + idxs[oi]) }
                         }
-                        let spread: bool = s.reader_mode == "spread"
-                        let idxs: Vec<u64> = redspine_client.model.reader_paged_page_indices(s.reader_mode.clone(), cur, total_pages)
                         let avail_w: f32 = if is_phone || vw < max_page_w { vw } else { max_page_w }
                         let spread_gap: f32 = 8.0
                         let col_w: f32 = if spread {
@@ -9067,52 +9172,129 @@ priv fn ui_chapter_reader_screen(mut v: ui.View<Msg>, s: redspine_client.model.M
                         } else {
                             avail_w * (zoom_pct.to_f32() / 100.0)
                         }
-                        let at_end: bool = if spread { cur + 2u64 >= total_pages } else { cur + 1u64 >= total_pages }
-                        v.col("reader-paged", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.all(12.0) }, |mut v| {
-                            v.row("reader-paged-pages", ui.Box { w: .Hug, h: .Hug, gap: spread_gap, align: .Center, justify: .Center }, |mut v| {
-                                for idx in 0..idxs.len() {
-                                    let pi = idxs[idx]
-                                    let page = s.reader_pages[pi].clone()
-                                    let ph = redspine_client.model.cbz_page_display_height(page.width, page.height, col_w)
-                                    let page_h: f32 = if ph > 16.0 { ph } else { col_w * 1.414 }
-                                    let slot_raw: u32 = if pi >= s.reader_window_start && pi < s.reader_window_start + READER_SLOT_WINDOW && (s.reader_asset_id.len() > 0u64 || s.reader_source_id.len() > 0u64) {
-                                        (READER_SLOT_BASE + (pi % READER_SLOT_WINDOW)).to_u32()
-                                    } else {
-                                        0u32
+                        let next_span_label = redspine_client.model.reader_next_span_label(s)
+                        let paged_stage_st = v.style(ui.Style { clip_children: true })
+                        if s.reader_paged_transition {
+                            let next_label_safe = if next_span_label.len() > 0u64 { next_span_label.clone() } else { "Next chapter".clone() }
+                            v.col("reader-paged", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, justify: .Center, pad: ui.Insets.all(20.0), style: paged_stage_st }, |mut v| {
+                                v.col("reader-transition", ui.Box { w: .Fill, max_w: 440.0, h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.all(18.0), style: footer_st }, |mut v| {
+                                    v.text("reader-transition-kicker", "End of chapter", overline_st)
+                                    v.text("reader-transition-title", ch_label.clone(), end_title_st)
+                                    if active_has_next {
+                                        let up = "Up next · "
+                                        up.push(next_label_safe.clone())
+                                        v.text("reader-transition-next", up, muted_st)
                                     }
-                                    let page_lbl = "Page "
-                                    page_lbl.push_u64(pi + 1u64)
-                                    v.stack("reader-paged-page-${pi}", ui.Box { w: .Fixed { pt: col_w }, h: .Fixed { pt: page_h }, style: page_frame_st }, |mut v| {
-                                        v.on_click(Msg.ToggleReaderChrome)
-                                        v.describe_image(page_lbl.clone())
-                                        v.col("reader-paged-ph-${pi}", ui.Box { w: .Fixed { pt: col_w }, h: .Fixed { pt: page_h }, align: .Center, justify: .Center, style: placeholder_st }, |mut v| {
-                                            v.text("reader-paged-num-${pi}", page_lbl.clone(), page_num_st)
-                                        })
-                                        if slot_raw > 0u32 {
-                                            match ui.ExternalSlot.new(slot_raw) {
-                                                .Some(sl) => { v.image("reader-paged-img-${pi}", ui.Size { w: col_w, h: page_h }, ui.ImageId.external(sl)) }
-                                                .None => ()
+                                    if redspine_client.model.reader_active_has_next_span(s) {
+                                        let cont_lbl = "Continue to "
+                                        cont_lbl.push(next_label_safe.clone())
+                                        v.button_box("reader-transition-continue", cont_lbl, .Fill, .Fixed { pt: if is_phone { 48.0 } else { 44.0 } }, accent_st, Msg.ReaderNextPage)
+                                    } else if s.reader_next_busy {
+                                        v.text("reader-next-loading", "Loading next chapter…", overline_st)
+                                    } else if s.reader_next_error.len() > 0u64 {
+                                        v.text_box("reader-next-error", s.reader_next_error.clone(), .Fill, .Hug, error_st)
+                                        v.button_box("reader-next-retry", "Retry next chapter", .Fill, .Fixed { pt: if is_phone { 48.0 } else { 44.0 } }, accent_st, Msg.ReaderLoadNextChapter)
+                                    } else if active_has_next {
+                                        v.button_box("reader-transition-load-next", "Load next chapter", .Fill, .Fixed { pt: if is_phone { 48.0 } else { 44.0 } }, accent_st, Msg.ReaderLoadNextChapter)
+                                    } else {
+                                        v.button_box("reader-transition-finish", "Mark finished & Back", .Fill, .Fixed { pt: if is_phone { 48.0 } else { 44.0 } }, accent_st, Msg.ReaderFinishChapter)
+                                    }
+                                    v.row("reader-transition-nav", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .Center }, |mut v| {
+                                        if redspine_client.model.reader_paged_can_prev(s) {
+                                            v.button_box("reader-page-prev", "Previous page", .Hug, .Fixed { pt: 40.0 }, secondary_st, Msg.ReaderPrevPage)
+                                        }
+                                        if active_has_next {
+                                            v.button_box("reader-transition-next-chapter", "Next chapter", .Hug, .Fixed { pt: 40.0 }, secondary_st, Msg.ReaderNextChapter)
+                                        }
+                                    })
+                                })
+                            })
+                        } else {
+                            let raw_dx = if s.reader_paged_dragging { s.reader_paged_drag_dx } else { 0.0 }
+                            let max_dx = if vw > 0.0 { vw * 0.75 } else { 300.0 }
+                            let drag_dx: f32 = if raw_dx > max_dx { max_dx } else if raw_dx < -max_dx { -max_dx } else { raw_dx }
+                            let zoomed: bool = zoom_pct > 100u64
+                            let pan_x: f32 = if zoomed { s.reader_pan_x } else { drag_dx }
+                            let pan_y: f32 = if zoomed { s.reader_pan_y } else { 0.0 }
+                            let shift_pad: ui.Insets = if zoomed {
+                                let pl: f32 = if pan_x > 0.0 { pan_x * 2.0 } else { 0.0 }
+                                let pr: f32 = if pan_x < 0.0 { 0.0 - pan_x * 2.0 } else { 0.0 }
+                                let pt: f32 = if pan_y > 0.0 { pan_y * 2.0 } else { 0.0 }
+                                let pb: f32 = if pan_y < 0.0 { 0.0 - pan_y * 2.0 } else { 0.0 }
+                                ui.Insets { left: pl, top: pt, right: pr, bottom: pb }
+                            } else if pan_x >= 0.0 {
+                                ui.Insets { left: pan_x, top: 0.0, right: 0.0, bottom: 0.0 }
+                            } else {
+                                ui.Insets { left: 0.0, top: 0.0, right: 0.0 - pan_x, bottom: 0.0 }
+                            }
+                            let shift_justify: ui.Justify = if zoomed { .Center } else if pan_x >= 0.0 { .Start } else { .End }
+                            let stage_h: f32 = if vh > 160.0 { vh - 96.0 } else { vh }
+                            v.col("reader-paged", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 }, style: paged_stage_st }, |mut v| {
+                                v.row("reader-paged-stage", ui.Box { w: .Fill, h: .Fixed { pt: stage_h }, align: .Center, justify: shift_justify, pad: shift_pad, style: paged_stage_st }, |mut v| {
+                                    v.row("reader-paged-pages", ui.Box { w: .Hug, h: .Hug, gap: spread_gap, align: .Center, justify: .Center }, |mut v| {
+                                        for oi in 0..order.len() {
+                                            let pi = order[oi]
+                                            if pi < total_pages {
+                                                let page = s.reader_pages[pi].clone()
+                                                let ph = redspine_client.model.cbz_page_display_height(page.width, page.height, col_w)
+                                                let page_h: f32 = if ph > 16.0 { ph } else { col_w * 1.414 }
+                                                let slot_raw: u32 = if pi >= s.reader_window_start && pi < s.reader_window_start + READER_SLOT_WINDOW && (s.reader_asset_id.len() > 0u64 || s.reader_source_id.len() > 0u64) {
+                                                    (READER_SLOT_BASE + (pi % READER_SLOT_WINDOW)).to_u32()
+                                                } else {
+                                                    0u32
+                                                }
+                                                let page_lbl = "Page "
+                                                page_lbl.push_u64(pi - span_first + 1u64)
+                                                let page_ph_lbl = page_lbl.clone()
+                                                if redspine_client.model.reader_page_has_error(s, pi) {
+                                                    page_ph_lbl = page_lbl.clone()
+                                                    page_ph_lbl.push(" · failed")
+                                                } else if redspine_client.model.reader_page_is_loading(s, pi) {
+                                                    page_ph_lbl = "Loading "
+                                                    page_ph_lbl.push(page_lbl.clone())
+                                                    page_ph_lbl.push("…")
+                                                }
+                                                v.stack("reader-paged-page-${pi}", ui.Box { w: .Fixed { pt: col_w }, h: .Fixed { pt: page_h }, style: page_frame_st }, |mut v| {
+                                                    v.describe_image(page_lbl.clone())
+                                                    v.col("reader-paged-ph-${pi}", ui.Box { w: .Fixed { pt: col_w }, h: .Fixed { pt: page_h }, align: .Center, justify: .Center, style: placeholder_st }, |mut v| {
+                                                        v.text("reader-paged-num-${pi}", page_ph_lbl.clone(), page_num_st)
+                                                    })
+                                                    if slot_raw > 0u32 {
+                                                        match ui.ExternalSlot.new(slot_raw) {
+                                                            .Some(sl) => { v.image("reader-paged-img-${pi}", ui.Size { w: col_w, h: page_h }, ui.ImageId.external(sl)) }
+                                                            .None => ()
+                                                        }
+                                                    }
+                                                })
                                             }
                                         }
                                     })
-                                }
+                                })
+                                v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                                    let kind: u8 = match ev.kind {
+                                        .Start => 0u8,
+                                        .Move => 1u8,
+                                        .End => 2u8,
+                                        .Cancel => 3u8,
+                                    }
+                                    let rw: f32 = if ev.rect.w > 0.0 && std.f32.is_finite(ev.rect.w) { ev.rect.w } else { vw }
+                                    let ratio: f32 = if rw > 0.0 { (ev.start_x - ev.rect.x) / rw } else { 0.5 }
+                                    .Some(Msg.ReaderPagedDrag(kind, ev.dx, ev.dy, ratio, rw))
+                                })
+                                v.row("reader-paged-nav", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                    let cur_global = span_first + local_page
+                                    if redspine_client.model.reader_page_has_error(s, cur_global) {
+                                        v.button_box("reader-page-retry", "Retry page", .Hug, .Fixed { pt: 38.0 }, accent_st, Msg.ReaderRetryPage(cur_global))
+                                    }
+                                    if redspine_client.model.reader_paged_can_prev(s) {
+                                        v.button_box("reader-page-prev", "Prev page", .Hug, .Fixed { pt: 38.0 }, secondary_st, Msg.ReaderPrevPage)
+                                    }
+                                    if redspine_client.model.reader_paged_can_next(s) {
+                                        v.button_box("reader-page-next", "Next page", .Hug, .Fixed { pt: 38.0 }, secondary_st, Msg.ReaderNextPage)
+                                    }
+                                })
                             })
-                            v.row("reader-paged-nav", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                                if cur > 0u64 {
-                                    v.button_box("reader-page-prev", "Prev page", .Hug, .Fixed { pt: 38.0 }, secondary_st, Msg.ReaderPrevPage)
-                                }
-                                if !at_end {
-                                    v.button_box("reader-page-next", "Next page", .Hug, .Fixed { pt: 38.0 }, secondary_st, Msg.ReaderNextPage)
-                                } else if s.reader_next_busy {
-                                    v.text("reader-next-loading", "Loading next chapter…", overline_st)
-                                } else if s.reader_next_error.len() > 0u64 {
-                                    v.button_box("reader-next-retry", "Retry next chapter", .Hug, .Fixed { pt: 38.0 }, accent_st, Msg.ReaderLoadNextChapter)
-                                } else {
-                                    let fin_lbl = if has_next { "Next chapter".clone() } else { "Finish chapter".clone() }
-                                    v.button_box("reader-page-finish", fin_lbl, .Hug, .Fixed { pt: 38.0 }, accent_st, Msg.ReaderFinishChapter)
-                                }
-                            })
-                        })
+                        }
                     } else {
                         v.col("reader-strip-wrap", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
                         v.col("reader-strip", ui.Box {
@@ -9190,17 +9372,29 @@ priv fn ui_chapter_reader_screen(mut v: ui.View<Msg>, s: redspine_client.model.M
                                 }
                                 let page_lbl = "Page "
                                 page_lbl.push_u64(pi + 1u64)
+                                let page_ph_lbl = page_lbl.clone()
+                                if redspine_client.model.reader_page_has_error(s, pi) {
+                                    page_ph_lbl = page_lbl.clone()
+                                    page_ph_lbl.push(" · failed")
+                                } else if redspine_client.model.reader_page_is_loading(s, pi) {
+                                    page_ph_lbl = "Loading "
+                                    page_ph_lbl.push(page_lbl.clone())
+                                    page_ph_lbl.push("…")
+                                }
                                 v.stack("reader-page-${pi}", ui.Box { w: .Fixed { pt: page_w }, h: .Fixed { pt: page_h }, style: page_frame_st }, |mut v| {
                                     v.on_click(Msg.ReaderPageTap(pi))
                                     v.describe_image(page_lbl.clone())
                                     v.col("reader-page-ph-${pi}", ui.Box { w: .Fixed { pt: page_w }, h: .Fixed { pt: page_h }, align: .Center, justify: .Center, style: placeholder_st }, |mut v| {
-                                        v.text("reader-page-num-${pi}", page_lbl.clone(), page_num_st)
+                                        v.text("reader-page-num-${pi}", page_ph_lbl.clone(), page_num_st)
                                     })
                                     if slot_raw > 0u32 {
                                         match ui.ExternalSlot.new(slot_raw) {
                                             .Some(sl) => { v.image("reader-page-img-${pi}", ui.Size { w: page_w, h: page_h }, ui.ImageId.external(sl)) }
                                             .None => ()
                                         }
+                                    }
+                                    if redspine_client.model.reader_page_has_error(s, pi) {
+                                        v.button_box("reader-page-retry-${pi}", "Retry page", .Hug, .Fixed { pt: 36.0 }, accent_st, Msg.ReaderRetryPage(pi))
                                     }
                                 })
                             }
@@ -9235,7 +9429,12 @@ priv fn ui_chapter_reader_screen(mut v: ui.View<Msg>, s: redspine_client.model.M
                 })
             }
         })
-        if !s.reader_chrome_open && !is_text && page_total > 0u64 {
+        if s.app_reader_brightness_pct < 100u64 {
+            let dim_alpha: f32 = (100u64 - s.app_reader_brightness_pct).to_f32() / 100.0 * 0.65
+            let dim_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, dim_alpha)), border_w: 0.0 })
+            v.col("reader-dim", ui.Box { w: .Fill, h: .Fill, style: dim_st }, |mut _v| {})
+        }
+        if !s.reader_chrome_open && !is_text && page_total > 0u64 && s.app_reader_show_progress && !s.reader_chapter_list_open && !s.reader_settings_open && !s.reader_page_actions_open && !s.reader_tap_hint_open {
             let frac_live: f32 = ui.clamp01(page_shown.to_f32() / page_total.to_f32())
             let live_lbl = ""
             live_lbl.push_u64(page_shown)
@@ -9295,12 +9494,27 @@ priv fn ui_chapter_reader_screen(mut v: ui.View<Msg>, s: redspine_client.model.M
                         if has_prev {
                             v.button_box("reader-hud-prev", "Prev", .Hug, .Fixed { pt: 36.0 }, nav_st, Msg.ReaderPrevChapter)
                         }
-                        v.col("reader-progress-track-wrap", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                        v.col("reader-progress-track-wrap", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }, |mut v| {
                             v.text("reader-page-counter", count_lbl, counter_st)
-                            ui_progress_bar(mut v, "reader-progress-bar", frac)
+                            v.stack("reader-progress-scrub-wrap", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center }, |mut v| {
+                                v.col("reader-progress-visual", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, align: .Center }, |mut v| {
+                                    ui_progress_bar(mut v, "reader-progress-bar", frac)
+                                })
+                                let scrub_st = v.style(ui.Style { bg: .Some(redspine_client.theme.transparent()) })
+                                v.rect("reader-progress-scrub", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, style: scrub_st })
+                                v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                                    if ev.kind is .End {
+                                        let rw: f32 = if ev.rect.w > 0.0 && std.f32.is_finite(ev.rect.w) { ev.rect.w } else { 1.0 }
+                                        let ratio: f32 = (ev.x - ev.rect.x) / rw
+                                        .Some(Msg.ReaderProgressScrub(ratio))
+                                    } else {
+                                        .None
+                                    }
+                                })
+                            })
                         })
-                        if has_next {
-                            v.button_box("reader-hud-next", "Next", .Hug, .Fixed { pt: 36.0 }, nav_st, Msg.ReaderFinishChapter)
+                        if active_has_next {
+                            v.button_box("reader-hud-next", "Next", .Hug, .Fixed { pt: 36.0 }, nav_st, Msg.ReaderNextChapter)
                         }
                     })
                     if is_text {
@@ -9308,10 +9522,185 @@ priv fn ui_chapter_reader_screen(mut v: ui.View<Msg>, s: redspine_client.model.M
                             v.button_box("reader-text-theme", theme_label.clone(), .Hug, .Fixed { pt: 36.0 }, nav_st, Msg.CycleReaderTextTheme)
                         })
                     }
+                    if !is_text && redspine_client.model.reader_prefetch_limited(s) {
+                        v.text("reader-prefetch-limited", "Page prefetch limited on mobile data", muted_st)
+                    }
+                    v.row("reader-hud-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        if s.work_chapters.len() > 0u64 || s.source_chapters.len() > 0u64 {
+                            v.button_box("reader-open-chapters", "Chapters", .Fill, .Fixed { pt: 38.0 }, secondary_st, Msg.ReaderToggleChapterList)
+                        }
+                        v.button_box("reader-open-actions", "Page actions", .Fill, .Fixed { pt: 38.0 }, secondary_st, Msg.ReaderTogglePageActions)
+                        v.button_box("reader-open-settings", "Settings", .Fill, .Fixed { pt: 38.0 }, secondary_st, Msg.ReaderToggleSettings)
+                    })
                 })
             })
         }
-    })
+        if s.app_reader_brightness_pct < 100u64 {
+            let dim_alpha: f32 = (100u64 - s.app_reader_brightness_pct).to_f32() / 100.0 * 0.65
+            let dim_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, dim_alpha)), border_w: 0.0 })
+            v.col("reader-dim", ui.Box { w: .Fill, h: .Fill, style: dim_st }, |mut _v| {})
+        }
+        if s.reader_chapter_list_open {
+            let sheet_h: f32 = if vh > 320.0 { vh * 0.68 } else { vh * 0.9 }
+            let sheet_st = v.style(ui.Style {
+                bg: .Some(redspine_client.theme.bg_surface()),
+                radius: redspine_client.theme.RADIUS_CARD,
+                border_w: 1.0,
+                border: .Some(redspine_client.theme.line()),
+                pad: ui.Insets.all(14.0)
+            })
+            v.col("reader-chapters-backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }, |mut v| {
+                v.col("reader-chapters-sheet", ui.Box { w: .Fill, max_w: 560.0, h: .Fixed { pt: sheet_h }, gap: 8.0, style: sheet_st }, |mut v| {
+                    v.row("reader-chapters-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        v.text("reader-chapters-title", "Chapters", title_st)
+                        v.spacer("reader-chapters-spacer", .Fill, .Hug)
+                        v.button_box("reader-chapters-close", "Close", .Hug, .Fixed { pt: 36.0 }, nav_st, Msg.ReaderToggleChapterList)
+                    })
+                    ui_rule(mut v, "reader-chapters-rule")
+                    v.scroll("reader-chapters-scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, |mut v| {
+                        if s.reader_work_id.len() > 0u64 || s.work_chapters.len() > 0u64 {
+                            let active_id = redspine_client.model.reader_active_chapter_id(s)
+                            for ci in 0..s.work_chapters.len() {
+                                let ch = s.work_chapters[ci].clone()
+                                let is_active = ch.id == active_id
+                                let bm = redspine_client.model.reader_is_bookmarked(s, ch.id.clone())
+                                let lbl = if ch.chapter_label.len() > 0u64 { ch.chapter_label.clone() } else if ch.title.len() > 0u64 { ch.title.clone() } else { "Chapter".clone() }
+                                let row_lbl = ""
+                                if is_active { row_lbl.push("▸ ") }
+                                row_lbl.push(lbl)
+                                if bm { row_lbl.push("  ★") }
+                                if ch.status.len() > 0u64 { row_lbl.push(" · "); row_lbl.push(ch.status.clone()) }
+                                v.button_box("reader-chapter-item-${ci}", row_lbl, .Fill, .Fixed { pt: 42.0 }, if is_active { nav_active_st } else { nav_st }, Msg.ReaderOpenChapter(ch.id.clone()))
+                            }
+                        } else {
+                            let active_id = redspine_client.model.reader_active_chapter_id(s)
+                            for ci in 0..s.source_chapters.len() {
+                                let ch = s.source_chapters[ci].clone()
+                                let is_active = ch.remote_id == active_id
+                                let lbl = if ch.chapter_label.len() > 0u64 { ch.chapter_label.clone() } else if ch.title.len() > 0u64 { ch.title.clone() } else { "Chapter".clone() }
+                                v.button_box("reader-chapter-item-${ci}", lbl, .Fill, .Fixed { pt: 42.0 }, if is_active { nav_active_st } else { nav_st }, Msg.ReaderOpenChapter(ch.remote_id.clone()))
+                            }
+                        }
+                    })
+                })
+            })
+        }
+        if s.reader_settings_open {
+            let sheet_st = v.style(ui.Style {
+                bg: .Some(redspine_client.theme.bg_surface()),
+                radius: redspine_client.theme.RADIUS_CARD,
+                border_w: 1.0,
+                border: .Some(redspine_client.theme.line()),
+                pad: ui.Insets.all(14.0)
+            })
+            v.col("reader-settings-backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }, |mut v| {
+                v.col("reader-settings-sheet", ui.Box { w: .Fill, max_w: 560.0, h: .Hug, max_h: if vh > 320.0 { vh * 0.8 } else { vh }, gap: 8.0, style: sheet_st }, |mut v| {
+                    v.row("reader-settings-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        v.text("reader-settings-title", "Reader settings", title_st)
+                        v.spacer("reader-settings-spacer", .Fill, .Hug)
+                        v.button_box("reader-settings-close", "Close", .Hug, .Fixed { pt: 36.0 }, nav_st, Msg.ReaderToggleSettings)
+                    })
+                    ui_rule(mut v, "reader-settings-rule")
+                    v.scroll("reader-settings-scroll", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                        v.row("reader-settings-theme", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            v.button_box("reader-settings-theme-btn", "Theme: ${theme_label}", .Fill, .Fixed { pt: 40.0 }, secondary_st, Msg.CycleReaderTextTheme)
+                        })
+                        if !is_text {
+                            v.row("reader-settings-mode", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                let mode_lbl = redspine_client.model.reader_mode_label(s.reader_mode.clone())
+                                v.button_box("reader-settings-mode-btn", "Mode: ${mode_lbl}", .Fill, .Fixed { pt: 40.0 }, secondary_st, Msg.CycleReaderMode)
+                            })
+                            v.row("reader-settings-tapzone", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                                let z1 = if s.app_reader_tap_zone == "default" { nav_active_st } else { nav_st }
+                                let z2 = if s.app_reader_tap_zone == "inverted" { nav_active_st } else { nav_st }
+                                let z3 = if s.app_reader_tap_zone == "disabled" { nav_active_st } else { nav_st }
+                                v.button_box("reader-settings-zone-default", "Default zones", .Fill, .Fixed { pt: 40.0 }, z1, Msg.ReaderSetTapZone("default".clone()))
+                                v.button_box("reader-settings-zone-inverted", "Invert", .Fill, .Fixed { pt: 40.0 }, z2, Msg.ReaderSetTapZone("inverted".clone()))
+                                v.button_box("reader-settings-zone-disabled", "Turn off", .Fill, .Fixed { pt: 40.0 }, z3, Msg.ReaderSetTapZone("disabled".clone()))
+                            })
+                            v.row("reader-settings-volume", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                let vin = if s.app_reader_volume_invert { "Volume keys: Inverted" } else { "Volume keys: Normal" }
+                                v.button_box("reader-settings-volume-btn", vin, .Fill, .Fixed { pt: 40.0 }, secondary_st, Msg.ReaderToggleVolumeInvert)
+                            })
+                            if redspine_client.model.reader_supports_auto_scroll(s) {
+                                v.row("reader-settings-autoscroll", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                                    let as_lbl = if s.app_reader_auto_scroll { "Auto-scroll: On" } else { "Auto-scroll: Off" }
+                                    v.button_box("reader-settings-autoscroll-btn", as_lbl, .Fill, .Fixed { pt: 40.0 }, secondary_st, Msg.ReaderToggleAutoScroll)
+                                })
+                            }
+                        }
+                        v.row("reader-settings-keepawake", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            let ka = if s.app_reader_keep_awake { "Keep awake: On" } else { "Keep awake: Off" }
+                            v.button_box("reader-settings-keepawake-btn", ka, .Fill, .Fixed { pt: 40.0 }, secondary_st, Msg.ReaderToggleKeepAwake)
+                        })
+                        v.row("reader-settings-progress", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            let sp = if s.app_reader_show_progress { "Progress indicator: Shown" } else { "Progress indicator: Hidden" }
+                            v.button_box("reader-settings-progress-btn", sp, .Fill, .Fixed { pt: 40.0 }, secondary_st, Msg.ReaderToggleShowProgress)
+                        })
+                        v.row("reader-settings-brightness", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                            v.text_box("reader-settings-brightness-label", "Brightness", .Fill, .Fixed { pt: 18.0 }, muted_st)
+                            v.button_box("reader-settings-dim", "−", .Fixed { pt: 44.0 }, .Fixed { pt: 40.0 }, secondary_st, Msg.ReaderBrightnessDelta(-10i64))
+                            let bl = "${s.app_reader_brightness_pct}%"
+                            v.text_box("reader-settings-brightness-value", bl, .Fixed { pt: 60.0 }, .Fixed { pt: 30.0 }, counter_st)
+                            v.button_box("reader-settings-bright", "+", .Fixed { pt: 44.0 }, .Fixed { pt: 40.0 }, secondary_st, Msg.ReaderBrightnessDelta(10i64))
+                        })
+                    })
+                })
+            })
+        }
+        if s.reader_page_actions_open {
+            let sheet_st = v.style(ui.Style {
+                bg: .Some(redspine_client.theme.bg_surface()),
+                radius: redspine_client.theme.RADIUS_CARD,
+                border_w: 1.0,
+                border: .Some(redspine_client.theme.line()),
+                pad: ui.Insets.all(14.0)
+            })
+            let bm_now = redspine_client.model.reader_is_bookmarked(s, redspine_client.model.reader_active_chapter_id(s))
+            let bm_lbl = if bm_now { "Remove chapter bookmark" } else { "Bookmark this chapter" }
+            let page_link = redspine_client.model.reader_current_page_url(s)
+            v.col("reader-actions-backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }, |mut v| {
+                v.col("reader-actions-sheet", ui.Box { w: .Fill, max_w: 520.0, h: .Hug, gap: 8.0, style: sheet_st }, |mut v| {
+                    v.row("reader-actions-head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        v.text("reader-actions-title", "Page actions", title_st)
+                        v.spacer("reader-actions-spacer", .Fill, .Hug)
+                        v.button_box("reader-actions-close", "Close", .Hug, .Fixed { pt: 36.0 }, nav_st, Msg.ReaderTogglePageActions)
+                    })
+                    ui_rule(mut v, "reader-actions-rule")
+                    let dl_lbl = if s.download_busy { "Saving page…".clone() } else { "Download page image".clone() }
+                    v.button_box("reader-actions-download", dl_lbl, .Fill, .Fixed { pt: 44.0 }, accent_st, Msg.ReaderDownloadPage)
+                    if s.download_saved_uri.len() > 0u64 {
+                        v.button_box("reader-actions-share", "Share saved page", .Fill, .Fixed { pt: 44.0 }, secondary_st, Msg.ShareDownload)
+                    }
+                    v.button_box("reader-actions-bookmark", bm_lbl, .Fill, .Fixed { pt: 44.0 }, secondary_st, Msg.ReaderToggleBookmark)
+                    if page_link.len() > 0u64 {
+                        v.text_box("reader-actions-link", page_link, .Fill, .Fixed { pt: 44.0 }, counter_st)
+                    }
+                    if s.download_error.len() > 0u64 {
+                        v.text_box("reader-actions-error", s.download_error.clone(), .Fill, .Hug, error_st)
+                    } else if s.reader_page_action_notice.len() > 0u64 {
+                        v.text_box("reader-actions-notice", s.reader_page_action_notice.clone(), .Fill, .Hug, counter_st)
+                    }
+                })
+            })
+        }
+        if s.reader_tap_hint_open {
+            let hint_card_st = v.style(ui.Style {
+                bg: .Some(redspine_client.theme.bg_surface()),
+                radius: redspine_client.theme.RADIUS_CARD,
+                border_w: 1.0,
+                border: .Some(redspine_client.theme.line()),
+                pad: ui.Insets.all(20.0)
+            })
+            v.col("reader-tap-hint", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }, |mut v| {
+                v.col("reader-tap-hint-card", ui.Box { w: .Fill, max_w: 360.0, h: .Hug, gap: 12.0, align: .Center, style: hint_card_st }, |mut v| {
+                    v.text("reader-tap-hint-title", "Page turns", end_title_st)
+                    v.text("reader-tap-hint-body", "Swipe or tap the sides to turn pages. Tap the center for controls.", muted_st)
+                    v.button_box("reader-tap-hint-ok", "Got it", .Fill, .Fixed { pt: 44.0 }, accent_st, Msg.ReaderDismissTapHint)
+                })
+                v.on_click(Msg.ReaderDismissTapHint)
+            })
+        }    })
 }
 
 pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
@@ -11240,6 +11629,10 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.AppReaderParaTighter => s.app_reader_para_tighter()
         Msg.AppReaderParaLooser => s.app_reader_para_looser()
         Msg.AppReaderContinuous(continuous) => s.app_reader_continuous(continuous)
+        Msg.AppReaderAlign(a) => s.app_set_reader_align(a)
+        Msg.AppReaderDefaultMode(mode) => s.set_reader_default_mode(mode)
+        Msg.AppReaderToggleDoubleTap => s.app_set_reader_double_tap(!s.app_reader_double_tap)
+        Msg.AppReaderToggleWifiOnly => s.app_set_reader_wifi_only(!s.app_reader_wifi_only)
         Msg.AppReaderReset => s.app_reader_reset()
         Msg.MetadataIsbn(value) => {
             s.metadata_isbn = move value
@@ -11302,20 +11695,49 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.ReaderPrevPage => {
             let _ = s.reader_page_prev()
         }
+        Msg.ReaderZoneTap(zone) => s.reader_handle_zone_tap(zone)
+        Msg.ReaderPagedDrag(kind, dx, dy, ratio, width) => {
+            if kind == 0u8 { s.reader_paged_drag_start() }
+            else if kind == 1u8 { s.reader_paged_drag_move(dx, dy) }
+            else if kind == 2u8 { s.reader_paged_drag_end(dx, dy, ratio, width) }
+            else { s.reader_paged_drag_cancel() }
+        }
+        Msg.ReaderRetryPage(page) => s.reader_retry_page(page)
+        Msg.ReaderToggleChapterList => s.reader_toggle_chapter_list()
+        Msg.ReaderOpenChapter(id) => s.reader_open_chapter(id)
+        Msg.ReaderToggleSettings => s.reader_toggle_settings()
+        Msg.ReaderTogglePageActions => s.reader_toggle_page_actions()
+        Msg.ReaderDismissTapHint => s.reader_dismiss_tap_hint()
+        Msg.ReaderVolumeUp => s.reader_volume_key(true)
+        Msg.ReaderVolumeDown => s.reader_volume_key(false)
+        Msg.ReaderToggleKeepAwake => s.app_set_reader_keep_awake(!s.app_reader_keep_awake)
+        Msg.ReaderToggleShowProgress => s.app_set_reader_show_progress(!s.app_reader_show_progress)
+        Msg.ReaderSetTapZone(zone) => s.app_set_reader_tap_zone(zone)
+        Msg.ReaderToggleAutoScroll => s.app_set_reader_auto_scroll(!s.app_reader_auto_scroll)
+        Msg.ReaderToggleVolumeInvert => s.app_set_reader_volume_invert(!s.app_reader_volume_invert)
+        Msg.ReaderBrightnessDelta(delta) => s.app_reader_brightness_step(delta)
+        Msg.ReaderDownloadPage => s.reader_download_page()
+        Msg.ReaderToggleBookmark => s.reader_toggle_bookmark()
+        Msg.ReaderProgressScrub(ratio) => s.reader_jump_fraction(ratio)
         Msg.ReaderPageTap(pi) => {
-            let count = s.reader_pages.len()
-            if pi < count {
-                s.reader_current_page = pi
-                if pi < s.reader_window_start || pi + 1u64 > s.reader_window_start + READER_SLOT_WINDOW {
-                    let half = READER_SLOT_WINDOW / 2u64
-                    let start = if pi > half { pi - half } else { 0u64 }
-                    let max_start = if count > READER_SLOT_WINDOW { count - READER_SLOT_WINDOW } else { 0u64 }
-                    s.reader_window_start = if start > max_start { max_start } else { start }
+            if redspine_client.model.reader_page_has_error(s, pi) {
+                s.reader_retry_page(pi)
+            } else {
+                let count = s.reader_pages.len()
+                if pi < count {
+                    s.reader_current_page = pi
+                    if pi < s.reader_window_start || pi + 1u64 > s.reader_window_start + READER_SLOT_WINDOW {
+                        let half = READER_SLOT_WINDOW / 2u64
+                        let start = if pi > half { pi - half } else { 0u64 }
+                        let max_start = if count > READER_SLOT_WINDOW { count - READER_SLOT_WINDOW } else { 0u64 }
+                        s.reader_window_start = if start > max_start { max_start } else { start }
+                    }
                 }
+                s.reader_chrome_open = !s.reader_chrome_open
             }
-            s.reader_chrome_open = !s.reader_chrome_open
         }
         Msg.ReaderFinishChapter => s.reader_mark_finished_and_next()
+        Msg.ReaderNextChapter => s.reader_next_chapter()
         Msg.ReaderPrevChapter => s.reader_prev_chapter()
         Msg.ReaderLoadNextChapter => s.load_next_reader_chapter()
         Msg.ReaderRetry => {
@@ -11553,9 +11975,9 @@ pub fn covers_payload(m: redspine_client.model.Model) -> str {
         let endp = start + READER_SLOT_WINDOW
         if endp > np { endp = np }
         let cur = if m.reader_current_page < np { m.reader_current_page } else { np - 1u64 }
-        let paged: bool = redspine_client.model.reader_mode_is_paged(m.reader_mode.clone())
-        let ahead: u64 = if paged { 2u64 } else { READER_FETCH_AHEAD }
-        let behind: u64 = if paged { 2u64 } else { READER_FETCH_BEHIND }
+        let win = redspine_client.model.reader_prefetch_window(m)
+        let ahead: u64 = win.0
+        let behind: u64 = win.1
         // Current first, then next/previous, then the rest of the ahead window before far
         // behind pages (Mihon's rolling chunk order, flattened into a strict priority list).
         let order: Vec<u64> = Vec.new<u64>()
