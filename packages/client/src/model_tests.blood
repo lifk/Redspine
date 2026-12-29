@@ -5038,3 +5038,66 @@ test "refresh override parsing paths validation and response handlers" {
         .None => assert false,
     }
 }
+
+test "rtl locale translations and launcher shortcut model routing" {
+    assert redspine_client.i18n.normalize_locale("ar-EG".clone()) == "ar"
+    assert redspine_client.i18n.normalize_locale("he".clone()) == "ar"
+    assert redspine_client.i18n.locale_label("ar".clone()) == "العربية"
+    assert redspine_client.i18n.tr("ar".clone(), "nav.home".clone()) == "الرئيسية"
+    assert redspine_client.i18n.tr("ar".clone(), "library.search".clone()) == "ابحث في المكتبة"
+    assert redspine_client.i18n.tr("ar".clone(), "options.account".clone()) != redspine_client.i18n.tr("en".clone(), "options.account".clone())
+    assert redspine_client.i18n.tr("ar".clone(), "options.sources.desc".clone()).len() > 10u64
+    assert redspine_client.i18n.tr("es".clone(), "library.search".clone()) == "Buscar en el catálogo"
+    assert redspine_client.i18n.tr("es".clone(), "work.tab.metadata".clone()) == "Metadatos"
+    assert redspine_client.i18n.tr("es".clone(), "common.save".clone()) == "Guardar"
+    assert redspine_client.i18n.tr("en".clone(), "library.search".clone()) == "Search catalog"
+
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Options }
+    m.set_app_locale("ar".clone())
+    assert m.app_locale == "ar" && redspine_client.model.effective_locale(m.clone()) == "ar"
+    assert redspine_client.model.effective_rtl(m.clone())
+    let prefs = redspine_client.model.shared_reader_prefs_text(m.clone())
+    assert prefs.contains("app_locale=ar")
+    let restored = redspine_client.model.Model {}
+    restored.apply_shared_reader_prefs_text(prefs)
+    assert restored.app_locale == "ar" && redspine_client.model.effective_rtl(restored.clone())
+    m.set_app_locale("es".clone())
+    assert !redspine_client.model.effective_rtl(m.clone())
+    m.set_app_locale("xx".clone())
+    assert m.app_locale == "es"
+
+    // Shortcut targets: Search opens Library, Downloads opens Storage.
+    let sm = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "c-shortcut" }
+    sm.search_query = "dune".clone()
+    sm.add_panel_open = true
+    sm.organize_panel_open = true
+    sm.bulk_select_mode = true
+    sm.shortcut_search()
+    assert sm.screen == redspine_client.model.Screen.Catalog && sm.search_query == ""
+    assert !sm.add_panel_open && !sm.organize_panel_open && !sm.bulk_select_mode
+    sm.shortcut_downloads()
+    assert sm.screen == redspine_client.model.Screen.Options && sm.options_section == "storage"
+
+    // Continue shortcut resumes the most recent reading entry on Android.
+    let ov = unwrap_overview(redspine_client.model.parse_reading_overview("{\"counts\":{\"unread\":0,\"reading\":1,\"finished\":0,\"with_progress\":1},\"entries\":[{\"work_id\":\"w-cont\",\"title\":\"Continue Me\",\"status\":\"reading\",\"covered_units\":50,\"coord_total\":100,\"resume_seq\":2}]}"))
+    let cm = redspine_client.model.Model {
+        screen: redspine_client.model.Screen.Options,
+        platform: redspine_client.model.Platform.AndroidApp,
+        works_loaded: true,
+        overview_loaded: true,
+        overview: .Some(ov)
+    }
+    cm.shortcut_continue()
+    assert cm.screen == redspine_client.model.Screen.Dashboard
+    assert cm.read_request_id == "w-cont" && !cm.pending_shortcut_continue
+    // Without an overview entry the shortcut lands on Home instead of failing.
+    let em = redspine_client.model.Model {
+        screen: redspine_client.model.Screen.Options,
+        platform: redspine_client.model.Platform.AndroidApp,
+        works_loaded: true,
+        overview_loaded: true,
+        overview: .Some(unwrap_overview(redspine_client.model.parse_reading_overview("{\"counts\":{\"unread\":0,\"reading\":0,\"finished\":0,\"with_progress\":0},\"entries\":[]}")))
+    }
+    em.shortcut_continue()
+    assert em.screen == redspine_client.model.Screen.Dashboard && em.read_request_id == ""
+}

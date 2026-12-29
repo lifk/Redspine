@@ -42,6 +42,7 @@ LOG = []
 
 
 def log(msg=""):
+    msg = str(msg).rstrip()
     print(msg, flush=True)
     LOG.append(msg)
     EVIDENCE.mkdir(parents=True, exist_ok=True)
@@ -275,6 +276,18 @@ def main():
     log(f"APK: {APK} sha256={hashlib.sha256(APK.read_bytes()).hexdigest()[:16]}")
     check("APK exists", APK.exists(), str(APK))
     check("server binary exists", SERVER_BIN.exists(), str(SERVER_BIN))
+    aapt2 = SDK / "build-tools" / "35.0.0" / "aapt2"
+    manifest_tree = subprocess.run([str(aapt2), "dump", "xmltree", str(APK), "--file", "AndroidManifest.xml"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True).stdout.decode("utf-8", "replace")
+    shortcuts_tree = subprocess.run([str(aapt2), "dump", "xmltree", str(APK), "--file", "res/xml/shortcuts.xml"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True).stdout.decode("utf-8", "replace")
+    check("APK manifest enables predictive Back", "enableOnBackInvokedCallback(0x0101066c)=true" in manifest_tree,
+          "enableOnBackInvokedCallback=true")
+    shortcut_ids = ("continue_reading", "search_library", "downloads_storage", "chapter_updates")
+    shortcut_uris = ("redspine://continue", "redspine://search", "redspine://downloads", "redspine://updates")
+    check("APK embeds four launcher shortcuts",
+          all(x in shortcuts_tree for x in shortcut_ids) and all(x in shortcuts_tree for x in shortcut_uris),
+          "static shortcuts XML verified")
     ensure_emulator()
     server = start_server({"REDSPINE_TRACKER_FIXTURE": "1", "REDSPINE_METADATA_FIXTURE": "1"})
     try:
@@ -425,6 +438,16 @@ def main():
             send_view(uri)
             st = wait_status(lambda x, s=screen: x.get("shared_screen") == s, f"deep link {screen}")
             check(f"deep link opens {screen}", st.get("shared_screen") == screen)
+        # Launcher shortcut targets (same static-shortcut URIs; continue is covered by model tests).
+        send_view("redspine://search")
+        st = wait_status(lambda x: x.get("shared_screen") == "catalog", "launcher Search shortcut")
+        check("launcher Search shortcut opens Library", st.get("shared_screen") == "catalog" and st.get("shared_search_query", "") == "",
+              st.get("shared_screen", ""))
+        send_view("redspine://downloads")
+        st = wait_status(lambda x: x.get("shared_screen") == "options" and x.get("shared_options_section") == "storage",
+                         "launcher Downloads shortcut", timeout=15.0)
+        check("launcher Downloads shortcut opens Downloads & storage", st.get("shared_options_section") == "storage",
+              st.get("shared_options_section", ""))
         deep_link_work(w1)
         st = wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1", "deep link work")
         check("deep link opens work detail", st.get("shared_work_detail_title") == "The Quiet River", st.get("shared_work_detail_title", ""))
@@ -603,6 +626,36 @@ def main():
         send_view("redspine://updates")
         wait_status(lambda x: x.get("shared_screen") == "updates", "Spanish updates")
         shot("06-spanish-updates.png")
+        # Arabic RTL locale: mirrored layout, translated overflow surfaces and predictive Back to hub.
+        prefs = read_prefs()
+        if re.search(r"^app_locale=.*$", prefs, flags=re.M):
+            prefs = re.sub(r"^app_locale=.*$", "app_locale=ar", prefs, flags=re.M)
+        else:
+            prefs = prefs + "app_locale=ar\n"
+        write_prefs(prefs)
+        launch()
+        st = wait_status(lambda x: x.get("shared_effective_locale") == "ar" and x.get("shared_rtl_layout") == "1"
+                         and x.get("shared_active") == "1", "Arabic RTL locale")
+        check("Arabic locale loads mirrored RTL layout", st.get("shared_effective_locale") == "ar" and st.get("shared_rtl_layout") == "1",
+              f"locale={st.get('shared_effective_locale')} rtl={st.get('shared_rtl_layout')}")
+        shot("06b-arabic-rtl-home.png")
+        send_view("redspine://search")
+        wait_status(lambda x: x.get("shared_screen") == "catalog", "Arabic library")
+        shot("06c-arabic-rtl-library.png")
+        send_view("redspine://updates")
+        wait_status(lambda x: x.get("shared_screen") == "updates", "Arabic updates")
+        shot("06d-arabic-rtl-updates.png")
+        send_view("redspine://downloads")
+        st = wait_status(lambda x: x.get("shared_screen") == "options" and x.get("shared_options_section") == "storage",
+                         "Arabic storage section", timeout=15.0)
+        shot("06e-arabic-rtl-storage.png")
+        # Predictive Back routes through the API 33+ callback and closes the Options section instead of exiting.
+        sh("input", "keyevent", "4")
+        st = wait_status(lambda x: x.get("shared_screen") == "options" and x.get("shared_options_section") == ""
+                         and x.get("shared_active") == "1", "predictive Back closes Options section")
+        check("predictive Back closes Options section to hub", st.get("shared_screen") == "options" and st.get("shared_options_section") == "",
+              f"{st.get('shared_screen')} {st.get('shared_options_section')}")
+        shot("06f-arabic-rtl-options.png")
         prefs = read_prefs()
         if re.search(r"^app_locale=.*$", prefs, flags=re.M):
             prefs = re.sub(r"^app_locale=.*$", "app_locale=en", prefs, flags=re.M)

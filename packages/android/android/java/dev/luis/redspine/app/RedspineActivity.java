@@ -45,6 +45,8 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.EditText;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -641,6 +643,7 @@ public class RedspineActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        rpInstallPredictiveBack();
         rpCaptureNotificationIntent(getIntent());
         rpScheduleBackgroundRefresh();
         if (rpAppLockEnabled()) { rpUnlocked = false; rpLastPauseMs = 0L; }
@@ -885,11 +888,50 @@ public class RedspineActivity extends NativeActivity {
         }
     }
 
+    private static final class Api33Back {
+        static void register(final RedspineActivity activity) {
+            activity.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    new OnBackInvokedCallback() {
+                        @Override
+                        public void onBackInvoked() {
+                            activity.rpHandleBackGesture();
+                        }
+                    });
+        }
+    }
+
+    private void rpInstallPredictiveBack() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                Api33Back.register(this);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void rpHandleBackGesture() {
+        try {
+            if (rpNativeBackPressed()) {
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            finish();
+        } catch (Throwable ignored) {
+        }
+    }
+
     // Android routes Back to the activity when the raw key is not consumed (for example
     // while a resize is in flight). Give the shared/native UI the same chance to handle it
-    // before the activity finishes.
+    // before the activity finishes. On API 33+ the predictive Back callback routes here too.
     @Override
     public void onBackPressed() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            rpHandleBackGesture();
+            return;
+        }
         try {
             if (rpNativeBackPressed()) {
                 return;
