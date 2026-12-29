@@ -7,7 +7,7 @@ Redspine is a Blood-first self-hosted library of record and native Android reade
 1. [`docs/agents/blood-reference.md`](docs/agents/blood-reference.md) — pinned Blood toolchain, latest release/upgrade status, skill state, commands and language traps.
 2. [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) — architecture, verification numbers, repository layout and full design/research index.
 3. [`docs/design/09-shared-client-parity.md`](docs/design/09-shared-client-parity.md) — Web/Android parity architecture and completed Phases 1–5.
-4. Relevant design docs under `docs/design/` — especially [`15-unified-roadmap.md`](docs/design/15-unified-roadmap.md) (current 4-pillar Done/TODO roadmap) and [`14-manga-and-light-novels.md`](docs/design/14-manga-and-light-novels.md) — plus research notes under `docs/research/` (latest daily note: `17-blood-ecosystem-2026-12-29.md`).
+4. Relevant design docs under `docs/design/` — especially [`15-unified-roadmap.md`](docs/design/15-unified-roadmap.md) (high-level 4-pillar Done/TODO), [`17-feature-ux-parity-roadmap.md`](docs/design/17-feature-ux-parity-roadmap.md) (detailed Mihon/LNReader feature-UX parity plan; app/reader work first, plugin ecosystem last) and [`14-manga-and-light-novels.md`](docs/design/14-manga-and-light-novels.md) — plus research notes under `docs/research/` (latest daily note: `17-blood-ecosystem-2026-12-29.md`).
 
 ## Current state (2026-12-29, working tree over `4998834`)
 

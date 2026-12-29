@@ -3,7 +3,9 @@
 **Status:** living roadmap · updated 2026-12-29  
 **Baseline:** current working tree as of 2026-12-29; Blood pinned to **v0.0.26** (M42).
 **Core engineering rule:** **Blood-first.** Keep as much of Redspine in pure Blood as possible (UI, state, parsers, layout, business logic); use tiny C/JNI/Java host bridges only where Android/OS APIs have no Blood path. Before every big implementation, check GitHub (`topic:blood-lang`, `awesome-blood`, Blood Bank, and recent `docs/research/*` notes) for OSS Blood projects to borrow ideas or patterns from (re-verifying compatibility against the pinned Blood version).  
-**Related:** [08-roadmap.md](08-roadmap.md), [14-manga-and-light-novels.md](14-manga-and-light-novels.md), [gap-register.md](../gap-register.md), [ideas.md](../ideas.md), [port-source-plugin skill](../../.agents/skills/port-source-plugin/SKILL.md).
+**Related:** [08-roadmap.md](08-roadmap.md), [14-manga-and-light-novels.md](14-manga-and-light-novels.md), [17-feature-ux-parity-roadmap.md](17-feature-ux-parity-roadmap.md), [gap-register.md](../gap-register.md), [ideas.md](../ideas.md), [port-source-plugin skill](../../.agents/skills/port-source-plugin/SKILL.md).
+
+> **Detailed feature/UX parity backlog:** [17-feature-ux-parity-roadmap.md](17-feature-ux-parity-roadmap.md) holds the detailed 2026-12-29 comparison against Mihon/LNReader, requirements and acceptance checks. Work app/reader UX first; the plugin/source ecosystem is deliberately **last**. Items 1.5a and 1.6 below are existing bases whose chapter semantics / paged interaction are refined in design 17 (P1.2/P1.4).
 
 ---
 
