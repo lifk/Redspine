@@ -293,6 +293,12 @@ enum Msg {
     OfflineRetryChapter(str)
     OfflineDeleteChapter(str)
     OfflineClearAll
+    StorageRangeFrom(str)
+    StorageRangeTo(str)
+    ArmStorageDeleteAll
+    ArmStorageDeleteRange
+    ConfirmStorageDelete
+    CancelStorageDelete
     ClearImageCache
     ReaderFinishChapter
     ReaderNextChapter
@@ -448,6 +454,8 @@ priv fn on_options_search(move value: str) -> Msg { Msg.OptionsSearchChanged(mov
 priv fn on_chapter_search(move value: str) -> Msg { Msg.ChapterSearchChanged(move value) }
 priv fn on_palette_query(move value: str) -> Msg { Msg.PaletteQueryChanged(move value) }
 priv fn on_new_collection_name(move value: str) -> Msg { Msg.NewCollectionName(move value) }
+priv fn on_storage_range_from(move value: str) -> Msg { Msg.StorageRangeFrom(move value) }
+priv fn on_storage_range_to(move value: str) -> Msg { Msg.StorageRangeTo(move value) }
 priv fn on_add_title(move value: str) -> Msg { Msg.AddTitle(move value) }
 priv fn on_add_authors(move value: str) -> Msg { Msg.AddAuthors(move value) }
 priv fn on_add_subtitle(move value: str) -> Msg { Msg.AddSubtitle(move value) }
@@ -6220,6 +6228,13 @@ priv fn ui_storage_options_panel(
         v.col("options-storage-panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: 10.0 }, |mut v| {
             v.text("options-storage-heading", "Offline downloads & cache", heading_st)
             ui_para(mut v, "options-storage-help", "Downloaded chapters live in the Android app's private storage. The image cache speeds up browsing and can be cleared safely at any time.", muted_st)
+            v.text("options-storage-server", redspine_client.model.storage_server_line(s.clone()), body_st)
+            v.text("options-storage-location", redspine_client.model.storage_location_line(s.clone()), caption_st)
+            if s.backup_loading {
+                v.text("options-storage-server-loading", "Checking server storage…", caption_st)
+            }
+            let field_st = ui_field_style(mut v)
+            let danger_st = ui_danger_style(mut v)
             let dl_mb = redspine_client.model.offline_total_bytes(s) / (1024u64 * 1024u64)
             let cache_mb = s.storage_cache_bytes / (1024u64 * 1024u64)
             let storage_line = ""
@@ -6246,6 +6261,9 @@ priv fn ui_storage_options_panel(
             if s.cache_clear_notice.len() > 0u64 {
                 ui_para(mut v, "options-storage-cache-note", s.cache_clear_notice.clone(), success_st)
             }
+            if s.offline_notice.len() > 0u64 && s.offline_error.len() == 0u64 {
+                v.text("options-storage-notice", s.offline_notice.clone(), success_st)
+            }
             if s.offline_downloads.len() == 0u64 {
                 ui_para(mut v, "options-storage-empty", "No offline downloads yet. Use Download unread or a chapter's Download action to keep chapters available offline.", caption_st)
             } else {
@@ -6253,19 +6271,74 @@ priv fn ui_storage_options_panel(
                 for i in 0..max_rows {
                     let d = s.offline_downloads[i].clone()
                     v.row("options-storage-dl-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                        let line = d.label.clone()
-                        if line.len() == 0u64 { line = d.chapter_id.clone() }
+                        let line = "#"
+                        line.push_u64(i + 1u64)
+                        line.push(" ")
+                        if d.label.len() > 0u64 { line.push(d.label.clone()) } else { line.push(d.chapter_id.clone()) }
+                        line.push(" · ")
+                        line.push_u64(d.bytes / 1024u64)
+                        line.push(" KiB")
                         v.text_box("options-storage-dl-label-${i}", line, .Fill, .Fixed { pt: 22.0 }, body_st)
                         ui_badge(mut v, "options-storage-dl-state-${i}", d.state.clone(), if d.state == "complete" { "ready" } else { "pending" })
                     })
                 }
-            }
-            v.row("options-storage-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                v.button_box("options-storage-clear-cache", "Clear image cache", .Fill, .Fixed { pt: 42.0 }, secondary_st, Msg.ClearImageCache)
-                if s.offline_downloads.len() > 0u64 {
-                    v.button_box("options-storage-clear-downloads", "Delete downloads", .Fill, .Fixed { pt: 42.0 }, danger_ghost_st, Msg.OfflineClearAll)
+                if s.offline_downloads.len() > max_rows {
+                    let shown_lbl = "Showing the first "
+                    shown_lbl.push_u64(max_rows)
+                    shown_lbl.push(" of ")
+                    shown_lbl.push_u64(s.offline_downloads.len())
+                    shown_lbl.push(" tracked downloads; numeric order still covers every entry.")
+                    v.text("options-storage-dl-more", shown_lbl, caption_st)
                 }
-            })
+            }
+            if s.storage_delete_confirm == "all" || s.storage_delete_confirm == "range" {
+                let confirm_line = if s.storage_delete_confirm == "all" {
+                    "Delete all downloaded chapters stored on this device?".clone()
+                } else {
+                    let c = "Delete downloads #"
+                    match redspine_client.model.storage_range_valid(s.clone()) {
+                        .Some(b) => {
+                            c.push_u64(b.0)
+                            c.push("–#")
+                            c.push_u64(b.1)
+                        }
+                        .None => { c.push("in the selected range") }
+                    }
+                    c.push("? This cannot be undone.")
+                    c
+                }
+                ui_para(mut v, "options-storage-confirm-text", confirm_line, body_st)
+                v.row("options-storage-confirm-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    v.button_box("options-storage-confirm-cancel", "Cancel", .Hug, .Fixed { pt: 42.0 }, secondary_st, Msg.CancelStorageDelete)
+                    v.button_box("options-storage-confirm-delete", "Delete permanently", .Fill, .Fixed { pt: 42.0 }, danger_st, Msg.ConfirmStorageDelete)
+                })
+            } else {
+                v.row("options-storage-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    v.button_box("options-storage-clear-cache", "Clear image cache", .Fill, .Fixed { pt: 42.0 }, secondary_st, Msg.ClearImageCache)
+                    if s.offline_downloads.len() > 0u64 {
+                        v.button_box("options-storage-clear-downloads", "Delete all", .Fill, .Fixed { pt: 42.0 }, danger_ghost_st, Msg.ArmStorageDeleteAll)
+                    }
+                })
+                if s.offline_downloads.len() > 0u64 {
+                    v.text("options-storage-range-label", "Delete a numbered range of tracked downloads", caption_st)
+                    v.grid("options-storage-range-fields", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)], |mut v| {
+                        v.col("options-storage-range-from-col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                            v.text("options-storage-range-from-label", "From #", caption_st)
+                            v.field("options-storage-range-from", "From", s.storage_range_from.clone(), ui.FieldSpec { style: field_st }, on_storage_range_from)
+                        })
+                        v.col("options-storage-range-to-col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                            v.text("options-storage-range-to-label", "To #", caption_st)
+                            v.field("options-storage-range-to", "To", s.storage_range_to.clone(), ui.FieldSpec { style: field_st }, on_storage_range_to)
+                        })
+                    })
+                    if s.storage_range_from.len() > 0u64 || s.storage_range_to.len() > 0u64 {
+                        let rerr = redspine_client.model.storage_range_error(s.clone())
+                        if rerr.len() > 0u64 { v.text("options-storage-range-error", rerr, error_st) }
+                    }
+                    v.button_box("options-storage-delete-range", "Delete range", .Fill, .Fixed { pt: 42.0 }, danger_ghost_st, Msg.ArmStorageDeleteRange)
+                    v.text("options-storage-range-hint", "List numbers match the tracked downloads above; ranges only remove chapters from this device.", caption_st)
+                }
+            }
             ui_rule(mut v, "options-storage-rule")
             v.row("options-storage-incognito-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
                 v.text_box("options-storage-incognito-label", "Incognito reading (skip history and progress saves)", .Fill, .Fixed { pt: 22.0 }, body_st)
@@ -6537,6 +6610,8 @@ priv fn ui_app_options_panel(
         })
         let dl_mb = redspine_client.model.offline_total_bytes(s) / (1024u64 * 1024u64)
         let cache_mb = s.storage_cache_bytes / (1024u64 * 1024u64)
+        let app_storage_field_st = ui_field_style(mut v)
+        let app_storage_danger_st = ui_danger_style(mut v)
         v.text("options-storage-heading", "Offline & storage", subhead_st)
         let storage_line = ""
         storage_line.push_u64(redspine_client.model.offline_complete_count(s))
@@ -6545,19 +6620,73 @@ priv fn ui_app_options_panel(
         storage_line.push(" MiB · image cache ")
         storage_line.push_u64(cache_mb)
         storage_line.push(" MiB")
+        if s.storage_free_bytes > 0u64 {
+            storage_line.push(" · ")
+            storage_line.push_u64(redspine_client.model.storage_free_mb(s.clone()))
+            storage_line.push(" MiB free")
+        }
         v.text("options-storage-summary", storage_line, caption_st)
+        v.text("options-storage-server", redspine_client.model.storage_server_line(s.clone()), body_st)
+        v.text("options-storage-location", redspine_client.model.storage_location_line(s.clone()), caption_st)
+        if redspine_client.model.storage_low_warning(s.clone()) {
+            ui_para(mut v, "options-storage-low-warning", "Low storage space — free device storage before downloading more chapters.", error_st)
+        }
         if s.offline_error.len() > 0u64 {
             ui_para(mut v, "options-storage-error", s.offline_error.clone(), error_st)
         }
         if s.cache_clear_notice.len() > 0u64 {
             ui_para(mut v, "options-storage-cache-note", s.cache_clear_notice.clone(), success_st)
         }
-        v.row("options-storage-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-            v.button_box("options-storage-clear-cache", "Clear image cache", .Fill, .Fixed { pt: 42.0 }, secondary_st, Msg.ClearImageCache)
-            if s.offline_downloads.len() > 0u64 {
-                v.button_box("options-storage-clear-downloads", "Delete downloads", .Fill, .Fixed { pt: 42.0 }, danger_ghost_st, Msg.OfflineClearAll)
+        if s.offline_notice.len() > 0u64 && s.offline_error.len() == 0u64 {
+            v.text("options-storage-notice", s.offline_notice.clone(), success_st)
+        }
+        if s.storage_delete_confirm == "all" || s.storage_delete_confirm == "range" {
+            let confirm_line = if s.storage_delete_confirm == "all" {
+                "Delete all downloaded chapters stored on this device?".clone()
+            } else {
+                let c = "Delete downloads #"
+                match redspine_client.model.storage_range_valid(s.clone()) {
+                    .Some(b) => {
+                        c.push_u64(b.0)
+                        c.push("–#")
+                        c.push_u64(b.1)
+                    }
+                    .None => { c.push("in the selected range") }
+                }
+                c.push("? This cannot be undone.")
+                c
             }
-        })
+            ui_para(mut v, "options-storage-confirm-text", confirm_line, body_st)
+            v.row("options-storage-confirm-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.button_box("options-storage-confirm-cancel", "Cancel", .Hug, .Fixed { pt: 42.0 }, secondary_st, Msg.CancelStorageDelete)
+                v.button_box("options-storage-confirm-delete", "Delete permanently", .Fill, .Fixed { pt: 42.0 }, app_storage_danger_st, Msg.ConfirmStorageDelete)
+            })
+        } else {
+            v.row("options-storage-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                v.button_box("options-storage-clear-cache", "Clear image cache", .Fill, .Fixed { pt: 42.0 }, secondary_st, Msg.ClearImageCache)
+                if s.offline_downloads.len() > 0u64 {
+                    v.button_box("options-storage-clear-downloads", "Delete all", .Fill, .Fixed { pt: 42.0 }, danger_ghost_st, Msg.ArmStorageDeleteAll)
+                }
+            })
+            if s.offline_downloads.len() > 0u64 {
+                v.text("options-storage-range-label", "Delete a numbered range of tracked downloads", caption_st)
+                v.grid("options-storage-range-fields", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, [ui.GridTrack.fr(1.0), ui.GridTrack.fr(1.0)], |mut v| {
+                    v.col("options-storage-range-from-col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                        v.text("options-storage-range-from-label", "From #", caption_st)
+                        v.field("options-storage-range-from", "From", s.storage_range_from.clone(), ui.FieldSpec { style: app_storage_field_st }, on_storage_range_from)
+                    })
+                    v.col("options-storage-range-to-col", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                        v.text("options-storage-range-to-label", "To #", caption_st)
+                        v.field("options-storage-range-to", "To", s.storage_range_to.clone(), ui.FieldSpec { style: app_storage_field_st }, on_storage_range_to)
+                    })
+                })
+                if s.storage_range_from.len() > 0u64 || s.storage_range_to.len() > 0u64 {
+                    let rerr = redspine_client.model.storage_range_error(s.clone())
+                    if rerr.len() > 0u64 { v.text("options-storage-range-error", rerr, error_st) }
+                }
+                v.button_box("options-storage-delete-range", "Delete range", .Fill, .Fixed { pt: 42.0 }, danger_ghost_st, Msg.ArmStorageDeleteRange)
+            }
+        }
         ui_rule(mut v, "options-storage-rule")
         v.text("options-sync-heading", "Reading, export & diagnostics", subhead_st)
         v.row("options-incognito-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
@@ -13772,6 +13901,12 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.OfflineRetryChapter(id) => s.offline_retry(id)
         Msg.OfflineDeleteChapter(id) => s.offline_delete(id)
         Msg.OfflineClearAll => s.offline_clear_all()
+        Msg.StorageRangeFrom(value) => s.set_storage_range_from(value)
+        Msg.StorageRangeTo(value) => s.set_storage_range_to(value)
+        Msg.ArmStorageDeleteAll => s.arm_storage_delete_all()
+        Msg.ArmStorageDeleteRange => s.arm_storage_delete_range()
+        Msg.ConfirmStorageDelete => s.confirm_storage_delete()
+        Msg.CancelStorageDelete => s.cancel_storage_delete()
         Msg.ClearImageCache => s.request_clear_image_cache()
         Msg.ReaderFinishChapter => s.reader_mark_finished_and_next()
         Msg.ReaderNextChapter => s.reader_next_chapter()

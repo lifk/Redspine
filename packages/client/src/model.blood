@@ -763,11 +763,176 @@ pub fn Model.offline_delete(mut m: Model, chapter_id: str) {
     m.offline_pump()
 }
 
+pub fn storage_server_line(s: Model) -> str {
+    let out = "Server: "
+    let url = s.app_server_url.trim().clone()
+    if url.len() > 0u64 { out.push(url) } else if s.platform == .AndroidApp { out.push("not configured") } else { out.push("web session") }
+    out.push(" · ")
+    if s.opt_server_version.len() > 0u64 {
+        out.push("v")
+        out.push(s.opt_server_version.clone())
+        out.push(" · connected")
+    } else {
+        out.push("connection unavailable")
+    }
+    match s.backup_status.clone() {
+        .Some(b) => {
+            out.push(" · server DB ")
+            out.push_u64(b.database_bytes / (1024u64 * 1024u64))
+            out.push(" MiB + blobs ")
+            out.push_u64(b.blob_bytes / (1024u64 * 1024u64))
+            out.push(" MiB")
+        }
+        .None => {
+            if s.backup_error.len() > 0u64 { out.push(" · server storage unavailable") }
+        }
+    }
+    out
+}
+
+pub fn storage_location_line(s: Model) -> str {
+    if s.platform == .AndroidApp {
+        "Storage folder: Android app-private files (downloads/, cache/) · platform-managed".clone()
+    } else {
+        "Storage folder: browser/host-managed cache · downloads stay on paired devices".clone()
+    }
+}
+
+priv fn parse_storage_index(raw: str) -> Option<u64> {
+    let t = raw.trim().clone()
+    if t.len() == 0u64 { return Option.None }
+    try { Option.Some(std.num.parse_u64(t)?) } catch { _ => Option.None }
+}
+
+pub fn storage_range_valid(s: Model) -> Option<(u64, u64)> {
+    let a = match parse_storage_index(s.storage_range_from.clone()) { .Some(v) => v, .None => return Option.None }
+    let b = match parse_storage_index(s.storage_range_to.clone()) { .Some(v) => v, .None => return Option.None }
+    if a == 0u64 || b < a || b > s.offline_downloads.len() { return Option.None }
+    Option.Some((a, b))
+}
+
+pub fn storage_range_error(s: Model) -> str {
+    let n = s.offline_downloads.len()
+    if n == 0u64 { return "No offline downloads to remove".clone() }
+    let a = match parse_storage_index(s.storage_range_from.clone()) {
+        .Some(v) => v,
+        .None => return "Enter a valid starting download number".clone(),
+    }
+    let b = match parse_storage_index(s.storage_range_to.clone()) {
+        .Some(v) => v,
+        .None => return "Enter a valid ending download number".clone(),
+    }
+    if a == 0u64 { return "Download numbers start at 1".clone() }
+    if b < a { return "End must be greater than or equal to start".clone() }
+    if b > n { return "Range exceeds the number of tracked downloads".clone() }
+    "".clone()
+}
+
+pub fn Model.set_storage_range_from(mut m: Model, value: str) {
+    m.storage_range_from = value.trim().clone()
+    m.storage_delete_confirm = ""
+    m.offline_error = ""
+}
+
+pub fn Model.set_storage_range_to(mut m: Model, value: str) {
+    m.storage_range_to = value.trim().clone()
+    m.storage_delete_confirm = ""
+    m.offline_error = ""
+}
+
+pub fn Model.arm_storage_delete_all(mut m: Model) {
+    if m.offline_downloads.len() == 0u64 { return }
+    m.offline_error = ""
+    m.storage_delete_confirm = "all".clone()
+}
+
+pub fn Model.arm_storage_delete_range(mut m: Model) {
+    let err = storage_range_error(m.clone())
+    if err.len() > 0u64 {
+        m.offline_error = err
+        m.storage_delete_confirm = ""
+        return
+    }
+    m.offline_error = ""
+    m.storage_delete_confirm = "range".clone()
+}
+
+pub fn Model.cancel_storage_delete(mut m: Model) {
+    m.storage_delete_confirm = ""
+    m.offline_error = ""
+}
+
+pub fn Model.offline_delete_range(mut m: Model, from: u64, to: u64) -> u64 {
+    let n = m.offline_downloads.len()
+    if from == 0u64 || to < from || to > n { return 0u64 }
+    let lo = from - 1u64
+    let next: Vec<OfflineDownload> = []
+    let removed = 0u64
+    for i in 0..n {
+        if i >= lo && i < to {
+            removed = removed + 1u64
+            let cid = m.offline_downloads[i].chapter_id.clone()
+            if m.offline_active_id == cid {
+                m.offline_active_id = ""
+                m.offline_busy = false
+            }
+        } else {
+            next.push(m.offline_downloads[i].clone())
+        }
+    }
+    if removed > 0u64 {
+        m.offline_downloads = move next
+        m.offline_touch()
+        m.offline_pump()
+    }
+    removed
+}
+
+pub fn Model.confirm_storage_delete(mut m: Model) {
+    let scope = m.storage_delete_confirm.clone()
+    m.storage_delete_confirm = ""
+    if scope == "all" {
+        m.storage_range_from = ""
+        m.storage_range_to = ""
+        m.offline_clear_all()
+        return
+    }
+    if scope == "range" {
+        let err = storage_range_error(m.clone())
+        if err.len() > 0u64 {
+            m.offline_error = err
+            return
+        }
+        match storage_range_valid(m.clone()) {
+            .Some(bounds) => {
+                let (a, b) = bounds
+                let removed = m.offline_delete_range(a, b)
+                if removed > 0u64 {
+                    let msg = ""
+                    msg.push("Removed ")
+                    msg.push_u64(removed)
+                    msg.push(if removed == 1u64 { " download" } else { " downloads" })
+                    m.offline_error = ""
+                    m.offline_notice = msg
+                    m.storage_range_from = ""
+                    m.storage_range_to = ""
+                } else {
+                    m.offline_error = "No downloads matched that range".clone()
+                }
+            }
+            .None => {
+                m.offline_error = storage_range_error(m.clone())
+            }
+        }
+    }
+}
+
 pub fn Model.offline_clear_all(mut m: Model) {
     m.offline_downloads.clear()
     m.offline_active_id = ""
     m.offline_busy = false
     m.offline_error = ""
+    m.storage_delete_confirm = ""
     m.offline_notice = "Downloads cleared".clone()
     m.offline_touch()
 }
@@ -1787,6 +1952,9 @@ pub struct Model {
     pub offline_remove_after_read: bool = false
     pub storage_cache_bytes: u64 = 0u64
     pub storage_free_bytes: u64 = 0u64
+    pub storage_delete_confirm: str = ""
+    pub storage_range_from: str = ""
+    pub storage_range_to: str = ""
     pub want_clear_image_cache: bool = false
     pub cache_clear_notice: str = ""
     pub offline_mirror_used: bool = false
@@ -6173,7 +6341,7 @@ pub fn Model.open_options_section(mut m: Model, section: str) {
     } else {
         m.options_section = ""
     }
-    if is_backup && !m.backup_loading { m.request_backup_status() }
+    if (is_backup || is_storage) && !m.backup_loading && m.backup_status.is_none() { m.request_backup_status() }
     if is_tracking && !m.tracker_status_loading { m.refresh_tracker_status() }
     m.view_rev = m.view_rev + 1u64
 }

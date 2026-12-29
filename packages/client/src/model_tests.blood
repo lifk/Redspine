@@ -4925,3 +4925,59 @@ test "library tab long-press opens manage menu and normal tap selects" {
     m.release_library_tab_press()
     assert m.filter_library_id == ""
 }
+
+test "storage server status, delete range and bulk delete confirmation" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, platform: redspine_client.model.Platform.AndroidApp, app_server_url: "http://127.0.0.1:8080".clone(), opt_server_version: "0.2.150".clone() }
+    m.open_options_section("storage".clone())
+    let req = unwrap_req(move m.outbox.take())
+    assert req.method == "GET" && req.path == "/api/v1/backup/status" && req.kind == redspine_client.model.Await.BackupStatus
+    m.on_response(200u32, "{\"database_bytes\":2097152,\"blob_bytes\":10485760,\"blob_files\":4,\"backup_command\":\"b\",\"verify_command\":\"v\",\"restore_command\":\"r\",\"backup_download_supported\":false,\"notes\":\"n\"}")
+    let sline = redspine_client.model.storage_server_line(m.clone())
+    assert sline.contains("http://127.0.0.1:8080") && sline.contains("v0.2.150") && sline.contains("connected") && sline.contains("server DB 2 MiB + blobs 10 MiB")
+    assert redspine_client.model.storage_location_line(m.clone()).contains("Android app-private files")
+    let webm = redspine_client.model.Model { screen: redspine_client.model.Screen.Options }
+    assert redspine_client.model.storage_server_line(webm.clone()).contains("web session") && redspine_client.model.storage_server_line(webm.clone()).contains("connection unavailable")
+    assert redspine_client.model.storage_location_line(webm.clone()).contains("browser/host-managed")
+    // Offline downloads: range deletion with confirmation and validation.
+    m.offline_downloads = [
+        redspine_client.model.OfflineDownload { chapter_id: "c1".clone(), work_id: "w1".clone(), label: "Ch. 1".clone(), state: "complete".clone(), total: 2u64, done: 2u64, bytes: 2048u64 },
+        redspine_client.model.OfflineDownload { chapter_id: "c2".clone(), work_id: "w1".clone(), label: "Ch. 2".clone(), state: "complete".clone(), total: 2u64, done: 2u64, bytes: 4096u64 },
+        redspine_client.model.OfflineDownload { chapter_id: "c3".clone(), work_id: "w1".clone(), label: "Ch. 3".clone(), state: "complete".clone(), total: 2u64, done: 2u64, bytes: 8192u64 },
+    ]
+    m.set_storage_range_from("0".clone())
+    m.set_storage_range_to("2".clone())
+    assert redspine_client.model.storage_range_error(m.clone()) == "Download numbers start at 1"
+    assert redspine_client.model.storage_range_valid(m.clone()) is .None
+    m.arm_storage_delete_range()
+    assert m.storage_delete_confirm == "" && m.offline_error.contains("start at 1")
+    m.set_storage_range_from("2".clone())
+    m.set_storage_range_to("1".clone())
+    assert redspine_client.model.storage_range_error(m.clone()).contains("greater than or equal")
+    m.set_storage_range_to("9".clone())
+    assert redspine_client.model.storage_range_error(m.clone()).contains("exceeds")
+    m.set_storage_range_to("3".clone())
+    assert redspine_client.model.storage_range_error(m.clone()) == ""
+    assert redspine_client.model.storage_range_valid(m.clone()) is .Some(_)
+    m.arm_storage_delete_range()
+    assert m.storage_delete_confirm == "range" && m.offline_error == ""
+    m.cancel_storage_delete()
+    assert m.storage_delete_confirm == "" && m.offline_downloads.len() == 3u64
+    m.offline_active_id = "c2".clone()
+    m.offline_busy = true
+    m.arm_storage_delete_range()
+    m.confirm_storage_delete()
+    assert m.offline_downloads.len() == 1u64 && m.offline_downloads[0u64].chapter_id == "c1"
+    assert m.offline_notice == "Removed 2 downloads" && m.storage_delete_confirm == "" && m.storage_range_from == "" && m.storage_range_to == "" && m.offline_active_id == "" && !m.offline_busy
+    m.request_clear_image_cache()
+    assert m.want_clear_image_cache && m.offline_downloads.len() == 1u64
+    assert m.offline_delete_range(1u64, 5u64) == 0u64
+    // Bulk delete all requires confirmation too.
+    m.offline_downloads = [
+        redspine_client.model.OfflineDownload { chapter_id: "c9".clone(), work_id: "w1".clone(), label: "Ch. 9".clone(), state: "complete".clone() },
+        redspine_client.model.OfflineDownload { chapter_id: "c10".clone(), work_id: "w1".clone(), label: "Ch. 10".clone(), state: "complete".clone() },
+    ]
+    m.arm_storage_delete_all()
+    assert m.storage_delete_confirm == "all" && m.offline_downloads.len() == 2u64
+    m.confirm_storage_delete()
+    assert m.offline_downloads.len() == 0u64 && m.offline_notice == "Downloads cleared" && m.storage_delete_confirm == ""
+}

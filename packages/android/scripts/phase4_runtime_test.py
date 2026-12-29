@@ -313,6 +313,13 @@ def main():
         sh("pm", "grant", PKG, "android.permission.POST_NOTIFICATIONS", check_rc=False)
         adb("reverse", f"tcp:{PORT}", f"tcp:{PORT}")
         write_config(f"http://127.0.0.1:{PORT}", code)
+        offline_seed = json.dumps({"version": 1, "downloads": [
+            {"chapter_id": "c-seed-1", "work_id": "w-seed", "label": "Seeded Ch. 1", "state": "complete", "total": 1, "done": 1, "bytes": 2048,
+             "pages": [{"index": 0, "url": f"{FILES}/downloads/x/0.img"}]},
+            {"chapter_id": "c-seed-2", "work_id": "w-seed", "label": "Seeded Ch. 2", "state": "complete", "total": 1, "done": 1, "bytes": 4096,
+             "pages": [{"index": 0, "url": f"{FILES}/downloads/y/0.img"}]},
+        ]})
+        adb("shell", f"run-as {PKG} sh -c 'cat > {FILES}/offline_downloads.json'", input_bytes=offline_seed.encode(), check_rc=True)
         launch(clear_logcat=True)
         st = wait_status(lambda x: x.get("shared_active") == "1" and x.get("shared_screen") == "home"
                          and x.get("shared_works_loaded") == "1" and x.get("shared_works") == "1",
@@ -344,6 +351,37 @@ def main():
         tap(80, 891, 0.8)
         st = wait_status(lambda x: x.get("shared_filter_library_id") == "", "tap All tab")
         check("tap All clears library filter", st.get("shared_filter_library_id") == "" and st.get("shared_default_library_id") == nightstand_id)
+
+        # P2.4: storage panel server status, range delete and bulk confirmation.
+        tap(963, 2288, 0.8)
+        wait_status(lambda x: x.get("shared_more_open") == "1", "More sheet for storage")
+        tap(540, 2095, 0.8)
+        wait_status(lambda x: x.get("shared_screen") == "options", "Options for storage")
+        tap(400, 1075, 0.8)
+        st = wait_status(lambda x: x.get("shared_options_section") == "storage" and x.get("shared_backup_loaded") == "1", "storage section", timeout=15.0)
+        check("storage panel loads server status and seeded downloads",
+              st.get("shared_options_server_version", "") != "" and st.get("shared_offline_count") == "2" and st.get("shared_storage_free_bytes", "0") != "0",
+              f"v={st.get('shared_options_server_version')} downloads={st.get('shared_offline_count')}")
+        shot("01d-storage-panel.png")
+        tap(309, 1688, 0.5)
+        sh("input", "text", "2")
+        time.sleep(0.3)
+        sh("input", "keyevent", "4")
+        time.sleep(0.4)
+        tap(771, 1688, 0.5)
+        sh("input", "text", "2")
+        time.sleep(0.3)
+        sh("input", "keyevent", "4")
+        time.sleep(0.4)
+        tap(540, 1820, 0.8)
+        wait_status(lambda x: x.get("shared_storage_delete_confirm") == "range", "delete range confirmation")
+        shot("01e-storage-confirm.png")
+        tap(640, 1559, 0.8)
+        st = wait_status(lambda x: x.get("shared_offline_count") == "1" and x.get("shared_storage_delete_confirm") == "", "delete range result")
+        check("delete-by-range removes only selected download",
+              st.get("shared_offline_count") == "1" and "Removed 1 download" in st.get("shared_offline_notice", ""),
+              f"count={st.get('shared_offline_count')} notice={st.get('shared_offline_notice')}")
+        shot("01f-storage-after-range.png")
 
         # Deep links
         for uri, screen in [("redspine://updates", "updates"), ("redspine://history", "history"), ("redspine://imports", "imports")]:
