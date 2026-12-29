@@ -35,6 +35,12 @@ struct AppHost {
     reader_scroll_y: f32
     reader_scroll_key: str
     reader_scroll_zoom: u64
+    reader_metrics_key: str
+    reader_metrics_zoom: u64
+    reader_metrics_w: f32
+    reader_metrics_n: u64
+    reader_metrics_total: f32
+    reader_page_tops: Vec<f32>
     platform_loaded: bool
     app_version: str
     app_version_code: u64
@@ -1983,6 +1989,33 @@ priv fn desired_cover_key(desired_slots: Vec<u32>, desired_urls: Vec<str>, slot:
     "".clone()
 }
 
+priv fn reader_window_slot_key(h: AppHost, slot: u32) -> str {
+    if !h.client.reader_open { return "".clone() }
+    let np = h.client.reader_pages.len()
+    if np == 0u64 { return "".clone() }
+    let win = redspine_client.ui.READER_SLOT_WINDOW
+    let start = h.client.reader_window_start
+    if start >= np { return "".clone() }
+    let endp = if start + win < np { start + win } else { np }
+    let base = redspine_client.ui.READER_SLOT_BASE
+    for pi in start..endp {
+        let s = base + (pi % win)
+        if s.to_u32() == slot {
+            let pg = h.client.reader_pages[pi].clone()
+            if h.client.reader_asset_id.len() > 0u64 {
+                let u = redspine_client.model.cbz_page_url(h.client.reader_asset_id.clone(), pg.index)
+                return cover_slot_key(slot, u)
+            }
+            if h.client.reader_source_id.len() > 0u64 {
+                let u = redspine_client.model.source_page_proxy_url(h.client.reader_source_id.clone(), pg)
+                if u.len > 0u64 { return cover_slot_key(slot, u) }
+            }
+            return "".clone()
+        }
+    }
+    "".clone()
+}
+
 priv fn join_server_url(server_url: str, path: str) -> str {
     let base = server_url.trim().clone()
     while base.len > 0u64 && base.byte(base.len - 1u64) == '/' {
@@ -2091,7 +2124,8 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool
         let bar = entry.find("|") ?? 0u64
         let slot = parse_slot_u32(entry[0..bar])
         let want_key = desired_cover_key(desired_slots.clone(), desired_urls.clone(), slot)
-        if want_key.len() > 0u64 && entry == want_key {
+        let keep_loaded = want_key.len() == 0u64 && reader_window_slot_key(h, slot) == entry
+        if (want_key.len() > 0u64 && entry == want_key) || keep_loaded {
             kept.push(entry)
         } else {
             clear_client_external(handle, slot)
@@ -3101,28 +3135,35 @@ priv fn sync_reader_scroll_state(mut h: AppHost, dy_dp: f32) {
     let vh: f32 = if h.client_view_h > 0.0 { h.client_view_h } else { 800.0 }
     let base_page_w: f32 = if vw < 640.0 || vw < 840.0 { vw } else { 840.0 }
     let page_w: f32 = base_page_w * (zoom_pct.to_f32() / 100.0)
-    let total_h: f32 = 0.0
-    for pi in 0..np {
-        let p = h.client.reader_pages[pi]
-        let ph = redspine_client.model.cbz_page_display_height(p.width, p.height, page_w)
-        total_h = total_h + (if ph > 16.0 { ph } else { page_w * 1.414 })
+    if h.reader_metrics_key != h.reader_scroll_key || h.reader_metrics_zoom != zoom_pct ||
+        h.reader_metrics_w != vw || h.reader_metrics_n != np ||
+        h.reader_page_tops.len() != np {
+        h.reader_metrics_key = h.reader_scroll_key.clone()
+        h.reader_metrics_zoom = zoom_pct
+        h.reader_metrics_w = vw
+        h.reader_metrics_n = np
+        h.reader_page_tops.clear()
+        let total_h: f32 = 0.0
+        for pi in 0..np {
+            h.reader_page_tops.push(total_h)
+            let p = h.client.reader_pages[pi]
+            let ph = redspine_client.model.cbz_page_display_height(p.width, p.height, page_w)
+            total_h = total_h + (if ph > 16.0 { ph } else { page_w * 1.414 })
+        }
+        h.reader_metrics_total = total_h
     }
+    let total_h = h.reader_metrics_total
     let next_y = h.reader_scroll_y - dy_dp
     let max_y: f32 = if total_h > vh { total_h - vh } else { 0.0 }
     h.reader_scroll_y = if next_y < 0.0 { 0.0 } else if next_y > max_y { max_y } else { next_y }
     let probe_y = h.reader_scroll_y + vh * 0.4
-    let acc_y: f32 = 0.0
-    let cur_pi = np - 1u64
-    for pi in 0..np {
-        let p = h.client.reader_pages[pi]
-        let ph = redspine_client.model.cbz_page_display_height(p.width, p.height, page_w)
-        let step_h = if ph > 16.0 { ph } else { page_w * 1.414 }
-        if probe_y < acc_y + step_h {
-            cur_pi = pi
-            break
-        }
-        acc_y = acc_y + step_h
+    let lo = 0u64
+    let hi = np
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if h.reader_page_tops[mid] <= probe_y { lo = mid + 1u64 } else { hi = mid }
     }
+    let cur_pi = if lo == 0u64 { 0u64 } else { lo - 1u64 }
     let old_page = h.client.reader_current_page
     h.client.reader_current_page = cur_pi
     if cur_pi != old_page { h.covers_dirty = true }
@@ -3401,6 +3442,24 @@ priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: boo
         h.client.reader_pan_x = 0.0
         pan_changed = true
     }
+    // Keep the same reading position when zooming: scale the tracked scroll offset and move the
+    // engine's scroll container by the same delta so virtualization never lands on an empty spacer.
+    if h.client.reader_open && h.reader_scroll_zoom > 0u64 &&
+        h.client.reader_zoom_pct != h.reader_scroll_zoom &&
+        reader_scroll_chapter_key(h.client) == h.reader_scroll_key {
+        let ratio = h.client.reader_zoom_pct.to_f32() / h.reader_scroll_zoom.to_f32()
+        let old_y = h.reader_scroll_y
+        h.reader_scroll_zoom = h.client.reader_zoom_pct
+        h.reader_scroll_y = old_y * ratio
+        sync_reader_scroll_state(mut h, 0.0)
+        let delta = h.reader_scroll_y - old_y
+        if delta != 0.0 && std.f32.is_finite(delta) {
+            let vw = if h.client_view_w > 0.0 { h.client_view_w } else { 400.0 }
+            let vh = if h.client_view_h > 0.0 { h.client_view_h } else { 800.0 }
+            h.client_surface.inner.window.input(mut h.client, ui.Input.Wheel { x: vw * 0.5, y: vh * 0.5, dy: delta })
+        }
+        zoom_changed = true
+    }
     // Mark the scene dirty before stepping so this same tick paints the new zoom/pan
     // instead of deferring it to an extra vsync.
     if zoom_changed || pan_changed { h.client_surface.inner.window.invalidate() }
@@ -3594,6 +3653,12 @@ pub fn android_open(snapshot: [u8]) -> u64 {
         reader_scroll_y: 0.0,
         reader_scroll_key: "".clone(),
         reader_scroll_zoom: 100u64,
+        reader_metrics_key: "".clone(),
+        reader_metrics_zoom: 100u64,
+        reader_metrics_w: 0.0,
+        reader_metrics_n: 0u64,
+        reader_metrics_total: 0.0,
+        reader_page_tops: Vec.new<f32>(),
         platform_loaded: false,
         app_version: "".clone(),
         app_version_code: 0u64,

@@ -9,8 +9,11 @@ pub fn catalog_page_size() -> u64 { 24u64 }
 /// logo/explore 30..34, detail 60, home continue 61..64 and lookup 100+).
 pub const READER_SLOT_BASE: u64 = 40u64
 pub const READER_SLOT_WINDOW: u64 = 25u64
-/// Neighbours around the current page whose images are fetched/decoded eagerly.
+/// Pages around the current page kept realized in the vertical reader.
 pub const READER_FETCH_RADIUS: u64 = 3u64
+/// Eager prefetch window for vertical reading (more ahead than behind).
+pub const READER_FETCH_AHEAD: u64 = 4u64
+pub const READER_FETCH_BEHIND: u64 = 2u64
 
 /// Maps metadata lookup candidates into free external slots 21..29 and 35..39
 /// (the Blood host exposes slots 1..64; reader/detail/continue ranges stay reserved).
@@ -2885,7 +2888,7 @@ priv fn ui_add_fields(mut v: ui.View<Msg>, s: redspine_client.model.Model, compa
 }
 
 priv fn ui_rating_text(r: f64, count: u64) -> str {
-    let tenths: u64 = (r * 10.0f64 + 0.5f64).to_u64()
+    let tenths: u64 = (r * 10.064 + 0.5f64).to_u64()
     let out = "Rated "
     out.push_u64(tenths / 10u64)
     out.push(".")
@@ -2900,7 +2903,7 @@ priv fn ui_rating_text(r: f64, count: u64) -> str {
 }
 
 priv fn ui_rating_star_text(r: f64, count: u64) -> str {
-    let tenths: u64 = (r * 10.0f64 + 0.5f64).to_u64()
+    let tenths: u64 = (r * 10.064 + 0.5f64).to_u64()
     let out = "★ "
     out.push_u64(tenths / 10u64)
     out.push(".")
@@ -6122,7 +6125,7 @@ priv fn ui_books_table(mut v: ui.View<Msg>, s: redspine_client.model.Model, work
                 p
             } else { "Unread".clone() }
             let rate_txt = if w.rating > 0.0 {
-                let tenths: u64 = (w.rating * 10.0f64 + 0.5f64).to_u64()
+                let tenths: u64 = (w.rating * 10.064 + 0.5f64).to_u64()
                 let rt = ""
                 rt.push_u64(tenths / 10u64)
                 rt.push(".")
@@ -7814,7 +7817,7 @@ priv fn ui_catalog_screen(mut v: ui.View<Msg>, s: redspine_client.model.Model, s
                                         cm.push(" · ")
                                         cm.push(ui_claim_source("provider", c.source.clone()))
                                         v.text("candidate-meta", cm, caption_st)
-                                        if c.rating > 0.0f64 {
+                                        if c.rating > 0.064 {
                                             v.text("candidate-rating", ui_rating_text(c.rating, c.rating_count), caption_st)
                                         }
                                         if c.series_name.len() > 0u64 {
@@ -8145,7 +8148,7 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                                 ui_cover_preview(s, mut v, preview_frame_st, muted_st, 64u32)
                             })
                         }
-                        let wl_rating = 0.0f64
+                        let wl_rating = 0.064
                         let wl_rating_count = 0u64
                         for wi in 0..s.works.len() {
                             if s.works[wi].id == w.id {
@@ -8190,7 +8193,7 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                                     ui_para_scale(mut v, "work-detail-series", sl, work_subtitle_st, 0.82)
                                 }
                                 v.row("work-hero-chips", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .Center }, |mut v| {
-                                    if wl_rating > 0.0f64 {
+                                    if wl_rating > 0.064 {
                                         v.col("hero-rating-chip", ui.Box { w: .Hug, h: .Hug, style: chip_st }, |mut v| {
                                             v.text("hero-rating-txt", ui_rating_text(wl_rating, wl_rating_count), chip_txt_st)
                                         })
@@ -8226,7 +8229,7 @@ priv fn ui_work_detail_screen(mut v: ui.View<Msg>, s: redspine_client.model.Mode
                                         })
                                     }
                                     v.row("work-hero-chips", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                                        if wl_rating > 0.0f64 {
+                                        if wl_rating > 0.064 {
                                             v.col("hero-rating-chip", ui.Box { w: .Hug, h: .Hug, style: chip_st }, |mut v| {
                                                 v.text("hero-rating-txt", ui_rating_text(wl_rating, wl_rating_count), chip_txt_st)
                                             })
@@ -9106,8 +9109,52 @@ priv fn ui_chapter_reader_screen(mut v: ui.View<Msg>, s: redspine_client.model.M
                             w: .Fill, max_w: if pan_active { page_w + pan_limit * 2.0 } else { 840.0 }, h: .Hug, gap: 0.0, align: .Center, pad: pan_pad
                         }, |mut v| {
                             let np = s.reader_pages.len()
+                            let cur_page: u64 = if np == 0u64 {
+                                0u64
+                            } else if s.reader_current_page < np {
+                                s.reader_current_page
+                            } else {
+                                np - 1u64
+                            }
+                            let render_first: u64 = if cur_page > READER_FETCH_RADIUS { cur_page - READER_FETCH_RADIUS } else { 0u64 }
+                            let render_end_raw: u64 = cur_page + READER_FETCH_RADIUS + 1u64
+                            let render_end: u64 = if render_end_raw > np { np } else { render_end_raw }
+                            let spacer_h: f32 = 0.0
+                            let spacer_seq: u64 = 0u64
                             for pi in 0..np {
                                 let boundary = redspine_client.model.reader_boundary_label(s.clone(), pi)
+                                let in_range: bool = pi >= render_first && pi < render_end
+                                if !in_range {
+                                    if boundary.len() > 0u64 {
+                                        if spacer_h > 0.0 {
+                                            let sk = "reader-spacer-"
+                                            sk.push_u64(spacer_seq)
+                                            sk.push("-")
+                                            sk.push_u64(pi)
+                                            v.col(sk, ui.Box { w: .Fill, h: .Fixed { pt: spacer_h } }, |mut _v| {})
+                                            spacer_seq = spacer_seq + 1u64
+                                            spacer_h = 0.0
+                                        }
+                                        v.col("reader-chapter-boundary-${pi}", ui.Box { w: .Fixed { pt: page_w }, h: .Hug, gap: 4.0, align: .Center, pad: ui.Insets { left: 0.0, top: 20.0, right: 0.0, bottom: 8.0 } }, |mut v| {
+                                            v.text("reader-chapter-boundary-kicker-${pi}", "Next chapter", overline_st)
+                                            v.text("reader-chapter-boundary-title-${pi}", boundary.clone(), boundary_title_st)
+                                        })
+                                    }
+                                    let page = s.reader_pages[pi].clone()
+                                    let ph = redspine_client.model.cbz_page_display_height(page.width, page.height, page_w)
+                                    let page_h: f32 = if ph > 16.0 { ph } else { page_w * 1.414 }
+                                    spacer_h = spacer_h + page_h
+                                    continue
+                                }
+                                if spacer_h > 0.0 {
+                                    let sk = "reader-spacer-"
+                                    sk.push_u64(spacer_seq)
+                                    sk.push("-")
+                                    sk.push_u64(pi)
+                                    v.col(sk, ui.Box { w: .Fill, h: .Fixed { pt: spacer_h } }, |mut _v| {})
+                                    spacer_seq = spacer_seq + 1u64
+                                    spacer_h = 0.0
+                                }
                                 if boundary.len() > 0u64 {
                                     v.col("reader-chapter-boundary-${pi}", ui.Box { w: .Fixed { pt: page_w }, h: .Hug, gap: 4.0, align: .Center, pad: ui.Insets { left: 0.0, top: 20.0, right: 0.0, bottom: 8.0 } }, |mut v| {
                                         v.text("reader-chapter-boundary-kicker-${pi}", "Next chapter", overline_st)
@@ -9137,6 +9184,13 @@ priv fn ui_chapter_reader_screen(mut v: ui.View<Msg>, s: redspine_client.model.M
                                         }
                                     }
                                 })
+                            }
+                            if spacer_h > 0.0 {
+                                let sk = "reader-spacer-"
+                                sk.push_u64(spacer_seq)
+                                sk.push("-")
+                                sk.push_u64(np)
+                                v.col(sk, ui.Box { w: .Fill, h: .Fixed { pt: spacer_h } }, |mut _v| {})
                             }
                             v.col("reader-end-wrap", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
                                 v.col("reader-end", ui.Box { w: .Fill, h: .Hug, max_w: 460.0, gap: 10.0, align: .Center, pad: ui.Insets { left: 16.0, top: 32.0, right: 16.0, bottom: 36.0 }, style: footer_st }, |mut v| {
@@ -11480,17 +11534,22 @@ pub fn covers_payload(m: redspine_client.model.Model) -> str {
         let endp = start + READER_SLOT_WINDOW
         if endp > np { endp = np }
         let cur = if m.reader_current_page < np { m.reader_current_page } else { np - 1u64 }
-        let radius: u64 = if redspine_client.model.reader_mode_is_paged(m.reader_mode.clone()) { 2u64 } else { READER_FETCH_RADIUS }
+        let paged: bool = redspine_client.model.reader_mode_is_paged(m.reader_mode.clone())
+        let ahead: u64 = if paged { 2u64 } else { READER_FETCH_AHEAD }
+        let behind: u64 = if paged { 2u64 } else { READER_FETCH_BEHIND }
+        let maxd: u64 = if ahead > behind { ahead } else { behind }
         let order: Vec<u64> = Vec.new<u64>()
-        for d in 0..(radius + 1u64) {
+        for d in 0..(maxd + 1u64) {
             if d == 0u64 {
                 if cur >= start && cur < endp { order.push(cur) }
             } else {
-                let ahead = cur + d
-                if ahead >= start && ahead < endp { order.push(ahead) }
-                if cur >= d {
-                    let behind = cur - d
-                    if behind >= start && behind < endp { order.push(behind) }
+                if d <= ahead {
+                    let ap = cur + d
+                    if ap >= start && ap < endp { order.push(ap) }
+                }
+                if d <= behind && cur >= d {
+                    let bp = cur - d
+                    if bp >= start && bp < endp { order.push(bp) }
                 }
             }
         }

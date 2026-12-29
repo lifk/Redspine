@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #define RP_LOG_TAG "RedspinePlatform"
@@ -350,6 +351,54 @@ done:
     return factory;
 }
 
+static pthread_mutex_t g_tls_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static char *g_tls_cache_key = NULL;
+static jobject g_tls_cache_factory = NULL;
+
+// Cache the platform SSLSocketFactory per CA file so repeated page/cover fetches do not
+// rebuild KeyStore/TrustManager/SSLContext for every connection.
+static bool rp_set_cached_socket_factory(JNIEnv *env, jobject conn, jmethodID set_sf,
+    const char *ca_path, char *err, size_t err_cap) {
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    (void)stat(ca_path, &st);
+    char keybuf[1200];
+    snprintf(keybuf, sizeof(keybuf), "%s|%lld|%lld", ca_path,
+             (long long)st.st_size, (long long)st.st_mtime);
+    pthread_mutex_lock(&g_tls_cache_mu);
+    if (g_tls_cache_factory == NULL || g_tls_cache_key == NULL ||
+        strcmp(g_tls_cache_key, keybuf) != 0) {
+        jobject local = rp_build_socket_factory(env, ca_path, err, err_cap);
+        if (local == NULL) {
+            pthread_mutex_unlock(&g_tls_cache_mu);
+            return false;
+        }
+        jobject global = (*env)->NewGlobalRef(env, local);
+        (*env)->DeleteLocalRef(env, local);
+        if (global == NULL || rp_exc_text(env, err, err_cap, "TLS factory cache failed")) {
+            if (global != NULL) (*env)->DeleteGlobalRef(env, global);
+            pthread_mutex_unlock(&g_tls_cache_mu);
+            return false;
+        }
+        char *copy = (char *)malloc(strlen(keybuf) + 1u);
+        if (copy == NULL) {
+            (*env)->DeleteGlobalRef(env, global);
+            snprintf(err, err_cap, "Out of memory");
+            pthread_mutex_unlock(&g_tls_cache_mu);
+            return false;
+        }
+        strcpy(copy, keybuf);
+        if (g_tls_cache_factory != NULL) (*env)->DeleteGlobalRef(env, g_tls_cache_factory);
+        free(g_tls_cache_key);
+        g_tls_cache_key = copy;
+        g_tls_cache_factory = global;
+    }
+    (*env)->CallVoidMethod(env, conn, set_sf, g_tls_cache_factory);
+    bool ok = !rp_exc_text(env, err, err_cap, "TLS socket factory failed");
+    pthread_mutex_unlock(&g_tls_cache_mu);
+    return ok;
+}
+
 static bool rp_set_extra_headers(JNIEnv *env, jobject conn, jmethodID set_prop,
                                const uint8_t *ptr, size_t len) {
     if (ptr == NULL || len == 0u) return true;
@@ -442,7 +491,7 @@ static void *rp_https_request_do(
 
     jclass url_cls = NULL, http_cls = NULL, https_cls = NULL;
     jclass os_cls = NULL, is_cls = NULL;
-    jobject url_obj = NULL, conn = NULL, socket_factory = NULL, out_stream = NULL, in_stream = NULL;
+    jobject url_obj = NULL, conn = NULL, out_stream = NULL, in_stream = NULL;
     jbyteArray body_arr = NULL, chunk = NULL;
     uint8_t *buf = NULL;
     size_t buf_cap = 0u, buf_len = 0u;
@@ -532,15 +581,10 @@ static void *rp_https_request_do(
         ca_path[ca_file_len] = '\0';
         char ca_err[256];
         ca_err[0] = '\0';
-        socket_factory = rp_build_socket_factory(env, ca_path, ca_err, sizeof(ca_err));
+        bool ca_ok = rp_set_cached_socket_factory(env, conn, set_sf, ca_path, ca_err, sizeof(ca_err));
         free(ca_path);
-        if (socket_factory == NULL) {
+        if (!ca_ok) {
             snprintf(res->error, sizeof(res->error), "%s", ca_err[0] ? ca_err : "CA trust setup failed");
-            goto done;
-        }
-        (*env)->CallVoidMethod(env, conn, set_sf, socket_factory);
-        if (rp_exc_text(env, errbuf, sizeof(errbuf), "TLS socket factory failed")) {
-            snprintf(res->error, sizeof(res->error), "%s", errbuf);
             goto done;
         }
     }
@@ -681,7 +725,7 @@ static void *rp_https_request_do(
 
 done:
     if (!ok && res->status >= 0) res->status = -1;
-    if (conn != NULL) {
+    if (conn != NULL && !ok) {
         if (disconnect != NULL && !(*env)->ExceptionCheck(env)) {
             (*env)->CallVoidMethod(env, conn, disconnect);
             rp_clear_exc(env);
@@ -2100,8 +2144,8 @@ uint64_t redspine_android_platform_cutout_top(void) {
 /* ------------------------------------------------------------------------- */
 
 #define RP_IMGQ_CAP 48u
-#define RP_IMGQ_WORKERS 2u
-#define RP_IMGQ_STRIP_CACHE 4u
+#define RP_IMGQ_WORKERS 4u
+#define RP_IMGQ_STRIP_CACHE 6u
 #define RP_IMGQ_KEY_MAX 1024u
 
 typedef struct RpImgJob {
@@ -2154,6 +2198,40 @@ static RpImgInflight g_imgq_inflight[RP_IMGQ_WORKERS];
 static RpImgResult *g_imgq_ready[RP_IMGQ_CAP];
 static size_t g_imgq_ready_head = 0u;
 static size_t g_imgq_ready_count = 0u;
+
+static pthread_mutex_t g_imgq_desired_mu = PTHREAD_MUTEX_INITIALIZER;
+static char *g_imgq_desired = NULL;
+static size_t g_imgq_desired_len = 0u;
+static bool rp_imgq_payload_has_key(const uint8_t *payload, size_t len, const char *key);
+
+static void rp_imgq_desired_set(const uint8_t *payload, size_t len) {
+    char *copy = NULL;
+    if (payload != NULL && len > 0u) {
+        copy = (char *)malloc(len + 1u);
+        if (copy != NULL) {
+            memcpy(copy, payload, len);
+            copy[len] = '\0';
+        } else {
+            len = 0u;
+        }
+    }
+    pthread_mutex_lock(&g_imgq_desired_mu);
+    free(g_imgq_desired);
+    g_imgq_desired = copy;
+    g_imgq_desired_len = copy != NULL ? len : 0u;
+    pthread_mutex_unlock(&g_imgq_desired_mu);
+}
+
+static bool rp_imgq_key_desired(const char *key) {
+    if (key == NULL) return false;
+    pthread_mutex_lock(&g_imgq_desired_mu);
+    bool ok = true;
+    if (g_imgq_desired != NULL) {
+        ok = rp_imgq_payload_has_key((const uint8_t *)g_imgq_desired, g_imgq_desired_len, key);
+    }
+    pthread_mutex_unlock(&g_imgq_desired_mu);
+    return ok;
+}
 
 /* Shared strip byte cache across image workers; entries are pinned while decoding. */
 static pthread_mutex_t g_strip_cache_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2299,10 +2377,11 @@ static void *rp_imgq_worker_main(void *arg) {
             size_t img_len = 0u;
             RpHttpResult *http_res = NULL;
             int cache_token = 0;
-            if (job.crop_h > 0u && job.url != NULL) {
+            bool wanted = rp_imgq_key_desired(job.key);
+            if (wanted && job.crop_h > 0u && job.url != NULL) {
                 cache_token = rp_strip_cache_find(job.url, &img_bytes, &img_len);
             }
-            if (img_bytes == NULL && job.url != NULL && job.url[0] != '\0') {
+            if (wanted && img_bytes == NULL && job.url != NULL && job.url[0] != '\0') {
                 size_t url_len = strlen(job.url);
                 size_t bearer_len = job.bearer != NULL ? strlen(job.bearer) : 0u;
                 size_t ca_len = job.ca_file != NULL ? strlen(job.ca_file) : 0u;
@@ -2334,7 +2413,8 @@ static void *rp_imgq_worker_main(void *arg) {
                         http_res != NULL ? http_res->error : "null");
                 }
             }
-            if (img_bytes != NULL && img_len > 0u && scratch != NULL && scratch_cap >= max_bytes) {
+            if (wanted && rp_imgq_key_desired(job.key) && img_bytes != NULL && img_len > 0u &&
+                scratch != NULL && scratch_cap >= max_bytes) {
                 uint64_t packed = 0u;
                 if (job.crop_h > 0u) {
                     packed = redspine_android_decode_image_region(
@@ -2586,6 +2666,7 @@ static bool rp_imgq_payload_has_key(const uint8_t *payload, size_t len, const ch
 // Drop queued/ready image work whose slot/key is no longer in the active payload.
 // Keeps the worker free for the page the reader is actually looking at after fast scrolling.
 void redspine_android_imgq_retain(const uint8_t *payload, size_t len) {
+    rp_imgq_desired_set(payload, len);
     pthread_mutex_lock(&g_imgq_mu);
     size_t write = 0u;
     for (size_t read = 0u; read < g_imgq_count; read++) {
@@ -2660,4 +2741,5 @@ void redspine_android_imgq_clear(void) {
     g_imgq_ready_head = 0u;
     g_imgq_ready_count = 0u;
     pthread_mutex_unlock(&g_imgq_mu);
+    rp_imgq_desired_set(NULL, 0u);
 }

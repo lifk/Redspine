@@ -55,6 +55,15 @@ static float g_rp_last_tap_x = 0.0f;
 static float g_rp_last_tap_y = 0.0f;
 static float g_rp_dtap_last_x = 0.0f;
 static float g_rp_dtap_last_y = 0.0f;
+static bool g_rp_tap_candidate = false;
+static bool g_rp_tap_was_fling = false;
+static uint64_t g_rp_tap_down_ns = 0uLL;
+static float g_rp_tap_down_x = 0.0f;
+static float g_rp_tap_down_y = 0.0f;
+static bool g_rp_dtap_pending = false;
+static uint64_t g_rp_dtap_down_ns = 0uLL;
+static float g_rp_dtap_down_x = 0.0f;
+static float g_rp_dtap_down_y = 0.0f;
 
 void blood_android_reader_gesture_reset(void) {
     g_rp_pinch_active = false;
@@ -68,6 +77,15 @@ void blood_android_reader_gesture_reset(void) {
     g_rp_last_tap_y = 0.0f;
     g_rp_dtap_last_x = 0.0f;
     g_rp_dtap_last_y = 0.0f;
+    g_rp_tap_candidate = false;
+    g_rp_tap_was_fling = false;
+    g_rp_tap_down_ns = 0uLL;
+    g_rp_tap_down_x = 0.0f;
+    g_rp_tap_down_y = 0.0f;
+    g_rp_dtap_pending = false;
+    g_rp_dtap_down_ns = 0uLL;
+    g_rp_dtap_down_x = 0.0f;
+    g_rp_dtap_down_y = 0.0f;
 }
 
 #define BLOOD_ANDROID_LOG_TAG            "BloodAndroid"
@@ -1909,32 +1927,49 @@ static int blood_android_handle_motion(
             if (count == 0) return 0;
             float x_dp = AMotionEvent_getX(ev, 0) / scale;
             float y_dp = AMotionEvent_getY(ev, 0) / scale;
+            bool was_flinging = host->fling_active;
             if (redspine_android_reader_fullscreen_is_active()) {
                 uint64_t dt = now_ns > g_rp_last_tap_ns ? (now_ns - g_rp_last_tap_ns) : 0uLL;
                 float tap_dist = hypotf(x_dp - g_rp_last_tap_x, y_dp - g_rp_last_tap_y);
-                if (g_rp_last_tap_ns > 0uLL && dt > 0uLL && dt <= 300000000uLL && tap_dist <= 36.0f) {
-                    g_rp_dtap_drag = true;
+                if (!was_flinging && g_rp_last_tap_ns > 0uLL && dt > 0uLL &&
+                    dt <= 220000000uLL && tap_dist <= 20.0f) {
+                    // Wait to distinguish a double tap from a scroll starting right after a tap.
+                    g_rp_dtap_pending = true;
+                    g_rp_dtap_down_ns = now_ns;
+                    g_rp_dtap_down_x = x_dp;
+                    g_rp_dtap_down_y = y_dp;
                     g_rp_dtap_last_x = x_dp;
                     g_rp_dtap_last_y = y_dp;
                     g_rp_last_tap_ns = 0uLL;
-                    g_rp_zoom_f = g_rp_zoom_f > 110.0f ? 100.0f : 175.0f;
-                    if (g_rp_zoom_f <= 100.0f) g_rp_pan_x_dp = 0.0f;
-                    redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp));
+                    g_rp_tap_candidate = false;
+                    host->active_pointer_id = AMotionEvent_getPointerId(ev, 0);
+                    host->origin_x_dp = x_dp;
+                    host->origin_y_dp = y_dp;
+                    host->previous_y_dp = y_dp;
+                    host->touch_velocity_dp_s = 0.0f;
+                    host->last_move_ns = now_ns;
                     host->fling_active = false;
                     host->dragging = false;
-                    blood_android_reset_pointer(host);
-                    blood_android_request_reader_frame(host);
+                    host->grabbed = false;
+                    host->sliding = false;
+                    host->keyboard_shown_in_tap = false;
+                    host->tap_keyboard_dismiss_seq = host->keyboard_dismiss_seq;
                     return 1;
                 }
-                g_rp_last_tap_ns = now_ns;
-                g_rp_last_tap_x = x_dp;
-                g_rp_last_tap_y = y_dp;
+                g_rp_last_tap_ns = 0uLL;
+                g_rp_tap_candidate = true;
+                g_rp_tap_was_fling = was_flinging;
+                g_rp_tap_down_ns = now_ns;
+                g_rp_tap_down_x = x_dp;
+                g_rp_tap_down_y = y_dp;
             } else {
                 g_rp_pinch_active = false;
                 g_rp_dtap_drag = false;
                 g_rp_zoom_f = 100.0f;
                 g_rp_pan_x_dp = 0.0f;
                 g_rp_last_tap_ns = 0uLL;
+                g_rp_tap_candidate = false;
+                g_rp_tap_was_fling = false;
             }
             host->active_pointer_id = AMotionEvent_getPointerId(ev, 0);
             host->origin_x_dp = x_dp;
@@ -1970,6 +2005,9 @@ static int blood_android_handle_motion(
                 float y1 = AMotionEvent_getY(ev, 1) / scale;
                 g_rp_pinch_active = true;
                 g_rp_dtap_drag = false;
+                g_rp_dtap_pending = false;
+                g_rp_last_tap_ns = 0uLL;
+                g_rp_tap_candidate = false;
                 g_rp_pinch_prev_dist = hypotf(x1 - x0, y1 - y0);
                 g_rp_pinch_prev_cx = (x0 + x1) * 0.5f;
                 int32_t ox = blood_android_fixed16_dp(host->origin_x_dp);
@@ -1984,6 +2022,55 @@ static int blood_android_handle_motion(
             return 0;
         }
         case AMOTION_EVENT_ACTION_MOVE: {
+            if (g_rp_dtap_pending && count >= 1 && redspine_android_reader_fullscreen_is_active()) {
+                float x_dp = AMotionEvent_getX(ev, 0) / scale;
+                float y_dp = AMotionEvent_getY(ev, 0) / scale;
+                float dist = hypotf(x_dp - g_rp_dtap_down_x, y_dp - g_rp_dtap_down_y);
+                uint64_t elapsed = now_ns > g_rp_dtap_down_ns ? (now_ns - g_rp_dtap_down_ns) : 0uLL;
+                if (dist > BLOOD_ANDROID_DRAG_SLOP_DP) {
+                    if (elapsed >= 80000000uLL && elapsed <= 350000000uLL) {
+                        g_rp_dtap_pending = false;
+                        g_rp_dtap_drag = true;
+                        g_rp_zoom_f = g_rp_zoom_f > 110.0f ? 100.0f : 175.0f;
+                        if (g_rp_zoom_f <= 100.0f) g_rp_pan_x_dp = 0.0f;
+                        float dy0 = y_dp - g_rp_dtap_down_y;
+                        float dx0 = x_dp - g_rp_dtap_down_x;
+                        g_rp_dtap_last_x = x_dp;
+                        g_rp_dtap_last_y = y_dp;
+                        g_rp_zoom_f += dy0 * 1.0f;
+                        if (g_rp_zoom_f < 50.0f) g_rp_zoom_f = 50.0f;
+                        if (g_rp_zoom_f > 300.0f) g_rp_zoom_f = 300.0f;
+                        if (g_rp_zoom_f > 105.0f) {
+                            g_rp_pan_x_dp += dx0;
+                            if (g_rp_pan_x_dp < -1000.0f) g_rp_pan_x_dp = -1000.0f;
+                            if (g_rp_pan_x_dp > 1000.0f) g_rp_pan_x_dp = 1000.0f;
+                        } else {
+                            g_rp_pan_x_dp = 0.0f;
+                        }
+                        redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp));
+                        blood_android_request_reader_frame(host);
+                        return 1;
+                    }
+                    // Second touch moved immediately (or after a long hold): treat it as the
+                    // start of a normal scroll rather than a double-tap zoom.
+                    g_rp_dtap_pending = false;
+                    g_rp_last_tap_ns = 0uLL;
+                    if (!blood_android_dispatch_pinned(
+                            host, BLOOD_ANDROID_EV_DOWN, 0u,
+                            blood_android_fixed16_dp(g_rp_dtap_down_x),
+                            blood_android_fixed16_dp(g_rp_dtap_down_y),
+                            g_rp_dtap_down_ns, NULL, 0, false)) {
+                        return 1;
+                    }
+                    (void)blood_android_track_touch(host, token, queue, qgen, x_dp, y_dp, now_ns, true);
+                    return 1;
+                }
+                if (elapsed <= 500000000uLL) return 1;
+                g_rp_dtap_pending = false;
+                g_rp_last_tap_ns = 0uLL;
+                blood_android_reset_pointer(host);
+                return 1;
+            }
             if (g_rp_pinch_active && count >= 2 && redspine_android_reader_fullscreen_is_active()) {
                 float x0 = AMotionEvent_getX(ev, 0) / scale;
                 float y0 = AMotionEvent_getY(ev, 0) / scale;
@@ -2005,6 +2092,8 @@ static int blood_android_handle_motion(
                 }
                 g_rp_pinch_prev_dist = dist;
                 g_rp_pinch_prev_cx = cx;
+                g_rp_last_tap_ns = 0uLL;
+                g_rp_tap_candidate = false;
                 redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp));
                 blood_android_request_reader_frame(host);
                 return 1;
@@ -2016,7 +2105,7 @@ static int blood_android_handle_motion(
                 float dy = y_dp - g_rp_dtap_last_y;
                 g_rp_dtap_last_x = x_dp;
                 g_rp_dtap_last_y = y_dp;
-                g_rp_zoom_f += dy * 1.2f;
+                g_rp_zoom_f += dy * 1.0f;
                 if (g_rp_zoom_f < 50.0f) g_rp_zoom_f = 50.0f;
                 if (g_rp_zoom_f > 300.0f) g_rp_zoom_f = 300.0f;
                 if (g_rp_zoom_f > 105.0f) {
@@ -2036,11 +2125,33 @@ static int blood_android_handle_motion(
             if (!blood_android_find_pointer(ev, count, ptr_id, &idx)) return 0;
             float x_dp = AMotionEvent_getX(ev, idx) / scale;
             float y_dp = AMotionEvent_getY(ev, idx) / scale;
+            if (g_rp_tap_candidate &&
+                hypotf(x_dp - g_rp_tap_down_x, y_dp - g_rp_tap_down_y) > BLOOD_ANDROID_DRAG_SLOP_DP) {
+                g_rp_tap_candidate = false;
+                g_rp_last_tap_ns = 0uLL;
+            }
             (void)blood_android_track_touch(host, token, queue, qgen, x_dp, y_dp, now_ns, true);
+            if (host->dragging || host->sliding) {
+                g_rp_tap_candidate = false;
+                g_rp_last_tap_ns = 0uLL;
+            }
             return 1;
         }
         case AMOTION_EVENT_ACTION_UP:
         case AMOTION_EVENT_ACTION_POINTER_UP: {
+            if (g_rp_dtap_pending && action == AMOTION_EVENT_ACTION_UP) {
+                g_rp_dtap_pending = false;
+                uint64_t elapsed = now_ns > g_rp_dtap_down_ns ? (now_ns - g_rp_dtap_down_ns) : 0uLL;
+                if (elapsed <= 400000000uLL) {
+                    g_rp_zoom_f = g_rp_zoom_f > 110.0f ? 100.0f : 175.0f;
+                    if (g_rp_zoom_f <= 100.0f) g_rp_pan_x_dp = 0.0f;
+                    redspine_android_reader_gesture_set((int)lroundf(g_rp_zoom_f), (int)lroundf(g_rp_pan_x_dp));
+                    redspine_android_platform_reader_gesture_idle();
+                    blood_android_request_reader_frame(host);
+                }
+                blood_android_reset_pointer(host);
+                return 1;
+            }
             if (g_rp_pinch_active) {
                 if (action == AMOTION_EVENT_ACTION_UP || count <= 2) {
                     g_rp_pinch_active = false;
@@ -2072,6 +2183,8 @@ static int blood_android_handle_motion(
             if ((AMotionEvent_getFlags(ev) & AMOTION_EVENT_FLAG_CANCELED) != 0) {
                 int32_t ox = blood_android_fixed16_dp(host->origin_x_dp);
                 int32_t oy = blood_android_fixed16_dp(host->origin_y_dp);
+                g_rp_last_tap_ns = 0uLL;
+                g_rp_tap_candidate = false;
                 blood_android_reset_pointer(host);
                 if (!blood_android_dispatch_pinned(
                         host, BLOOD_ANDROID_EV_BLUR, 0u, ox, oy, now_ns, NULL, 0, false)) {
@@ -2093,8 +2206,17 @@ static int blood_android_handle_motion(
             bool was_sliding = host->sliding;
             float fling_velocity = host->touch_velocity_dp_s;
             uint64_t last_move_ns = host->last_move_ns;
+            bool clean_tap = g_rp_tap_candidate && !g_rp_tap_was_fling &&
+                redspine_android_reader_fullscreen_is_active() &&
+                now_ns >= g_rp_tap_down_ns && now_ns - g_rp_tap_down_ns <= 260000000uLL &&
+                hypotf(x_dp - g_rp_tap_down_x, y_dp - g_rp_tap_down_y) <= 12.0f;
+            float tap_x = g_rp_tap_down_x;
+            float tap_y = g_rp_tap_down_y;
+            g_rp_tap_candidate = false;
+            g_rp_tap_was_fling = false;
             blood_android_reset_pointer(host);
             if (was_dragging) {
+                g_rp_last_tap_ns = 0uLL;
                 if (now_ns > last_move_ns && now_ns - last_move_ns <= 300000000uLL &&
                     fabsf(fling_velocity) >= 80.0f) {
                     if (fling_velocity > 7000.0f) fling_velocity = 7000.0f;
@@ -2122,11 +2244,24 @@ static int blood_android_handle_motion(
                 }
                 host->tap_was_sliding = false;
             }
+            if (!was_dragging && !was_sliding && clean_tap) {
+                g_rp_last_tap_ns = now_ns;
+                g_rp_last_tap_x = tap_x;
+                g_rp_last_tap_y = tap_y;
+            } else {
+                g_rp_last_tap_ns = 0uLL;
+            }
             return 1;
         }
         case AMOTION_EVENT_ACTION_CANCEL: {
             int32_t ox = blood_android_fixed16_dp(host->origin_x_dp);
             int32_t oy = blood_android_fixed16_dp(host->origin_y_dp);
+            g_rp_last_tap_ns = 0uLL;
+            g_rp_tap_candidate = false;
+            g_rp_pinch_active = false;
+            g_rp_dtap_drag = false;
+            g_rp_dtap_pending = false;
+            redspine_android_platform_reader_gesture_idle();
             blood_android_reset_pointer(host);
             if (!blood_android_dispatch_pinned(
                     host, BLOOD_ANDROID_EV_BLUR, 0u, ox, oy, now_ns, NULL, 0, false)) {
