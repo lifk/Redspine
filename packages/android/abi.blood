@@ -34,6 +34,9 @@ struct AppHost {
     last_src_fetch_bytes: Vec<u8>
     reader_scroll_y: f32
     reader_scroll_key: str
+    reader_scroll_track_chapter: str
+    reader_scroll_track_preview: str
+    reader_scroll_track_rev: u64
     reader_scroll_zoom: u64
     reader_metrics_key: str
     reader_metrics_zoom: u64
@@ -72,6 +75,7 @@ struct AppHost {
     last_touch_a: i32
     last_touch_b: i32
     covers_dirty: bool
+    covers_pending: bool
     last_status_tick_ns: u64
     client_req_pending: u64
     open_stage: u8
@@ -1958,12 +1962,8 @@ priv fn cover_slot_set(mut h: AppHost, slot: u32, url: str) {
 priv fn upload_client_external(handle: u64, slot_raw: u32, rgba: [u8], w: u64, h: u64) -> bool needs { ui.WindowHost } {
     match ui.ExternalSlot.new(slot_raw) {
         .Some(slot) => {
-            let win = ui.Window.adopt(handle, ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
-            let ok = if ui.Window.is_open(win) {
-                ui.Window.upload_external(mut win, slot, rgba, w, h, ui.PixelOrder.Rgba8)
-            } else { false }
-            let _ = ui.Window.detach(move win)
-            ok
+            if handle == 0u64 || w == 0u64 || h == 0u64 || w > 16384u64 || h > 16384u64 { return false }
+            ui.WindowHost.upload_external(handle, slot.raw.to_u64(), rgba, w, h, w * 4u64, ui.pixel_order_raw(ui.PixelOrder.Rgba8)) == 1u64
         }
         .None => false
     }
@@ -1972,14 +1972,19 @@ priv fn upload_client_external(handle: u64, slot_raw: u32, rgba: [u8], w: u64, h
 priv fn clear_client_external(handle: u64, slot_raw: u32) needs { ui.WindowHost } {
     match ui.ExternalSlot.new(slot_raw) {
         .Some(slot) => {
-            let win = ui.Window.adopt(handle, ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
-            if ui.Window.is_open(win) {
-                ui.Window.clear_external(mut win, slot)
+            if handle != 0u64 {
+                let _ = ui.WindowHost.clear_external(handle, slot.raw.to_u64())
             }
-            let _ = ui.Window.detach(move win)
         }
         .None => {}
     }
+}
+
+// Pixels changed in an already-declared external slot: repaint/re-encode the existing
+// declaration instead of rebuilding the whole UI tree (image-only uploads during scroll).
+priv fn client_mark_paint(mut h: AppHost) {
+    h.client_surface.inner.window.pending =
+        h.client_surface.inner.window.pending.join(ui.engine.FrameKind.Paint)
 }
 
 priv fn desired_cover_key(desired_slots: Vec<u32>, desired_urls: Vec<str>, slot: u32) -> str {
@@ -2072,9 +2077,10 @@ priv fn poll_async_imgq(mut h: AppHost, handle: u64, max_uploads: u64, payload: 
     uploaded
 }
 
-// Returns true when cover work remains or slot content changed, so the host schedules another frame.
-priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool, bool) needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode, AndroidImgQ, AndroidGpu } {
-    if !h.client_started { return (false, false) }
+// Returns (slot content changed, work remains, needs full sync). The host schedules another
+// frame while either flag is set.
+priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64, poll_max: u64) -> (bool, bool, bool) needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode, AndroidImgQ, AndroidGpu } {
+    if !h.client_started { return (false, false, false) }
     if !h.client.reader_open {
         if h.last_src_fetch_url.len() > 0u64 {
             AndroidImgQ.clear()
@@ -2087,8 +2093,8 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool
     let use_async = server_trim.starts_with("https://") || server_trim.starts_with("http://")
     let payload_changed = payload != h.client_covers_payload
     if use_async && !payload_changed && !h.client_covers_retry {
-        let changed_fast = poll_async_imgq(mut h, handle, 2u64, payload.clone())
-        return (changed_fast, AndroidImgQ.busy() > 0u64)
+        let changed_fast = poll_async_imgq(mut h, handle, poll_max, payload.clone())
+        return (changed_fast, AndroidImgQ.busy() > 0u64, false)
     }
     let payload_b: [u8] = payload
     AndroidImgQ.retain(payload_b)
@@ -2115,7 +2121,7 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool
         }
         i = if end < payload.len { end + 1u64 } else { payload.len }
     }
-    let changed = poll_async_imgq(mut h, handle, 2u64, payload.clone())
+    let changed = poll_async_imgq(mut h, handle, poll_max, payload.clone())
     // Drop slots that left the screen or point at a different URL, clearing their GPU texture
     // and retry state so returning to a screen fetches and paints the right cover again.
     let kept = Vec.new<str>()
@@ -2137,6 +2143,19 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool
         }
     }
     h.client_cover_slots = move kept
+    // Forget requests/pages outside the current payload so a page scrolling back into the
+    // prefetch window is queued again (Mihon resets and re-requests its rolling chunk window).
+    let kept_tried = Vec.new<str>()
+    for i in 0..h.client_cover_tried.len() {
+        let entry = h.client_cover_tried[i].clone()
+        let bar = entry.find("|") ?? entry.len
+        let slot = parse_slot_u32(entry[0..bar])
+        let want_key = desired_cover_key(desired_slots.clone(), desired_urls.clone(), slot)
+        if want_key.len() > 0u64 && want_key == entry {
+            kept_tried.push(entry)
+        }
+    }
+    h.client_cover_tried = move kept_tried
     if use_async {
         let queued_any = false
         for j in 0..desired_slots.len() {
@@ -2147,7 +2166,8 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool
             if str_list_contains(h.client_cover_tried.clone(), key.clone()) { continue }
             let (crop_y, crop_h, fetch_url) = parse_crop_params(url.clone())
             let is_reader_page = (slot >= 40u32 && slot <= 64u32) || (fetch_url.starts_with("/api/v1/assets/") && fetch_url.contains("/pages/")) || fetch_url.starts_with("/api/v1/sources/")
-            let max_dim: u32 = if is_reader_page { 1600u32 } else { 256u32 }
+            // 25 retained reader slots at 1024x1536 RGBA fit inside the host's 160 MiB image budget.
+            let max_dim: u32 = if is_reader_page { 1536u32 } else { 256u32 }
             let full_url = join_server_url(h.state.server_url.clone(), fetch_url)
             let key_b: [u8] = key
             let url_b: [u8] = full_url
@@ -2162,7 +2182,8 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool
                 break
             }
         }
-        return (changed, queued_any || AndroidImgQ.busy() > 0u64 || h.client_covers_retry)
+        let busy = queued_any || AndroidImgQ.busy() > 0u64 || h.client_covers_retry
+        return (changed, busy, h.client_covers_retry)
     }
     let http_budget = budget_in
     let decode_budget = 4u64
@@ -2175,7 +2196,7 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool
         if str_list_contains(h.client_cover_tried.clone(), key.clone()) { continue }
         let (crop_y, crop_h, fetch_url) = parse_crop_params(url.clone())
         let is_reader_page = (slot >= 40u32 && slot <= 64u32) || (fetch_url.starts_with("/api/v1/assets/") && fetch_url.contains("/pages/")) || fetch_url.starts_with("/api/v1/sources/")
-        let max_dim: u32 = if is_reader_page { 1600u32 } else { 256u32 }
+        let max_dim: u32 = if is_reader_page { 1536u32 } else { 256u32 }
         let max_bytes: u64 = max_dim.to_u64() * max_dim.to_u64() * 4u64
         let have_cached = crop_h > 0u32 && fetch_url == h.last_src_fetch_url && h.last_src_fetch_bytes.len() > 0u64
         if have_cached {
@@ -2235,7 +2256,7 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64) -> (bool
             }
         }
     }
-    (changed, pending)
+    (changed, pending, pending)
 }
 
 priv fn bytes_to_text(body: [u8]) -> str {
@@ -2908,6 +2929,7 @@ priv fn start_client_session(mut h: AppHost) needs { AndroidPlatform } {
     h.last_src_fetch_bytes.clear()
     h.last_status = ""
     h.covers_dirty = true
+    h.covers_pending = false
     h.last_status_tick_ns = 0u64
     h.client_req_pending = 0u64
     h.state.want_refresh = false
@@ -2943,6 +2965,7 @@ priv fn reset_client_session(mut h: AppHost) needs { AndroidHttps } {
     h.client_view_h = 0.0
     h.last_status = ""
     h.covers_dirty = true
+    h.covers_pending = false
     h.last_status_tick_ns = 0u64
 }
 
@@ -3119,10 +3142,17 @@ priv fn sync_reader_scroll_state(mut h: AppHost, dy_dp: f32) {
         h.reader_scroll_zoom = 100u64
         return
     }
-    let key = reader_scroll_chapter_key(h.client)
+    // Compare the key inputs first so a scroll frame does not allocate a chapter key string.
+    let rekey = h.reader_scroll_key.len() == 0u64 ||
+        h.reader_scroll_track_rev != h.client.view_rev ||
+        h.reader_scroll_track_chapter != h.client.reader_chapter_id ||
+        h.reader_scroll_track_preview != h.client.reader_preview_chapter_id
     let zoom_pct: u64 = if h.client.reader_zoom_pct < 50u64 { 50u64 } else if h.client.reader_zoom_pct > 300u64 { 300u64 } else { h.client.reader_zoom_pct }
-    if key != h.reader_scroll_key {
-        h.reader_scroll_key = move key
+    if rekey {
+        h.reader_scroll_track_chapter = h.client.reader_chapter_id.clone()
+        h.reader_scroll_track_preview = h.client.reader_preview_chapter_id.clone()
+        h.reader_scroll_track_rev = h.client.view_rev
+        h.reader_scroll_key = reader_scroll_chapter_key(h.client)
         h.reader_scroll_y = 0.0
         h.reader_scroll_zoom = zoom_pct
     } else if zoom_pct != h.reader_scroll_zoom && h.reader_scroll_zoom > 0u64 {
@@ -3165,6 +3195,7 @@ priv fn sync_reader_scroll_state(mut h: AppHost, dy_dp: f32) {
     }
     let cur_pi = if lo == 0u64 { 0u64 } else { lo - 1u64 }
     let old_page = h.client.reader_current_page
+    let reader_scene_changed = cur_pi != old_page
     h.client.reader_current_page = cur_pi
     if cur_pi != old_page { h.covers_dirty = true }
     let win = redspine_client.ui.READER_SLOT_WINDOW
@@ -3178,8 +3209,12 @@ priv fn sync_reader_scroll_state(mut h: AppHost, dy_dp: f32) {
         if clamped_start != cur_start {
             h.client.reader_window_start = clamped_start
             h.covers_dirty = true
+            reader_scene_changed = true
         }
     }
+    // The virtualized page band and live page counter are derived from the model in draw, so
+    // page/window changes need a rebuild even when no image finishes uploading this frame.
+    if reader_scene_changed { h.client_surface.inner.window.invalidate() }
 }
 
 priv fn sync_fullscreen(mut h: AppHost, want: bool) needs { AndroidPlatform } {
@@ -3468,18 +3503,27 @@ priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: boo
         // network, status I/O and gesture-blocking decode/upload bursts. During a scroll
         // tail, prefetch/upload covers inline only when the reader is not pinching.
         let cover_changed = false
-        let cover_pending = false
-        if quiet_scroll && !gesture_active && h.covers_dirty {
-            let cover_res = sync_client_covers(mut h, handle, 2u64)
-            cover_changed = cover_res.0
-            cover_pending = cover_res.1
-            h.covers_dirty = cover_pending
+        if quiet_scroll && !gesture_active {
+            if h.covers_dirty {
+                // Prefetch/priority work changes only on page/window moves; one GPU upload per
+                // scroll frame keeps image arrivals from stretching the frame budget.
+                let cover_res = sync_client_covers(mut h, handle, 2u64, 1u64)
+                cover_changed = cover_res.0
+                h.covers_dirty = cover_res.2
+                h.covers_pending = cover_res.1
+            } else if h.covers_pending {
+                let payload = h.client_covers_payload.clone()
+                let changed_fast = poll_async_imgq(mut h, handle, 1u64, payload)
+                if changed_fast { cover_changed = true }
+                h.covers_pending = AndroidImgQ.busy() > 0u64 || h.client_covers_retry
+                if h.client_covers_retry { h.covers_dirty = true }
+            }
         }
-        if cover_changed { h.client_surface.inner.window.invalidate() }
+        if cover_changed { client_mark_paint(mut h) }
         h.client_surface.step(h.client, handle)
         h.client_surface.show(handle)
         let req = client_surface_requests(mut h)
-        if quiet_scroll || cover_pending || h.client_req_pending != 0u64 || h.open_stage != 0u8 || h.update_check_req != 0u64 {
+        if quiet_scroll || h.covers_dirty || h.covers_pending || h.client_req_pending != 0u64 || h.open_stage != 0u8 || h.update_check_req != 0u64 {
             req = req | ui.android.REQ_WANTS_FRAME
         }
         if h.media_stage != MediaStage.None { req = req | ui.android.REQ_WANTS_FRAME }
@@ -3504,6 +3548,7 @@ priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: boo
     let pre_drawn = zoom_changed || pan_changed
     let changed = pre_drawn
     let post_changed = false
+    let cover_changed = false
     if media_active {
         if advance_client_media(mut h) { changed = true; post_changed = true }
     }
@@ -3533,12 +3578,20 @@ priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: boo
     }
     if serviced_now || (!is_tick && kind != ui.engine.EV_MOVE && kind != ui.engine.EV_SCROLL && kind != ui.engine.EV_DOWN) { h.covers_dirty = true }
     let cover_pending = false
-    if allow_covers && h.covers_dirty && is_tick && !still_moving {
-        let cover_res = sync_client_covers(mut h, handle, 1u64)
-        if cover_res.0 { changed = true; post_changed = true }
-        cover_pending = cover_res.1
-        h.covers_dirty = cover_pending
-    } else if allow_covers && h.covers_dirty {
+    if allow_covers && is_tick && !still_moving {
+        if h.covers_dirty {
+            let cover_res = sync_client_covers(mut h, handle, 1u64, 2u64)
+            if cover_res.0 { cover_changed = true }
+            h.covers_dirty = cover_res.2
+            h.covers_pending = cover_res.1
+        } else if h.covers_pending {
+            let payload = h.client_covers_payload.clone()
+            let changed_fast = poll_async_imgq(mut h, handle, 2u64, payload)
+            if changed_fast { cover_changed = true }
+            h.covers_pending = AndroidImgQ.busy() > 0u64
+        }
+        cover_pending = h.covers_dirty || h.covers_pending
+    } else if allow_covers && (h.covers_dirty || h.covers_pending) {
         cover_pending = true
     }
     let now_ns = h.state.now_ns
@@ -3547,9 +3600,13 @@ priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: boo
         write_shared_status_if_changed(mut h)
         if is_tick { h.last_status_tick_ns = now_ns }
     }
-    if post_changed { h.client_surface.inner.window.invalidate() }
+    if post_changed {
+        h.client_surface.inner.window.invalidate()
+    } else if cover_changed {
+        client_mark_paint(mut h)
+    }
     let out_req = client_surface_requests(mut h)
-    if post_changed || cover_pending || h.client_req_pending != 0u64 || h.open_stage != 0u8 || h.update_check_req != 0u64 { out_req = out_req | ui.android.REQ_WANTS_FRAME }
+    if post_changed || cover_changed || cover_pending || h.client_req_pending != 0u64 || h.open_stage != 0u8 || h.update_check_req != 0u64 { out_req = out_req | ui.android.REQ_WANTS_FRAME }
     if h.media_stage != MediaStage.None { out_req = out_req | ui.android.REQ_WANTS_FRAME }
     if h.state.update_downloading || h.client.app_update_downloading {
         out_req = out_req | ui.android.REQ_WANTS_FRAME
@@ -3598,23 +3655,22 @@ priv fn handle_client_event(mut h: AppHost, handle: u64, ev: ui.engine.HostEvent
         sync_reader_scroll_state(mut h, 0.0)
     }
     if touch_scroll {
-        // Anchor the pointer at the touch-down point so the scroll targets the same container,
-        // then clear hover before the frame commits (see EV_SCROLL_TOUCH_MOD).
-        let restore = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: h.last_touch_a, b: h.last_touch_b, t_ns: ev.t_ns }
-        ui.android.route(mut h.client_surface.inner.window, mut h.client, restore)
-    }
-    let routed_ev = if touch_scroll {
-        ui.engine.HostEvent { kind: ev.kind, mods: ev.mods & EV_SCROLL_TOUCH_CLEAR, a: ev.a, b: ev.b, t_ns: ev.t_ns }
+        // Direct wheel input anchored at the touch-down point avoids two extra hover re-routes
+        // per touch sample; the drag-start BLUR already cancelled any pressed control.
+        let wheel = ui.Input.Wheel {
+            x: h.last_touch_a.to_f32() / 16.0,
+            y: h.last_touch_b.to_f32() / 16.0,
+            dy: 0.0 - ev.b.to_f32() / 16.0,
+            dx: 0.0 - ev.a.to_f32() / 16.0
+        }
+        h.client_surface.inner.window.input(mut h.client, wheel)
     } else {
-        ev
+        ui.android.route(mut h.client_surface.inner.window, mut h.client, ev)
     }
-    ui.android.route(mut h.client_surface.inner.window, mut h.client, routed_ev)
-    if touch_scroll {
-        let clear = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: -16, b: -16, t_ns: ev.t_ns }
-        ui.android.route(mut h.client_surface.inner.window, mut h.client, clear)
+    if !touch_scroll {
+        let switched = handle_client_actions(mut h, handle)
+        if switched != 0u32 { return switched }
     }
-    let switched = handle_client_actions(mut h, handle)
-    if switched != 0u32 { return switched }
     if kind == ui.engine.EV_SCROLL {
         // Coalesce drag/wheel scroll deltas into the next Choreographer frame instead of
         // synchronously laying out, rendering and presenting inside every input event.
@@ -3652,6 +3708,9 @@ pub fn android_open(snapshot: [u8]) -> u64 {
         last_src_fetch_bytes: Vec.new<u8>(),
         reader_scroll_y: 0.0,
         reader_scroll_key: "".clone(),
+        reader_scroll_track_chapter: "".clone(),
+        reader_scroll_track_preview: "".clone(),
+        reader_scroll_track_rev: 0u64,
         reader_scroll_zoom: 100u64,
         reader_metrics_key: "".clone(),
         reader_metrics_zoom: 100u64,
@@ -3690,6 +3749,7 @@ pub fn android_open(snapshot: [u8]) -> u64 {
         last_touch_a: 0i32,
         last_touch_b: 0i32,
         covers_dirty: true,
+        covers_pending: false,
         last_status_tick_ns: 0u64,
         client_req_pending: 0u64,
         open_stage: 0u8,
@@ -3794,18 +3854,15 @@ pub fn android_event(
                 let page_before = h.state.reader_page
                 let touch_scroll = kind == ui.engine.EV_SCROLL && (mods & EV_SCROLL_TOUCH_MOD) != 0u32
                 if touch_scroll {
-                    let restore = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: h.last_touch_a, b: h.last_touch_b, t_ns: now_ns }
-                    ui.android.route(mut h.surface.inner.window, mut h.state, restore)
-                }
-                let routed_ev = if touch_scroll {
-                    ui.engine.HostEvent { kind: ev.kind, mods: ev.mods & EV_SCROLL_TOUCH_CLEAR, a: ev.a, b: ev.b, t_ns: ev.t_ns }
+                    let wheel = ui.Input.Wheel {
+                        x: h.last_touch_a.to_f32() / 16.0,
+                        y: h.last_touch_b.to_f32() / 16.0,
+                        dy: 0.0 - ev.b.to_f32() / 16.0,
+                        dx: 0.0 - ev.a.to_f32() / 16.0
+                    }
+                    h.surface.inner.window.input(mut h.state, wheel)
                 } else {
-                    ev
-                }
-                ui.android.route(mut h.surface.inner.window, mut h.state, routed_ev)
-                if touch_scroll {
-                    let clear = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: -16, b: -16, t_ns: now_ns }
-                    ui.android.route(mut h.surface.inner.window, mut h.state, clear)
+                    ui.android.route(mut h.surface.inner.window, mut h.state, ev)
                 }
                 if kind == ui.engine.EV_RESIZE && a > 0 && b > 0 {
                     h.native_view_w = a.to_f32() / 16.0

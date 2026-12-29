@@ -95,6 +95,13 @@ void blood_android_reader_gesture_reset(void) {
 #define BLOOD_ANDROID_MAX_SNAPSHOT_BYTES    (512u * 1024u)
 #define BLOOD_ANDROID_MAX_CONFIGURE_REPLAYS 4u
 #define BLOOD_ANDROID_DRAG_SLOP_DP          7.0f
+// Touch fling velocity is measured over the final finger movement, like Android's VelocityTracker.
+#define BLOOD_ANDROID_VEL_WINDOW_NS         100000000uLL
+#define BLOOD_ANDROID_VEL_MIN_SPAN_NS       3000000uLL
+#define BLOOD_ANDROID_VEL_SAMPLES           12u
+// Fling uses Android OverScroller (RecyclerView) spline physics, expressed in dp.
+#define BLOOD_ANDROID_FLING_MIN_VELOCITY_DP_S 50.0f
+#define BLOOD_ANDROID_FLING_MAX_VELOCITY_DP_S 8000.0f
 // Private EV_SCROLL mods bit (unused by ui wheel phase/momentum/precise bits 16..22)
 // marking direct-touch scrolls so the ABI can suppress hover re-picking for them.
 #define BLOOD_ANDROID_EV_SCROLL_TOUCH        0x00800000u
@@ -167,11 +174,16 @@ typedef struct BloodAndroidHost {
     float                       origin_x_dp;
     float                       origin_y_dp;
     float                       previous_y_dp;
-    float                       touch_velocity_dp_s;
+    uint64_t                    vel_t_ns[BLOOD_ANDROID_VEL_SAMPLES];
+    float                       vel_y_dp[BLOOD_ANDROID_VEL_SAMPLES];
+    uint32_t                    vel_count;
+    uint32_t                    vel_head;
     uint64_t                    last_move_ns;
     bool                        fling_active;
-    float                       fling_velocity_dp_s;
-    uint64_t                    fling_last_ns;
+    uint64_t                    fling_start_ns;
+    uint64_t                    fling_duration_ns;
+    double                      fling_distance_dp;
+    int64_t                     fling_sent_fixed16;
     AndroidImages               images;
     BloodAndroidFonts           fonts;
     bool                        has_renderer;
@@ -639,13 +651,182 @@ static bool blood_android_unpin(BloodAndroidHost *host) {
     return true;
 }
 
+static void blood_android_vel_reset(BloodAndroidHost *host) {
+    host->vel_count = 0u;
+    host->vel_head = 0u;
+}
+
+static void blood_android_vel_add(BloodAndroidHost *host, uint64_t t_ns, float y_dp) {
+    if (!isfinite(y_dp) || host == NULL) return;
+    if (host->vel_count > 0u) {
+        uint32_t last = (host->vel_head + host->vel_count - 1u) % BLOOD_ANDROID_VEL_SAMPLES;
+        if (t_ns == host->vel_t_ns[last]) {
+            host->vel_y_dp[last] = y_dp;
+            return;
+        }
+        if (t_ns < host->vel_t_ns[last]) return;
+    }
+    uint32_t idx;
+    if (host->vel_count < BLOOD_ANDROID_VEL_SAMPLES) {
+        idx = (host->vel_head + host->vel_count) % BLOOD_ANDROID_VEL_SAMPLES;
+        host->vel_count++;
+    } else {
+        idx = host->vel_head;
+        host->vel_head = (host->vel_head + 1u) % BLOOD_ANDROID_VEL_SAMPLES;
+    }
+    host->vel_t_ns[idx] = t_ns;
+    host->vel_y_dp[idx] = y_dp;
+}
+
+// Least-squares vertical velocity over the last 100 ms, including the lift sample.
+static float blood_android_vel_estimate(BloodAndroidHost *host, uint64_t now_ns, float y_now) {
+    if (host == NULL || host->vel_count == 0u) return 0.0f;
+    uint64_t ts[BLOOD_ANDROID_VEL_SAMPLES + 1u];
+    float ys[BLOOD_ANDROID_VEL_SAMPLES + 1u];
+    uint32_t n = 0u;
+    uint64_t cutoff = now_ns > BLOOD_ANDROID_VEL_WINDOW_NS ? now_ns - BLOOD_ANDROID_VEL_WINDOW_NS : 0uLL;
+    for (uint32_t i = 0u; i < host->vel_count; i++) {
+        uint32_t idx = (host->vel_head + i) % BLOOD_ANDROID_VEL_SAMPLES;
+        if (host->vel_t_ns[idx] >= cutoff) {
+            ts[n] = host->vel_t_ns[idx];
+            ys[n] = host->vel_y_dp[idx];
+            n++;
+        }
+    }
+    if (n == 0u || now_ns > ts[n - 1u]) {
+        if (n < BLOOD_ANDROID_VEL_SAMPLES + 1u) {
+            ts[n] = now_ns;
+            ys[n] = y_now;
+            n++;
+        }
+    } else if (now_ns == ts[n - 1u]) {
+        ys[n - 1u] = y_now;
+    }
+    if (n < 2u || ts[n - 1u] <= ts[0u] ||
+        ts[n - 1u] - ts[0u] < BLOOD_ANDROID_VEL_MIN_SPAN_NS) {
+        return 0.0f;
+    }
+    double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+    uint64_t t0 = ts[0u];
+    for (uint32_t i = 0u; i < n; i++) {
+        double t = (double)(ts[i] - t0) / 1000000000.0;
+        double y = (double)ys[i];
+        sx += t;
+        sy += y;
+        sxx += t * t;
+        sxy += t * y;
+    }
+    double denom = (double)n * sxx - sx * sx;
+    if (!isfinite(denom) || fabs(denom) < 1e-12) return 0.0f;
+    double slope = (((double)n * sxy) - sx * sy) / denom;
+    if (!isfinite(slope)) return 0.0f;
+    if (slope > (double)BLOOD_ANDROID_FLING_MAX_VELOCITY_DP_S) slope = (double)BLOOD_ANDROID_FLING_MAX_VELOCITY_DP_S;
+    if (slope < -(double)BLOOD_ANDROID_FLING_MAX_VELOCITY_DP_S) slope = -(double)BLOOD_ANDROID_FLING_MAX_VELOCITY_DP_S;
+    return (float)slope;
+}
+
+static bool g_od_spline_ready = false;
+static float g_od_spline_position[101];
+
+static void blood_android_od_spline_init(void) {
+    if (g_od_spline_ready) return;
+    const float INFLEXION = 0.35f;
+    const float START_TENSION = 0.5f;
+    const float END_TENSION = 1.0f;
+    const float P1 = START_TENSION * INFLEXION;
+    const float P2 = 1.0f - END_TENSION * (1.0f - INFLEXION);
+    const int NB_SAMPLES = 100;
+    float x_min = 0.0f;
+    for (int i = 0; i < NB_SAMPLES; i++) {
+        const float alpha = (float)i / NB_SAMPLES;
+        float x_max = 1.0f;
+        float x = 0.0f, coef = 0.0f;
+        while (true) {
+            x = x_min + (x_max - x_min) / 2.0f;
+            coef = 3.0f * x * (1.0f - x);
+            float tx = coef * ((1.0f - x) * P1 + x * P2) + x * x * x;
+            if (fabsf(tx - alpha) < 1E-5f) break;
+            if (tx > alpha) x_max = x;
+            else x_min = x;
+        }
+        g_od_spline_position[i] = coef * ((1.0f - x) * START_TENSION + x) + x * x * x;
+    }
+    g_od_spline_position[NB_SAMPLES] = 1.0f;
+    g_od_spline_ready = true;
+}
+
+static void blood_android_fling_clear(BloodAndroidHost *host) {
+    host->fling_active = false;
+    host->fling_start_ns = 0uLL;
+    host->fling_duration_ns = 0uLL;
+    host->fling_distance_dp = 0.0;
+    host->fling_sent_fixed16 = 0;
+}
+
+// Android OverScroller / SplineOverScroller fling: the same spline and friction RecyclerView uses.
+static void blood_android_fling_start(BloodAndroidHost *host, float velocity_dp_s, uint64_t now_ns) {
+    if (host == NULL || !isfinite(velocity_dp_s) ||
+        fabsf(velocity_dp_s) < BLOOD_ANDROID_FLING_MIN_VELOCITY_DP_S) {
+        if (host != NULL) blood_android_fling_clear(host);
+        return;
+    }
+    if (velocity_dp_s > BLOOD_ANDROID_FLING_MAX_VELOCITY_DP_S) velocity_dp_s = BLOOD_ANDROID_FLING_MAX_VELOCITY_DP_S;
+    if (velocity_dp_s < -BLOOD_ANDROID_FLING_MAX_VELOCITY_DP_S) velocity_dp_s = -BLOOD_ANDROID_FLING_MAX_VELOCITY_DP_S;
+    blood_android_od_spline_init();
+    const double DECELERATION_RATE = log(0.78) / log(0.9);
+    const double INFLEXION = 0.35;
+    const double friction = 0.015;
+    // Physical coefficient in dp/s^2 (density cancels, as in ViewConfiguration/OverScroller).
+    const double physical = 9.80665 * 39.37 * 160.0 * 0.84;
+    double l = log(INFLEXION * fabs((double)velocity_dp_s) / (friction * physical));
+    double decel_minus_one = DECELERATION_RATE - 1.0;
+    double duration_ms = 1000.0 * exp(l / decel_minus_one);
+    double distance_dp = friction * physical * exp(DECELERATION_RATE / decel_minus_one * l);
+    if (!isfinite(duration_ms) || duration_ms < 1.0) duration_ms = 1.0;
+    if (!isfinite(distance_dp)) distance_dp = 0.0;
+    host->fling_active = true;
+    host->fling_start_ns = now_ns;
+    host->fling_duration_ns = (uint64_t)(duration_ms * 1000000.0);
+    host->fling_distance_dp = velocity_dp_s < 0.0f ? -distance_dp : distance_dp;
+    host->fling_sent_fixed16 = 0;
+}
+
+static int32_t blood_android_fling_step(BloodAndroidHost *host, uint64_t now_ns) {
+    if (host == NULL || !host->fling_active) return 0;
+    uint64_t elapsed_ns = now_ns > host->fling_start_ns ? now_ns - host->fling_start_ns : 0uLL;
+    double pos_dp = 0.0;
+    if (host->fling_duration_ns == 0uLL || elapsed_ns >= host->fling_duration_ns) {
+        pos_dp = host->fling_distance_dp;
+        host->fling_active = false;
+    } else {
+        float t = (float)elapsed_ns / (float)host->fling_duration_ns;
+        int index = (int)(100.0f * t);
+        float coef = 1.0f;
+        if (index < 100) {
+            float t_inf = (float)index / 100.0f;
+            float t_sup = (float)(index + 1) / 100.0f;
+            float d_inf = g_od_spline_position[index];
+            float d_sup = g_od_spline_position[index + 1];
+            float vel_coef = (d_sup - d_inf) / (t_sup - t_inf);
+            coef = d_inf + (t - t_inf) * vel_coef;
+        }
+        pos_dp = host->fling_distance_dp * (double)coef;
+    }
+    int64_t target = llround(pos_dp * 16.0);
+    int64_t delta = target - host->fling_sent_fixed16;
+    host->fling_sent_fixed16 = target;
+    if (delta > INT32_MAX) delta = INT32_MAX;
+    if (delta < INT32_MIN) delta = INT32_MIN;
+    return (int32_t)delta;
+}
+
 static void blood_android_reset_pointer(BloodAndroidHost *host) {
     host->active_pointer_id = -1;
     host->dragging = false;
     host->grabbed = false;
     host->sliding = false;
-    host->fling_active = false;
-    host->fling_velocity_dp_s = 0.0f;
+    blood_android_fling_clear(host);
+    blood_android_vel_reset(host);
 }
 
 // Returns +1 to call showSoftInput, -1 to call hideSoftInput, or 0 for no-op.
@@ -1061,16 +1242,7 @@ static void blood_android_on_frame_ns(int64_t frame_time_ns, void *data) {
             !host->event_in_flight && !host->configure_in_flight && !host->draining_retired;
         if (ready && host->fling_active) {
             uint64_t now_ns = blood_android_event_ns(frame_time_ns);
-            uint64_t dt_ns = now_ns > host->fling_last_ns ? now_ns - host->fling_last_ns : 16666667uLL;
-            if (dt_ns < 4000000uLL) dt_ns = 4000000uLL;
-            if (dt_ns > 50000000uLL) dt_ns = 50000000uLL;
-            host->fling_last_ns = now_ns;
-            float dt_s = (float)dt_ns / 1000000000.0f;
-            int32_t dy = blood_android_fixed16_dp(host->fling_velocity_dp_s * dt_s);
-            host->fling_velocity_dp_s *= powf(0.95f, (float)dt_ns / 16666667.0f);
-            if (fabsf(host->fling_velocity_dp_s) < 18.0f) {
-                host->fling_active = false;
-            }
+            int32_t dy = blood_android_fling_step(host, now_ns);
             if (dy != 0) {
                 if (!blood_android_dispatch_pinned(
                         host, BLOOD_ANDROID_EV_SCROLL, BLOOD_ANDROID_EV_SCROLL_TOUCH, 0, dy, now_ns, NULL, 0, false)) {
@@ -1792,6 +1964,7 @@ static bool blood_android_track_touch(
     uint64_t now_ns,
     bool emit_move) {
     if (!isfinite(x_dp) || !isfinite(y_dp)) return true;
+    if (emit_move || host->dragging) blood_android_vel_add(host, now_ns, y_dp);
     int32_t ptr_id = host->active_pointer_id;
     uint64_t wgen = host->window_gen;
     float dx_dp = x_dp - host->origin_x_dp;
@@ -1829,19 +2002,7 @@ static bool blood_android_track_touch(
         int32_t dy = blood_android_fixed16_dp(dy_dp);
         host->previous_y_dp = y_dp;
         if (emit_move) {
-            uint64_t dt_ns = now_ns > host->last_move_ns ? now_ns - host->last_move_ns : 0uLL;
-            if (dt_ns > 0uLL && dt_ns < 200000000uLL) {
-                float inst = dy_dp / ((float)dt_ns / 1000000000.0f);
-                if (inst > 6000.0f) inst = 6000.0f;
-                if (inst < -6000.0f) inst = -6000.0f;
-                host->touch_velocity_dp_s = host->touch_velocity_dp_s * 0.65f + inst * 0.35f;
-            } else if (dt_ns >= 200000000uLL) {
-                host->touch_velocity_dp_s = 0.0f;
-            }
             host->last_move_ns = now_ns;
-        } else if (now_ns > host->last_move_ns && now_ns - host->last_move_ns > 280000000uLL) {
-            // Finger paused before lifting: there is no fling velocity to carry.
-            host->touch_velocity_dp_s = 0.0f;
         }
         if (dy != 0) {
             if (!blood_android_dispatch_pinned(
@@ -1946,9 +2107,10 @@ static int blood_android_handle_motion(
                     host->origin_x_dp = x_dp;
                     host->origin_y_dp = y_dp;
                     host->previous_y_dp = y_dp;
-                    host->touch_velocity_dp_s = 0.0f;
+                    blood_android_fling_clear(host);
+                    blood_android_vel_reset(host);
+                    blood_android_vel_add(host, now_ns, y_dp);
                     host->last_move_ns = now_ns;
-                    host->fling_active = false;
                     host->dragging = false;
                     host->grabbed = false;
                     host->sliding = false;
@@ -1975,9 +2137,10 @@ static int blood_android_handle_motion(
             host->origin_x_dp = x_dp;
             host->origin_y_dp = y_dp;
             host->previous_y_dp = y_dp;
-            host->touch_velocity_dp_s = 0.0f;
+            blood_android_fling_clear(host);
+            blood_android_vel_reset(host);
+            blood_android_vel_add(host, now_ns, y_dp);
             host->last_move_ns = now_ns;
-            host->fling_active = false;
             host->dragging = false;
             host->grabbed = false;
             host->sliding = false;
@@ -2125,6 +2288,14 @@ static int blood_android_handle_motion(
             if (!blood_android_find_pointer(ev, count, ptr_id, &idx)) return 0;
             float x_dp = AMotionEvent_getX(ev, idx) / scale;
             float y_dp = AMotionEvent_getY(ev, idx) / scale;
+            // Android batches high-rate touch samples into MotionEvent history; feed them to the
+            // velocity tracker so the lift fling reflects the real swipe speed.
+            size_t hist = AMotionEvent_getHistorySize(ev);
+            for (size_t hi = 0u; hi < hist; hi++) {
+                uint64_t ht = blood_android_event_ns(AMotionEvent_getHistoricalEventTime(ev, hi));
+                float hy = AMotionEvent_getHistoricalY(ev, idx, hi) / scale;
+                blood_android_vel_add(host, ht, hy);
+            }
             if (g_rp_tap_candidate &&
                 hypotf(x_dp - g_rp_tap_down_x, y_dp - g_rp_tap_down_y) > BLOOD_ANDROID_DRAG_SLOP_DP) {
                 g_rp_tap_candidate = false;
@@ -2204,8 +2375,12 @@ static int blood_android_handle_motion(
             }
             bool was_dragging = host->dragging;
             bool was_sliding = host->sliding;
-            float fling_velocity = host->touch_velocity_dp_s;
             uint64_t last_move_ns = host->last_move_ns;
+            float fling_velocity = 0.0f;
+            if (was_dragging && now_ns >= last_move_ns &&
+                (now_ns == last_move_ns || now_ns - last_move_ns <= 150000000uLL)) {
+                fling_velocity = blood_android_vel_estimate(host, now_ns, y_dp);
+            }
             bool clean_tap = g_rp_tap_candidate && !g_rp_tap_was_fling &&
                 redspine_android_reader_fullscreen_is_active() &&
                 now_ns >= g_rp_tap_down_ns && now_ns - g_rp_tap_down_ns <= 260000000uLL &&
@@ -2217,14 +2392,9 @@ static int blood_android_handle_motion(
             blood_android_reset_pointer(host);
             if (was_dragging) {
                 g_rp_last_tap_ns = 0uLL;
-                if (now_ns > last_move_ns && now_ns - last_move_ns <= 300000000uLL &&
-                    fabsf(fling_velocity) >= 80.0f) {
-                    if (fling_velocity > 7000.0f) fling_velocity = 7000.0f;
-                    if (fling_velocity < -7000.0f) fling_velocity = -7000.0f;
-                    host->fling_active = true;
-                    host->fling_velocity_dp_s = fling_velocity;
-                    host->fling_last_ns = now_ns;
-                    blood_android_post_frame(host);
+                if (fabsf(fling_velocity) >= BLOOD_ANDROID_FLING_MIN_VELOCITY_DP_S) {
+                    blood_android_fling_start(host, fling_velocity, now_ns);
+                    if (host->fling_active) blood_android_post_frame(host);
                 }
                 return 1;
             }

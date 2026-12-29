@@ -36,7 +36,7 @@ From [research note 16](../research/16-blood-ecosystem-2026-12-28.md) and GitHub
 ## Phase 2 — CBZ Ingest, Infinite-Scrolling Reader & LN Lightbox — `[MOSTLY DONE]`
 
 - `[x]` Server CBZ ingest (`cbz.blood`, `ComicInfo.xml`, natural sort, dimension sniff, page-serving API).
-- `[x]` Infinite-scrolling reader for CBZ/Manga/Webtoon + **online source chapters** (cached image proxy, fullscreen center-tap overlay HUD, pinch/double-tap-hold zoom bridge, 2-pass `inSampleSize` decode).
+- `[x]` Infinite-scrolling reader for CBZ/Manga/Webtoon + **online source chapters** (cached image proxy, fullscreen center-tap overlay HUD, pinch/double-tap-hold zoom bridge, 2-pass `inSampleSize` decode). Mihon-style priority prefetch, OverScroller spline fling/historical touch velocity, paint-only image texture updates and a 1536 px decode budget were added in M46; the Blood Android ecosystem survey is in `docs/research/18-blood-android-performance-survey-2026-12-29.md`.
 - `[x]` Pure-Blood **online Light Novel text chapter reader** (`e50366d`).
 - `[x]` Background `pthread` HTTP + decode queue & `BitmapRegionDecoder` tall-strip tiling (roadmap 1.1, 1.2: `AndroidImgQ` with 4-entry strip cache, generation cancellation, 1500px tiles decoded via `BitmapRegionDecoder`).
 - `[x]` Pan-while-zoomed + double-tap-drag scroll lock (roadmap 1.3).

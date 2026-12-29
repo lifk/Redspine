@@ -2149,9 +2149,10 @@ uint64_t redspine_android_platform_cutout_top(void) {
 #define RP_IMGQ_KEY_MAX 1024u
 
 typedef struct RpImgJob {
-    bool used;
     uint64_t gen;
     uint32_t slot;
+    uint32_t rank;
+    uint64_t seq;
     char key[RP_IMGQ_KEY_MAX];
     char *url;
     char *bearer;
@@ -2164,6 +2165,7 @@ typedef struct RpImgJob {
 typedef struct RpImgResult {
     uint64_t gen;
     uint32_t slot;
+    uint32_t rank;
     uint32_t ok;
     uint32_t w;
     uint32_t h;
@@ -2186,13 +2188,15 @@ typedef struct RpImgInflight {
     bool active;
     uint64_t gen;
     uint32_t slot;
+    uint32_t rank;
+    volatile int cancel;
     char key[RP_IMGQ_KEY_MAX];
 } RpImgInflight;
 
 static uint32_t g_imgq_workers = 0u;
 static uint64_t g_imgq_gen = 1u;
+static uint64_t g_imgq_seq = 0u;
 static RpImgJob g_imgq_pending[RP_IMGQ_CAP];
-static size_t g_imgq_head = 0u;
 static size_t g_imgq_count = 0u;
 static RpImgInflight g_imgq_inflight[RP_IMGQ_WORKERS];
 static RpImgResult *g_imgq_ready[RP_IMGQ_CAP];
@@ -2203,6 +2207,7 @@ static pthread_mutex_t g_imgq_desired_mu = PTHREAD_MUTEX_INITIALIZER;
 static char *g_imgq_desired = NULL;
 static size_t g_imgq_desired_len = 0u;
 static bool rp_imgq_payload_has_key(const uint8_t *payload, size_t len, const char *key);
+static uint32_t rp_imgq_payload_key_rank(const uint8_t *payload, size_t len, const char *key);
 
 static void rp_imgq_desired_set(const uint8_t *payload, size_t len) {
     char *copy = NULL;
@@ -2231,6 +2236,17 @@ static bool rp_imgq_key_desired(const char *key) {
     }
     pthread_mutex_unlock(&g_imgq_desired_mu);
     return ok;
+}
+
+static uint32_t rp_imgq_key_rank(const char *key) {
+    if (key == NULL) return UINT32_MAX;
+    pthread_mutex_lock(&g_imgq_desired_mu);
+    uint32_t rank = UINT32_MAX;
+    if (g_imgq_desired != NULL) {
+        rank = rp_imgq_payload_key_rank((const uint8_t *)g_imgq_desired, g_imgq_desired_len, key);
+    }
+    pthread_mutex_unlock(&g_imgq_desired_mu);
+    return rank;
 }
 
 /* Shared strip byte cache across image workers; entries are pinned while decoding. */
@@ -2344,16 +2360,55 @@ static void *rp_imgq_worker_main(void *arg) {
         RpImgJob job;
         memset(&job, 0, sizeof(job));
         pthread_mutex_lock(&g_imgq_mu);
-        while (g_imgq_count == 0u) {
+        for (;;) {
+            if (g_imgq_count == 0u) {
+                pthread_cond_wait(&g_imgq_cv, &g_imgq_mu);
+                continue;
+            }
+            int active = 0;
+            bool pending_rank0 = false;
+            bool inflight_rank0 = false;
+            for (size_t i = 0u; i < g_imgq_count; i++) {
+                if (g_imgq_pending[i].rank == 0u) { pending_rank0 = true; break; }
+            }
+            for (uint32_t wi = 0u; wi < RP_IMGQ_WORKERS; wi++) {
+                if (!g_imgq_inflight[wi].active) continue;
+                active++;
+                if (g_imgq_inflight[wi].rank == 0u) inflight_rank0 = true;
+            }
+            // The page being read downloads alone first (as Mihon's first rolling chunk does);
+            // lower-priority pending work waits until it finishes.
+            if (pending_rank0) {
+                if (active < (int)RP_IMGQ_WORKERS) break;
+                pthread_cond_wait(&g_imgq_cv, &g_imgq_mu);
+                continue;
+            }
+            if (inflight_rank0) {
+                pthread_cond_wait(&g_imgq_cv, &g_imgq_mu);
+                continue;
+            }
+            if (active < (int)RP_IMGQ_WORKERS) break;
             pthread_cond_wait(&g_imgq_cv, &g_imgq_mu);
         }
-        job = g_imgq_pending[g_imgq_head];
-        memset(&g_imgq_pending[g_imgq_head], 0, sizeof(RpImgJob));
-        g_imgq_head = (g_imgq_head + 1u) % RP_IMGQ_CAP;
+        size_t pick = 0u;
+        for (size_t i = 1u; i < g_imgq_count; i++) {
+            if (g_imgq_pending[i].rank < g_imgq_pending[pick].rank ||
+                (g_imgq_pending[i].rank == g_imgq_pending[pick].rank &&
+                 g_imgq_pending[i].seq < g_imgq_pending[pick].seq)) {
+                pick = i;
+            }
+        }
+        job = g_imgq_pending[pick];
+        if (pick + 1u != g_imgq_count) {
+            g_imgq_pending[pick] = g_imgq_pending[g_imgq_count - 1u];
+        }
+        memset(&g_imgq_pending[g_imgq_count - 1u], 0, sizeof(RpImgJob));
         g_imgq_count--;
         g_imgq_inflight[wid].active = true;
         g_imgq_inflight[wid].gen = job.gen;
         g_imgq_inflight[wid].slot = job.slot;
+        g_imgq_inflight[wid].rank = job.rank;
+        __atomic_store_n(&g_imgq_inflight[wid].cancel, 0, __ATOMIC_RELEASE);
         snprintf(g_imgq_inflight[wid].key, sizeof(g_imgq_inflight[wid].key), "%s", job.key);
         pthread_mutex_unlock(&g_imgq_mu);
 
@@ -2361,6 +2416,7 @@ static void *rp_imgq_worker_main(void *arg) {
         if (res != NULL) {
             res->gen = job.gen;
             res->slot = job.slot;
+            res->rank = job.rank;
             snprintf(res->key, sizeof(res->key), "%s", job.key);
             uint32_t max_dim = job.max_dim;
             if (max_dim == 0u) max_dim = 256u;
@@ -2392,7 +2448,8 @@ static void *rp_imgq_worker_main(void *arg) {
                     NULL, 0u,
                     20000u,
                     (const uint8_t *)(job.ca_file != NULL ? job.ca_file : ""), ca_len,
-                    NULL, 0u, NULL, 0u, NULL);
+                    NULL, 0u, NULL, 0u,
+                    (volatile int *)&g_imgq_inflight[wid].cancel);
                 if (http_res != NULL && http_res->status == 200 && http_res->body != NULL && http_res->body_len > 0u) {
                     if (job.crop_h > 0u) {
                         uint8_t *owned = http_res->body;
@@ -2405,7 +2462,7 @@ static void *rp_imgq_worker_main(void *arg) {
                         img_bytes = http_res->body;
                         img_len = http_res->body_len;
                     }
-                } else {
+                } else if (__atomic_load_n(&g_imgq_inflight[wid].cancel, __ATOMIC_ACQUIRE) == 0) {
                     __android_log_print(ANDROID_LOG_WARN, RP_LOG_TAG,
                         "imgq HTTP failed slot=%u status=%lld len=%zu err=%s",
                         job.slot, http_res != NULL ? (long long)http_res->status : -1LL,
@@ -2413,7 +2470,8 @@ static void *rp_imgq_worker_main(void *arg) {
                         http_res != NULL ? http_res->error : "null");
                 }
             }
-            if (wanted && rp_imgq_key_desired(job.key) && img_bytes != NULL && img_len > 0u &&
+            if (wanted && __atomic_load_n(&g_imgq_inflight[wid].cancel, __ATOMIC_ACQUIRE) == 0 &&
+                rp_imgq_key_desired(job.key) && img_bytes != NULL && img_len > 0u &&
                 scratch != NULL && scratch_cap >= max_bytes) {
                 uint64_t packed = 0u;
                 if (job.crop_h > 0u) {
@@ -2458,13 +2516,21 @@ static void *rp_imgq_worker_main(void *arg) {
         g_imgq_inflight[wid].active = false;
         g_imgq_inflight[wid].gen = 0u;
         g_imgq_inflight[wid].slot = 0u;
+        g_imgq_inflight[wid].rank = UINT32_MAX;
         g_imgq_inflight[wid].key[0] = '\0';
-        if (res != NULL && res->gen == g_imgq_gen && g_imgq_ready_count < RP_IMGQ_CAP) {
-            size_t tail = (g_imgq_ready_head + g_imgq_ready_count) % RP_IMGQ_CAP;
-            g_imgq_ready[tail] = res;
-            g_imgq_ready_count++;
-            res = NULL;
+        __atomic_store_n(&g_imgq_inflight[wid].cancel, 0, __ATOMIC_RELEASE);
+        if (res != NULL && res->ok != 0u && res->gen == g_imgq_gen &&
+            g_imgq_ready_count < RP_IMGQ_CAP) {
+            uint32_t rank = rp_imgq_key_rank(res->key);
+            if (rank != UINT32_MAX) {
+                res->rank = rank;
+                size_t tail = (g_imgq_ready_head + g_imgq_ready_count) % RP_IMGQ_CAP;
+                g_imgq_ready[tail] = res;
+                g_imgq_ready_count++;
+                res = NULL;
+            }
         }
+        pthread_cond_broadcast(&g_imgq_cv);
         pthread_mutex_unlock(&g_imgq_mu);
         if (res != NULL) rp_imgq_res_free_internal(res);
     }
@@ -2496,6 +2562,8 @@ uint64_t redspine_android_imgq_enqueue(
     char key_buf[RP_IMGQ_KEY_MAX];
     memcpy(key_buf, url_key, url_key_len);
     key_buf[url_key_len] = '\0';
+    uint32_t rank = rp_imgq_key_rank(key_buf);
+    if (rank == UINT32_MAX) rank = 0u;
 
     pthread_mutex_lock(&g_imgq_mu);
     if (!rp_imgq_ensure_started_locked()) {
@@ -2504,7 +2572,10 @@ uint64_t redspine_android_imgq_enqueue(
     }
     for (uint32_t wi = 0u; wi < RP_IMGQ_WORKERS; wi++) {
         if (g_imgq_inflight[wi].active && g_imgq_inflight[wi].gen == g_imgq_gen &&
-            g_imgq_inflight[wi].slot == slot && strcmp(g_imgq_inflight[wi].key, key_buf) == 0) {
+            g_imgq_inflight[wi].slot == slot && strcmp(g_imgq_inflight[wi].key, key_buf) == 0 &&
+            __atomic_load_n(&g_imgq_inflight[wi].cancel, __ATOMIC_ACQUIRE) == 0) {
+            g_imgq_inflight[wi].rank = rank;
+            pthread_cond_broadcast(&g_imgq_cv);
             pthread_mutex_unlock(&g_imgq_mu);
             return 1u;
         }
@@ -2512,41 +2583,26 @@ uint64_t redspine_android_imgq_enqueue(
     for (size_t i = 0u; i < g_imgq_ready_count; i++) {
         RpImgResult *r = g_imgq_ready[(g_imgq_ready_head + i) % RP_IMGQ_CAP];
         if (r != NULL && r->gen == g_imgq_gen && r->slot == slot && strcmp(r->key, key_buf) == 0) {
+            r->rank = rank;
             pthread_mutex_unlock(&g_imgq_mu);
             return 1u;
         }
     }
     for (size_t i = 0u; i < g_imgq_count; i++) {
-        RpImgJob *p = &g_imgq_pending[(g_imgq_head + i) % RP_IMGQ_CAP];
-        if (p->used && p->slot == slot) {
-            if (strcmp(p->key, key_buf) == 0) {
-                pthread_mutex_unlock(&g_imgq_mu);
-                return 1u;
-            }
-            /* Slot moved to a new URL: replace pending job in place. */
-            char *nu = rp_dup_bytes_cstr(full_url, full_url_len);
-            char *nb = rp_dup_bytes_cstr(bearer, bearer_len);
-            char *nc = rp_dup_bytes_cstr(ca_file, ca_file_len);
-            if (nu == NULL || nb == NULL || nc == NULL) {
-                free(nu); free(nb); free(nc);
-                pthread_mutex_unlock(&g_imgq_mu);
-                return 0u;
-            }
-            free(p->url); free(p->bearer); free(p->ca_file);
-            p->gen = g_imgq_gen;
-            snprintf(p->key, sizeof(p->key), "%s", key_buf);
-            p->url = nu;
-            p->bearer = nb;
-            p->ca_file = nc;
-            p->max_dim = max_dim;
-            p->crop_y = crop_y;
-            p->crop_h = crop_h;
-            pthread_cond_signal(&g_imgq_cv);
+        RpImgJob *p = &g_imgq_pending[i];
+        if (strcmp(p->key, key_buf) == 0) {
+            p->rank = rank;
+            pthread_cond_broadcast(&g_imgq_cv);
             pthread_mutex_unlock(&g_imgq_mu);
             return 1u;
         }
     }
-    if (g_imgq_count >= RP_IMGQ_CAP) {
+    /* Same slot now names a different URL: replace that queued job. */
+    RpImgJob *replace = NULL;
+    for (size_t i = 0u; i < g_imgq_count; i++) {
+        if (g_imgq_pending[i].slot == slot) { replace = &g_imgq_pending[i]; break; }
+    }
+    if (replace == NULL && g_imgq_count >= RP_IMGQ_CAP) {
         pthread_mutex_unlock(&g_imgq_mu);
         return 0u;
     }
@@ -2558,11 +2614,15 @@ uint64_t redspine_android_imgq_enqueue(
         pthread_mutex_unlock(&g_imgq_mu);
         return 0u;
     }
-    size_t tail = (g_imgq_head + g_imgq_count) % RP_IMGQ_CAP;
-    RpImgJob *j = &g_imgq_pending[tail];
-    j->used = true;
+    RpImgJob *j = replace != NULL ? replace : &g_imgq_pending[g_imgq_count++];
+    if (replace != NULL) {
+        free(j->url); free(j->bearer); free(j->ca_file);
+    }
+    memset(j, 0, sizeof(*j));
     j->gen = g_imgq_gen;
     j->slot = slot;
+    j->rank = rank;
+    j->seq = ++g_imgq_seq;
     snprintf(j->key, sizeof(j->key), "%s", key_buf);
     j->url = nu;
     j->bearer = nb;
@@ -2570,8 +2630,7 @@ uint64_t redspine_android_imgq_enqueue(
     j->max_dim = max_dim;
     j->crop_y = crop_y;
     j->crop_h = crop_h;
-    g_imgq_count++;
-    pthread_cond_signal(&g_imgq_cv);
+    pthread_cond_broadcast(&g_imgq_cv);
     pthread_mutex_unlock(&g_imgq_mu);
     return 1u;
 }
@@ -2579,16 +2638,26 @@ uint64_t redspine_android_imgq_enqueue(
 void *redspine_android_imgq_poll(void) {
     pthread_mutex_lock(&g_imgq_mu);
     RpImgResult *r = NULL;
-    while (g_imgq_ready_count > 0u) {
-        RpImgResult *cand = g_imgq_ready[g_imgq_ready_head];
-        g_imgq_ready[g_imgq_ready_head] = NULL;
-        g_imgq_ready_head = (g_imgq_ready_head + 1u) % RP_IMGQ_CAP;
-        g_imgq_ready_count--;
-        if (cand != NULL && cand->gen == g_imgq_gen) {
-            r = cand;
-            break;
+    size_t pick = RP_IMGQ_CAP;
+    uint32_t best_rank = UINT32_MAX;
+    for (size_t i = 0u; i < g_imgq_ready_count; i++) {
+        size_t idx = (g_imgq_ready_head + i) % RP_IMGQ_CAP;
+        RpImgResult *cand = g_imgq_ready[idx];
+        if (cand != NULL && cand->gen == g_imgq_gen && cand->rank < best_rank) {
+            best_rank = cand->rank;
+            pick = i;
         }
-        rp_imgq_res_free_internal(cand);
+    }
+    if (pick != RP_IMGQ_CAP) {
+        size_t idx = (g_imgq_ready_head + pick) % RP_IMGQ_CAP;
+        r = g_imgq_ready[idx];
+        for (size_t i = pick; i + 1u < g_imgq_ready_count; i++) {
+            g_imgq_ready[(g_imgq_ready_head + i) % RP_IMGQ_CAP] =
+                g_imgq_ready[(g_imgq_ready_head + i + 1u) % RP_IMGQ_CAP];
+        }
+        g_imgq_ready[(g_imgq_ready_head + g_imgq_ready_count - 1u) % RP_IMGQ_CAP] = NULL;
+        g_imgq_ready_count--;
+        if (g_imgq_ready_count == 0u) g_imgq_ready_head = 0u;
     }
     pthread_mutex_unlock(&g_imgq_mu);
     return r;
@@ -2650,17 +2719,24 @@ void redspine_android_imgq_res_free(void *h) {
 }
 
 static bool rp_imgq_payload_has_key(const uint8_t *payload, size_t len, const char *key) {
-    if (payload == NULL || key == NULL || len == 0u) return false;
+    return rp_imgq_payload_key_rank(payload, len, key) != UINT32_MAX;
+}
+
+// Position of `key` in the payload's priority order, or UINT32_MAX when absent.
+static uint32_t rp_imgq_payload_key_rank(const uint8_t *payload, size_t len, const char *key) {
+    if (payload == NULL || key == NULL || len == 0u) return UINT32_MAX;
     size_t klen = strlen(key);
-    if (klen == 0u || klen > len) return false;
+    if (klen == 0u || klen > len) return UINT32_MAX;
     size_t i = 0u;
+    uint32_t rank = 0u;
     while (i < len) {
         size_t j = i;
         while (j < len && payload[j] != ';') j++;
-        if (j - i == klen && memcmp(payload + i, key, klen) == 0) return true;
+        if (j - i == klen && memcmp(payload + i, key, klen) == 0) return rank;
+        rank++;
         i = j < len ? j + 1u : len;
     }
-    return false;
+    return UINT32_MAX;
 }
 
 // Drop queued/ready image work whose slot/key is no longer in the active payload.
@@ -2668,14 +2744,15 @@ static bool rp_imgq_payload_has_key(const uint8_t *payload, size_t len, const ch
 void redspine_android_imgq_retain(const uint8_t *payload, size_t len) {
     rp_imgq_desired_set(payload, len);
     pthread_mutex_lock(&g_imgq_mu);
+    // Drop queued work outside the window, refresh every survivor's priority, then sort.
     size_t write = 0u;
     for (size_t read = 0u; read < g_imgq_count; read++) {
-        size_t idx = (g_imgq_head + read) % RP_IMGQ_CAP;
-        RpImgJob *job = &g_imgq_pending[idx];
-        if (rp_imgq_payload_has_key(payload, len, job->key)) {
+        RpImgJob *job = &g_imgq_pending[read];
+        uint32_t rank = rp_imgq_payload_key_rank(payload, len, job->key);
+        if (rank != UINT32_MAX) {
+            job->rank = rank;
             if (write != read) {
-                size_t dst = (g_imgq_head + write) % RP_IMGQ_CAP;
-                g_imgq_pending[dst] = *job;
+                g_imgq_pending[write] = *job;
                 memset(job, 0, sizeof(RpImgJob));
             }
             write++;
@@ -2684,32 +2761,58 @@ void redspine_android_imgq_retain(const uint8_t *payload, size_t len) {
         }
     }
     for (size_t i = write; i < g_imgq_count; i++) {
-        size_t idx = (g_imgq_head + i) % RP_IMGQ_CAP;
-        memset(&g_imgq_pending[idx], 0, sizeof(RpImgJob));
+        memset(&g_imgq_pending[i], 0, sizeof(RpImgJob));
     }
     g_imgq_count = write;
+    for (size_t i = 1u; i < g_imgq_count; i++) {
+        RpImgJob job = g_imgq_pending[i];
+        size_t j = i;
+        while (j > 0u &&
+               (g_imgq_pending[j - 1u].rank > job.rank ||
+                (g_imgq_pending[j - 1u].rank == job.rank &&
+                 g_imgq_pending[j - 1u].seq > job.seq))) {
+            g_imgq_pending[j] = g_imgq_pending[j - 1u];
+            j--;
+        }
+        g_imgq_pending[j] = job;
+    }
     size_t rwrite = 0u;
     for (size_t read = 0u; read < g_imgq_ready_count; read++) {
         size_t idx = (g_imgq_ready_head + read) % RP_IMGQ_CAP;
         RpImgResult *res = g_imgq_ready[idx];
-        if (res != NULL && res->gen == g_imgq_gen &&
-            rp_imgq_payload_has_key(payload, len, res->key)) {
-            if (rwrite != read) {
-                size_t dst = (g_imgq_ready_head + rwrite) % RP_IMGQ_CAP;
-                g_imgq_ready[dst] = res;
-                g_imgq_ready[idx] = NULL;
+        if (res != NULL && res->gen == g_imgq_gen) {
+            uint32_t rank = rp_imgq_payload_key_rank(payload, len, res->key);
+            if (rank != UINT32_MAX) {
+                res->rank = rank;
+                if (rwrite != read) {
+                    size_t dst = (g_imgq_ready_head + rwrite) % RP_IMGQ_CAP;
+                    g_imgq_ready[dst] = res;
+                    g_imgq_ready[idx] = NULL;
+                }
+                rwrite++;
+                continue;
             }
-            rwrite++;
-        } else if (res != NULL) {
             rp_imgq_res_free_internal(res);
             g_imgq_ready[idx] = NULL;
         }
     }
     for (size_t i = rwrite; i < g_imgq_ready_count; i++) {
-        size_t idx = (g_imgq_ready_head + i) % RP_IMGQ_CAP;
-        g_imgq_ready[idx] = NULL;
+        g_imgq_ready[(g_imgq_ready_head + i) % RP_IMGQ_CAP] = NULL;
     }
     g_imgq_ready_count = rwrite;
+    if (g_imgq_ready_count == 0u) g_imgq_ready_head = 0u;
+    // Abort in-flight downloads whose page left the window so a worker turns to current pages.
+    for (uint32_t wi = 0u; wi < RP_IMGQ_WORKERS; wi++) {
+        if (!g_imgq_inflight[wi].active) continue;
+        uint32_t rank = rp_imgq_payload_key_rank(payload, len, g_imgq_inflight[wi].key);
+        if (rank == UINT32_MAX) {
+            g_imgq_inflight[wi].rank = UINT32_MAX;
+            __atomic_store_n(&g_imgq_inflight[wi].cancel, 1, __ATOMIC_RELEASE);
+        } else {
+            g_imgq_inflight[wi].rank = rank;
+        }
+    }
+    pthread_cond_broadcast(&g_imgq_cv);
     pthread_mutex_unlock(&g_imgq_mu);
 }
 
@@ -2728,10 +2831,8 @@ void redspine_android_imgq_clear(void) {
     pthread_mutex_lock(&g_imgq_mu);
     g_imgq_gen++;
     for (size_t i = 0u; i < g_imgq_count; i++) {
-        size_t idx = (g_imgq_head + i) % RP_IMGQ_CAP;
-        rp_imgq_job_clear(&g_imgq_pending[idx]);
+        rp_imgq_job_clear(&g_imgq_pending[i]);
     }
-    g_imgq_head = 0u;
     g_imgq_count = 0u;
     for (size_t i = 0u; i < g_imgq_ready_count; i++) {
         size_t idx = (g_imgq_ready_head + i) % RP_IMGQ_CAP;
@@ -2740,6 +2841,12 @@ void redspine_android_imgq_clear(void) {
     }
     g_imgq_ready_head = 0u;
     g_imgq_ready_count = 0u;
+    for (uint32_t wi = 0u; wi < RP_IMGQ_WORKERS; wi++) {
+        if (g_imgq_inflight[wi].active) {
+            __atomic_store_n(&g_imgq_inflight[wi].cancel, 1, __ATOMIC_RELEASE);
+        }
+    }
+    pthread_cond_broadcast(&g_imgq_cv);
     pthread_mutex_unlock(&g_imgq_mu);
     rp_imgq_desired_set(NULL, 0u);
 }
