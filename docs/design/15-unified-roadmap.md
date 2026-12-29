@@ -15,7 +15,7 @@ Redspine currently covers all four pillars in a **single Blood-first app**:
 - **Mihon (Manga & Webtoons):** Live end-to-end — `asura-scans` **v1.4.0** JSON API (`{offset}` pagination, `is_premium` skipped), cached server image proxy (1000-file eviction), cover-first `SourceBrowse` grid, Library origin badges, CBZ ingest + page API, online chapter reading, fullscreen HUD, async `pthread` fetch/decode queue, `BitmapRegionDecoder` tall-strip tiling, and pinch/double-tap-hold zoom with pan.
 - **LNReader (Light Novels):** Live end-to-end — `novgo-net` **v1.3.0** (`div.con` covers, Popular/Latest/Search, two-step AJAX chapter loading), pure-Blood online text chapter reader, shared `work_chapter`/`user_chapter_progress` model, new-chapter unread badges, and built-in `gutendex-books` public-domain source.
 
-The clearest remaining gaps are now product depth and hardening rather than architecture: **offline chapter downloads & seamless next-chapter transition**, **physical-book capture, offline catalog mirror and PDF polish**, **accessibility/hardware QA** and the **Blood v0.0.26 watch** (acquisition worker isolation, retention and final audit are complete; IRC TLS verification remains opt-in by operator constraint). Open items stay `[TODO]` until present in code.
+The clearest remaining gaps are now product depth and hardening rather than architecture: **offline chapter downloads**, **physical-book capture, offline catalog mirror and PDF polish**, **accessibility/hardware QA** and the **Blood v0.0.26 watch** (acquisition worker isolation, retention and final audit are complete; IRC TLS verification remains opt-in by operator constraint). Open items stay `[TODO]` until present in code.
 
 ---
 
@@ -29,7 +29,8 @@ The clearest remaining gaps are now product depth and hardening rather than arch
 | 1.2 | `[DONE]` | **True tall-strip tiling (`BitmapRegionDecoder`)** | Client slices strips `> 2200px` tall into `1500px` vertical tiles (`&y=&h=`), Android decodes each via `BitmapRegionDecoder` at native width (`5.4 MiB` RGBA under Blood's `16 MiB` cap) with a 1-entry raw byte cache in `abi.blood`. | — | L |
 | 1.3 | `[DONE]` | **Pan-while-zoomed + double-tap-drag lock** | Pinch & double-tap-hold zoom bridge (`c714702`), scroll suppression during pinch/double-tap-hold drag, and horizontal `reader_pan_x` offset when zoomed above `100%`. | — | M |
 | 1.4 | `[DONE]` | **`{offset}` pagination, `is_premium` skip & source filter sheets** | `asura-scans` **v1.4.0** (`offset={offset}`, skips `is_premium == true`) plus declarative source filters: descriptors declare `filters.genres/statuses/orders` choices, `{genre}`/`{status}`/`{order}` placeholders render into search and popular/latest URLs server-side, and the shared `SourceBrowse` screen has a Filters sheet with Any/choice chips, Apply/Clear and request wiring (client model tests 118/118, server tests 68/68). | — | S–M |
-| 1.5 | `[TODO]` | **Offline chapter downloads + seamless next-chapter scroll** | Online chapters require server reachability and show a manual end-of-chapter boundary. | Download chapter images to Android app storage with progress/cancel & storage cleanup; optionally auto-append next chapter at scroll end. | L |
+| 1.5a | `[DONE]` | **Seamless next-chapter scroll** | Shared chapter reader auto-appends the next readable chapter (CBZ asset or online source pages) below the current chapter with labelled chapter boundaries, loading/error/retry states, per-chapter asset page URLs, and inline next-chapter append at the end card without resetting the reader; client model tests 119/119. | — | M |
+| 1.5b | `[TODO]` | **Offline chapter downloads** | Online chapters still require server reachability. | Download chapter images to device storage with progress/cancel, local page serving and storage cleanup. | M–L |
 | 1.6 | `[DONE]` | **Paged RTL/LTR manga mode & foldable 2-page spread** | Shared chapter reader now cycles `Vertical` / `RTL paged` / `LTR paged` / `2-page spread` from the reader top bar, renders single pages or two-page spreads with bounded window/page slots, and provides Prev/Next page plus end-of-chapter controls; model tests verify mode cycling, bounded stepping, spread pairing and text-chapter rejection (client 117/117). | — | M |
 
 ---
@@ -75,7 +76,7 @@ The clearest remaining gaps are now product depth and hardening rather than arch
 
 Only genuinely open items are listed; completed work is not rescheduled.
 
-1. **Sprint A (Reader & offline):** Item **1.5** (offline chapter downloads + seamless next-chapter scroll).
+1. **Sprint A (Reader & offline):** Item **1.5b** (offline chapter downloads).
 2. **Sprint B (Capture & library hygiene):** Item **3.1** (camera ISBN scanner + Review scans queue).
 3. **Sprint C (Platform & hardening):** Items **3.4** (full offline catalog mirror on Android) + **3.6** (PDF reader polish) + **4.4** (accessibility/TalkBack & hardware QA) + **4.5** (Blood v0.0.26 upgrade watch).
 
