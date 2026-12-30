@@ -208,6 +208,30 @@ def ui_xml():
     return raw if raw else ""
 
 
+def wait_ui_text(required, desc, timeout=6.0):
+    import html
+    deadline = time.time() + timeout
+    raw = ""
+    while time.time() < deadline:
+        raw = html.unescape(ui_xml())
+        if all(t in raw for t in required):
+            return raw
+        time.sleep(0.3)
+    raise AssertionError(f"timeout waiting for UI text {required!r} in {desc}; xml={raw[:500]}")
+
+
+def wait_ui_text_gone(forbidden, desc, timeout=6.0):
+    import html
+    deadline = time.time() + timeout
+    raw = ""
+    while time.time() < deadline:
+        raw = html.unescape(ui_xml())
+        if all(t not in raw for t in forbidden):
+            return raw
+        time.sleep(0.3)
+    raise AssertionError(f"timeout waiting for UI text removal {forbidden!r} in {desc}; xml={raw[:500]}")
+
+
 def ui_bounds_for_text(raw, label):
     m = re.search(r'text="' + re.escape(label) + r'"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', raw)
     if not m:
@@ -242,6 +266,26 @@ def ui_node(raw, label, cls=None, prefix=False):
             "clickable": 'clickable="true"' in tag,
         }
     return None
+
+
+def ui_nodes_class(raw, cls):
+    import html
+    out = []
+    for m in re.finditer(r'<node [^>]*>', raw):
+        tag = m.group(0)
+        if f'class="{cls}"' not in tag:
+            continue
+        tm = re.search(r'text="([^"]*)"', tag)
+        bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
+        if not bm:
+            continue
+        x1, y1, x2, y2 = map(int, bm.groups())
+        out.append({
+            "text": html.unescape(tm.group(1)) if tm else "",
+            "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+            "cx": (x1 + x2) // 2, "cy": (y1 + y2) // 2,
+        })
+    return out
 
 
 def tap_ui(label, cls="android.widget.Button", prefix=False, wait=0.8):
@@ -667,6 +711,29 @@ def main():
         st = wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1", "deep link work")
         check("deep link opens work detail", st.get("shared_work_detail_title") == "The Quiet River", st.get("shared_work_detail_title", ""))
         shot("02-deep-link-work.png")
+        # Clean item page: personal/tracking panels are out of the page; actions live in the three-dot sheet.
+        work_xml = wait_ui_text_gone(["Your reading & tags", "External tracking · AniList"], "clean Work Detail")
+        check("Work Detail page hides inline reading/tracking panels",
+              "Your reading & tags" not in work_xml and "External tracking · AniList" not in work_xml,
+              "clean Work Detail")
+        check("Work Detail three-dot menu opens", tap_ui("More"), "More button")
+        wait_status(lambda x: x.get("shared_work_actions_open") == "1", "work actions sheet")
+        actions_xml = wait_ui_text(["Book actions", "Reading status & tags"], "work actions sheet")
+        check("work actions sheet has personal reading entry but hides unconfigured external tracking",
+              "Reading status & tags" in actions_xml and "External tracking" not in actions_xml,
+              "gated three-dot menu")
+        shot("02b-work-actions.png")
+        check("personal reading sheet opens from three-dot menu", tap_ui("Reading status & tags"), "personal entry")
+        st = wait_status(lambda x: x.get("shared_work_info_sheet") == "personal", "personal reading sheet")
+        personal_xml = wait_ui_text(["Your reading & tags", "Personal status", "Tags", "Notes"], "personal reading sheet")
+        check("personal reading sheet exposes status, tags and notes",
+              all(x in personal_xml for x in ["Your reading & tags", "Personal status", "Tags", "Notes"]),
+              "personal sheet content")
+        shot("02c-work-personal-sheet.png")
+        check("personal reading sheet closes back to Work Detail", tap_ui("Done"), "Done button")
+        wait_status(lambda x: x.get("shared_work_info_sheet") == "", "personal sheet closed")
+        check("Work Detail stays clean after closing personal sheet",
+              "Your reading & tags" not in wait_ui_text_gone(["Your reading & tags"], "personal sheet closed"), "clean page")
 
         # Share-target import (app-readable file URI mirrors a granted content:// share)
         sh("am", "force-stop", PKG, check_rc=False)
@@ -694,7 +761,16 @@ def main():
         time.sleep(0.6)
         tap(540, 2040)
         st = wait_status(lambda x: x.get("shared_options_section") == "tracking", "Tracking section")
-        tap(540, 1050)
+        check("external tracking is off by default before settings opt-in", st.get("shared_app_external_tracking") == "0",
+              st.get("shared_app_external_tracking", ""))
+        check("new External tracking settings section exposes enable toggle",
+              "Show external tracking on book pages" in wait_ui_text(["Show external tracking on book pages", "Enable"], "tracking settings section"),
+              "tracking settings section")
+        check("enabling external tracking in settings toggles opt-in", tap_ui("Enable"), "Enable button")
+        st = wait_status(lambda x: x.get("shared_app_external_tracking") == "1", "external tracking enabled")
+        check("external tracking settings shows Disable after enabling",
+              "Disable" in wait_ui_text(["Disable"], "external tracking toggle state"), "toggle state")
+        check("Connect AniList action available in settings", tap_ui("Connect AniList"), "Connect AniList button")
         state = None
         deadline = time.time() + 10
         while time.time() < deadline and not state:
@@ -720,32 +796,82 @@ def main():
         check("OAuth deep link connects and encrypts AniList token", connected, str(row))
         log(f"tracker account row: {row}")
         deep_link_work(w1)
-        wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1", "work detail for tracker")
-        for _ in range(5):
-            swipe(540, 1800, 540, 700, 0.4)
-        tap(420, 738, 0.4)
-        time.sleep(0.4)
-        sh("input", "text", "The%sQuiet%sRiver")
-        time.sleep(0.4)
-        sh("input", "keyevent", "4")
-        time.sleep(0.3)
-        tap(900, 738, 0.5)
-        time.sleep(1.2)
-        tap(917, 955, 1.0)
+        st = wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_loaded") == "1",
+                         "work detail for tracker")
+        clean_work_xml = wait_ui_text_gone(["External tracking · AniList", "Your reading & tags"], "clean configured Work Detail")
+        check("configured external tracking stays off the Work Detail page body",
+              "External tracking · AniList" not in clean_work_xml and "Your reading & tags" not in clean_work_xml, "clean page")
+        check("configured Work Detail three-dot menu opens", tap_ui("More"), "More button")
+        wait_status(lambda x: x.get("shared_work_actions_open") == "1", "work actions sheet for tracker")
+        actions_xml = wait_ui_text(["Book actions", "Reading status & tags", "External tracking"], "configured work actions sheet")
+        check("configured Work Detail three-dot menu exposes External tracking",
+              "Reading status & tags" in actions_xml and "External tracking" in actions_xml,
+              "actions sheet entries")
+        shot("04-work-actions.png")
+        check("External tracking sheet opens from three-dot menu", tap_ui("External tracking"), "tracker entry")
+        st = wait_status(lambda x: x.get("shared_work_info_sheet") == "tracker", "tracker sheet")
+        tracker_xml = wait_ui_text(["External tracking · AniList", "Search AniList by title"], "tracker sheet")
+        check("External tracking sheet exposes tracker panel controls",
+              "External tracking · AniList" in tracker_xml and "Search AniList by title" in tracker_xml,
+              "tracker sheet content")
+        shot("04b-tracker-sheet.png")
+        edits = ui_nodes_class(tracker_xml, "android.widget.EditText")
+        search_btn = ui_node(tracker_xml, "Search", "android.widget.Button")
+        check("tracker sheet exposes search field and action", len(edits) >= 1 and search_btn is not None,
+              f"edits={len(edits)} search={search_btn is not None}")
+        if edits and search_btn is not None:
+            search_pt = (search_btn["cx"], search_btn["cy"])
+            tap(edits[0]["cx"], edits[0]["cy"], 0.4)
+            time.sleep(0.4)
+            sh("input", "text", "The%sQuiet%sRiver")
+            time.sleep(0.4)
+            sh("input", "keyevent", "4")
+            time.sleep(1.2)
+            # The UIAutomator dump can collapse to the focused EditText after IME dismissal;
+            # use the captured Search bounds and let the next response rebuild the tree.
+            tap(search_pt[0], search_pt[1], 1.0)
+        check("tracker sheet search action available", search_btn is not None, "Search button")
+        link_btn = None
+        raw = ""
+        link_deadline = time.time() + 12.0
+        retries = 0
+        next_retry = time.time() + 3.0
+        while time.time() < link_deadline:
+            raw = ui_xml()
+            link_btn = ui_node(raw, "Link", "android.widget.Button")
+            if link_btn is not None:
+                break
+            if search_btn is not None and time.time() >= next_retry and retries < 3:
+                tap(search_pt[0], search_pt[1], 0.8)
+                retries += 1
+                next_retry = time.time() + 3.0
+            time.sleep(0.4)
+        check("tracker search returns a Link candidate", link_btn is not None,
+              "Link button in tracker sheet; retries=" + str(retries))
+        if link_btn is not None:
+            tap(link_btn["cx"], link_btn["cy"], 1.0)
         st = wait_status(lambda x: x.get("shared_work_tracker_linked") == "1", "tracker linked", timeout=10.0)
         con = sqlite3.connect(str(db_path))
         ent = con.execute("select remote_id, remote_title, status, progress from tracker_entry").fetchone()
         con.close()
         check("tracker search and link succeeded", ent == ("1001", "The Quiet River", "reading", 0), str(ent))
         check("Work Detail reflects linked tracker", st.get("shared_work_tracker_linked") == "1")
-        # Complete tracker entry via UI
-        tap(848, 928, 0.5)
-        tap(269, 1657, 1.0)
+        shot("04-tracker-linked.png")
+        # Complete tracker entry via UI inside the sheet
+        wait_ui_text(["Completed", "Save tracker entry"], "tracker sheet linked controls")
+        check("tracker status Completed button available", tap_ui("Completed"), "Completed button")
+        check("tracker save action available", tap_ui("Save tracker entry"), "Save tracker entry button")
         wait_status(lambda x: "Tracker entry saved" in x.get("shared_notice_text", ""), "tracker save", timeout=10.0)
         con = sqlite3.connect(str(db_path))
         tstat = con.execute("select status, progress from tracker_entry").fetchone()
         con.close()
         check("tracker update saved completed", tstat == ("completed", 0), str(tstat))
+        check("tracker sheet closes back to Work Detail", tap_ui("Done"), "Done button")
+        wait_status(lambda x: x.get("shared_work_info_sheet") == "", "tracker sheet closed")
+        clean_after = wait_ui_text_gone(["External tracking · AniList", "Your reading & tags"], "tracker sheet closed")
+        check("Work Detail page remains clean after tracker sheet closes",
+              "External tracking · AniList" not in clean_after and "Your reading & tags" not in clean_after,
+              "clean page after close")
         # Server auto-progress on chapter finish
         s, _, b = api.req("PUT", f"/api/v1/works/{w1}/chapters/{ch1}/progress",
                           {"page_index": 10, "page_total": 10, "status": "finished"})

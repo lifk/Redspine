@@ -644,7 +644,7 @@ test "work detail parses editions, copies and assets and opens via GET" {
     assert a.coord_space == "epub_text"
     assert a.coord_total == 704u64
     assert a.coord_version == "epub_text_v1"
-    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "csrf-wd", works_loaded: true }
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "csrf-wd", works_loaded: true, app_external_tracking: true }
     model.open_work("w1")
     assert model.screen == redspine_client.model.Screen.WorkDetail
     assert model.work_detail_loading
@@ -816,7 +816,7 @@ test "work reading response parses assets, positions, states and annotations" {
 
 test "work detail fetches reading separately and tolerates reading errors" {
     let work_body = "{\"id\":\"w1\",\"title\":\"The Quiet River\",\"authors\":[\"Ursula K. Le Guin\"],\"revision\":1,\"editions\":[]}"
-    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c", works_loaded: true }
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c", works_loaded: true, app_external_tracking: true }
     model.open_work("w1")
     assert model.work_reading is .None && !model.work_reading_loaded
     let wreq = unwrap_req(move model.outbox.take())
@@ -4462,7 +4462,7 @@ test "work metadata rich patch, personal state, tags and score drafts" {
     let pbody = "{\"work_id\":\"w1\",\"status\":\"reading\",\"score\":9,\"notes\":\"Great pirate epic\",\"tags\":[{\"id\":\"t1\",\"name\":\"Pirate\"}],\"updated_at\":1700000000000}"
     let p = match redspine_client.model.parse_work_personal(pbody) { .Some(v) => v, .None => { assert false; redspine_client.model.WorkPersonal {} } }
     assert p.status == "reading" && p.score == 9u64 && p.notes == "Great pirate epic" && p.tags.len() == 1u64
-    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, works_loaded: true, csrf: "csrf-p" }
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, works_loaded: true, csrf: "csrf-p", app_external_tracking: true }
     model.open_work("w1")
     let wreq = unwrap_req(move model.outbox.take())
     assert wreq.path == "/api/v1/works/w1"
@@ -4663,6 +4663,63 @@ test "updates settings upcoming backup export and privacy lock client flows" {
     assert restored.app_secure_screen && restored.app_lock_enabled && restored.app_lock_delay_s == 45u64
     lock.disable_app_lock()
     assert !lock.app_lock_enabled && lock.want_set_app_lock && lock.want_app_lock_pin == ""
+}
+
+test "external tracking opt-in gates work info sheets and persists" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "c" }
+    assert !model.app_external_tracking
+    model.open_work_info_sheet("personal".clone())
+    assert model.work_info_sheet == "personal"
+    let preq = unwrap_req(move model.outbox.take())
+    assert preq.method == "GET" && preq.path == "/api/v1/works/w1/personal" && preq.kind == redspine_client.model.Await.WorkPersonal
+    model.close_work_info_sheet()
+    assert model.work_info_sheet == ""
+    model.open_work_info_sheet("tracker".clone())
+    assert model.work_info_sheet == "" && !model.work_tracker_loading
+    model.toggle_external_tracking()
+    assert model.app_external_tracking
+    let st_req = unwrap_req(move model.outbox.take())
+    assert st_req.method == "GET" && st_req.path == "/api/v1/tracker/status" && st_req.kind == redspine_client.model.Await.TrackerStatus
+    model.on_response(200u32, "{\"providers\":[],\"linked_works\":0,\"pending_ops\":0}")
+    model.open_work_info_sheet("tracker".clone())
+    assert model.work_info_sheet == "tracker"
+    let treq = unwrap_req(move model.outbox.take())
+    assert treq.method == "GET" && treq.path == "/api/v1/tracker/works/w1" && treq.kind == redspine_client.model.Await.WorkTracker
+    let prefs = redspine_client.model.shared_reader_prefs_text(model)
+    assert prefs.contains("external_tracking=1")
+    let restored = redspine_client.model.Model {}
+    restored.apply_shared_reader_prefs_text(prefs)
+    assert restored.app_external_tracking
+    model.toggle_external_tracking()
+    assert !model.app_external_tracking && model.work_info_sheet == ""
+    assert redspine_client.model.shared_reader_prefs_text(model).contains("external_tracking=0")
+}
+
+test "previously connected AniList account migrates external tracking opt-in" {
+    let server_only = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "c" }
+    server_only.toggle_work_actions()
+    let sreq0 = unwrap_req(move server_only.outbox.take())
+    assert sreq0.path == "/api/v1/tracker/status"
+    server_only.on_response(200u32, "{\"providers\":[{\"id\":\"anilist\",\"name\":\"AniList\",\"configured\":true,\"connected\":false,\"username\":\"\",\"token_expires_at\":0}],\"linked_works\":0,\"pending_ops\":0}")
+    assert !server_only.app_external_tracking
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "c" }
+    model.toggle_work_actions()
+    assert model.work_actions_open
+    let sreq = unwrap_req(move model.outbox.take())
+    assert sreq.method == "GET" && sreq.path == "/api/v1/tracker/status" && sreq.kind == redspine_client.model.Await.TrackerStatus
+    model.on_response(200u32, "{\"providers\":[{\"id\":\"anilist\",\"name\":\"AniList\",\"configured\":true,\"connected\":true,\"username\":\"reader\",\"token_expires_at\":0}],\"linked_works\":1,\"pending_ops\":0}")
+    assert model.app_external_tracking
+    assert model.external_tracking_pref_set
+    assert redspine_client.model.shared_reader_prefs_text(model).contains("external_tracking=1")
+    model.toggle_external_tracking()
+    assert !model.app_external_tracking
+    let saved = redspine_client.model.shared_reader_prefs_text(model)
+    let restored = redspine_client.model.Model {}
+    restored.apply_shared_reader_prefs_text(saved)
+    assert restored.external_tracking_pref_set && !restored.app_external_tracking
+    restored.refresh_tracker_status()
+    restored.on_response(200u32, "{\"providers\":[{\"id\":\"anilist\",\"name\":\"AniList\",\"configured\":true,\"connected\":true,\"username\":\"reader\",\"token_expires_at\":0}],\"linked_works\":1,\"pending_ops\":0}")
+    assert !restored.app_external_tracking
 }
 
 test "tracker client flows, locale and system font scale settings" {
