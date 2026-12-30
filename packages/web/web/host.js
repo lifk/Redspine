@@ -1191,7 +1191,12 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         const label = accessibleLabel(c.name)
         if (b.ariaLabel !== label) b.ariaLabel = label
         if (input) {
-          const placeholder = label === 'Search catalog' ? 'Search title, author, or ISBN…' : ''
+          const placeholder = label === 'Search catalog' ? 'Search title, author, or ISBN…'
+            : label === 'Search settings' ? 'Search settings…'
+            : label === 'Search reading history' ? 'Search reading history…'
+            : label === 'Search chapters' ? 'Search chapters…'
+            : label === 'Search AniList by title' ? 'Search AniList by title…'
+            : ''
           if (placeholder) {
             if (b.placeholder !== placeholder) b.placeholder = placeholder
           } else if (b.hasAttribute?.('placeholder')) {
@@ -1566,6 +1571,7 @@ export async function start(opts = {}) {
   function syncCovers(frame) {
     if (!coverLayer) return
     const live = new Set()
+    const slotSeq = new Map()
     const insts = Array.isArray(frame?.imageInstances) ? frame.imageInstances : []
     for (const im of insts) {
       const raw = im.image >>> 0
@@ -1585,7 +1591,10 @@ export async function start(opts = {}) {
         if (left + right >= w || top + bottom >= h) continue
         clipPath = 'inset(' + top + 'px ' + right + 'px ' + bottom + 'px ' + left + 'px)'
       }
-      let img = coverImgs.get(slot)
+      const seq = slotSeq.get(slot) || 0
+      slotSeq.set(slot, seq + 1)
+      const key = slot + '#' + seq
+      let img = coverImgs.get(key)
       if (!img) {
         img = document.createElement('img')
         img.alt = ''
@@ -1604,7 +1613,7 @@ export async function start(opts = {}) {
           img.setAttribute('src', coverFallbackUrl(slot))
         })
         coverLayer.appendChild(img)
-        coverImgs.set(slot, img)
+        coverImgs.set(key, img)
       }
       if (img.dataset.coverUrl !== url) {
         img.dataset.coverUrl = url
@@ -1619,12 +1628,12 @@ export async function start(opts = {}) {
       img.style.width = w + 'px'
       img.style.height = h + 'px'
       img.style.clipPath = clipPath
-      live.add(slot)
+      live.add(key)
     }
-    for (const [slot, img] of coverImgs) {
-      if (live.has(slot)) continue
+    for (const [key, img] of coverImgs) {
+      if (live.has(key)) continue
       img.remove()
-      coverImgs.delete(slot)
+      coverImgs.delete(key)
     }
   }
 

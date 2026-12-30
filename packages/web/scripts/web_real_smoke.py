@@ -569,7 +569,7 @@ def main():
         st = m.state()
         assert any(c == "input:Title=The Quiet River" for c in st["controls"]), (st["controls"], st["screenText"])
         assert any(c == "input:Authors=" for c in st["controls"]), st["controls"]
-        assert "EPUB" in st["screenText"] and "3.0 KB" in st["screenText"], st["screenText"]
+        assert "EPUB" in st["screenText"] and ("3.0 KB" in st["screenText"] or "3.0\u00a0KB" in st["screenText"]), st["screenText"]
         assert "mini.epub" in st["screenText"], st["screenText"]
         m.shot(str(EVIDENCE / "real-import-uploaded.png"))
         log.append(f"upload bridge staged needs_review import; detail text={st['screenText'][:420]!r}")
@@ -629,7 +629,7 @@ def main():
         m.shot(str(EVIDENCE / "real-work-detail-progress.png"))
         click_label(m, "Copies", direction=1)
         st = wait_text(m, "mini.epub", direction=1, timeout=15.0)
-        assert "EPUB" in st["screenText"] and "3.0 KB" in st["screenText"], st["screenText"]
+        assert "EPUB" in st["screenText"] and ("3.0 KB" in st["screenText"] or "3.0\u00a0KB" in st["screenText"]), st["screenText"]
         bring_control(m, "Download", direction=1, max_steps=30)
         log.append(f"work detail Copies tab exposes asset Download action for {approved_asset_id}")
         m.click("button[aria-label='Edit book']")
