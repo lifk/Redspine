@@ -299,6 +299,43 @@ def tap_ui(label, cls="android.widget.Button", prefix=False, wait=0.8):
     return True
 
 
+def tap_row_action(row_label, action="Manage", prefix=True, timeout=6.0):
+    """Finds a row labelled row_label and taps its action button in the same vertical band."""
+    import html
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        raw = ui_xml()
+        row = None
+        for m in re.finditer(r'<node [^>]*>', raw):
+            tag = m.group(0)
+            tm = re.search(r'text="([^"]*)"', tag)
+            if not tm:
+                continue
+            txt = html.unescape(tm.group(1))
+            if not (txt.startswith(row_label) if prefix else txt == row_label):
+                continue
+            bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
+            if bm:
+                row = tuple(map(int, bm.groups()))
+                break
+        if row is not None:
+            _, ry1, _, ry2 = row
+            for m2 in re.finditer(r'<node [^>]*>', raw):
+                tag = m2.group(0)
+                tm = re.search(r'text="([^"]*)"', tag)
+                if not tm or html.unescape(tm.group(1)) != action:
+                    continue
+                bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
+                if not bm:
+                    continue
+                x1, ay1, x2, ay2 = map(int, bm.groups())
+                if ay1 < ry2 and ay2 > ry1:
+                    tap((x1 + x2) // 2, (ay1 + ay2) // 2, 0.8)
+                    return True
+        time.sleep(0.25)
+    return False
+
+
 def key_until(keycode, pred, desc, timeout=2.5):
     for _ in range(3):
         sh("input", "keyevent", str(keycode))
@@ -614,35 +651,52 @@ def main():
         check("auto-pair opens shared Home shell", int(st.get("shared_works", "0")) >= 2, st.get("shared_screen", ""))
         shot("01-home.png")
 
-        # P3.2: long-press library/shelf tabs opens manage sheet; normal tap selects.
+        # P3.2: library/shelf selection and manage sheet open from the simplified Filters sheet.
         tap(400, 2288, 0.8)
-        wait_status(lambda x: x.get("shared_screen") == "catalog", "library for tab manage")
-        shot("01b-library-tabs.png")
-        sh("input", "swipe", "248", "891", "248", "891", "900")
-        st = wait_status(lambda x: x.get("shared_library_manage_open") == "1" and x.get("shared_library_manage_id") == nightstand_id, "long-press library tab")
-        check("long-press library tab opens manage sheet", st.get("shared_library_manage_kind") == "library" and st.get("shared_library_manage_name") == "Nightstand",
+        wait_status(lambda x: x.get("shared_screen") == "catalog", "library for manage")
+        shot("01b-library.png")
+        tap_ui("Filters", "android.widget.Button", prefix=True)
+        st = wait_status(lambda x: x.get("shared_organize_panel_open") == "1", "library filters sheet")
+        check("compact Filters button opens the filter sheet", st.get("shared_screen") == "catalog")
+        wait_ui_text(["Nightstand", "Manage"], "filters sheet libraries")
+        if not tap_row_action("Nightstand", "Manage"):
+            raise AssertionError("Manage button for Nightstand never appeared")
+        st = wait_status(lambda x: x.get("shared_library_manage_open") == "1" and x.get("shared_library_manage_id") == nightstand_id, "manage sheet from filter row")
+        check("filter sheet Manage opens library manage sheet", st.get("shared_library_manage_kind") == "library" and st.get("shared_library_manage_name") == "Nightstand",
               f"{st.get('shared_library_manage_kind')} {st.get('shared_library_manage_name')}")
         check("manage sheet exposes per-library refresh override", st.get("shared_library_manage_refresh") == "1800", st.get("shared_library_manage_refresh", ""))
         shot("01c-library-manage.png")
-        tap(540, 1655, 0.8)
+        tap_ui("Set as default library", "android.widget.Button")
         st = wait_status(lambda x: x.get("shared_default_library_id") == nightstand_id and x.get("shared_library_manage_open") == "0", "set default library")
         check("manage sheet sets default library", st.get("shared_default_library_id") == nightstand_id, st.get("shared_default_library_id", ""))
-        sh("input", "swipe", "561", "891", "561", "891", "900")
-        st = wait_status(lambda x: x.get("shared_library_manage_open") == "1" and x.get("shared_library_manage_id") == favorites_id, "long-press shelf tab")
-        check("long-press shelf tab opens manage sheet", st.get("shared_library_manage_kind") == "collection" and st.get("shared_library_manage_name") == "Favorites",
+        tap_ui("Filters", "android.widget.Button", prefix=True)
+        wait_status(lambda x: x.get("shared_organize_panel_open") == "1", "filter sheet for shelf manage")
+        wait_ui_text(["Favorites", "Manage"], "filter sheet shelves")
+        if not tap_row_action("Favorites", "Manage"):
+            raise AssertionError("Manage button for Favorites never appeared")
+        st = wait_status(lambda x: x.get("shared_library_manage_open") == "1" and x.get("shared_library_manage_id") == favorites_id, "shelf manage sheet")
+        check("filter sheet Manage opens shelf manage sheet", st.get("shared_library_manage_kind") == "collection" and st.get("shared_library_manage_name") == "Favorites",
               f"{st.get('shared_library_manage_kind')} {st.get('shared_library_manage_name')}")
         sh("input", "keyevent", "4")
         wait_status(lambda x: x.get("shared_library_manage_open") == "0", "Back closes manage sheet")
-        tap(407, 891, 0.8)
-        st = wait_status(lambda x: x.get("shared_filter_library_id") == qa_id, "tap library tab selects")
-        check("normal tap selects library tab", st.get("shared_filter_library_id") == qa_id, st.get("shared_filter_library_id", ""))
-        tap(80, 891, 0.8)
-        st = wait_status(lambda x: x.get("shared_filter_library_id") == "", "tap All tab")
-        check("tap All clears library filter", st.get("shared_filter_library_id") == "" and st.get("shared_default_library_id") == nightstand_id)
-        # Save a per-library refresh override from the manage sheet.
-        sh("input", "swipe", "248", "891", "248", "891", "900")
+        tap_ui("Filters", "android.widget.Button", prefix=True)
+        wait_status(lambda x: x.get("shared_organize_panel_open") == "1", "filter sheet for library selection")
+        wait_ui_text(["QA", "Manage"], "filter sheet libraries selection")
+        tap_ui("QA", "android.widget.Button", prefix=True)
+        st = wait_status(lambda x: x.get("shared_filter_library_id") == qa_id, "select library filter")
+        check("filter sheet library chip selects library", st.get("shared_filter_library_id") == qa_id, st.get("shared_filter_library_id", ""))
+        tap_ui("QA", "android.widget.Button", prefix=True)
+        st = wait_status(lambda x: x.get("shared_filter_library_id") == "", "clear library filter")
+        check("tapping selected library chip clears library filter", st.get("shared_filter_library_id") == "" and st.get("shared_default_library_id") == nightstand_id)
+        if not tap_row_action("Nightstand", "Manage"):
+            raise AssertionError("Manage button for Nightstand never appeared for override")
         wait_status(lambda x: x.get("shared_library_manage_open") == "1" and x.get("shared_library_manage_id") == nightstand_id, "manage sheet for override save")
-        tap(400, 1945, 0.5)
+        raw_manage = ui_xml()
+        refresh_fields = ui_nodes_class(raw_manage, "android.widget.EditText")
+        save_pt = ui_bounds_for_text(raw_manage, "Save")
+        if not refresh_fields or save_pt is None:
+            raise AssertionError("library refresh override field or Save button not found")
+        tap(refresh_fields[0]["cx"], refresh_fields[0]["cy"], 0.5)
         sh("input", "keyevent", "KEYCODE_MOVE_END")
         for _ in range(4):
             sh("input", "keyevent", "67")
@@ -650,7 +704,7 @@ def main():
         time.sleep(0.3)
         sh("input", "keyevent", "4")
         time.sleep(0.9)
-        tap(966, 1945, 0.8)
+        tap(save_pt[0], save_pt[1], 0.8)
         st = wait_status(lambda x: x.get("shared_library_manage_refresh") == "900"
                          and "saved" in x.get("shared_library_manage_refresh_notice", "").lower()
                          and x.get("shared_library_manage_refresh_busy") == "0", "save library refresh override")
@@ -660,6 +714,7 @@ def main():
               f"notice={st.get('shared_library_manage_refresh_notice')} libs={libs}")
         sh("input", "keyevent", "4")
         wait_status(lambda x: x.get("shared_library_manage_open") == "0", "Back closes manage sheet after save")
+        st = wait_status(lambda x: x.get("shared_organize_panel_open") == "0", "filter sheet closed after manage flow")
 
         # P2.4: storage panel server status, range delete and bulk confirmation.
         tap(963, 2288, 0.8)
