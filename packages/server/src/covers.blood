@@ -260,11 +260,11 @@ fn cover_store_bytes(work_id: str, data: [u8], source: str, origin_url: str, now
     let rev: i64 = work.revision + 1i64
     let ok: bool = try {
         sql.tx_write(|mut tx: sql.Tx| -> bool {
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "UPDATE works SET cover_image_id = ?, revision = ?, updated_at = ? WHERE id = ?",
                 [sql.text(image_id.clone()), sql.int(rev), sql.int(now_ms), sql.text(work_id.clone())],
             ))?
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'upsert', ?, ?)",
                 [sql.text(work_id.clone()), sql.int(rev), sql.int(now_ms)],
             ))?
@@ -292,13 +292,17 @@ fn cover_fetch_openlibrary(url: str) -> CoverFetchBytes needs { redspine_egress.
     if !std.text.starts_with(url, OPENLIBRARY_COVER_PREFIX) { return CoverFetchBytes.Invalid }
     let path: str = url[OPENLIBRARY_COVER_PREFIX.len..url.len].clone()
     if path.len == 0u64 || path.len > 200u64 { return CoverFetchBytes.Invalid }
-    if std.text.contains(path.clone(), "..") || std.text.contains(path.clone(), " ") || std.text.contains(path.clone(), "\n") { return CoverFetchBytes.Invalid }
+    if std.text.contains(path.clone(), "..") || std.text.contains(path.clone(), " ") { return CoverFetchBytes.Invalid }
+    for ci in 0..path.len {
+        if path.byte(ci) < 32u8 || path.byte(ci) == 127u8 { return CoverFetchBytes.Invalid }
+    }
     let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
     headers.push(redspine_egress.HttpHeader { name: "Accept".clone(), value: "image/*".clone() })
     let opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
         timeout_ms: COVER_TIMEOUT_MS,
         ca_file: "".clone(),
         max_response_bytes: COVER_MAX_BYTES,
+        block_private: true,
     }
     let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
     let resp: redspine_egress.HttpsResponse = try {
@@ -330,6 +334,7 @@ fn cover_fetch_googlebooks(url: str) -> CoverFetchBytes needs { redspine_egress.
         timeout_ms: COVER_TIMEOUT_MS,
         ca_file: "".clone(),
         max_response_bytes: COVER_MAX_BYTES,
+        block_private: true,
     }
     let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
     let path: str = "/books/content?${query}"
@@ -360,6 +365,7 @@ fn cover_fetch_hardcover(url: str) -> CoverFetchBytes needs { redspine_egress.Tl
         timeout_ms: COVER_TIMEOUT_MS,
         ca_file: "".clone(),
         max_response_bytes: COVER_MAX_BYTES,
+        block_private: true,
     }
     let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
     let resp: redspine_egress.HttpsResponse = try {
@@ -389,6 +395,7 @@ fn cover_fetch_public_asset(url: str, prefix: str, host: str) -> CoverFetchBytes
         timeout_ms: COVER_TIMEOUT_MS,
         ca_file: "".clone(),
         max_response_bytes: COVER_MAX_BYTES,
+        block_private: true,
     }
     let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
     let resp: redspine_egress.HttpsResponse = try {
@@ -500,11 +507,11 @@ pub fn cover_remove(work_id: str, now_ms: i64) -> Option<WorkDetail> needs { sql
         let rev: i64 = work.revision + 1i64
         let ok: bool = try {
             sql.tx_write(|mut tx: sql.Tx| -> bool {
-                let _ = tx.exec(spike_store.q(
+                let _ = tx.exec(redspine_store.q(
                     "UPDATE works SET cover_image_id = NULL, revision = ?, updated_at = ? WHERE id = ?",
                     [sql.int(rev), sql.int(now_ms), sql.text(work_id.clone())],
                 ))?
-                let _ = tx.exec(spike_store.q(
+                let _ = tx.exec(redspine_store.q(
                     "INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'upsert', ?, ?)",
                     [sql.text(work_id.clone()), sql.int(rev), sql.int(now_ms)],
                 ))?
@@ -639,7 +646,7 @@ fn extract_pdf_cover(data: [u8]) -> Option<ExtractedCover> {
 /// Extract an embedded cover from the uploaded EPUB/PDF bytes (best-effort, never fails analysis).
 pub fn extract_embedded_cover(data: [u8], format: str) -> Option<ExtractedCover> {
     if format == "epub" {
-        match spike_reader.epub.extract_cover(data) {
+        match redspine_epub.epub.extract_cover(data) {
             .Some(c) => {
                 if c.bytes.len() == 0u64 || c.bytes.len() > COVER_MAX_BYTES { return Option.None }
                 let media_type: str = cover_magic_media_type(c.bytes.view_of())
@@ -811,6 +818,18 @@ pub fn handle_image_cover(req: http.Request) -> http.Response needs { sql.Db, st
     if cached {
         let r: http.Response = http.Response.empty(304u16)
         return r.with_header("ETag", etag).with_header("Cache-Control", "private, max-age=86400")
+    }
+    if use_variant {
+        let vpath: str = cover_variant_path(img.sha256.clone(), variant.clone())
+        let cached_var: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(vpath)?) } catch { _ => Option.None }
+        if cached_var is .Some(bytes) && bytes.len() > 0u64 {
+            let variant_size: u64 = bytes.len()
+            let r: http.Response = http.Response.bytes(200u16, move bytes).with_content_type("image/jpeg".clone())
+            return r.with_header("ETag", etag)
+                .with_header("Cache-Control", "private, max-age=86400")
+                .with_header("X-Redspine-Image-Variant", variant.clone())
+                .with_header("X-Redspine-Image-Size", "${variant_size}")
+        }
     }
     let original: Vec<u8> = try { std.sys.Fs.read(cover_blob_path(img.sha256.clone()))? } catch { _ => return error_404_detail("image not found") }
     if use_variant {

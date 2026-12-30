@@ -1,0 +1,2392 @@
+/// Catalog filtering, libraries/shelves, imports, work detail actions, and updates/history.
+namespace redspine_client.model
+
+pub fn Model.begin_library_tab_press(mut m: Model, kind: str, id: str, x: f32, y: f32) {
+    let rid = id.trim().clone()
+    if rid.len() == 0u64 { return }
+    m.library_tab_press_token = m.library_tab_press_token + 1u64
+    m.library_tab_press_kind = kind.trim().clone()
+    m.library_tab_press_id = rid
+    m.library_tab_press_x = x
+    m.library_tab_press_y = y
+    m.library_tab_press_moved = false
+    m.library_tab_press_fired = false
+}
+
+pub fn Model.move_library_tab_press(mut m: Model, x: f32, y: f32) {
+    if m.library_tab_press_id.len() == 0u64 || m.library_tab_press_fired || m.library_tab_press_moved { return }
+    let dx = x - m.library_tab_press_x
+    let dy = y - m.library_tab_press_y
+    if dx * dx + dy * dy > 144.0 { m.library_tab_press_moved = true }
+}
+
+pub fn Model.long_press_library_tab(mut m: Model, token: u64) {
+    if token == 0u64 || token != m.library_tab_press_token || m.library_tab_press_id.len() == 0u64 { return }
+    if m.library_tab_press_moved || m.library_tab_press_fired { return }
+    m.library_tab_press_fired = true
+    let kind = m.library_tab_press_kind.clone()
+    let id = m.library_tab_press_id.clone()
+    m.open_library_manage(kind, id)
+    m.request_haptic(1u64)
+}
+
+pub fn Model.release_library_tab_press(mut m: Model) {
+    let kind = m.library_tab_press_kind.clone()
+    let id = m.library_tab_press_id.clone()
+    let fired = m.library_tab_press_fired
+    let moved = m.library_tab_press_moved
+    m.library_tab_press_kind = ""
+    m.library_tab_press_id = ""
+    m.library_tab_press_moved = false
+    m.library_tab_press_fired = false
+    m.library_tab_press_token = m.library_tab_press_token + 1u64
+    if id.len() == 0u64 || fired || moved { return }
+    if kind == "library" {
+        m.toggle_library_filter(id)
+    } else {
+        m.toggle_collection_filter(id)
+    }
+}
+
+pub fn Model.cancel_library_tab_press(mut m: Model) {
+    m.library_tab_press_kind = ""
+    m.library_tab_press_id = ""
+    m.library_tab_press_moved = false
+    m.library_tab_press_fired = false
+    m.library_tab_press_token = m.library_tab_press_token + 1u64
+}
+
+pub fn Model.open_library_manage_from_filters(mut m: Model, kind: str, id: str) {
+    m.organize_panel_open = false
+    m.open_library_manage(kind, id)
+}
+
+pub fn Model.open_library_manage(mut m: Model, kind: str, id: str) {
+    let rid = id.trim().clone()
+    if rid.len() == 0u64 { return }
+    let k = if kind.trim() == "collection" { "collection".clone() } else { "library".clone() }
+    let name = rid.clone()
+    if k == "library" {
+        for i in 0..m.facets.libraries.len() {
+            if m.facets.libraries[i].id == rid { name = m.facets.libraries[i].name.clone() }
+        }
+    } else {
+        for i in 0..m.facets.collections.len() {
+            if m.facets.collections[i].id == rid { name = m.facets.collections[i].name.clone() }
+        }
+    }
+    let mut_refresh = 0u64
+    if k == "library" {
+        for i in 0..m.facets.libraries.len() {
+            if m.facets.libraries[i].id == rid { mut_refresh = m.facets.libraries[i].refresh_interval_s }
+        }
+    } else {
+        for i in 0..m.facets.collections.len() {
+            if m.facets.collections[i].id == rid { mut_refresh = m.facets.collections[i].refresh_interval_s }
+        }
+    }
+    let refresh_txt = ""
+    refresh_txt.push_u64(mut_refresh)
+    m.library_manage_refresh_override = refresh_txt
+    m.library_manage_refresh_busy = false
+    m.library_manage_refresh_error = ""
+    m.library_manage_refresh_notice = ""
+    m.library_manage_open = true
+    m.library_manage_kind = k
+    m.library_manage_id = rid
+    m.library_manage_name = name
+    m.library_tab_press_kind = ""
+    m.library_tab_press_id = ""
+    m.library_tab_press_moved = false
+    m.library_tab_press_fired = false
+    m.library_tab_press_token = m.library_tab_press_token + 1u64
+}
+
+pub fn Model.close_library_manage(mut m: Model) {
+    m.library_manage_open = false
+    m.library_manage_kind = ""
+    m.library_manage_id = ""
+    m.library_manage_name = ""
+    m.library_manage_refresh_busy = false
+    m.library_manage_refresh_error = ""
+    m.library_manage_refresh_notice = ""
+}
+
+pub fn Model.set_work_refresh_override_input(mut m: Model, value: str) {
+    m.work_refresh_override_input = value.trim().clone()
+    m.work_refresh_override_error = ""
+    m.work_refresh_override_notice = ""
+}
+
+pub fn Model.save_work_refresh_override(mut m: Model) {
+    if m.work_refresh_override_busy { return }
+    let wid = m.work_detail_id.trim().clone()
+    if wid.len() == 0u64 {
+        m.work_refresh_override_error = "Open a book before saving its refresh interval".clone()
+        return
+    }
+    let iv = match parse_refresh_override_input(m.work_refresh_override_input.clone()) {
+        .Some(v) => v,
+        .None => {
+            m.work_refresh_override_error = "Use 0 (global) or 900–604800 seconds".clone()
+            return
+        }
+    }
+    m.work_refresh_override_busy = true
+    m.work_refresh_override_error = ""
+    m.work_refresh_override_notice = ""
+    let path = refresh_override_work_path(wid)
+    let body = refresh_override_body(iv)
+    let id = m.outbox.enqueue("PUT", path, body, m.csrf.clone(), .WorkRefreshOverride)
+    if id == 0u64 {
+        m.work_refresh_override_busy = false
+        m.work_refresh_override_error = "A request is already in progress".clone()
+    }
+}
+
+pub fn Model.set_library_refresh_override_input(mut m: Model, value: str) {
+    m.library_manage_refresh_override = value.trim().clone()
+    m.library_manage_refresh_error = ""
+    m.library_manage_refresh_notice = ""
+}
+
+pub fn Model.save_library_refresh_override(mut m: Model) {
+    if m.library_manage_refresh_busy { return }
+    let lid = m.library_manage_id.trim().clone()
+    if lid.len() == 0u64 || m.library_manage_kind != "library" {
+        m.library_manage_refresh_error = "Open a library tab to set its refresh interval".clone()
+        return
+    }
+    let iv = match parse_refresh_override_input(m.library_manage_refresh_override.clone()) {
+        .Some(v) => v,
+        .None => {
+            m.library_manage_refresh_error = "Use 0 (global) or 900–604800 seconds".clone()
+            return
+        }
+    }
+    m.library_manage_refresh_busy = true
+    m.library_manage_refresh_error = ""
+    m.library_manage_refresh_notice = ""
+    let path = refresh_override_library_path(lid)
+    let body = refresh_override_body(iv)
+    let id = m.outbox.enqueue("PUT", path, body, m.csrf.clone(), .LibraryRefreshOverride)
+    if id == 0u64 {
+        m.library_manage_refresh_busy = false
+        m.library_manage_refresh_error = "A request is already in progress".clone()
+    }
+}
+
+pub fn Model.toggle_library_filter(mut m: Model, id: str) {
+    m.save_current_library_profile()
+    if m.filter_library_id == id { m.filter_library_id = "" } else { m.filter_library_id = id.clone() }
+    m.filter_collection_id = ""
+    m.catalog_default_checked = true
+    m.apply_library_profile(current_library_profile_key(m.clone()))
+    m.catalog_page = 0u64
+    m.view_rev = m.view_rev + 1u64
+    m.refresh_works()
+}
+
+pub fn collection_overlap_count(library: PersonalCollection, collection: PersonalCollection) -> u64 {
+    let count = 0u64
+    let ln = library.work_ids.len()
+    let cn = collection.work_ids.len()
+    for i in 0..ln {
+        for j in 0..cn {
+            if library.work_ids[i] == collection.work_ids[j] { count = count + 1u64 }
+        }
+    }
+    count
+}
+
+pub fn Model.open_all_books(mut m: Model) {
+    m.save_current_library_profile()
+    m.filter_library_id = ""
+    m.filter_collection_id = ""
+    m.catalog_default_checked = true
+    m.apply_library_profile("all".clone())
+    m.catalog_page = 0u64
+    m.view_rev = m.view_rev + 1u64
+    m.enter_catalog()
+}
+
+pub fn Model.open_library_shelf_filter(mut m: Model, library_id: str, collection_id: str) {
+    m.save_current_library_profile()
+    if m.screen == .Catalog && m.filter_library_id == library_id && m.filter_collection_id == collection_id {
+        m.filter_collection_id = ""
+    } else {
+        m.filter_library_id = library_id.clone()
+        m.filter_collection_id = collection_id.clone()
+    }
+    m.catalog_default_checked = true
+    m.apply_library_profile(current_library_profile_key(m.clone()))
+    m.catalog_page = 0u64
+    m.view_rev = m.view_rev + 1u64
+    m.enter_catalog()
+}
+
+pub fn Model.open_library_filter(mut m: Model, id: str) {
+    m.save_current_library_profile()
+    if m.screen == .Catalog && m.filter_library_id == id {
+        m.filter_library_id = ""
+        m.filter_collection_id = ""
+    } else {
+        m.filter_library_id = id.clone()
+        m.filter_collection_id = ""
+    }
+    m.catalog_default_checked = true
+    m.apply_library_profile(current_library_profile_key(m.clone()))
+    m.catalog_page = 0u64
+    m.view_rev = m.view_rev + 1u64
+    m.enter_catalog()
+}
+
+pub fn Model.open_collection_filter(mut m: Model, id: str) {
+    m.save_current_library_profile()
+    if m.screen == .Catalog && m.filter_collection_id == id {
+        m.filter_collection_id = ""
+    } else {
+        m.filter_collection_id = id.clone()
+        m.filter_library_id = ""
+    }
+    m.catalog_default_checked = true
+    m.apply_library_profile(current_library_profile_key(m.clone()))
+    m.catalog_page = 0u64
+    m.view_rev = m.view_rev + 1u64
+    m.enter_catalog()
+}
+
+pub fn Model.toggle_collection_filter(mut m: Model, id: str) {
+    if m.filter_collection_id == id { m.filter_collection_id = "" } else { m.filter_collection_id = id.clone() }
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+fn clear_catalog_for_explore_open(mut m: Model) {
+    m.search_query = ""
+    m.filter_library_id = ""
+    m.filter_collection_id = ""
+    m.filter_author = ""
+    m.filter_series = ""
+    m.filter_genre = ""
+    m.filter_tag = ""
+    m.filter_tracked = false
+    m.filter_min_rating = ""
+    m.media_kind_filter = ""
+    m.filter_has_file = false
+    m.filter_physical_only = false
+    m.filter_unread = false
+    m.filter_reading = false
+    m.filter_finished = false
+    m.filter_started = false
+    m.filter_downloaded = false
+    m.filter_has_chapters = false
+    m.filter_favorite = false
+    m.filter_source_id = ""
+    m.filter_language = ""
+    m.catalog_sort = ""
+    m.catalog_sort_desc = true
+    m.catalog_page = 0u64
+    m.group_by_series = false
+    m.organize_panel_open = false
+    m.bulk_select_mode = false
+    m.selected_work_ids = Vec.new<str>()
+    m.catalog_default_checked = true
+}
+
+pub fn Model.open_author_in_library(mut m: Model, name: str) {
+    let n = name.trim().clone()
+    if n.len() == 0u64 { return }
+    clear_catalog_for_explore_open(mut m)
+    m.filter_author = n
+    m.enter_catalog()
+}
+
+pub fn Model.open_series_in_library(mut m: Model, name: str) {
+    let n = name.trim().clone()
+    if n.len() == 0u64 { return }
+    clear_catalog_for_explore_open(mut m)
+    m.filter_series = n
+    m.enter_catalog()
+}
+
+pub fn Model.open_genre_in_library(mut m: Model, name: str) {
+    let n = name.trim().clone()
+    if n.len() == 0u64 { return }
+    clear_catalog_for_explore_open(mut m)
+    m.filter_genre = n
+    m.enter_catalog()
+}
+
+pub fn Model.toggle_author_filter(mut m: Model, name: str) {
+    if m.filter_author == name { m.filter_author = "" } else { m.filter_author = name.clone() }
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.toggle_series_filter(mut m: Model, name: str) {
+    if m.filter_series == name { m.filter_series = "" } else { m.filter_series = name.clone() }
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.set_filter_tag(mut m: Model, value: str) {
+    m.filter_tag = value.trim().clone()
+    m.organize_error = ""
+}
+
+pub fn Model.apply_filter_tag(mut m: Model) {
+    if m.screen != .Catalog && m.screen != .Dashboard { return }
+    m.refresh_works()
+}
+
+pub fn Model.toggle_genre_filter(mut m: Model, name: str) {
+    if m.filter_genre == name { m.filter_genre = "" } else { m.filter_genre = name.clone() }
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.toggle_min_rating_filter(mut m: Model, rating: str) {
+    if m.filter_min_rating == rating { m.filter_min_rating = "" } else { m.filter_min_rating = rating.clone() }
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub struct CatalogQuery {
+    pub plain: str = ""
+    pub author: str = ""
+    pub series: str = ""
+    pub genre: str = ""
+    pub source: str = ""
+    pub language: str = ""
+    pub unread: bool = false
+    pub downloaded: bool = false
+    pub reading: bool = false
+    pub finished: bool = false
+    pub rating_min: u64 = 0u64
+}
+
+pub fn parse_catalog_query(raw: str) -> CatalogQuery {
+    let q = CatalogQuery {}
+    let parts: Vec<str> = std.text.split(raw.trim(), " ")
+    for i in 0..parts.len() {
+        let tok = parts[i].trim()
+        if tok.len() == 0u64 { continue }
+        let colon = tok.find(":") ?? tok.len
+        if colon > 0u64 && colon < tok.len {
+            let key = std.text.lower(tok[0..colon].clone())
+            let val = tok[colon + 1u64..tok.len].trim().clone()
+            if key == "author" { q.author = val }
+            else if key == "series" { q.series = val }
+            else if key == "genre" { q.genre = val }
+            else if key == "source" { q.source = val }
+            else if key == "lang" || key == "language" { q.language = std.text.lower(val) }
+            else if key == "unread" { q.unread = val == "1" || std.text.lower(val) == "yes" || std.text.lower(val) == "true" }
+            else if key == "downloaded" || key == "offline" { q.downloaded = val == "1" || std.text.lower(val) == "yes" || std.text.lower(val) == "true" }
+            else if key == "reading" { q.reading = val == "1" || std.text.lower(val) == "yes" }
+            else if key == "finished" || key == "read" { q.finished = val == "1" || std.text.lower(val) == "yes" }
+            else if key == "rating" {
+                let n = try { std.num.parse_u64(val)? } catch { _ => 0u64 }
+                q.rating_min = n
+            } else {
+                if q.plain.len() > 0u64 { q.plain.push(" ") }
+                q.plain.push(tok)
+            }
+        } else {
+            if q.plain.len() > 0u64 { q.plain.push(" ") }
+            q.plain.push(tok)
+        }
+    }
+    q
+}
+
+pub fn catalog_plain_query(raw: str) -> str {
+    parse_catalog_query(raw).plain
+}
+
+fn text_contains_ci(haystack: str, needle: str) -> bool {
+    let n = needle.trim()
+    if n.len() == 0u64 { return true }
+    std.text.contains(std.text.lower(haystack), std.text.lower(n))
+}
+
+pub fn work_is_favorite(s: Model, work_id: str) -> bool {
+    for i in 0..s.favorite_work_ids.len() {
+        if s.favorite_work_ids[i] == work_id { return true }
+    }
+    false
+}
+
+pub fn Model.toggle_favorite_work(mut m: Model, work_id: str) {
+    let wid = work_id.trim().clone()
+    if wid.len() == 0u64 { return }
+    let next: Vec<str> = Vec.new<str>()
+    let existed = false
+    for i in 0..m.favorite_work_ids.len() {
+        let id = m.favorite_work_ids[i].clone()
+        if id == wid { existed = true } else { next.push(id) }
+    }
+    if !existed { next.push(wid) }
+    m.favorite_work_ids = move next
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn library_is_pinned(s: Model, library_id: str) -> bool {
+    for i in 0..s.pinned_library_ids.len() {
+        if s.pinned_library_ids[i] == library_id { return true }
+    }
+    false
+}
+
+pub fn Model.toggle_pinned_library(mut m: Model, library_id: str) {
+    let id = library_id.trim().clone()
+    if id.len() == 0u64 { return }
+    let next: Vec<str> = Vec.new<str>()
+    let existed = false
+    for i in 0..m.pinned_library_ids.len() {
+        let cur = m.pinned_library_ids[i].clone()
+        if cur == id { existed = true } else { next.push(cur) }
+    }
+    if !existed { next.push(id) }
+    m.pinned_library_ids = move next
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn ordered_libraries(s: Model) -> Vec<PersonalCollection> {
+    let out: Vec<PersonalCollection> = Vec.new<PersonalCollection>()
+    for i in 0..s.pinned_library_ids.len() {
+        let pid = s.pinned_library_ids[i].clone()
+        for j in 0..s.facets.libraries.len() {
+            if s.facets.libraries[j].id == pid {
+                let lib = s.facets.libraries[j].clone()
+                let mut_seen = false
+                for k in 0..out.len() { if out[k].id == lib.id { mut_seen = true } }
+                if !mut_seen { out.push(lib) }
+            }
+        }
+    }
+    for j in 0..s.facets.libraries.len() {
+        let lib = s.facets.libraries[j].clone()
+        let seen = false
+        for k in 0..out.len() { if out[k].id == lib.id { seen = true } }
+        if !seen { out.push(lib) }
+    }
+    out
+}
+
+pub fn work_downloaded(s: Model, work_id: str) -> bool {
+    for i in 0..s.offline_downloads.len() {
+        let d = s.offline_downloads[i]
+        if d.work_id == work_id && d.state == "complete" { return true }
+    }
+    false
+}
+
+pub fn catalog_work_matches(m: Model, w: Work, q: CatalogQuery) -> bool {
+    if m.media_kind_filter.len() > 0u64 && w.media_kind != m.media_kind_filter { return false }
+    if m.filter_has_file && !w.has_file { return false }
+    if m.filter_physical_only && !w.is_physical { return false }
+    if m.filter_unread && !(w.read_status == "unread" || w.read_status.len() == 0u64) { return false }
+    if m.filter_reading && w.read_status != "reading" { return false }
+    if m.filter_finished && w.read_status != "finished" { return false }
+    if m.filter_started && !(w.read_status == "reading" || w.read_status == "finished") { return false }
+    if m.filter_downloaded && !work_downloaded(m, w.id.clone()) { return false }
+    if m.filter_favorite && !work_is_favorite(m, w.id.clone()) { return false }
+    if m.filter_has_chapters && w.unread_chapters == 0u64 && w.read_status != "reading" { return false }
+    if m.filter_source_id.len() > 0u64 && w.source_id != m.filter_source_id && w.source_name != m.filter_source_id { return false }
+    if m.filter_language.len() > 0u64 && std.text.lower(w.language.clone()) != std.text.lower(m.filter_language.clone()) { return false }
+    if q.unread && !(w.read_status == "unread" || w.read_status.len() == 0u64) { return false }
+    if q.reading && w.read_status != "reading" { return false }
+    if q.finished && w.read_status != "finished" { return false }
+    if q.downloaded && !work_downloaded(m, w.id.clone()) { return false }
+    if q.rating_min > 0u64 && w.rating < q.rating_min.to_f64() { return false }
+    if q.author.len() > 0u64 {
+        let joined = ""
+        for i in 0..w.authors.len() {
+            if i > 0u64 { joined.push(" ") }
+            joined.push(w.authors[i].clone())
+        }
+        if !text_contains_ci(joined, q.author.clone()) { return false }
+    }
+    if q.series.len() > 0u64 && !text_contains_ci(w.series_name.clone(), q.series.clone()) { return false }
+    if q.genre.len() > 0u64 {
+        let matched = false
+        for i in 0..w.genres.len() {
+            if text_contains_ci(w.genres[i].clone(), q.genre.clone()) { matched = true }
+        }
+        if !matched { return false }
+    }
+    if q.source.len() > 0u64 && !text_contains_ci(w.source_id.clone(), q.source.clone()) && !text_contains_ci(w.source_name.clone(), q.source.clone()) { return false }
+    if q.language.len() > 0u64 && std.text.lower(w.language.clone()) != q.language { return false }
+    if q.plain.len() > 0u64 {
+        let hay = ""
+        hay.push(w.title.clone())
+        hay.push(" ")
+        hay.push(w.subtitle.clone())
+        hay.push(" ")
+        hay.push(w.series_name.clone())
+        hay.push(" ")
+        hay.push(w.source_name.clone())
+        for i in 0..w.authors.len() { hay.push(" "); hay.push(w.authors[i].clone()) }
+        for i in 0..w.genres.len() { hay.push(" "); hay.push(w.genres[i].clone()) }
+        if !text_contains_ci(hay, q.plain.clone()) { return false }
+    }
+    true
+}
+
+pub fn stable_text_hash(s: str) -> u64 {
+    let h = 1469598103934665603u64
+    for i in 0..s.len { h = (h ^ s.byte(i).to_u64()) * 1099511628211u64 }
+    h
+}
+
+fn work_author_joined(w: Work) -> str {
+    let out = ""
+    for i in 0..w.authors.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(w.authors[i].clone())
+    }
+    out
+}
+
+fn work_sort_cmp(a: Work, b: Work, sort: str) -> std.Ordering {
+    if sort == "title" { return std.text.cmp(std.text.lower(a.title.clone()), std.text.lower(b.title.clone())) }
+    if sort == "author" { return std.text.cmp(std.text.lower(work_author_joined(a)), std.text.lower(work_author_joined(b))) }
+    if sort == "series" { return std.text.cmp(std.text.lower(a.series_name.clone()), std.text.lower(b.series_name.clone())) }
+    if sort == "rating" {
+        if a.rating > b.rating { return .Greater }
+        if a.rating < b.rating { return .Less }
+        return .Equal
+    }
+    if sort == "unread" || sort == "chapters" {
+        if a.unread_chapters > b.unread_chapters { return .Greater }
+        if a.unread_chapters < b.unread_chapters { return .Less }
+        return .Equal
+    }
+    if sort == "updated" {
+        if a.revision > b.revision { return .Greater }
+        if a.revision < b.revision { return .Less }
+        return .Equal
+    }
+    if sort == "random" {
+        let ah = stable_text_hash(a.id.clone())
+        let bh = stable_text_hash(b.id.clone())
+        if ah > bh { return .Greater }
+        if ah < bh { return .Less }
+        return .Equal
+    }
+    std.Ordering.Equal
+}
+
+pub fn visible_catalog_works(m: Model) -> Vec<Work> {
+    let q = parse_catalog_query(m.search_query.clone())
+    let out: Vec<Work> = Vec.with_capacity<Work>(m.works.len())
+    for i in 0..m.works.len() {
+        if catalog_work_matches(m, m.works[i], q) { out.push(m.works[i].clone()) }
+    }
+    let sort = m.catalog_sort.clone()
+    if sort.len() > 0u64 && sort != "recent" {
+        out.sort_by(|a: Work, b: Work| -> std.Ordering {
+            let c: std.Ordering = work_sort_cmp(a, b, sort)
+            if m.catalog_sort_desc {
+                match c {
+                    .Less => std.Ordering.Greater
+                    .Greater => std.Ordering.Less
+                    .Equal => std.Ordering.Equal
+                }
+            } else {
+                c
+            }
+        })
+    }
+    out
+}
+
+pub fn catalog_sort_label(sort: str, desc: bool) -> str {
+    let base = if sort == "title" { "Title" }
+    else if sort == "author" { "Author" }
+    else if sort == "series" { "Series" }
+    else if sort == "rating" { "Rating" }
+    else if sort == "unread" { "Unread" }
+    else if sort == "chapters" { "Chapters" }
+    else if sort == "updated" { "Updated" }
+    else if sort == "random" { "Random" }
+    else { "Recent" }
+    let out = base.clone()
+    if sort.len() > 0u64 && sort != "recent" && sort != "random" {
+        out.push(if desc { " ▾" } else { " ▴" })
+    }
+    out
+}
+
+pub fn Model.toggle_catalog_flag(mut m: Model, flag: str) {
+    if flag == "unread" { m.filter_unread = !m.filter_unread }
+    else if flag == "reading" { m.filter_reading = !m.filter_reading }
+    else if flag == "finished" { m.filter_finished = !m.filter_finished }
+    else if flag == "started" { m.filter_started = !m.filter_started }
+    else if flag == "downloaded" { m.filter_downloaded = !m.filter_downloaded }
+    else if flag == "has_chapters" { m.filter_has_chapters = !m.filter_has_chapters }
+    else if flag == "favorite" { m.filter_favorite = !m.filter_favorite }
+    else if flag == "tracked" { m.filter_tracked = !m.filter_tracked }
+    m.catalog_page = 0u64
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.set_catalog_source_filter(mut m: Model, source: str) {
+    let next = if m.filter_source_id == source { "".clone() } else { source.trim().clone() }
+    m.filter_source_id = next
+    m.catalog_page = 0u64
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.set_catalog_language_filter(mut m: Model, lang: str) {
+    let next = if m.filter_language == lang { "".clone() } else { std.text.lower(lang.trim()) }
+    m.filter_language = next
+    m.catalog_page = 0u64
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.toggle_catalog_sort_direction(mut m: Model) {
+    m.catalog_sort_desc = !m.catalog_sort_desc
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.reset_catalog_view(mut m: Model) {
+    m.clear_catalog_filters()
+    m.catalog_sort_desc = true
+    m.app_reader_prefs_dirty = true
+}
+pub fn Model.set_catalog_sort(mut m: Model, sort: str) {
+    if m.catalog_sort == sort { m.catalog_sort = "" } else { m.catalog_sort = sort.clone() }
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.cycle_catalog_sort(mut m: Model) {
+    let next = ""
+    if m.catalog_sort == "title" { next = "author" }
+    else if m.catalog_sort == "author" { next = "rating" }
+    else if m.catalog_sort == "rating" { next = "" }
+    else { next = "title" }
+    m.catalog_sort = move next
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.clear_catalog_search(mut m: Model) {
+    m.search_query = ""
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.clear_catalog_filters(mut m: Model) {
+    m.filter_library_id = ""
+    m.filter_collection_id = ""
+    m.filter_author = ""
+    m.filter_series = ""
+    m.filter_genre = ""
+    m.filter_tag = ""
+    m.filter_tracked = false
+    m.filter_min_rating = ""
+    m.media_kind_filter = ""
+    m.filter_has_file = false
+    m.filter_physical_only = false
+    m.filter_unread = false
+    m.filter_reading = false
+    m.filter_finished = false
+    m.filter_started = false
+    m.filter_downloaded = false
+    m.filter_has_chapters = false
+    m.filter_favorite = false
+    m.filter_tracked = false
+    m.filter_source_id = ""
+    m.filter_language = ""
+    m.catalog_sort = ""
+    m.catalog_sort_desc = true
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.set_media_kind_filter(mut m: Model, kind: str) {
+    let next = if kind.len() > 0u64 && m.media_kind_filter == kind { "".clone() } else { kind.clone() }
+    m.media_kind_filter = next.clone()
+    if next == "manga" || next == "webtoon" || next == "light_novel" {
+        m.group_by_series = true
+    }
+    m.catalog_page = 0u64
+    if m.screen != .Catalog {
+        m.enter_catalog()
+    } else {
+        m.view_rev = m.view_rev + 1u64
+        m.refresh_works()
+    }
+}
+
+pub fn Model.toggle_group_by_series(mut m: Model) {
+    m.group_by_series = !m.group_by_series
+    m.catalog_page = 0u64
+}
+
+pub fn Model.enter_explore(mut m: Model) {
+    m.more_open = false
+    m.palette_open = false
+    m.quick_actions_work_id = ""
+    m.work_actions_open = false
+    m.work_shelves_open = false
+    m.work_info_sheet = ""
+    m.request_sheet_open = false
+    m.work_edit_open = false
+    m.options_edit_open = false
+    m.screen = .Explore
+    m.view_rev = m.view_rev + 1u64
+    if !m.facets_loaded || !m.works_loaded { m.refresh_works() }
+    m.load_sources()
+}
+
+pub fn Model.toggle_has_file_filter(mut m: Model) {
+    m.filter_has_file = !m.filter_has_file
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.toggle_physical_only_filter(mut m: Model) {
+    m.filter_physical_only = !m.filter_physical_only
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+pub fn Model.toggle_organize_panel(mut m: Model) {
+    m.organize_panel_open = !m.organize_panel_open
+    // The panel opens below the toolbar; remount the catalog scroll at the top so it is visible
+    // even when the user tapped Filters from far down the grid.
+    if m.organize_panel_open { m.view_rev = m.view_rev + 1u64 }
+}
+
+pub fn Model.set_new_collection_name(mut m: Model, value: str) {
+    m.new_collection_name = value.clone()
+    m.organize_error = ""
+}
+
+pub fn Model.create_personal_collection(mut m: Model, kind: str) {
+    if m.organize_busy { return }
+    m.organize_toggle_pending = false
+    let name: str = m.new_collection_name.trim().clone()
+    if name.len() == 0u64 {
+        m.organize_error = "Name is required".clone()
+        return
+    }
+    m.organize_busy = true
+    m.organize_error = ""
+    m.organize_notice = ""
+    let path = collection_kind_path(kind.clone())
+    let body = collection_create_body(name)
+    let id = m.outbox.enqueue("POST", path, body, m.csrf.clone(), .CollectionAction)
+    if id == 0u64 {
+        m.organize_busy = false
+        m.organize_error = "A request is already in progress".clone()
+    }
+}
+
+pub fn Model.delete_personal_collection(mut m: Model, kind: str, id: str) {
+    if m.organize_busy || id.len() == 0u64 { return }
+    m.organize_busy = true
+    m.organize_toggle_pending = false
+    m.organize_error = ""
+    m.organize_notice = ""
+    let path = collection_path(kind.clone(), id.clone())
+    let rid = m.outbox.enqueue("DELETE", path, "", m.csrf.clone(), .CollectionAction)
+    if rid == 0u64 {
+        m.organize_busy = false
+        m.organize_error = "A request is already in progress".clone()
+        return
+    }
+    // Remember which collection disappears when the 204 response arrives.
+    m.new_collection_name = ""
+    m.organize_notice = ""
+    // Delete uses the same Await; store the target in a sentinel works? Update via request path parsing on response not available.
+    // Instead mark by clearing through organize_error is avoided; delete_personal_collection uses pending_delete_* below.
+    m.organize_pending_delete_kind = kind.clone()
+    m.organize_pending_delete_id = id.clone()
+}
+
+pub fn Model.set_work_collection(mut m: Model, kind: str, collection_id: str, work_id: str, present: bool) {
+    if m.organize_busy || collection_id.len() == 0u64 || work_id.len() == 0u64 { return }
+    m.organize_busy = true
+    m.organize_error = ""
+    m.organize_notice = ""
+    m.organize_pending_delete_kind = ""
+    m.organize_pending_delete_id = ""
+    m.organize_toggle_pending = true
+    m.organize_toggle_kind = kind.clone()
+    m.organize_toggle_id = collection_id.clone()
+    m.organize_toggle_work_id = work_id.clone()
+    m.organize_toggle_present = present
+    let path = collection_items_path(kind, collection_id)
+    let body = collection_item_body(work_id, present)
+    let id = m.outbox.enqueue("POST", path, body, m.csrf.clone(), .CollectionAction)
+    if id == 0u64 {
+        m.organize_busy = false
+        m.organize_toggle_pending = false
+        m.organize_error = "A request is already in progress".clone()
+    }
+}
+
+pub fn Model.submit_add(mut m: Model) {
+    if m.add_busy { return }
+    let err = validate_add(m.new_title, m.new_authors)
+    if err.len() > 0 {
+        m.add_error = err
+        return
+    }
+    let pc_raw = m.new_page_count.trim().clone()
+    let pc: u64 = 0u64
+    if pc_raw.len() > 0 {
+        let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(pc_raw)?) } catch { _ => Option.None }
+        match parsed {
+            .Some(n) => {
+                if n > 100_000u64 {
+                    m.add_error = "Page count must be at most 100000".clone()
+                    return
+                }
+                pc = n
+            }
+            .None => {
+                m.add_error = "Page count must be a number".clone()
+                return
+            }
+        }
+    }
+    m.add_error = ""
+    m.add_busy = true
+    let body = work_body_full_library(m.new_title, m.new_authors, m.new_subtitle, m.new_description, m.new_publisher, m.new_published_date, m.new_language, pc, m.new_isbn10, m.new_isbn13, m.new_series, m.new_series_position, m.new_genres, m.default_library_id.clone())
+    let id = m.outbox.enqueue("POST", "/api/v1/works", body, m.csrf, .CreateWork)
+    if id == 0u64 {
+        m.add_busy = false
+        m.add_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.sign_out(mut m: Model) {
+    if m.logout_busy { return }
+    if m.platform == .AndroidApp {
+        m.logout_busy = true
+        m.want_unpair = true
+        return
+    }
+    m.logout_busy = true
+    let id = m.outbox.enqueue("POST", "/api/v1/auth/web-logout", "", m.csrf, .Logout)
+    if id == 0u64 {
+        m.logout_busy = false
+        m.login_error = "Could not sign out: a request is already in progress"
+    }
+}
+
+pub fn Model.open_quick_actions(mut m: Model, work_id: str) {
+    if work_id.len() == 0u64 { return }
+    m.more_open = false
+    m.quick_actions_work_id = work_id.clone()
+}
+
+pub fn Model.close_quick_actions(mut m: Model) {
+    m.quick_actions_work_id = ""
+}
+
+pub fn Model.toggle_more(mut m: Model) {
+    m.more_open = !m.more_open
+}
+
+pub fn Model.close_more(mut m: Model) {
+    m.more_open = false
+}
+pub fn Model.push_notice(
+    mut m: Model,
+    kind: u8,
+    text: str,
+    action_label: str,
+    action_kind: u8,
+    action_a: str,
+    action_b: str,
+    action_c: str,
+    action_flag: bool,
+    expires_ms: u64,
+) {
+    if text.len() == 0u64 { return }
+    m.notice_seq += 1u64
+    let n = Notice {
+        kind: kind
+        text: text.clone()
+        action_label: action_label.clone()
+        action_kind: action_kind
+        action_a: action_a.clone()
+        action_b: action_b.clone()
+        action_c: action_c.clone()
+        action_flag: action_flag
+        expires_ms: expires_ms
+        created_seq: m.notice_seq
+    }
+    match m.notice.clone() {
+        .None => {
+            m.notice = .Some(n)
+            m.notice_remaining_ms = expires_ms
+        }
+        .Some(cur) => {
+            if cur.text == n.text {
+                m.notice = .Some(n)
+                m.notice_remaining_ms = expires_ms
+            } else if cur.kind == n.kind {
+                m.notice = .Some(n)
+                m.notice_remaining_ms = expires_ms
+            } else if cur.action_kind != NOTICE_ACTION_NONE {
+                m.notice_queue.push(n)
+            } else {
+                m.notice = .Some(n)
+                m.notice_remaining_ms = expires_ms
+            }
+        }
+    }
+}
+
+pub fn Model.notify_done(mut m: Model, text: str) {
+    m.push_notice(NOTICE_DONE, text, "", NOTICE_ACTION_NONE, "", "", "", false, NOTICE_PLAIN_MS)
+}
+
+pub fn Model.notify_done_undo_collection(mut m: Model, text: str, kind: str, collection_id: str, work_id: str, present: bool) {
+    m.push_notice(NOTICE_DONE, text, "Undo", NOTICE_ACTION_UNDO_COLLECTION, kind, collection_id, work_id, present, NOTICE_UNDO_MS)
+}
+
+pub fn Model.notify_done_undo_metadata_lock(mut m: Model, work_id: str, field: str, locked: bool) {
+    m.push_notice(NOTICE_DONE, "Metadata lock updated", "Undo", NOTICE_ACTION_UNDO_METADATA_LOCK, work_id, field, "", locked, NOTICE_UNDO_MS)
+}
+
+pub fn Model.notify_problem(mut m: Model, text: str) {
+    m.push_notice(NOTICE_PROBLEM, text, "", NOTICE_ACTION_NONE, "", "", "", false, NOTICE_PROBLEM_MS)
+}
+
+pub fn Model.notify_task(mut m: Model, text: str) {
+    m.push_notice(NOTICE_TASK, text, "", NOTICE_ACTION_NONE, "", "", "", false, 0u64)
+}
+
+fn Model.show_next_notice(mut m: Model) {
+    let qn = m.notice_queue.len()
+    if qn > 0u64 {
+        let next = m.notice_queue[0u64].clone()
+        m.notice_queue = m.notice_queue.slice(1u64, qn)
+        m.notice_remaining_ms = next.expires_ms
+        m.notice = .Some(next)
+    } else {
+        m.notice = .None
+        m.notice_remaining_ms = 0u64
+    }
+}
+
+pub fn Model.dismiss_notice(mut m: Model) {
+    m.show_next_notice()
+}
+
+pub fn Model.tick_notice(mut m: Model, elapsed_ms: u64) {
+    if m.notice is .None { return }
+    if m.notice_remaining_ms == 0u64 { return }
+    if elapsed_ms >= m.notice_remaining_ms {
+        m.show_next_notice()
+    } else {
+        m.notice_remaining_ms = m.notice_remaining_ms - elapsed_ms
+    }
+}
+
+pub fn Model.notice_queue_count(m: Model) -> u64 {
+    m.notice_queue.len()
+}
+
+pub fn Model.notice_has_undo(m: Model) -> bool {
+    match m.notice.clone() {
+        .Some(n) => n.action_kind != NOTICE_ACTION_NONE && n.action_label.len() > 0u64,
+        .None => false,
+    }
+}
+
+pub fn Model.trigger_notice_action(mut m: Model) {
+    let n: Notice = match m.notice.clone() {
+        .Some(v) => v,
+        .None => return,
+    }
+    if n.action_kind == NOTICE_ACTION_UNDO_COLLECTION {
+        m.show_next_notice()
+        m.set_work_collection(n.action_a.clone(), n.action_b.clone(), n.action_c.clone(), !n.action_flag)
+    } else if n.action_kind == NOTICE_ACTION_UNDO_METADATA_LOCK {
+        m.show_next_notice()
+        m.toggle_metadata_lock_for(n.action_a.clone(), n.action_b.clone(), !n.action_flag)
+    }
+}
+
+
+pub fn Model.enter_dashboard(mut m: Model) {
+    m.more_open = false
+    m.palette_open = false
+    m.quick_actions_work_id = ""
+    m.work_shelves_open = false
+    m.request_sheet_open = false
+    m.screen = .Dashboard
+    m.work_edit_open = false
+    m.search_query = ""
+    m.view_rev = m.view_rev + 1u64
+    m.catalog_notice = ""
+    m.work_detail_id = ""
+    m.work_detail = .None
+    m.work_detail_loading = false
+    m.work_detail_loaded = false
+    m.work_detail_error = ""
+    m.reset_chapter_state()
+    m.work_reading = .None
+    m.work_reading_loading = false
+    m.work_reading_loaded = false
+    m.work_reading_error = ""
+    m.physical_read_busy = false
+    m.physical_read_error = ""
+    m.physical_read_notice = ""
+    m.delete_confirm = false
+    m.delete_busy = false
+    m.delete_error = ""
+    m.work_metadata = .None
+    m.work_metadata_loading = false
+    m.work_metadata_loaded = false
+    m.work_metadata_error = ""
+    m.work_metadata_notice = ""
+    m.metadata_action_busy = false
+    m.metadata_isbn = ""
+    m.work_meta_query = ""
+    m.work_meta_author = ""
+    m.work_edit_title = ""
+    m.work_edit_subtitle = ""
+    m.work_edit_authors = ""
+    m.work_edit_description = ""
+    m.work_edit_busy = false
+    m.work_edit_error = ""
+    m.work_edit_notice = ""
+    m.selected_copy_id = ""
+    m.copy_edit_ownership = ""
+    m.copy_edit_condition = ""
+    m.copy_edit_location = ""
+    m.copy_edit_notes = ""
+    m.copy_edit_lent_to = ""
+    m.copy_action_busy = false
+    m.copy_error = ""
+    m.copy_notice = ""
+    m.download_asset_id = ""
+    m.download_asset_name = ""
+    m.download_asset_mime = ""
+    m.download_saved_name = ""
+    m.download_saved_uri = ""
+    m.want_share_download = false
+    m.download_busy = false
+    m.download_error = ""
+    m.download_notice = ""
+    m.work_cover_url = ""
+    m.cover_action_busy = false
+    m.cover_phase = ""
+    m.cover_error = ""
+    m.cover_notice = ""
+    if m.platform != .AndroidApp || !m.works_loaded || m.works_error.len() > 0 || m.works_cache_key != catalog_works_path(m) {
+        m.refresh_works()
+    }
+    if m.platform != .AndroidApp || !m.overview_loaded || m.overview_error.len() > 0 {
+        m.refresh_overview()
+    }
+}
+
+pub fn Model.enter_catalog(mut m: Model) {
+    m.more_open = false
+    m.palette_open = false
+    m.quick_actions_work_id = ""
+    m.work_shelves_open = false
+    m.request_sheet_open = false
+    if !m.catalog_default_checked && m.default_library_id.len() > 0u64 && m.filter_library_id.len() == 0u64 && m.filter_collection_id.len() == 0u64 {
+        m.filter_library_id = m.default_library_id.clone()
+        m.apply_library_profile(current_library_profile_key(m.clone()))
+    }
+    m.catalog_default_checked = true
+    m.screen = .Catalog
+    m.work_edit_open = false
+    m.catalog_page = 0u64
+    m.view_rev = m.view_rev + 1u64
+    m.add_panel_open = false
+    m.import_notice = ""
+    m.import_save_error = ""
+    m.import_approve_error = ""
+    m.import_reject_error = ""
+    m.catalog_notice = ""
+    m.work_detail_id = ""
+    m.work_detail = .None
+    m.work_detail_loading = false
+    m.work_detail_loaded = false
+    m.work_detail_error = ""
+    m.reset_chapter_state()
+    m.work_reading = .None
+    m.work_reading_loading = false
+    m.work_reading_loaded = false
+    m.work_reading_error = ""
+    m.physical_read_busy = false
+    m.physical_read_error = ""
+    m.physical_read_notice = ""
+    m.delete_confirm = false
+    m.delete_busy = false
+    m.delete_error = ""
+    m.work_metadata = .None
+    m.work_metadata_loading = false
+    m.work_metadata_loaded = false
+    m.work_metadata_error = ""
+    m.work_metadata_notice = ""
+    m.metadata_action_busy = false
+    m.metadata_isbn = ""
+    m.work_meta_query = ""
+    m.work_meta_author = ""
+    m.work_cover_url = ""
+    m.cover_action_busy = false
+    m.cover_phase = ""
+    m.cover_error = ""
+    m.cover_notice = ""
+    if m.platform != .AndroidApp || !m.works_loaded || m.works_error.len() > 0 || m.works_cache_key != catalog_works_path(m) {
+        m.refresh_works()
+    }
+    if m.platform != .AndroidApp || !m.overview_loaded || m.overview_error.len() > 0 {
+        m.refresh_overview()
+    }
+}
+
+pub fn Model.refresh_imports(mut m: Model) {
+    if m.imports_loading { return }
+    m.imports_loading = true
+    m.imports_error = ""
+    let id = m.outbox.enqueue("GET", "/api/v1/imports", "", "", .ImportsList)
+    if id == 0u64 {
+        m.imports_loading = false
+        m.imports_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_all_works(mut m: Model) {
+    if m.all_works_loading { return }
+    m.all_works_loading = true
+    m.all_works_error = ""
+    m.all_works_pending_cursor = ""
+    let id = m.outbox.enqueue("GET", works_path(""), "", "", .AllWorks)
+    if id == 0u64 {
+        m.all_works_loading = false
+        m.all_works_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.enter_imports(mut m: Model) {
+    let need_imports = m.platform != .AndroidApp || !m.imports_loaded || m.imports_error.len() > 0
+    let need_all_works = m.platform != .AndroidApp || !m.all_works_loaded || m.all_works_error.len() > 0
+    m.more_open = false
+    m.palette_open = false
+    m.manage_mode = true
+    m.screen = .Imports
+    m.view_rev = m.view_rev + 1u64
+    m.import_notice = ""
+    m.import_save_error = ""
+    m.import_approve_error = ""
+    m.import_reject_error = ""
+    if need_imports { m.refresh_imports() }
+    if need_all_works { m.refresh_all_works() }
+}
+
+pub fn Model.refresh_devices(mut m: Model) {
+    if m.devices_loading { return }
+    m.devices_loading = true
+    m.devices_error = ""
+    let id = m.outbox.enqueue("GET", "/api/v1/devices", "", "", .Devices)
+    if id == 0u64 {
+        m.devices_loading = false
+        m.devices_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_sync_archive(mut m: Model) {
+    if m.sync_loading { return }
+    m.sync_loading = true
+    m.sync_error = ""
+    let id = m.outbox.enqueue("GET", "/api/v1/sync/archive?after=0&limit=1", "", "", .SyncArchive)
+    if id == 0u64 {
+        m.sync_loading = false
+        m.sync_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.enter_devices(mut m: Model) {
+    m.more_open = false
+    m.palette_open = false
+    m.manage_mode = true
+    m.screen = .Devices
+    m.view_rev = m.view_rev + 1u64
+    m.devices_notice = ""
+    m.devices_error = ""
+    m.pairing_error = ""
+    m.pairing_notice = ""
+    m.sync_info = .None
+    m.sync_loading = false
+    m.sync_loaded = false
+    m.sync_error = ""
+    m.sync_notice = ""
+    m.sync_compact_busy = false
+    m.refresh_devices()
+    m.refresh_sync_archive()
+}
+
+pub fn Model.compact_sync(mut m: Model) {
+    if m.sync_compact_busy { return }
+    m.sync_compact_busy = true
+    m.sync_error = ""
+    m.sync_notice = ""
+    let id = m.outbox.enqueue("POST", "/api/v1/sync/compact", "{}", m.csrf.clone(), .SyncCompact)
+    if id == 0u64 {
+        m.sync_compact_busy = false
+        m.sync_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.create_pairing_code(mut m: Model) {
+    if m.pairing_busy { return }
+    m.pairing_busy = true
+    m.pairing_error = ""
+    m.pairing_notice = ""
+    let id = m.outbox.enqueue("POST", "/api/v1/devices/pairing-codes", "{}", m.csrf.clone(), .PairingCode)
+    if id == 0u64 {
+        m.pairing_busy = false
+        m.pairing_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.ask_revoke_device(mut m: Model, id: str) {
+    if id.len() == 0u64 || m.revoke_busy_id.len() > 0u64 { return }
+    m.revoke_confirm_id = id.clone()
+}
+
+pub fn Model.cancel_revoke_device(mut m: Model) {
+    m.revoke_confirm_id = ""
+}
+
+pub fn Model.confirm_revoke_device(mut m: Model, id: str) {
+    m.revoke_confirm_id = ""
+    m.revoke_device(id)
+}
+
+pub fn Model.revoke_device(mut m: Model, id: str) {
+    m.revoke_confirm_id = ""
+    if id.len() == 0 || m.revoke_busy_id.len() > 0 { return }
+    m.revoke_busy_id = id.clone()
+    m.devices_error = ""
+    m.devices_notice = ""
+    let path = device_path(id)
+    let rid = m.outbox.enqueue("DELETE", path, "", m.csrf.clone(), .RevokeDevice)
+    if rid == 0u64 {
+        m.revoke_busy_id = ""
+        m.devices_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh(mut m: Model) {
+    match m.screen {
+        .Dashboard => {
+            m.refresh_works()
+            m.refresh_overview()
+        }
+        .Catalog => {
+            m.refresh_works()
+            m.refresh_overview()
+        }
+        .Imports => {
+            m.refresh_imports()
+            m.refresh_all_works()
+        }
+        .WorkDetail => {
+            m.reload_work_detail()
+            if m.work_detail_is_external() { m.sync_work_chapters() }
+        }
+        .SourceBrowse => m.refresh_source_browse()
+        .Explore => {
+            m.refresh_works()
+            m.load_sources()
+        }
+        .Options => {
+            m.load_options()
+            m.load_sources()
+        }
+        .Devices => {
+            m.refresh_devices()
+            m.refresh_sync_archive()
+        }
+        .Jobs => {
+            m.refresh_jobs()
+            m.refresh_duplicates()
+            m.refresh_taxonomy()
+        }
+        .Stats => m.refresh_reading_stats()
+        .History => m.refresh_history()
+        .Updates => m.refresh_updates()
+        _ => {}
+    }
+}
+
+pub fn Model.select_import(mut m: Model, id: str) {
+    let iid = id.clone()
+    if iid.len() == 0 { return }
+    m.selected_import_id = iid.clone()
+    m.view_rev = m.view_rev + 1u64
+    m.selected_import = .None
+    m.import_detail_loading = true
+    m.import_detail_error = ""
+    m.import_save_error = ""
+    m.import_approve_error = ""
+    m.import_reject_error = ""
+    m.import_notice = ""
+    m.edit_title = ""
+    m.edit_authors = ""
+    m.edit_language = ""
+    m.edit_publisher = ""
+    let path = import_path(iid)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .ImportDetail)
+    if req_id == 0u64 {
+        m.import_detail_loading = false
+        m.import_detail_error = "A request is already in progress"
+    }
+}
+
+fn Model.fill_edit_fields(mut m: Model, imp: ImportDetail) {
+    m.edit_title = imp.title.clone()
+    m.edit_authors = join_authors(imp.authors)
+    m.edit_language = imp.language.clone()
+    m.edit_publisher = imp.publisher.clone()
+}
+
+pub fn Model.save_import(mut m: Model) {
+    if m.import_save_busy || m.import_approve_busy || m.import_reject_busy { return }
+    let imp = match m.selected_import.clone() {
+        .Some(v) => v,
+        .None => {
+            m.import_save_error = "Select an import to edit"
+            return
+        }
+    }
+    if imp.state != "needs_review" {
+        m.import_save_error = "Only imports awaiting review can be edited"
+        return
+    }
+    if m.edit_title.trim().len() == 0 {
+        m.import_save_error = "Title is required"
+        return
+    }
+    if split_authors(m.edit_authors).len() == 0 {
+        m.import_save_error = "At least one author is required"
+        return
+    }
+    m.import_save_error = ""
+    m.import_notice = ""
+    m.import_save_busy = true
+    let body = import_patch_body(m.edit_title, m.edit_authors, m.edit_language, m.edit_publisher)
+    let path = import_path(imp.id)
+    let id = m.outbox.enqueue("PATCH", path, body, m.csrf, .ImportSave)
+    if id == 0u64 {
+        m.import_save_busy = false
+        m.import_save_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.approve_import(mut m: Model, mode: str, work_id: str) {
+    if m.import_approve_busy || m.import_save_busy || m.import_reject_busy { return }
+    let imp = match m.selected_import.clone() {
+        .Some(v) => v,
+        .None => {
+            m.import_approve_error = "Select an import to approve"
+            return
+        }
+    }
+    if imp.state != "needs_review" {
+        m.import_approve_error = "Only imports awaiting review can be approved"
+        return
+    }
+    let md = mode.trim()
+    let body = ""
+    if md == "existing" {
+        let wid = work_id.trim()
+        if wid.len() == 0 {
+            m.import_approve_error = "Choose a catalog work to approve into"
+            return
+        }
+        body = approve_existing_body_library(wid, m.default_library_id.clone())
+    } else {
+        body = approve_new_body_library(m.default_library_id.clone())
+    }
+    m.import_approve_error = ""
+    m.import_notice = ""
+    m.import_approve_busy = true
+    let path = import_approve_path(imp.id)
+    let id = m.outbox.enqueue("POST", path, body, m.csrf, .ImportApprove)
+    if id == 0u64 {
+        m.import_approve_busy = false
+        m.import_approve_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.reject_import(mut m: Model) {
+    if m.import_reject_busy || m.import_save_busy || m.import_approve_busy { return }
+    let imp = match m.selected_import.clone() {
+        .Some(v) => v,
+        .None => {
+            m.import_reject_error = "Select an import to reject"
+            return
+        }
+    }
+    if imp.state != "needs_review" {
+        m.import_reject_error = "Only imports awaiting review can be rejected"
+        return
+    }
+    m.import_reject_error = ""
+    m.import_notice = ""
+    m.import_reject_busy = true
+    let body = reject_body("")
+    let path = import_reject_path(imp.id)
+    let id = m.outbox.enqueue("POST", path, body, m.csrf, .ImportReject)
+    if id == 0u64 {
+        m.import_reject_busy = false
+        m.import_reject_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.toggle_auto_approve(mut m: Model) {
+    m.auto_approve_uploads = !m.auto_approve_uploads
+}
+
+pub fn Model.cancel_upload(mut m: Model) {
+    if !m.upload_busy { return }
+    m.want_cancel_upload = true
+    m.upload_phase = "Canceling…".clone()
+}
+
+pub fn Model.report_upload_progress(mut m: Model, pct: u32, phase: str) {
+    if !m.upload_busy || m.want_cancel_upload { return }
+    m.upload_progress = if pct.to_u64() > 100u64 { 100u64 } else { pct.to_u64() }
+    if phase.len() > 0u64 { m.upload_phase = phase.clone() }
+}
+
+pub fn Model.submit_upload(mut m: Model) {
+    if m.upload_busy { return }
+    m.upload_error = ""
+    m.upload_notice = ""
+    m.upload_state = ""
+    m.upload_progress = 0u64
+    m.upload_phase = ""
+    m.upload_filename = ""
+    m.want_cancel_upload = false
+    m.upload_busy = true
+    let body: str = if m.auto_approve_uploads {
+        let o = std.json.object()
+        o.push("auto_approve", std.json.Value.Bool { value: true })
+        o.finish().encode()
+    } else { "".clone() }
+
+    let id = m.outbox.enqueue("UPLOAD", "/api/v1/uploads", body, m.csrf, .Upload)
+    if id == 0u64 {
+        m.upload_busy = false
+        m.upload_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.lookup_metadata(mut m: Model) {
+    if m.lookup_loading { return }
+    let q = m.lookup_title.trim()
+    let author = m.lookup_author.trim()
+    let isbn = m.lookup_isbn.trim()
+    if q.len() == 0 && author.len() == 0 && isbn.len() == 0 {
+        m.lookup_error = "Enter a title, author or ISBN to look up"
+        return
+    }
+    m.lookup_error = ""
+    m.lookup_notice = ""
+    m.lookup_loading = true
+    m.lookup_done = false
+    m.lookup_candidates.clear()
+    let path = metadata_path(q, author, isbn, 5u64)
+    let id = m.outbox.enqueue("GET", path, "", "", .Metadata)
+    if id == 0u64 {
+        m.lookup_loading = false
+        m.lookup_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.toggle_add_panel(mut m: Model) {
+    m.add_panel_open = !m.add_panel_open
+    if m.add_panel_open { m.view_rev = m.view_rev + 1u64 }
+}
+
+/// Compatibility helper retained after retiring the global Manage/Done gate in Design 11.
+/// Never locks out navigation; only closes open editors if invoked.
+pub fn Model.toggle_manage_mode(mut m: Model) {
+    m.manage_mode = true
+    m.work_actions_open = false
+    m.work_info_sheet = ""
+    m.add_panel_open = false
+    m.work_edit_open = false
+    m.options_edit_open = false
+    m.selected_copy_id = ""
+    m.delete_confirm = false
+    m.request_haptic(1u64)
+}
+
+pub fn Model.toggle_work_edit(mut m: Model) {
+    m.work_edit_open = !m.work_edit_open
+    m.work_actions_open = false
+    m.work_info_sheet = ""
+    m.work_chapters_sheet_open = false
+    if m.work_edit_open {
+        m.work_media_kind_draft = m.current_media_kind()
+        m.work_tab = 3u8
+        m.view_rev = m.view_rev + 1u64
+    } else {
+        m.work_tab = 0u8
+        m.selected_copy_id = ""
+        m.delete_confirm = false
+    }
+}
+
+pub fn Model.toggle_options_edit(mut m: Model) {
+    m.options_edit_open = !m.options_edit_open
+}
+
+pub fn Model.toggle_add_details(mut m: Model) {
+    m.add_details_open = !m.add_details_open
+}
+
+fn u64_label(n: u64) -> str {
+    let out = ""
+    out.push_u64(n)
+    out
+}
+
+pub fn Model.open_add_book(mut m: Model) {
+    m.manage_mode = true
+    m.enter_catalog()
+    m.add_panel_open = true
+}
+
+pub fn Model.use_candidate(mut m: Model, ix: u64) {
+    if ix >= m.lookup_candidates.len() { return }
+    let c = m.lookup_candidates[ix].clone()
+    m.new_title = c.title.clone()
+    m.new_authors = join_authors(c.authors)
+    m.new_subtitle = c.subtitle.clone()
+    m.new_description = c.description.clone()
+    m.new_publisher = if c.publishers.len() > 0u64 { c.publishers[0].clone() } else { "".clone() }
+    m.new_published_date = if c.published_date.len() > 0u64 { c.published_date.clone() } else if c.publish_year > 0u64 { u64_label(c.publish_year) } else { "".clone() }
+    m.new_language = c.language.clone()
+    m.new_page_count = if c.page_count > 0u64 { u64_label(c.page_count) } else { "".clone() }
+    m.new_isbn10 = c.isbn10.clone()
+    m.new_isbn13 = c.isbn13.clone()
+    m.new_series = c.series_name.clone()
+    m.new_series_position = c.series_position.clone()
+    m.new_genres = join_authors(c.genres.clone())
+    if m.new_publisher.len() > 0u64 || m.new_description.len() > 0u64 || m.new_isbn13.len() > 0u64 || m.new_series.len() > 0u64 || m.new_genres.len() > 0u64 {
+        m.add_details_open = true
+    }
+    m.add_error = ""
+    let notice = "Filled book fields from "
+    if c.source.len() > 0 {
+        notice.push(c.source)
+    } else {
+        notice.push("metadata result")
+    }
+    m.lookup_notice = move notice
+    let lnotice = m.lookup_notice.clone()
+    m.notify_done(lnotice)
+    m.lookup_candidates.clear()
+    m.lookup_done = false
+}
+
+pub fn Model.open_work(mut m: Model, id: str) {
+    if id.len() == 0 { return }
+    m.screen = .WorkDetail
+    m.work_tab = 0u8
+    m.palette_open = false
+    m.quick_actions_work_id = ""
+    m.work_actions_open = false
+    m.work_shelves_open = false
+    m.work_info_sheet = ""
+    m.work_chapters_sheet_open = false
+    m.work_description_expanded = false
+    m.work_edit_open = false
+    m.selected_copy_id = ""
+    m.download_asset_id = ""
+    m.download_busy = false
+    m.download_error = ""
+    m.download_notice = ""
+    m.view_rev = m.view_rev + 1u64
+    m.work_detail_id = id.clone()
+    m.work_detail = .None
+    m.work_detail_loading = true
+    m.work_detail_loaded = false
+    m.work_detail_error = ""
+    m.work_refresh_override_input = "0".clone()
+    m.work_refresh_override_busy = false
+    m.work_refresh_override_error = ""
+    m.work_refresh_override_notice = ""
+    m.reset_chapter_state()
+    m.work_reading = .None
+    m.work_reading_loading = false
+    m.work_reading_loaded = false
+    m.work_reading_error = ""
+    m.work_personal = .None
+    m.work_personal_loading = false
+    m.work_personal_loaded = false
+    m.work_personal_busy = false
+    m.work_personal_error = ""
+    m.work_personal_notice = ""
+    m.personal_status = ""
+    m.personal_score = 0u64
+    m.personal_notes = ""
+    m.personal_tag_input = ""
+    m.personal_draft_tags.clear()
+    m.work_tracker = .None
+    m.work_tracker_loading = false
+    m.work_tracker_loaded = false
+    m.work_tracker_error = ""
+    m.work_tracker_busy = false
+    m.work_tracker_notice = ""
+    m.tracker_search_query = ""
+    m.tracker_candidates.clear()
+    m.tracker_search_busy = false
+    m.tracker_search_error = ""
+    m.pending_reader_chapter_id = ""
+    m.physical_read_busy = false
+    m.physical_read_error = ""
+    m.physical_read_notice = ""
+    m.delete_confirm = false
+    m.delete_busy = false
+    m.delete_error = ""
+    m.work_metadata = .None
+    m.work_metadata_loading = false
+    m.work_metadata_loaded = false
+    m.work_metadata_error = ""
+    m.work_metadata_notice = ""
+    m.metadata_action_busy = false
+    m.metadata_isbn = ""
+    m.work_meta_query = ""
+    m.work_meta_author = ""
+    m.work_cover_url = ""
+    m.cover_action_busy = false
+    m.cover_error = ""
+    m.cover_notice = ""
+    let path = work_detail_path(id)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .WorkDetail)
+    if req_id == 0u64 {
+        m.work_detail_loading = false
+        m.work_detail_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.download_asset(mut m: Model, asset_id: str) {
+    if m.download_busy || asset_id.len() == 0 { return }
+    m.download_asset_id = asset_id.clone()
+    m.download_saved_name = ""
+    m.download_saved_uri = ""
+    m.want_share_download = false
+    m.download_busy = true
+    m.download_error = ""
+    m.download_notice = ""
+    let name = ""
+    let mime = ""
+    match m.work_detail.clone() {
+        .Some(wd) => {
+            let en = wd.editions.len()
+            for ei in 0..en {
+                let ed = wd.editions[ei].clone()
+                let cn = ed.copies.len()
+                for ci in 0..cn {
+                    let cp = ed.copies[ci].clone()
+                    let an = cp.assets.len()
+                    for ai in 0..an {
+                        let a = cp.assets[ai].clone()
+                        if a.id == asset_id {
+                            if a.original_filename.len() > 0u64 {
+                                name = a.original_filename.clone()
+                            } else {
+                                let fallback = if wd.title.len() > 0u64 { wd.title.clone() } else { asset_id.clone() }
+                                fallback.push(".")
+                                fallback.push(if a.format.len() > 0u64 { a.format.clone() } else { "bin".clone() })
+                                name = move fallback
+                            }
+                            if a.media_type.len() > 0u64 {
+                                mime = a.media_type.clone()
+                            } else if a.format == "epub" {
+                                mime = "application/epub+zip".clone()
+                            } else if a.format == "pdf" {
+                                mime = "application/pdf".clone()
+                            } else if a.format == "cbz" {
+                                mime = "application/vnd.comicbook+zip".clone()
+                            } else if a.format == "zip" {
+                                mime = "application/zip".clone()
+                            } else {
+                                mime = "application/octet-stream".clone()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    if name.len() == 0u64 { name = asset_id.clone() }
+    if mime.len() == 0u64 { mime = "application/octet-stream".clone() }
+    m.download_asset_name = move name
+    m.download_asset_mime = move mime
+    let path = "/api/v1/assets/${asset_id}/file"
+    let req_id = m.outbox.enqueue("DOWNLOAD", path, "", "", .Download)
+    if req_id == 0u64 {
+        m.download_busy = false
+        m.download_error = "A request is already in progress. Try the download again."
+    }
+}
+
+pub fn Model.share_download(mut m: Model) {
+    if m.platform != .AndroidApp { return }
+    if m.download_saved_uri.len() == 0u64 { return }
+    m.download_error = ""
+    m.want_share_download = true
+}
+
+fn Model.on_download(mut m: Model, status: u32, body: str) {
+    m.download_busy = false
+    m.want_share_download = false
+    if status == 200u32 {
+        let saved_name = ""
+        let saved_uri = ""
+        let parsed = try { std.json.Value.parse(body)? } catch { _ => std.json.Value.Null }
+        if parsed is .Object {
+            saved_name = field_str(parsed, "name")
+            saved_uri = field_str(parsed, "uri")
+        }
+        if saved_uri.len() > 0u64 {
+            m.download_saved_name = saved_name.clone()
+            m.download_saved_uri = saved_uri.clone()
+            if saved_name.len() > 0u64 {
+                m.download_notice = "Saved ${saved_name} to Downloads"
+            } else {
+                m.download_notice = "Saved to Downloads"
+            }
+        } else {
+            m.download_saved_name = ""
+            m.download_saved_uri = ""
+            m.download_notice = "Download started — check your browser downloads."
+        }
+        m.download_error = ""
+        let dnotice = m.download_notice.clone()
+        if dnotice.len() > 0u64 { m.notify_done(dnotice) }
+        return
+    }
+    m.download_notice = ""
+    m.download_saved_name = ""
+    m.download_saved_uri = ""
+    m.download_error = problem_message(status, body, "Could not start the download")
+}
+
+pub fn Model.add_physical_copy(mut m: Model) {
+    if m.copy_action_busy || m.work_detail_id.len() == 0 { return }
+    m.copy_action_busy = true
+    m.copy_error = ""
+    m.copy_notice = ""
+    let body = add_copy_body()
+    let path = work_copies_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .AddCopy)
+    if req_id == 0u64 {
+        m.copy_action_busy = false
+        m.copy_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.select_copy(mut m: Model, id: str, ownership: str, condition: str, location: str, notes: str, lent_to: str) {
+    m.selected_copy_id = id.clone()
+    m.copy_edit_ownership = ownership.clone()
+    m.copy_edit_condition = condition.clone()
+    m.copy_edit_location = location.clone()
+    m.copy_edit_notes = notes.clone()
+    m.copy_edit_lent_to = lent_to.clone()
+    m.copy_error = ""
+    m.copy_notice = ""
+}
+
+pub fn Model.cancel_copy_edit(mut m: Model) {
+    m.selected_copy_id = ""
+    m.copy_edit_ownership = ""
+    m.copy_edit_condition = ""
+    m.copy_edit_location = ""
+    m.copy_edit_notes = ""
+    m.copy_edit_lent_to = ""
+    m.copy_error = ""
+    m.copy_notice = ""
+}
+
+pub fn Model.save_copy_edit(mut m: Model) {
+    if m.copy_action_busy || m.selected_copy_id.len() == 0 { return }
+    m.copy_action_busy = true
+    m.copy_error = ""
+    m.copy_notice = ""
+    let body = copy_edit_body(m.copy_edit_ownership, m.copy_edit_condition, m.copy_edit_location, m.copy_edit_notes, m.copy_edit_lent_to)
+    let path = copy_path(m.selected_copy_id)
+    let req_id = m.outbox.enqueue("PATCH", path, body, m.csrf, .SaveCopy)
+    if req_id == 0u64 {
+        m.copy_action_busy = false
+        m.copy_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.work_detail_is_external(m: Model) -> bool {
+    match m.work_detail.clone() {
+        .Some(w) => w.source_id.trim().len() > 0u64,
+        .None => false,
+    }
+}
+
+pub fn Model.reload_work_detail(mut m: Model) {
+    if m.work_detail_loading || m.work_detail_id.len() == 0 { return }
+    m.work_detail_loading = true
+    m.work_detail_error = ""
+    let path = work_detail_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .WorkDetail)
+    if req_id == 0u64 {
+        m.work_detail_loading = false
+        m.work_detail_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_work_detail(mut m: Model) {
+    m.reload_work_detail()
+}
+
+pub fn Model.save_work_edit(mut m: Model) {
+    if m.work_edit_busy || m.work_detail_id.len() == 0 { return }
+    let err = validate_add(m.work_edit_title, m.work_edit_authors)
+    if err.len() > 0 {
+        m.work_edit_error = err
+        return
+    }
+    m.work_edit_busy = true
+    m.work_edit_error = ""
+    m.work_edit_notice = ""
+    let current_kind = m.current_media_kind()
+    let draft_kind = normalize_media_kind(m.work_media_kind_draft)
+    let kind_change = if draft_kind != current_kind { draft_kind.clone() } else { "".clone() }
+    let body = work_patch_body_rich(m.work_edit_title, m.work_edit_authors, m.work_edit_subtitle, m.work_edit_description, kind_change, m.work_edit_artist, m.work_edit_publication_status, m.work_edit_language, m.work_edit_original_language, m.work_edit_content_rating, m.work_edit_external_links, m.work_edit_alt_titles, m.work_edit_genres)
+    let path = work_detail_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("PATCH", path, body, m.csrf, .SaveWork)
+    if req_id == 0u64 {
+        m.work_edit_busy = false
+        m.work_edit_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.toggle_work_actions(mut m: Model) {
+    if !m.work_actions_open && !m.app_external_tracking && !m.external_tracking_pref_set && !m.tracker_status_loading && m.tracker_status.is_none() {
+        m.refresh_tracker_status()
+    }
+    m.work_actions_open = !m.work_actions_open
+    if m.work_actions_open { m.work_chapters_sheet_open = false }
+}
+
+pub fn Model.toggle_work_description(mut m: Model) {
+    m.work_description_expanded = !m.work_description_expanded
+}
+
+pub fn Model.open_work_chapters_sheet(mut m: Model) {
+    if m.screen != .WorkDetail { return }
+    m.work_actions_open = false
+    m.work_shelves_open = false
+    m.work_info_sheet = ""
+    m.work_chapters_sheet_open = true
+}
+
+pub fn Model.close_work_chapters_sheet(mut m: Model) {
+    m.work_chapters_sheet_open = false
+}
+
+pub fn Model.toggle_external_tracking(mut m: Model) {
+    m.app_external_tracking = !m.app_external_tracking
+    m.external_tracking_pref_set = true
+    m.app_reader_prefs_dirty = true
+    if m.app_external_tracking {
+        if !m.tracker_status_loading && m.tracker_status.is_none() { m.refresh_tracker_status() }
+    } else if m.work_info_sheet == "tracker" {
+        m.work_info_sheet = ""
+    }
+    m.view_rev = m.view_rev + 1u64
+}
+
+pub fn Model.open_work_info_sheet(mut m: Model, sheet: str) {
+    if m.screen != .WorkDetail { return }
+    let name = sheet.trim().clone()
+    if name == "personal" {
+        m.work_actions_open = false
+        m.work_shelves_open = false
+        m.work_chapters_sheet_open = false
+        m.work_info_sheet = "personal".clone()
+        if !m.work_personal_loaded && !m.work_personal_loading { m.request_work_personal() }
+        m.view_rev = m.view_rev + 1u64
+    } else if name == "tracker" && m.app_external_tracking {
+        m.work_actions_open = false
+        m.work_shelves_open = false
+        m.work_chapters_sheet_open = false
+        m.work_info_sheet = "tracker".clone()
+        if !m.work_tracker_loaded && !m.work_tracker_loading { m.request_work_tracker() }
+        m.view_rev = m.view_rev + 1u64
+    }
+}
+
+pub fn Model.close_work_info_sheet(mut m: Model) {
+    m.work_info_sheet = ""
+    m.view_rev = m.view_rev + 1u64
+}
+
+pub fn Model.request_work_personal(mut m: Model) {
+    if m.work_detail_id.len() == 0u64 { return }
+    if m.work_personal_loading { return }
+    m.work_personal_loading = true
+    m.work_personal_error = ""
+    let path = work_personal_path(m.work_detail_id.clone())
+    let req_id = m.outbox.enqueue("GET", path, "", "", .WorkPersonal)
+    if req_id == 0u64 {
+        m.work_personal_loading = false
+        m.work_personal_error = "A request is already in progress"
+    }
+}
+
+fn model_apply_personal(mut m: Model, p: WorkPersonal) {
+    m.personal_status = p.status.clone()
+    m.personal_score = p.score
+    m.personal_notes = p.notes.clone()
+    m.personal_draft_tags.clear()
+    for i in 0..p.tags.len() {
+        m.personal_draft_tags.push(p.tags[i].name.clone())
+    }
+    m.work_personal = .Some(p.clone())
+}
+
+pub fn Model.set_personal_status(mut m: Model, status: str) {
+    m.personal_status = status.trim().clone()
+    m.work_personal_error = ""
+}
+
+pub fn Model.set_personal_score(mut m: Model, score: u64) {
+    if score > 10u64 { return }
+    m.personal_score = score
+    m.work_personal_error = ""
+}
+
+pub fn Model.set_personal_notes(mut m: Model, value: str) {
+    m.personal_notes = value.clone()
+    m.work_personal_error = ""
+}
+
+pub fn Model.set_personal_tag_input(mut m: Model, value: str) {
+    m.personal_tag_input = value.clone()
+    m.work_personal_error = ""
+}
+
+pub fn Model.add_personal_tag_draft(mut m: Model) {
+    let name = m.personal_tag_input.trim().clone()
+    if name.len() == 0u64 { return }
+    if name.len() > 60u64 {
+        m.work_personal_error = "Tag names must be at most 60 characters"
+        return
+    }
+    if m.personal_draft_tags.len() >= 20u64 {
+        m.work_personal_error = "At most 20 tags are allowed per book"
+        return
+    }
+    let norm = std.text.ascii_lower_str(name.clone())
+    for i in 0..m.personal_draft_tags.len() {
+        if std.text.ascii_lower_str(m.personal_draft_tags[i].clone()) == norm {
+            m.personal_tag_input = ""
+            m.work_personal_error = "Tag is already attached"
+            return
+        }
+    }
+    m.personal_draft_tags.push(name)
+    m.personal_tag_input = ""
+    m.work_personal_error = ""
+}
+
+pub fn Model.remove_personal_tag_draft(mut m: Model, name: str) {
+    let norm = std.text.ascii_lower_str(name.trim().clone())
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..m.personal_draft_tags.len() {
+        if std.text.ascii_lower_str(m.personal_draft_tags[i].clone()) != norm {
+            out.push(m.personal_draft_tags[i].clone())
+        }
+    }
+    m.personal_draft_tags = move out
+    m.work_personal_error = ""
+}
+
+pub fn Model.save_work_personal(mut m: Model) {
+    if m.work_personal_busy || m.work_detail_id.len() == 0u64 { return }
+    m.work_personal_busy = true
+    m.work_personal_error = ""
+    m.work_personal_notice = ""
+    let body = work_personal_body(m.personal_status, m.personal_score, m.personal_notes, m.personal_draft_tags.clone())
+    let path = work_personal_path(m.work_detail_id.clone())
+    let req_id = m.outbox.enqueue("PATCH", path, body, m.csrf.clone(), .SavePersonal)
+    if req_id == 0u64 {
+        m.work_personal_busy = false
+        m.work_personal_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.set_work_edit_field(mut m: Model, field: str, value: str) {
+    if field == "artist" { m.work_edit_artist = value.clone() }
+    else if field == "publication_status" { m.work_edit_publication_status = value.clone() }
+    else if field == "language" { m.work_edit_language = value.clone() }
+    else if field == "original_language" { m.work_edit_original_language = value.clone() }
+    else if field == "content_rating" { m.work_edit_content_rating = value.clone() }
+    else if field == "external_links" { m.work_edit_external_links = value.clone() }
+    else if field == "alt_titles" { m.work_edit_alt_titles = value.clone() }
+    else if field == "genres" { m.work_edit_genres = value.clone() }
+    m.work_edit_error = ""
+}
+
+pub fn Model.toggle_work_edit_genre(mut m: Model, genre_name: str) {
+    let g = genre_name.trim().clone()
+    if g.len() == 0u64 { return }
+    let norm = std.text.ascii_lower_str(g.clone())
+    let current = split_authors(m.work_edit_genres.clone())
+    let out: Vec<str> = Vec.new<str>()
+    let found = false
+    for i in 0..current.len() {
+        if std.text.ascii_lower_str(current[i].clone()) == norm { found = true } else { out.push(current[i].clone()) }
+    }
+    if !found { out.push(g) }
+    m.work_edit_genres = join_authors(out)
+    m.work_edit_error = ""
+}
+
+pub fn Model.enter_history(mut m: Model) {
+    m.more_open = false
+    m.palette_open = false
+    m.manage_mode = true
+    m.screen = .History
+    m.view_rev = m.view_rev + 1u64
+    m.history_error = ""
+    m.history_notice = ""
+    m.history_clear_confirm = false
+    m.refresh_history()
+}
+
+pub fn Model.refresh_history(mut m: Model) {
+    if m.history_loading { return }
+    m.history_loading = true
+    m.history_loading_more = false
+    m.history_error = ""
+    m.history_notice = ""
+    let path = reading_history_path(m.history_query.clone(), Option.None, 50u64)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .HistoryList)
+    if req_id == 0u64 {
+        m.history_loading = false
+        m.history_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.submit_history_search(mut m: Model) {
+    m.history_loading = false
+    m.refresh_history()
+}
+
+pub fn Model.load_more_history(mut m: Model) {
+    if m.history_loading || m.history_loading_more { return }
+    let before = m.history_next_before
+    if before is .None { return }
+    m.history_loading = true
+    m.history_loading_more = true
+    m.history_error = ""
+    let path = reading_history_path(m.history_query.clone(), before, 50u64)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .HistoryList)
+    if req_id == 0u64 {
+        m.history_loading = false
+        m.history_loading_more = false
+        m.history_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.delete_history_entry(mut m: Model, id: str) {
+    if id.len() == 0u64 || m.history_busy_id.len() > 0u64 { return }
+    m.history_busy_id = id.clone()
+    m.history_error = ""
+    m.history_notice = ""
+    let path = reading_history_delete_path(id)
+    let req_id = m.outbox.enqueue("DELETE", path, "", m.csrf.clone(), .HistoryDelete)
+    if req_id == 0u64 {
+        m.history_busy_id = ""
+        m.history_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.ask_clear_history(mut m: Model) {
+    m.history_clear_confirm = true
+}
+
+pub fn Model.cancel_clear_history(mut m: Model) {
+    m.history_clear_confirm = false
+}
+
+pub fn Model.confirm_clear_history(mut m: Model) {
+    m.history_clear_confirm = false
+    if m.history_busy_id.len() > 0u64 { return }
+    m.history_busy_id = "clear".clone()
+    m.history_error = ""
+    m.history_notice = ""
+    let req_id = m.outbox.enqueue("DELETE", "/api/v1/reading/history", "", m.csrf.clone(), .HistoryClear)
+    if req_id == 0u64 {
+        m.history_busy_id = ""
+        m.history_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.enter_updates(mut m: Model) {
+    m.more_open = false
+    m.palette_open = false
+    m.manage_mode = true
+    m.screen = .Updates
+    m.view_rev = m.view_rev + 1u64
+    m.updates_error = ""
+    m.updates_notice = ""
+    m.refresh_updates()
+}
+
+pub fn Model.refresh_updates(mut m: Model) {
+    if m.updates_loading { return }
+    m.updates_loading = true
+    m.updates_loading_more = false
+    m.updates_error = ""
+    let path = updates_path(100u64, Option.None, false, "")
+    let req_id = m.outbox.enqueue("GET", path, "", "", .UpdatesList)
+    if req_id == 0u64 {
+        m.updates_loading = false
+        m.updates_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.load_more_updates(mut m: Model) {
+    if m.updates_loading || m.updates_loading_more { return }
+    let before = m.updates_next_before
+    if before is .None { return }
+    m.updates_loading = true
+    m.updates_loading_more = true
+    m.updates_error = ""
+    let path = updates_path(100u64, before, false, "")
+    let req_id = m.outbox.enqueue("GET", path, "", "", .UpdatesList)
+    if req_id == 0u64 {
+        m.updates_loading = false
+        m.updates_loading_more = false
+        m.updates_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_updates_sources(mut m: Model) {
+    if m.updates_refreshing { return }
+    m.updates_refreshing = true
+    m.updates_error = ""
+    m.updates_notice = ""
+    let path = sources_refresh_chapters_path()
+    let req_id = m.outbox.enqueue("POST", path, "", m.csrf.clone(), .SourcesRefreshAll)
+    if req_id == 0u64 {
+        m.updates_refreshing = false
+        m.updates_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.mark_update_read(mut m: Model, id: str, read: bool) {
+    if id.len() == 0u64 || m.updates_busy_id.len() > 0u64 { return }
+    m.updates_busy_id = id.clone()
+    m.updates_pending_read = read
+    m.updates_error = ""
+    m.updates_notice = ""
+    let body = update_read_body(read)
+    let path = update_path(id)
+    let req_id = m.outbox.enqueue("PATCH", path, body, m.csrf.clone(), .UpdateRead)
+    if req_id == 0u64 {
+        m.updates_busy_id = ""
+        m.updates_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.mark_all_updates_read(mut m: Model) {
+    if m.updates_busy_id.len() > 0u64 { return }
+    m.updates_busy_id = "all".clone()
+    m.updates_error = ""
+    m.updates_notice = ""
+    let req_id = m.outbox.enqueue("POST", "/api/v1/updates/read-all", "", m.csrf.clone(), .UpdatesReadAll)
+    if req_id == 0u64 {
+        m.updates_busy_id = ""
+        m.updates_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.resume_history_entry(mut m: Model, work_id: str, chapter_id: str) {
+    let wid = work_id.trim().clone()
+    if wid.len() == 0u64 { return }
+    let cid = chapter_id.trim().clone()
+    if m.work_detail_id == wid && m.work_detail_loaded && m.work_detail.is_some() {
+        if cid.len() > 0u64 {
+            let found = false
+            for i in 0..m.work_chapters.len() {
+                if m.work_chapters[i].id == cid { found = true }
+            }
+            if found {
+                m.open_chapter_reader(cid)
+                return
+            }
+        }
+        m.pending_reader_chapter_id = cid
+        m.refresh_work_chapters()
+        return
+    }
+    m.open_work(wid)
+    m.pending_reader_chapter_id = cid
+}
+
+pub fn Model.open_update_entry(mut m: Model, work_id: str, chapter_id: str, update_id: str) {
+    let mark = update_id.trim().len() > 0u64
+    if mark {
+        for i in 0..m.updates_items.len() {
+            if m.updates_items[i].id == update_id && !m.updates_items[i].read {
+                m.mark_update_read(update_id.clone(), true)
+            }
+        }
+    }
+    m.resume_history_entry(work_id, chapter_id)
+}
+
+pub fn Model.filtered_updates(m: Model) -> Vec<UpdateEntry> {
+    let out: Vec<UpdateEntry> = Vec.new<UpdateEntry>()
+    for i in 0..m.updates_items.len() {
+        let e = m.updates_items[i].clone()
+        if m.updates_filter_unread && e.read { continue }
+        if m.updates_filter_kind.len() > 0u64 && e.media_kind != m.updates_filter_kind { continue }
+        if m.updates_filter_source.len() > 0u64 && e.source_id != m.updates_filter_source { continue }
+        if m.updates_filter_downloaded && !offline_is_downloaded(m, e.chapter_id.clone()) { continue }
+        out.push(e)
+    }
+    out
+}
+
+pub fn history_day_label(ms: i64) -> str {
+    if ms <= 0i64 { return "Unknown date".clone() }
+    let secs = ms / 1000i64
+    let z = secs / 86400i64 + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y2 = if m <= 2i64 { y + 1i64 } else { y }
+    let out = ""
+    out.push_u64(y2.to_u64())
+    out.push("-")
+    if m < 10i64 { out.push("0") }
+    out.push_u64(m.to_u64())
+    out.push("-")
+    if d < 10i64 { out.push("0") }
+    out.push_u64(d.to_u64())
+    out
+}
+
+pub fn Model.request_work_reading(mut m: Model) {
+    if m.work_detail_id.len() == 0 { return }
+    m.work_reading_loading = true
+    m.work_reading_error = ""
+    let path = work_reading_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .WorkReading)
+    if req_id == 0u64 {
+        m.work_reading_loading = false
+        m.work_reading_error = "A request is already in progress"
+    }
+}
+
+
+pub fn Model.reset_chapter_state(mut m: Model) {
+    m.work_chapters.clear()
+    m.work_chapters_loading = false
+    m.work_chapters_loaded = false
+    m.work_chapters_error = ""
+    m.work_next_chapter_id = ""
+    m.work_media_kind_draft = ""
+    m.new_chapter_number = ""
+    m.new_chapter_label = ""
+    m.new_chapter_title = ""
+    m.chapter_busy = false
+    m.chapter_error = ""
+    m.chapter_pending_id = ""
+    m.chapter_pending_status = ""
+    m.chapter_batch_ids.clear()
+    m.chapter_batch_status = ""
+    m.chapter_select_mode = false
+    m.selected_chapter_ids.clear()
+    m.chapter_filter = "all".clone()
+    m.chapter_sort = ""
+    m.chapter_search = ""
+    m.chapters_sync_busy = false
+    m.chapters_sync_note = ""
+    m.chapters_sync_error = ""
+    m.work_chapters_sheet_open = false
+}
+
+pub fn Model.request_work_chapters(mut m: Model) {
+    if m.screen != .WorkDetail || m.work_detail_id.len() == 0 { return }
+    if m.work_chapters_loading { return }
+    m.work_chapters_loading = true
+    m.work_chapters_error = ""
+    let path = work_chapters_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .WorkChapters)
+    if req_id == 0u64 {
+        m.work_chapters_loading = false
+    }
+}
+
+pub fn Model.refresh_work_chapters(mut m: Model) {
+    if m.work_detail_id.len() == 0 { return }
+    m.work_chapters_loaded = false
+    if !m.work_chapters_loading { m.request_work_chapters() }
+}
+
+pub fn Model.sync_work_chapters(mut m: Model) {
+    if m.chapters_sync_busy { return }
+    if m.work_detail_id.len() == 0u64 {
+        m.chapters_sync_error = "Open a book first"
+        return
+    }
+    m.chapters_sync_busy = true
+    m.chapters_sync_note = ""
+    m.chapters_sync_error = ""
+    let path = work_chapters_sync_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("POST", path, "", m.csrf, .WorkChaptersSync)
+    if req_id == 0u64 {
+        m.chapters_sync_busy = false
+        m.chapters_sync_error = "A request is already in progress"
+    }
+}
+
+fn Model.maybe_request_chapters(mut m: Model) {
+    if m.screen != .WorkDetail || !m.work_detail_loaded || m.work_detail.is_none() { return }
+    if !m.work_chapters_loaded && !m.work_chapters_loading { m.request_work_chapters() }
+}
+
+pub fn Model.set_work_media_kind_draft(mut m: Model, kind: str) {
+    m.work_media_kind_draft = normalize_media_kind(kind)
+    m.work_edit_error = ""
+}
+
+pub fn Model.current_media_kind(m: Model) -> str {
+    match m.work_detail.clone() {
+        .Some(w) => normalize_media_kind(w.media_kind),
+        .None => "book".clone(),
+    }
+}

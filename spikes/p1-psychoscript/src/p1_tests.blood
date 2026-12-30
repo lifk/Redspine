@@ -1,0 +1,206 @@
+/// Offline validation tests for the P1 embedded PsychoScript prototype.
+namespace p1
+
+priv struct P1MockState {
+    body: Vec<u8>
+    requests: Vec<ps.FetchRequest>
+}
+
+priv service P1MockCtrl {
+    fn reset()
+    fn record(req: ps.FetchRequest)
+    fn body() -> Vec<u8>
+    fn count() -> u64
+    fn header(idx: u64, name: str) -> str
+    fn url(idx: u64) -> str
+}
+
+priv layer P1MockCtrlMem: P1MockCtrl {
+    let st: std.sync.Shared<std.sync.Mutex<P1MockState>> =
+        std.sync.Shared.new_mutex<P1MockState>(P1MockState { body: [], requests: [] })
+
+    fn reset() {
+        std.sync.Shared.with_mutex<P1MockState, ()>(st, |mut s: P1MockState| {
+            s.body = [0u8, 0u8, 0u8, 42u8]
+            s.requests = []
+        })
+    }
+    fn record(req: ps.FetchRequest) {
+        std.sync.Shared.with_mutex<P1MockState, ()>(st, |mut s: P1MockState| {
+            s.requests.push(req.clone())
+        })
+    }
+    fn body() -> Vec<u8> {
+        std.sync.Shared.with_mutex<P1MockState, Vec<u8>>(st, |mut s: P1MockState| -> Vec<u8> {
+            s.body.clone()
+        })
+    }
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<P1MockState, u64>(st, |mut s: P1MockState| -> u64 {
+            s.requests.len()
+        })
+    }
+    fn header(idx: u64, name: str) -> str {
+        std.sync.Shared.with_mutex<P1MockState, str>(st, |mut s: P1MockState| -> str {
+            if idx >= s.requests.len() { return "".clone() }
+            let low: str = std.text.ascii_lower_str(name.trim().clone())
+            for i in 0..s.requests[idx].headers.len() {
+                if std.text.ascii_lower_str(s.requests[idx].headers[i].name.trim().clone()) == low {
+                    return s.requests[idx].headers[i].value.clone()
+                }
+            }
+            "".clone()
+        })
+    }
+    fn url(idx: u64) -> str {
+        std.sync.Shared.with_mutex<P1MockState, str>(st, |mut s: P1MockState| -> str {
+            if idx >= s.requests.len() { return "".clone() }
+            s.requests[idx].url.clone()
+        })
+    }
+}
+
+priv layer P1MockHost: ps.Host needs { P1MockCtrl } {
+    fn call(_name: str, _args: Vec<ps.Value>) -> ps.Return {
+        ps.Return.Fail { failure: ps.failure("HostFailure", "mock host has no functions") }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("NotFound", "mock host has no resolvers") }
+    }
+    fn module(_name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "mock host has no modules") }
+    }
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse {
+        P1MockCtrl.record(req)
+        let body: Vec<u8> = P1MockCtrl.body()
+        ps.FetchResponse.Ok {
+            status: 206u32,
+            status_text: "Partial Content".clone(),
+            headers: [
+                ps.FetchHeader { name: "content-range".clone(), value: "bytes 0-3/100".clone() },
+                ps.FetchHeader { name: "content-type".clone(), value: "application/x-nozomi".clone() },
+            ],
+            body: body,
+        }
+    }
+}
+
+test "p1 url parsing and allowlist rules" {
+    match parse_https_url("https://LTN.gold-usergeneratedcontent.net/index-english.nozomi?x=1") {
+        .Some(u) => {
+            assert u.host == "ltn.gold-usergeneratedcontent.net"
+            assert u.port == 443u32
+            assert u.path == "/index-english.nozomi?x=1"
+        },
+        .None => assert false,
+    }
+    assert parse_https_url("http://hitomi.la/".clone()) is .None
+    assert parse_https_url("https://hitomi.la:8443/".clone()) is .None
+    assert parse_https_url("https://user@hitomi.la/".clone()) is .None
+    let rules: Vec<str> = ["hitomi.la".clone(), "*.gold-usergeneratedcontent.net".clone()]
+    assert host_allowed("hitomi.la".clone(), rules.clone())
+    assert host_allowed("ltn.gold-usergeneratedcontent.net".clone(), rules.clone())
+    assert host_allowed("a1.gold-usergeneratedcontent.net".clone(), rules.clone())
+    assert !host_allowed("gold-usergeneratedcontent.net".clone(), rules.clone())
+    assert !host_allowed("evil.example".clone(), rules.clone())
+    assert !host_allowed("hitomi.la.evil.example".clone(), rules.clone())
+    assert !host_allowed("127.0.0.1".clone(), ["127.0.0.1".clone()])
+    assert !host_allowed("localhost".clone(), ["localhost".clone()])
+}
+
+test "p1 embedded VM runs pure JS typed arrays and enforces max_steps" {
+    provide { ps.NoHost, ps.InternalSecrets, std.sys.Host } {
+        let spec: ps.RunSpec = ps.run_spec_default()
+        let out: ps.Outcome = ps.run_pure(spec, ps.Script {
+            name: "pure.js".clone(),
+            code: "const b = new Uint8Array([0,0,0,42]); const dv = new DataView(b.buffer); return JSON.stringify({n: dv.getUint32(0, false), sum: [1,2,3].reduce((a,x)=>a+x,0)});",
+        })
+        match out.result {
+            .Done { value } => match ps.Value.text(value) {
+                .Some(s) => {
+                    assert s.contains("\"n\":42".clone())
+                    assert s.contains("\"sum\":6".clone())
+                },
+                .None => assert false,
+            },
+            .Failed { error } => {
+                std.sys.Stdio.eprintln("pure failed: ${error.kind}: ${error.message}")
+                assert false
+            },
+        }
+
+        let lim_spec: ps.RunSpec = ps.run_spec_default()
+        lim_spec.limits.max_steps = Option.Some(5_000u64)
+        let lim_out: ps.Outcome = ps.run_pure(lim_spec, ps.Script {
+            name: "spin.js".clone(),
+            code: "while (true) {}",
+        })
+        match lim_out.result {
+            .Failed { error } => assert error.message.len() > 0u64,
+            .Done { .. } => assert false,
+        }
+    }
+}
+
+test "p1 mock fetch bridge returns Range binary body and crypto digest works with no OS" {
+    provide { P1MockCtrlMem, P1MockHost, ps.InternalSecrets, std.sys.Host } {
+        P1MockCtrl.reset()
+        let spec: ps.RunSpec = ps.run_spec_default()
+        spec.std = Option.Some(ps.Std { cwd: "/tmp".clone(), user_agent: "p1-test/0.1".clone() })
+        spec.limits.timeout_ms = Option.Some(10_000u64)
+        spec.limits.max_steps = Option.Some(1_000_000u64)
+        let out: ps.Outcome = ps.run_pure(spec, ps.Script {
+            name: "mock_fetch.js".clone(),
+            code: """
+const r = await fetch("https://mock.example/index-english.nozomi", {
+  headers: { "Range": "bytes=0-3", "Referer": "https://hitomi.la/" }
+});
+const b = new Uint8Array(await r.arrayBuffer());
+const dv = new DataView(b.buffer);
+const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("abc")));
+return JSON.stringify({
+  status: r.status,
+  id: dv.getUint32(0, false),
+  range: r.headers.get("content-range"),
+  bytes: b.length,
+  sha0: d[0]
+});
+""",
+        })
+        match out.result {
+            .Done { value } => match ps.Value.text(value) {
+                .Some(s) => {
+                    assert s.contains("\"status\":206".clone())
+                    assert s.contains("\"id\":42".clone())
+                    assert s.contains("\"range\":\"bytes 0-3/100\"".clone())
+                    assert s.contains("\"bytes\":4".clone())
+                    assert s.contains("\"sha0\":186".clone())
+                },
+                .None => assert false,
+            },
+            .Failed { error } => {
+                std.sys.Stdio.eprintln("mock fetch failed: ${error.kind}: ${error.message}")
+                assert false
+            },
+        }
+        assert P1MockCtrl.count() == 1u64
+        assert P1MockCtrl.url(0u64) == "https://mock.example/index-english.nozomi"
+        assert P1MockCtrl.header(0u64, "range".clone()) == "bytes=0-3"
+        assert P1MockCtrl.header(0u64, "referer".clone()) == "https://hitomi.la/"
+    }
+}
+
+test "p1 host fetch controller enforces request budget and tracks bytes" {
+    provide { P1FetchCtrlMem, std.sys.Host } {
+        P1FetchCtrl.configure(["hitomi.la".clone()], 2u64, 1_048_576u64, 10_000u32)
+        assert P1FetchCtrl.begin("GET".clone(), "https://hitomi.la/a".clone()) is .None
+        assert P1FetchCtrl.begin("GET".clone(), "https://hitomi.la/b".clone()) is .None
+        assert P1FetchCtrl.begin("GET".clone(), "https://hitomi.la/c".clone()) is .Some(_)
+        P1FetchCtrl.finish(120u64, 5u64, "OK".clone())
+        let stats: (u64, u64, u64) = P1FetchCtrl.request_budget()
+        assert stats.0 == 2u64 && stats.1 == 120u64 && stats.2 == 5u64
+        assert P1FetchCtrl.log_lines().len() == 3u64
+    }
+}

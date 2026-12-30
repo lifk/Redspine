@@ -15,6 +15,14 @@ struct QuarantineState {
     dir: str,
 }
 
+@derive(Copy)
+struct CorpusCacheState {
+    valid: bool,
+    updated_ms: i64,
+    doc_count: u64,
+    stats: redspine_store.CorpusStats,
+}
+
 pub service ServerEnv {
     fn port() -> u16;
     fn secure_cookie() -> bool;
@@ -26,11 +34,22 @@ pub service ServerEnv {
     fn login_blocked(key: str, now_s: u64) -> bool;
     fn note_login_failure(key: str, now_s: u64);
     fn clear_login_failures(key: str);
+    fn cached_corpus_stats(now_ms: i64, doc_count: u64) -> Option<redspine_store.CorpusStats>;
+    fn store_corpus_stats(now_ms: i64, doc_count: u64, stats: redspine_store.CorpusStats);
 }
 
 pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: str, jobs_subprocess: bool): ServerEnv {
     let state: std.sync.Mutex<RateState> = std.sync.Mutex.new<RateState>(RateState { failures: Map.new<str, FailureBucket>() })
     let quarantine: std.sync.Mutex<QuarantineState> = std.sync.Mutex.new<QuarantineState>(QuarantineState { dir: "" })
+    let corpus_cache: std.sync.Mutex<CorpusCacheState> = std.sync.Mutex.new<CorpusCacheState>(CorpusCacheState {
+        valid: false,
+        updated_ms: 0i64,
+        doc_count: 0u64,
+        stats: redspine_store.CorpusStats {
+            doc_count: 0u64, avg_title: 1.0, avg_subtitle: 1.0, avg_authors: 1.0,
+            avg_contributors: 1.0, avg_series: 1.0, avg_genres: 1.0, avg_tags: 1.0, avg_description: 1.0,
+        },
+    })
 
     fn port() -> u16 {
         port
@@ -77,7 +96,32 @@ pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: 
 
     fn note_login_failure(key: str, now_s: u64) {
         std.sync.Mutex.with<RateState, ()>(state, |mut s: RateState| {
-            if s.failures.len() > 4096u64 { s.failures.clear() }
+            if s.failures.len() >= 4096u64 {
+                // Prune expired buckets instead of clearing active lockouts (prevents flood bypass).
+                let expired: Vec<str> = Vec.new<str>()
+                for (k, b) in s.failures.entries() {
+                    if now_s < b.window_start_s || now_s - b.window_start_s >= 60u64 {
+                        expired.push(k.clone())
+                    }
+                }
+                for i in 0..expired.len() {
+                    let _ = s.failures.remove(expired[i].clone())
+                }
+                // If still full of active entries and this is a brand-new username, only evict
+                // low-count non-blocked entries rather than wiping blocked accounts.
+                if s.failures.len() >= 4096u64 && s.failures.get_view(key) is .None {
+                    let evict: Vec<str> = Vec.new<str>()
+                    for (k, b) in s.failures.entries() {
+                        if b.count < 10u64 {
+                            evict.push(k.clone())
+                            if evict.len() >= 64u64 { break }
+                        }
+                    }
+                    for i in 0..evict.len() {
+                        let _ = s.failures.remove(evict[i].clone())
+                    }
+                }
+            }
             let next: FailureBucket = match s.failures.get_view(key) {
                 .Some(b) => {
                     if now_s >= b.window_start_s && now_s - b.window_start_s < 60u64 {
@@ -88,13 +132,34 @@ pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: 
                 },
                 .None => FailureBucket { count: 1u64, window_start_s: now_s },
             }
-            s.failures.insert(key.clone(), move next)
+            if s.failures.len() < 4096u64 || s.failures.get_view(key) is .Some(_) {
+                s.failures.insert(key.clone(), move next)
+            }
         })
     }
 
     fn clear_login_failures(key: str) {
         std.sync.Mutex.with<RateState, ()>(state, |mut s: RateState| {
             let _ = s.failures.remove(key)
+        })
+    }
+
+    fn cached_corpus_stats(now_ms: i64, doc_count: u64) -> Option<redspine_store.CorpusStats> {
+        std.sync.Mutex.with<CorpusCacheState, Option<redspine_store.CorpusStats>>(corpus_cache, |mut c: CorpusCacheState| -> Option<redspine_store.CorpusStats> {
+            if c.valid && c.doc_count == doc_count && now_ms >= c.updated_ms && now_ms - c.updated_ms < 60_000i64 {
+                Option.Some(c.stats)
+            } else {
+                Option.None
+            }
+        })
+    }
+
+    fn store_corpus_stats(now_ms: i64, doc_count: u64, stats: redspine_store.CorpusStats) {
+        std.sync.Mutex.with<CorpusCacheState, ()>(corpus_cache, |mut c: CorpusCacheState| {
+            c.valid = true
+            c.updated_ms = now_ms
+            c.doc_count = doc_count
+            c.stats = stats
         })
     }
 }
@@ -121,6 +186,7 @@ pub struct SessionRow {
     pub csrf_token: str,
     pub expires_at_s: i64,
     pub revoked_at: i64,
+    pub last_seen_at: i64,
     pub username: str,
     pub role: str,
 }
@@ -132,6 +198,7 @@ pub struct DeviceAuthRow {
     pub username: str,
     pub role: str,
     pub revoked_at: i64,
+    pub last_seen_at: i64,
 }
 
 @derive(sql.Row)
@@ -198,22 +265,22 @@ pub fn create_owner(
     now_ms: i64,
 ) -> SetupOutcome needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> SetupOutcome {
-        let count: i64 = tx.scalar(spike_store.q("SELECT count(*) FROM users WHERE deleted_at IS NULL", []))?
+        let count: i64 = tx.scalar(redspine_store.q("SELECT count(*) FROM users WHERE deleted_at IS NULL", []))?
         if count > 0i64 {
             return SetupOutcome.AlreadyInitialized
         }
-        let _ = tx.exec(spike_store.q(
+        let _ = tx.exec(redspine_store.q(
             "INSERT INTO users (id, username, display_name, role, created_at, updated_at) VALUES (?, ?, ?, 'admin', ?, ?)",
             [sql.text(user_id.clone()), sql.text(username.clone()), sql.text(username.clone()), sql.int(now_ms), sql.int(now_ms)],
         ))?
-        let _ = tx.exec(spike_store.q(
+        let _ = tx.exec(redspine_store.q(
             "INSERT INTO user_credentials (user_id, password_hash, updated_at) VALUES (?, ?, ?)",
             [sql.text(user_id.clone()), sql.text(password_hash.clone()), sql.int(now_ms)],
         ))?
         match server_name {
             .Some(v) => {
                 if v.len() > 0u64 {
-                    let _ = tx.exec(spike_store.q(
+                    let _ = tx.exec(redspine_store.q(
                         "INSERT INTO server_meta (key, value) VALUES ('server_name', ?)",
                         [sql.text(v)],
                     ))?
@@ -225,7 +292,7 @@ pub fn create_owner(
             .Some(v) => {
                 let t: str = v.trim().clone()
                 if t.len() > 0u64 {
-                    let _ = tx.exec(spike_store.q(
+                    let _ = tx.exec(redspine_store.q(
                         "INSERT INTO server_meta (key, value) VALUES ('library_name', ?)",
                         [sql.text(t.clone())],
                     ))?
@@ -237,7 +304,7 @@ pub fn create_owner(
             .None => "My Library".clone(),
         }
         let default_library_id: str = "lib-${user_id}"
-        let _ = tx.exec(spike_store.q(
+        let _ = tx.exec(redspine_store.q(
             "INSERT INTO personal_collection (id, user_id, kind, name, description, sort_order, created_at, updated_at) VALUES (?, ?, 'library', ?, '', 0, ?, ?)",
             [sql.text(default_library_id), sql.text(user_id.clone()), sql.text(default_library_name), sql.int(now_ms), sql.int(now_ms)],
         ))?
@@ -269,7 +336,7 @@ pub fn create_session(
 
 pub fn lookup_session(token_hash: str) -> Option<SessionRow> needs { sql.Db } fails { sql.Error } {
     sql.query_opt<SessionRow>(
-        "SELECT s.token_hash AS token_hash, s.user_id AS user_id, s.csrf_token AS csrf_token, s.expires_at_s AS expires_at_s, COALESCE(s.revoked_at, 0) AS revoked_at, u.username AS username, u.role AS role FROM web_session s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND u.deleted_at IS NULL LIMIT 1",
+        "SELECT s.token_hash AS token_hash, s.user_id AS user_id, s.csrf_token AS csrf_token, s.expires_at_s AS expires_at_s, COALESCE(s.revoked_at, 0) AS revoked_at, COALESCE(s.last_seen_at, 0) AS last_seen_at, u.username AS username, u.role AS role FROM web_session s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND u.deleted_at IS NULL LIMIT 1",
         [sql.text(token_hash)],
     )?
 }
@@ -315,7 +382,7 @@ pub fn pair_device(
     now_s: u64,
 ) -> PairOutcome needs { sql.Db } fails { sql.Error } {
     sql.tx_write(|mut tx: sql.Tx| -> PairOutcome {
-        let code_row: Option<PairCodeRow> = tx.query_opt<PairCodeRow>(spike_store.q(
+        let code_row: Option<PairCodeRow> = tx.query_opt<PairCodeRow>(redspine_store.q(
             "SELECT user_id AS user_id, expires_at_s AS expires_at_s, COALESCE(used_at, 0) AS used_at FROM pairing_code WHERE code_hash = ? LIMIT 1",
             [sql.text(code_hash.clone())],
         ))?
@@ -326,7 +393,7 @@ pub fn pair_device(
         if row.used_at != 0i64 || row.expires_at_s <= now_s.to_i64() {
             return PairOutcome.InvalidCode
         }
-        let user_opt: Option<UserRow> = tx.query_opt<UserRow>(spike_store.q(
+        let user_opt: Option<UserRow> = tx.query_opt<UserRow>(redspine_store.q(
             "SELECT id AS id, username AS username, role AS role FROM users WHERE id = ? AND deleted_at IS NULL LIMIT 1",
             [sql.text(row.user_id.clone())],
         ))?
@@ -334,14 +401,14 @@ pub fn pair_device(
             .Some(u) => u,
             .None => return PairOutcome.InvalidCode,
         }
-        let changed: i64 = tx.exec(spike_store.q(
+        let changed: i64 = tx.exec(redspine_store.q(
             "UPDATE pairing_code SET used_at = ? WHERE code_hash = ? AND used_at IS NULL",
             [sql.int(now_ms), sql.text(code_hash.clone())],
         ))?
         if changed != 1i64 {
             return PairOutcome.InvalidCode
         }
-        let _ = tx.exec(spike_store.q(
+        let _ = tx.exec(redspine_store.q(
             "INSERT INTO devices (id, user_id, name, token_hash, platform, app_version, last_seen_at, revoked_at, created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?)",
             [
                 sql.text(device_id.clone()),
@@ -359,7 +426,7 @@ pub fn pair_device(
 
 pub fn lookup_device_auth(token_hash: str) -> Option<DeviceAuthRow> needs { sql.Db } fails { sql.Error } {
     sql.query_opt<DeviceAuthRow>(
-        "SELECT d.id AS id, d.user_id AS user_id, u.username AS username, u.role AS role, COALESCE(d.revoked_at, 0) AS revoked_at FROM devices d JOIN users u ON u.id = d.user_id WHERE d.token_hash = ? AND u.deleted_at IS NULL LIMIT 1",
+        "SELECT d.id AS id, d.user_id AS user_id, u.username AS username, u.role AS role, COALESCE(d.revoked_at, 0) AS revoked_at, COALESCE(d.last_seen_at, 0) AS last_seen_at FROM devices d JOIN users u ON u.id = d.user_id WHERE d.token_hash = ? AND u.deleted_at IS NULL LIMIT 1",
         [sql.text(token_hash)],
     )?
 }

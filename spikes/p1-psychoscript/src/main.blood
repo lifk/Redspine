@@ -1,0 +1,137 @@
+/// P1 live probe: run a Hitomi-like JS script through PsychoScript + Redspine egress bridge.
+namespace p1
+
+pub const HITOMI_PROBE_JS: str = """
+const L = "https://ltn.gold-usergeneratedcontent.net";
+const r1 = await fetch(L + "/index-english.nozomi", {
+  headers: { "Range": "bytes=0-99", "Referer": "https://hitomi.la/" }
+});
+const buf = new Uint8Array(await r1.arrayBuffer());
+const ids = [];
+for (let i = 0; i + 3 < buf.length; i += 4) {
+  const id = ((buf[i] << 24) | (buf[i + 1] << 16) | (buf[i + 2] << 8) | buf[i + 3]) >>> 0;
+  if (id > 0) ids.push(id);
+}
+const id = ids[0];
+const r2 = await fetch(L + "/galleries/" + id + ".js", {
+  headers: { "Referer": "https://hitomi.la/" }
+});
+const gt = await r2.text();
+const g = JSON.parse(gt.slice(gt.indexOf("{")));
+const r3 = await fetch(L + "/gg.js", { headers: { "Referer": "https://hitomi.la/" } });
+const gg = await r3.text();
+const bpos = gg.indexOf("b: '");
+const rest = gg.slice(bpos + 4);
+const common = rest.slice(0, rest.indexOf("'"));
+const opos = gg.indexOf("var o = ");
+let defaultO = 0;
+if (opos >= 0) defaultO = parseInt(gg.slice(opos + 8, opos + 9), 10);
+const file = g.files[0];
+const hash = file.hash;
+const tail = hash.slice(-3);
+const imageId = parseInt(tail[2] + tail[0] + tail[1], 16);
+let subOffset = defaultO;
+if (gg.indexOf("case " + imageId + ":") >= 0) {
+  const sw = gg.indexOf("switch (g)");
+  if (sw >= 0) {
+    const op = gg.indexOf("o = ", sw);
+    if (op >= 0) {
+      const digit = parseInt(gg.slice(op + 4, op + 5), 10);
+      if (digit >= 0) subOffset = digit;
+    }
+  }
+}
+const sub = "a" + (subOffset + 1);
+const imgUrl = "https://" + sub + ".gold-usergeneratedcontent.net/" + common + imageId + "/" + hash + "." + (file.hasavif ? "avif" : "webp");
+const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("solo leveling")));
+let shaPrefix = "";
+for (let i = 0; i < 4; i++) shaPrefix += digest[i].toString(16).padStart(2, "0");
+const r4 = await fetch(imgUrl, { headers: { "Referer": "https://hitomi.la/" } });
+const imgBytes = await r4.arrayBuffer();
+return JSON.stringify({
+  nozomi_status: r1.status,
+  nozomi_range: r1.headers.get("content-range"),
+  ids: ids.slice(0, 4),
+  gallery_status: r2.status,
+  gallery_title: g.title,
+  gallery_type: g.type,
+  gallery_files: g.files.length,
+  gg_status: r3.status,
+  gg_bytes: gg.length,
+  common: common,
+  default_o: defaultO,
+  sub_offset: subOffset,
+  image_id: imageId,
+  image_url: imgUrl,
+  image_status: r4.status,
+  image_bytes: imgBytes.byteLength,
+  sha_prefix: shaPrefix
+});
+"""
+
+fn print_outcome(label: str, out: ps.Outcome) needs { std.sys.Stdio } {
+    match out.result {
+        .Done { value } => {
+            match ps.Value.text(value) {
+                .Some(s) => std.sys.Stdio.eprintln("${label}: DONE ${s}"),
+                .None => std.sys.Stdio.eprintln("${label}: DONE <non-string value>"),
+            }
+        },
+        .Failed { error } => {
+            std.sys.Stdio.eprintln("${label}: FAILED ${error.kind}: ${error.message} at ${error.line}:${error.column}")
+        },
+    }
+    for i in 0..out.logs.len() {
+        std.sys.Stdio.eprintln("${label} log[${i}]: ${out.logs[i]}")
+    }
+}
+
+fn run_probe() -> u8 needs { ps.Host, ps.Secrets, P1FetchCtrl, std.sys.Clock, std.sys.Stdio } {
+    let allowed: Vec<str> = [
+        "hitomi.la".clone(),
+        "ltn.gold-usergeneratedcontent.net".clone(),
+        "*.gold-usergeneratedcontent.net".clone(),
+    ]
+    P1FetchCtrl.configure(allowed, 12u64, 1_048_576u64, 10_000u32)
+
+    let spec: ps.RunSpec = ps.run_spec_default()
+    spec.std = Option.Some(ps.Std { cwd: "/tmp".clone(), user_agent: "Redspine-P1/0.1".clone() })
+    spec.limits.timeout_ms = Option.Some(20_000u64)
+    spec.limits.max_steps = Option.Some(5_000_000u64)
+    spec.limits.max_heap_bytes = Option.Some(64_000_000u64)
+    spec.limits.max_output_bytes = Option.Some(1_000_000u64)
+    spec.limits.max_result_bytes = Option.Some(1_000_000u64)
+
+    let t0: u64 = std.sys.Clock.now()
+    let out: ps.Outcome = ps.run_pure(spec, ps.Script { name: "hitomi_probe.js".clone(), code: HITOMI_PROBE_JS.clone() })
+    let t1: u64 = std.sys.Clock.now()
+    print_outcome("hitomi-probe".clone(), out)
+    let elapsed_ms: u64 = (t1 - t0) / 1_000_000u64
+    let stats: (u64, u64, u64) = P1FetchCtrl.request_budget()
+    let vm_overhead_ms: u64 = if elapsed_ms > stats.2 { elapsed_ms - stats.2 } else { 0u64 }
+    std.sys.Stdio.eprintln("hitomi-probe timing: total=${elapsed_ms} ms host_network=${stats.2} ms vm_overhead=${vm_overhead_ms} ms requests=${stats.0} bytes=${stats.1}")
+    let logs: Vec<str> = P1FetchCtrl.log_lines()
+    for i in 0..logs.len() {
+        std.sys.Stdio.eprintln("hitomi-probe fetch[${i}]: ${logs[i]}")
+    }
+
+    // Negative check: non-allowlisted host must be blocked before any egress connection.
+    P1FetchCtrl.configure(["hitomi.la".clone()], 3u64, 1_048_576u64, 10_000u32)
+    let neg_spec: ps.RunSpec = ps.run_spec_default()
+    neg_spec.std = Option.Some(ps.Std { cwd: "/tmp".clone(), user_agent: "Redspine-P1/0.1".clone() })
+    neg_spec.limits.max_steps = Option.Some(1_000_000u64)
+    let neg: ps.Outcome = ps.run_pure(neg_spec, ps.Script {
+        name: "blocked_probe.js".clone(),
+        code: "try { await fetch('https://example.com/'); return 'NOT_BLOCKED'; } catch (e) { return 'BLOCKED:' + e.message; }",
+    })
+    print_outcome("blocked-probe".clone(), neg)
+    let neg_stats: (u64, u64, u64) = P1FetchCtrl.request_budget()
+    std.sys.Stdio.eprintln("blocked-probe requests=${neg_stats.0}")
+    return 0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    return provide { P1FetchCtrlMem, P1Host, ps.InternalSecrets, redspine_egress.TlsNative, std.mem.Arena } {
+        run_probe()
+    }
+}

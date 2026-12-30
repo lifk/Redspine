@@ -195,7 +195,7 @@ export function createAnnouncer(politeEl, assertiveEl) {
   return { announce, destroy }
 }
 
-const AUTHENTICATED_SCREENS = new Set(['home', 'catalog', 'explore', 'work', 'imports', 'jobs', 'devices', 'options', 'shell'])
+const AUTHENTICATED_SCREENS = new Set(['home', 'catalog', 'explore', 'work', 'imports', 'jobs', 'devices', 'options', 'stats', 'history', 'updates', 'sources', 'shell'])
 const SHELL_SCREEN_META = {
   home: { label: 'Home', nav: 'Home' },
   catalog: { label: 'Library', nav: 'Library' },
@@ -205,6 +205,10 @@ const SHELL_SCREEN_META = {
   jobs: { label: 'Activity', nav: 'Activity' },
   devices: { label: 'Devices', nav: 'Devices' },
   options: { label: 'Options', nav: 'Options' },
+  stats: { label: 'Reading stats', nav: 'Stats' },
+  history: { label: 'History', nav: 'History' },
+  updates: { label: 'Updates', nav: 'Updates' },
+  sources: { label: 'Sources', nav: 'Explore' },
   setup: { label: 'Set up', nav: '' },
   login: { label: 'Sign in', nav: '' },
   boot: { label: 'Loading', nav: '' },
@@ -231,7 +235,7 @@ function navLabelForValue(value) {
 // Derives a stable screen key, human label and active nav label from the rendered frame's
 // accessibility text/controls so host.js can keep document title, active nav state and CSS hooks
 // in sync without changing the wasm ABI or relying on any fixed screen order.
-export function deriveShellState(frame, previousScreen = 'unknown') {
+export function deriveShellState(frame, previousScreen = 'unknown', knownScreen = '') {
   const runs = Array.isArray(frame?.runs) ? frame.runs : []
   let viewing = ''
   for (const run of runs) {
@@ -247,17 +251,23 @@ export function deriveShellState(frame, previousScreen = 'unknown') {
   for (const c of controls) {
     if (typeof c?.name === 'string' && c.name) names.add(c.name)
   }
-  let screen = 'unknown'
-  if (viewing) {
+  let screen = (typeof knownScreen === 'string' && knownScreen) ? knownScreen : 'unknown'
+  if (screen !== 'unknown') {
+    // Locale-independent screen key reported directly by wasm api_screen().
+  } else if (viewing) {
     const key = viewing.toLowerCase()
-    if (key === 'home') screen = 'home'
-    else if (key === 'library') screen = 'catalog'
-    else if (key === 'explore') screen = 'explore'
-    else if (key === 'book details') screen = 'work'
-    else if (key === 'imports') screen = 'imports'
-    else if (key === 'jobs') screen = 'jobs'
-    else if (key === 'devices') screen = 'devices'
-    else if (key === 'options') screen = 'options'
+    if (key === 'home' || key === 'inicio' || key === 'الرئيسية') screen = 'home'
+    else if (key === 'library' || key === 'biblioteca' || key === 'المكتبة') screen = 'catalog'
+    else if (key === 'explore' || key === 'explorar' || key === 'استكشاف') screen = 'explore'
+    else if (key === 'book details' || key === 'detalles' || key === 'تفاصيل') screen = 'work'
+    else if (key === 'imports' || key === 'importaciones' || key === 'الاستيراد') screen = 'imports'
+    else if (key === 'jobs' || key === 'activity' || key === 'actividad' || key === 'النشاط') screen = 'jobs'
+    else if (key === 'devices' || key === 'dispositivos' || key === 'الأجهزة') screen = 'devices'
+    else if (key === 'options' || key === 'opciones' || key === 'الإعدادات') screen = 'options'
+    else if (key === 'reading stats' || key === 'stats' || key === 'estadísticas' || key === 'الإحصائيات') screen = 'stats'
+    else if (key === 'history' || key === 'historial' || key === 'السجل') screen = 'history'
+    else if (key === 'updates' || key === 'actualizaciones' || key === 'التحديثات') screen = 'updates'
+    else if (key === 'sources' || key === 'fuentes' || key === 'المصادر') screen = 'sources'
     else screen = 'shell'
   } else {
     const allText = runs.map(r => (typeof r?.text === 'string' ? r.text : '')).join(' ').replace(/\s+/g, ' ')
@@ -1179,41 +1189,52 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
           unparkNode(b)
         }
         const [x, y, w, h] = c.rect
-        b.style.transform = `translate3d(${x}px,${y}px,0)`
-        b.style.width = `${w}px`
-        b.style.height = `${h}px`
+        if (b._rpX !== x || b._rpY !== y) {
+          b._rpX = x; b._rpY = y
+          b.style.transform = `translate3d(${x}px,${y}px,0)`
+        }
+        if (b._rpW !== w) { b._rpW = w; b.style.width = `${w}px` }
+        if (b._rpH !== h) { b._rpH = h; b.style.height = `${h}px` }
         const disabled = !!(c.flags & A11Y_FLAG.disabled)
         if (b.disabled !== disabled) b.disabled = disabled
         const readOnly = !!(c.flags & A11Y_FLAG.readOnly)
         if (input) {
           if (b.readOnly !== readOnly) b.readOnly = readOnly
         }
-        const label = accessibleLabel(c.name)
-        if (b.ariaLabel !== label) b.ariaLabel = label
-        if (input) {
-          const placeholder = label === 'Search catalog' ? 'Search title, author, or ISBN…'
-            : label === 'Search settings' ? 'Search settings…'
-            : label === 'Search reading history' ? 'Search reading history…'
-            : label === 'Search chapters' ? 'Search chapters…'
-            : label === 'Search AniList by title' ? 'Search AniList by title…'
-            : ''
-          if (placeholder) {
-            if (b.placeholder !== placeholder) b.placeholder = placeholder
-          } else if (b.hasAttribute?.('placeholder')) {
-            b.removeAttribute?.('placeholder')
+        if (b._rpRawName !== c.name) {
+          b._rpRawName = c.name
+          const label = accessibleLabel(c.name)
+          if (b.ariaLabel !== label) b.ariaLabel = label
+          if (input) {
+            const placeholder = label === 'Search catalog' ? 'Search title, author, or ISBN…'
+              : label === 'Search settings' ? 'Search settings…'
+              : label === 'Search reading history' ? 'Search reading history…'
+              : label === 'Search chapters' ? 'Search chapters…'
+              : label === 'Search AniList by title' ? 'Search AniList by title…'
+              : ''
+            if (placeholder) {
+              if (b.placeholder !== placeholder) b.placeholder = placeholder
+            } else if (b.hasAttribute?.('placeholder')) {
+              b.removeAttribute?.('placeholder')
+            }
           }
+        }
+        if (input) {
           b.syncEditor(c, frame)
         }
         const isPlainButton = !input && c.role !== ROLE.switch
-        if (isPlainButton && (c.flags & A11Y_FLAG.selectable)) b.ariaPressed = String(!!(c.flags & A11Y_FLAG.selected))
-        else b.removeAttribute('aria-pressed')
-        // Only emit aria-expanded="true" on plain buttons: the 6-bit A11Y_FLAG ABI has no EXPANDABLE
-        // bit, and ARIA 1.2 disallows aria-expanded on textbox/switch (and aria-posinset/aria-setsize
-        // on button/switch/checkbox/textbox; posInSet/setSize stay decoded for Phase 1 set roles).
-        if (isPlainButton && (c.flags & A11Y_FLAG.expanded)) b.setAttribute('aria-expanded', 'true')
-        else b.removeAttribute('aria-expanded')
-        b.removeAttribute('aria-posinset')
-        b.removeAttribute('aria-setsize')
+        const wantPressed = isPlainButton && (c.flags & A11Y_FLAG.selectable) ? String(!!(c.flags & A11Y_FLAG.selected)) : ''
+        if (b._rpPressed !== wantPressed) {
+          b._rpPressed = wantPressed
+          if (wantPressed) b.ariaPressed = wantPressed
+          else b.removeAttribute('aria-pressed')
+        }
+        const wantExpanded = isPlainButton && (c.flags & A11Y_FLAG.expanded) ? 'true' : ''
+        if (b._rpExpanded !== wantExpanded) {
+          b._rpExpanded = wantExpanded
+          if (wantExpanded) b.setAttribute('aria-expanded', 'true')
+          else b.removeAttribute('aria-expanded')
+        }
         const isMixedSwitch = c.role === ROLE.switch && c.value === 'mixed'
         if (c.role === ROLE.switch) {
           const wantRole = isMixedSwitch ? 'checkbox' : 'switch'
@@ -1225,8 +1246,11 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
           b.removeAttribute('aria-checked')
         }
         const desc = !input && c.value && c.value !== c.name && !isMixedSwitch ? c.value : ''
-        if (desc) b.setAttribute('aria-description', desc)
-        else b.removeAttribute('aria-description')
+        if (b._rpDesc !== desc) {
+          b._rpDesc = desc
+          if (desc) b.setAttribute('aria-description', desc)
+          else b.removeAttribute('aria-description')
+        }
         const ref = host.children[idx] ?? null
         if (b.parentNode === host && (ref === b || b.nextSibling === ref)) {
           pendingMoves.delete(c.id)
@@ -1535,12 +1559,17 @@ export async function start(opts = {}) {
     if (timer) { clearTimeout(timer); timer = 0 }
   }
 
+  let lastScreenText = ''
   function mirrorScreenText(frame) {
     const node = el('screen-text')
     if (!node) return
     const runs = Array.isArray(frame?.runs) ? frame.runs.filter(r => r && typeof r.text === 'string' && r.text.length > 0 && r.w > 0) : []
     runs.sort((a, b) => (a.y - b.y) || (a.x - b.x))
-    node.textContent = runs.map(r => r.text).join(' | ')
+    const nextText = runs.map(r => r.text).join(' | ')
+    if (nextText !== lastScreenText) {
+      lastScreenText = nextText
+      node.textContent = nextText
+    }
   }
 
   function refreshCoverMap() {
@@ -1623,11 +1652,14 @@ export async function start(opts = {}) {
       } else if (img.dataset.coverState === 'loading' && img.complete && img.naturalWidth > 0) {
         setCoverState(img, 'loaded')
       }
-      img.style.display = 'block'
-      img.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0)'
-      img.style.width = w + 'px'
-      img.style.height = h + 'px'
-      img.style.clipPath = clipPath
+      if (img._rpDisplay !== 'block') { img._rpDisplay = 'block'; img.style.display = 'block' }
+      if (img._rpX !== x || img._rpY !== y) {
+        img._rpX = x; img._rpY = y
+        img.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0)'
+      }
+      if (img._rpW !== w) { img._rpW = w; img.style.width = w + 'px' }
+      if (img._rpH !== h) { img._rpH = h; img.style.height = h + 'px' }
+      if (img._rpClip !== clipPath) { img._rpClip = clipPath; img.style.clipPath = clipPath }
       live.add(key)
     }
     for (const [key, img] of coverImgs) {
@@ -1641,7 +1673,7 @@ export async function start(opts = {}) {
   // cross-component events) in sync with the rendered frame. DOM mutations are diffed and
   // hard-fail-safe so optional/missing elements never break the render loop.
   function applyShellState(frame) {
-    const next = deriveShellState(frame, shellState.screen)
+    const next = deriveShellState(frame, shellState.screen, ui.screen ? ui.screen() : '')
     const prevScreen = shellState.screen
     shellState.screen = next.screen
     shellState.viewing = next.viewing
@@ -2027,6 +2059,10 @@ export async function start(opts = {}) {
     apiInFlight = true
     if (method === 'UPLOAD') { runUpload(id, req); return }
     if (method === 'COVER_UPLOAD') { runCoverUpload(id, req); return }
+    if (method === 'OFFLINE_PAGE') {
+      deliverApi(id, 501, JSON.stringify({ code: 'unsupported_on_web', detail: 'Offline page storage is only available in the Android app.' }))
+      return
+    }
     if (method === 'DOWNLOAD') {
       try {
         const link = document.createElement('a')
@@ -2418,6 +2454,15 @@ export async function start(opts = {}) {
         surface.focus?.({ preventScroll: true })
       }
     })
+    let moveRaf = 0
+    let pendingMoveEvent = null
+    const flushPointerMove = () => {
+      moveRaf = 0
+      const e = pendingMoveEvent
+      pendingMoveEvent = null
+      if (!e || tornDown || ui.dead) return
+      if (pointer === null || e.pointerId === pointer) point(ev.move, e)
+    }
     listen(surface, 'pointermove', e => {
       if (isInputElement(e.target)) return
       if (!e.isPrimary || (pointer !== null && e.pointerId !== pointer)) return
@@ -2450,10 +2495,16 @@ export async function start(opts = {}) {
         if (!touchRaf) touchRaf = requestAnimationFrame(flushTouchScroll)
         return
       }
-      if (pointer === null || e.pointerId === pointer) point(ev.move, e)
+      if (pointer === null || e.pointerId === pointer) {
+        pendingMoveEvent = e
+        if (!moveRaf) moveRaf = requestAnimationFrame(flushPointerMove)
+      }
     })
     listen(surface, 'pointerup', onPointerUp)
-    listen(surface, 'pointerleave', () => { if (pointer === null) send(ev.move, 0, -16, -16) })
+    listen(surface, 'pointerleave', () => {
+      if (moveRaf) { cancelAnimationFrame(moveRaf); moveRaf = 0; pendingMoveEvent = null }
+      if (pointer === null) send(ev.move, 0, -16, -16)
+    })
     listen(surface, 'lostpointercapture', onPointerCancel)
     listen(surface, 'pointercancel', onPointerCancel)
     listen(surface, 'wheel', e => {

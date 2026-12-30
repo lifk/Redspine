@@ -15,11 +15,11 @@ python3 scripts/backup.py verify --backup ./backups/latest
 python3 scripts/backup.py restore --backup ./backups/latest --data-dir ./data-restored
 ~~~
 
-Backups contain the SQLite database (including app_setting provider/IRC secrets) and content-addressed blobs. Store them with restrictive permissions; backups are not encrypted by Redspine. Restore creates a fresh data directory, rotates the sync log epoch, clears stale WAL/SHM files, and refuses a non-empty target without --force. While the server runs the blob store is append-only (rejected imports no longer delete blobs immediately), so online backups stay consistent; reclaim unreferenced blobs with the server stopped via `python3 scripts/backup.py gc --data-dir ./data --dry-run` and then without `--dry-run`.
+Backups contain the SQLite database (including app_setting provider/IRC secrets) and content-addressed blobs (excluding volatile runtime directories `quarantine/`, `uploads/`, `source-images/`, and `cbz-cache/`). Store them with restrictive permissions; backups are not encrypted by Redspine. Restore creates a fresh data directory (preserving existing blobs on rollback if replacement fails), rotates the sync log epoch, clears stale WAL/SHM files, and refuses a non-empty target without --force. While the server runs the blob store is append-only (rejected imports no longer delete blobs immediately), so online backups stay consistent; reclaim unreferenced blobs with the server stopped via `python3 scripts/backup.py gc --data-dir ./data --dry-run` and then without `--dry-run` (staged import covers are preserved while pending).
 
 ## Upgrade and migrations
 
-- Migrations are embedded in packages/server/src/db.blood, applied transactionally at startup, and are currently at migration 19.
+- Migrations are embedded in packages/server/src/db.blood, applied transactionally at startup, and are currently at migration 23.
 - Take and verify a backup before upgrading.
 - .blood-version and workspace.blood pin the compiler; do not float the toolchain. Follow the Blood upgrade notes and rerun blood check, all package tests, the Web wasm build, the Android core tests/CDylib build, and the offline verification gate.
 - No automatic server self-update exists.

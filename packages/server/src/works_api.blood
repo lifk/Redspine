@@ -1,0 +1,352 @@
+/// HTTP handlers for catalog listing, work detail/creation, and refresh overrides.
+namespace redspine_server
+
+fn handle_works_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, ServerEnv } {
+    let user_id: str = match authenticate_any(req) {
+        .Web(s) => s.user.id.clone(),
+        .Device(d) => d.user.id.clone(),
+        .None => return error_401(),
+    }
+    let raw_query: str = match (try std.text.from_utf8_slice(req.query())) {
+        .Ok(s) => s,
+        .Err(_) => return error_400("malformed_request", "query string is not valid UTF-8"),
+    }
+    let pairs: Vec<(str, str)> = try {
+        http.parse_query_pairs(raw_query)?
+    } catch {
+        _ => return error_400("malformed_request", "malformed query string"),
+    }
+    let fq: WorksQuery = WorksQuery {}
+    for i in 0..pairs.len() {
+        let key: str = pairs[i].0.clone()
+        let val: str = pairs[i].1.clone()
+        if key == "q" {
+            fq.q = val
+        } else if key == "author" {
+            fq.author = val.trim().clone()
+        } else if key == "series" {
+            fq.series = val.trim().clone()
+        } else if key == "genre" {
+            fq.genre = val.trim().clone()
+        } else if key == "tag" {
+            fq.tag = val.trim().clone()
+        } else if key == "tracked" {
+            fq.tracked_only = val.trim() == "1" || val.eq_ignore_ascii_case("true")
+        } else if key == "library" || key == "library_id" {
+            fq.library_id = val.trim().clone()
+        } else if key == "collection" || key == "collection_id" {
+            fq.collection_id = val.trim().clone()
+        } else if key == "media_kind" {
+            let v: str = val.trim().clone()
+            if v.len() > 0u64 {
+                if !valid_media_kind(v.clone()) {
+                    return error_422("media_kind must be book, light_novel, manga or webtoon")
+                }
+                fq.media_kind = v
+            }
+        } else if key == "sort" {
+            let s: str = val.trim().clone()
+            if !(s == "" || s == "recent" || s == "title" || s == "author" || s == "rating") {
+                return error_422("sort must be recent, title, author or rating")
+            }
+            fq.sort = s
+        } else if key == "has_file" || key == "files_only" {
+            let v: str = val.trim().clone()
+            if v == "1" || v.eq_ignore_ascii_case("true") {
+                fq.has_file = true
+            } else if v == "0" || v == "" || v.eq_ignore_ascii_case("false") {
+                fq.has_file = false
+            } else {
+                return error_422("has_file must be 0 or 1")
+            }
+        } else if key == "physical" || key == "is_physical" || key == "physical_only" {
+            let v: str = val.trim().clone()
+            if v == "1" || v.eq_ignore_ascii_case("true") {
+                fq.physical_only = true
+            } else if v == "0" || v == "" || v.eq_ignore_ascii_case("false") {
+                fq.physical_only = false
+            } else {
+                return error_422("physical must be 0 or 1")
+            }
+        } else if key == "min_rating" {
+            let v: str = val.trim().clone()
+            let parsed: f64 = try { std.num.parse_f64(v)? } catch { _ => return error_422("min_rating must be a number between 0 and 5") }
+            if parsed < 0.0 || parsed > 5.0 {
+                return error_422("min_rating must be between 0 and 5")
+            }
+            fq.min_rating = parsed
+        } else if key == "limit" {
+            let v: str = val.trim().clone()
+            if v.len() == 0u64 {
+                return error_422("limit must be a positive integer")
+            }
+            let parsed: u64 = try {
+                std.num.parse_u64(v)?
+            } catch {
+                _ => return error_422("limit must be a positive integer"),
+            }
+            if parsed == 0u64 {
+                return error_422("limit must be a positive integer")
+            }
+            fq.limit = if parsed > 200u64 { 200u64 } else { parsed }
+        } else if key == "cursor" || key == "offset" {
+            let v: str = val.trim().clone()
+            let parsed: u64 = try {
+                std.num.parse_u64(v)?
+            } catch {
+                _ => return error_422("cursor must be a non-negative integer offset"),
+            }
+            fq.offset = parsed
+        }
+    }
+    let request_limit: u64 = fq.limit
+    fq.limit = request_limit + 1u64
+    let all_items: Vec<WorkView> = match (try query_works(user_id.clone(), fq)) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    let has_more: bool = all_items.len() > request_limit
+    let items: Vec<WorkView> = if has_more { all_items.slice(0u64, request_limit) } else { all_items }
+    let next_cursor: Option<str> = if has_more {
+        let cur = ""
+        cur.push_u64(fq.offset + request_limit)
+        Option.Some(cur)
+    } else {
+        Option.None
+    }
+    let source_views: Vec<SourcePluginView> = list_source_views()
+    for i in 0..items.len() {
+        items[i].unread_chapters = count_unread_chapters(items[i].id.clone(), user_id.clone())
+        match items[i].source_id.clone() {
+            .Some(sid) => {
+                let resolved: str = sid.clone()
+                for si in 0..source_views.len() {
+                    if source_views[si].id == sid {
+                        resolved = source_views[si].name.clone()
+                        break
+                    }
+                }
+                items[i].source_name = Option.Some(resolved)
+            }
+            .None => (),
+        }
+    }
+    let facets: CatalogFacets = match catalog_facets_for(user_id, now_ms()) {
+        .Some(v) => v,
+        .None => return error_500(),
+    }
+    let page: CatalogPage = CatalogPage { items, next_cursor: next_cursor, facets: facets }
+    http.Response.json(200u16, page)
+}
+
+fn handle_work_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    match authenticate_any(req) {
+        .None => return error_401(),
+        .Web(_) => (),
+        .Device(_) => (),
+    }
+    let work_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("work not found"),
+    }
+    let detail: Option<WorkDetail> = try {
+        get_work_detail(work_id)?
+    } catch {
+        _ => return error_500(),
+    }
+    match detail {
+        .Some(d) => http.Response.json(200u16, d),
+        .None => error_404_detail("work not found"),
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct RefreshOverrideRequest {
+    interval_s: u64,
+}
+
+@derive(std.Json)
+pub struct RefreshOverrideResponse {
+    pub target_id: str,
+    pub interval_s: u64,
+}
+
+fn refresh_override_from_request(req: http.Request) -> Result<u64, http.Response> needs { std.sys.Env } {
+    if !has_json_content_type(req) { return Result.Err(error_415()) }
+    let text: str = try { req.body_bytes().to_str()? } catch { _ => return Result.Err(error_400("malformed_json", "request body must be UTF-8 JSON")) }
+    let input: RefreshOverrideRequest = try {
+        std.json.decode<RefreshOverrideRequest>(text.clone())?
+    } catch {
+        _ => return Result.Err(decode_failure(text, "invalid or unknown refresh override field")),
+    }
+    if !refresh_override_validate(input.interval_s) {
+        return Result.Err(error_422("refresh interval must be 0 (inherit) or between 900 and 604800 seconds"))
+    }
+    Result.Ok(input.interval_s)
+}
+
+fn handle_work_refresh_override(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Env } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v.trim().clone(), .None => return error_404_detail("work not found") }
+    let exists: i64 = match (try sql.scalar<i64>("SELECT count(*) FROM works WHERE id = ? AND deleted_at IS NULL", [sql.text(work_id.clone())])) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    if exists == 0i64 { return error_404_detail("work not found") }
+    let interval_s: u64 = match refresh_override_from_request(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    if !refresh_override_set("work".clone(), work_id.clone(), interval_s) { return error_500() }
+    http.Response.json(200u16, RefreshOverrideResponse { target_id: work_id, interval_s: interval_s })
+}
+
+fn handle_library_refresh_override(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Env } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let library_id: str = match req.param(0) { .Some(v) => v.trim().clone(), .None => return error_404_detail("library not found") }
+    let owned: i64 = match (try sql.scalar<i64>(
+        "SELECT count(*) FROM personal_collection WHERE id = ? AND user_id = ? AND kind = 'library' AND deleted_at IS NULL",
+        [sql.text(library_id.clone()), sql.text(user.id.clone())],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    if owned == 0i64 { return error_404_detail("library not found") }
+    let interval_s: u64 = match refresh_override_from_request(req) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    if !refresh_override_set("library".clone(), library_id.clone(), interval_s) { return error_500() }
+    http.Response.json(200u16, RefreshOverrideResponse { target_id: library_id, interval_s: interval_s })
+}
+
+fn handle_works_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    if req.body_bytes().len > WORK_BODY_MAX {
+        return error_413("request body exceeds 32 KiB")
+    }
+    if !has_json_content_type(req) {
+        return error_415()
+    }
+    let text: str = match json_body(req) {
+        .Some(t) => t,
+        .None => return error_400("malformed_request", "request body must be a non-empty UTF-8 JSON object"),
+    }
+    let input: WorkCreate = try {
+        std.json.decode<WorkCreate>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            let loose: bool = try {
+                let _dummy: WorkCreateLoose = std.json.decode<WorkCreateLoose>(text)?
+                true
+            } catch {
+                _ => false,
+            }
+            if loose {
+                return error_422("unknown request field")
+            }
+            return error_400("malformed_request", "invalid JSON or missing/wrongly typed field")
+        },
+    }
+    match validate_work_create(input) {
+        .Some(detail) => return error_422(detail),
+        .None => (),
+    }
+    let work_id: str = match new_uuid() {
+        .Some(v) => v,
+        .None => return error_500(),
+    }
+    let title: str = input.title.trim().clone()
+    let authors: Vec<str> = Vec.with_capacity<str>(input.authors.len())
+    for a in input.authors {
+        authors.push(a.trim().clone())
+    }
+    let subtitle: Option<str> = trim_optional_text(input.subtitle.clone())
+    let description: Option<str> = trim_optional_text(input.description.clone())
+    let publisher: str = match input.publisher.clone() { .Some(v) => v.trim().clone(), .None => "".clone() }
+    let published_date: str = match input.published_date.clone() { .Some(v) => v.trim().clone(), .None => "".clone() }
+    let language: str = match input.language.clone() { .Some(v) => v.trim().clone(), .None => "".clone() }
+    let page_count: u64 = match input.page_count.clone() { .Some(n) => n, .None => 0u64 }
+    let norm10: str = ""
+    let norm13: str = ""
+    match input.isbn13.clone() {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() > 0u64 {
+                match redspine_metadata.normalize_isbn(t) {
+                    .Some(n) => {
+                        norm13 = n.clone()
+                        match redspine_metadata.isbn10_from_isbn13(n) { .Some(i10) => norm10 = i10, .None => {} }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    match input.isbn10.clone() {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() > 0u64 {
+                match redspine_metadata.normalize_isbn(t) {
+                    .Some(n) => {
+                        if norm13.len() == 0u64 { norm13 = n.clone() }
+                        if norm10.len() == 0u64 { match redspine_metadata.isbn10_from_isbn13(n) { .Some(i10) => norm10 = i10, .None => {} } }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let series_name: str = match input.series_name.clone() { .Some(v) => v.trim().clone(), .None => "".clone() }
+    let series_position: str = match input.series_position.clone() { .Some(v) => v.trim().clone(), .None => "".clone() }
+    let genres: Vec<str> = Vec.new<str>()
+    match input.genres.clone() {
+        .Some(list) => {
+            for i in 0..list.len() {
+                let g: str = list[i].trim().clone()
+                if g.len() > 0u64 { genres.push(g) }
+            }
+        }
+        .None => {}
+    }
+    let meta: WorkCreateMeta = WorkCreateMeta {
+        publisher: publisher,
+        published_date: published_date,
+        language: language,
+        page_count: page_count,
+        isbn10: norm10,
+        isbn13: norm13,
+        series_name: series_name,
+        series_position: series_position,
+        genres: genres,
+    }
+    let created_at: i64 = now_ms()
+    let work: WorkView = try {
+        create_work(work_id.clone(), title.clone(), authors.clone(), subtitle.clone(), description.clone(), meta, created_at)?
+    } catch {
+        _ => return error_500(),
+    }
+    match input.library_id.clone() {
+        .Some(lid) => {
+            let attached: bool = try { add_work_to_library(user.id.clone(), lid, work_id.clone())? } catch { _ => false }
+            let _ = attached
+        }
+        .None => ()
+    }
+    metadata_record_initial_claims(work_id.clone(), title, subtitle, description, authors, "web".clone(), created_at)
+    let location: str = "/api/v1/works/${work_id}"
+    let r: http.Response = http.Response.json(201u16, work)
+    r.with_header("Location", location)
+}

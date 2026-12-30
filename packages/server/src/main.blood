@@ -134,13 +134,57 @@ priv fn job_worker_run_one(id: str) -> u8 needs { sql.Db, std.sys.Clock, std.sys
     0u8
 }
 
+@derive(Copy)
+struct TickerState {
+    last_retention_ms: i64,
+    last_inbox_ms: i64,
+    last_refresh_ms: i64,
+}
+
+priv fn has_due_jobs(now: i64) -> bool needs { sql.Db } {
+    try {
+        let c: i64 = sql.scalar<i64>(
+            "SELECT count(*) FROM (SELECT 1 FROM job WHERE (state IN ('queued', 'waiting_retry') AND run_after <= ?) OR (state = 'running' AND lease_until IS NOT NULL AND lease_until <= ?) LIMIT 1)",
+            [sql.int(now), sql.int(now)],
+        )?
+        c > 0i64
+    } catch {
+        _ => false,
+    }
+}
+
 priv layer BackgroundJobsTicker(): http.Ticker needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
+    let tstate: std.sync.Mutex<TickerState> = std.sync.Mutex.new<TickerState>(TickerState {
+        last_retention_ms: 0i64,
+        last_inbox_ms: 0i64,
+        last_refresh_ms: 0i64,
+    })
+
     fn on_tick(_now_ms: u64) -> http.TickAction {
         let now: i64 = now_ms()
-        let _ = acquisition_retention_cleanup(now)
-        let _ = inbox_scan_once(now)
-        let _ = sources_refresh_enqueue_due(now)
-        dispatch_job_worker()
+        let ttl_s: u64 = acq_retention_ttl_s()
+        let ret_interval: i64 = if ttl_s < 3600u64 { 2_000i64 } else { 600_000i64 }
+        let (do_retention, do_inbox, do_refresh): (bool, bool, bool) = std.sync.Mutex.with<TickerState, (bool, bool, bool)>(tstate, |mut st: TickerState| -> (bool, bool, bool) {
+            let dr: bool = st.last_retention_ms == 0i64 || now - st.last_retention_ms >= ret_interval
+            let di: bool = st.last_inbox_ms == 0i64 || now - st.last_inbox_ms >= 5_000i64
+            let ds: bool = st.last_refresh_ms == 0i64 || now - st.last_refresh_ms >= 60_000i64
+            if dr { st.last_retention_ms = now }
+            if di { st.last_inbox_ms = now }
+            if ds { st.last_refresh_ms = now }
+            (dr, di, ds)
+        })
+        if do_retention {
+            let _ = acquisition_retention_cleanup(now)
+        }
+        if do_inbox {
+            let _ = inbox_scan_once(now)
+        }
+        if do_refresh {
+            let _ = sources_refresh_enqueue_due(now)
+        }
+        if has_due_jobs(now) {
+            dispatch_job_worker()
+        }
         http.TickAction.Continue
     }
 }

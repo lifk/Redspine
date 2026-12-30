@@ -84,6 +84,7 @@ static int add_path_rule(int ruleset_fd, const char *path, int rw, int abi, int 
         return -1;
     }
     uint64_t access = handled_rights(abi, rw);
+    if (rw) access &= ~(uint64_t)LANDLOCK_ACCESS_FS_EXECUTE;
     if (!S_ISDIR(st.st_mode)) {
         uint64_t file_mask = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_EXECUTE;
         if (abi >= 3) file_mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
@@ -114,7 +115,11 @@ static int add_path_list(int ruleset_fd, const uint8_t *list, size_t len, int rw
     for (size_t i = 0u; i <= len; i++) {
         if (i == len || list[i] == '\n') {
             size_t n = i - start;
-            if (n > 0u && n < 1024u) {
+            if (n >= 1024u) {
+                set_err(err_buf, err_cap, "landlock path exceeds 1023 bytes");
+                return -1;
+            }
+            if (n > 0u) {
                 char path[1024];
                 memcpy(path, list + start, n);
                 path[n] = '\0';

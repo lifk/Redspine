@@ -188,14 +188,42 @@ fn tracker_setting_put(key: str, value: str, now: i64) -> bool needs { sql.Db } 
     } catch { _ => false }
 }
 
+fn tracker_release_lock(move lock_opt: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match move lock_opt {
+        .Some(l) => std.sys.Fs.Lock.release(move l),
+        .None => (),
+    }
+}
+
 fn tracker_key() -> Option<Vec<u8>> needs { ServerEnv, std.sys.Fs, TrackerSodium } {
-    let path = "${ServerEnv.blob_dir()}/tracker.key"
-    let existing: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { _ => Vec.new<u8>() }
-    if existing.len() == 32u64 { return Option.Some(existing) }
+    let dir = ServerEnv.blob_dir()
+    let path = "${dir}/tracker.key"
+    let lock_path = "${dir}/tracker.key.lock"
+    let _ = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+    let lock_opt: Option<std.sys.Fs.Lock> = try {
+        Option.Some(std.sys.Fs.lock_path(lock_path, std.sys.Fs.Lock.Kind.Exclusive)?)
+    } catch { _ => Option.None }
+    let exists_res: Option<bool> = try { Option.Some(std.sys.Fs.exists(path.clone())?) } catch { _ => Option.None }
+    let exists_now: bool = match exists_res {
+        .Some(b) => b,
+        .None => {
+            tracker_release_lock(move lock_opt)
+            return Option.None
+        }
+    }
+    if exists_now {
+        let existing: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path.clone())?) } catch { _ => Option.None }
+        tracker_release_lock(move lock_opt)
+        return match existing {
+            .Some(k) => if k.len() == 32u64 { Option.Some(k) } else { Option.None },
+            .None => Option.None,
+        }
+    }
     let buf = std.bytes.Bytes.zeroed(32u64)
     TrackerSodium.random(mut buf.slice_mut(0u64, 32u64))
-    let _ = try { std.sys.Fs.make_dir_all(ServerEnv.blob_dir())?; true } catch { _ => false }
-    let _ = try { std.sys.Fs.write_atomic(path, buf.view_of())?; true } catch { _ => false }
+    let wrote: bool = try { std.sys.Fs.write_atomic(path, buf.view_of())?; true } catch { _ => false }
+    tracker_release_lock(move lock_opt)
+    if !wrote { return Option.None }
     Option.Some(std.bytes.Bytes.into_vec(move buf))
 }
 

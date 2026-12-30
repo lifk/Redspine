@@ -1,0 +1,286 @@
+/// P1 prototype: Redspine host bridge for embedded PsychoScript plugins.
+namespace p1
+
+pub struct P1Url {
+    pub host: str
+    pub port: u32
+    pub path: str
+}
+
+/// Parses an HTTPS URL into host/port/path (port restricted to 443; no userinfo/fragments).
+pub fn parse_https_url(raw: str) -> Option<P1Url> {
+    let s: str = raw.trim().clone()
+    if !s.starts_with("https://") { return Option.None }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c < 32u8 || c == 127u8 { return Option.None }
+    }
+    let rest: str = s[8u64..s.len()].clone()
+    if rest.len() == 0u64 { return Option.None }
+    let auth_end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let c: u8 = rest.byte(i)
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority: str = rest[0u64..auth_end].clone()
+    if authority.len() == 0u64 || authority.len() > 253u64 { return Option.None }
+    if authority.contains("@") { return Option.None }
+    let host_raw: str = ""
+    let port: u32 = 443u32
+    let colon: Option<u64> = try { Option.Some(authority.find(":")?) } catch { _ => Option.None }
+    match colon {
+        .Some(ci) => {
+            host_raw = authority[0u64..ci].trim().clone()
+            let pstr: str = authority[ci + 1u64..authority.len()].trim().clone()
+            let pv: Option<u64> = try { Option.Some(std.num.parse_u64(pstr)?) } catch { _ => Option.None }
+            match pv {
+                .Some(n) => if n != 443u64 { return Option.None } else { port = 443u32 },
+                .None => return Option.None,
+            }
+        },
+        .None => host_raw = authority.trim().clone(),
+    }
+    if host_raw.len() == 0u64 { return Option.None }
+    let host: str = std.text.ascii_lower_str(host_raw.clone())
+    for i in 0..host.len() {
+        let c: u8 = host.byte(i)
+        let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 45u8
+        if !ok { return Option.None }
+    }
+    let tail: str = rest[auth_end..rest.len()].clone()
+    let mut_path: str = tail
+    if mut_path.contains("#") {
+        let hi: u64 = try { mut_path.find("#")? } catch { _ => mut_path.len() }
+        mut_path = mut_path[0u64..hi].clone()
+    }
+    if mut_path.len() == 0u64 {
+        mut_path = "/".clone()
+    } else if !mut_path.starts_with("/") {
+        mut_path = "/${mut_path}"
+    }
+    if mut_path.len() > 8192u64 { return Option.None }
+    for i in 0..mut_path.len() {
+        let c: u8 = mut_path.byte(i)
+        if c <= 32u8 || c == 127u8 { return Option.None }
+    }
+    Option.Some(P1Url { host: host, port: port, path: mut_path })
+}
+
+/// Returns true when host is explicitly blocked as local/private (defense in depth; egress also pins DNS).
+pub fn is_blocked_host_literal(host_raw: str) -> bool {
+    let host: str = std.text.ascii_lower_str(host_raw.trim().clone())
+    if host.len() == 0u64 { return true }
+    if host == "localhost" || host.ends_with(".localhost") { return true }
+    if host == "::1" || host == "::" || host == "[::1]" { return true }
+    if host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.") || host.starts_with("169.254.") || host.starts_with("0.") { return true }
+    if host.starts_with("172.") {
+        let parts: Vec<str> = host.split(".")
+        if parts.len() == 4u64 {
+            let second: Option<u64> = try { Option.Some(std.num.parse_u64(parts[1u64].trim().clone())?) } catch { _ => Option.None }
+            match second {
+                .Some(n) => if n >= 16u64 && n <= 31u64 { return true },
+                .None => (),
+            }
+        }
+    }
+    if host.starts_with("fc") || host.starts_with("fd") || host.starts_with("fe80:") { return true }
+    false
+}
+
+/// Matches exact hosts or scoped wildcard suffix rules such as "*.gold-usergeneratedcontent.net".
+pub fn host_allowed(host_raw: str, rules: Vec<str>) -> bool {
+    let host: str = std.text.ascii_lower_str(host_raw.trim().clone())
+    if host.len() == 0u64 || is_blocked_host_literal(host.clone()) { return false }
+    for i in 0..rules.len() {
+        let rule: str = std.text.ascii_lower_str(rules[i].trim().clone())
+        if rule.len() == 0u64 { continue }
+        if rule.starts_with("*.") {
+            let suffix: str = rule[1u64..rule.len()].clone()
+            if host.len() > suffix.len() && host.ends_with(suffix.clone()) { return true }
+        } else if host == rule {
+            return true
+        }
+    }
+    false
+}
+
+pub struct P1FetchState {
+    pub allowed_hosts: Vec<str>
+    pub max_requests: u64
+    pub max_response_bytes: u64
+    pub timeout_ms: u32
+    pub requests: u64
+    pub total_bytes: u64
+    pub network_ms: u64
+    pub log: Vec<str>
+}
+
+pub service P1FetchCtrl {
+    fn configure(hosts: Vec<str>, max_requests: u64, max_bytes: u64, timeout_ms: u32)
+    fn begin(method: str, url: str) -> Option<str>
+    fn finish(bytes: u64, net_ms: u64, note: str)
+    fn request_budget() -> (u64, u64, u64)
+    fn response_limit() -> (u64, u32)
+    fn allowed() -> Vec<str>
+    fn log_lines() -> Vec<str>
+}
+
+pub layer P1FetchCtrlMem: P1FetchCtrl {
+    let st: std.sync.Shared<std.sync.Mutex<P1FetchState>> =
+        std.sync.Shared.new_mutex<P1FetchState>(P1FetchState {
+            allowed_hosts: [],
+            max_requests: 8u64,
+            max_response_bytes: 2_097_152u64,
+            timeout_ms: 10_000u32,
+            requests: 0u64,
+            total_bytes: 0u64,
+            network_ms: 0u64,
+            log: [],
+        })
+
+    fn configure(hosts: Vec<str>, max_requests: u64, max_bytes: u64, timeout_ms: u32) {
+        std.sync.Shared.with_mutex<P1FetchState, ()>(st, |mut s: P1FetchState| {
+            s.allowed_hosts = hosts.clone()
+            s.max_requests = max_requests
+            s.max_response_bytes = max_bytes
+            s.timeout_ms = timeout_ms
+            s.requests = 0u64
+            s.total_bytes = 0u64
+            s.network_ms = 0u64
+            s.log = []
+        })
+    }
+    fn begin(method: str, url: str) -> Option<str> {
+        std.sync.Shared.with_mutex<P1FetchState, Option<str>>(st, |mut s: P1FetchState| -> Option<str> {
+            if s.requests >= s.max_requests {
+                return Option.Some("fetch request budget exceeded (${s.max_requests})".clone())
+            }
+            s.requests += 1u64
+            s.log.push("${method} ${url}".clone())
+            Option.None
+        })
+    }
+    fn finish(bytes: u64, net_ms: u64, note: str) {
+        std.sync.Shared.with_mutex<P1FetchState, ()>(st, |mut s: P1FetchState| {
+            s.total_bytes += bytes
+            s.network_ms += net_ms
+            s.log.push(note.clone())
+        })
+    }
+    fn request_budget() -> (u64, u64, u64) {
+        std.sync.Shared.with_mutex<P1FetchState, (u64, u64, u64)>(st, |mut s: P1FetchState| -> (u64, u64, u64) {
+            (s.requests, s.total_bytes, s.network_ms)
+        })
+    }
+    fn response_limit() -> (u64, u32) {
+        std.sync.Shared.with_mutex<P1FetchState, (u64, u32)>(st, |mut s: P1FetchState| -> (u64, u32) {
+            (s.max_response_bytes, s.timeout_ms)
+        })
+    }
+    fn allowed() -> Vec<str> {
+        std.sync.Shared.with_mutex<P1FetchState, Vec<str>>(st, |mut s: P1FetchState| -> Vec<str> {
+            s.allowed_hosts.clone()
+        })
+    }
+    fn log_lines() -> Vec<str> {
+        std.sync.Shared.with_mutex<P1FetchState, Vec<str>>(st, |mut s: P1FetchState| -> Vec<str> {
+            s.log.clone()
+        })
+    }
+}
+
+fn fetch_err(kind: str, message: str) -> ps.FetchResponse {
+    ps.FetchResponse.Err { kind: kind.clone(), message: message.clone() }
+}
+
+fn egress_error_text(e: redspine_egress.EgressError) -> str {
+    match e {
+        .InvalidRequest { detail } => "egress invalid request: ${detail}".clone(),
+        .Resolve { detail } => "egress resolve failed: ${detail}".clone(),
+        .Connect { detail } => "egress connect failed: ${detail}".clone(),
+        .Timeout { detail } => "egress timeout: ${detail}".clone(),
+        .TlsInit { detail } => "egress TLS init failed: ${detail}".clone(),
+        .Handshake { detail } => "egress TLS handshake failed: ${detail}".clone(),
+        .Certificate { detail } => "egress certificate failed: ${detail}".clone(),
+        .Hostname { detail } => "egress hostname failed: ${detail}".clone(),
+        .Io { detail } => "egress IO failed: ${detail}".clone(),
+        .HttpProto { detail } => "egress HTTP protocol error: ${detail}".clone(),
+        .ResponseTooLarge { limit } => "egress response exceeded ${limit} bytes".clone(),
+    }
+}
+
+/// Custom ps.Host layer: fetch() goes through Redspine's allowlist + pinned TLS egress.
+pub layer P1Host: ps.Host needs { P1FetchCtrl, redspine_egress.TlsNative, std.sys.Clock, std.mem.Arena } {
+    fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
+        ps.Return.Fail { failure: ps.failure("HostFailure", "no host function: ${name}") }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("NotFound", "no host resolver") }
+    }
+    fn module(_name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "no host modules") }
+    }
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse {
+        let parsed: P1Url = match parse_https_url(req.url.clone()) {
+            .Some(v) => v,
+            .None => return fetch_err("TypeError", "blocked: invalid or non-HTTPS URL".clone()),
+        }
+        let rules: Vec<str> = P1FetchCtrl.allowed()
+        if !host_allowed(parsed.host.clone(), rules) {
+            return fetch_err("TypeError", "blocked: host not allowlisted: ${parsed.host}")
+        }
+        match P1FetchCtrl.begin(req.method.clone(), req.url.clone()) {
+            .Some(e) => return fetch_err("TypeError", e),
+            .None => (),
+        }
+        let hdrs: Vec<redspine_egress.HttpHeader> = Vec.with_capacity<redspine_egress.HttpHeader>(req.headers.len())
+        for i in 0..req.headers.len() {
+            let h = req.headers[i].clone()
+            let low: str = std.text.ascii_lower_str(h.name.trim().clone())
+            if low == "host" || low == "content-length" || low == "connection" || low == "transfer-encoding" { continue }
+            hdrs.push(redspine_egress.HttpHeader { name: h.name.clone(), value: h.value.clone() })
+        }
+        let lim: (u64, u32) = P1FetchCtrl.response_limit()
+        let opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
+            timeout_ms: lim.1,
+            ca_file: "".clone(),
+            max_response_bytes: lim.0,
+            block_private: true,
+        }
+        let t0: u64 = std.sys.Clock.now()
+        let result: Result<redspine_egress.HttpsResponse, redspine_egress.EgressError> = try {
+            .Ok(redspine_egress.https_request(req.method.clone(), parsed.host.clone(), parsed.port, parsed.path.clone(), hdrs.view_of(), req.body.view_of(), opts)?)
+        } catch {
+            e => .Err(e),
+        }
+        let net_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        match result {
+            .Err(e) => {
+                let msg: str = egress_error_text(e)
+                P1FetchCtrl.finish(0u64, net_ms, "ERROR ms=${net_ms} ${msg}".clone())
+                fetch_err("TypeError", msg)
+            },
+            .Ok(resp) => {
+                let status_text: u16 = resp.status.clone()
+                let body: Vec<u8> = resp.body
+                let out_headers: Vec<ps.FetchHeader> = Vec.with_capacity<ps.FetchHeader>(resp.headers.len())
+                for i in 0..resp.headers.len() {
+                    let h = resp.headers[i].clone()
+                    out_headers.push(ps.FetchHeader { name: h.name.clone(), value: h.value.clone() })
+                }
+                P1FetchCtrl.finish(body.len(), net_ms, "OK ms=${net_ms} status=${status_text} bytes=${body.len()}".clone())
+                ps.FetchResponse.Ok {
+                    status: status_text.to_u32(),
+                    status_text: "".clone(),
+                    headers: out_headers,
+                    body: body,
+                }
+            },
+        }
+    }
+}

@@ -12,7 +12,7 @@
 2. **Primary reader mode: infinite scrolling.**
    - Vertical continuous scrolling is the default priority for Manga, Webtoons, and Light Novel chapters on phones and foldables.
    - Automatic seamless chapter-to-chapter transition ("Next chapter" inline boundary + continuous scroll prefetch) keeps momentum across long runs.
-   - Traditional RTL/LTR paged manga mode and 2-page foldable spreads remain future optional toggles.
+   - Traditional RTL/LTR paged manga mode and 2-page foldable spreads are available as optional HUD mode toggles (implemented in Phase 2 / roadmap 1.6).
 3. **Build order:** Phase 1 → Phase 2 → Phase 3 strictly in sequence.
 
 ## Blood Community Reuse (checked 2026-12-28 on Blood v0.0.25)
@@ -23,7 +23,7 @@ From [research note 16](../research/16-blood-ecosystem-2026-12-28.md) and GitHub
 |---|---|---|
 | **`vinny/bloodread`** (v0.1.0, Blood 0.0.25) | Android reader for **CBZ/ZIP + `ComicInfo.xml`**, PDF, EPUB | Reference for CBZ zip entry sorting, `ComicInfo.xml` metadata extraction, and Android file patterns. |
 | **`dallas-ng/bsoup`** (pure Blood, no caps, Blood 0.0.25) | Beautiful Soup 4 + Soup Sieve CSS selector port | Strong candidate for Phase 3 declarative source plugins (HTML/XML parse + CSS selectors without writing a parser from scratch). |
-| **`anomalyco/psychoscript`** | Confined, resumable JS VM (`caps: []`) | Phase 3 escape hatch *only* if declarative descriptors + `bsoup` cannot express a dynamic source. Must re-verify against Blood v0.0.25 before adopting. |
+| **`anomalyco/psychoscript`** | Confined, resumable pure-Blood JS VM (`caps: []`, v0.22.0; verified on Blood 0.0.28 with a one-line host port — see [research 20](../research/20-psychoscript-0.22-fit-2026-12-30.md)) | Recommended opt-in tier-2 JS escape hatch for dynamic sources (e.g. Hitomi); contract + host fetch bridge + worker isolation still to implement. |
 
 *(No third-party plugin bundles or binary Mihon/LNReader compatibility.)*
 
@@ -57,5 +57,6 @@ From [research note 16](../research/16-blood-ecosystem-2026-12-28.md) and GitHub
 - `[x]` Built-in public-domain source `gutendex-books` **v1.0.0** (roadmap 4.3).
 - `[x]` Declarative source filter sheets (genre/status/order) (roadmap 1.4 follow-up): `filters` choices in descriptors, `{genre}`/`{status}`/`{order}` URL placeholders, filtered search/popular/latest requests, and shared `SourceBrowse` filter sheet.
 - `[x]` M60 community-inspired source hardening: endpoint `fallback_urls` mirrors (max 8, allowlist-validated, aggregated errors) across search/feeds/chapters/pages/AJAX/backfill (`openpanama`); persistent per-source Cookie jar in `app_setting` captured from `Set-Cookie` across redirects and cleared on source delete (`blood-cookie`); extended HTML selectors with `+`/`~` combinators and `:first-child`/`:last-child`/`:only-child`/`:nth-child()`/`:not()` (`bsoup` v0.3.3).
+- `[x]` Opt-in plugin migrations shipped in `plugins/`: `flame-comics` (HTML catalog/chapters/reader + client-side title filter), `mangakakalot` (mixed HTML search/feeds/pages + JSON chapter API), `mangadex` (JSON API + uploads CDN with per-source non-browser UA), and `hentai2read` (HTML cards/chapters + embedded Inertia JSON images). Added per-endpoint mixed HTML/JSON selection, HTML `id_transform: "last_segment"` and `filter_query`, embedded JSON page extraction, JSON `cover_url_template`/`url_template`/`title_fallback_paths` and array filter paths (`relationships[type=cover_art]`), plus `manifest.user_agent` for source text/image fetches. `hitomi.la` remains unsupported in the declarative runner (binary nozomi index + JS `gg.js` image hash mapping).
 
-*(Not a current roadmap TODO: the PsychoScript escape hatch is only considered if declarative descriptors hit a real blocker, and must be re-verified on Blood v0.0.25+ before adoption.)*
+*(PsychoScript escape hatch: latest v0.22.0 re-verified on Blood 0.0.28 — see [research 20](../research/20-psychoscript-0.22-fit-2026-12-30.md); adopt as opt-in tier-2 when a real declarative blocker appears, with host fetch bridge and worker isolation.)*

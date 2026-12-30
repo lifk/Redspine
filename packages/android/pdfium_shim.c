@@ -275,19 +275,21 @@ static bool ensure_api(void) {
     return ok;
 }
 
-void *redspine_pdfium_open(const uint8_t *data, uint64_t len) {
-    if (data == NULL || len == 0u || len > REDSPINE_PDFIUM_MAX_FILE_BYTES || len > (uint64_t)INT_MAX) {
+static void *redspine_pdfium_open_owned(uint8_t *owned, uint64_t len) {
+    if (owned == NULL || len == 0u || len > REDSPINE_PDFIUM_MAX_FILE_BYTES || len > (uint64_t)INT_MAX) {
+        free(owned);
         return NULL;
     }
-    if (!ensure_api()) return NULL;
+    if (!ensure_api()) {
+        free(owned);
+        return NULL;
+    }
     ShimDoc *sd = calloc(1u, sizeof(*sd));
-    if (sd == NULL) return NULL;
-    sd->bytes = malloc((size_t)len);
-    if (sd->bytes == NULL) {
-        free(sd);
+    if (sd == NULL) {
+        free(owned);
         return NULL;
     }
-    memcpy(sd->bytes, data, (size_t)len);
+    sd->bytes = owned;
     sd->len = (size_t)len;
     sd->doc = g_api.LoadMemDocument(sd->bytes, (int)len, NULL);
     if (sd->doc == NULL) {
@@ -304,6 +306,16 @@ void *redspine_pdfium_open(const uint8_t *data, uint64_t len) {
     }
     sd->pages = (uint32_t)pages;
     return sd;
+}
+
+void *redspine_pdfium_open(const uint8_t *data, uint64_t len) {
+    if (data == NULL || len == 0u || len > REDSPINE_PDFIUM_MAX_FILE_BYTES || len > (uint64_t)INT_MAX) {
+        return NULL;
+    }
+    uint8_t *copy = (uint8_t *)malloc((size_t)len);
+    if (copy == NULL) return NULL;
+    memcpy(copy, data, (size_t)len);
+    return redspine_pdfium_open_owned(copy, len);
 }
 
 uint64_t redspine_pdfium_page_count(void *handle) {
@@ -642,9 +654,10 @@ static void *pdf_open_worker(void *arg) {
                     uint8_t *data = (uint8_t *)malloc((size_t)sz);
                     if (data != NULL) {
                         if (fread(data, 1u, (size_t)sz, f) == (size_t)sz && __atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0) {
-                            doc = redspine_pdfium_open(data, (uint64_t)sz);
+                            doc = redspine_pdfium_open_owned(data, (uint64_t)sz);
+                        } else {
+                            free(data);
                         }
-                        free(data);
                     }
                 }
             }
@@ -701,9 +714,16 @@ void redspine_pdfium_async_open_cancel_wait(uint64_t id) {
     pthread_mutex_unlock(&g_ojobs_mu);
     if (found) {
         pthread_join(th, NULL);
+        void *leaked_doc = NULL;
         pthread_mutex_lock(&g_ojobs_mu);
-        for (int i = 0; i < 2; i++) if (g_ojobs[i].used && g_ojobs[i].id == id) { free(g_ojobs[i].path); memset(&g_ojobs[i], 0, sizeof(g_ojobs[i])); break; }
+        for (int i = 0; i < 2; i++) if (g_ojobs[i].used && g_ojobs[i].id == id) {
+            leaked_doc = g_ojobs[i].doc;
+            free(g_ojobs[i].path);
+            memset(&g_ojobs[i], 0, sizeof(g_ojobs[i]));
+            break;
+        }
         pthread_mutex_unlock(&g_ojobs_mu);
+        if (leaked_doc != NULL) redspine_pdfium_close(leaked_doc);
     }
 }
 
@@ -762,6 +782,7 @@ static void *pdf_content_worker(void *arg) {
     if (ok && toc_len > 0u && !cj_bytes(&buf, &len, &cap, toc, toc_len)) ok = 0;
     free(toc);
     for (uint32_t p = 0u; ok && p < j->pages; p++) {
+        if (__atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) != 0) { ok = 0; break; }
         uint64_t need = redspine_pdfium_page_text(j->doc, p, NULL, 0u);
         uint32_t tlen = 0u; uint8_t *tb = NULL;
         if (need > 0u && need <= 1048576u) {

@@ -1010,8 +1010,9 @@ pub fn parse_http_response(raw: [u8]) -> Option<HttpResponse> {
         i += 1u64
     }
     if header_end == raw.len { return .None }
-    // content-length header (case-insensitive ASCII)
+    // content-length and transfer-encoding headers (case-insensitive ASCII)
     let content_length: i64 = -1i64
+    let is_chunked = false
     let line_start: u64 = sp
     while line_start < header_end {
         let line_end = line_start
@@ -1042,9 +1043,64 @@ pub fn parse_http_response(raw: [u8]) -> Option<HttpResponse> {
                 if any { content_length = val }
             }
         }
+        let te_name = "transfer-encoding:"
+        if line_end - line_start > te_name.len {
+            let matches = true
+            for k in 0..te_name.len {
+                if ascii_lower(raw[line_start + k]) != te_name.byte(k) { matches = false }
+            }
+            if matches {
+                // Check if "chunked" appears in header value
+                let needle = "chunked"
+                let at = line_start + te_name.len
+                while at + needle.len <= line_end {
+                    let ok = true
+                    for k in 0..needle.len {
+                        if ascii_lower(raw[at + k]) != needle.byte(k) { ok = false; break }
+                    }
+                    if ok { is_chunked = true; break }
+                    at += 1u64
+                }
+            }
+        }
         line_start = line_end + 2u64
     }
     let body_start = header_end + 4u64
+    if is_chunked {
+        let body: Vec<u8> = Vec.with_capacity_u8(0u64)
+        let pos = body_start
+        while pos < raw.len {
+            let crlf = pos
+            while crlf + 1u64 < raw.len && !(raw[crlf] == 13u8 && raw[crlf + 1u64] == 10u8) { crlf += 1u64 }
+            if crlf + 1u64 >= raw.len { break }
+            let size: u64 = 0u64
+            let any_hex = false
+            let h = pos
+            while h < crlf {
+                let b = raw[h]
+                if b == ';' || b == ' ' || b == '\t' {
+                    if any_hex { break }
+                    h += 1u64
+                    continue
+                }
+                let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+                    else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u64() }
+                    else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_u64() }
+                    else { break }
+                size = size * 16u64 + d
+                any_hex = true
+                h += 1u64
+            }
+            if !any_hex { break }
+            pos = crlf + 2u64
+            if size == 0u64 { break }
+            let end_chunk = if pos + size <= raw.len { pos + size } else { raw.len }
+            for k in pos..end_chunk { body.push(raw[k]) }
+            pos = end_chunk
+            if pos + 1u64 < raw.len && raw[pos] == 13u8 && raw[pos + 1u64] == 10u8 { pos += 2u64 }
+        }
+        return .Some { value: HttpResponse { status, body } }
+    }
     let body_end = raw.len
     if content_length >= 0i64 {
         let want_end = body_start + content_length.to_u64()

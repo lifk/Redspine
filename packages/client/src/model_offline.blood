@@ -1,0 +1,787 @@
+/// Offline chapter download queue, persistence manifest, and storage deletion actions.
+namespace redspine_client.model
+
+pub struct OfflineDownload {
+    pub chapter_id: str = ""
+    pub work_id: str = ""
+    pub label: str = ""
+    pub asset_id: str = ""
+    pub source_id: str = ""
+    pub source_chapter_id: str = ""
+    pub remote_series_id: str = ""
+    pub state: str = "queued"
+    pub pages: Vec<CbzPageItem> = []
+    pub total: u64 = 0u64
+    pub done: u64 = 0u64
+    pub bytes: u64 = 0u64
+    pub error: str = ""
+    pub local_dir: str = ""
+}
+
+pub fn offline_download_index(s: Model, chapter_id: str) -> Option<u64> {
+    let cid = chapter_id.trim()
+    if cid.len() == 0u64 { return Option.None }
+    for i in 0..s.offline_downloads.len() {
+        if s.offline_downloads[i].chapter_id == cid { return Option.Some(i) }
+    }
+    Option.None
+}
+
+pub fn offline_is_downloaded(s: Model, chapter_id: str) -> bool {
+    match offline_download_index(s, chapter_id) {
+        .Some(i) => s.offline_downloads[i].state == "complete" && s.offline_downloads[i].pages.len() > 0u64,
+        .None => false,
+    }
+}
+
+pub fn offline_download_state(s: Model, chapter_id: str) -> str {
+    match offline_download_index(s, chapter_id) {
+        .Some(i) => s.offline_downloads[i].state.clone(),
+        .None => "".clone(),
+    }
+}
+
+pub fn offline_chapter_progress(s: Model, chapter_id: str) -> u64 {
+    match offline_download_index(s, chapter_id) {
+        .Some(i) => {
+            let d = s.offline_downloads[i]
+            if d.total == 0u64 { 0u64 } else if d.done >= d.total { 100u64 } else { (d.done * 100u64) / d.total }
+        }
+        .None => 0u64,
+    }
+}
+
+pub fn offline_total_bytes(s: Model) -> u64 {
+    let total = 0u64
+    for i in 0..s.offline_downloads.len() {
+        total = total + s.offline_downloads[i].bytes
+    }
+    total
+}
+
+pub fn offline_complete_count(s: Model) -> u64 {
+    let n = 0u64
+    for i in 0..s.offline_downloads.len() {
+        if s.offline_downloads[i].state == "complete" { n = n + 1u64 }
+    }
+    n
+}
+
+pub fn offline_active_count(s: Model) -> u64 {
+    let n = 0u64
+    for i in 0..s.offline_downloads.len() {
+        let st = s.offline_downloads[i].state
+        if st == "queued" || st == "downloading" || st == "paused" { n = n + 1u64 }
+    }
+    n
+}
+
+pub fn offline_page_json(p: CbzPageItem) -> std.json.Value {
+    let o = std.json.object()
+    o.push("index", std.json.Value.from_u64(p.index))
+    o.push("name", json_str(p.name))
+    o.push("content_type", json_str(p.content_type))
+    o.push("byte_size", std.json.Value.from_u64(p.byte_size))
+    o.push("width", std.json.Value.from_u64(p.width))
+    o.push("height", std.json.Value.from_u64(p.height))
+    o.push("url", json_str(p.url))
+    o.push("crop_y", std.json.Value.from_u64(p.crop_y))
+    o.push("crop_h", std.json.Value.from_u64(p.crop_h))
+    o.push("asset_id", json_str(p.asset_id))
+    o.finish()
+}
+
+pub fn offline_downloads_json(s: Model) -> str {
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..s.offline_downloads.len() {
+        let d = s.offline_downloads[i]
+        let o = std.json.object()
+        o.push("chapter_id", json_str(d.chapter_id))
+        o.push("work_id", json_str(d.work_id))
+        o.push("label", json_str(d.label))
+        o.push("asset_id", json_str(d.asset_id))
+        o.push("source_id", json_str(d.source_id))
+        o.push("source_chapter_id", json_str(d.source_chapter_id))
+        o.push("remote_series_id", json_str(d.remote_series_id))
+        o.push("state", json_str(d.state))
+        o.push("total", std.json.Value.from_u64(d.total))
+        o.push("done", std.json.Value.from_u64(d.done))
+        o.push("bytes", std.json.Value.from_u64(d.bytes))
+        o.push("error", json_str(d.error))
+        o.push("local_dir", json_str(d.local_dir))
+        let plist: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for pi in 0..d.pages.len() { std.buf.push(mut plist, offline_page_json(d.pages[pi].clone())) }
+        o.push("pages", std.json.Value.List { items: move plist })
+        std.buf.push(mut list, o.finish())
+    }
+    let root = std.json.object()
+    root.push("version", std.json.Value.from_u64(1u64))
+    root.push("downloads", std.json.Value.List { items: move list })
+    root.finish().encode()
+}
+
+pub fn parse_offline_page(v: std.json.Value) -> CbzPageItem {
+    CbzPageItem {
+        index: field_u64(v, "index"),
+        name: field_str(v, "name"),
+        content_type: field_str(v, "content_type"),
+        byte_size: field_u64(v, "byte_size"),
+        width: field_u64(v, "width"),
+        height: field_u64(v, "height"),
+        url: field_str(v, "url"),
+        crop_y: field_u64(v, "crop_y"),
+        crop_h: field_u64(v, "crop_h"),
+        asset_id: field_str(v, "asset_id"),
+    }
+}
+
+pub fn parse_offline_downloads(body: str) -> Vec<OfflineDownload> {
+    let out: Vec<OfflineDownload> = []
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return out }
+    if !(v is .Object) { return out }
+    let list_opt = v.get_view("downloads") ?? std.json.Value.Null
+    if list_opt is .List {
+        let n = list_opt.len()
+        for i in 0..n {
+            let d = list_opt.at(i) ?? std.json.Value.Null
+            if !(d is .Object) { continue }
+            let cid = field_str(d, "chapter_id")
+            if cid.len() == 0u64 { continue }
+            let pages: Vec<CbzPageItem> = []
+            if d.get_view("pages") is .Some(pl) && pl is .List {
+                for pi in 0..pl.len() {
+                    let pv = pl.at(pi) ?? std.json.Value.Null
+                    if pv is .Object { pages.push(parse_offline_page(pv)) }
+                }
+            }
+            let st = field_str(d, "state")
+            let state = if st == "complete" || st == "error" || st == "paused" { st } else { "queued".clone() }
+            out.push(OfflineDownload {
+                chapter_id: cid,
+                work_id: field_str(d, "work_id"),
+                label: field_str(d, "label"),
+                asset_id: field_str(d, "asset_id"),
+                source_id: field_str(d, "source_id"),
+                source_chapter_id: field_str(d, "source_chapter_id"),
+                remote_series_id: field_str(d, "remote_series_id"),
+                state: if state == "downloading" { "queued".clone() } else { state },
+                pages: move pages,
+                total: field_u64(d, "total"),
+                done: field_u64(d, "done"),
+                bytes: field_u64(d, "bytes"),
+                error: field_str(d, "error"),
+                local_dir: field_str(d, "local_dir"),
+            })
+        }
+    }
+    out
+}
+
+pub fn Model.offline_apply_downloads(mut m: Model, body: str) {
+    if body.trim().len() == 0u64 { return }
+    let parsed = parse_offline_downloads(body)
+    if parsed.len() > 0u64 {
+        m.offline_downloads = move parsed
+        m.offline_dirty = false
+        m.offline_pump()
+    }
+}
+
+fn Model.offline_touch(mut m: Model) { m.offline_dirty = true }
+
+fn Model.offline_ensure_entry(mut m: Model, chapter_id: str, work_id: str, label: str, asset_id: str, source_id: str, source_chapter_id: str, remote_series_id: str) -> Option<u64> {
+    let cid = chapter_id.trim().clone()
+    if cid.len() == 0u64 { return Option.None }
+    match offline_download_index(m, cid.clone()) {
+        .Some(i) => {
+            if m.offline_downloads[i].state == "complete" { return Option.Some(i) }
+            let d = m.offline_downloads[i].clone()
+            m.offline_downloads[i] = OfflineDownload {
+                chapter_id: d.chapter_id, work_id: if work_id.len() > 0u64 { work_id } else { d.work_id },
+                label: if label.len() > 0u64 { label } else { d.label },
+                asset_id: if asset_id.len() > 0u64 { asset_id } else { d.asset_id },
+                source_id: if source_id.len() > 0u64 { source_id } else { d.source_id },
+                source_chapter_id: if source_chapter_id.len() > 0u64 { source_chapter_id } else { d.source_chapter_id },
+                remote_series_id: if remote_series_id.len() > 0u64 { remote_series_id } else { d.remote_series_id },
+                state: "queued".clone(), pages: d.pages, total: d.total, done: d.done,
+                bytes: d.bytes, error: "".clone(), local_dir: d.local_dir,
+            }
+            Option.Some(i)
+        }
+        .None => {
+            let idx = m.offline_downloads.len()
+            m.offline_downloads.push(OfflineDownload {
+                chapter_id: cid, work_id: work_id.clone(), label: label.clone(), asset_id: asset_id.clone(),
+                source_id: source_id.clone(), source_chapter_id: source_chapter_id.clone(), remote_series_id: remote_series_id.clone(),
+            })
+            Option.Some(idx)
+        }
+    }
+}
+
+pub fn storage_low_warning(s: Model) -> bool {
+    s.storage_free_bytes > 0u64 && s.storage_free_bytes < 268_435_456u64
+}
+
+pub fn storage_free_mb(s: Model) -> u64 {
+    s.storage_free_bytes / (1024u64 * 1024u64)
+}
+
+pub fn Model.offline_queue_chapter(mut m: Model, chapter_id: str) {
+    let cid = chapter_id.trim().clone()
+    if cid.len() == 0u64 { return }
+    if m.storage_free_bytes > 0u64 && m.storage_free_bytes < 67_108_864u64 {
+        m.offline_error = "Low storage space — free space before downloading"
+        return
+    }
+    let found = false
+    for i in 0..m.work_chapters.len() {
+        let ch = m.work_chapters[i].clone()
+        if ch.id == cid {
+            found = true
+            let lbl = if ch.chapter_label.len() > 0u64 { ch.chapter_label.clone() } else if ch.title.len() > 0u64 { ch.title.clone() } else { "Chapter".clone() }
+            let wid = if ch.work_id.len() > 0u64 { ch.work_id.clone() } else { m.work_detail_id.clone() }
+            let mut_series = "".clone()
+            match m.work_detail.clone() {
+                .Some(wd) => {
+                    if ch.source_id.len() > 0u64 && (wd.source_id.trim().len() == 0u64 || wd.source_id.trim() == ch.source_id.trim()) {
+                        mut_series = wd.remote_series_id.trim().clone()
+                    }
+                }
+                .None => {}
+            }
+            let _ = m.offline_ensure_entry(cid.clone(), wid, lbl, ch.asset_id.clone(), ch.source_id.clone(), ch.source_chapter_id.clone(), mut_series)
+        }
+    }
+    if !found {
+        m.offline_error = "Chapter is no longer in this book".clone()
+        return
+    }
+    m.offline_error = ""
+    m.offline_notice = "Queued for download".clone()
+    m.offline_touch()
+    m.offline_pump()
+}
+
+pub fn Model.offline_queue_unread(mut m: Model) {
+    if m.storage_free_bytes > 0u64 && m.storage_free_bytes < 67_108_864u64 {
+        m.offline_error = "Low storage space — free space before downloading"
+        return
+    }
+    let count = m.work_chapters.len()
+    for i in 0..count {
+        let ch = m.work_chapters[i].clone()
+        if ch.status == "unread" || ch.status == "reading" {
+            let lbl = if ch.chapter_label.len() > 0u64 { ch.chapter_label.clone() } else if ch.title.len() > 0u64 { ch.title.clone() } else { "Chapter".clone() }
+            let wid = if ch.work_id.len() > 0u64 { ch.work_id.clone() } else { m.work_detail_id.clone() }
+            let mut_series = "".clone()
+            match m.work_detail.clone() {
+                .Some(wd) => {
+                    if ch.source_id.len() > 0u64 && (wd.source_id.trim().len() == 0u64 || wd.source_id.trim() == ch.source_id.trim()) {
+                        mut_series = wd.remote_series_id.trim().clone()
+                    }
+                }
+                .None => {}
+            }
+            let _ = m.offline_ensure_entry(ch.id.clone(), wid, lbl, ch.asset_id.clone(), ch.source_id.clone(), ch.source_chapter_id.clone(), mut_series)
+        }
+    }
+    m.offline_error = ""
+    m.offline_notice = "Queued unread chapters".clone()
+    m.offline_touch()
+    m.offline_pump()
+}
+
+pub fn Model.offline_retry(mut m: Model, chapter_id: str) {
+    match offline_download_index(m, chapter_id.clone()) {
+        .Some(i) => {
+            let d = m.offline_downloads[i].clone()
+            if d.state == "error" || d.state == "paused" {
+                m.offline_downloads[i] = OfflineDownload {
+                    chapter_id: d.chapter_id, work_id: d.work_id, label: d.label,
+                    asset_id: d.asset_id, source_id: d.source_id, source_chapter_id: d.source_chapter_id,
+                    state: "queued".clone(), pages: d.pages, total: d.total, done: d.done,
+                    bytes: d.bytes, error: "".clone(), local_dir: d.local_dir,
+                }
+                m.offline_error = ""
+                m.offline_touch()
+                m.offline_pump()
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn Model.offline_pause(mut m: Model, chapter_id: str) {
+    match offline_download_index(m, chapter_id.clone()) {
+        .Some(i) => {
+            let d = m.offline_downloads[i].clone()
+            if d.state == "queued" || d.state == "downloading" {
+                let mut_state = if d.state == "downloading" { "paused".clone() } else { "paused".clone() }
+                m.offline_downloads[i] = OfflineDownload {
+                    chapter_id: d.chapter_id, work_id: d.work_id, label: d.label,
+                    asset_id: d.asset_id, source_id: d.source_id, source_chapter_id: d.source_chapter_id,
+                    state: mut_state, pages: d.pages, total: d.total, done: d.done,
+                    bytes: d.bytes, error: d.error, local_dir: d.local_dir,
+                }
+                if m.offline_active_id == chapter_id { m.offline_active_id = "" }
+                m.offline_busy = false
+                m.offline_touch()
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn Model.offline_delete(mut m: Model, chapter_id: str) {
+    let cid = chapter_id.trim().clone()
+    if cid.len() == 0u64 { return }
+    if m.offline_active_id == cid {
+        m.offline_active_id = ""
+        m.offline_busy = false
+    }
+    let next: Vec<OfflineDownload> = []
+    for i in 0..m.offline_downloads.len() {
+        if m.offline_downloads[i].chapter_id != cid {
+            next.push(m.offline_downloads[i].clone())
+        }
+    }
+    m.offline_downloads = move next
+    m.offline_touch()
+    m.offline_pump()
+}
+
+pub fn storage_server_line(s: Model) -> str {
+    let out = "Server: "
+    let url = s.app_server_url.trim().clone()
+    if url.len() > 0u64 { out.push(url) } else if s.platform == .AndroidApp { out.push("not configured") } else { out.push("web session") }
+    out.push(" · ")
+    if s.opt_server_version.len() > 0u64 {
+        out.push("v")
+        out.push(s.opt_server_version.clone())
+        out.push(" · connected")
+    } else {
+        out.push("connection unavailable")
+    }
+    match s.backup_status.clone() {
+        .Some(b) => {
+            out.push(" · server DB ")
+            out.push_u64(b.database_bytes / (1024u64 * 1024u64))
+            out.push(" MiB + blobs ")
+            out.push_u64(b.blob_bytes / (1024u64 * 1024u64))
+            out.push(" MiB")
+        }
+        .None => {
+            if s.backup_error.len() > 0u64 { out.push(" · server storage unavailable") }
+        }
+    }
+    out
+}
+
+pub fn storage_location_line(s: Model) -> str {
+    if s.platform == .AndroidApp {
+        "Storage folder: Android app-private files (downloads/, cache/) · platform-managed".clone()
+    } else {
+        "Storage folder: browser/host-managed cache · downloads stay on paired devices".clone()
+    }
+}
+
+fn parse_storage_index(raw: str) -> Option<u64> {
+    let t = raw.trim().clone()
+    if t.len() == 0u64 { return Option.None }
+    try { Option.Some(std.num.parse_u64(t)?) } catch { _ => Option.None }
+}
+
+pub fn storage_range_valid(s: Model) -> Option<(u64, u64)> {
+    let a = match parse_storage_index(s.storage_range_from.clone()) { .Some(v) => v, .None => return Option.None }
+    let b = match parse_storage_index(s.storage_range_to.clone()) { .Some(v) => v, .None => return Option.None }
+    if a == 0u64 || b < a || b > s.offline_downloads.len() { return Option.None }
+    Option.Some((a, b))
+}
+
+pub fn storage_range_error(s: Model) -> str {
+    let n = s.offline_downloads.len()
+    if n == 0u64 { return "No offline downloads to remove".clone() }
+    let a = match parse_storage_index(s.storage_range_from.clone()) {
+        .Some(v) => v,
+        .None => return "Enter a valid starting download number".clone(),
+    }
+    let b = match parse_storage_index(s.storage_range_to.clone()) {
+        .Some(v) => v,
+        .None => return "Enter a valid ending download number".clone(),
+    }
+    if a == 0u64 { return "Download numbers start at 1".clone() }
+    if b < a { return "End must be greater than or equal to start".clone() }
+    if b > n { return "Range exceeds the number of tracked downloads".clone() }
+    "".clone()
+}
+
+pub fn Model.set_storage_range_from(mut m: Model, value: str) {
+    m.storage_range_from = value.trim().clone()
+    m.storage_delete_confirm = ""
+    m.offline_error = ""
+}
+
+pub fn Model.set_storage_range_to(mut m: Model, value: str) {
+    m.storage_range_to = value.trim().clone()
+    m.storage_delete_confirm = ""
+    m.offline_error = ""
+}
+
+pub fn Model.arm_storage_delete_all(mut m: Model) {
+    if m.offline_downloads.len() == 0u64 { return }
+    m.offline_error = ""
+    m.storage_delete_confirm = "all".clone()
+}
+
+pub fn Model.arm_storage_delete_range(mut m: Model) {
+    let err = storage_range_error(m.clone())
+    if err.len() > 0u64 {
+        m.offline_error = err
+        m.storage_delete_confirm = ""
+        return
+    }
+    m.offline_error = ""
+    m.storage_delete_confirm = "range".clone()
+}
+
+pub fn Model.cancel_storage_delete(mut m: Model) {
+    m.storage_delete_confirm = ""
+    m.offline_error = ""
+}
+
+pub fn Model.offline_delete_range(mut m: Model, from: u64, to: u64) -> u64 {
+    let n = m.offline_downloads.len()
+    if from == 0u64 || to < from || to > n { return 0u64 }
+    let lo = from - 1u64
+    let next: Vec<OfflineDownload> = []
+    let removed = 0u64
+    for i in 0..n {
+        if i >= lo && i < to {
+            removed = removed + 1u64
+            let cid = m.offline_downloads[i].chapter_id.clone()
+            if m.offline_active_id == cid {
+                m.offline_active_id = ""
+                m.offline_busy = false
+            }
+        } else {
+            next.push(m.offline_downloads[i].clone())
+        }
+    }
+    if removed > 0u64 {
+        m.offline_downloads = move next
+        m.offline_touch()
+        m.offline_pump()
+    }
+    removed
+}
+
+pub fn Model.confirm_storage_delete(mut m: Model) {
+    let scope = m.storage_delete_confirm.clone()
+    m.storage_delete_confirm = ""
+    if scope == "all" {
+        m.storage_range_from = ""
+        m.storage_range_to = ""
+        m.offline_clear_all()
+        return
+    }
+    if scope == "range" {
+        let err = storage_range_error(m.clone())
+        if err.len() > 0u64 {
+            m.offline_error = err
+            return
+        }
+        match storage_range_valid(m.clone()) {
+            .Some(bounds) => {
+                let (a, b) = bounds
+                let removed = m.offline_delete_range(a, b)
+                if removed > 0u64 {
+                    let msg = ""
+                    msg.push("Removed ")
+                    msg.push_u64(removed)
+                    msg.push(if removed == 1u64 { " download" } else { " downloads" })
+                    m.offline_error = ""
+                    m.offline_notice = msg
+                    m.storage_range_from = ""
+                    m.storage_range_to = ""
+                } else {
+                    m.offline_error = "No downloads matched that range".clone()
+                }
+            }
+            .None => {
+                m.offline_error = storage_range_error(m.clone())
+            }
+        }
+    }
+}
+
+pub fn Model.offline_clear_all(mut m: Model) {
+    m.offline_downloads.clear()
+    m.offline_active_id = ""
+    m.offline_busy = false
+    m.offline_error = ""
+    m.storage_delete_confirm = ""
+    m.offline_notice = "Downloads cleared".clone()
+    m.offline_touch()
+}
+
+pub fn Model.offline_pump(mut m: Model) {
+    if m.offline_busy || m.offline_active_id.len() > 0u64 { return }
+    let n = m.offline_downloads.len()
+    let mut_i: Option<u64> = Option.None
+    for i in 0..n {
+        let st = m.offline_downloads[i].state
+        if st == "queued" {
+            mut_i = Option.Some(i)
+            break
+        }
+    }
+    match mut_i {
+        .None => {}
+        .Some(i) => {
+            let mut_d = m.offline_downloads[i].clone()
+            if mut_d.total > 0u64 && mut_d.done >= mut_d.total && mut_d.pages.len() >= mut_d.total {
+                let mut_done = mut_d.clone()
+                mut_done.state = "complete".clone()
+                mut_done.error = "".clone()
+                m.offline_downloads[i] = mut_done
+                m.offline_notice = "Download complete".clone()
+                m.offline_touch()
+                m.offline_pump()
+                return
+            }
+            if mut_d.pages.len() == 0u64 || mut_d.total == 0u64 {
+                let aid = mut_d.asset_id.clone()
+                if aid.len() > 0u64 {
+                    let path = cbz_manifest_path(aid)
+                    let rid = m.outbox.enqueue("GET", path, "", "", .OfflineManifest)
+                    if rid == 0u64 {
+                        mut_d.state = "error".clone()
+                        mut_d.error = "A request is already in progress".clone()
+                        m.offline_downloads[i] = mut_d
+                        m.offline_touch()
+                        return
+                    }
+                    mut_d.state = "downloading".clone()
+                    mut_d.error = "".clone()
+                    m.offline_downloads[i] = mut_d
+                    m.offline_active_id = m.offline_downloads[i].chapter_id.clone()
+                    m.offline_busy = true
+                    m.offline_active_page = 0u64
+                    m.offline_touch()
+                    return
+                }
+                let sid = mut_d.source_id.clone()
+                let sci = mut_d.source_chapter_id.clone()
+                let mut_series = "".clone()
+                match m.work_detail.clone() {
+                    .Some(wd) => {
+                        if wd.remote_series_id.len() > 0u64 && (wd.source_id.len() == 0u64 || wd.source_id.trim() == sid) {
+                            mut_series = wd.remote_series_id.trim().clone()
+                        }
+                    }
+                    .None => {}
+                }
+                if sid.len() == 0u64 || sci.len() == 0u64 || mut_series.len() == 0u64 {
+                    mut_d.state = "error".clone()
+                    mut_d.error = "No readable source is attached to this chapter".clone()
+                    m.offline_downloads[i] = mut_d
+                    m.offline_touch()
+                    return
+                }
+                let body = source_pages_body(mut_series, sci)
+                let rid = m.outbox.enqueue("POST", source_pages_path(sid), body, m.csrf.clone(), .OfflineManifest)
+                if rid == 0u64 {
+                    mut_d.state = "error".clone()
+                    mut_d.error = "A request is already in progress".clone()
+                    m.offline_downloads[i] = mut_d
+                    m.offline_touch()
+                    return
+                }
+                mut_d.state = "downloading".clone()
+                mut_d.error = "".clone()
+                m.offline_downloads[i] = mut_d
+                m.offline_active_id = m.offline_downloads[i].chapter_id.clone()
+                m.offline_busy = true
+                m.offline_active_page = 0u64
+                m.offline_touch()
+                return
+            }
+            // Download the next page using its source URL (until replaced by a local path).
+            let pi = mut_d.done
+            if pi >= mut_d.pages.len() {
+                mut_d.total = mut_d.pages.len()
+                mut_d.done = mut_d.total
+                m.offline_downloads[i] = mut_d
+                m.offline_touch()
+                m.offline_pump()
+                return
+            }
+            let pg = mut_d.pages[pi].clone()
+            if pg.url.len() == 0u64 {
+                mut_d.state = "error".clone()
+                mut_d.error = "Page has no source URL".clone()
+                m.offline_downloads[i] = mut_d
+                m.offline_touch()
+                return
+            }
+            let fetch_path = if mut_d.source_id.len() > 0u64 && (pg.url.starts_with("https://") || pg.url.starts_with("http://")) {
+                source_page_proxy_url(mut_d.source_id.clone(), pg.clone())
+            } else {
+                pg.url.clone()
+            }
+            if fetch_path.len() == 0u64 {
+                mut_d.state = "error".clone()
+                mut_d.error = "Page has no source URL".clone()
+                m.offline_downloads[i] = mut_d
+                m.offline_touch()
+                return
+            }
+            let rid = m.outbox.enqueue("OFFLINE_PAGE", fetch_path, "", "", .OfflinePage)
+            if rid == 0u64 {
+                mut_d.state = "error".clone()
+                mut_d.error = "A request is already in progress".clone()
+                m.offline_downloads[i] = mut_d
+                m.offline_touch()
+                return
+            }
+            mut_d.state = "downloading".clone()
+            mut_d.error = "".clone()
+            m.offline_downloads[i] = mut_d
+            m.offline_active_id = m.offline_downloads[i].chapter_id.clone()
+            m.offline_active_page = pi
+            m.offline_busy = true
+            m.offline_touch()
+        }
+    }
+}
+
+fn Model.on_offline_manifest(mut m: Model, status: u32, body: str) {
+    m.offline_busy = false
+    let cid = m.offline_active_id.clone()
+    m.offline_active_id = ""
+    if status == 401u32 { m.clear_session("Session expired. Please sign in again."); return }
+    match offline_download_index(m, cid.clone()) {
+        .Some(i) => {
+            let mut_d = m.offline_downloads[i].clone()
+            if status == 200u32 || status == 201u32 {
+                let (cnt, mut_pages) = if mut_d.asset_id.len() > 0u64 {
+                    parse_cbz_manifest(body)
+                } else {
+                    let ps = parse_source_pages(body)
+                    (ps.len(), ps)
+                }
+                if mut_pages.len() == 0u64 {
+                    mut_d.state = "error".clone()
+                    mut_d.error = "No pages found in this chapter".clone()
+                    m.offline_downloads[i] = mut_d
+                    m.offline_touch()
+                    m.offline_pump()
+                    return
+                }
+                for pi in 0..mut_pages.len() {
+                    if mut_pages[pi].asset_id.len() == 0u64 { mut_pages[pi].asset_id = mut_d.asset_id.clone() }
+                    if mut_pages[pi].url.len() == 0u64 && mut_d.asset_id.len() > 0u64 {
+                        mut_pages[pi].url = cbz_page_url(mut_d.asset_id.clone(), mut_pages[pi].index)
+                    }
+                }
+                let total = if cnt > 0u64 && cnt >= mut_pages.len() { cnt } else { mut_pages.len() }
+                mut_d.pages = move mut_pages
+                mut_d.total = mut_d.pages.len()
+                mut_d.done = 0u64
+                mut_d.state = "queued".clone()
+                mut_d.error = "".clone()
+                let _ = total
+                m.offline_downloads[i] = mut_d
+                m.offline_touch()
+                m.offline_pump()
+                return
+            }
+            if mut_d.state != "paused" {
+                mut_d.state = "error".clone()
+                mut_d.error = problem_message(status, body, "Could not download chapter manifest")
+                m.offline_error = mut_d.error.clone()
+                m.offline_downloads[i] = mut_d
+            }
+            m.offline_touch()
+            m.offline_pump()
+        }
+        .None => { m.offline_pump() }
+    }
+}
+
+fn Model.on_offline_page(mut m: Model, status: u32, body: str) {
+    m.offline_busy = false
+    let cid = m.offline_active_id.clone()
+    let pi = m.offline_active_page
+    m.offline_active_id = ""
+    if status == 401u32 { m.clear_session("Session expired. Please sign in again."); return }
+    match offline_download_index(m, cid.clone()) {
+        .Some(i) => {
+            let mut_d = m.offline_downloads[i].clone()
+            // Paused/cancelled downloads ignore an in-flight page response.
+            if mut_d.state == "paused" || mut_d.chapter_id.len() == 0u64 {
+                m.offline_downloads[i] = mut_d
+                m.offline_touch()
+                m.offline_pump()
+                return
+            }
+            if status == 200u32 || status == 201u32 {
+                let parsed = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+                let local_path = if parsed is .Object { field_str(parsed, "local_path") } else { "".clone() }
+                let local_dir = if parsed is .Object { field_str(parsed, "local_dir") } else { "".clone() }
+                let b = if parsed is .Object { field_u64(parsed, "bytes") } else { 0u64 }
+                if local_dir.len() > 0u64 { mut_d.local_dir = local_dir }
+                if local_path.len() == 0u64 {
+                    mut_d.state = "error".clone()
+                    mut_d.error = "Could not save downloaded page".clone()
+                    m.offline_downloads[i] = mut_d
+                    m.offline_touch()
+                    m.offline_pump()
+                    return
+                }
+                if pi < mut_d.pages.len() {
+                    mut_d.pages[pi].url = local_path
+                }
+                mut_d.done = if pi + 1u64 > mut_d.done { pi + 1u64 } else { mut_d.done }
+                mut_d.bytes = mut_d.bytes + b
+                mut_d.state = if mut_d.total > 0u64 && mut_d.done >= mut_d.total { "complete".clone() } else { "queued".clone() }
+                if mut_d.state == "complete" {
+                    mut_d.error = "".clone()
+                    m.offline_notice = "Download complete".clone()
+                }
+                m.offline_downloads[i] = mut_d
+                m.offline_touch()
+                m.offline_pump()
+                return
+            }
+            if mut_d.state != "paused" {
+                mut_d.state = "error".clone()
+                mut_d.error = problem_message(status, body, "Could not download page")
+                m.offline_error = mut_d.error.clone()
+                m.offline_downloads[i] = mut_d
+            }
+            m.offline_touch()
+            m.offline_pump()
+        }
+        .None => { m.offline_pump() }
+    }
+}
+
+pub fn Model.request_clear_image_cache(mut m: Model) {
+    if m.want_clear_image_cache { return }
+    m.want_clear_image_cache = true
+    m.cache_clear_notice = "".clone()
+}
+
+pub fn Model.offline_remove_after_read_if_needed(mut m: Model) {
+    if !m.offline_remove_after_read || m.incognito_reading { return }
+    let cid = reader_active_chapter_id(m)
+    if cid.len() == 0u64 { return }
+    if !offline_is_downloaded(m, cid.clone()) { return }
+    let total = reader_active_page_total(m)
+    let local = reader_active_local_page(m)
+    if total > 0u64 && local + 1u64 >= total {
+        m.offline_delete(cid)
+    }
+}

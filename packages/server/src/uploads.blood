@@ -1,4 +1,4 @@
-/// Upload sessions, synchronous ingest analysis (EPUB via spike_reader, PDF via pkg/pdf),
+/// Upload sessions, synchronous ingest analysis (EPUB via redspine_epub, PDF via pkg/pdf),
 /// staged imports and approval into catalog work/edition/copy/asset rows with content-addressed blobs.
 namespace redspine_server
 
@@ -496,14 +496,14 @@ fn epub_meta_from_zip(data: [u8], fallback_title: str) -> (str, Vec<str>, str, s
     try {
         let archive = zip.Archive.from_bytes(data)?
         let container = zip.Archive.bytes(archive, "META-INF/container.xml", zip.Options.default())?
-        let cdom = spike_reader.dom.parse(container.view_of())?
+        let cdom = redspine_epub.dom.parse(container.view_of())?
         match cdom.find("rootfile") {
             .None => return (title, authors, language, publisher, identifiers),
             .Some(root_id) => {
                 let opf_path: str = cdom.nodes[root_id].attr("full-path") ?? ""
                 if opf_path.len == 0u64 { return (title, authors, language, publisher, identifiers) }
                 let opf_bytes = zip.Archive.bytes(archive, opf_path, zip.Options.default())?
-                let opf = spike_reader.dom.parse(opf_bytes.view_of())?
+                let opf = redspine_epub.dom.parse(opf_bytes.view_of())?
                 let titles = opf.elements("title")
                 if titles.len() > 0u64 {
                     let t: str = opf.text_of(titles[0]).trim().clone()
@@ -553,19 +553,19 @@ fn analyze_epub(data: [u8], filename: str) -> AnalyzeOutcome {
         return failed_analysis("drm_protected", "EPUB contains DRM/rights encryption markers")
     }
     let book = try {
-        spike_reader.epub.open_epub(data)?
+        redspine_epub.epub.open_epub(data)?
     } catch {
         e => {
             let code: str = match e {
-                spike_reader.epub.EpubError.FixedLayout => "unsupported_fixed_layout",
-                spike_reader.epub.EpubError.BadZip => "unsupported_format",
-                spike_reader.epub.EpubError.BadContainer => "unsupported_format",
-                spike_reader.epub.EpubError.MissingOpf => "invalid_epub",
-                spike_reader.epub.EpubError.BadOpf => "invalid_epub",
-                spike_reader.epub.EpubError.EmptySpine => "invalid_epub",
-                spike_reader.epub.EpubError.MissingManifestItem => "invalid_epub",
-                spike_reader.epub.EpubError.MissingEntry => "invalid_epub",
-                spike_reader.epub.EpubError.InvalidXhtml => "invalid_epub",
+                redspine_epub.epub.EpubError.FixedLayout => "unsupported_fixed_layout",
+                redspine_epub.epub.EpubError.BadZip => "unsupported_format",
+                redspine_epub.epub.EpubError.BadContainer => "unsupported_format",
+                redspine_epub.epub.EpubError.MissingOpf => "invalid_epub",
+                redspine_epub.epub.EpubError.BadOpf => "invalid_epub",
+                redspine_epub.epub.EpubError.EmptySpine => "invalid_epub",
+                redspine_epub.epub.EpubError.MissingManifestItem => "invalid_epub",
+                redspine_epub.epub.EpubError.MissingEntry => "invalid_epub",
+                redspine_epub.epub.EpubError.InvalidXhtml => "invalid_epub",
             }
             return failed_analysis(code, "EPUB analysis failed: ${e}")
         },
@@ -927,11 +927,34 @@ pub fn handle_upload_chunk(req: http.Request) -> http.Response needs { sql.Db, s
     if up.byte_size > 0i64 && total != up.byte_size.to_u64() {
         return error_422("Content-Range total does not match declared byte_size")
     }
-    let expected_next: u64 = up.next_offset.to_u64()
+    let lock_path = "${ServerEnv.blob_dir()}/upload-chunk"
+    let lock_opt: Option<std.sys.Fs.Lock> = try {
+        Option.Some(std.sys.Fs.lock_path(lock_path, std.sys.Fs.Lock.Kind.Exclusive)?)
+    } catch { _ => Option.None }
+    let cur: UploadRow = match load_upload(upload_id.clone(), user.id.clone()) {
+        .Some(r) => r,
+        .None => {
+            tracker_release_lock(move lock_opt)
+            return error_404_detail("upload not found")
+        },
+    }
+    if cur.completed_at != 0i64 || cur.canceled_at != 0i64 {
+        tracker_release_lock(move lock_opt)
+        return problem_response(409u16, "Conflict", "upload_closed", "upload session is already closed")
+    }
+    let expected_next: u64 = cur.next_offset.to_u64()
     if start != expected_next {
+        tracker_release_lock(move lock_opt)
         return offset_mismatch_response(expected_next)
     }
-    let fd = try { std.sys.Fs.open(up.temp_path.clone(), std.sys.OpenHow.Append)? } catch { _ => return error_500() }
+    let fd_res: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(cur.temp_path.clone(), std.sys.OpenHow.Append)?) } catch { _ => Option.None }
+    let fd: std.os.Fd = match move fd_res {
+        .Some(f) => f,
+        .None => {
+            tracker_release_lock(move lock_opt)
+            return error_500()
+        },
+    }
     let write_ok: bool = try {
         std.sys.Fs.write_all(fd, body)?
         true
@@ -944,17 +967,21 @@ pub fn handle_upload_chunk(req: http.Request) -> http.Response needs { sql.Db, s
     } catch {
         _ => false,
     }
-    if !write_ok || !close_ok { return error_500() }
-    let new_received: u64 = up.received_bytes.to_u64() + want_len
+    if !write_ok || !close_ok {
+        tracker_release_lock(move lock_opt)
+        return error_500()
+    }
+    let new_received: u64 = cur.received_bytes.to_u64() + want_len
     let new_next: u64 = end + 1u64
     let updated: i64 = try {
         sql.exec(
             "UPDATE upload_session SET received_bytes = ?, next_offset = ?, byte_size = ? WHERE id = ? AND next_offset = ? AND completed_at IS NULL AND canceled_at IS NULL",
-            [sql.int(new_received.to_i64()), sql.int(new_next.to_i64()), sql.int(total.to_i64()), sql.text(upload_id), sql.int(up.next_offset)],
+            [sql.int(new_received.to_i64()), sql.int(new_next.to_i64()), sql.int(total.to_i64()), sql.text(upload_id), sql.int(cur.next_offset)],
         )?
     } catch {
         _ => -1i64,
     }
+    tracker_release_lock(move lock_opt)
     if updated < 0i64 { return error_500() }
     if updated != 1i64 {
         return problem_response(409u16, "Conflict", "upload_offset_conflict", "upload offset changed; reload the upload status and retry")
@@ -1078,43 +1105,43 @@ fn auto_approve_new_work(row: StagedRow, p: ImportProposal, now: i64) -> Result<
     let work_title: str = new_title.clone()
     let tx_ok: bool = try {
         sql.tx_write(|mut tx: sql.Tx| -> bool {
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO works (id, title, sort_title, subtitle, description, extra, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '{}', 1, ?, ?)",
                 [sql.text(work_id.clone()), sql.text(new_title.clone()), sql.text(sort_title.clone()), sql.null(), sql.null(), sql.int(now), sql.int(now)],
             ))?
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO work_search (work_id, title, subtitle, authors, contributors, series, genres, tags, description, updated_at) VALUES (?, ?, '', ?, '', '', '', '', '', ?)",
                 [sql.text(work_id.clone()), sql.text(new_title.clone()), sql.text(authors_joined.clone()), sql.int(now)],
             ))?
             for i in 0..new_authors.len() {
                 let name: str = new_authors[i].clone()
                 let sort_name: str = std.text.lower(name.clone())
-                let _ = tx.exec(spike_store.q(
+                let _ = tx.exec(redspine_store.q(
                     "INSERT INTO contributors (id, name, sort_name, kind, created_at, updated_at) VALUES (?, ?, ?, 'person', ?, ?)",
                     [sql.text(contributor_ids[i].clone()), sql.text(name), sql.text(sort_name), sql.int(now), sql.int(now)],
                 ))?
-                let _ = tx.exec(spike_store.q(
+                let _ = tx.exec(redspine_store.q(
                     "INSERT INTO contributions (id, contributor_id, work_id, role, position, created_at) VALUES (?, ?, ?, 'author', ?, ?)",
                     [sql.text(contribution_ids[i].clone()), sql.text(contributor_ids[i].clone()), sql.text(work_id.clone()), sql.int(i.to_i64()), sql.int(now)],
                 ))?
             }
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'upsert', 1, ?)",
                 [sql.text(work_id.clone()), sql.int(now)],
             ))?
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO editions (id, work_id, title, binding, created_at, updated_at) VALUES (?, ?, ?, 'ebook', ?, ?)",
                 [sql.text(edition_id.clone()), sql.text(work_id.clone()), sql.text(work_title.clone()), sql.int(now), sql.int(now)],
             ))?
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO copies (id, edition_id, kind, acquisition_source, ownership_status, condition, created_at, updated_at) VALUES (?, ?, 'digital', 'upload', 'owned', 'unknown', ?, ?)",
                 [sql.text(copy_id.clone()), sql.text(edition_id.clone()), sql.int(now), sql.int(now)],
             ))?
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO assets (id, copy_id, sha256, byte_size, format, media_type, original_filename, state, coord_space, coord_total, coord_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?)",
                 [sql.text(asset_id.clone()), sql.text(copy_id.clone()), sql.text(row.blob_sha256.clone()), sql.int(row.byte_size), sql.text(row.sniffed_format.clone()), sql.text(row.media_type.clone()), sql.text(row.filename.clone()), sql.text(p.coord_space.clone()), sql.int(p.coord_total.to_i64()), sql.text(p.coord_version.clone()), sql.int(now), sql.int(now)],
             ))?
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "UPDATE ingest_stage SET state = 'approved', work_id = ?, edition_id = ?, copy_id = ?, asset_id = ?, updated_at = ? WHERE id = ? AND state = 'needs_review'",
                 [sql.text(work_id.clone()), sql.text(edition_id.clone()), sql.text(copy_id.clone()), sql.text(asset_id.clone()), sql.int(now), sql.text(row.id.clone())],
             ))?
@@ -1252,11 +1279,11 @@ pub fn handle_upload_complete(req: http.Request) -> http.Response needs { sql.Db
         let dup_val: sql.Val = match duplicate.clone() { .Some(a) => sql.text(a.id), .None => sql.null() }
         let inserted: bool = try {
             sql.tx_write(|mut tx: sql.Tx| -> bool {
-                let _ = tx.exec(spike_store.q(
+                let _ = tx.exec(redspine_store.q(
                     "INSERT INTO ingest_stage (id, user_id, upload_id, blob_sha256, byte_size, filename, media_type, sniffed_format, state, error_code, title, authors_json, proposed_json, analysis_json, duplicate_asset_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'duplicate', NULL, '', '[]', '{}', '{}', ?, ?, ?)",
                     [sql.text(staged_id.clone()), sql.text(user.id.clone()), sql.text(upload_id.clone()), sql.text(sha.clone()), sql.int(data.len().to_i64()), sql.text(up.filename.clone()), sql.text("application/octet-stream".clone()), dup_val.clone(), sql.int(now), sql.int(now)],
                 ))?
-                let _ = tx.exec(spike_store.q("UPDATE upload_session SET completed_at = ? WHERE id = ? AND completed_at IS NULL", [sql.int(now), sql.text(upload_id.clone())]))?
+                let _ = tx.exec(redspine_store.q("UPDATE upload_session SET completed_at = ? WHERE id = ? AND completed_at IS NULL", [sql.int(now), sql.text(upload_id.clone())]))?
                 true
             })?
         } catch { _ => false }
@@ -1269,11 +1296,11 @@ pub fn handle_upload_complete(req: http.Request) -> http.Response needs { sql.Db
     let auto_val: i64 = if auto_approve { 1i64 } else { 0i64 }
     let inserted: bool = try {
         sql.tx_write(|mut tx: sql.Tx| -> bool {
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO ingest_stage (id, user_id, upload_id, blob_sha256, byte_size, filename, media_type, sniffed_format, state, error_code, title, authors_json, proposed_json, analysis_json, duplicate_asset_id, auto_approve, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'awaiting_analysis', NULL, '', '[]', '{}', '{}', NULL, ?, ?, ?)",
                 [sql.text(staged_id.clone()), sql.text(user.id.clone()), sql.text(upload_id.clone()), sql.text(sha.clone()), sql.int(data.len().to_i64()), sql.text(up.filename.clone()), sql.text("application/octet-stream".clone()), sql.int(auto_val), sql.int(now), sql.int(now)],
             ))?
-            let _ = tx.exec(spike_store.q("UPDATE upload_session SET completed_at = ? WHERE id = ? AND completed_at IS NULL", [sql.int(now), sql.text(upload_id.clone())]))?
+            let _ = tx.exec(redspine_store.q("UPDATE upload_session SET completed_at = ? WHERE id = ? AND completed_at IS NULL", [sql.int(now), sql.text(upload_id.clone())]))?
             true
         })?
     } catch { _ => false }
@@ -1521,48 +1548,48 @@ pub fn handle_import_approve(req: http.Request) -> http.Response needs { sql.Db,
     let new_revision: u64 = if mode == "existing" { existing_revision + 1u64 } else { 1u64 }
     let tx_ok: bool = try {
         sql.tx_write(|mut tx: sql.Tx| -> bool {
-            let claimed: i64 = tx.exec(spike_store.q(
+            let claimed: i64 = tx.exec(redspine_store.q(
                 "UPDATE ingest_stage SET state = 'approved', work_id = ?, edition_id = ?, copy_id = ?, asset_id = ?, updated_at = ? WHERE id = ? AND user_id = ? AND state = 'needs_review'",
                 [sql.text(work_id.clone()), sql.text(edition_id.clone()), sql.text(copy_id.clone()), sql.text(asset_id.clone()), sql.int(now), sql.text(id.clone()), sql.text(user.id.clone())],
             ))?
             if claimed != 1i64 { return false }
             if mode == "new" {
-                let _ = tx.exec(spike_store.q(
+                let _ = tx.exec(redspine_store.q(
                     "INSERT INTO works (id, title, sort_title, subtitle, description, extra, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '{}', 1, ?, ?)",
                     [sql.text(work_id.clone()), sql.text(new_title.clone()), sql.text(sort_title.clone()), sql.null(), sql.null(), sql.int(now), sql.int(now)],
                 ))?
-                let _ = tx.exec(spike_store.q(
+                let _ = tx.exec(redspine_store.q(
                     "INSERT INTO work_search (work_id, title, subtitle, authors, contributors, series, genres, tags, description, updated_at) VALUES (?, ?, '', ?, '', '', '', '', '', ?)",
                     [sql.text(work_id.clone()), sql.text(new_title.clone()), sql.text(authors_joined.clone()), sql.int(now)],
                 ))?
                 for i in 0..new_authors.len() {
                     let name: str = new_authors[i].clone()
                     let sort_name: str = std.text.lower(name.clone())
-                    let _ = tx.exec(spike_store.q(
+                    let _ = tx.exec(redspine_store.q(
                         "INSERT INTO contributors (id, name, sort_name, kind, created_at, updated_at) VALUES (?, ?, ?, 'person', ?, ?)",
                         [sql.text(contributor_ids[i].clone()), sql.text(name), sql.text(sort_name), sql.int(now), sql.int(now)],
                     ))?
-                    let _ = tx.exec(spike_store.q(
+                    let _ = tx.exec(redspine_store.q(
                         "INSERT INTO contributions (id, contributor_id, work_id, role, position, created_at) VALUES (?, ?, ?, 'author', ?, ?)",
                         [sql.text(contribution_ids[i].clone()), sql.text(contributor_ids[i].clone()), sql.text(work_id.clone()), sql.int(i.to_i64()), sql.int(now)],
                     ))?
                 }
             } else {
-                let _ = tx.exec(spike_store.q("UPDATE works SET revision = ?, updated_at = ? WHERE id = ?", [sql.int(new_revision.to_i64()), sql.int(now), sql.text(work_id.clone())]))?
+                let _ = tx.exec(redspine_store.q("UPDATE works SET revision = ?, updated_at = ? WHERE id = ?", [sql.int(new_revision.to_i64()), sql.int(now), sql.text(work_id.clone())]))?
             }
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'upsert', ?, ?)",
                 [sql.text(work_id.clone()), sql.int(new_revision.to_i64()), sql.int(now)],
             ))?
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO editions (id, work_id, title, binding, created_at, updated_at) VALUES (?, ?, ?, 'ebook', ?, ?)",
                 [sql.text(edition_id.clone()), sql.text(work_id.clone()), sql.text(work_title.clone()), sql.int(now), sql.int(now)],
             ))?
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO copies (id, edition_id, kind, acquisition_source, ownership_status, condition, created_at, updated_at) VALUES (?, ?, 'digital', 'upload', 'owned', 'unknown', ?, ?)",
                 [sql.text(copy_id.clone()), sql.text(edition_id.clone()), sql.int(now), sql.int(now)],
             ))?
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO assets (id, copy_id, sha256, byte_size, format, media_type, original_filename, state, coord_space, coord_total, coord_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?, ?, ?)",
                 [
                     sql.text(asset_id.clone()), sql.text(copy_id.clone()), sql.text(row.blob_sha256.clone()), sql.int(row.byte_size),
@@ -1632,7 +1659,7 @@ pub fn handle_import_reject(req: http.Request) -> http.Response needs { sql.Db, 
     http.Response.no_content()
 }
 
-fn parse_range_header(raw: str) -> Option<(u64, u64, bool)> {
+fn parse_range_header(raw: str) -> Option<(u64, Option<u64>, bool)> {
     let t: str = raw.trim().clone()
     if !t.starts_with("bytes=") { return Option.None }
     let spec: str = t[6u64..t.len].trim().clone()
@@ -1646,15 +1673,15 @@ fn parse_range_header(raw: str) -> Option<(u64, u64, bool)> {
     if left.len == 0u64 && right.len == 0u64 { return Option.None }
     if left.len == 0u64 {
         let n: Option<u64> = try { Option.Some(std.num.parse_u64(right)?) } catch { _ => Option.None }
-        return match n { .Some(v) => if v == 0u64 { Option.None } else { Option.Some((v, 0u64, true)) }, .None => Option.None }
+        return match n { .Some(v) => if v == 0u64 { Option.None } else { Option.Some((v, Option.None, true)) }, .None => Option.None }
     }
     let a: Option<u64> = try { Option.Some(std.num.parse_u64(left)?) } catch { _ => Option.None }
     let start: u64 = match a { .Some(v) => v, .None => return Option.None }
-    if right.len == 0u64 { return Option.Some((start, 0u64, false)) }
+    if right.len == 0u64 { return Option.Some((start, Option.None, false)) }
     let b: Option<u64> = try { Option.Some(std.num.parse_u64(right)?) } catch { _ => Option.None }
     let end: u64 = match b { .Some(v) => v, .None => return Option.None }
     if end < start { return Option.None }
-    Option.Some((start, end, false))
+    Option.Some((start, Option.Some(end), false))
 }
 
 fn asset_headers(move resp: http.Response, etag: str, safe_display: str) -> http.Response {
@@ -1776,7 +1803,7 @@ pub fn handle_asset_file(req: http.Request) -> http.Response needs { sql.Db, std
                         .with_header("Accept-Ranges", "bytes")
                         .with_header("ETag", etag)
                 },
-                .Some((a, b, is_suffix)) => {
+                .Some((a, b_opt, is_suffix)) => {
                     let start: u64 = if is_suffix {
                         if a >= total { 0u64 } else { total - a }
                     } else if a >= total { total } else { a }
@@ -1786,7 +1813,14 @@ pub fn handle_asset_file(req: http.Request) -> http.Response needs { sql.Db, std
                             .with_header("Accept-Ranges", "bytes")
                             .with_header("ETag", etag)
                     }
-                    let end: u64 = if is_suffix { total - 1u64 } else if b == 0u64 || b >= total { total - 1u64 } else { b }
+                    let end: u64 = if is_suffix {
+                        total - 1u64
+                    } else {
+                        match b_opt {
+                            .Some(b) => if b >= total { total - 1u64 } else { b },
+                            .None => total - 1u64,
+                        }
+                    }
                     let len: u64 = end - start + 1u64
                     let fd = try { std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)? } catch { _ => return error_500() }
                     let part: Vec<u8> = try { std.sys.Fs.read_exact_at(fd, start, len)? } catch { _ => {

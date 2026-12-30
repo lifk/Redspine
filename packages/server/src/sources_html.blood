@@ -182,7 +182,7 @@ pub fn strip_html(s: str) -> str {
     decode_entities(out.finish()).trim().clone()
 }
 
-fn find_rawtext_close(html: str, start: u64, tag: str) -> u64 {
+fn find_rawtext_close_bounds(html: str, start: u64, tag: str) -> (u64, u64) {
     let n: u64 = html.len()
     let i: u64 = start
     while i + 2u64 < n {
@@ -202,17 +202,31 @@ fn find_rawtext_close(html: str, start: u64, tag: str) -> u64 {
                 if after < n && (html.byte(after) == 62u8 || is_ws_byte(html.byte(after)) || html.byte(after) == 47u8) {
                     let j: u64 = after
                     while j < n && html.byte(j) != 62u8 { j += 1u64 }
-                    if j < n { return j + 1u64 } else { return n }
+                    if j < n { return (i, j + 1u64) } else { return (i, n) }
                 }
             }
         }
         i += 1u64
     }
-    n
+    (n, n)
+}
+
+fn find_rawtext_close(html: str, start: u64, tag: str) -> u64 {
+    let bounds: (u64, u64) = find_rawtext_close_bounds(html, start, tag)
+    bounds.1
 }
 
 /// Parses HTML into a flat pre-order node list. Nodes carry full inner text in `text`.
 pub fn parse_html(html: str) -> Vec<HtmlNode> {
+    parse_html_impl(html, false)
+}
+
+/// Parses HTML while keeping <script> nodes (raw text) for embedded JSON extraction.
+pub fn parse_html_with_scripts(html: str) -> Vec<HtmlNode> {
+    parse_html_impl(html, true)
+}
+
+fn parse_html_impl(html: str, include_scripts: bool) -> Vec<HtmlNode> {
     let nodes: Vec<HtmlNode> = Vec.new<HtmlNode>()
     let stack: Vec<u64> = Vec.new<u64>()
     let builders: Vec<std.text.Builder> = Vec.new<std.text.Builder>()
@@ -366,6 +380,20 @@ pub fn parse_html(html: str) -> Vec<HtmlNode> {
             attrs.push((aname, aval))
         }
         i = tag_end
+        if tag == "script" && include_scripts {
+            let bounds: (u64, u64) = find_rawtext_close_bounds(html, i, tag)
+            let raw_text: str = html[i..bounds.0].clone()
+            let idx: u64 = nodes.len()
+            let parent: Option<u64> = if stack.len() > 0u64 { Option.Some(stack[stack.len() - 1u64]) } else { Option.None }
+            let children: Vec<u64> = Vec.new<u64>()
+            nodes.push(HtmlNode { tag: tag.clone(), attrs: attrs, text: raw_text, parent: parent, children: children })
+            match parent {
+                .Some(p) => nodes[p].children.push(idx),
+                .None => (),
+            }
+            i = bounds.1
+            continue
+        }
         if tag == "script" || tag == "style" {
             i = find_rawtext_close(html, i, tag)
             continue
@@ -1154,6 +1182,11 @@ pub struct HtmlEndpointSpec {
     pub id_extract_selector: Option<str> = Option.None,
     pub id_extract_attr: Option<str> = Option.None,
     pub fallback_urls: Vec<str> = [],
+    pub id_transform: Option<str> = Option.None,
+    pub filter_query: bool = false,
+    pub json_selector: Option<str> = Option.None,
+    pub json_items_path: Option<str> = Option.None,
+    pub json_url_path: Option<str> = Option.None,
 }
 
 fn endpoint_base_url(spec: HtmlEndpointSpec) -> str {
@@ -1334,6 +1367,46 @@ pub fn resolve_chapters_ajax_url(html: str, spec: HtmlEndpointSpec) -> Option<st
     }
 }
 
+/// Applies optional HTML id extraction transforms to a raw id/href value.
+pub fn apply_html_id_transform(raw: str, transform: Option<str>) -> str {
+    let value: str = raw.trim().clone()
+    let mode: str = match transform {
+        .Some(t) => t.trim().clone(),
+        .None => "".clone(),
+    }
+    if mode != "last_segment" { return value }
+    let end: u64 = value.len()
+    let mut_end: u64 = end
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        if c == 63u8 || c == 35u8 {
+            mut_end = i
+            break
+        }
+    }
+    let trimmed: str = value[0u64..mut_end].trim().clone()
+    let no_slash: u64 = trimmed.len()
+    let mut_last: u64 = no_slash
+    while mut_last > 0u64 && trimmed.byte(mut_last - 1u64) == 47u8 {
+        mut_last -= 1u64
+    }
+    if mut_last == 0u64 { return value }
+    let head: str = trimmed[0u64..mut_last].clone()
+    let last_slash: u64 = 0u64
+    let has_slash: bool = false
+    for i in 0..head.len() {
+        if head.byte(i) == 47u8 {
+            last_slash = i
+            has_slash = true
+        }
+    }
+    if has_slash {
+        head[last_slash + 1u64..head.len()].trim().clone()
+    } else {
+        head
+    }
+}
+
 /// Executes an HTML search descriptor against a fetched HTML response body.
 pub fn exec_search_html(source_id: str, html: str, spec: HtmlEndpointSpec) -> Result<Vec<SourceSearchItem>, str> {
     let items_sel: str = match valid_items_selector(spec) {
@@ -1384,7 +1457,8 @@ pub fn exec_search_html(source_id: str, html: str, spec: HtmlEndpointSpec) -> Re
             ["data-id".clone(), "data-series-id".clone(), "id".clone(), "href".clone()],
             true,
         )
-        let remote_id: str = if id_raw.len() > 0u64 { id_raw } else { url.clone() }
+        let raw_remote_id: str = if id_raw.len() > 0u64 { id_raw } else { url.clone() }
+        let remote_id: str = apply_html_id_transform(raw_remote_id, spec.id_transform.clone())
         if remote_id.len() == 0u64 { return Result.Err("search item id is empty".clone()) }
         if title.trim().len() == 0u64 { continue }
         let duplicate: bool = false
@@ -1440,7 +1514,8 @@ pub fn exec_chapters_html(source_id: str, html: str, spec: HtmlEndpointSpec) -> 
             ["data-id".clone(), "data-chapter-id".clone(), "id".clone(), "href".clone()],
             true,
         )
-        let remote_id: str = if id_raw.len() > 0u64 { id_raw } else { url.clone() }
+        let raw_remote_id: str = if id_raw.len() > 0u64 { id_raw } else { url.clone() }
+        let remote_id: str = apply_html_id_transform(raw_remote_id, spec.id_transform.clone())
         if remote_id.len() == 0u64 { return Result.Err("chapter item id is empty".clone()) }
         let item_text: str = extract_attr_or_text(nodes[idx], "".clone())
         let chapter_number: f64 = chapter_number_value(num_raw, label.clone(), title.clone(), url.clone(), item_text)
@@ -1471,6 +1546,15 @@ pub fn exec_chapters_html(source_id: str, html: str, spec: HtmlEndpointSpec) -> 
     Result.Ok(out)
 }
 
+fn html_json_scalar_string(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => Option.Some(value.clone()),
+        .Number { value } => Option.Some(value.text.clone()),
+        .Bool { value } => Option.Some(if value { "true".clone() } else { "false".clone() }),
+        .Null | .List { .. } | .Object { .. } => Option.None,
+    }
+}
+
 /// Executes an HTML pages descriptor against a fetched HTML response body (supports data-src lazy images).
 pub fn exec_pages_html(source_id: str, html: str, spec: HtmlEndpointSpec) -> Result<Vec<SourcePageItem>, str> {
     let _sid: str = source_id.clone()
@@ -1478,9 +1562,73 @@ pub fn exec_pages_html(source_id: str, html: str, spec: HtmlEndpointSpec) -> Res
         .Ok(v) => v,
         .Err(e) => return Result.Err(e),
     }
+    let base: str = endpoint_base_url(spec)
+    match spec.json_selector.clone() {
+        .Some(raw_sel) => {
+            let sel: str = raw_sel.trim().clone()
+            if sel.len() == 0u64 { return Result.Err("html_pages.json_selector must not be empty".clone()) }
+            let nodes: Vec<HtmlNode> = parse_html_with_scripts(html)
+            let matches: Vec<u64> = select_nodes(nodes.clone(), sel)
+            if matches.len() == 0u64 { return Result.Err("html_pages.json_selector did not match".clone()) }
+            let json_text: str = extract_attr_or_text(nodes[matches[0]], "text")
+            let root: std.json.Value = try {
+                std.json.Value.parse(json_text)?
+            } catch {
+                _ => return Result.Err("html_pages.json_selector did not contain valid JSON".clone())
+            }
+            let items_path: str = match spec.json_items_path.clone() {
+                .Some(p) => p.trim().clone(),
+                .None => return Result.Err("html_pages.json_items_path is required with json_selector".clone()),
+            }
+            if items_path.len() == 0u64 { return Result.Err("html_pages.json_items_path must not be empty".clone()) }
+            let items_val: std.json.Value = match json_get_path(root, items_path.clone()) {
+                .Some(v) => v,
+                .None => return Result.Err("html_pages.json_items_path not found".clone()),
+            }
+            if !items_val.is_array() { return Result.Err("html_pages.json_items_path is not an array".clone()) }
+            let count: u64 = items_val.len()
+            let out: Vec<SourcePageItem> = Vec.with_capacity<SourcePageItem>(count)
+            for i in 0..count {
+                let item: std.json.Value = try { items_val.at(i)? } catch { _ => return Result.Err("missing embedded page item".clone()) }
+                let raw_url: str = match spec.json_url_path.clone() {
+                    .Some(raw_path) => {
+                        let p: str = raw_path.trim().clone()
+                        if p.len() == 0u64 {
+                            match html_json_scalar_string(item) {
+                                .Some(s) => s,
+                                .None => return Result.Err("embedded page item is not a string URL".clone()),
+                            }
+                        } else {
+                            match json_get_path(item, p) {
+                                .Some(v) => match html_json_scalar_string(v) {
+                                    .Some(s) => s,
+                                    .None => return Result.Err("embedded page url_path is not a string".clone()),
+                                },
+                                .None => return Result.Err("embedded page url_path not found".clone()),
+                            }
+                        }
+                    },
+                    .None => match html_json_scalar_string(item) {
+                        .Some(s) => s,
+                        .None => match json_get_path(item, "url".clone()) {
+                            .Some(v) => match html_json_scalar_string(v) {
+                                .Some(s) => s,
+                                .None => return Result.Err("embedded page item is not a string URL".clone()),
+                            },
+                            .None => return Result.Err("embedded page item is not a string URL".clone()),
+                        },
+                    },
+                }
+                let trimmed: str = raw_url.trim().clone()
+                if trimmed.len() == 0u64 { return Result.Err("page URL is empty".clone()) }
+                out.push(SourcePageItem { index: i, url: resolve_url(base.clone(), trimmed) })
+            }
+            return Result.Ok(out)
+        },
+        .None => (),
+    }
     let nodes: Vec<HtmlNode> = parse_html(html)
     let item_indices: Vec<u64> = select_nodes(nodes, items_sel)
-    let base: str = endpoint_base_url(spec)
     let is_text: bool = match spec.url_attr.clone() {
         .Some(a) => a.trim() == "text",
         .None => false,

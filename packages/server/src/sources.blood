@@ -29,6 +29,7 @@ pub struct SourceManifestSpec {
     pub language: str = "",
     pub allowed_hosts: Vec<str> = [],
     pub descriptor_type: str = "json",
+    pub user_agent: Option<str> = Option.None,
 }
 
 @derive(std.Json)
@@ -99,6 +100,9 @@ pub struct JsonEndpointSpec {
     pub scanlator_path: Option<str> = Option.None,
     pub url_path: Option<str> = Option.None,
     pub fallback_urls: Vec<str> = [],
+    pub cover_url_template: Option<str> = Option.None,
+    pub url_template: Option<str> = Option.None,
+    pub title_fallback_paths: Vec<str> = [],
 }
 
 /// Validated declarative plugin descriptor stored in source_plugin.descriptor_json.
@@ -138,6 +142,26 @@ pub fn source_manifest(desc: SourceDescriptor) -> SourceManifest {
 /// Returns the normalized descriptor_type of a descriptor ("json" or "html").
 pub fn source_descriptor_type(desc: SourceDescriptor) -> str {
     source_manifest(desc).descriptor_type
+}
+
+/// Optional per-source User-Agent override from manifest.user_agent.
+pub fn source_user_agent(desc: SourceDescriptor) -> Option<str> {
+    match desc.manifest.user_agent {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() > 0u64 { Option.Some(t) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+}
+
+/// Decodes a stored source descriptor to read its optional User-Agent override.
+pub fn stored_source_user_agent(source: StoredSource) -> Option<str> {
+    let desc_opt: Option<SourceDescriptor> = try { Option.Some(std.json.decode<SourceDescriptor>(source.descriptor_json.clone())?) } catch { _ => Option.None }
+    match desc_opt {
+        .Some(desc) => source_user_agent(desc),
+        .None => Option.None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -471,22 +495,168 @@ pub fn render_browse_url_template(tpl: str, page: u64) -> str {
     out.replace("{offset}", offset_text)
 }
 
+/// Substitutes URL-encoded {id} and {cover} placeholders in a JSON cover_url_template.
+pub fn render_cover_url_template(tpl: str, id: str, cover: str) -> str {
+    let out: str = tpl.replace("{id}", url_encode_value(id))
+    out.replace("{cover}", url_encode_value(cover))
+}
+
+fn replace_template_tokens_for_validation(tpl: str, replacement: str) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(tpl.len() + 16u64)
+    let n: u64 = tpl.len()
+    let i: u64 = 0u64
+    while i < n {
+        if tpl.byte(i) == 123u8 {
+            let j: u64 = i + 1u64
+            let found: bool = false
+            while j < n {
+                if tpl.byte(j) == 125u8 {
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if found {
+                b.push_str(replacement.clone())
+                i = j + 1u64
+                continue
+            }
+        }
+        b.push_byte(tpl.byte(i))
+        i += 1u64
+    }
+    b.finish()
+}
+
+/// Renders a JSON pages url_template using root dotted paths and the {value} page item.
+pub fn render_json_url_template(tpl: str, root: std.json.Value, value: str) -> Result<str, str> {
+    let b: std.text.Builder = std.text.Builder.with_capacity(tpl.len() + value.len() + 64u64)
+    let n: u64 = tpl.len()
+    let i: u64 = 0u64
+    while i < n {
+        if tpl.byte(i) == 123u8 {
+            let j: u64 = i + 1u64
+            let found: bool = false
+            while j < n {
+                if tpl.byte(j) == 125u8 {
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if found {
+                let token: str = tpl[i + 1u64..j].trim().clone()
+                if token == "value" {
+                    b.push_str(value.clone())
+                } else {
+                    match json_get_path(root.clone(), token.clone()) {
+                        .Some(v) => match json_scalar_string(v) {
+                            .Some(s) => b.push_str(s),
+                            .None => return Result.Err("pages.url_template placeholder '${token}' is not a string".clone()),
+                        },
+                        .None => return Result.Err("pages.url_template placeholder '${token}' not found".clone()),
+                    }
+                }
+                i = j + 1u64
+                continue
+            }
+        }
+        b.push_byte(tpl.byte(i))
+        i += 1u64
+    }
+    Result.Ok(b.finish())
+}
+
+/// Case-insensitive title token filter for HTML search endpoints with filter_query enabled.
+pub fn filter_search_items_by_query(items: Vec<SourceSearchItem>, query: str) -> Vec<SourceSearchItem> {
+    let q: str = std.text.ascii_lower_str(query.trim().clone())
+    if q.len() == 0u64 { return items.clone() }
+    let terms: Vec<str> = q.split(" ")
+    let out: Vec<SourceSearchItem> = Vec.with_capacity<SourceSearchItem>(items.len())
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        let title_lower: str = std.text.ascii_lower_str(item.title.clone())
+        let mut_ok: bool = true
+        for ti in 0..terms.len() {
+            let term: str = terms[ti].trim().clone()
+            if term.len() == 0u64 { continue }
+            if !title_lower.contains(term) {
+                mut_ok = false
+                break
+            }
+        }
+        if mut_ok { out.push(item) }
+    }
+    out
+}
+
 /// Dot-separated path lookup over objects and numeric list indices (e.g. "data.results.0.title").
+fn json_array_find_filter(arr: std.json.Value, filter: str) -> Option<std.json.Value> {
+    if !arr.is_array() { return Option.None }
+    let eq: u64 = try { filter.find("=")? } catch { _ => return Option.None }
+    let field: str = filter[0u64..eq].trim().clone()
+    let wanted: str = filter[eq + 1u64..filter.len()].trim().clone()
+    if field.len() == 0u64 { return Option.None }
+    let count: u64 = arr.len()
+    for i in 0..count {
+        let item_opt: Option<std.json.Value> = try { Option.Some(arr.at(i)?) } catch { _ => Option.None }
+        let item: std.json.Value = match item_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        match json_get_path(item.clone(), field.clone()) {
+            .Some(found) => match json_scalar_string(found) {
+                .Some(s) => if s.trim() == wanted { return Option.Some(item) },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
 pub fn json_get_path(v: std.json.Value, path: str) -> Option<std.json.Value> {
     if path.len() == 0u64 { return Option.Some(v.clone()) }
     let parts: Vec<str> = path.split(".")
     let cur: std.json.Value = v.clone()
     for i in 0..parts.len() {
-        let seg: view str = parts[i].trim()
-        if seg.len() == 0u64 { return Option.None }
+        let seg_raw: str = parts[i].trim().clone()
+        if seg_raw.len() == 0u64 { return Option.None }
+        let mut_seg: str = seg_raw.clone()
+        let mut_filter: Option<str> = Option.None
+        let bracket: Option<u64> = try { Option.Some(seg_raw.find("[")?) } catch { _ => Option.None }
+        match bracket {
+            .Some(open) => {
+                if !seg_raw.ends_with("]") { return Option.None }
+                mut_seg = seg_raw[0u64..open].trim().clone()
+                mut_filter = Option.Some(seg_raw[open + 1u64..seg_raw.len() - 1u64].trim().clone())
+            },
+            .None => (),
+        }
+        if mut_seg.len() == 0u64 && mut_filter is .Some(_) {
+            cur = match json_array_find_filter(cur, mut_filter ?? "".clone()) {
+                .Some(v) => v,
+                .None => return Option.None,
+            }
+            continue
+        }
         if cur.is_object() {
-            let got: Option<std.json.Value> = try { Option.Some(cur.get(seg)?) } catch { _ => Option.None }
+            let got: Option<std.json.Value> = try { Option.Some(cur.get(mut_seg.clone())?) } catch { _ => Option.None }
             match got {
                 .Some(next) => cur = next,
                 .None => return Option.None,
             }
+            match mut_filter {
+                .Some(flt) => {
+                    cur = match json_array_find_filter(cur, flt) {
+                        .Some(v) => v,
+                        .None => return Option.None,
+                    }
+                },
+                .None => (),
+            }
         } else if cur.is_array() {
-            let idx_opt: Option<u64> = try { Option.Some(std.num.parse_u64(seg)?) } catch { _ => Option.None }
+            let idx_opt: Option<u64> = try { Option.Some(std.num.parse_u64(mut_seg.clone())?) } catch { _ => Option.None }
             let idx: u64 = match idx_opt {
                 .Some(n) => n,
                 .None => return Option.None,
@@ -495,6 +665,15 @@ pub fn json_get_path(v: std.json.Value, path: str) -> Option<std.json.Value> {
             match got {
                 .Some(next) => cur = next,
                 .None => return Option.None,
+            }
+            match mut_filter {
+                .Some(flt) => {
+                    cur = match json_array_find_filter(cur, flt) {
+                        .Some(v) => v,
+                        .None => return Option.None,
+                    }
+                },
+                .None => (),
             }
         } else {
             return Option.None
@@ -672,10 +851,29 @@ pub fn exec_search_json(source_id: str, body: str, spec: JsonEndpointSpec) -> Re
         }
         let title: str = match required_item_string(item, title_path.clone(), "search title_path") {
             .Ok(v) => v,
-            .Err(e) => return Result.Err(e),
+            .Err(e) => {
+                let found_fallback: bool = false
+                let fallback_title: str = "".clone()
+                for fi in 0..spec.title_fallback_paths.len() {
+                    match optional_path_string(item, Option.Some(spec.title_fallback_paths[fi].clone())) {
+                        .Some(s) => {
+                            fallback_title = s
+                            found_fallback = true
+                            break
+                        },
+                        .None => (),
+                    }
+                }
+                if !found_fallback { return Result.Err(e) }
+                fallback_title
+            },
         }
         let author: str = optional_path_string(item, spec.author_path.clone()) ?? "".clone()
-        let cover_url: str = optional_path_string(item, spec.cover_path.clone()) ?? "".clone()
+        let cover_value: str = optional_path_string(item, spec.cover_path.clone()) ?? "".clone()
+        let cover_url: str = match spec.cover_url_template.clone() {
+            .Some(t) => if cover_value.len() > 0u64 { render_cover_url_template(t, remote_id.clone(), cover_value.clone()) } else { "".clone() },
+            .None => cover_value,
+        }
         let summary: str = optional_path_string(item, spec.summary_path.clone()) ?? "".clone()
         let artist: str = optional_path_string(item, spec.artist_path.clone()) ?? "".clone()
         let status: str = optional_path_string(item, spec.status_path.clone()) ?? "".clone()
@@ -750,7 +948,7 @@ pub fn exec_pages_json(source_id: str, body: str, spec: JsonEndpointSpec) -> Res
         .Ok(v) => v,
         .Err(e) => return Result.Err(e),
     }
-    let items_val: std.json.Value = match endpoint_items(root, spec.items_path.clone()) {
+    let items_val: std.json.Value = match endpoint_items(root.clone(), spec.items_path.clone()) {
         .Ok(v) => v,
         .Err(e) => return Result.Err(e),
     }
@@ -758,7 +956,7 @@ pub fn exec_pages_json(source_id: str, body: str, spec: JsonEndpointSpec) -> Res
     let out: Vec<SourcePageItem> = Vec.with_capacity<SourcePageItem>(count)
     for i in 0..count {
         let item: std.json.Value = try { items_val.at(i)? } catch { _ => return Result.Err("missing page item".clone()) }
-        let url: str = match spec.url_path.clone() {
+        let url_value: str = match spec.url_path.clone() {
             .Some(p) => {
                 let t: str = p.trim().clone()
                 if t.len() == 0u64 {
@@ -782,6 +980,14 @@ pub fn exec_pages_json(source_id: str, body: str, spec: JsonEndpointSpec) -> Res
                     }
                 },
             },
+        }
+        if url_value.len() == 0u64 { return Result.Err("page URL is empty".clone()) }
+        let url: str = match spec.url_template.clone() {
+            .Some(t) => match render_json_url_template(t, root.clone(), url_value.clone()) {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            },
+            .None => url_value,
         }
         if url.len() == 0u64 { return Result.Err("page URL is empty".clone()) }
         let pw_opt: Option<f64> = optional_path_f64(item, Option.Some("width".clone()))
@@ -902,6 +1108,37 @@ fn validate_optional_attr(opt: Option<str>, label: str) -> Result<(), str> {
     }
 }
 
+fn validate_html_id_transform(opt: Option<str>, label: str) -> Result<(), str> {
+    match opt {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() == 0u64 { return Result.Err("${label} must not be empty".clone()) }
+            if t != "last_segment" { return Result.Err("${label} must be last_segment".clone()) }
+            Result.Ok(())
+        },
+        .None => Result.Ok(()),
+    }
+}
+
+fn validate_template_url(label: str, raw: str, allowed_hosts: Vec<str>, cover_only: bool) -> Result<(), str> {
+    let tpl: str = raw.trim().clone()
+    if tpl.len() == 0u64 { return Result.Err("${label} must not be empty".clone()) }
+    if tpl.len() > 2048u64 { return Result.Err("${label} is too long".clone()) }
+    let rendered: str = if cover_only {
+        let sub: str = tpl.replace("{id}", "test-id").replace("{cover}", "test-value")
+        if sub.contains("{") || sub.contains("}") {
+            return Result.Err("${label} only supports {id} and {cover} placeholders".clone())
+        }
+        sub
+    } else {
+        replace_template_tokens_for_validation(tpl, "test-value")
+    }
+    match url_allowed_for_source(rendered, allowed_hosts) {
+        .Ok(()) => Result.Ok(()),
+        .Err(e) => Result.Err("${label}: ${e}"),
+    }
+}
+
 fn validate_html_endpoint_common(label: str, spec: HtmlEndpointSpec, allowed_hosts: Vec<str>) -> Result<(), str> {
     match validate_endpoint_urls(label, spec.url.clone(), spec.fallback_urls.clone(), allowed_hosts.clone()) {
         .Ok(()) => (),
@@ -951,6 +1188,7 @@ fn validate_html_feed_spec(label: str, spec: HtmlEndpointSpec, allowed_hosts: Ve
     match validate_optional_attr(spec.status_attr.clone(), "${label}.status_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_attr(spec.genres_attr.clone(), "${label}.genres_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_attr(spec.url_attr.clone(), "${label}.url_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_html_id_transform(spec.id_transform.clone(), "${label}.id_transform") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     Result.Ok(())
 }
 
@@ -972,6 +1210,14 @@ fn validate_json_search_spec(label: str, spec: JsonEndpointSpec, allowed_hosts: 
     match validate_optional_path(spec.artist_path.clone(), "${label}.artist_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_path(spec.status_path.clone(), "${label}.status_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_path(spec.genres_path.clone(), "${label}.genres_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    for fi in 0..spec.title_fallback_paths.len() {
+        let fp: str = spec.title_fallback_paths[fi].trim().clone()
+        if fp.len() == 0u64 { return Result.Err("${label}.title_fallback_paths[${fi}] must not be empty".clone()) }
+    }
+    match spec.cover_url_template {
+        .Some(raw) => match validate_template_url("${label}.cover_url_template", raw, allowed_hosts.clone(), true) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
     match validate_endpoint_urls(label, spec.url.clone(), spec.fallback_urls, allowed_hosts) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     Result.Ok(())
 }
@@ -999,6 +1245,7 @@ fn validate_html_chapters_spec(spec: HtmlEndpointSpec, allowed_hosts: Vec<str>) 
     match validate_optional_attr(spec.url_attr.clone(), "html_chapters.url_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_selector(spec.id_extract_selector.clone(), "html_chapters.id_extract_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_attr(spec.id_extract_attr.clone(), "html_chapters.id_extract_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_html_id_transform(spec.id_transform.clone(), "html_chapters.id_transform") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match spec.ajax_url.clone() {
         .Some(raw) => {
             let rendered: str = raw.trim().clone().replace("{novel_id}", "123".clone())
@@ -1016,6 +1263,12 @@ fn validate_html_pages_spec(spec: HtmlEndpointSpec, allowed_hosts: Vec<str>) -> 
     }
     match validate_optional_selector(spec.url_selector.clone(), "html_pages.url_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_attr(spec.url_attr.clone(), "html_pages.url_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.json_selector.clone(), "html_pages.json_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.json_items_path.clone(), "html_pages.json_items_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.json_url_path.clone(), "html_pages.json_url_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    if spec.json_selector is .Some(_) && spec.json_items_path is .None {
+        return Result.Err("html_pages.json_items_path is required with json_selector".clone())
+    }
     Result.Ok(())
 }
 
@@ -1089,37 +1342,47 @@ pub fn validate_source_descriptor(desc: SourceDescriptor) -> Result<(), str> {
         .Some(spec) => match validate_source_filters(spec) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
         .None => (),
     }
-
-    if manifest.descriptor_type == "html" {
-        let hs: HtmlEndpointSpec = match desc.html_search {
-            .Some(v) => v,
-            .None => return Result.Err("html_search is required for html descriptors".clone()),
-        }
-        match validate_html_search_spec(hs, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
-        match desc.html_popular.clone() {
-            .Some(spec) => match validate_html_feed_spec("html_popular", spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
-            .None => (),
-        }
-        match desc.html_latest.clone() {
-            .Some(spec) => match validate_html_feed_spec("html_latest", spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
-            .None => (),
-        }
-        let hc: HtmlEndpointSpec = match desc.html_chapters {
-            .Some(v) => v,
-            .None => return Result.Err("html_chapters is required for html descriptors".clone()),
-        }
-        match validate_html_chapters_spec(hc, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
-        let hp: HtmlEndpointSpec = match desc.html_pages {
-            .Some(v) => v,
-            .None => return Result.Err("html_pages is required for html descriptors".clone()),
-        }
-        match validate_html_pages_spec(hp, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
-        return Result.Ok(())
+    match desc.manifest.user_agent.clone() {
+        .Some(raw) => {
+            let ua: str = raw.trim().clone()
+            if ua.len() == 0u64 || ua.len() > 200u64 {
+                return Result.Err("manifest.user_agent must be 1..200 characters".clone())
+            }
+            for ui in 0..ua.len() {
+                let uc: u8 = ua.byte(ui)
+                if uc < 32u8 || uc > 126u8 {
+                    return Result.Err("manifest.user_agent contains invalid characters".clone())
+                }
+            }
+        },
+        .None => (),
     }
 
-    match validate_json_search_spec("search", desc.search.clone(), checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    let has_html_search: bool = desc.html_search is .Some(_)
+    let has_json_search: bool = desc.search.url.trim().len() > 0u64 || desc.search.items_path.trim().len() > 0u64
+    if !has_html_search && !has_json_search {
+        if manifest.descriptor_type == "html" {
+            return Result.Err("html_search is required for html descriptors".clone())
+        }
+        match validate_json_search_spec("search", desc.search.clone(), checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    }
+    match desc.html_search.clone() {
+        .Some(spec) => match validate_html_search_spec(spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    if has_json_search {
+        match validate_json_search_spec("search", desc.search.clone(), checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    }
+    match desc.html_popular.clone() {
+        .Some(spec) => match validate_html_feed_spec("html_popular", spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
     match desc.popular.clone() {
         .Some(spec) => match validate_json_search_spec("popular", spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    match desc.html_latest.clone() {
+        .Some(spec) => match validate_html_feed_spec("html_latest", spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
         .None => (),
     }
     match desc.latest.clone() {
@@ -1127,26 +1390,58 @@ pub fn validate_source_descriptor(desc: SourceDescriptor) -> Result<(), str> {
         .None => (),
     }
 
-    if desc.chapters.items_path.trim().len() == 0u64 {
-        return Result.Err("chapters.items_path is required".clone())
+    let has_html_chapters: bool = desc.html_chapters is .Some(_)
+    let has_json_chapters: bool = desc.chapters.url.trim().len() > 0u64 || desc.chapters.items_path.trim().len() > 0u64
+    if !has_html_chapters && !has_json_chapters {
+        if manifest.descriptor_type == "html" {
+            return Result.Err("html_chapters is required for html descriptors".clone())
+        }
+        has_json_chapters = true
     }
-    match required_path_name(desc.chapters.id_path.clone(), "chapters.id_path") {
-        .Ok(_) => (),
-        .Err(e) => return Result.Err(e),
+    match desc.html_chapters.clone() {
+        .Some(spec) => match validate_html_chapters_spec(spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
     }
-    match validate_optional_path(desc.chapters.number_path.clone(), "chapters.number_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
-    match validate_optional_path(desc.chapters.label_path.clone(), "chapters.label_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
-    match validate_optional_path(desc.chapters.title_path.clone(), "chapters.title_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
-    match validate_optional_path(desc.chapters.volume_path.clone(), "chapters.volume_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
-    match validate_optional_path(desc.chapters.published_at_path.clone(), "chapters.published_at_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
-    match validate_optional_path(desc.chapters.scanlator_path.clone(), "chapters.scanlator_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
-    match validate_endpoint_urls("chapters", desc.chapters.url.clone(), desc.chapters.fallback_urls.clone(), checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    if has_json_chapters {
+        if desc.chapters.items_path.trim().len() == 0u64 {
+            return Result.Err("chapters.items_path is required".clone())
+        }
+        match required_path_name(desc.chapters.id_path.clone(), "chapters.id_path") {
+            .Ok(_) => (),
+            .Err(e) => return Result.Err(e),
+        }
+        match validate_optional_path(desc.chapters.number_path.clone(), "chapters.number_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        match validate_optional_path(desc.chapters.label_path.clone(), "chapters.label_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        match validate_optional_path(desc.chapters.title_path.clone(), "chapters.title_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        match validate_optional_path(desc.chapters.volume_path.clone(), "chapters.volume_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        match validate_optional_path(desc.chapters.published_at_path.clone(), "chapters.published_at_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        match validate_optional_path(desc.chapters.scanlator_path.clone(), "chapters.scanlator_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        match validate_endpoint_urls("chapters", desc.chapters.url.clone(), desc.chapters.fallback_urls.clone(), checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    }
 
-    if desc.pages.items_path.trim().len() == 0u64 {
-        return Result.Err("pages.items_path is required".clone())
+    let has_html_pages: bool = desc.html_pages is .Some(_)
+    let has_json_pages: bool = desc.pages.url.trim().len() > 0u64 || desc.pages.items_path.trim().len() > 0u64
+    if !has_html_pages && !has_json_pages {
+        if manifest.descriptor_type == "html" {
+            return Result.Err("html_pages is required for html descriptors".clone())
+        }
+        has_json_pages = true
     }
-    match validate_optional_path(desc.pages.url_path.clone(), "pages.url_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
-    match validate_endpoint_urls("pages", desc.pages.url.clone(), desc.pages.fallback_urls.clone(), checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match desc.html_pages.clone() {
+        .Some(spec) => match validate_html_pages_spec(spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    if has_json_pages {
+        if desc.pages.items_path.trim().len() == 0u64 {
+            return Result.Err("pages.items_path is required".clone())
+        }
+        match validate_optional_path(desc.pages.url_path.clone(), "pages.url_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        match desc.pages.url_template.clone() {
+            .Some(raw) => match validate_template_url("pages.url_template", raw, checked_hosts.clone(), false) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+            .None => (),
+        }
+        match validate_endpoint_urls("pages", desc.pages.url.clone(), desc.pages.fallback_urls.clone(), checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    }
     Result.Ok(())
 }
 
@@ -1177,7 +1472,7 @@ pub fn is_redirect_status(status: u16) -> bool {
 const SOURCE_BROWSER_USER_AGENT: str = "Mozilla/5.0 (compatible; Redspine/0.2)"
 
 /// Builds request headers appropriate for HTML scraping or JSON API descriptors.
-pub fn fetch_headers_for(is_html: bool) -> Vec<redspine_egress.HttpHeader> {
+pub fn fetch_headers_for_agent(is_html: bool, ua_override: Option<str>) -> Vec<redspine_egress.HttpHeader> {
     let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
     if is_html {
         headers.push(redspine_egress.HttpHeader {
@@ -1194,25 +1489,48 @@ pub fn fetch_headers_for(is_html: bool) -> Vec<redspine_egress.HttpHeader> {
             value: "application/json,text/plain,*/*".clone(),
         })
     }
+    let ua: str = match ua_override {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() > 0u64 { t } else { SOURCE_BROWSER_USER_AGENT.clone() }
+        },
+        .None => SOURCE_BROWSER_USER_AGENT.clone(),
+    }
     headers.push(redspine_egress.HttpHeader {
         name: "User-Agent".clone(),
-        value: SOURCE_BROWSER_USER_AGENT.clone(),
+        value: ua,
     })
     headers
 }
 
-/// Builds request headers for allowlisted source image fetches.
-pub fn fetch_headers_for_image() -> Vec<redspine_egress.HttpHeader> {
+/// Builds request headers for HTML/JSON source fetches using the default browser UA.
+pub fn fetch_headers_for(is_html: bool) -> Vec<redspine_egress.HttpHeader> {
+    fetch_headers_for_agent(is_html, Option.None)
+}
+
+pub fn fetch_headers_for_image_agent(ua_override: Option<str>) -> Vec<redspine_egress.HttpHeader> {
     let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
     headers.push(redspine_egress.HttpHeader {
         name: "Accept".clone(),
         value: "image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.8".clone(),
     })
+    let ua: str = match ua_override {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() > 0u64 { t } else { SOURCE_BROWSER_USER_AGENT.clone() }
+        },
+        .None => SOURCE_BROWSER_USER_AGENT.clone(),
+    }
     headers.push(redspine_egress.HttpHeader {
         name: "User-Agent".clone(),
-        value: SOURCE_BROWSER_USER_AGENT.clone(),
+        value: ua,
     })
     headers
+}
+
+/// Builds request headers for allowlisted source image fetches with default browser UA.
+pub fn fetch_headers_for_image() -> Vec<redspine_egress.HttpHeader> {
+    fetch_headers_for_image_agent(Option.None)
 }
 
 /// Returns an actionable error detail for an unexpected upstream HTTP status.
@@ -1388,6 +1706,7 @@ fn fetch_source_bytes_reply(
 ) -> Result<SourceFetchReply, SourceFetchError>
     needs { redspine_egress.TlsNative, std.mem.Arena } {
     let current_url: str = url.trim().clone()
+    let current_headers: Vec<redspine_egress.HttpHeader> = headers.clone()
     let redirects_followed: u64 = 0u64
     let set_cookies: Vec<SourceSetCookie> = Vec.new<SourceSetCookie>()
     loop {
@@ -1407,7 +1726,7 @@ fn fetch_source_bytes_reply(
             block_private: true,
         }
         let resp: redspine_egress.HttpsResponse = try {
-            redspine_egress.https_request("GET", parts.host.clone(), parts.port, parts.path.clone(), headers.view_of(), empty.view_of(), opts)?
+            redspine_egress.https_request("GET", parts.host.clone(), parts.port, parts.path.clone(), current_headers.view_of(), empty.view_of(), opts)?
         } catch {
             e => return Result.Err(source_egress_error(e)),
         }
@@ -1451,6 +1770,22 @@ fn fetch_source_bytes_reply(
             match url_allowed_for_source(next_url.clone(), allowed_hosts.clone()) {
                 .Ok(()) => (),
                 .Err(e) => return Result.Err(SourceFetchError.Blocked { detail: "redirect target is blocked: ${e}" }),
+            }
+            // Strip sensitive headers (Cookie, Authorization) if the redirect crosses hosts.
+            match parse_https_url(next_url.clone()) {
+                .Ok(next_parts) => {
+                    if ascii_lower(next_parts.host) != ascii_lower(parts.host.clone()) {
+                        let filtered: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
+                        for hi in 0..current_headers.len() {
+                            let hn = ascii_lower(current_headers[hi].name.clone())
+                            if hn != "cookie" && hn != "authorization" {
+                                filtered.push(current_headers[hi].clone())
+                            }
+                        }
+                        current_headers = filtered
+                    }
+                },
+                .Err(_) => (),
             }
             current_url = next_url
             redirects_followed += 1u64
@@ -1525,10 +1860,11 @@ pub fn fetch_source_text_for(source: StoredSource, urls: Vec<str>, is_html: bool
         return Result.Err(SourceFetchError.Request { detail: "no endpoint URL configured".clone() })
     }
     let multi: bool = urls.len() > 1u64
+    let ua_override: Option<str> = stored_source_user_agent(source.clone())
     let notes = ""
     for i in 0..urls.len() {
         let url: str = urls[i].clone()
-        let headers: Vec<redspine_egress.HttpHeader> = fetch_headers_for(is_html)
+        let headers: Vec<redspine_egress.HttpHeader> = fetch_headers_for_agent(is_html, ua_override.clone())
         let cookie_header: str = source_cookie_header(source.id.clone(), url.clone())
         if cookie_header.len() > 0u64 {
             headers.push(redspine_egress.HttpHeader { name: "Cookie".clone(), value: cookie_header })
@@ -1606,10 +1942,10 @@ pub fn source_image_cache_key(source_id: str, url: str) -> str {
     std.enc.hex_str(digest)
 }
 
-/// Fetches an allowlisted HTTPS image and validates its magic bytes.
-pub fn fetch_source_image(url: str, allowed_hosts: Vec<str>) -> Result<(Vec<u8>, str), SourceFetchError>
+/// Fetches an allowlisted HTTPS image using an explicit User-Agent override and validates magic bytes.
+pub fn fetch_source_image_with_user_agent(url: str, allowed_hosts: Vec<str>, ua_override: Option<str>) -> Result<(Vec<u8>, str), SourceFetchError>
     needs { redspine_egress.TlsNative, std.mem.Arena } {
-    let bytes: Vec<u8> = match fetch_source_bytes(url, allowed_hosts, SOURCE_FETCH_MAX_BYTES, fetch_headers_for_image()) {
+    let bytes: Vec<u8> = match fetch_source_bytes(url, allowed_hosts, SOURCE_FETCH_MAX_BYTES, fetch_headers_for_image_agent(ua_override)) {
         .Ok(b) => b,
         .Err(e) => return Result.Err(e),
     }
@@ -1617,6 +1953,18 @@ pub fn fetch_source_image(url: str, allowed_hosts: Vec<str>) -> Result<(Vec<u8>,
         .Some(mime) => Result.Ok((bytes, mime)),
         .None => Result.Err(SourceFetchError.Request { detail: "upstream response is not a supported image".clone() }),
     }
+}
+
+/// Fetches an allowlisted HTTPS image for a stored source (honouring manifest.user_agent).
+pub fn fetch_source_image_for(source: StoredSource, url: str) -> Result<(Vec<u8>, str), SourceFetchError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    fetch_source_image_with_user_agent(url, source.allowed_hosts.clone(), stored_source_user_agent(source))
+}
+
+/// Fetches an allowlisted HTTPS image and validates its magic bytes.
+pub fn fetch_source_image(url: str, allowed_hosts: Vec<str>) -> Result<(Vec<u8>, str), SourceFetchError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    fetch_source_image_with_user_agent(url, allowed_hosts, Option.None)
 }
 
 // ---------------------------------------------------------------------------

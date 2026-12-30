@@ -1,0 +1,433 @@
+/// HTTP handlers for first-run setup, web login/logout/session, and device pairing.
+namespace redspine_server
+
+priv const PAIRING_ALPHABET: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+fn handle_setup_status() -> http.Response needs { sql.Db } {
+    let count: i64 = try {
+        user_count()?
+    } catch {
+        _ => return error_500(),
+    }
+    http.Response.json(200u16, SetupStatus { initialized: count > 0i64 })
+}
+
+fn handle_setup(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, SodiumSys } {
+    if req.body_bytes().len > AUTH_BODY_MAX {
+        return error_413("request body exceeds 4 KiB")
+    }
+    if !has_json_content_type(req) {
+        return error_415()
+    }
+    let text: str = match json_body(req) {
+        .Some(t) => t,
+        .None => return error_400("malformed_request", "request body must be a non-empty UTF-8 JSON object"),
+    }
+    let setup: SetupRequest = try {
+        std.json.decode<SetupRequest>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            let loose: bool = try {
+                let _dummy: SetupRequestLoose = std.json.decode<SetupRequestLoose>(text)?
+                true
+            } catch {
+                _ => false,
+            }
+            if loose {
+                return error_422("unknown request field")
+            }
+            return error_400("malformed_request", "invalid JSON or missing/wrongly typed field")
+        },
+    }
+    match validate_setup(setup) {
+        .Some(detail) => return error_422(detail),
+        .None => (),
+    }
+    let count: i64 = try {
+        user_count()?
+    } catch {
+        _ => return error_500(),
+    }
+    if count > 0i64 {
+        return error_409("already_initialized", "server is already initialized")
+    }
+    if !kdf_ready() {
+        return problem_response(500u16, "Internal Server Error", "internal_error", "libsodium Argon2id unavailable")
+    }
+    let hash: str = match hash_password(setup.password.clone()) {
+        .Some(h) => h,
+        .None => return problem_response(500u16, "Internal Server Error", "internal_error", "password hashing failed"),
+    }
+    let user_id: str = match new_uuid() {
+        .Some(v) => v,
+        .None => return error_500(),
+    }
+    let username: str = setup.username.trim().clone()
+    let server_name: Option<str> = trim_optional_text(setup.server_name.clone())
+    let library_name: Option<str> = trim_optional_text(setup.library_name.clone())
+    let outcome: SetupOutcome = try {
+        create_owner(user_id, username.clone(), hash, server_name, library_name, now_ms())?
+    } catch {
+        _ => return error_500(),
+    }
+    match outcome {
+        .AlreadyInitialized => error_409("already_initialized", "server is already initialized"),
+        .Created(u) => {
+            let body: SetupResponse = SetupResponse { user: user_view(u.id.clone(), u.username.clone(), u.role.clone()) }
+            http.Response.json(201u16, body)
+        },
+    }
+}
+
+fn handle_login(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, ServerEnv, SodiumSys } {
+    if req.body_bytes().len > AUTH_BODY_MAX {
+        return error_413("request body exceeds 4 KiB")
+    }
+    if !has_json_content_type(req) {
+        return error_415()
+    }
+    let text: str = match json_body(req) {
+        .Some(t) => t,
+        .None => return error_400("malformed_request", "request body must be a non-empty UTF-8 JSON object"),
+    }
+    let login: LoginRequest = try {
+        std.json.decode<LoginRequest>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            let loose: bool = try {
+                let _dummy: LoginRequestLoose = std.json.decode<LoginRequestLoose>(text)?
+                true
+            } catch {
+                _ => false,
+            }
+            if loose {
+                return error_422("unknown request field")
+            }
+            return error_400("malformed_request", "invalid JSON or missing/wrongly typed field")
+        },
+    }
+    match validate_login(login) {
+        .Some(detail) => return error_422(detail),
+        .None => (),
+    }
+    if !kdf_ready() {
+        return problem_response(500u16, "Internal Server Error", "internal_error", "libsodium Argon2id unavailable")
+    }
+    let username: str = login.username.trim().clone()
+    let now_s_val: u64 = now_s()
+    let now_ms_val: i64 = now_ms()
+    if ServerEnv.login_blocked(username.clone(), now_s_val) {
+        return error_429()
+    }
+    let found: Option<LoginUser> = try {
+        find_login_user(username.clone())?
+    } catch {
+        _ => return error_500(),
+    }
+    let matched: bool = match found {
+        .Some(u) => verify_password(login.password.clone(), u.password_hash.clone()),
+        .None => {
+            let _ = verify_password(login.password.clone(), DUMMY_PASSWORD_HASH.clone())
+            false
+        },
+    }
+    let user_row: LoginUser = match found {
+        .Some(u) => u,
+        .None => {
+            if !matched {
+                ServerEnv.note_login_failure(username.clone(), now_s_val)
+            }
+            return error_401_code("invalid_credentials", "invalid username or password")
+        },
+    }
+    if !matched {
+        ServerEnv.note_login_failure(username.clone(), now_s_val)
+        return error_401_code("invalid_credentials", "invalid username or password")
+    }
+    ServerEnv.clear_login_failures(username.clone())
+    let raw_token: Vec<u8> = match secure_random(32u64) {
+        .Some(b) => b,
+        .None => return error_500(),
+    }
+    let raw_csrf: Vec<u8> = match secure_random(16u64) {
+        .Some(b) => b,
+        .None => return error_500(),
+    }
+    let token: str = std.enc.hex_str(raw_token.view_of())
+    let csrf: str = std.enc.hex_str(raw_csrf.view_of())
+    let token_hash: str = token_hash_hex(token.clone())
+    let expires_at_s: u64 = now_s_val + SESSION_TTL_S
+    let created_ok: bool = try {
+        create_session(token_hash, user_row.id.clone(), csrf.clone(), now_ms_val, expires_at_s)?
+    } catch {
+        _ => return error_500(),
+    }
+    if !created_ok {
+        return error_500()
+    }
+    let secure: bool = secure_cookie_for(req)
+    let cookie_line: str = match session_cookie(token, secure) {
+        .Some(c) => c,
+        .None => return error_500(),
+    }
+    let expires_at: str = rfc3339_from_s(expires_at_s)
+    let body: LoginResponse = LoginResponse {
+        user: user_view(user_row.id.clone(), user_row.username.clone(), user_row.role.clone()),
+        csrf_token: csrf.clone(),
+        expires_at: expires_at.clone(),
+    }
+    let r: http.Response = http.Response.json(200u16, body)
+    r.with_header("Set-Cookie", cookie_line)
+}
+
+fn handle_logout(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, ServerEnv } {
+    let sess: AuthedSession = match authenticate_session(req) {
+        .Ok(s) => s,
+        .Unauthenticated => return error_401(),
+    }
+    if !csrf_ok(req, sess.csrf_token.clone()) {
+        return error_403_csrf()
+    }
+    if req.body_bytes().len > LOGOUT_BODY_MAX {
+        return error_413("request body exceeds 1 KiB")
+    }
+    let _ = try {
+        revoke_session(sess.token_hash.clone(), now_ms())?
+    } catch {
+        _ => false,
+    }
+    let secure: bool = secure_cookie_for(req)
+    let clear: str = match clear_cookie(secure) {
+        .Some(c) => c,
+        .None => "",
+    }
+    let r: http.Response = http.Response.no_content()
+    if clear.len() > 0u64 {
+        r.with_header("Set-Cookie", clear)
+    } else {
+        r
+    }
+}
+
+fn handle_me(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let body: MeResponse = match authenticate_any(req) {
+        .Web(sess) => MeResponse { user: sess.user, auth: "web_session".clone(), expires_at: sess.expires_at, csrf_token: sess.csrf_token.clone() },
+        .Device(dev) => MeResponse { user: dev.user, auth: "device".clone(), expires_at: "".clone(), csrf_token: "".clone() },
+        .None => return error_401(),
+    }
+    http.Response.json(200u16, body)
+}
+
+fn make_pairing_code() -> Option<str> needs { std.sys.Random } {
+    let raw: Vec<u8> = match secure_random(8u64) {
+        .Some(b) => b,
+        .None => return Option.None,
+    }
+    let code: str = ""
+    for i in 0..8u64 {
+        let idx: u8 = raw[i] & 31u8
+        let start: u64 = idx.to_u64()
+        code.push(PAIRING_ALPHABET[start..start + 1u64])
+    }
+    Option.Some(code)
+}
+
+fn handle_pairing_codes_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, ServerEnv } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let body_bytes: [u8] = req.body_bytes()
+    if body_bytes.len > PAIRING_BODY_MAX {
+        return error_413("request body exceeds 4 KiB")
+    }
+    let mut_ttl: Option<u64> = Option.None
+    if body_bytes.len > 0u64 {
+        if !has_json_content_type(req) {
+            return error_415()
+        }
+        let text: str = match json_body(req) {
+            .Some(t) => t,
+            .None => return error_400("malformed_request", "request body must be a valid UTF-8 JSON object"),
+        }
+        let input: PairingCodeRequest = try {
+            std.json.decode<PairingCodeRequest>(text)?
+        } catch {
+            std.json.Bad { .. } => {
+                let loose: bool = try {
+                    let _dummy: PairingCodeRequestLoose = std.json.decode<PairingCodeRequestLoose>(text)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if loose {
+                    return error_422("unknown request field")
+                }
+                return error_400("malformed_request", "invalid JSON or missing/wrongly typed field")
+            },
+        }
+        match validate_pairing_ttl(input.ttl_seconds) {
+            .Some(detail) => return error_422(detail),
+            .None => (),
+        }
+        mut_ttl = input.ttl_seconds
+    }
+    let ttl: u64 = match mut_ttl {
+        .Some(v) => v,
+        .None => PAIRING_TTL_S,
+    }
+    let code: str = match make_pairing_code() {
+        .Some(c) => c,
+        .None => return error_500(),
+    }
+    let code_hash: str = token_hash_hex(code.clone())
+    let now_s_val: u64 = now_s()
+    let now_ms_val: i64 = now_ms()
+    let expires_at_s: u64 = now_s_val + ttl
+    let inserted: bool = try {
+        insert_pairing_code(code_hash, user.id.clone(), expires_at_s, now_ms_val)?
+    } catch {
+        _ => return error_500(),
+    }
+    if !inserted {
+        return error_500()
+    }
+    let expires_at: str = rfc3339_from_s(expires_at_s)
+    let qr_payload: str = "redspine://pair?url=http%3A%2F%2F127.0.0.1%3A"
+    std.text.push_u64(mut qr_payload, ServerEnv.port().to_u64())
+    qr_payload.push("&code=")
+    qr_payload.push(code.clone())
+    let body: PairingCodeResponse = PairingCodeResponse { code, expires_at, qr_payload }
+    http.Response.json(200u16, body)
+}
+
+fn handle_pair_post(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, ServerEnv } {
+    if ServerEnv.login_blocked("pairing".clone(), now_s()) {
+        return error_429()
+    }
+    if req.body_bytes().len > AUTH_BODY_MAX {
+        return error_413("request body exceeds 4 KiB")
+    }
+    if !has_json_content_type(req) {
+        return error_415()
+    }
+    let text: str = match json_body(req) {
+        .Some(t) => t,
+        .None => return error_400("malformed_request", "request body must be a non-empty UTF-8 JSON object"),
+    }
+    let input: PairRequest = try {
+        std.json.decode<PairRequest>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            let loose: bool = try {
+                let _dummy: PairRequestLoose = std.json.decode<PairRequestLoose>(text)?
+                true
+            } catch {
+                _ => false,
+            }
+            if loose {
+                return error_422("unknown request field")
+            }
+            return error_400("malformed_request", "invalid JSON or missing/wrongly typed field")
+        },
+    }
+    match validate_pair_request(input) {
+        .Some(detail) => return error_422(detail),
+        .None => (),
+    }
+    let code_norm: str = normalize_pair_code(input.code.clone())
+    let code_hash: str = token_hash_hex(code_norm)
+    let device_id: str = match new_uuid() {
+        .Some(v) => v,
+        .None => return error_500(),
+    }
+    let raw_token: Vec<u8> = match secure_random(32u64) {
+        .Some(b) => b,
+        .None => return error_500(),
+    }
+    let token_hex: str = std.enc.hex_str(raw_token.view_of())
+    let token: str = "sng_"
+    token.push(token_hex)
+    let token_hash: str = token_hash_hex(token.clone())
+    let now_ms_val: i64 = now_ms()
+    let now_s_val: u64 = now_s()
+    let outcome: PairOutcome = try {
+        pair_device(
+            code_hash,
+            device_id.clone(),
+            token_hash,
+            input.device.name.trim().clone(),
+            input.device.platform.trim().clone(),
+            input.device.app_version.trim().clone(),
+            now_ms_val,
+            now_s_val,
+        )?
+    } catch {
+        _ => return error_500(),
+    }
+    match outcome {
+        .InvalidCode => {
+            ServerEnv.note_login_failure("pairing".clone(), now_s())
+            error_401_code("invalid_pairing_code", "invalid, used or expired pairing code")
+        },
+        .Paired(u) => {
+            ServerEnv.clear_login_failures("pairing".clone())
+            let body: PairResponse = PairResponse {
+                token,
+                device_id,
+                user: user_view(u.id.clone(), u.username.clone(), u.role.clone()),
+            }
+            http.Response.json(200u16, body)
+        },
+    }
+}
+
+fn handle_devices_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match authenticate_any(req) {
+        .None => return error_401(),
+        .Web(sess) => sess.user,
+        .Device(dev) => dev.user,
+    }
+    let rows: Vec<DeviceListRow> = try {
+        list_devices(user.id.clone())?
+    } catch {
+        _ => return error_500(),
+    }
+    let items: Vec<DeviceView> = Vec.with_capacity<DeviceView>(rows.len())
+    for i in 0..rows.len() {
+        let r: DeviceListRow = rows[i]
+        let platform: Option<str> = if r.platform.len() > 0u64 { Option.Some(r.platform.clone()) } else { Option.None }
+        let last_seen: Option<str> = if r.last_seen_at > 0i64 { Option.Some(rfc3339_from_ms(r.last_seen_at)) } else { Option.None }
+        let revoked: Option<str> = if r.revoked_at > 0i64 { Option.Some(rfc3339_from_ms(r.revoked_at)) } else { Option.None }
+        items.push(DeviceView {
+            id: r.id.clone(),
+            name: r.name.clone(),
+            platform,
+            created_at: rfc3339_from_ms(r.created_at),
+            last_seen_at: last_seen,
+            revoked_at: revoked,
+        })
+    }
+    http.Response.json(200u16, DeviceList { items })
+}
+
+fn handle_device_delete(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let device_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("device not found"),
+    }
+    let ok: bool = try {
+        revoke_device(device_id, user.id.clone(), now_ms())?
+    } catch {
+        _ => return error_500(),
+    }
+    if ok {
+        http.Response.no_content()
+    } else {
+        error_404_detail("device not found")
+    }
+}

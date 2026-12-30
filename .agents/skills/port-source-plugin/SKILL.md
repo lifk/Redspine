@@ -55,12 +55,23 @@ Prefer `descriptor_type: "json"` whenever a clean public JSON API exists; fall b
 - **Optional filter sheets:** top-level `filters: { genres?: [{label, value?}], statuses?: [{label, value?}], orders?: [{label, value?}] }`; use `{genre}`, `{status}`, `{order}` placeholders in search/popular/latest URLs (values are URL-encoded; omitted selections become empty strings).
 - **Optional mirror fallbacks:** add `"fallback_urls": ["https://mirror.example/..."]` (max 8) to any JSON/HTML search/popular/latest/chapters/pages endpoint spec. Mirrors use the same placeholders, must appear in `manifest.allowed_hosts`, and are tried in order when the primary fails; total failure reports each mirror's error.
 - **Persistent cookies:** the server automatically stores `Set-Cookie` values per source (scoped by domain/path/`Max-Age`, cleared when the source is deleted) and sends matching `Cookie` headers on later source requests — descriptors need no cookie configuration, and Cloudflare/login cookies survive across search/chapter/page fetches.
+- **Mixed HTML + JSON endpoints:** `html_*` specs take precedence per endpoint; `search`/`chapters`/`pages` JSON specs are used when the corresponding `html_*` is absent. E.g. `mangakakalot.json` uses HTML search/feeds/pages plus a JSON `chapters` endpoint. Still set `manifest.descriptor_type` to the primary mode (`"html"` or `"json"`).
+- **Per-source User-Agent:** `manifest.user_agent` overrides the default browser UA for both source text and image/cover fetches. Use it for benign UA compatibility (e.g. MangaDex rejects browser-like UAs with a JS challenge but serves `"Redspine/0.2"`); never to bypass a bot challenge.
+- **HTML `id_transform: "last_segment"`:** extracts the last path segment from an id/href (e.g. `/series/1/token` → `token`, `/manga/slug` → `slug`). Useful when card/chapter links are root-relative paths.
+- **HTML `filter_query: true` (search only):** for sites with client-side search and no server query route; fetches the full catalog URL then filters titles case-insensitively by all query tokens (e.g. Flame Comics `/browse`).
+- **HTML embedded JSON pages:** `html_pages.json_selector` selects a `<script>` element, parses its text as JSON, and reads `json_items_path` (plus optional `json_url_path`) into page URLs. Script nodes are kept only for this path; normal HTML parsing still skips `<script>`/`<style>`. Hentai2Read reader pages use `script[data-page="app"]` → `props.images`.
+- **JSON URL templates and filters:**
+  - `cover_url_template` on JSON search/feed specs substitutes URL-encoded `{id}` (remote id) and `{cover}` (value at `cover_path`), e.g. `https://uploads.mangadex.org/covers/{id}/{cover}.512.jpg`.
+  - `pages.url_template` substitutes `{value}` (the page item) and any dotted root JSON path `{chapter.hash}` / `{baseUrl}`, e.g. `https://uploads.mangadex.org/data/{chapter.hash}/{value}`.
+  - JSON paths support array filters like `relationships[type=cover_art].attributes.fileName` (first array item whose `type` equals `cover_art`).
+  - `title_fallback_paths` tries extra paths when a search item's `title_path` is missing (MangaDex often exposes only `ja-ro`/`ko-ro` titles instead of `en`).
 
 ### Common Redspine gotchas
 - `render_url_template` **percent-encodes** `{query}`, `{id}`, and `{chapter_id}` (so `/` in an extracted ID becomes `%2F`). Prefer bare slugs or verify how the target server accepts encoded paths.
 - `exec_search_html` skips blank-title items and deduplicates repeated `remote_id`s, but still pick the cleanest card selector (`div.series-card`, `div.novel-item`, etc.) for speed.
 - HTML selectors support tag/`#id`/`.class`, attribute operators (`=`, `*=`, `^=`, `$=`, `~=`, `|=`) and presence, combinators (` `, `>`, `+`, `~`), comma lists, and structural pseudo-classes `:first-child`, `:last-child`, `:only-child`, `:nth-child(odd|even|N)`, `:not(<simple>)`.
-- Keep `packages/client/src/model.blood`'s `builtin_source_templates()` **byte-identical** to minified `plugins/*.json` when shipping a built-in opt-in template.
+- Keep `packages/client/src/model.blood`'s `builtin_source_templates()` **byte-identical** to minified `plugins/*.json` when shipping a built-in opt-in template, and add the id/name in `source_display_name` / `work_origin_label`. Update `packages/client/src/model_tests.blood` counts/order.
+- **Sites that cannot be declarative:** Hitomi (`hitomi.la`) is not portable: search uses a binary `nozomi` range index, gallery metadata is `galleries/<id>.js` JS, and page image URLs need the JS `gg.js` hash/subdomain mapping. Document it as unsupported instead of shipping a broken selector; the same applies to pixel-descrambled or JS-only image sources.
 
 ## 4. Validate and test
 

@@ -113,7 +113,7 @@ fn sync_now_u64() -> u64 needs { std.sys.Clock } {
 }
 
 fn sync_hlc_now(now_u: u64) -> str {
-    spike_sync.format_hlc(now_u, 0u64, spike_sync.SERVER_DEVICE_ID)
+    redspine_sync_engine.format_hlc(now_u, 0u64, redspine_sync_engine.SERVER_DEVICE_ID)
 }
 
 fn ensure_log_epoch() -> Option<str> needs { sql.Db, std.sys.Random, std.sys.Clock } {
@@ -178,12 +178,12 @@ fn load_sync_assets() -> Vec<SyncAsset> needs { sql.Db } fails { sql.Error } {
     out
 }
 
-fn load_sync_asset_infos() -> Vec<spike_sync.AssetInfo> needs { sql.Db } fails { sql.Error } {
+fn load_sync_asset_infos() -> Vec<redspine_sync_engine.AssetInfo> needs { sql.Db } fails { sql.Error } {
     let assets: Vec<SyncAsset> = load_sync_assets()?
-    let infos: Vec<spike_sync.AssetInfo> = Vec.with_capacity<spike_sync.AssetInfo>(assets.len())
+    let infos: Vec<redspine_sync_engine.AssetInfo> = Vec.with_capacity<redspine_sync_engine.AssetInfo>(assets.len())
     for i in 0..assets.len() {
         let a = assets[i]
-        infos.push(spike_sync.AssetInfo {
+        infos.push(redspine_sync_engine.AssetInfo {
             asset_id: a.asset_id.clone(),
             coord_total: a.coord_total,
             coord_version: a.coord_version.clone(),
@@ -193,10 +193,10 @@ fn load_sync_asset_infos() -> Vec<spike_sync.AssetInfo> needs { sql.Db } fails {
     infos
 }
 
-fn load_sync_server(user_id: str, epoch: str) -> Option<spike_sync.Server> needs { sql.Db, std.sys.Clock } {
+fn load_sync_server(user_id: str, epoch: str) -> Option<redspine_sync_engine.Server> needs { sql.Db, std.sys.Clock } {
     let devices: Vec<str> = try { load_user_devices(user_id)? } catch { _ => return Option.None }
-    let infos: Vec<spike_sync.AssetInfo> = try { load_sync_asset_infos()? } catch { _ => return Option.None }
-    let srv: spike_sync.Server = try {
+    let infos: Vec<redspine_sync_engine.AssetInfo> = try { load_sync_asset_infos()? } catch { _ => return Option.None }
+    let srv: redspine_sync_engine.Server = try {
         redspine_sync_store.load_server_catalog(user_id, epoch, devices.view_of(), infos.view_of())?
     } catch {
         _ => return Option.None,
@@ -241,7 +241,7 @@ fn parse_u64_param(raw: str) -> Option<u64> {
 }
 
 /// POST /api/v1/sync/ops — device Bearer auth, durable push with replay/dedupe.
-pub fn handle_sync_push(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+pub fn handle_sync_push(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv } {
     let dev: DeviceAuth = match authenticate_bearer(req) {
         .Ok(d) => d,
         .Unauthenticated => return error_401_code("unauthenticated", "valid device Bearer token required"),
@@ -266,16 +266,26 @@ pub fn handle_sync_push(req: http.Request) -> http.Response needs { sql.Db, std.
     if parsed.device_id != dev.device_id {
         return problem_response(403u16, "Forbidden", "device_mismatch", "request device_id does not match authenticated device")
     }
+    let lock_path = "${ServerEnv.blob_dir()}/sync-push"
+    let lock_opt: Option<std.sys.Fs.Lock> = try {
+        Option.Some(std.sys.Fs.lock_path(lock_path, std.sys.Fs.Lock.Kind.Exclusive)?)
+    } catch { _ => Option.None }
     let epoch: str = match ensure_log_epoch() {
         .Some(e) => e,
-        .None => return error_500(),
+        .None => {
+            tracker_release_lock(move lock_opt)
+            return error_500()
+        },
     }
-    let srv: spike_sync.Server = match load_sync_server(dev.user.id.clone(), epoch.clone()) {
+    let srv: redspine_sync_engine.Server = match load_sync_server(dev.user.id.clone(), epoch.clone()) {
         .Some(s) => s,
-        .None => return error_500(),
+        .None => {
+            tracker_release_lock(move lock_opt)
+            return error_500()
+        },
     }
     let prev_seq: u64 = srv.seq
-    let resp: spike_sync.PushResponse = srv.push(parsed.device_id.clone(), parsed.log_epoch.clone(), parsed.ops.clone())
+    let resp: redspine_sync_engine.PushResponse = srv.push(parsed.device_id.clone(), parsed.log_epoch.clone(), parsed.ops.clone())
     if resp.status == 200u64 {
         let now_u: u64 = sync_now_u64()
         let persisted: bool = try {
@@ -284,8 +294,12 @@ pub fn handle_sync_push(req: http.Request) -> http.Response needs { sql.Db, std.
         } catch {
             _ => false,
         }
-        if !persisted { return error_500() }
+        if !persisted {
+            tracker_release_lock(move lock_opt)
+            return error_500()
+        }
     }
+    tracker_release_lock(move lock_opt)
     let json: str = redspine_sync_store.encode_push_response(resp.clone())
     let status: u16 = resp.status.to_u16()
     if status == 200u16 { return sync_json_ok(200u16, json) }
@@ -352,7 +366,7 @@ pub fn handle_sync_pull(req: http.Request) -> http.Response needs { sql.Db, std.
         }
     }
     let now_u: u64 = sync_now_u64()
-    let resp: spike_sync.PullResponse = try {
+    let resp: redspine_sync_engine.PullResponse = try {
         redspine_sync_store.load_pull_page(user.id.clone(), epoch.clone(), after, limit, types.view_of(), now_u)?
     } catch {
         _ => return error_500(),
@@ -409,7 +423,7 @@ pub fn handle_sync_snapshot(req: http.Request) -> http.Response needs { sql.Db, 
         .Some(e) => e,
         .None => return error_500(),
     }
-    let srv: spike_sync.Server = match load_sync_server(user.id.clone(), epoch.clone()) {
+    let srv: redspine_sync_engine.Server = match load_sync_server(user.id.clone(), epoch.clone()) {
         .Some(s) => s,
         .None => return error_500(),
     }
@@ -418,7 +432,7 @@ pub fn handle_sync_snapshot(req: http.Request) -> http.Response needs { sql.Db, 
         .Err(_) => return error_500(),
     }
     let cat_seq_u: u64 = if cat_seq > 0i64 { cat_seq.to_u64() } else { 0u64 }
-    let hash: str = spike_sync.state_hash(srv.state)
+    let hash: str = redspine_sync_engine.state_hash(srv.state)
     let etag: str = "\"${hash}-${cat_seq_u}\""
     match req.header("If-None-Match") {
         .Some(v) => {
@@ -608,7 +622,7 @@ pub fn handle_sync_compact(req: http.Request) -> http.Response needs { sql.Db, s
     if through < stats0.snapshot_seq {
         return error_422("through_seq must not precede snapshot_seq")
     }
-    let infos: Vec<spike_sync.AssetInfo> = match (try load_sync_asset_infos()) {
+    let infos: Vec<redspine_sync_engine.AssetInfo> = match (try load_sync_asset_infos()) {
         .Ok(v) => v,
         .Err(_) => return error_500(),
     }

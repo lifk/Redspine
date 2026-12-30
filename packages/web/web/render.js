@@ -1219,14 +1219,47 @@ export async function renderer(back, fail, overlay = null) {
   return ['Canvas 2D', draw, () => {}]
 }
 
+const _fontCache = new Map()
+const _measureCache = new Map()
+const _truncCache = new Map()
+
+function cachedFont(face, size) {
+  const key = (face | 0) * 10000 + Math.round(size * 10)
+  let f = _fontCache.get(key)
+  if (f === undefined) {
+    f = (FACES[face] ?? FACES[0]).replace('{s}', String(size))
+    if (_fontCache.size > 256) _fontCache.clear()
+    _fontCache.set(key, f)
+  }
+  return f
+}
+
+function cachedMeasureWidth(ink, font, text) {
+  const key = font + '\0' + text
+  let w = _measureCache.get(key)
+  if (w === undefined) {
+    w = ink.measureText(text).width
+    if (_measureCache.size > 2048) _measureCache.clear()
+    _measureCache.set(key, w)
+  }
+  return w
+}
+
 // Redspine: Blood's layout boxes round to whole points, while browser glyph advance can be a
 // few pixels wider. Allow that small overhang (old host behavior) and only clip/ellipsis when
 // text genuinely overflows, otherwise labels like "Home" lose their last glyph.
-function truncateToWidth(ink, text, maxW) {
+function truncateToWidth(ink, font, text, maxW) {
   if (!(maxW > 12) || !text || text.length <= 2) return text
-  if (ink.measureText(text).width <= maxW + 0.5) return text
+  const tkey = font + '\0' + Math.round(maxW) + '\0' + text
+  const hit = _truncCache.get(tkey)
+  if (hit !== undefined) return hit
+  if (cachedMeasureWidth(ink, font, text) <= maxW + 0.5) {
+    if (_truncCache.size > 2048) _truncCache.clear()
+    _truncCache.set(tkey, text)
+    return text
+  }
   const ell = '…'
-  if (ink.measureText(ell).width > maxW) return ''
+  if (cachedMeasureWidth(ink, font, ell) > maxW) return ''
   let lo = 1
   let hi = text.length - 1
   let best = ''
@@ -1242,7 +1275,10 @@ function truncateToWidth(ink, text, maxW) {
       hi = mid - 1
     }
   }
-  return best || ell
+  const out = best || ell
+  if (_truncCache.size > 2048) _truncCache.clear()
+  _truncCache.set(tkey, out)
+  return out
 }
 
 function paintRun(ink, r, scale) {
@@ -1253,12 +1289,13 @@ function paintRun(ink, r, scale) {
     reset2dPaintState(ink)
     const clipState = clip(ink, bounds, radii)
     if (clipState === 'empty') return
-    ink.font = (FACES[face] ?? FACES[0]).replace('{s}', String(size))
+    const font = cachedFont(face, size)
+    ink.font = font
     ink.textAlign = ['left', 'center', 'right'][align] ?? 'left'
     ink.fillStyle = fill
     const tx = x + (align & 3) * w / 2
     const cy = Math.round((y + h / 2) * scale) / scale
-    const measured = ink.measureText(text).width
+    const measured = cachedMeasureWidth(ink, font, text)
     const tolW = Math.max(w * 1.32, w + 16)
     let drawText = text
     let maxWidth
@@ -1267,7 +1304,7 @@ function paintRun(ink, r, scale) {
         ink.beginPath()
         ink.rect(x, y, w, h)
         ink.clip()
-        drawText = truncateToWidth(ink, text, w)
+        drawText = truncateToWidth(ink, font, text, w)
         if (!drawText) return
       }
     } else if (measured > w + 2) {
@@ -1277,7 +1314,7 @@ function paintRun(ink, r, scale) {
         ink.beginPath()
         ink.rect(x, y, w, h)
         ink.clip()
-        drawText = truncateToWidth(ink, text, w)
+        drawText = truncateToWidth(ink, font, text, w)
         if (!drawText) return
       }
     }

@@ -420,7 +420,7 @@
 
 - `docs/design/15-unified-roadmap.md` marks 1.6 paged mode `[DONE]` and 1.5a seamless next-chapter `[DONE]`; code exists, but usable paged interaction (P1.4) and chapter completion semantics (P1.2) are still incomplete—treat these as partial bases until the Phase 1 checks pass.
 - `docs/design/14-manga-and-light-novels.md` still leaves paged mode unchecked while 15 checks it; `docs/design/13-screen-catalog.md` still lists duplicate center/taxonomy/stats as unbuilt although they exist.
-- `plugins/README.md` lists only two templates while the code registers three (`asura-scans`, `novgo-net`, `gutendex-books`).
+- `plugins/README.md` and the built-in opt-in templates now cover `asura-scans`, `novgo-net`, `gutendex-books`, `flame-comics`, `mangakakalot`, `mangadex` and `hentai2read`; `hitomi.la` is documented as not declaratively portable.
 - LNReader comparison notes: no explicit volume grouping, no persistent online highlights/notes, no live multi-device sync—these are opportunities for Redspine to exceed rather than copy.
 
 

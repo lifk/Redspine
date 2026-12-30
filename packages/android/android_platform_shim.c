@@ -675,7 +675,7 @@ static void *rp_https_request_do(
         goto done;
     }
     if (in_stream != NULL) {
-        chunk = (*env)->NewByteArray(env, 8192);
+        chunk = (*env)->NewByteArray(env, 65536);
         if (chunk == NULL || rp_exc_text(env, NULL, 0u, NULL)) {
             rp_http_set_err(res, "HTTPS read buffer failed");
             goto done;
@@ -808,6 +808,7 @@ typedef struct RpHttpsSlot {
     int used;
     uint64_t id;
     volatile int cancel;
+    int abandoned;
     int done;
     RpHttpResult *result;
     uint8_t *method; size_t method_len;
@@ -851,8 +852,16 @@ static void *rp_https_slot_worker(void *arg) {
         s->extra_headers, s->extra_headers_len, &s->cancel);
     pthread_mutex_lock(&g_https_slots_mu);
     rp_https_slot_free_inputs(s);
-    s->result = res;
-    s->done = 1;
+    if (s->abandoned) {
+        if (res != NULL) {
+            free(res->body);
+            free(res);
+        }
+        memset(s, 0, sizeof(*s));
+    } else {
+        s->result = res;
+        s->done = 1;
+    }
     pthread_mutex_unlock(&g_https_slots_mu);
     return NULL;
 }
@@ -926,8 +935,17 @@ void redspine_android_https_cancel(uint64_t id) {
     pthread_mutex_lock(&g_https_slots_mu);
     for (size_t i = 0u; i < RP_HTTPS_SLOTS; i++) {
         RpHttpsSlot *s = &g_https_slots[i];
-        if (s->used && s->id == id && !s->done) {
-            __atomic_store_n(&s->cancel, 1, __ATOMIC_RELEASE);
+        if (s->used && s->id == id) {
+            if (s->done) {
+                if (s->result != NULL) {
+                    free(s->result->body);
+                    free(s->result);
+                }
+                memset(s, 0, sizeof(*s));
+            } else {
+                s->abandoned = 1;
+                __atomic_store_n(&s->cancel, 1, __ATOMIC_RELEASE);
+            }
             break;
         }
     }
@@ -1387,11 +1405,17 @@ uint64_t redspine_android_decode_image(
     packed = ((uint64_t)info.width << 32) | (uint64_t)info.height;
 
 done:
-    if (cur != NULL && bmp != NULL && cur != bmp && bitmap_cls != NULL) {
+    if (bitmap_cls != NULL && (cur != NULL || bmp != NULL)) {
         jmethodID recycle = rp_mid(env, bitmap_cls, "recycle", "()V");
         if (recycle != NULL) {
-            (*env)->CallVoidMethod(env, bmp, recycle);
-            (void)rp_exc_text(env, NULL, 0u, NULL);
+            if (cur != NULL) {
+                (*env)->CallVoidMethod(env, cur, recycle);
+                (void)rp_exc_text(env, NULL, 0u, NULL);
+            }
+            if (bmp != NULL && bmp != cur) {
+                (*env)->CallVoidMethod(env, bmp, recycle);
+                (void)rp_exc_text(env, NULL, 0u, NULL);
+            }
         }
     }
     (void)(*env)->PopLocalFrame(env, NULL);
@@ -1553,11 +1577,17 @@ done:
         (*env)->CallVoidMethod(env, dec, dec_recycle);
         (void)rp_exc_text(env, NULL, 0u, NULL);
     }
-    if (cur != NULL && bmp != NULL && cur != bmp && bitmap_cls != NULL) {
+    if (bitmap_cls != NULL && (cur != NULL || bmp != NULL)) {
         jmethodID recycle = rp_mid(env, bitmap_cls, "recycle", "()V");
         if (recycle != NULL) {
-            (*env)->CallVoidMethod(env, bmp, recycle);
-            (void)rp_exc_text(env, NULL, 0u, NULL);
+            if (cur != NULL) {
+                (*env)->CallVoidMethod(env, cur, recycle);
+                (void)rp_exc_text(env, NULL, 0u, NULL);
+            }
+            if (bmp != NULL && bmp != cur) {
+                (*env)->CallVoidMethod(env, bmp, recycle);
+                (void)rp_exc_text(env, NULL, 0u, NULL);
+            }
         }
     }
     (void)(*env)->PopLocalFrame(env, NULL);
@@ -2914,8 +2944,10 @@ static uint8_t *rp_disk_cache_read(const char *url, const char *extra, size_t *o
     size_t got = fread(buf, 1u, sz, f);
     fclose(f);
     if (got != sz) { free(buf); return NULL; }
-    // Touch LRU/mtime on hits.
-    (void)truncate(path, (off_t)sz);
+    // Touch LRU/mtime at most once per hour to avoid flash metadata writes on every hit.
+    if (now > 0 && (st.st_mtime <= 0 || (now - st.st_mtime) > 3600)) {
+        (void)truncate(path, (off_t)sz);
+    }
     if (out_len != NULL) *out_len = sz;
     return buf;
 }
@@ -2924,17 +2956,26 @@ static void rp_disk_cache_prune_locked(const char *dir) {
     DIR *d = opendir(dir);
     if (d == NULL) return;
     typedef struct { char name[128]; time_t mtime; uint64_t size; } Ent;
-    Ent ents[512];
+    size_t cap = 512u;
+    Ent *ents = (Ent *)malloc(cap * sizeof(Ent));
+    if (ents == NULL) { closedir(d); return; }
     size_t count = 0u;
     uint64_t total = 0u;
     struct dirent *de;
-    while ((de = readdir(d)) != NULL && count < 512u) {
+    while ((de = readdir(d)) != NULL && count < 8192u) {
         size_t nl = strlen(de->d_name);
         if (nl < 5u || strcmp(de->d_name + nl - 4u, ".bin") != 0) continue;
         char path[700];
         snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
         struct stat st;
         if (stat(path, &st) != 0) continue;
+        if (count == cap) {
+            size_t ncap = cap * 2u;
+            Ent *grown = (Ent *)realloc(ents, ncap * sizeof(Ent));
+            if (grown == NULL) break;
+            ents = grown;
+            cap = ncap;
+        }
         snprintf(ents[count].name, sizeof(ents[count].name), "%s", de->d_name);
         ents[count].mtime = st.st_mtime;
         ents[count].size = (uint64_t)st.st_size;
@@ -2954,6 +2995,7 @@ static void rp_disk_cache_prune_locked(const char *dir) {
         ents[oldest] = ents[count - 1u];
         count--;
     }
+    free(ents);
 }
 
 static void rp_disk_cache_write(const char *url, const char *extra, const uint8_t *data, size_t len) {
@@ -2965,16 +3007,20 @@ static void rp_disk_cache_write(const char *url, const char *extra, const uint8_
     memcpy(dir, g_imgq_cache_dir, sizeof(dir));
     pthread_mutex_unlock(&g_disk_cache_mu);
     mkdir(dir, 0700);
-    char tmp[700];
-    snprintf(tmp, sizeof(tmp), "%s.tmp.%u", path, (unsigned)getpid());
+    static uint64_t g_disk_cache_tmp_seq = 0u;
+    uint64_t seq = __atomic_fetch_add(&g_disk_cache_tmp_seq, 1u, __ATOMIC_RELAXED);
+    char tmp[720];
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%u.%llu", path, (unsigned)getpid(), (unsigned long long)seq);
     FILE *f = fopen(tmp, "wb");
     if (f == NULL) return;
     size_t wrote = fwrite(data, 1u, len, f);
     fclose(f);
     if (wrote != len) { unlink(tmp); return; }
     if (rename(tmp, path) != 0) { unlink(tmp); return; }
+    pthread_mutex_lock(&g_disk_cache_mu);
     static uint32_t writes = 0u;
     if ((++writes % 32u) == 0u) rp_disk_cache_prune_locked(dir);
+    pthread_mutex_unlock(&g_disk_cache_mu);
 }
 
 uint64_t redspine_android_imgq_cache_bytes(void) {
@@ -3032,6 +3078,11 @@ static void *rp_imgq_worker_main(void *arg) {
         pthread_mutex_lock(&g_imgq_mu);
         for (;;) {
             if (g_imgq_count == 0u) {
+                if (scratch != NULL && scratch_cap > (2u * 1024u * 1024u)) {
+                    free(scratch);
+                    scratch = NULL;
+                    scratch_cap = 0u;
+                }
                 pthread_cond_wait(&g_imgq_cv, &g_imgq_mu);
                 continue;
             }
@@ -3124,13 +3175,24 @@ static void *rp_imgq_worker_main(void *arg) {
                     fclose(lf);
                 }
             }
+            if (wanted && img_bytes == NULL && job.crop_h > 0u && job.url != NULL) {
+                int try_token = rp_strip_cache_find(job.url, &img_bytes, &img_len);
+                if (try_token > 0) cache_token = try_token;
+            }
             if (wanted && img_bytes == NULL && job.url != NULL && strncmp(job.url, "file://", 7u) != 0) {
                 local_buf = rp_disk_cache_read(job.url, dim_tag, &img_len);
-                if (local_buf != NULL) img_bytes = local_buf;
-            }
-            if (wanted && job.crop_h > 0u && job.url != NULL) {
-                int try_token = rp_strip_cache_find(job.url, &img_bytes, &img_len);
-                if (try_token > 0) { if (local_buf != NULL) { free(local_buf); local_buf = NULL; } cache_token = try_token; }
+                if (local_buf != NULL) {
+                    if (job.crop_h > 0u) {
+                        uint8_t *owned = local_buf;
+                        size_t owned_len = img_len;
+                        local_buf = NULL;
+                        rp_strip_cache_put(job.url, owned, owned_len);
+                        int got_token = rp_strip_cache_find(job.url, &img_bytes, &img_len);
+                        if (got_token > 0) cache_token = got_token;
+                    } else {
+                        img_bytes = local_buf;
+                    }
+                }
             }
             if (wanted && img_bytes == NULL && job.url != NULL && job.url[0] != '\0' && strncmp(job.url, "file://", 7u) != 0) {
                 size_t url_len = strlen(job.url);
@@ -3335,6 +3397,24 @@ uint64_t redspine_android_imgq_enqueue(
 
 void *redspine_android_imgq_poll(void) {
     pthread_mutex_lock(&g_imgq_mu);
+    // Drop and free any stale-generation results first so they never leak or clog the ring.
+    size_t live = 0u;
+    for (size_t i = 0u; i < g_imgq_ready_count; i++) {
+        size_t idx = (g_imgq_ready_head + i) % RP_IMGQ_CAP;
+        RpImgResult *cand = g_imgq_ready[idx];
+        if (cand != NULL && cand->gen == g_imgq_gen) {
+            if (live != i) {
+                g_imgq_ready[(g_imgq_ready_head + live) % RP_IMGQ_CAP] = cand;
+                g_imgq_ready[idx] = NULL;
+            }
+            live++;
+        } else {
+            if (cand != NULL) rp_imgq_res_free_internal(cand);
+            g_imgq_ready[idx] = NULL;
+        }
+    }
+    g_imgq_ready_count = live;
+    if (g_imgq_ready_count == 0u) g_imgq_ready_head = 0u;
     RpImgResult *r = NULL;
     size_t pick = RP_IMGQ_CAP;
     uint32_t best_rank = UINT32_MAX;
@@ -3490,6 +3570,9 @@ void redspine_android_imgq_retain(const uint8_t *payload, size_t len) {
                 rwrite++;
                 continue;
             }
+            rp_imgq_res_free_internal(res);
+            g_imgq_ready[idx] = NULL;
+        } else if (res != NULL) {
             rp_imgq_res_free_internal(res);
             g_imgq_ready[idx] = NULL;
         }

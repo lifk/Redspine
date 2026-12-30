@@ -124,12 +124,20 @@ def main():
         epoch_before = (sync_before or {}).get("log_epoch", "")
         check("sync status before backup exposes log epoch", st == 200 and len(epoch_before) > 10, str(sync_before)[:200])
 
+        # Seed volatile runtime files that backup must exclude.
+        (data / "blobs" / "quarantine").mkdir(parents=True, exist_ok=True)
+        (data / "blobs" / "quarantine" / "volatile.tmp").write_bytes(b"transient")
+        (data / "blobs" / "cbz-cache").mkdir(parents=True, exist_ok=True)
+        (data / "blobs" / "cbz-cache" / "transient.idx").write_bytes(b"cache")
+
         # Online backup while the server is still running.
         py = sys.executable; script = str(HERE / "backup.py")
         r = subprocess.run([py, script, "backup", "--data-dir", str(data), "--out", str(backup)], capture_output=True, text=True)
         check("online backup succeeds", r.returncode == 0 and (backup / "manifest.json").is_file(), r.stdout + r.stderr)
         manifest = json.loads((backup / "manifest.json").read_text())
         check("backup manifest lists db + blobs", manifest["format"] == "redspine-backup-v1" and manifest["db"]["bytes"] > 0 and manifest["blobs"]["count"] >= 2, str(manifest["blobs"])[:200])
+        backed_paths = [f["path"] for f in manifest["blobs"]["files"]]
+        check("backup excludes volatile runtime subdirs", not any(p.startswith(("quarantine/", "cbz-cache/")) for p in backed_paths), str(backed_paths))
         r = subprocess.run([py, script, "verify", "--backup", str(backup)], capture_output=True, text=True)
         check("verify backup succeeds", r.returncode == 0 and "verify_ok" in r.stdout, r.stdout + r.stderr)
 
@@ -156,10 +164,28 @@ def main():
         orphan = data2 / "blobs" / "sha256" / "00" / "00" / ("0" * 64)
         orphan.parent.mkdir(parents=True, exist_ok=True)
         orphan.write_bytes(b"orphan-blob")
+        staged_cov_sha = "a" * 64
+        staged_cov = data2 / "blobs" / "covers" / "aa" / "aa" / staged_cov_sha
+        staged_cov.parent.mkdir(parents=True, exist_ok=True)
+        staged_cov.write_bytes(b"staged-cover")
+        import sqlite3
+        con = sqlite3.connect(str(data2 / "redspine.db"))
+        owner_id = con.execute("SELECT id FROM users LIMIT 1").fetchone()[0]
+        con.execute(
+            "INSERT INTO ingest_stage (id, user_id, blob_sha256, byte_size, filename, media_type, sniffed_format, state, title, authors_json, proposed_json, analysis_json, auto_approve, created_at, updated_at) "
+            "VALUES ('stage-gc-test', ?, ?, 12, 'x.epub', 'application/epub+zip', 'epub', 'needs_review', 'X', '[]', '{}', ?, 0, 1, 1)",
+            (owner_id, "b" * 64, json.dumps({"cover_sha256": staged_cov_sha})),
+        )
+        con.commit()
+        con.close()
         r = subprocess.run([py, script, "gc", "--data-dir", str(data2), "--dry-run"], capture_output=True, text=True)
         check("blob gc dry-run reports orphan without deleting", r.returncode == 0 and "orphan_blobs=1" in r.stdout and orphan.exists(), r.stdout + r.stderr)
         r = subprocess.run([py, script, "gc", "--data-dir", str(data2)], capture_output=True, text=True)
-        check("blob gc removes orphan and keeps referenced blobs", r.returncode == 0 and "orphan_blobs=1" in r.stdout and not orphan.exists() and (data2 / "blobs" / manifest["blobs"]["files"][0]["path"]).exists(), r.stdout + r.stderr)
+        check("blob gc removes orphan and preserves staged cover + referenced blobs", r.returncode == 0 and "orphan_blobs=1" in r.stdout and not orphan.exists() and staged_cov.exists() and (data2 / "blobs" / manifest["blobs"]["files"][0]["path"]).exists(), r.stdout + r.stderr)
+        con = sqlite3.connect(str(data2 / "redspine.db"))
+        con.execute("DELETE FROM ingest_stage WHERE id = 'stage-gc-test'")
+        con.commit()
+        con.close()
 
         srv, lf = start_server(a.binary, a.port, str(data2 / "redspine.db"), str(data2 / "blobs"), str(tmp / "server2.log"))
         st, hd, _, _, js = req(a.port, "POST", "/api/v1/auth/web-login", {"username": "luis", "password": "redspine-pass-123"})

@@ -51,7 +51,7 @@ rm -rf build/apk/classes build/apk/dex
 mkdir -p build/apk/classes build/apk/dex
 javac -source 8 -target 8 -encoding UTF-8 -Xlint:-options \
   -classpath "$SDK/platforms/android-35/android.jar" \
-  -d build/apk/classes android/java/dev/luis/redspine/app/RedspineActivity.java
+  -d build/apk/classes $(find android/java -name '*.java' | sort)
 d8 --release --min-api 28 --lib "$SDK/platforms/android-35/android.jar" \
   --output build/apk/dex $(find build/apk/classes -name '*.class' | sort)
 COMMIT_COUNT=1
@@ -62,9 +62,14 @@ fi
 VERSION_CODE="${REDSPINE_VERSION_CODE:-$((1000 + COMMIT_COUNT))}"
 VERSION_NAME="${REDSPINE_VERSION_NAME:-0.2.${COMMIT_COUNT}}"
 echo "versionCode=$VERSION_CODE versionName=$VERSION_NAME"
+MANIFEST_TO_LINK="android/AndroidManifest.xml"
+if [ "${REDSPINE_RELEASE:-0}" = "1" ]; then
+  MANIFEST_TO_LINK="build/apk/AndroidManifest.release.xml"
+  sed 's/android:debuggable="true"/android:debuggable="false"/g' android/AndroidManifest.xml > "$MANIFEST_TO_LINK"
+fi
 aapt2 compile --dir android/res -o build/apk/res.zip
 aapt2 link -o build/apk/base.apk -I "$SDK/platforms/android-35/android.jar" \
-  --manifest android/AndroidManifest.xml \
+  --manifest "$MANIFEST_TO_LINK" \
   --min-sdk-version 28 --target-sdk-version 35 \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" build/apk/res.zip
 python3 - "$ROOT/build/apk/base.apk" "$ROOT/build/apk/unaligned.apk" "$ROOT/build/apk/staging/lib/arm64-v8a/libredspine_android.so" "$ROOT/build/apk/staging/lib/arm64-v8a/libpdfium.so" "$ROOT/build/apk/dex/classes.dex" <<'PY'
@@ -76,7 +81,7 @@ with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, 'w') as zout:
     for name, path, method in [
         ('classes.dex', dex, zipfile.ZIP_DEFLATED),
         ('lib/arm64-v8a/libredspine_android.so', so, zipfile.ZIP_STORED),
-        ('lib/arm64-v8a/libpdfium.so', pdfium, zipfile.ZIP_DEFLATED),
+        ('lib/arm64-v8a/libpdfium.so', pdfium, zipfile.ZIP_STORED),
     ]:
         zi = zipfile.ZipInfo(name, date_time=(2026, 12, 23, 0, 0, 0))
         zi.compress_type = method

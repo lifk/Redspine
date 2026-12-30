@@ -16,6 +16,7 @@ struct WorkRow {
     is_physical: i64,
     read_status: str,
     media_kind: str,
+    source_id: str,
 }
 
 @derive(sql.Row)
@@ -23,7 +24,7 @@ struct AuthorRow {
     name: str,
 }
 
-const WORK_SELECT: str = "SELECT w.id AS id, w.title AS title, w.revision AS revision, COALESCE(s.authors, '') AS authors, COALESCE(w.cover_image_id, '') AS cover_image_id, CAST(COALESCE((SELECT sc.rating FROM work_metadata_score sc WHERE sc.work_id = w.id ORDER BY sc.rating_count DESC, sc.rating DESC, sc.source ASC LIMIT 1), 0.0) AS REAL) AS rating, COALESCE((SELECT sc.rating_count FROM work_metadata_score sc WHERE sc.work_id = w.id ORDER BY sc.rating_count DESC, sc.rating DESC, sc.source ASC LIMIT 1), 0) AS rating_count, COALESCE((SELECT se.name FROM work_series ws JOIN series se ON se.id = ws.series_id WHERE ws.work_id = w.id AND se.deleted_at IS NULL ORDER BY ws.is_primary DESC, se.name ASC LIMIT 1), '') AS series_name, COALESCE((SELECT GROUP_CONCAT(g.name, ', ') FROM work_genre wg JOIN genres g ON g.id = wg.genre_id WHERE wg.work_id = w.id AND g.deleted_at IS NULL), '') AS genres, COALESCE((SELECT GROUP_CONCAT(lower(a.format), ',') FROM assets a JOIN copies c ON c.id = a.copy_id JOIN editions e ON e.id = c.edition_id WHERE e.work_id = w.id AND e.deleted_at IS NULL AND c.deleted_at IS NULL AND a.deleted_at IS NULL AND a.state = 'ready'), '') AS formats, COALESCE((SELECT count(*) FROM copies c JOIN editions e ON e.id = c.edition_id WHERE e.work_id = w.id AND c.kind = 'physical' AND c.deleted_at IS NULL AND e.deleted_at IS NULL), 0) AS is_physical, COALESCE((SELECT rs.status FROM work_read_status rs WHERE rs.work_id = w.id ORDER BY rs.updated_at DESC LIMIT 1), '') AS read_status, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = w.id LIMIT 1), 'book') AS media_kind FROM works w LEFT JOIN work_search s ON s.work_id = w.id"
+const WORK_SELECT: str = "SELECT w.id AS id, w.title AS title, w.revision AS revision, COALESCE(s.authors, '') AS authors, COALESCE(w.cover_image_id, '') AS cover_image_id, CAST(COALESCE((SELECT sc.rating FROM work_metadata_score sc WHERE sc.work_id = w.id ORDER BY sc.rating_count DESC, sc.rating DESC, sc.source ASC LIMIT 1), 0.0) AS REAL) AS rating, COALESCE((SELECT sc.rating_count FROM work_metadata_score sc WHERE sc.work_id = w.id ORDER BY sc.rating_count DESC, sc.rating DESC, sc.source ASC LIMIT 1), 0) AS rating_count, COALESCE((SELECT se.name FROM work_series ws JOIN series se ON se.id = ws.series_id WHERE ws.work_id = w.id AND se.deleted_at IS NULL ORDER BY ws.is_primary DESC, se.name ASC LIMIT 1), '') AS series_name, COALESCE((SELECT GROUP_CONCAT(g.name, ', ') FROM work_genre wg JOIN genres g ON g.id = wg.genre_id WHERE wg.work_id = w.id AND g.deleted_at IS NULL), '') AS genres, COALESCE((SELECT GROUP_CONCAT(lower(a.format), ',') FROM assets a JOIN copies c ON c.id = a.copy_id JOIN editions e ON e.id = c.edition_id WHERE e.work_id = w.id AND e.deleted_at IS NULL AND c.deleted_at IS NULL AND a.deleted_at IS NULL AND a.state = 'ready'), '') AS formats, COALESCE((SELECT count(*) FROM copies c JOIN editions e ON e.id = c.edition_id WHERE e.work_id = w.id AND c.kind = 'physical' AND c.deleted_at IS NULL AND e.deleted_at IS NULL), 0) AS is_physical, COALESCE((SELECT rs.status FROM work_read_status rs WHERE rs.work_id = w.id ORDER BY rs.updated_at DESC LIMIT 1), '') AS read_status, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = w.id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT sl.source_id FROM work_source_link sl WHERE sl.work_id = w.id LIMIT 1), '') AS source_id FROM works w LEFT JOIN work_search s ON s.work_id = w.id"
 
 pub struct WorksQuery {
     pub q: str = ""
@@ -94,6 +95,8 @@ fn work_from_row(r: WorkRow) -> WorkView needs { sql.Db } fails { sql.Error } {
             if f.len() > 0u64 && !fmts.contains(f.clone()) { fmts.push(f) }
         }
     }
+    let has_file: bool = fmts.len() > 0u64
+    let source_id_opt: Option<str> = if r.source_id.len() > 0u64 { Option.Some(r.source_id.clone()) } else { Option.None }
     WorkView {
         id: r.id.clone(),
         title: r.title.clone(),
@@ -108,9 +111,11 @@ fn work_from_row(r: WorkRow) -> WorkView needs { sql.Db } fails { sql.Error } {
         rating: r.rating,
         rating_count: if r.rating_count > 0i64 { r.rating_count.to_u64() } else { 0u64 },
         formats: fmts,
+        has_file: has_file,
         is_physical: r.is_physical > 0i64,
         read_status: r.read_status.clone(),
         media_kind: r.media_kind.clone(),
+        source_id: source_id_opt,
     }
 }
 
@@ -134,15 +139,25 @@ pub fn list_works(limit: u64) -> Vec<WorkView> needs { sql.Db } fails { sql.Erro
     out
 }
 
-pub fn search_works(query: str, limit: u64) -> Vec<WorkView> needs { sql.Db } fails { sql.Error } {
-    let stats: spike_store.CorpusStats = spike_store.compute_corpus_stats()?
-    let hits: Vec<spike_store.SearchHit> = spike_store.search_works(query, stats, spike_store.RankConfig.default())?
+pub fn search_works(query: str, limit: u64) -> Vec<WorkView> needs { sql.Db, std.sys.Clock, ServerEnv } fails { sql.Error } {
+    let now: i64 = now_ms()
+    let doc_count_i: i64 = sql.scalar<i64>("SELECT count(*) FROM work_search", [])?
+    let doc_count: u64 = if doc_count_i > 0i64 { doc_count_i.to_u64() } else { 0u64 }
+    let stats: redspine_store.CorpusStats = match ServerEnv.cached_corpus_stats(now, doc_count) {
+        .Some(cached) => cached,
+        .None => {
+            let computed: redspine_store.CorpusStats = redspine_store.compute_corpus_stats()?
+            ServerEnv.store_corpus_stats(now, doc_count, computed)
+            computed
+        },
+    }
+    let hits: Vec<redspine_store.SearchHit> = redspine_store.search_works(query, stats, redspine_store.RankConfig.default())?
     let out: Vec<WorkView> = Vec.with_capacity<WorkView>(limit)
     for i in 0..hits.len() {
         if out.len() >= limit {
             break
         }
-        let hit: spike_store.SearchHit = hits[i]
+        let hit: redspine_store.SearchHit = hits[i]
         match get_work(hit.work_id.clone())? {
             .Some(w) => out.push(move w),
             .None => (),
@@ -254,12 +269,25 @@ fn work_sort_cmp(a: WorkView, b: WorkView, sort: str) -> std.Ordering {
 /// Catalog query used by GET /api/v1/works: FTS text plus classification, personal
 /// library/shelf membership and persisted provider rating filters. Filters are
 /// evaluated with scalar SQL checks in Blood to stay within bsqlite's supported plans.
-pub fn query_works(user_id: str, fq: WorksQuery) -> Vec<WorkView> needs { sql.Db } fails { sql.Error } {
+pub fn query_works(user_id: str, fq: WorksQuery) -> Vec<WorkView> needs { sql.Db, std.sys.Clock, ServerEnv } fails { sql.Error } {
     let limit: u64 = if fq.limit == 0u64 { 50u64 } else { fq.limit }
     let start: u64 = fq.offset
     let wanted: u64 = start + limit
     let has_filters: bool = fq.author.len() > 0u64 || fq.series.len() > 0u64 || fq.genre.len() > 0u64 || fq.tag.len() > 0u64 || fq.tracked_only || fq.library_id.len() > 0u64 || fq.collection_id.len() > 0u64 || fq.min_rating > 0.0 || fq.has_file || fq.physical_only || fq.media_kind.len() > 0u64
     let sort: str = fq.sort.trim().clone()
+    let is_default_sort: bool = sort != "title" && sort != "author" && sort != "rating"
+    if fq.q.trim().len() == 0u64 && !has_filters && is_default_sort {
+        let q: str = "${WORK_SELECT} WHERE w.deleted_at IS NULL ORDER BY w.updated_at DESC, w.id DESC LIMIT ? OFFSET ?"
+        let rows: Vec<WorkRow> = sql.query_as<WorkRow>(q, [sql.int(limit.to_i64()), sql.int(start.to_i64())])?
+        let sliced: Vec<WorkView> = Vec.with_capacity<WorkView>(rows.len())
+        for i in 0..rows.len() {
+            let w: WorkView = work_from_row(rows[i].clone())?
+            let n: i64 = try { sql.scalar<i64>("SELECT count(*) FROM tracker_entry WHERE user_id = ? AND work_id = ?", [sql.text(user_id.clone()), sql.text(w.id.clone())])? } catch { _ => 0i64 }
+            w.tracked = n > 0i64
+            sliced.push(w)
+        }
+        return sliced
+    }
     if fq.q.trim().len() > 0u64 && !has_filters {
         let hits: Vec<WorkView> = search_works(fq.q.trim().clone(), wanted)?
         if start >= hits.len() { return Vec.new<WorkView>() }
@@ -365,7 +393,7 @@ pub fn create_work(
     let series_joined: str = meta.series_name.trim().clone()
     let make_edition: bool = meta_has_edition(meta.clone())
     let created: bool = sql.tx_write(|mut tx: sql.Tx| -> bool {
-        let _ = tx.exec(spike_store.q(
+        let _ = tx.exec(redspine_store.q(
             "INSERT INTO works (id, title, sort_title, subtitle, description, first_published, extra, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, '{}', 1, ?, ?)",
             [
                 sql.text(work_id.clone()),
@@ -378,7 +406,7 @@ pub fn create_work(
                 sql.int(now_ms),
             ],
         ))?
-        let _ = tx.exec(spike_store.q(
+        let _ = tx.exec(redspine_store.q(
             "INSERT INTO work_search (work_id, title, subtitle, authors, contributors, series, genres, tags, description, updated_at) VALUES (?, ?, ?, ?, '', ?, ?, '', ?, ?)",
             [
                 sql.text(work_id.clone()),
@@ -394,11 +422,11 @@ pub fn create_work(
         for i in 0..authors.len() {
             let name: str = authors[i].clone()
             let sort_name: str = std.text.lower(name.clone())
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO contributors (id, name, sort_name, kind, created_at, updated_at) VALUES (?, ?, ?, 'person', ?, ?)",
                 [sql.text(cids[i].clone()), sql.text(name.clone()), sql.text(sort_name), sql.int(now_ms), sql.int(now_ms)],
             ))?
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO contributions (id, contributor_id, work_id, role, position, created_at) VALUES (?, ?, ?, 'author', ?, ?)",
                 [sql.text(ctids[i].clone()), sql.text(cids[i].clone()), sql.text(work_id.clone()), sql.int(i.to_i64()), sql.int(now_ms)],
             ))?
@@ -409,7 +437,7 @@ pub fn create_work(
             let ed_date: sql.Val = if meta.published_date.trim().len() > 0u64 { sql.text(meta.published_date.trim().clone()) } else { sql.null() }
             let ed_lang: sql.Val = if meta.language.trim().len() > 0u64 { sql.text(meta.language.trim().clone()) } else { sql.null() }
             let ed_pages: sql.Val = if meta.page_count > 0u64 { sql.int(meta.page_count.to_i64()) } else { sql.null() }
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO editions (id, work_id, title, publisher, publication_date, language, binding, page_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'unknown', ?, ?, ?)",
                 [sql.text(edition_id.clone()), sql.text(work_id.clone()), sql.text(title.clone()), ed_pub, ed_date, ed_lang, ed_pages, sql.int(now_ms), sql.int(now_ms)],
             ))?
@@ -417,14 +445,14 @@ pub fn create_work(
             let ed13: str = meta.isbn13.trim().clone()
             if ed10.len() > 0u64 {
                 let iid: str = try { std.Uuid.v7()?.text() } catch { _ => return false }
-                let _ = tx.exec(spike_store.q(
+                let _ = tx.exec(redspine_store.q(
                     "INSERT OR IGNORE INTO identifiers (id, entity_type, entity_id, scheme, value, normalized, source, created_at) VALUES (?, 'edition', ?, 'isbn10', ?, ?, 'web', ?)",
                     [sql.text(iid), sql.text(edition_id.clone()), sql.text(ed10.clone()), sql.text(ed10.clone()), sql.int(now_ms)],
                 ))?
             }
             if ed13.len() > 0u64 {
                 let iid2: str = try { std.Uuid.v7()?.text() } catch { _ => return false }
-                let _ = tx.exec(spike_store.q(
+                let _ = tx.exec(redspine_store.q(
                     "INSERT OR IGNORE INTO identifiers (id, entity_type, entity_id, scheme, value, normalized, source, created_at) VALUES (?, 'edition', ?, 'isbn13', ?, ?, 'web', ?)",
                     [sql.text(iid2), sql.text(edition_id.clone()), sql.text(ed13.clone()), sql.text(ed13.clone()), sql.int(now_ms)],
                 ))?
@@ -433,12 +461,12 @@ pub fn create_work(
         let series_name: str = meta.series_name.trim().clone()
         if series_name.len() > 0u64 {
             let sid: str = try { std.Uuid.v7()?.text() } catch { _ => return false }
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO series (id, name, sort_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
                 [sql.text(sid.clone()), sql.text(series_name.clone()), sql.text(std.text.lower(series_name.clone())), sql.int(now_ms), sql.int(now_ms)],
             ))?
             let ws_pos: sql.Val = if meta.series_position.trim().len() > 0u64 { sql.text(meta.series_position.trim().clone()) } else { sql.null() }
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT INTO work_series (work_id, series_id, position, position_label, is_primary) VALUES (?, ?, NULL, ?, 1)",
                 [sql.text(work_id.clone()), sql.text(sid), ws_pos],
             ))?
@@ -448,7 +476,7 @@ pub fn create_work(
             if gname.len() == 0u64 { continue }
             let gslug: str = taxonomy_slug(gname.clone())
             let existing_g: Option<IdRow> = try {
-                tx.query_opt<IdRow>(spike_store.q(
+                tx.query_opt<IdRow>(redspine_store.q(
                     "SELECT id AS id FROM genres WHERE slug = ? AND parent_id IS NULL AND deleted_at IS NULL LIMIT 1",
                     [sql.text(gslug.clone())],
                 ))?
@@ -457,19 +485,19 @@ pub fn create_work(
                 .Some(r) => r.id,
                 .None => {
                     let new_gid: str = try { std.Uuid.v7()?.text() } catch { _ => return false }
-                    let _ = tx.exec(spike_store.q(
+                    let _ = tx.exec(redspine_store.q(
                         "INSERT INTO genres (id, parent_id, name, slug, sort_order, created_at, updated_at) VALUES (?, NULL, ?, ?, 0, ?, ?)",
                         [sql.text(new_gid.clone()), sql.text(gname.clone()), sql.text(gslug.clone()), sql.int(now_ms), sql.int(now_ms)],
                     ))?
                     new_gid
                 }
             }
-            let _ = tx.exec(spike_store.q(
+            let _ = tx.exec(redspine_store.q(
                 "INSERT OR IGNORE INTO work_genre (work_id, genre_id, is_primary, source, created_at) VALUES (?, ?, ?, 'user', ?)",
                 [sql.text(work_id.clone()), sql.text(gid), sql.int(if gi == 0u64 { 1i64 } else { 0i64 }), sql.int(now_ms)],
             ))?
         }
-        let _ = tx.exec(spike_store.q(
+        let _ = tx.exec(redspine_store.q(
             "INSERT INTO catalog_log (entity_type, entity_id, op, revision, changed_at) VALUES ('work', ?, 'upsert', 1, ?)",
             [sql.text(work_id.clone()), sql.int(now_ms)],
         ))?

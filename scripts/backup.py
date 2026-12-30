@@ -101,6 +101,9 @@ def rotate_log_epoch(db_path):
         raise BackupError(f"cannot rotate sync log epoch on restore: {e}")
 
 
+VOLATILE_BLOB_DIRS = frozenset({"quarantine", "uploads", "source-images", "cbz-cache"})
+
+
 def list_blobs(blobs_dir):
     if not blobs_dir.exists():
         return []
@@ -108,6 +111,11 @@ def list_blobs(blobs_dir):
         raise BackupError(f"blobs path is not a directory: {blobs_dir}")
     items = []
     for p in sorted(blobs_dir.rglob("*")):
+        rel_parts = p.relative_to(blobs_dir).parts
+        if rel_parts and rel_parts[0] in VOLATILE_BLOB_DIRS:
+            continue
+        if p.name.endswith(".lock"):
+            continue
         if p.is_symlink():
             raise BackupError(f"symlink not supported in blobs: {p}")
         if p.is_file():
@@ -234,6 +242,7 @@ def cmd_restore(args):
     tmp_db = data_dir / f".{args.db_name}.restore-tmp"
     shutil.copy2(db_path, tmp_db)
     tmp_blobs = Path(tempfile.mkdtemp(prefix=".blobs-restore-", dir=str(data_dir)))
+    old_blobs = None
     try:
         if blobs_root.exists():
             for p in blobs_root.rglob("*"):
@@ -243,13 +252,21 @@ def cmd_restore(args):
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(p, dest)
         if dest_blobs.exists():
-            shutil.rmtree(dest_blobs)
+            old_blobs = data_dir / f".{args.blobs_name}.restore-old-{uuid.uuid4().hex[:8]}"
+            os.replace(dest_blobs, old_blobs)
         os.replace(tmp_blobs, dest_blobs)
+        os.replace(tmp_db, dest_db)
     except Exception:
+        if old_blobs is not None and old_blobs.exists() and not dest_blobs.exists():
+            try:
+                os.replace(old_blobs, dest_blobs)
+            except Exception:
+                pass
         shutil.rmtree(tmp_blobs, ignore_errors=True)
         tmp_db.unlink(missing_ok=True)
         raise
-    os.replace(tmp_db, dest_db)
+    if old_blobs is not None and old_blobs.exists():
+        shutil.rmtree(old_blobs, ignore_errors=True)
     for suffix in ("-wal", "-shm"):
         Path(str(dest_db) + suffix).unlink(missing_ok=True)
     sqlite_check(dest_db)
@@ -271,6 +288,7 @@ def cmd_gc(args):
             refs.update(r[0] for r in con.execute("SELECT sha256 FROM assets WHERE sha256 IS NOT NULL AND sha256 != ''"))
         if "ingest_stage" in tables:
             refs.update(r[0] for r in con.execute("SELECT blob_sha256 FROM ingest_stage WHERE state != 'rejected' AND blob_sha256 IS NOT NULL AND blob_sha256 != ''"))
+            refs.update(r[0] for r in con.execute("SELECT json_extract(analysis_json, '$.cover_sha256') FROM ingest_stage WHERE state != 'rejected' AND analysis_json IS NOT NULL AND json_extract(analysis_json, '$.cover_sha256') IS NOT NULL AND json_extract(analysis_json, '$.cover_sha256') != ''"))
         if "image" in tables:
             refs.update(r[0] for r in con.execute("SELECT sha256 FROM image WHERE sha256 IS NOT NULL AND sha256 != ''"))
     finally:

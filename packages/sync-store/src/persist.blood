@@ -1,4 +1,4 @@
-/// Durable persistence on the spike_store schema tables:
+/// Durable persistence on the redspine_store schema tables:
 /// sync_op, processed_op, user_sync_counter, sync_snapshot.
 /// sync_op.payload_json stores the full op object from encode_op (including device_id).
 namespace redspine_sync_store
@@ -175,14 +175,14 @@ pub fn current_seq(user_id: str) -> u64 needs { sql.Db } fails { sql.Error } {
 /// so sequences, HLCs and synthetic payloads are exact. Atomic in one IMMEDIATE transaction.
 pub fn persist_push_from_server(
     user_id: str,
-    srv: spike_sync.Server,
+    srv: redspine_sync_engine.Server,
     prev_seq: u64,
-    ops_sent: Vec<spike_sync.Op>,
-    resp: spike_sync.PushResponse,
+    ops_sent: Vec<redspine_sync_engine.Op>,
+    resp: redspine_sync_engine.PushResponse,
     now_ms: u64,
 ) -> () needs { sql.Db } fails { sql.Error } {
     if resp.status != 200u64 { return }
-    let new_ops: Vec<spike_sync.StoredOp> = Vec.with_capacity<spike_sync.StoredOp>(srv.live_ops.len())
+    let new_ops: Vec<redspine_sync_engine.StoredOp> = Vec.with_capacity<redspine_sync_engine.StoredOp>(srv.live_ops.len())
     for i in 0..srv.live_ops.len() {
         if srv.live_ops[i].seq > prev_seq {
             new_ops.push(srv.live_ops[i].clone())
@@ -197,23 +197,23 @@ pub fn persist_push_from_server(
 /// Prefer persist_push_from_server for conflict-copy safety.
 pub fn persist_push(
     user_id: str,
-    ops_sent: Vec<spike_sync.Op>,
-    resp: spike_sync.PushResponse,
+    ops_sent: Vec<redspine_sync_engine.Op>,
+    resp: redspine_sync_engine.PushResponse,
     now_ms: u64,
 ) -> () needs { sql.Db } fails { sql.Error } {
     if resp.status != 200u64 { return }
     if !resp.conflict_copies.is_empty() {
         fail sql.Error.Usage
     }
-    let new_ops: Vec<spike_sync.StoredOp> = Vec.with_capacity<spike_sync.StoredOp>(resp.accepted.len())
+    let new_ops: Vec<redspine_sync_engine.StoredOp> = Vec.with_capacity<redspine_sync_engine.StoredOp>(resp.accepted.len())
     for i in 0..resp.accepted.len() {
         let acc = resp.accepted[i]
         let found = find_sent_op(ops_sent, acc.op_id)
         match found {
             .None => fail sql.Error.Usage,
             .Some(op) => {
-                let fp = spike_sync.op_fingerprint(op)
-                new_ops.push(spike_sync.StoredOp {
+                let fp = redspine_sync_engine.op_fingerprint(op)
+                new_ops.push(redspine_sync_engine.StoredOp {
                     seq: acc.seq,
                     op: op,
                     fingerprint: fp,
@@ -225,7 +225,7 @@ pub fn persist_push(
     persist_push_impl(user_id, ops_sent, resp, new_ops, resp.server_seq, now_ms)?
 }
 
-priv fn find_sent_op(ops: Vec<spike_sync.Op>, op_id: str) -> Option<spike_sync.Op> {
+priv fn find_sent_op(ops: Vec<redspine_sync_engine.Op>, op_id: str) -> Option<redspine_sync_engine.Op> {
     for i in 0..ops.len() {
         if ops[i].op_id == op_id { return .Some(ops[i].clone()) }
     }
@@ -234,9 +234,9 @@ priv fn find_sent_op(ops: Vec<spike_sync.Op>, op_id: str) -> Option<spike_sync.O
 
 priv fn persist_push_impl(
     user_id: str,
-    ops_sent: Vec<spike_sync.Op>,
-    resp: spike_sync.PushResponse,
-    new_ops: Vec<spike_sync.StoredOp>,
+    ops_sent: Vec<redspine_sync_engine.Op>,
+    resp: redspine_sync_engine.PushResponse,
+    new_ops: Vec<redspine_sync_engine.StoredOp>,
     final_seq: u64,
     now_ms: u64,
 ) -> () needs { sql.Db } fails { sql.Error } {
@@ -290,7 +290,7 @@ priv fn persist_push_impl(
             if rej.retryable || rej.code == "op_id_conflict" { continue }
             let found = find_sent_op(ops_sent, rej.op_id)
             let fp = match found {
-                .Some(op) => spike_sync.op_fingerprint(op),
+                .Some(op) => redspine_sync_engine.op_fingerprint(op),
                 .None => "",
             }
             let tname = match found {
@@ -346,11 +346,11 @@ pub fn load_server(
     epoch: str,
     devices: [str],
     assets: [(str, u64, str)],
-) -> spike_sync.Server needs { sql.Db } fails { sql.Error } {
-    let catalog: Vec<spike_sync.AssetInfo> = Vec.with_capacity<spike_sync.AssetInfo>(assets.len())
+) -> redspine_sync_engine.Server needs { sql.Db } fails { sql.Error } {
+    let catalog: Vec<redspine_sync_engine.AssetInfo> = Vec.with_capacity<redspine_sync_engine.AssetInfo>(assets.len())
     for i in 0..assets.len() {
         let (asset_id, coord_total, coord_version) = assets[i]
-        catalog.push(spike_sync.AssetInfo {
+        catalog.push(redspine_sync_engine.AssetInfo {
             asset_id: asset_id.clone(),
             coord_total: coord_total,
             coord_version: coord_version.clone(),
@@ -365,9 +365,9 @@ pub fn load_server_catalog(
     user_id: str,
     epoch: str,
     devices: [str],
-    assets: [spike_sync.AssetInfo],
-) -> spike_sync.Server needs { sql.Db } fails { sql.Error } {
-    let srv = spike_sync.Server.new(user_id, epoch)
+    assets: [redspine_sync_engine.AssetInfo],
+) -> redspine_sync_engine.Server needs { sql.Db } fails { sql.Error } {
+    let srv = redspine_sync_engine.Server.new(user_id, epoch)
     srv.log_epoch = epoch.clone()
     for i in 0..devices.len() {
         srv.add_device(devices[i].clone())
@@ -397,7 +397,7 @@ pub fn load_server_catalog(
         "SELECT seq, op_id, type, hlc, base_seq, payload_json, server_received_at FROM sync_op WHERE user_id = ? ORDER BY seq ASC",
         [sql.text(user_id)],
     )?
-    let base_state = spike_sync.UserState.new()
+    let base_state = redspine_sync_engine.UserState.new()
     let max_recv: u64 = 0u64
     let archived_n: u64 = archived_rows.len()
     let active_n: u64 = active_rows.len()
@@ -418,9 +418,9 @@ pub fn load_server_catalog(
             .Ok(s) => s,
             .Err(_) => fail sql.Error.Decode,
         }
-        let _ = srv.state.apply(stored.op, stored.seq, srv.catalog.clone())
+        let _ = srv.state.apply(stored.op, stored.seq, srv.catalog)
         if srv.base_seq > 0u64 && stored.seq <= srv.base_seq {
-            let _ = base_state.apply(stored.op, stored.seq, srv.catalog.clone())
+            let _ = base_state.apply(stored.op, stored.seq, srv.catalog)
         }
         if stored.seq > srv.seq { srv.seq = stored.seq }
         if stored.server_received_at_ms > max_recv { max_recv = stored.server_received_at_ms }
@@ -429,7 +429,7 @@ pub fn load_server_catalog(
         } else {
             srv.live_ops.push(stored.clone())
         }
-        srv.processed.insert(stored.op.op_id.clone(), spike_sync.ProcessedOp {
+        srv.processed.insert(stored.op.op_id.clone(), redspine_sync_engine.ProcessedOp {
             op_id: stored.op.op_id.clone(),
             fingerprint: stored.fingerprint.clone(),
             seq: stored.seq,
@@ -455,7 +455,7 @@ pub fn load_server_catalog(
                 .Some(v) => if v > 0i64 { v.to_u64() } else { 0u64 },
                 .None => 0u64,
             }
-            srv.processed.insert(prow.op_id.clone(), spike_sync.ProcessedOp {
+            srv.processed.insert(prow.op_id.clone(), redspine_sync_engine.ProcessedOp {
                 op_id: prow.op_id.clone(),
                 fingerprint: fp,
                 seq: seq,
@@ -471,7 +471,7 @@ pub fn load_server_catalog(
     srv.now_ms = now
     srv.server_clock.physical = now
     srv.server_clock.counter = 0
-    srv.server_hlc = spike_sync.format_hlc(now, 0u64, spike_sync.SERVER_DEVICE_ID)
+    srv.server_hlc = redspine_sync_engine.format_hlc(now, 0u64, redspine_sync_engine.SERVER_DEVICE_ID)
     srv
 }
 
@@ -484,13 +484,13 @@ pub fn load_pull_page(
     limit: u64,
     types: [str],
     now_ms: u64,
-) -> spike_sync.PullResponse needs { sql.Db } fails { sql.Error } {
+) -> redspine_sync_engine.PullResponse needs { sql.Db } fails { sql.Error } {
     let min_ret = match sql.scalar_opt<i64>("SELECT min_retained_seq FROM sync_snapshot WHERE user_id = ?", [sql.text(user_id)])? {
         .Some(v) => if v > 1i64 { v.to_u64() } else { 1u64 },
         .None => 1u64,
     }
-    let srv_hlc = spike_sync.format_hlc(now_ms, 0u64, spike_sync.SERVER_DEVICE_ID)
-    let resp = spike_sync.PullResponse {
+    let srv_hlc = redspine_sync_engine.format_hlc(now_ms, 0u64, redspine_sync_engine.SERVER_DEVICE_ID)
+    let resp = redspine_sync_engine.PullResponse {
         status: 200,
         error_code: "",
         ops: [],
@@ -520,9 +520,9 @@ pub fn load_pull_page(
         "SELECT seq, op_id, type, hlc, base_seq, payload_json, server_received_at FROM sync_op WHERE user_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
         [sql.text(user_id), sql.int(after.to_i64()), sql.int(fetch_n)],
     )?
-    let scanned: Vec<spike_sync.StoredOp> = Vec.with_capacity<spike_sync.StoredOp>(page_limit)
+    let scanned: Vec<redspine_sync_engine.StoredOp> = Vec.with_capacity<redspine_sync_engine.StoredOp>(page_limit)
     let cursor: u64 = after
-    let out: Vec<spike_sync.StoredOp> = Vec.with_capacity<spike_sync.StoredOp>(page_limit)
+    let out: Vec<redspine_sync_engine.StoredOp> = Vec.with_capacity<redspine_sync_engine.StoredOp>(page_limit)
     for i in 0..rows.len() {
         if scanned.len() >= page_limit {
             resp.has_more = true
@@ -564,9 +564,9 @@ pub fn load_pull_page(
 pub fn replay_state_json_through(
     user_id: str,
     through_seq: u64,
-    assets: [spike_sync.AssetInfo],
+    assets: [redspine_sync_engine.AssetInfo],
 ) -> str needs { sql.Db } fails { sql.Error } {
-    let srv = spike_sync.Server.new(user_id, "")
+    let srv = redspine_sync_engine.Server.new(user_id, "")
     for i in 0..assets.len() {
         let a = assets[i]
         srv.add_asset(a.asset_id, a.coord_total, a.coord_version)

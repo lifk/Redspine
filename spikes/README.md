@@ -12,5 +12,6 @@ M1 feasibility spikes for the Blood-first Redspine design. Each directory is an 
 | N1 | `n1-http/` | Can `pkg/http` + Blood auth (cookie/CSRF, Argon2) run Redspine's API slice behind a reverse proxy? |
 | A1 | `a1-acquire/` | Can the Blood IRC/DCC helper logic pass a mock-server suite with safe extraction/policy? |
 | S6 | `s6-sync/` | Do the sync ops/snapshot/compaction/log-epoch rules converge under randomized multi-device schedules? |
+| P1 | `p1-psychoscript/` | Can embedded PsychoScript v0.22 + a custom Redspine `ps.Host.fetch` bridge run a Hitomi-like Range/binary/SHA-256/image script on Blood 0.0.28? |
 
 The compiler is Blood v0.0.19 at `<blood-bin>/blood` (add its directory to `PATH`). Reference source and docs: `<tmp>/blood-src` (start with `skills/blood/SKILL.md` and `docs/guide/`). Fetched packages are pinned by `package.lock`; do not edit `.blood/` caches.

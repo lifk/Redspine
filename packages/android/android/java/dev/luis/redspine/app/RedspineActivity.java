@@ -76,15 +76,21 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import javax.crypto.Cipher;
+import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.PBEKeySpec;
 import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -846,10 +852,35 @@ public class RedspineActivity extends NativeActivity {
                 });
                 return;
             }
-            sp.edit().putBoolean("enabled", true).putString("pin_hash", rpHex(MessageDigest.getInstance("SHA-256").digest(pin.getBytes(StandardCharsets.UTF_8)))).apply();
+            byte[] salt = new byte[16];
+            new SecureRandom().nextBytes(salt);
+            String derived = rpPbkdf2Pin(pin, salt);
+            sp.edit()
+                .putBoolean("enabled", true)
+                .putString("pin_hash", "pbkdf2:" + rpHex(salt) + ":" + derived)
+                .putInt("pin_failures", 0)
+                .putLong("pin_lockout_until", 0L)
+                .apply();
             rpUnlocked = true;
         } catch (Throwable ignored) {
         }
+    }
+
+    private static String rpPbkdf2Pin(String pin, byte[] salt) throws Exception {
+        PBEKeySpec spec = new PBEKeySpec(pin.toCharArray(), salt, 100000, 256);
+        try {
+            SecretKeyFactory skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256");
+            return rpHex(skf.generateSecret(spec).getEncoded());
+        } finally {
+            spec.clearPassword();
+        }
+    }
+
+    private static boolean rpConstEq(String a, String b) {
+        if (a == null || b == null || a.length() != b.length()) return false;
+        int diff = 0;
+        for (int i = 0; i < a.length(); i++) diff |= (a.charAt(i) ^ b.charAt(i));
+        return diff == 0;
     }
 
     private boolean rpAppLockEnabled() {
@@ -924,10 +955,39 @@ public class RedspineActivity extends NativeActivity {
     private boolean rpCheckPin(String pin) {
         try {
             SharedPreferences sp = getSharedPreferences(RP_LOCK_PREFS, MODE_PRIVATE);
+            long now = System.currentTimeMillis();
+            long lockoutUntil = sp.getLong("pin_lockout_until", 0L);
+            if (lockoutUntil > now) return false;
             String want = sp.getString("pin_hash", "");
-            if (want == null || want.isEmpty()) return true;
-            String got = rpHex(MessageDigest.getInstance("SHA-256").digest(pin.getBytes(StandardCharsets.UTF_8)));
-            return want.equals(got);
+            // Fail closed if lock is enabled without a valid stored hash.
+            if (want == null || want.isEmpty()) return false;
+            boolean ok = false;
+            if (want.startsWith("pbkdf2:")) {
+                String[] parts = want.split(":");
+                if (parts.length == 3) {
+                    byte[] salt = RefreshJobService.rpHexBytes(parts[1]);
+                    if (salt != null && salt.length > 0) {
+                        ok = rpConstEq(parts[2], rpPbkdf2Pin(pin, salt));
+                    }
+                }
+            } else {
+                // Legacy unsalted SHA-256 fallback; upgrade on successful match.
+                String got = rpHex(MessageDigest.getInstance("SHA-256").digest(pin.getBytes(StandardCharsets.UTF_8)));
+                ok = rpConstEq(want, got);
+                if (ok) {
+                    byte[] salt = new byte[16];
+                    new SecureRandom().nextBytes(salt);
+                    sp.edit().putString("pin_hash", "pbkdf2:" + rpHex(salt) + ":" + rpPbkdf2Pin(pin, salt)).apply();
+                }
+            }
+            if (ok) {
+                sp.edit().putInt("pin_failures", 0).putLong("pin_lockout_until", 0L).apply();
+            } else {
+                int fails = sp.getInt("pin_failures", 0) + 1;
+                long until = fails >= 5 ? (now + 30000L) : 0L;
+                sp.edit().putInt("pin_failures", fails).putLong("pin_lockout_until", until).apply();
+            }
+            return ok;
         } catch (Throwable ignored) {
             return false;
         }
@@ -985,7 +1045,7 @@ public class RedspineActivity extends NativeActivity {
         try {
             JobScheduler js = (JobScheduler) getSystemService(Context.JOB_SCHEDULER_SERVICE);
             if (js == null) return;
-            ComponentName cn = new ComponentName(this, RedspineActivity.RefreshJobService.class);
+            ComponentName cn = new ComponentName(this, RefreshJobService.class);
             if (js.getPendingJob(4204) != null) return;
             JobInfo job = new JobInfo.Builder(4204, cn)
                     .setPersisted(true)
@@ -1986,681 +2046,6 @@ public class RedspineActivity extends NativeActivity {
             return item == null ? null : item.toString();
         } catch (Throwable e) {
             return null;
-        }
-    }
-
-    public static class RefreshJobService extends JobService {
-        private static final String RP_BG_PREFS = "redspine_bg_refresh";
-
-        @Override
-        public boolean onStartJob(final JobParameters params) {
-            Thread worker = new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        rpRunBackgroundRefresh(RefreshJobService.this);
-                    } catch (Throwable ignored) {
-                    } finally {
-                        jobFinished(params, false);
-                    }
-                }
-            }, "redspine-bg-refresh");
-            worker.start();
-            return true;
-        }
-
-        @Override
-        public boolean onStopJob(JobParameters params) {
-            return false;
-        }
-
-        static String rpReadText(File file) {
-            StringBuilder sb = new StringBuilder();
-            BufferedReader br = null;
-            try {
-                br = new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8));
-                String line;
-                while ((line = br.readLine()) != null) {
-                    if (sb.length() > 0) sb.append('\n');
-                    sb.append(line);
-                }
-            } catch (Throwable ignored) {
-            } finally {
-                try { if (br != null) br.close(); } catch (Throwable ignored) {}
-            }
-            return sb.toString();
-        }
-
-        static String rpCfgValue(String raw, String key) {
-            for (String line : raw.split("\n")) {
-                int eq = line.indexOf('=');
-                if (eq > 0 && line.substring(0, eq).trim().equals(key)) {
-                    return line.substring(eq + 1).trim();
-                }
-            }
-            return "";
-        }
-
-        private static byte[] rpHexBytes(String hex) {
-            if ((hex.length() & 1) != 0) return null;
-            byte[] out = new byte[hex.length() / 2];
-            for (int i = 0; i < out.length; i++) {
-                int hi = Character.digit(hex.charAt(i * 2), 16);
-                int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
-                if (hi < 0 || lo < 0) return null;
-                out[i] = (byte) ((hi << 4) | lo);
-            }
-            return out;
-        }
-
-        static String rpDecryptToken(String enc) {
-            try {
-                if (enc == null || !enc.startsWith("v1:")) return "";
-                int colon = enc.indexOf(':', 3);
-                if (colon <= 3 || colon + 1 >= enc.length()) return "";
-                byte[] iv = rpHexBytes(enc.substring(3, colon));
-                byte[] ct = rpHexBytes(enc.substring(colon + 1));
-                if (iv == null || ct == null) return "";
-                KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
-                ks.load(null);
-                java.security.Key key = ks.getKey("redspine_token_v1", null);
-                if (key == null) return "";
-                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-                cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
-                return new String(cipher.doFinal(ct), StandardCharsets.UTF_8);
-            } catch (Throwable ignored) {
-                return "";
-            }
-        }
-
-        static String rpHttpJson(String urlText, String method, String token, String body, int timeoutMs) throws Exception {
-            HttpURLConnection conn = null;
-            InputStream in = null;
-            try {
-                URL url = new URL(urlText);
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setConnectTimeout(timeoutMs);
-                conn.setReadTimeout(timeoutMs);
-                conn.setRequestMethod(method);
-                conn.setRequestProperty("Accept", "application/json");
-                conn.setRequestProperty("User-Agent", "Redspine-Android");
-                if (token != null && !token.isEmpty()) {
-                    conn.setRequestProperty("Authorization", "Bearer " + token);
-                }
-                if (body != null) {
-                    byte[] payload = body.getBytes(StandardCharsets.UTF_8);
-                    conn.setDoOutput(true);
-                    conn.setRequestProperty("Content-Type", "application/json");
-                    conn.setFixedLengthStreamingMode(payload.length);
-                    OutputStream out = conn.getOutputStream();
-                    out.write(payload);
-                    out.flush();
-                    out.close();
-                }
-                int code = conn.getResponseCode();
-                in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
-                StringBuilder sb = new StringBuilder();
-                if (in != null) {
-                    BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
-                    String line;
-                    while ((line = br.readLine()) != null) sb.append(line);
-                    br.close();
-                    in = null;
-                }
-                if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
-                return sb.toString();
-            } finally {
-                try { if (in != null) in.close(); } catch (Throwable ignored) {}
-                try { if (conn != null) conn.disconnect(); } catch (Throwable ignored) {}
-            }
-        }
-
-        private static String rpJsonString(String json, String key) {
-            try {
-                Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
-                Matcher m = p.matcher(json);
-                if (m.find()) return m.group(1);
-            } catch (Throwable ignored) {
-            }
-            return "";
-        }
-
-        static boolean rpJsonBool(String json, String key, boolean fallback) {
-            try {
-                Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(true|false)");
-                Matcher m = p.matcher(json);
-                if (m.find()) return "true".equals(m.group(1));
-            } catch (Throwable ignored) {
-            }
-            return fallback;
-        }
-
-        static long rpJsonLong(String json, String key, long fallback) {
-            try {
-                Pattern p = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(-?[0-9]+)");
-                Matcher m = p.matcher(json);
-                if (m.find()) return Long.parseLong(m.group(1));
-            } catch (Throwable ignored) {
-            }
-            return fallback;
-        }
-
-        private static boolean rpMetered(Context ctx) {
-            try {
-                ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
-                if (cm == null) return false;
-                Network net = cm.getActiveNetwork();
-                if (net == null) return true;
-                NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-                if (caps == null) return true;
-                return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
-            } catch (Throwable ignored) {
-                return false;
-            }
-        }
-
-        static boolean rpQuietNow(int start, int end) {
-            if (start == end || (start == 0 && end == 0)) return false;
-            Calendar cal = Calendar.getInstance();
-            int hour = cal.get(Calendar.HOUR_OF_DAY);
-            if (start < end) return hour >= start && hour < end;
-            return hour >= start || hour < end;
-        }
-
-        static boolean rpNotify(Context ctx, String title, String body, String tag) {
-            try {
-                if (Build.VERSION.SDK_INT >= 33
-                        && ctx.checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
-                    return false;
-                }
-                NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-                if (nm == null) return false;
-                if (Build.VERSION.SDK_INT >= 26) {
-                    NotificationChannel ch = new NotificationChannel("redspine_updates", "Redspine updates", NotificationManager.IMPORTANCE_DEFAULT);
-                    ch.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
-                    nm.createNotificationChannel(ch);
-                }
-                Intent open = new Intent(ctx, RedspineActivity.class);
-                open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-                String notifyTarget = tag == null || tag.isEmpty() ? "updates" : tag;
-                open.putExtra("redspine_notify_target", notifyTarget);
-                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-                if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
-                PendingIntent pending = PendingIntent.getActivity(ctx, notifyTarget.hashCode() & 0x3fffffff, open, flags);
-                Notification.Builder builder = Build.VERSION.SDK_INT >= 26
-                        ? new Notification.Builder(ctx, "redspine_updates")
-                        : new Notification.Builder(ctx);
-                builder.setSmallIcon(android.R.drawable.stat_notify_sync)
-                        .setContentTitle(title)
-                        .setContentText(body)
-                        .setVisibility(Notification.VISIBILITY_PRIVATE)
-                        .setAutoCancel(true)
-                        .setContentIntent(pending);
-                nm.notify(4205, builder.build());
-                android.util.Log.i("RedspineJob", "notify posted: " + title);
-                return true;
-            } catch (Throwable e) {
-                android.util.Log.w("RedspineJob", "notify failed", e);
-                return false;
-            }
-        }
-
-        private static void rpRunBackgroundRefresh(Context ctx) throws Exception {
-            File cfgFile = new File(ctx.getFilesDir(), "redspine.conf");
-            String raw = rpReadText(cfgFile);
-            String server = rpCfgValue(raw, "server_url");
-            String tokenEnc = rpCfgValue(raw, "token_enc");
-            if (server.isEmpty() || tokenEnc.isEmpty()) return;
-            if (!server.endsWith("/")) server = server + "/";
-            String token = rpDecryptToken(tokenEnc);
-            if (token.isEmpty()) return;
-            SharedPreferences sp = ctx.getSharedPreferences(RP_BG_PREFS, Context.MODE_PRIVATE);
-            String opts = rpHttpJson(server + "api/v1/options", "GET", token, null, 15000);
-            if (!rpJsonBool(opts, "refresh_enabled", true)) return;
-            long interval = rpJsonLong(opts, "refresh_interval_s", 1800L);
-            long overrideInterval = rpJsonLong(opts, "refresh_override_min_interval_s", 0L);
-            if (overrideInterval >= 900L && overrideInterval < interval) interval = overrideInterval;
-            if (interval < 900L) interval = 900L;
-            if (interval > 604800L) interval = 604800L;
-            if (rpJsonBool(opts, "refresh_wifi_only", false) && rpMetered(ctx)) return;
-            long now = System.currentTimeMillis();
-            long last = sp.getLong("last_refresh_ms", 0L);
-            if (last > 0L && now >= last && now - last < interval * 1000L) return;
-            int qs = (int) rpJsonLong(opts, "notify_quiet_start", 22L);
-            int qe = (int) rpJsonLong(opts, "notify_quiet_end", 7L);
-            boolean quiet = rpQuietNow(qs, qe);
-            try {
-                rpHttpJson(server + "api/v1/sources/refresh-chapters", "POST", token, "{}", 30000);
-                String upd = rpHttpJson(server + "api/v1/updates?unread=1", "GET", token, null, 15000);
-                long unread = rpJsonLong(upd, "unread", 0L);
-                int lastUnread = sp.getInt("last_unread", 0);
-                if (rpJsonBool(opts, "notify_new_chapters", true) && unread > lastUnread && !quiet) {
-                    String body = unread == 1L ? "1 new chapter is available" : (unread + " new chapters are available");
-                    String firstWork = rpJsonString(upd, "work_id");
-                    String target = firstWork.isEmpty() ? "updates" : ("work/" + firstWork);
-                    if (rpNotify(ctx, "New chapters", body, target)) {
-                        sp.edit().putInt("last_unread", (int) unread).apply();
-                    }
-                } else if (unread < lastUnread) {
-                    sp.edit().putInt("last_unread", (int) unread).apply();
-                }
-                sp.edit().putLong("last_refresh_ms", now).putString("last_error", "").apply();
-            } catch (Exception e) {
-                String msg = e.getMessage();
-                if (msg == null || msg.trim().isEmpty()) msg = "Background refresh failed";
-                if (rpJsonBool(opts, "notify_errors", true) && !quiet && !msg.equals(sp.getString("last_error", ""))) {
-                    rpNotify(ctx, "Source refresh failed", msg, "updates");
-                }
-                sp.edit().putLong("last_refresh_ms", now).putString("last_error", msg).apply();
-            }
-        }
-    }
-
-    /** Background transfer of queued offline chapters when the activity is paused or its process was killed. */
-    public static class OfflineDownloadJobService extends JobService {
-        private static final int RP_OFFLINE_JOB_ID = 4206;
-
-        private static final class HttpRaw {
-            final int status;
-            final byte[] body;
-            final String contentType;
-            HttpRaw(int status, byte[] body, String contentType) {
-                this.status = status;
-                this.body = body;
-                this.contentType = contentType;
-            }
-        }
-
-        @Override
-        public boolean onStartJob(final JobParameters params) {
-            Thread worker = new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        rpRun(OfflineDownloadJobService.this);
-                    } catch (Throwable ignored) {
-                    } finally {
-                        jobFinished(params, false);
-                    }
-                }
-            }, "redspine-offline-download");
-            worker.start();
-            return true;
-        }
-
-        @Override
-        public boolean onStopJob(JobParameters params) {
-            return false;
-        }
-
-        static boolean hasQueued(Context ctx) {
-            try {
-                File f = new File(ctx.getFilesDir(), "offline_downloads.json");
-                if (!f.exists()) return false;
-                String raw = RefreshJobService.rpReadText(f);
-                String compact = raw.replaceAll("\\s+", "");
-                return compact.contains("\"state\":\"queued\"") || compact.contains("\"state\":\"downloading\"");
-            } catch (Throwable ignored) {
-                return false;
-            }
-        }
-
-        static void schedule(Context ctx, long delayMs) {
-            try {
-                JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
-                if (js == null) return;
-                if (js.getPendingJob(RP_OFFLINE_JOB_ID) != null) return;
-                ComponentName cn = new ComponentName(ctx, RedspineActivity.OfflineDownloadJobService.class);
-                JobInfo.Builder builder = new JobInfo.Builder(RP_OFFLINE_JOB_ID, cn)
-                        .setPersisted(true)
-                        .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                        .setMinimumLatency(Math.max(0L, delayMs));
-                try {
-                    builder.setBackoffCriteria(30000L, JobInfo.BACKOFF_POLICY_LINEAR);
-                } catch (Throwable ignored) {
-                }
-                js.schedule(builder.build());
-            } catch (Throwable ignored) {
-            }
-        }
-
-        private static void rpRun(Context ctx) {
-            if (RedspineActivity.rpInForeground) return;
-            try {
-                rpRunInner(ctx);
-            } catch (Throwable ignored) {
-            }
-        }
-
-        private static void rpRunInner(Context ctx) throws Exception {
-            File files = ctx.getFilesDir();
-            File manifestFile = new File(files, "offline_downloads.json");
-            if (!manifestFile.exists()) return;
-            String raw = RefreshJobService.rpReadText(manifestFile);
-            if (raw == null || raw.trim().isEmpty()) return;
-            JSONObject root = new JSONObject(raw);
-            JSONArray downloads = root.optJSONArray("downloads");
-            if (downloads == null || downloads.length() == 0) return;
-            String cfgRaw = RefreshJobService.rpReadText(new File(files, "redspine.conf"));
-            String server = RefreshJobService.rpCfgValue(cfgRaw, "server_url");
-            String tokenEnc = RefreshJobService.rpCfgValue(cfgRaw, "token_enc");
-            if (server.isEmpty() || tokenEnc.isEmpty()) return;
-            if (!server.endsWith("/")) server = server + "/";
-            String token = RefreshJobService.rpDecryptToken(tokenEnc);
-            if (token.isEmpty()) return;
-            long deadline = System.currentTimeMillis() + 45000L;
-            int completedNow = 0;
-            for (int i = 0; i < downloads.length(); i++) {
-                JSONObject d = downloads.optJSONObject(i);
-                if (d == null) continue;
-                String st = d.optString("state", "queued");
-                if (!"queued".equals(st) && !"downloading".equals(st)) continue;
-                if (System.currentTimeMillis() > deadline) break;
-                try {
-                    if (rpProcessDownload(ctx, files, server, token, tokenEnc, root, manifestFile, d, deadline)) {
-                        completedNow++;
-                    }
-                } catch (Throwable e) {
-                    String msg = e.getMessage();
-                    if (msg == null || msg.trim().isEmpty()) msg = "Background download failed";
-                    d.put("state", "error");
-                    d.put("error", msg);
-                    rpWriteManifest(manifestFile, root);
-                }
-            }
-            boolean outstanding = false;
-            for (int i = 0; i < downloads.length(); i++) {
-                JSONObject d = downloads.optJSONObject(i);
-                if (d == null) continue;
-                String st = d.optString("state", "");
-                if ("queued".equals(st) || "downloading".equals(st)) { outstanding = true; break; }
-            }
-            if (outstanding) schedule(ctx, 1500L);
-            if (completedNow > 0) rpNotifyCompleted(ctx, server, token, completedNow);
-        }
-
-        private static boolean rpProcessDownload(Context ctx, File files, String server, String token,
-                String tokenEnc, JSONObject root, File manifestFile, JSONObject d, long deadline) throws Exception {
-            String chapterId = d.optString("chapter_id", "");
-            if (chapterId.isEmpty()) throw new Exception("Missing chapter id");
-            JSONArray pages = d.optJSONArray("pages");
-            if (pages == null || pages.length() == 0) {
-                pages = rpFetchManifestPages(server, token, d);
-                if (pages == null || pages.length() == 0) throw new Exception("No pages found in this chapter");
-                d.put("pages", pages);
-                d.put("total", pages.length());
-                d.put("done", 0);
-                d.put("bytes", 0);
-                d.put("error", "");
-                d.put("state", "downloading");
-                rpWriteManifest(manifestFile, root);
-            }
-            String slug = rpSlug(chapterId);
-            File dir = new File(new File(files, "downloads"), slug);
-            if (!dir.exists() && !dir.mkdirs()) throw new Exception("Could not create download folder");
-            String localDir = dir.getAbsolutePath();
-            String assetId = d.optString("asset_id", "");
-            String sourceId = d.optString("source_id", "");
-            int total = pages.length();
-            int done = 0;
-            long totalBytes = 0L;
-            for (int pi = 0; pi < total; pi++) {
-                JSONObject pg = pages.optJSONObject(pi);
-                if (pg == null) continue;
-                String u = pg.optString("url", "");
-                File target = new File(dir, "page_" + pi + ".img");
-                if (u.startsWith("file://")) {
-                    File existing = new File(u.substring(7));
-                    if (existing.exists() && existing.length() > 0L) {
-                        done++;
-                        totalBytes += existing.length();
-                        continue;
-                    }
-                }
-                if (System.currentTimeMillis() > deadline) {
-                    d.put("done", done);
-                    d.put("bytes", totalBytes);
-                    d.put("state", "downloading");
-                    d.put("local_dir", localDir);
-                    rpWriteManifest(manifestFile, root);
-                    return false;
-                }
-                String rel = u;
-                if (rel.startsWith("file://")) rel = "";
-                String fetchUrl;
-                if (rel.startsWith("https://") || rel.startsWith("http://")) {
-                    if (sourceId.isEmpty()) throw new Exception("Source page has no source plugin");
-                    fetchUrl = server + "api/v1/sources/" + rpUrlEncode(sourceId) + "/image?url=" + rpUrlEncode(rel);
-                    long cropH = pg.optLong("crop_h", 0L);
-                    if (cropH > 0L) {
-                        fetchUrl += "&y=" + pg.optLong("crop_y", 0L) + "&h=" + cropH;
-                    }
-                } else {
-                    if (!rel.startsWith("/")) {
-                        if (!assetId.isEmpty()) {
-                            long pageIdx = pg.optLong("index", pi);
-                            rel = "/api/v1/assets/" + assetId + "/pages/" + pageIdx;
-                        } else {
-                            throw new Exception("Page has no source URL");
-                        }
-                    }
-                    fetchUrl = server + rel.substring(1);
-                }
-                HttpRaw image = rpHttpRaw(fetchUrl, "GET", token, null, null, 30000);
-                if (image.status != 200 || image.body.length == 0) throw new Exception("Could not download page " + (pi + 1));
-                rpWriteAtomic(target, image.body);
-                pg.put("url", "file://" + target.getAbsolutePath());
-                pg.put("byte_size", image.body.length);
-                done++;
-                totalBytes += image.body.length;
-                boolean complete = done >= total;
-                d.put("done", done);
-                d.put("bytes", totalBytes);
-                d.put("local_dir", localDir);
-                d.put("error", "");
-                d.put("state", complete ? "complete" : "downloading");
-                rpWriteManifest(manifestFile, root);
-                if (complete) return true;
-            }
-            if (done >= total) {
-                d.put("done", done);
-                d.put("bytes", totalBytes);
-                d.put("local_dir", localDir);
-                d.put("error", "");
-                d.put("state", "complete");
-                rpWriteManifest(manifestFile, root);
-                return true;
-            }
-            return false;
-        }
-
-        private static JSONArray rpFetchManifestPages(String server, String token, JSONObject d) throws Exception {
-            String assetId = d.optString("asset_id", "");
-            if (!assetId.isEmpty()) {
-                HttpRaw res = rpHttpRaw(server + "api/v1/assets/" + assetId + "/pages", "GET", token, null, null, 30000);
-                if (res.status != 200) throw new Exception("Could not load chapter manifest (HTTP " + res.status + ")");
-                JSONObject obj = new JSONObject(new String(res.body, StandardCharsets.UTF_8));
-                JSONArray rawPages = obj.optJSONArray("pages");
-                JSONArray out = new JSONArray();
-                if (rawPages != null) {
-                    for (int i = 0; i < rawPages.length(); i++) {
-                        JSONObject rp = rawPages.optJSONObject(i);
-                        if (rp == null) continue;
-                        long idx = rp.optLong("index", i);
-                        JSONObject pg = new JSONObject();
-                        pg.put("index", idx);
-                        pg.put("name", rp.optString("name", ""));
-                        pg.put("content_type", rp.optString("content_type", ""));
-                        pg.put("byte_size", rp.optLong("byte_size", 0L));
-                        pg.put("width", rp.optLong("width", 0L));
-                        pg.put("height", rp.optLong("height", 0L));
-                        pg.put("url", "/api/v1/assets/" + assetId + "/pages/" + idx);
-                        pg.put("crop_y", 0L);
-                        pg.put("crop_h", 0L);
-                        pg.put("asset_id", assetId);
-                        out.put(pg);
-                    }
-                }
-                return out;
-            }
-            String sourceId = d.optString("source_id", "");
-            String chapterId = d.optString("source_chapter_id", "");
-            if (sourceId.isEmpty() || chapterId.isEmpty()) throw new Exception("No readable source is attached to this chapter");
-            JSONObject body = new JSONObject();
-            body.put("series_id", d.optString("remote_series_id", ""));
-            body.put("chapter_id", chapterId);
-            HttpRaw res = rpHttpRaw(server + "api/v1/sources/" + rpUrlEncode(sourceId) + "/pages", "POST", token,
-                    body.toString().getBytes(StandardCharsets.UTF_8), "application/json", 30000);
-            if (res.status != 200) throw new Exception("Could not load source pages (HTTP " + res.status + ")");
-            JSONObject obj = new JSONObject(new String(res.body, StandardCharsets.UTF_8));
-            JSONArray rawPages = obj.optJSONArray("pages");
-            if (rawPages == null) rawPages = obj.optJSONArray("items");
-            JSONArray out = new JSONArray();
-            if (rawPages == null) return out;
-            for (int i = 0; i < rawPages.length(); i++) {
-                JSONObject rp = rawPages.optJSONObject(i);
-                if (rp == null) continue;
-                String u = rp.optString("url", "").trim();
-                if (u.isEmpty()) continue;
-                long width = rp.optLong("width", 0L);
-                long height = rp.optLong("height", 0L);
-                long idx = rp.has("index") ? rp.optLong("index", i) : i;
-                if (width > 0L && height > 2200L && u.startsWith("https://")) {
-                    long y = 0L;
-                    while (y < height) {
-                        long slice = Math.min(1500L, height - y);
-                        JSONObject pg = new JSONObject();
-                        pg.put("index", out.length());
-                        pg.put("name", "");
-                        pg.put("content_type", "");
-                        pg.put("byte_size", 0L);
-                        pg.put("width", width);
-                        pg.put("height", slice);
-                        pg.put("url", u);
-                        pg.put("crop_y", y);
-                        pg.put("crop_h", slice);
-                        pg.put("asset_id", "");
-                        out.put(pg);
-                        y += slice;
-                    }
-                } else {
-                    JSONObject pg = new JSONObject();
-                    pg.put("index", idx);
-                    pg.put("name", "");
-                    pg.put("content_type", "");
-                    pg.put("byte_size", 0L);
-                    pg.put("width", width);
-                    pg.put("height", height);
-                    pg.put("url", u);
-                    pg.put("crop_y", 0L);
-                    pg.put("crop_h", 0L);
-                    pg.put("asset_id", "");
-                    out.put(pg);
-                }
-            }
-            return out;
-        }
-
-        private static HttpRaw rpHttpRaw(String urlText, String method, String token, byte[] body,
-                String contentType, int timeoutMs) throws Exception {
-            HttpURLConnection conn = null;
-            InputStream in = null;
-            try {
-                URL url = new URL(urlText);
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setConnectTimeout(timeoutMs);
-                conn.setReadTimeout(timeoutMs);
-                conn.setRequestMethod(method);
-                conn.setRequestProperty("Accept", "*/*");
-                conn.setRequestProperty("User-Agent", "Redspine-Android");
-                if (token != null && !token.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + token);
-                if (body != null) {
-                    conn.setDoOutput(true);
-                    if (contentType != null && !contentType.isEmpty()) conn.setRequestProperty("Content-Type", contentType);
-                    conn.setFixedLengthStreamingMode(body.length);
-                    OutputStream out = conn.getOutputStream();
-                    out.write(body);
-                    out.flush();
-                    out.close();
-                }
-                int code = conn.getResponseCode();
-                in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
-                ByteArrayOutputStream buf = new ByteArrayOutputStream();
-                if (in != null) {
-                    byte[] chunk = new byte[16384];
-                    int n;
-                    while ((n = in.read(chunk)) > 0) buf.write(chunk, 0, n);
-                }
-                return new HttpRaw(code, buf.toByteArray(), conn.getContentType());
-            } finally {
-                try { if (in != null) in.close(); } catch (Throwable ignored) {}
-                try { if (conn != null) conn.disconnect(); } catch (Throwable ignored) {}
-            }
-        }
-
-        private static synchronized void rpWriteManifest(File file, JSONObject root) throws Exception {
-            rpWriteAtomic(file, root.toString().getBytes(StandardCharsets.UTF_8));
-        }
-
-        private static void rpWriteAtomic(File target, byte[] data) throws Exception {
-            File parent = target.getParentFile();
-            if (parent != null && !parent.exists() && !parent.mkdirs()) throw new Exception("Could not create folder");
-            File tmp = new File(target.getAbsolutePath() + ".tmp");
-            FileOutputStream out = null;
-            try {
-                out = new FileOutputStream(tmp, false);
-                out.write(data);
-                out.flush();
-                out.close();
-                out = null;
-                if (target.exists() && !target.delete()) {
-                    // overwrite fallback below
-                }
-                if (!tmp.renameTo(target)) {
-                    FileOutputStream direct = new FileOutputStream(target, false);
-                    try {
-                        direct.write(data);
-                        direct.flush();
-                    } finally {
-                        try { direct.close(); } catch (Throwable ignored) {}
-                    }
-                    tmp.delete();
-                }
-            } finally {
-                try { if (out != null) out.close(); } catch (Throwable ignored) {}
-                if (tmp.exists()) tmp.delete();
-            }
-        }
-
-        private static String rpSlug(String id) {
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < id.length(); i++) {
-                char c = id.charAt(i);
-                boolean ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_';
-                sb.append(ok ? c : '_');
-            }
-            return sb.length() == 0 ? "chapter" : sb.toString();
-        }
-
-        private static String rpUrlEncode(String value) {
-            try {
-                return URLEncoder.encode(value, "UTF-8").replace("+", "%20");
-            } catch (Throwable ignored) {
-                return value;
-            }
-        }
-
-        private static void rpNotifyCompleted(Context ctx, String server, String token, int count) {
-            try {
-                String opts = RefreshJobService.rpHttpJson(server + "api/v1/options", "GET", token, null, 10000);
-                if (!RefreshJobService.rpJsonBool(opts, "notify_downloads", true)) return;
-                int qs = (int) RefreshJobService.rpJsonLong(opts, "notify_quiet_start", 22L);
-                int qe = (int) RefreshJobService.rpJsonLong(opts, "notify_quiet_end", 7L);
-                if (RefreshJobService.rpQuietNow(qs, qe)) return;
-                String body = count == 1 ? "1 downloaded chapter ready offline" : (count + " downloaded chapters ready offline");
-                RefreshJobService.rpNotify(ctx, "Chapter download complete", body, "storage");
-            } catch (Throwable ignored) {
-            }
         }
     }
 }

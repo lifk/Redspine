@@ -1,0 +1,728 @@
+/// Model state transitions: navigation, catalog/shelves, sources, imports/acquisition, options/tracker, and workbench.
+namespace redspine_client.model
+
+// ---- State transitions ----
+
+pub fn Model.boot(mut m: Model) {
+    m.screen = .Boot
+    m.boot_error = ""
+    let _ = m.outbox.enqueue("GET", "/api/v1/setup/status", "", "", .Boot)
+}
+
+/// Restores a paired Android device session without a web cookie/CSRF login.
+pub fn Model.begin_device_session(mut m: Model, user_name: str) {
+    m.platform = .AndroidApp
+    let name = if user_name.trim().len() == 0u64 { "Android Reader".clone() } else { user_name.trim().clone() }
+    m.restore_session(LoginInfo {
+        user_name: name,
+        user_role: "owner".clone(),
+        csrf: "android-device".clone(),
+        expires_at: "".clone(),
+    })
+}
+
+pub fn Model.begin_restore_session(mut m: Model) {
+    m.screen = .Boot
+    m.boot_error = ""
+    let id = m.outbox.enqueue("GET", "/api/v1/auth/me", "", "", .BootSession)
+    if id == 0u64 {
+        m.screen = .Login
+    }
+}
+
+pub fn Model.restore_session(mut m: Model, info: LoginInfo) {
+    m.screen = .Dashboard
+    m.user_name = info.user_name.clone()
+    m.user_role = info.user_role.clone()
+    m.csrf = info.csrf.clone()
+    m.expires_at = info.expires_at.clone()
+    m.login_password = ""
+    m.login_error = ""
+    m.login_busy = false
+    m.works.clear()
+    m.works_loaded = false
+    m.works_cache_key = ""
+    m.works_loading = true
+    m.works_error = ""
+    m.search_query = ""
+    m.catalog_page = 0u64
+    m.new_title = ""
+    m.new_authors = ""
+    m.new_subtitle = ""
+    m.add_error = ""
+    m.add_busy = false
+    m.overview = .None
+    m.overview_loading = false
+    m.overview_loaded = false
+    m.overview_error = ""
+    m.catalog_notice = ""
+    m.facets = CatalogFacets {}
+    m.facets_loaded = false
+    m.facets_error = ""
+    m.filter_library_id = ""
+    m.filter_collection_id = ""
+    m.filter_author = ""
+    m.filter_series = ""
+    m.filter_genre = ""
+    m.filter_tag = ""
+    m.filter_tracked = false
+    m.filter_min_rating = ""
+    m.filter_has_file = false
+    m.filter_physical_only = false
+    m.options_prefetched = false
+    m.reset_sources_state()
+    m.work_shelves_open = false
+    m.request_sheet_open = false
+    m.catalog_sort = ""
+    m.organize_error = ""
+    m.organize_notice = ""
+    m.organize_busy = false
+    m.new_collection_name = ""
+    let path = works_path_filtered_rich(catalog_plain_query(m.search_query.clone()), m.filter_library_id.clone(), m.filter_collection_id.clone(), m.filter_author.clone(), m.filter_series.clone(), m.filter_genre.clone(), m.filter_tag.clone(), m.filter_min_rating.clone(), m.catalog_sort.clone(), m.filter_has_file, m.filter_physical_only, m.media_kind_filter.clone())
+    let id = m.outbox.enqueue("GET", path, "", "", .Works)
+    if id == 0u64 {
+        m.works_loading = false
+        m.works_error = "Could not start loading the catalog"
+    }
+    m.refresh_overview()
+}
+
+pub fn Model.submit_setup(mut m: Model) {
+    if m.setup_busy { return }
+    let err = validate_setup(m.setup_username, m.setup_password)
+    if err.len() > 0 {
+        m.setup_error = err
+        return
+    }
+    m.setup_error = ""
+    m.setup_busy = true
+    let body = setup_body(m.setup_username.trim(), m.setup_password, m.setup_library)
+    let id = m.outbox.enqueue("POST", "/api/v1/setup", body, "", .Setup)
+    if id == 0u64 {
+        m.setup_busy = false
+        m.setup_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.submit_login(mut m: Model) {
+    if m.login_busy { return }
+    let err = validate_login(m.login_username, m.login_password)
+    if err.len() > 0 {
+        m.login_error = err
+        return
+    }
+    m.login_error = ""
+    m.login_busy = true
+    let body = login_body(m.login_username.trim(), m.login_password)
+    let id = m.outbox.enqueue("POST", "/api/v1/auth/web-login", body, "", .Login)
+    if id == 0u64 {
+        m.login_busy = false
+        m.login_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.request_work_metadata(mut m: Model) {
+    if m.work_detail_id.len() == 0 { return }
+    if m.work_metadata_loading { return }
+    m.work_metadata_loading = true
+    m.work_metadata_error = ""
+    let path = work_metadata_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .WorkMetadata)
+    if req_id == 0u64 {
+        m.work_metadata_loading = false
+        m.work_metadata_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.reload_work_metadata(mut m: Model) {
+    if m.work_detail_id.len() == 0 { return }
+    if m.work_metadata_loading { return }
+    m.work_metadata_loading = true
+    m.work_metadata_error = ""
+    let path = work_metadata_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .WorkMetadata)
+    if req_id == 0u64 {
+        m.work_metadata_loading = false
+        m.work_metadata_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.re_enrich_work(mut m: Model) {
+    if m.metadata_action_busy || m.work_detail_id.len() == 0 { return }
+    m.metadata_action_busy = true
+    m.work_metadata_error = ""
+    m.work_metadata_notice = ""
+    let path = work_metadata_enrich_path(m.work_detail_id)
+    let body = metadata_enrich_body_full(m.metadata_isbn, m.work_meta_query, m.work_meta_author)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .MetadataEnrich)
+    if req_id == 0u64 {
+        m.metadata_action_busy = false
+        m.work_metadata_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.accept_claim(mut m: Model, field: str, source_kind: str, source_name: str) {
+    if m.metadata_action_busy || m.work_detail_id.len() == 0 { return }
+    m.metadata_action_busy = true
+    m.work_metadata_error = ""
+    m.work_metadata_notice = ""
+    let path = work_metadata_accept_path(m.work_detail_id)
+    let body = metadata_accept_body(field, source_kind, source_name)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .MetadataAccept)
+    if req_id == 0u64 {
+        m.metadata_action_busy = false
+        m.work_metadata_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.toggle_metadata_lock(mut m: Model, field: str, locked: bool) {
+    m.toggle_metadata_lock_for(m.work_detail_id.clone(), field, locked)
+}
+
+pub fn Model.toggle_metadata_lock_for(mut m: Model, work_id: str, field: str, locked: bool) {
+    if m.metadata_action_busy || work_id.len() == 0 { return }
+    m.metadata_action_busy = true
+    m.work_metadata_error = ""
+    m.work_metadata_notice = ""
+    m.metadata_lock_work_id = work_id.clone()
+    m.metadata_lock_field = field.clone()
+    m.metadata_lock_locked = locked
+    let path = work_metadata_lock_path(work_id)
+    let body = metadata_lock_body(field, locked)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .MetadataLock)
+    if req_id == 0u64 {
+        m.metadata_action_busy = false
+        m.work_metadata_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.replace_work_cover_from_url(mut m: Model) {
+    if m.cover_action_busy || m.work_detail_id.len() == 0 { return }
+    let url: str = m.work_cover_url.trim().clone()
+    if url.len() == 0u64 {
+        m.cover_error = "Enter a cover URL".clone()
+        return
+    }
+    m.cover_action_busy = true
+    m.cover_error = ""
+    m.cover_notice = ""
+    m.cover_phase = ""
+    let path = work_cover_path(m.work_detail_id)
+    let body = cover_url_body(url)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .WorkCoverReplace)
+    if req_id == 0u64 {
+        m.cover_action_busy = false
+        m.cover_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.fetch_work_cover_from_provider(mut m: Model) {
+    if m.cover_action_busy || m.work_detail_id.len() == 0 { return }
+    m.cover_action_busy = true
+    m.cover_error = ""
+    m.cover_notice = ""
+    m.cover_phase = ""
+    let path = work_cover_path(m.work_detail_id)
+    let body = cover_provider_body()
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .WorkCoverReplace)
+    if req_id == 0u64 {
+        m.cover_action_busy = false
+        m.cover_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.upload_work_cover_file(mut m: Model) {
+    if m.cover_action_busy || m.work_detail_id.len() == 0 { return }
+    m.cover_action_busy = true
+    m.cover_error = ""
+    m.cover_notice = ""
+    m.cover_phase = ""
+    let path = "${work_cover_path(m.work_detail_id)}/upload"
+    let req_id = m.outbox.enqueue("COVER_UPLOAD", path, "", m.csrf, .WorkCoverUpload)
+    if req_id == 0u64 {
+        m.cover_action_busy = false
+        m.cover_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.remove_work_cover(mut m: Model) {
+    if m.cover_action_busy || m.work_detail_id.len() == 0 { return }
+    m.cover_action_busy = true
+    m.cover_error = ""
+    m.cover_notice = ""
+    m.cover_phase = ""
+    let path = work_cover_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("DELETE", path, "", m.csrf, .WorkCoverRemove)
+    if req_id == 0u64 {
+        m.cover_action_busy = false
+        m.cover_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_acquisitions(mut m: Model) {
+    if m.acq_list_loading { return }
+    m.acq_list_loading = true
+    m.acq_list_error = ""
+    let path = acquisitions_path()
+    let req_id = m.outbox.enqueue("GET", path, "", "", .AcqList)
+    if req_id == 0u64 {
+        m.acq_list_loading = false
+        m.acq_list_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.submit_acquisition(mut m: Model) {
+    if m.acq_action_busy { return }
+    let q = m.acq_query.trim().clone()
+    if q.len() == 0u64 {
+        m.acq_action_error = "Enter a search query".clone()
+        return
+    }
+    m.acq_action_busy = true
+    m.acq_action_error = ""
+    m.acq_notice = ""
+    let body = acquisition_body(q, m.acq_author.clone())
+    let req_id = m.outbox.enqueue("POST", acquisitions_path(), body, m.csrf, .AcqCreate)
+    if req_id == 0u64 {
+        m.acq_action_busy = false
+        m.acq_action_error = "A request is already in progress".clone()
+    }
+}
+
+pub fn Model.cancel_acquisition(mut m: Model, id: str) {
+    if id.len() == 0 || m.acq_busy_id.len() > 0 { return }
+    m.acq_busy_id = id.clone()
+    m.acq_action_error = ""
+    m.acq_notice = ""
+    let path = acquisition_request_path(id)
+    let s = path
+    s.push("/cancel")
+    let req_id = m.outbox.enqueue("POST", s, "", m.csrf, .AcqCancel)
+    if req_id == 0u64 {
+        m.acq_busy_id = ""
+        m.acq_action_error = "A request is already in progress".clone()
+    }
+}
+
+pub fn Model.retry_acquisition(mut m: Model, id: str) {
+    if id.len() == 0 || m.acq_busy_id.len() > 0 { return }
+    m.acq_busy_id = id.clone()
+    m.acq_action_error = ""
+    m.acq_notice = ""
+    let path = acquisition_request_path(id)
+    let s = path
+    s.push("/retry")
+    let req_id = m.outbox.enqueue("POST", s, "", m.csrf, .AcqRetry)
+    if req_id == 0u64 {
+        m.acq_busy_id = ""
+        m.acq_action_error = "A request is already in progress".clone()
+    }
+}
+
+pub fn Model.select_acquisition(mut m: Model, id: str, index: u64) {
+    if id.len() == 0 || m.acq_busy_id.len() > 0 { return }
+    m.acq_busy_id = id.clone()
+    m.acq_action_error = ""
+    m.acq_notice = ""
+    let path = acquisition_select_path(id)
+    let body = acquisition_select_body(index)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .AcqSelect)
+    if req_id == 0u64 {
+        m.acq_busy_id = ""
+        m.acq_action_error = "A request is already in progress".clone()
+    }
+}
+
+pub fn Model.open_request_book_for(mut m: Model, title: str, author: str) {
+    m.close_all_overlays()
+    m.request_sheet_open = true
+    m.acq_action_error = ""
+    let q = title.trim().clone()
+    if q.len() > 0u64 {
+        m.acq_query = q
+    }
+    m.acq_author = author.trim().clone()
+    if !m.acq_list_loading {
+        m.refresh_acquisitions()
+    }
+}
+
+pub fn Model.open_request_book(mut m: Model, prefill: str) {
+    m.open_request_book_for(prefill, "".clone())
+}
+
+pub fn Model.close_request_book(mut m: Model) {
+    m.request_sheet_open = false
+}
+
+pub fn Model.open_options_section(mut m: Model, section: str) {
+    let sec = section.trim().clone()
+    let is_backup = sec == "backup"
+    let is_tracking = sec == "tracking"
+    let is_access = sec == "accessibility"
+    let is_reader = sec == "reader"
+    let is_storage = sec == "storage"
+    let is_privacy = sec == "privacy"
+    if sec == "general" || sec == "sources" || sec == "metadata" || sec == "updates" || is_backup || is_tracking || is_access || is_reader || is_storage || is_privacy {
+        m.options_section = sec
+    } else {
+        m.options_section = ""
+    }
+    if (is_backup || is_storage) && !m.backup_loading && m.backup_status.is_none() { m.request_backup_status() }
+    if is_tracking && !m.tracker_status_loading { m.refresh_tracker_status() }
+    m.view_rev = m.view_rev + 1u64
+}
+
+pub fn Model.close_options_section(mut m: Model) {
+    m.options_section = ""
+    m.view_rev = m.view_rev + 1u64
+}
+
+pub fn Model.enter_options(mut m: Model) {
+    let need_options = m.platform != .AndroidApp || !m.options_loaded || m.options_error.len() > 0
+    let was_options = m.screen == .Options
+    m.more_open = false
+    m.palette_open = false
+    m.manage_mode = true
+    m.options_edit_open = false
+    if !was_options {
+        m.options_section = ""
+    } else if m.options_section != "general" && m.options_section != "sources" && m.options_section != "metadata" && m.options_section != "updates" && m.options_section != "backup" && m.options_section != "tracking" && m.options_section != "accessibility" && m.options_section != "reader" && m.options_section != "storage" && m.options_section != "privacy" {
+        m.options_section = ""
+    }
+    m.screen = .Options
+    m.view_rev = m.view_rev + 1u64
+    m.options_error = ""
+    m.options_notice = ""
+    if need_options { m.load_options() }
+    m.load_sources()
+}
+
+pub fn Model.enter_tracking_settings(mut m: Model) {
+    m.more_open = false
+    m.palette_open = false
+    m.work_actions_open = false
+    m.work_info_sheet = ""
+    m.manage_mode = true
+    m.screen = .Options
+    m.options_section = "tracking".clone()
+    m.view_rev = m.view_rev + 1u64
+    m.tracker_status_error = ""
+    m.tracker_status_notice = ""
+    if !m.tracker_status_loading { m.refresh_tracker_status() }
+}
+
+pub fn Model.request_backup_status(mut m: Model) {
+    if m.backup_loading { return }
+    m.backup_loading = true
+    m.backup_error = ""
+    let req_id = m.outbox.enqueue("GET", backup_status_path(), "", "", .BackupStatus)
+    if req_id == 0u64 {
+        m.backup_loading = false
+        m.backup_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.set_secure_screen(mut m: Model, enabled: bool) {
+    m.app_secure_screen = enabled
+    m.want_set_secure_screen = true
+    m.app_reader_prefs_dirty = true
+    m.app_lock_error = ""
+    m.app_lock_notice = if enabled { "Secure screen enabled" } else { "Secure screen disabled" }.clone()
+}
+
+pub fn Model.app_lock_pin_changed(mut m: Model, value: str) {
+    m.app_lock_pin_input = value.clone()
+    m.app_lock_error = ""
+}
+
+pub fn Model.app_lock_delay_changed(mut m: Model, value: str) {
+    let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(value.trim())?) } catch { _ => Option.None }
+    match parsed {
+        .Some(v) => {
+            if v > 3600u64 { m.app_lock_error = "Lock delay must be between 0 and 3600 seconds".clone() }
+            else { m.app_lock_delay_s = v; m.want_set_app_lock_delay = true; m.app_lock_error = ""; m.app_reader_prefs_dirty = true }
+        }
+        .None => { m.app_lock_error = "Lock delay must be a number of seconds".clone() }
+    }
+}
+
+pub fn Model.enable_app_lock(mut m: Model) {
+    let pin = m.app_lock_pin_input.trim().clone()
+    if pin.len() < 4u64 || pin.len() > 12u64 {
+        m.app_lock_error = "PIN must be 4 to 12 digits".clone()
+        return
+    }
+    let all_digits = true
+    for i in 0..pin.len() {
+        let b = pin.byte(i)
+        if b < 48u8 || b > 57u8 { all_digits = false }
+    }
+    if !all_digits {
+        m.app_lock_error = "PIN must contain digits only".clone()
+        return
+    }
+    m.app_lock_enabled = true
+    m.want_set_app_lock = true
+    m.want_set_app_lock_delay = true
+    m.want_app_lock_pin = pin
+    m.app_lock_pin_input = ""
+    m.app_lock_error = ""
+    m.app_lock_notice = "App lock enabled".clone()
+    m.app_reader_prefs_dirty = true
+}
+
+pub fn Model.disable_app_lock(mut m: Model) {
+    m.app_lock_enabled = false
+    m.want_set_app_lock = true
+    m.want_app_lock_pin = "".clone()
+    m.app_lock_pin_input = ""
+    m.app_lock_error = ""
+    m.app_lock_notice = "App lock disabled".clone()
+    m.app_reader_prefs_dirty = true
+}
+
+fn model_apply_tracker_entry(mut m: Model, entry: TrackerEntryInfo) {
+    m.tracker_draft_status = if entry.status.len() > 0u64 { entry.status.clone() } else { "reading".clone() }
+    m.tracker_draft_progress = ""
+    m.tracker_draft_progress.push_u64(entry.progress)
+    let sc = ""
+    sc.push_f64_trimmed(entry.score, 1u8)
+    m.tracker_draft_score = sc
+    m.tracker_draft_start = entry.start_date.clone()
+    m.tracker_draft_finish = entry.finish_date.clone()
+    m.tracker_draft_private = entry.private_flag
+}
+
+pub fn Model.request_work_tracker(mut m: Model) {
+    if m.work_detail_id.len() == 0u64 || m.work_tracker_loading { return }
+    m.work_tracker_loading = true
+    m.work_tracker_error = ""
+    let req_id = m.outbox.enqueue("GET", tracker_work_path(m.work_detail_id.clone()), "", "", .WorkTracker)
+    if req_id == 0u64 {
+        m.work_tracker_loading = false
+        m.work_tracker_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.set_tracker_search_query(mut m: Model, value: str) {
+    m.tracker_search_query = value.clone()
+    m.tracker_search_error = ""
+}
+
+pub fn Model.set_tracker_draft_status(mut m: Model, value: str) {
+    m.tracker_draft_status = value.trim().clone()
+    m.work_tracker_error = ""
+}
+
+pub fn Model.set_tracker_draft_progress(mut m: Model, value: str) {
+    m.tracker_draft_progress = value.clone()
+    m.work_tracker_error = ""
+}
+
+pub fn Model.set_tracker_draft_score(mut m: Model, value: str) {
+    m.tracker_draft_score = value.clone()
+    m.work_tracker_error = ""
+}
+
+pub fn Model.set_tracker_draft_start(mut m: Model, value: str) {
+    m.tracker_draft_start = value.clone()
+    m.work_tracker_error = ""
+}
+
+pub fn Model.set_tracker_draft_finish(mut m: Model, value: str) {
+    m.tracker_draft_finish = value.clone()
+    m.work_tracker_error = ""
+}
+
+pub fn Model.toggle_tracker_private(mut m: Model) {
+    m.tracker_draft_private = !m.tracker_draft_private
+    m.work_tracker_error = ""
+}
+
+pub fn Model.toggle_tracker_auto_sync(mut m: Model) {
+    m.tracker_auto_sync = !m.tracker_auto_sync
+    m.app_reader_prefs_dirty = true
+}
+
+fn tracker_parse_drafts(m: Model) -> Option<(u64, f64)> {
+    let p_opt: Option<u64> = try { Option.Some(std.num.parse_u64(m.tracker_draft_progress.trim())?) } catch { _ => Option.None }
+    let progress = match p_opt { .Some(v) => v, .None => return Option.None }
+    let sc_opt: Option<f64> = try { Option.Some(std.num.parse_f64(m.tracker_draft_score.trim())?) } catch { _ => Option.None }
+    let score = match sc_opt { .Some(v) => v, .None => return Option.None }
+    if score < 0.0 || score > 10.0 { return Option.None }
+    Option.Some((progress, score))
+}
+
+pub fn Model.search_tracker(mut m: Model) {
+    if m.work_detail_id.len() == 0u64 || m.tracker_search_busy { return }
+    m.tracker_search_busy = true
+    m.tracker_search_error = ""
+    let path = tracker_search_path(m.work_detail_id.clone(), m.tracker_search_query.clone())
+    let req_id = m.outbox.enqueue("GET", path, "", "", .TrackerSearch)
+    if req_id == 0u64 {
+        m.tracker_search_busy = false
+        m.tracker_search_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.link_tracker_candidate(mut m: Model, remote_id: str, remote_title: str) {
+    if m.work_tracker_busy || m.work_detail_id.len() == 0u64 { return }
+    let parsed = match tracker_parse_drafts(m.clone()) {
+        .Some(v) => v,
+        .None => { m.work_tracker_error = "Tracker progress must be a number and score must be 0–10".clone(); return }
+    }
+    m.work_tracker_busy = true
+    m.work_tracker_notice = ""
+    m.work_tracker_error = ""
+    let body = tracker_link_body(remote_id, remote_title, m.tracker_draft_status.clone(), parsed.0, parsed.1, m.tracker_draft_private, m.tracker_draft_start.clone(), m.tracker_draft_finish.clone(), false)
+    let path = tracker_work_path(m.work_detail_id.clone())
+    path.push("/link")
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf.clone(), .TrackerLink)
+    if req_id == 0u64 {
+        m.work_tracker_busy = false
+        m.work_tracker_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.save_tracker_entry(mut m: Model) {
+    if m.work_tracker_busy || m.work_detail_id.len() == 0u64 { return }
+    let parsed = match tracker_parse_drafts(m.clone()) {
+        .Some(v) => v,
+        .None => { m.work_tracker_error = "Tracker progress must be a number and score must be 0–10".clone(); return }
+    }
+    m.work_tracker_busy = true
+    m.work_tracker_notice = ""
+    m.work_tracker_error = ""
+    let body = tracker_update_body(m.tracker_draft_status.clone(), parsed.0, parsed.1, m.tracker_draft_private, m.tracker_draft_start.clone(), m.tracker_draft_finish.clone())
+    let req_id = m.outbox.enqueue("PATCH", tracker_work_path(m.work_detail_id.clone()), body, m.csrf.clone(), .TrackerUpdate)
+    if req_id == 0u64 {
+        m.work_tracker_busy = false
+        m.work_tracker_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.unlink_tracker_entry(mut m: Model) {
+    if m.work_tracker_busy || m.work_detail_id.len() == 0u64 { return }
+    m.work_tracker_busy = true
+    m.work_tracker_notice = ""
+    m.work_tracker_error = ""
+    let req_id = m.outbox.enqueue("DELETE", tracker_work_path(m.work_detail_id.clone()), "", m.csrf.clone(), .TrackerUnlink)
+    if req_id == 0u64 {
+        m.work_tracker_busy = false
+        m.work_tracker_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_tracker_status(mut m: Model) {
+    if m.tracker_status_loading { return }
+    m.tracker_status_loading = true
+    m.tracker_status_error = ""
+    let req_id = m.outbox.enqueue("GET", tracker_status_path(), "", "", .TrackerStatus)
+    if req_id == 0u64 {
+        m.tracker_status_loading = false
+        m.tracker_status_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.connect_anilist(mut m: Model) {
+    if m.tracker_action_busy { return }
+    m.tracker_action_busy = true
+    m.tracker_status_error = ""
+    m.tracker_status_notice = ""
+    let req_id = m.outbox.enqueue("GET", tracker_authorize_path(), "", "", .TrackerAuthorize)
+    if req_id == 0u64 {
+        m.tracker_action_busy = false
+        m.tracker_status_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.tracker_oauth_code_received(mut m: Model, code: str, state: str) {
+    if code.trim().len() == 0u64 { return }
+    m.tracker_action_busy = true
+    m.tracker_status_error = ""
+    m.tracker_status_notice = ""
+    let body = tracker_token_body(code, state)
+    let req_id = m.outbox.enqueue("POST", "/api/v1/tracker/anilist/token", body, m.csrf.clone(), .TrackerToken)
+    if req_id == 0u64 {
+        m.tracker_action_busy = false
+        m.tracker_status_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.sync_tracker_queue(mut m: Model) {
+    if m.tracker_action_busy { return }
+    m.tracker_action_busy = true
+    m.tracker_status_error = ""
+    m.tracker_status_notice = ""
+    let req_id = m.outbox.enqueue("POST", "/api/v1/tracker/sync", "", m.csrf.clone(), .TrackerSync)
+    if req_id == 0u64 {
+        m.tracker_action_busy = false
+        m.tracker_status_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.copy_diagnostics(mut m: Model) {
+    m.diagnostics_notice = ""
+    m.want_copy_diagnostics = true
+}
+
+pub fn Model.share_diagnostics(mut m: Model) {
+    m.diagnostics_notice = ""
+    m.want_share_diagnostics = true
+}
+
+pub fn Model.load_options(mut m: Model) {
+    if m.options_loading { return }
+    m.options_loading = true
+    m.options_error = ""
+    let req_id = m.outbox.enqueue("GET", options_path(), "", "", .OptionsGet)
+    if req_id == 0u64 {
+        m.options_loading = false
+        m.options_error = "A request is already in progress".clone()
+    }
+}
+
+pub fn Model.maybe_prefetch_options(mut m: Model) {
+    if m.options_loaded || m.options_loading || m.options_prefetched { return }
+    if !m.works_loaded { return }
+    if m.screen == .Boot || m.screen == .Setup || m.screen == .Login { return }
+    if m.outbox.active_id != 0u64 || m.outbox.has_pending() { return }
+    m.options_prefetched = true
+    m.load_options()
+}
+
+
+fn Model.reset_sources_state(mut m: Model) {
+    m.sources.clear()
+    m.sources_loading = false
+    m.sources_loaded = false
+    m.sources_error = ""
+    m.source_install_json = ""
+    m.source_install_open = false
+    m.source_install_busy = false
+    m.source_install_error = ""
+    m.source_updating_id = ""
+    m.source_active_id = ""
+    m.source_search_query = ""
+    m.source_results.clear()
+    m.source_selected_remote_id = ""
+    m.source_chapters.clear()
+    m.source_browse_tab = "popular".clone()
+    m.source_browse_page = 1u64
+    m.source_browse_has_more = false
+    m.source_browse_request_page = 1u64
+    m.source_browse_busy = false
+    m.source_browse_error = ""
+    m.source_filter_sheet_open = false
+    m.source_filter_genre = ""
+    m.source_filter_status = ""
+    m.source_filter_order = ""
+    m.source_pending_toggle_id = ""
+    m.source_pending_toggle_enabled = false
+    m.source_pending_delete_id = ""
+    m.source_add_busy = false
+    m.source_add_error = ""
+    m.source_add_remote_id = ""
+    m.source_chapters_remote_id = ""
+}

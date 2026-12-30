@@ -357,6 +357,13 @@ export async function openWindow(bytes, width, height, reduced) {
       if (typeof e.api_upload_cancelled !== 'function') return false
       return guard(() => !!e.api_upload_cancelled(handle))
     },
+    screen() {
+      if (dead) return ''
+      if (typeof e.api_screen !== 'function') return ''
+      const code = guard(() => e.api_screen(handle) >>> 0)
+      const map = ['', 'boot', 'setup', 'login', 'home', 'catalog', 'explore', 'sources', 'imports', 'work', 'devices', 'jobs', 'stats', 'options', 'history', 'updates']
+      return map[code] || ''
+    },
     covers() {
       if (dead) return ''
       if (typeof e.api_covers !== 'function') return ''

@@ -72,6 +72,8 @@ pub fn handle_tracker_authorize(req: http.Request) -> http.Response needs { sql.
     let key = "tracker_oauth_state_"
     key.push(state.clone())
     let now: i64 = now_ms()
+    let cutoff: i64 = now - 600_000i64
+    let _ = try { sql.exec("DELETE FROM app_setting WHERE key LIKE 'tracker_oauth_state_%' AND updated_at < ?", [sql.int(cutoff)])?; true } catch { _ => false }
     if !tracker_setting_put(key, user.id.clone(), now) { return error_500() }
     let url = "https://anilist.co/api/v2/oauth/authorize?client_id="
     url.push(url_encode_value(client_id.clone()))
@@ -122,7 +124,12 @@ pub fn handle_tracker_callback(req: http.Request) -> http.Response needs { sql.D
     if mut_state.len() == 0u64 { return error_400("invalid_state", "OAuth state is missing") }
     let key = "tracker_oauth_state_"
     key.push(mut_state.clone())
-    let owner = match tracker_setting_get(key.clone()) { .Some(v) => v, .None => return error_400("invalid_state", "OAuth state is unknown or expired") }
+    let cutoff: i64 = now_ms() - 600_000i64
+    let _ = try { sql.exec("DELETE FROM app_setting WHERE key LIKE 'tracker_oauth_state_%' AND updated_at < ?", [sql.int(cutoff)])?; true } catch { _ => false }
+    let owner: str = match (try sql.scalar_opt<str>("SELECT value AS value FROM app_setting WHERE key = ? AND updated_at >= ? LIMIT 1", [sql.text(key.clone()), sql.int(cutoff)])) {
+        .Ok(.Some(v)) => v,
+        _ => return error_400("invalid_state", "OAuth state is unknown or expired"),
+    }
     let _ = try { sql.exec("DELETE FROM app_setting WHERE key = ?", [sql.text(key)])?; true } catch { _ => false }
     if mut_code.trim().len() == 0u64 { return error_400("invalid_request", "OAuth code is missing") }
     match tracker_complete_oauth(owner, mut_code) {
@@ -150,11 +157,13 @@ pub fn handle_tracker_token(req: http.Request) -> http.Response needs { sql.Db, 
         if st_trim.len() > 0u64 {
             let key = "tracker_oauth_state_"
             key.push(st_trim.clone())
-            match tracker_setting_get(key.clone()) {
-                .Some(owner) => if owner != user.id {
+            let cutoff: i64 = now_ms() - 600_000i64
+            let _ = try { sql.exec("DELETE FROM app_setting WHERE key LIKE 'tracker_oauth_state_%' AND updated_at < ?", [sql.int(cutoff)])?; true } catch { _ => false }
+            match (try sql.scalar_opt<str>("SELECT value AS value FROM app_setting WHERE key = ? AND updated_at >= ? LIMIT 1", [sql.text(key.clone()), sql.int(cutoff)])) {
+                .Ok(.Some(owner)) => if owner != user.id {
                     return problem_response(403u16, "Forbidden", "invalid_state", "OAuth state belongs to another account")
                 },
-                .None => return error_400("invalid_state", "OAuth state is unknown or expired"),
+                _ => return error_400("invalid_state", "OAuth state is unknown or expired"),
             }
             let _ = try { sql.exec("DELETE FROM app_setting WHERE key = ?", [sql.text(key)])?; true } catch { _ => false }
         }
@@ -353,14 +362,14 @@ pub fn handle_tracker_sync(req: http.Request) -> http.Response needs { sql.Db, s
         .Allowed(u) => u,
         .Denied(r) => return r,
     }
+    let now: i64 = now_ms()
     let rows: Vec<TrackerOutboxRow> = match (try sql.query_as<TrackerOutboxRow>(
-        "SELECT id AS id, user_id AS user_id, entry_id AS entry_id, provider AS provider, op AS op, payload_json AS payload_json, attempts AS attempts, run_after AS run_after FROM tracker_outbox WHERE user_id = ? AND completed_at = 0 ORDER BY created_at ASC LIMIT 50",
-        [sql.text(user.id.clone())],
+        "SELECT id AS id, user_id AS user_id, entry_id AS entry_id, provider AS provider, op AS op, payload_json AS payload_json, attempts AS attempts, run_after AS run_after FROM tracker_outbox WHERE user_id = ? AND completed_at = 0 AND run_after <= ? ORDER BY created_at ASC LIMIT 50",
+        [sql.text(user.id.clone()), sql.int(now)],
     )) {
         .Ok(v) => v,
         .Err(_) => return error_500(),
     }
-    let now: i64 = now_ms()
     let mut_attempted: u64 = 0u64
     let mut_synced: u64 = 0u64
     let mut_errors: u64 = 0u64

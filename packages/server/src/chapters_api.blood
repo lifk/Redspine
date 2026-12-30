@@ -1,0 +1,417 @@
+/// HTTP handlers for ordered work chapters, chapter progress, and CBZ asset pages.
+namespace redspine_server
+
+@derive(std.Json)
+pub struct ChapterListResponse {
+    pub work_id: str,
+    pub media_kind: str,
+    pub next_unread_chapter_id: Option<str>,
+    pub chapters: Vec<ChapterView>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ChapterCreateRequest {
+    chapter_number: Option<f64> = Option.None,
+    chapter_label: Option<str> = Option.None,
+    title: Option<str> = Option.None,
+    volume_number: Option<f64> = Option.None,
+    asset_id: Option<str> = Option.None,
+    page_count: Option<u64> = Option.None,
+    source_id: Option<str> = Option.None,
+    source_chapter_id: Option<str> = Option.None,
+    scanlator: Option<str> = Option.None,
+    published_at: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ChapterProgressRequest {
+    page_index: Option<u64> = Option.None,
+    page_total: Option<u64> = Option.None,
+    scroll_y: Option<f64> = Option.None,
+    status: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+pub struct ChapterProgressView {
+    pub chapter_id: str,
+    pub work_id: str,
+    pub page_index: u64,
+    pub page_total: u64,
+    pub scroll_y: f64,
+    pub status: str,
+    pub updated_at: i64,
+}
+
+fn chapter_work_exists(work_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n: i64 = sql.scalar<i64>(
+        "SELECT count(*) FROM works WHERE id = ? AND deleted_at IS NULL",
+        [sql.text(work_id)],
+    )?
+    n > 0i64
+}
+
+fn chapter_exists(work_id: str, chapter_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n: i64 = sql.scalar<i64>(
+        "SELECT count(*) FROM work_chapter WHERE id = ? AND work_id = ?",
+        [sql.text(chapter_id), sql.text(work_id)],
+    )?
+    n > 0i64
+}
+
+/// GET /api/v1/works/{id}/chapters — ordered chapter list with user progress and resume target.
+fn handle_work_chapters_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match authenticate_any(req) {
+        .Web(s) => s.user,
+        .Device(d) => d.user,
+        .None => return error_401(),
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let exists: bool = match (try chapter_work_exists(work_id.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    if !exists { return error_404_detail("work not found") }
+    let media_kind: str = get_media_kind(work_id.clone())
+    let chapters: Vec<ChapterView> = list_chapters(work_id.clone(), user.id.clone())
+    let next_id: Option<str> = next_unread_chapter_id(chapters.clone())
+    http.Response.json(200u16, ChapterListResponse {
+        work_id: work_id,
+        media_kind: media_kind,
+        next_unread_chapter_id: next_id,
+        chapters: chapters,
+    })
+}
+
+/// POST /api/v1/works/{id}/chapters — attach a new ordered chapter to a work.
+fn handle_work_chapter_create(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let exists: bool = match (try chapter_work_exists(work_id.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    if !exists { return error_404_detail("work not found") }
+    let text: str = match read_json_limited(req, WORK_BODY_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 32 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: ChapterCreateRequest = try {
+        std.json.decode<ChapterCreateRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown chapter field"),
+    }
+    let chapter_number: f64 = match input.chapter_number { .Some(v) => v, .None => 0.0 }
+    if chapter_number < 0.0 { return error_422("chapter_number must be non-negative") }
+    let chapter_label: str = match input.chapter_label.clone() {
+        .Some(v) => v.trim().clone(),
+        .None => "".clone(),
+    }
+    if chapter_label.len() > 120u64 { return error_422("chapter_label must be at most 120 characters") }
+    let title: str = match input.title.clone() {
+        .Some(v) => v.trim().clone(),
+        .None => "".clone(),
+    }
+    if title.len() > 300u64 { return error_422("title must be at most 300 characters") }
+    let volume_number: Option<f64> = input.volume_number.clone()
+    let asset_id: Option<str> = trim_optional_text(input.asset_id.clone())
+    let page_count: u64 = match input.page_count { .Some(v) => v, .None => 0u64 }
+    if page_count > 1_000_000u64 { return error_422("page_count is too large") }
+    let source_id: Option<str> = trim_optional_text(input.source_id.clone())
+    let source_chapter_id: Option<str> = trim_optional_text(input.source_chapter_id.clone())
+    let scanlator: Option<str> = trim_optional_text(input.scanlator.clone())
+    let published_at: Option<str> = trim_optional_text(input.published_at.clone())
+    let now: i64 = now_ms()
+    let now_u: u64 = if now > 0i64 { now.to_u64() } else { 0u64 }
+    let chapter: ChapterView = try {
+        create_chapter(
+            work_id.clone(),
+            chapter_number,
+            chapter_label,
+            title,
+            volume_number,
+            asset_id,
+            page_count,
+            source_id,
+            source_chapter_id,
+            scanlator,
+            published_at,
+            now_u,
+        )?
+    } catch {
+        _ => return error_500(),
+    }
+    http.Response.json(201u16, chapter)
+}
+
+/// DELETE /api/v1/works/{id}/chapters/{chapter_id} — delete a chapter and its progress rows.
+fn handle_work_chapter_delete(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let chapter_id: str = match req.param(1) { .Some(v) => v, .None => return error_404_detail("chapter not found") }
+    let exists: bool = match (try chapter_work_exists(work_id.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    if !exists { return error_404_detail("work not found") }
+    let removed: bool = delete_chapter(work_id.clone(), chapter_id.clone())
+    if !removed { return error_404_detail("chapter not found") }
+    http.Response.no_content()
+}
+
+/// PUT /api/v1/works/{id}/chapters/{chapter_id}/progress — upsert the caller's chapter progress.
+fn handle_work_chapter_progress_put(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, ServerEnv, std.sys.Fs, TrackerSodium, redspine_egress.TlsNative, std.mem.Arena } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let work_id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("work not found") }
+    let chapter_id: str = match req.param(1) { .Some(v) => v, .None => return error_404_detail("chapter not found") }
+    let work_ok: bool = match (try chapter_work_exists(work_id.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    if !work_ok { return error_404_detail("work not found") }
+    let chapter_ok: bool = match (try chapter_exists(work_id.clone(), chapter_id.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return error_500(),
+    }
+    if !chapter_ok { return error_404_detail("chapter not found") }
+    let text: str = match read_json_limited(req, WORK_BODY_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 32 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: ChapterProgressRequest = try {
+        std.json.decode<ChapterProgressRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown chapter progress field"),
+    }
+    let status: str = match input.status.clone() {
+        .Some(v) => v.trim().clone(),
+        .None => "reading".clone(),
+    }
+    if !valid_chapter_status(status.clone()) {
+        return error_422("status must be unread, reading or finished")
+    }
+    let page_index: u64 = match input.page_index { .Some(v) => v, .None => 0u64 }
+    let page_total: u64 = match input.page_total { .Some(v) => v, .None => 0u64 }
+    let scroll_y: f64 = match input.scroll_y { .Some(v) => v, .None => 0.0 }
+    let now: i64 = now_ms()
+    let now_u: u64 = if now > 0i64 { now.to_u64() } else { 0u64 }
+    let ok: bool = set_chapter_progress(
+        user.id.clone(),
+        work_id.clone(),
+        chapter_id.clone(),
+        page_index,
+        page_total,
+        scroll_y,
+        status.clone(),
+        now_u,
+    )
+    if !ok { return error_500() }
+    if status == "finished" {
+        tracker_auto_progress_after_finish(user.id.clone(), work_id.clone(), now)
+    }
+    http.Response.json(200u16, ChapterProgressView {
+        chapter_id: chapter_id,
+        work_id: work_id,
+        page_index: page_index,
+        page_total: page_total,
+        scroll_y: scroll_y,
+        status: status,
+        updated_at: now,
+    })
+}
+
+
+@derive(sql.Row)
+struct AssetPagesRow {
+    id: str,
+    sha256: str,
+    byte_size: i64,
+    format: str,
+    media_type: str,
+}
+
+fn load_cbz_asset(asset_id: str) -> Result<AssetPagesRow, http.Response> needs { sql.Db } {
+    let row: Option<AssetPagesRow> = try {
+        sql.query_opt<AssetPagesRow>(
+            "SELECT id AS id, sha256 AS sha256, byte_size AS byte_size, format AS format, media_type AS media_type FROM assets WHERE id = ? AND state = 'ready' AND deleted_at IS NULL LIMIT 1",
+            [sql.text(asset_id)],
+        )?
+    } catch {
+        _ => return Result.Err(error_500()),
+    }
+    let asset: AssetPagesRow = match row {
+        .Some(r) => r,
+        .None => return Result.Err(error_404_detail("asset not found")),
+    }
+    if asset.format != "cbz" && asset.media_type != "application/vnd.comicbook+zip" {
+        return Result.Err(problem_response(415u16, "Unsupported Media Type", "not_cbz_asset", "asset is not a CBZ comic archive"))
+    }
+    Result.Ok(asset)
+}
+
+fn cbz_cache_dir() -> str needs { ServerEnv } { "${ServerEnv.blob_dir()}/cbz-cache" }
+fn cbz_manifest_cache_path(sha: str) -> str needs { ServerEnv } { "${cbz_cache_dir()}/${sha}.manifest.json" }
+fn cbz_page_cache_path(sha: str, index: u64) -> str needs { ServerEnv } {
+    let out = "${cbz_cache_dir()}/${sha}-p"
+    out.push_u64(index)
+    out.push(".bin")
+    out
+}
+fn cbz_page_type_cache_path(sha: str, index: u64) -> str needs { ServerEnv } {
+    let out = "${cbz_cache_dir()}/${sha}-p"
+    out.push_u64(index)
+    out.push(".type")
+    out
+}
+fn cbz_cache_write(path: str, data: [u8]) needs { std.sys.Fs, ServerEnv } {
+    let _ = try { std.sys.Fs.make_dir_all(cbz_cache_dir())?; true } catch { _ => false }
+    let _ = try { std.sys.Fs.write_atomic(path, data)?; true } catch { _ => false }
+}
+
+/// GET /api/v1/assets/{id}/pages — CBZ page manifest with natural page order and dimensions.
+pub fn handle_asset_pages(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let asset_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("asset not found"),
+    }
+    let asset: AssetPagesRow = match load_cbz_asset(asset_id.clone()) {
+        .Ok(a) => a,
+        .Err(r) => return r,
+    }
+    let cache_path = cbz_manifest_cache_path(asset.sha256.clone())
+    let cached_manifest: Option<Vec<u8>> = try {
+        let raw = std.sys.Fs.read(cache_path.clone())?
+        if raw.len() > 0u64 { Option.Some(raw) } else { Option.None }
+    } catch { _ => Option.None }
+    match cached_manifest {
+        .Some(raw) => {
+            return http.Response.bytes(200u16, move raw).with_content_type("application/json; charset=utf-8".clone())
+        }
+        .None => {},
+    }
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(blob_path(asset.sha256.clone()))?
+    } catch {
+        _ => return error_500(),
+    }
+    match inspect_cbz(data.view_of()) {
+        .Ok(manifest) => {
+            let encoded = std.json.encode(manifest.clone())
+            let raw: [u8] = encoded
+            cbz_cache_write(cache_path, raw)
+            http.Response.json(200u16, manifest)
+        }
+        .Err(e) => problem_response(400u16, "Bad Request", "invalid_cbz", "asset could not be read as a CBZ archive: ${e}"),
+    }
+}
+
+/// GET /api/v1/assets/{id}/pages/{index} — raw CBZ page image bytes with strong ETag.
+pub fn handle_asset_page(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, ServerEnv } {
+    match authenticate_any(req) {
+        .Web(_) => (),
+        .Device(_) => (),
+        .None => return error_401(),
+    }
+    let asset_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("asset not found"),
+    }
+    let index_raw: str = match req.param(1) {
+        .Some(v) => v,
+        .None => return error_404_detail("page not found"),
+    }
+    let index_opt: Option<u64> = try {
+        Option.Some(std.num.parse_u64(index_raw.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let index: u64 = match index_opt {
+        .Some(v) => v,
+        .None => return error_404_detail("page not found"),
+    }
+    let asset: AssetPagesRow = match load_cbz_asset(asset_id.clone()) {
+        .Ok(a) => a,
+        .Err(r) => return r,
+    }
+    let etag: str = "\"sha256:${asset.sha256}:p${index}\""
+    let cache_control: str = "private, max-age=86400, immutable"
+    let want_304: bool = match req.header("If-None-Match") {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            t == etag || t == "*"
+        }
+        .None => false,
+    }
+    let cache_path = cbz_page_cache_path(asset.sha256.clone(), index)
+    let type_path = cbz_page_type_cache_path(asset.sha256.clone(), index)
+    if want_304 {
+        let exists_cached: bool = try { std.sys.Fs.stat(cache_path.clone())?; true } catch { _ => false }
+        if exists_cached {
+            let r: http.Response = http.Response.empty(304u16)
+            return r.with_header("ETag", etag).with_header("Cache-Control", cache_control)
+        }
+    }
+    let cached_bytes: Option<Vec<u8>> = try {
+        let b = std.sys.Fs.read(cache_path.clone())?
+        if b.len() > 0u64 { Option.Some(b) } else { Option.None }
+    } catch { _ => Option.None }
+    let cached_type: Option<str> = try {
+        let raw = std.sys.Fs.read(type_path.clone())?
+        Option.Some(try { std.text.from_utf8_slice(raw.view_of())? } catch { _ => "".clone() })
+    } catch { _ => Option.None }
+    let content_type = ""
+    let bytes: Vec<u8> = Vec.new<u8>()
+    if cached_bytes is .Some(_) && cached_type is .Some(_) {
+        bytes = match cached_bytes { .Some(b) => b, .None => Vec.new<u8>() }
+        content_type = match cached_type { .Some(t) => t, .None => "application/octet-stream".clone() }
+    } else {
+        let data: Vec<u8> = try {
+            std.sys.Fs.read(blob_path(asset.sha256.clone()))?
+        } catch {
+            _ => return error_500(),
+        }
+        let extracted = match extract_cbz_page_with_count(data.view_of(), index) {
+            .Ok(v) => v,
+            .Err(e) => {
+                if e.contains("index out of range") { return error_404_detail("page not found") }
+                return problem_response(400u16, "Bad Request", "invalid_cbz", "asset page could not be read: ${e}")
+            },
+        }
+        let count = extracted.0
+        content_type = extracted.1
+        bytes = extracted.2
+        if index >= count { return error_404_detail("page not found") }
+        cbz_cache_write(cache_path, bytes.view_of())
+        let ct_raw: [u8] = content_type
+        cbz_cache_write(type_path, ct_raw)
+    }
+    if want_304 {
+        let r: http.Response = http.Response.empty(304u16)
+        return r.with_header("ETag", etag).with_header("Cache-Control", cache_control)
+    }
+    let r: http.Response = http.Response.bytes(200u16, bytes).with_content_type(content_type)
+    r.with_header("ETag", etag)
+        .with_header("Cache-Control", cache_control)
+        .with_header("Content-Disposition", "inline; filename=\"page-${index}\"")
+}
