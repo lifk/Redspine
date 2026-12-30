@@ -611,21 +611,33 @@ struct AttrCond {
     value: str,
 }
 
+struct PseudoCond {
+    name: str,
+    arg: str,
+}
+
 struct SimpleSelector {
     tag: str,
     id: str,
     classes: Vec<str>,
     attrs: Vec<AttrCond>,
+    pseudos: Vec<PseudoCond>,
 }
 
 struct SelectorPart {
     simple: SimpleSelector,
-    combinator_child: bool,
+    /// 0 = descendant, 1 = child (>), 2 = adjacent sibling (+), 3 = general sibling (~).
+    combinator: u8,
+}
+
+fn is_selector_combinator_byte(b: u8) -> bool {
+    b == 62u8 || b == 43u8 || b == 126u8
 }
 
 fn find_compound_end(sel: str, start: u64) -> u64 {
     let i: u64 = start
     let in_bracket: bool = false
+    let paren_depth: u64 = 0u64
     let quote: u8 = 0u8
     while i < sel.len() {
         let b: u8 = sel.byte(i)
@@ -634,10 +646,14 @@ fn find_compound_end(sel: str, start: u64) -> u64 {
             i += 1u64
             continue
         }
-        if in_bracket {
+        if in_bracket || paren_depth > 0u64 {
             if b == 34u8 || b == 39u8 {
                 quote = b
-            } else if b == 93u8 {
+            } else if b == 40u8 && !in_bracket {
+                paren_depth += 1u64
+            } else if b == 41u8 && !in_bracket && paren_depth > 0u64 {
+                paren_depth -= 1u64
+            } else if b == 93u8 && paren_depth == 0u64 {
                 in_bracket = false
             }
             i += 1u64
@@ -648,7 +664,12 @@ fn find_compound_end(sel: str, start: u64) -> u64 {
             i += 1u64
             continue
         }
-        if is_ws_byte(b) || b == 62u8 { break }
+        if b == 40u8 {
+            paren_depth = 1u64
+            i += 1u64
+            continue
+        }
+        if is_ws_byte(b) || is_selector_combinator_byte(b) { break }
         i += 1u64
     }
     i
@@ -703,6 +724,33 @@ fn parse_attr_cond(inner: str) -> Result<AttrCond, str> {
     Result.Ok(AttrCond { name: name, op: op, value: value })
 }
 
+fn pseudo_arg_valid(name: str, arg: str) -> bool {
+    if name == "first-child" || name == "last-child" || name == "only-child" {
+        return arg.len() == 0u64
+    }
+    if name == "nth-child" {
+        if arg.len() == 0u64 { return false }
+        let a: str = std.text.ascii_lower_str(arg.trim().clone())
+        if a == "odd" || a == "even" { return true }
+        let start: u64 = if a.starts_with("+") { 1u64 } else { 0u64 }
+        if start >= a.len() { return false }
+        for i in start..a.len() {
+            let b: u8 = a.byte(i)
+            if b < 48u8 || b > 57u8 { return false }
+        }
+        return true
+    }
+    if name == "not" {
+        if arg.len() == 0u64 { return false }
+        match parse_simple(arg.trim().clone()) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    } else {
+        false
+    }
+}
+
 fn parse_simple(token: str) -> Result<SimpleSelector, str> {
     let len: u64 = token.len()
     if len == 0u64 { return Result.Err("empty selector token".clone()) }
@@ -710,13 +758,14 @@ fn parse_simple(token: str) -> Result<SimpleSelector, str> {
     let id: str = "".clone()
     let classes: Vec<str> = Vec.new<str>()
     let attrs: Vec<AttrCond> = Vec.new<AttrCond>()
+    let pseudos: Vec<PseudoCond> = Vec.new<PseudoCond>()
     let i: u64 = 0u64
     let b0: u8 = token.byte(0u64)
-    if b0 != 46u8 && b0 != 35u8 && b0 != 91u8 {
+    if b0 != 46u8 && b0 != 35u8 && b0 != 91u8 && b0 != 58u8 {
         let start: u64 = i
         while i < len {
             let c: u8 = token.byte(i)
-            if c == 46u8 || c == 35u8 || c == 91u8 { break }
+            if c == 46u8 || c == 35u8 || c == 91u8 || c == 58u8 { break }
             if !is_tag_name_byte(c) { return Result.Err("invalid tag selector".clone()) }
             i += 1u64
         }
@@ -730,8 +779,8 @@ fn parse_simple(token: str) -> Result<SimpleSelector, str> {
             let start: u64 = i
             while i < len {
                 let c: u8 = token.byte(i)
-                if c == 46u8 || c == 35u8 || c == 91u8 { break }
-                if is_ws_byte(c) || c == 62u8 { return Result.Err("invalid class selector".clone()) }
+                if c == 46u8 || c == 35u8 || c == 91u8 || c == 58u8 { break }
+                if is_ws_byte(c) || is_selector_combinator_byte(c) { return Result.Err("invalid class selector".clone()) }
                 i += 1u64
             }
             if i == start { return Result.Err("empty class selector".clone()) }
@@ -742,8 +791,8 @@ fn parse_simple(token: str) -> Result<SimpleSelector, str> {
             let start: u64 = i
             while i < len {
                 let c: u8 = token.byte(i)
-                if c == 46u8 || c == 35u8 || c == 91u8 { break }
-                if is_ws_byte(c) || c == 62u8 { return Result.Err("invalid id selector".clone()) }
+                if c == 46u8 || c == 35u8 || c == 91u8 || c == 58u8 { break }
+                if is_ws_byte(c) || is_selector_combinator_byte(c) { return Result.Err("invalid id selector".clone()) }
                 i += 1u64
             }
             if i == start { return Result.Err("empty id selector".clone()) }
@@ -780,25 +829,79 @@ fn parse_simple(token: str) -> Result<SimpleSelector, str> {
             }
             attrs.push(cond)
             i = close + 1u64
+        } else if b == 58u8 {
+            i += 1u64
+            let start: u64 = i
+            while i < len {
+                let c: u8 = token.byte(i)
+                if c == 40u8 || c == 46u8 || c == 35u8 || c == 91u8 || c == 58u8 || is_ws_byte(c) || is_selector_combinator_byte(c) { break }
+                let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8
+                if !ok { return Result.Err("invalid pseudo-class".clone()) }
+                i += 1u64
+            }
+            if i == start { return Result.Err("empty pseudo-class".clone()) }
+            let name: str = std.text.ascii_lower_str(token[start..i].clone())
+            let arg: str = "".clone()
+            if i < len && token.byte(i) == 40u8 {
+                i += 1u64
+                let arg_start: u64 = i
+                let depth: u64 = 1u64
+                let quote: u8 = 0u8
+                while i < len && depth > 0u64 {
+                    let c: u8 = token.byte(i)
+                    if quote != 0u8 {
+                        if c == quote { quote = 0u8 }
+                        i += 1u64
+                        continue
+                    }
+                    if c == 34u8 || c == 39u8 {
+                        quote = c
+                        i += 1u64
+                        continue
+                    }
+                    if c == 40u8 {
+                        depth += 1u64
+                        i += 1u64
+                        continue
+                    }
+                    if c == 41u8 {
+                        depth -= 1u64
+                        if depth == 0u64 { break }
+                        i += 1u64
+                        continue
+                    }
+                    i += 1u64
+                }
+                if depth != 0u64 { return Result.Err("unterminated pseudo-class argument".clone()) }
+                arg = token[arg_start..i].trim().clone()
+                i += 1u64
+            }
+            if !pseudo_arg_valid(name.clone(), arg.clone()) {
+                return Result.Err("unsupported or invalid pseudo-class".clone())
+            }
+            pseudos.push(PseudoCond { name: name, arg: arg })
         } else {
             return Result.Err("invalid selector token".clone())
         }
     }
-    Result.Ok(SimpleSelector { tag: tag, id: id, classes: classes, attrs: attrs })
+    Result.Ok(SimpleSelector { tag: tag, id: id, classes: classes, attrs: attrs, pseudos: pseudos })
 }
 
 fn parse_selector(sel: str) -> Result<Vec<SelectorPart>, str> {
     let parts: Vec<SelectorPart> = Vec.new<SelectorPart>()
     let len: u64 = sel.len()
     let i: u64 = 0u64
-    let next_child: bool = false
+    let next_comb: u8 = 0u8
+    let explicit_comb: bool = false
     let saw: bool = false
     while i < len {
         while i < len && is_ws_byte(sel.byte(i)) { i += 1u64 }
         if i >= len { break }
-        if sel.byte(i) == 62u8 {
-            if !saw || next_child { return Result.Err("invalid child combinator".clone()) }
-            next_child = true
+        let b: u8 = sel.byte(i)
+        if is_selector_combinator_byte(b) {
+            if !saw || explicit_comb { return Result.Err("invalid combinator".clone()) }
+            next_comb = if b == 62u8 { 1u8 } else if b == 43u8 { 2u8 } else { 3u8 }
+            explicit_comb = true
             i += 1u64
             continue
         }
@@ -809,13 +912,14 @@ fn parse_selector(sel: str) -> Result<Vec<SelectorPart>, str> {
             .Ok(v) => v,
             .Err(e) => return Result.Err(e),
         }
-        let child: bool = if saw { next_child } else { false }
-        parts.push(SelectorPart { simple: simple, combinator_child: child })
+        let comb: u8 = if !saw { 0u8 } else if explicit_comb { next_comb } else { 0u8 }
+        parts.push(SelectorPart { simple: simple, combinator: comb })
         saw = true
-        next_child = false
+        explicit_comb = false
+        next_comb = 0u8
         i = end
     }
-    if !saw || next_child { return Result.Err("invalid selector".clone()) }
+    if !saw || explicit_comb { return Result.Err("invalid selector".clone()) }
     Result.Ok(parts)
 }
 
@@ -852,36 +956,112 @@ fn attr_matches(node: HtmlNode, cond: AttrCond) -> bool {
     false
 }
 
-fn node_matches_simple(node: HtmlNode, sel: SimpleSelector) -> bool {
+fn child_position(nodes: Vec<HtmlNode>, idx: u64) -> Option<(u64, u64)> {
+    let p: u64 = match nodes[idx].parent {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let siblings: Vec<u64> = nodes[p].children.clone()
+    for i in 0..siblings.len() {
+        if siblings[i] == idx { return Option.Some((i, siblings.len())) }
+    }
+    Option.None
+}
+
+fn pseudo_matches(nodes: Vec<HtmlNode>, idx: u64, pseudo: PseudoCond) -> bool {
+    let name: str = pseudo.name.clone()
+    let arg: str = pseudo.arg.clone()
+    if name == "not" {
+        let inner: SimpleSelector = match parse_simple(arg.trim().clone()) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        return !node_matches_simple(nodes, idx, inner)
+    }
+    let pos_info: Option<(u64, u64)> = child_position(nodes, idx)
+    let (pos, count): (u64, u64) = match pos_info {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if name == "first-child" { return pos == 0u64 }
+    if name == "last-child" { return pos + 1u64 == count }
+    if name == "only-child" { return count == 1u64 }
+    if name == "nth-child" {
+        let n: u64 = pos + 1u64
+        let a: str = std.text.ascii_lower_str(arg.trim().clone())
+        if a == "odd" { return n % 2u64 == 1u64 }
+        if a == "even" { return n % 2u64 == 0u64 }
+        let raw: str = if a.starts_with("+") { a[1u64..a.len()].clone() } else { a }
+        let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(raw)?) } catch { _ => Option.None }
+        return match parsed { .Some(v) => n == v, .None => false }
+    }
+    false
+}
+
+fn node_matches_simple(nodes: Vec<HtmlNode>, idx: u64, sel: SimpleSelector) -> bool {
+    let node: HtmlNode = nodes[idx]
     if sel.tag.len() > 0u64 && !eq_ignore_ascii_case(node.tag.clone(), sel.tag.clone()) { return false }
     if sel.id.len() > 0u64 {
-        match find_attr(node, "id".clone()) {
+        match find_attr(node.clone(), "id".clone()) {
             .Some(v) => if v != sel.id { return false },
             .None => return false,
         }
     }
     for i in 0..sel.classes.len() {
-        match find_attr(node, "class".clone()) {
+        match find_attr(node.clone(), "class".clone()) {
             .Some(v) => if !has_ws_token(v, sel.classes[i].clone()) { return false },
             .None => return false,
         }
     }
     for i in 0..sel.attrs.len() {
-        if !attr_matches(node, sel.attrs[i].clone()) { return false }
+        if !attr_matches(node.clone(), sel.attrs[i].clone()) { return false }
+    }
+    for i in 0..sel.pseudos.len() {
+        if !pseudo_matches(nodes.clone(), idx, sel.pseudos[i].clone()) { return false }
     }
     true
 }
 
 fn match_selector_at(nodes: Vec<HtmlNode>, idx: u64, parts: Vec<SelectorPart>, pos: u64) -> bool {
-    if !node_matches_simple(nodes[idx], parts[pos].simple.clone()) { return false }
+    if !node_matches_simple(nodes.clone(), idx, parts[pos].simple.clone()) { return false }
     if pos == 0u64 { return true }
-    let child_comb: bool = parts[pos].combinator_child
+    let comb: u8 = parts[pos].combinator
     let prev: u64 = pos - 1u64
-    if child_comb {
+    if comb == 1u8 {
         return match nodes[idx].parent {
             .Some(p) => match_selector_at(nodes, p, parts, prev),
             .None => false,
         }
+    }
+    if comb == 2u8 || comb == 3u8 {
+        let p: u64 = match nodes[idx].parent {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let siblings: Vec<u64> = nodes[p].children.clone()
+        let here: Option<u64> = Option.None
+        for i in 0..siblings.len() {
+            if siblings[i] == idx {
+                here = Option.Some(i)
+                break
+            }
+        }
+        let at: u64 = match here {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if comb == 2u8 {
+            if at == 0u64 { return false }
+            return match_selector_at(nodes, siblings[at - 1u64], parts, prev)
+        }
+        if at > 0u64 {
+            let i: u64 = at
+            while i > 0u64 {
+                i -= 1u64
+                if match_selector_at(nodes.clone(), siblings[i], parts.clone(), prev) { return true }
+            }
+        }
+        return false
     }
     let cur: Option<u64> = nodes[idx].parent
     loop {
@@ -889,7 +1069,7 @@ fn match_selector_at(nodes: Vec<HtmlNode>, idx: u64, parts: Vec<SelectorPart>, p
             .Some(v) => v,
             .None => break,
         }
-        if match_selector_at(nodes, p, parts, prev) { return true }
+        if match_selector_at(nodes.clone(), p, parts.clone(), prev) { return true }
         cur = nodes[p].parent
     }
     false
@@ -973,6 +1153,7 @@ pub struct HtmlEndpointSpec {
     pub ajax_url: Option<str> = Option.None,
     pub id_extract_selector: Option<str> = Option.None,
     pub id_extract_attr: Option<str> = Option.None,
+    pub fallback_urls: Vec<str> = [],
 }
 
 fn endpoint_base_url(spec: HtmlEndpointSpec) -> str {

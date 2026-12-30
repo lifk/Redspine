@@ -1,0 +1,296 @@
+/// Persistent per-source Cookie jar for declarative source plugins (inspired by blood-cookie).
+/// Cookies live in app_setting under "source_cookie:<source_id>" and are scoped by host,
+/// domain, path and Max-Age expiry so login/Cloudflare session cookies survive source requests.
+namespace redspine_server
+
+@derive(std.Json)
+pub struct BrowserCookie {
+    pub name: str,
+    pub value: str,
+    pub domain: str,
+    pub path: str,
+    pub expires_at: i64,
+    pub secure: bool,
+    pub host_only: bool,
+}
+
+@derive(std.Json)
+pub struct SourceSetCookie {
+    pub url: str,
+    pub header: str,
+}
+
+@derive(sql.Row)
+struct SourceCookieSettingRow {
+    value: str,
+}
+
+fn cookie_is_control(b: u8) -> bool {
+    b < 32u8 || b == 127u8
+}
+
+fn cookie_trim(s: str) -> str {
+    s.trim().clone()
+}
+
+fn cookie_url_host_path(url: str) -> (str, str) {
+    let raw: str = url.trim().clone()
+    let scheme_pos: Option<u64> = try { Option.Some(raw.find("://")?) } catch { _ => Option.None }
+    let scheme_end: u64 = match scheme_pos {
+        .Some(v) => v + 3u64,
+        .None => 0u64,
+    }
+    let host_end: u64 = raw.len()
+    let path_start: u64 = raw.len()
+    for i in scheme_end..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            host_end = i
+            if b == 47u8 { path_start = i }
+            break
+        }
+    }
+    let mut_host: str = raw[scheme_end..host_end].clone()
+    // Drop scheme default port and userinfo if present (defensive; source URLs are validated).
+    let at_opt: Option<u64> = try { Option.Some(mut_host.find("@")?) } catch { _ => Option.None }
+    let at: u64 = match at_opt { .Some(v) => v + 1u64, .None => 0u64 }
+    let host_part: str = if at > 0u64 { mut_host[at..mut_host.len()].clone() } else { mut_host }
+    let colon_opt: Option<u64> = try { Option.Some(host_part.find(":")?) } catch { _ => Option.None }
+    let colon: u64 = match colon_opt { .Some(v) => v, .None => host_part.len() }
+    let host: str = std.text.ascii_lower_str(cookie_trim(host_part[0..colon]))
+    let path: str = if path_start < raw.len() {
+        let end: u64 = raw.len()
+        for i in path_start..raw.len() {
+            let b: u8 = raw.byte(i)
+            if b == 63u8 || b == 35u8 { end = i; break }
+        }
+        let p: str = raw[path_start..end].clone()
+        if p.len() == 0u64 { "/".clone() } else { p }
+    } else {
+        "/".clone()
+    }
+    (host, path)
+}
+
+fn cookie_default_path(request_path: str) -> str {
+    let p: str = if request_path.len() == 0u64 { "/" } else { request_path }
+    if !p.starts_with("/") { return "/".clone() }
+    let last: u64 = 0u64
+    let found: bool = false
+    for i in 0..p.len() {
+        if p.byte(i) == 47u8 { last = i; found = true }
+    }
+    if !found || last == 0u64 { return "/".clone() }
+    p[0..last].clone()
+}
+
+fn cookie_path_matches(request_path: str, cookie_path: str) -> bool {
+    let cp: str = if cookie_path.len() == 0u64 { "/" } else { cookie_path }
+    let rp: str = if request_path.len() == 0u64 { "/" } else { request_path }
+    if cp == "/" { return rp.starts_with("/") }
+    if rp == cp { return true }
+    if rp.starts_with(cp) {
+        if cp.ends_with("/") { return true }
+        if cp.len() < rp.len() && rp.byte(cp.len()) == 47u8 { return true }
+    }
+    false
+}
+
+fn cookie_domain_matches(host: str, cookie: BrowserCookie) -> bool {
+    let h: str = std.text.ascii_lower_str(host)
+    let d: str = std.text.ascii_lower_str(cookie.domain)
+    if d.len() == 0u64 { return false }
+    if cookie.host_only { return h == d }
+    if h == d { return true }
+    if h.ends_with(".${d}") { return true }
+    false
+}
+
+fn cookie_is_live(cookie: BrowserCookie, now: i64) -> bool {
+    if cookie.expires_at > 0i64 && cookie.expires_at <= now { return false }
+    true
+}
+
+pub fn browser_cookie_header_for(cookies: Vec<BrowserCookie>, host: str, path: str, now: i64) -> str {
+    let out: str = "".clone()
+    for i in 0..cookies.len() {
+        let c: BrowserCookie = cookies[i].clone()
+        if !cookie_is_live(c.clone(), now) { continue }
+        if !cookie_domain_matches(host.clone(), c.clone()) { continue }
+        if !cookie_path_matches(path.clone(), c.path.clone()) { continue }
+        if c.name.len() == 0u64 { continue }
+        if out.len() > 0u64 { out.push("; ") }
+        out.push(c.name.clone())
+        out.push("=")
+        out.push(c.value.clone())
+    }
+    out
+}
+
+/// Parses one Set-Cookie value and applies it to the jar. Invalid or escaped cookies are ignored.
+pub fn browser_cookie_apply(cookies: Vec<BrowserCookie>, set_cookie: str, request_url: str, now: i64) -> Vec<BrowserCookie> {
+    let parts: Vec<str> = set_cookie.split(";")
+    if parts.len() == 0u64 { return cookies.clone() }
+    let first: str = cookie_trim(parts[0].clone())
+    let eq_opt: Option<u64> = try { Option.Some(first.find("=")?) } catch { _ => Option.None }
+    let eq: u64 = match eq_opt {
+        .Some(v) => v,
+        .None => return cookies.clone(),
+    }
+    let name: str = cookie_trim(first[0..eq].clone())
+    let value_raw: str = cookie_trim(first[eq + 1u64..first.len()].clone())
+    if name.len() == 0u64 || name.len() > 256u64 { return cookies.clone() }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if cookie_is_control(b) || b == 32u8 || b == 59u8 || b == 44u8 { return cookies.clone() }
+    }
+    if value_raw.len() > 4096u64 { return cookies.clone() }
+    for i in 0..value_raw.len() { if cookie_is_control(value_raw.byte(i)) { return cookies.clone() } }
+    let value: str = if value_raw.len() >= 2u64 && value_raw.byte(0u64) == 34u8 && value_raw.byte(value_raw.len() - 1u64) == 34u8 {
+        value_raw[1u64..value_raw.len() - 1u64].clone()
+    } else { value_raw }
+    let (req_host, req_path) = cookie_url_host_path(request_url.clone())
+    let domain_raw: str = "".clone()
+    let domain_attr: bool = false
+    let path_attr: str = "".clone()
+    let expires_at: i64 = 0i64
+    let max_age_seen: bool = false
+    let secure_attr: bool = false
+    for i in 1..parts.len() {
+        let attr: str = cookie_trim(parts[i].clone())
+        if attr.len() == 0u64 { continue }
+        let aeq_opt: Option<u64> = try { Option.Some(attr.find("=")?) } catch { _ => Option.None }
+        let aeq: u64 = match aeq_opt {
+            .Some(v) => v,
+            .None => attr.len(),
+        }
+        let key: str = std.text.ascii_lower_str(cookie_trim(attr[0..aeq].clone()))
+        let aval: str = if aeq < attr.len() { cookie_trim(attr[aeq + 1u64..attr.len()].clone()) } else { "".clone() }
+        if key == "path" {
+            if aval.starts_with("/") { path_attr = aval }
+        } else if key == "domain" {
+            let d: str = std.text.ascii_lower_str(aval)
+            if d.starts_with(".") { d = d[1u64..d.len()].clone() }
+            if d.len() > 0u64 {
+                domain_raw = d
+                domain_attr = true
+            }
+        } else if key == "max-age" {
+            let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(aval)?) } catch { _ => Option.None }
+            match parsed {
+                .Some(v) => {
+                    max_age_seen = true
+                    if v <= 0i64 { expires_at = now - 1i64 } else {
+                        let capped: i64 = if v > 31536000i64 { 31536000i64 } else { v }
+                        expires_at = now + capped
+                    }
+                },
+                .None => (),
+            }
+        } else if key == "secure" {
+            secure_attr = true
+        }
+    }
+    let domain: str = if domain_attr { domain_raw } else { req_host.clone() }
+    let host_only: bool = !domain_attr
+    if domain.len() == 0u64 { return cookies.clone() }
+    if domain_attr {
+        let matches: bool = req_host == domain || req_host.ends_with(".${domain}")
+        if !matches { return cookies.clone() }
+    }
+    let path: str = if path_attr.len() > 0u64 { path_attr } else { cookie_default_path(req_path) }
+    let out: Vec<BrowserCookie> = Vec.with_capacity<BrowserCookie>(cookies.len() + 1u64)
+    for i in 0..cookies.len() {
+        let existing: BrowserCookie = cookies[i].clone()
+        if !cookie_is_live(existing.clone(), now) { continue }
+        if existing.name == name && existing.domain == domain && existing.path == path { continue }
+        out.push(existing)
+    }
+    if !max_age_seen || expires_at > now {
+        if out.len() < 100u64 && path_matches_cookie_safe(path.clone()) {
+            out.push(BrowserCookie {
+                name: name,
+                value: value,
+                domain: domain,
+                path: path,
+                expires_at: expires_at,
+                secure: secure_attr,
+                host_only: host_only,
+            })
+        }
+    }
+    out
+}
+
+fn path_matches_cookie_safe(path: str) -> bool {
+    path.starts_with("/") && path.len() <= 1024u64
+}
+
+fn source_cookie_key(source_id: str) -> str {
+    "source_cookie:${source_id}"
+}
+
+fn source_cookie_load(source_id: str) -> Vec<BrowserCookie> needs { sql.Db, std.sys.Clock } {
+    let key: str = source_cookie_key(source_id)
+    let row: Option<SourceCookieSettingRow> = try {
+        sql.query_opt<SourceCookieSettingRow>(
+            "SELECT value AS value FROM app_setting WHERE key = ? LIMIT 1",
+            [sql.text(key)],
+        )?
+    } catch { _ => Option.None }
+    let raw: str = match row {
+        .Some(r) => r.value.clone(),
+        .None => return Vec.new<BrowserCookie>(),
+    }
+    let decoded: Option<Vec<BrowserCookie>> = try { Option.Some(std.json.decode<Vec<BrowserCookie>>(raw)?) } catch { _ => Option.None }
+    let all: Vec<BrowserCookie> = match decoded { .Some(v) => v, .None => Vec.new<BrowserCookie>() }
+    let now: i64 = now_s().to_i64()
+    let live: Vec<BrowserCookie> = Vec.with_capacity<BrowserCookie>(all.len())
+    for i in 0..all.len() {
+        if cookie_is_live(all[i].clone(), now) { live.push(all[i].clone()) }
+    }
+    live
+}
+
+fn source_cookie_save(source_id: str, cookies: Vec<BrowserCookie>) needs { sql.Db, std.sys.Clock } {
+    let key: str = source_cookie_key(source_id)
+    let encoded: str = std.json.encode(cookies)
+    let now: i64 = now_s().to_i64()
+    let _ = try {
+        sql.exec(
+            "INSERT OR REPLACE INTO app_setting (key, value, updated_at) VALUES (?, ?, ?)",
+            [sql.text(key), sql.text(encoded), sql.int(now)],
+        )?
+        true
+    } catch { _ => false }
+}
+
+/// Cookie request header for source_id and url (empty string when no live matching cookies).
+pub fn source_cookie_header(source_id: str, url: str) -> str needs { sql.Db, std.sys.Clock } {
+    let cookies: Vec<BrowserCookie> = source_cookie_load(source_id)
+    if cookies.len() == 0u64 { return "".clone() }
+    let (host, path) = cookie_url_host_path(url)
+    let now: i64 = now_s().to_i64()
+    browser_cookie_header_for(cookies, host, path, now)
+}
+
+/// Applies all Set-Cookie headers collected during a source request chain and persists the jar.
+pub fn source_cookie_store_events(source_id: str, events: Vec<SourceSetCookie>) needs { sql.Db, std.sys.Clock } {
+    if source_id.len() == 0u64 || events.len() == 0u64 { return }
+    let cookies: Vec<BrowserCookie> = source_cookie_load(source_id.clone())
+    let now: i64 = now_s().to_i64()
+    let next: Vec<BrowserCookie> = cookies.clone()
+    for i in 0..events.len() {
+        let ev: SourceSetCookie = events[i].clone()
+        next = browser_cookie_apply(next, ev.header, ev.url, now)
+    }
+    source_cookie_save(source_id, next)
+}
+
+pub fn source_cookies_clear(source_id: str) -> bool needs { sql.Db } {
+    let key: str = source_cookie_key(source_id)
+    try {
+        sql.exec("DELETE FROM app_setting WHERE key = ?", [sql.text(key)])?
+        true
+    } catch { _ => false }
+}

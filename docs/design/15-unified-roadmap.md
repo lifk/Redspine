@@ -1,7 +1,7 @@
 # 15 — Unified Roadmap & Gap Analysis (Grimmory + OpenBooks + Mihon + LNReader)
 
 **Status:** living roadmap · updated 2026-12-30  
-**Baseline:** current working tree as of 2026-12-29; Blood pinned to **v0.0.26** (M42).
+**Baseline:** current working tree as of 2026-12-30; Blood pinned to **v0.0.28** (M60).
 **Core engineering rule:** **Blood-first.** Keep as much of Redspine in pure Blood as possible (UI, state, parsers, layout, business logic); use tiny C/JNI/Java host bridges only where Android/OS APIs have no Blood path. Before every big implementation, check GitHub (`topic:blood-lang`, `awesome-blood`, Blood Bank, and recent `docs/research/*` notes) for OSS Blood projects to borrow ideas or patterns from (re-verifying compatibility against the pinned Blood version).  
 **Related:** [08-roadmap.md](08-roadmap.md), [14-manga-and-light-novels.md](14-manga-and-light-novels.md), [17-feature-ux-parity-roadmap.md](17-feature-ux-parity-roadmap.md), [gap-register.md](../gap-register.md), [ideas.md](../ideas.md), [port-source-plugin skill](../../.agents/skills/port-source-plugin/SKILL.md).
 
@@ -71,6 +71,7 @@ The clearest remaining gaps are now product depth and hardening rather than arch
 | 4.3 | `[DONE]` | **Direct public-domain sources (no IRC needed)** | Added built-in opt-in `gutendex-books` **v1.0.0** JSON source (Project Gutenberg via Gutendex API, `media_kind: "book"`). | — | S |
 | 4.4 | `[PARTIAL]` | **Accessibility (TalkBack) & hardware-device QA** | Expanded click descriptions/labels, 200% font clamp, reduce motion, English/Spanish/Arabic i18n and RTL detection are in place; M53 exposes shared UI through an Android `AccessibilityNodeProvider` (verified by `uiautomator dump` and 44pt target checks), adds Arabic/Spanish secondary-copy overflow screenshots, and automates portrait/landscape/fold/tablet/process-death QA. M54 integrated and completed the 30-minute soak inside the live-server QA fixture (167 cycles, 1808s, stable PID, crash-free, peak PSS 121.7 MB). Written manual TalkBack sign-off and remaining secondary-copy/widget font-scale polish (deferred) remain before v1 tag. | Run manual TalkBack checklist; finish remaining secondary-copy/widget font-scale polish. | M |
 | 4.5 | `[DONE]` | **Blood v0.0.26 upgrade** | Upgraded 2026-12-29 (M42): pin/locks to v0.0.25 → v0.0.26, explicit manifest deps, root CLI wrappers in `packages/cli`, refreshed Android host/headers preserving local hooks, full offline gate **PASS=20 FAIL=0** and Android core **56/56**. | — | M |
+| 4.6 | `[DONE]` | **Blood v0.0.28 upgrade + community hardening** | Upgraded 2026-12-30 (M60, across v0.0.27+v0.0.28): AWS-LC toolchain, root Grant source, `.Random` seeding, refreshed Android host, CLI caps fix, source mirror fallbacks, per-source Cookie jar, extended CSS selectors, ComicInfo Publisher/BMP sniff; server **77/77**, full gate **PASS=22 FAIL=0** (see [M60](../measurements/M60-blood-0.0.28-upgrade-community.md)). | — | M |
 
 ---
 

@@ -1,7 +1,7 @@
 # 17 — Feature & UX Parity Roadmap (vs Mihon and LNReader)
 
 **Status:** living roadmap · created 2026-12-29  
-**Baseline:** commit `0dc2b83` / release **0.2.144** (Blood pinned to **v0.0.26**).  
+**Baseline:** commit `0dc2b83` / release **0.2.144** (Blood pinned to **v0.0.28** since M60).  
 **Source:** three read-only comparison audits against Mihon `main` (`/tmp/opencode/mihon`) and LNReader `master` (2.1.5 + plugin repo), synthesized with the current Redspine codebase.  
 **Related:** [15-unified-roadmap.md](15-unified-roadmap.md), [14-manga-and-light-novels.md](14-manga-and-light-novels.md), [13-screen-catalog.md](13-screen-catalog.md), [11-visual-revamp-obsidian-crimson.md](11-visual-revamp-obsidian-crimson.md), [18-blood-android-performance-survey-2026-12-29.md](../research/18-blood-android-performance-survey-2026-12-29.md).
 
@@ -408,7 +408,7 @@
 
 ## Cross-cutting verification for every slice
 
-1. **Blood-first:** pure Blood model/UI/parsers; host bridges only for OS APIs (storage, notifications, TTS, biometrics, intents, WebView if P5.4 approved). No `let mut`; floats `0.0`, never `0.0f`. Keep Blood pinned to v0.0.26 until a deliberate upgrade.
+1. **Blood-first:** pure Blood model/UI/parsers; host bridges only for OS APIs (storage, notifications, TTS, biometrics, intents, WebView if P5.4 approved). No `let mut`; floats `0.0`, never `0.0f`. Keep Blood pinned to v0.0.28 until a deliberate upgrade.
 2. **Client model tests:** `cd packages/client && $HOME/.blood/bin/blood test src/model_tests.blood --engine vm` (add new tests for every model/pref/search/progress slice; keep existing 121+ green).
 3. **Android core tests:** `BLOOD_BIN=$HOME/.blood/bin/blood bash packages/android/run-tests.sh`.
 4. **Server tests/gate:** affected server tests + `REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 REDSPINE_SKIP_ANDROID=1 bash scripts/verify-m2.sh` (expect PASS=20+ per current gate).

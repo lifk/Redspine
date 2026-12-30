@@ -1,0 +1,57 @@
+/// Unit tests for the persistent source Cookie jar helpers.
+namespace redspine_server
+
+test "source cookie store persists events in app_setting and clears" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec("CREATE TABLE app_setting (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)", [])?
+        assert source_cookie_header("demo".clone(), "https://api.example.com/search?q=x".clone()) == ""
+        let events: Vec<SourceSetCookie> = Vec.new<SourceSetCookie>()
+        events.push(SourceSetCookie { url: "https://api.example.com/search?q=x".clone(), header: "sid=abc; Path=/; Max-Age=3600; HttpOnly; Secure".clone() })
+        events.push(SourceSetCookie { url: "https://api.example.com/search?q=x".clone(), header: "pref=dark; Path=/".clone() })
+        source_cookie_store_events("demo".clone(), events)
+        let header: str = source_cookie_header("demo".clone(), "https://api.example.com/chapters".clone())
+        assert header.contains("sid=abc") && header.contains("pref=dark")
+        assert source_cookie_header("other".clone(), "https://api.example.com/chapters".clone()) == ""
+        assert source_cookies_clear("demo".clone())
+        assert source_cookie_header("demo".clone(), "https://api.example.com/chapters".clone()) == ""
+    }
+}
+test "browser_cookie_header scopes domain host-only path and expiry" {
+    let jar: Vec<BrowserCookie> = Vec.new<BrowserCookie>()
+    jar.push(BrowserCookie {
+        name: "sid".clone(), value: "abc".clone(), domain: "example.com".clone(), path: "/".clone(),
+        expires_at: 200i64, secure: true, host_only: false,
+    })
+    jar.push(BrowserCookie {
+        name: "tok".clone(), value: "1".clone(), domain: "api.example.com".clone(), path: "/api".clone(),
+        expires_at: 400i64, secure: true, host_only: true,
+    })
+    let both: str = browser_cookie_header_for(jar.clone(), "api.example.com".clone(), "/api/chapters".clone(), 100i64)
+    assert both.contains("sid=abc") && both.contains("tok=1")
+    assert browser_cookie_header_for(jar.clone(), "api.example.com".clone(), "/other".clone(), 100i64) == "sid=abc"
+    assert browser_cookie_header_for(jar.clone(), "www.example.com".clone(), "/api".clone(), 100i64) == "sid=abc"
+    assert browser_cookie_header_for(jar.clone(), "api.example.com".clone(), "/api/chapters".clone(), 250i64) == "tok=1"
+    assert browser_cookie_header_for(jar.clone(), "api.example.com".clone(), "/api/chapters".clone(), 500i64) == ""
+    assert browser_cookie_header_for(jar.clone(), "unrelated.org".clone(), "/api".clone(), 100i64) == ""
+}
+
+test "browser_cookie_apply parses attributes updates and deletes cookies" {
+    let empty: Vec<BrowserCookie> = Vec.new<BrowserCookie>()
+    let added: Vec<BrowserCookie> = browser_cookie_apply(empty.clone(), "sid=abc; Path=/api; Max-Age=60; HttpOnly; Secure".clone(), "https://api.example.com/api/login".clone(), 1000i64)
+    assert added.len() == 1u64
+    assert added[0u64].name == "sid" && added[0u64].value == "abc"
+    assert added[0u64].domain == "api.example.com" && added[0u64].host_only
+    assert added[0u64].path == "/api" && added[0u64].expires_at == 1060i64 && added[0u64].secure
+    let updated: Vec<BrowserCookie> = browser_cookie_apply(added.clone(), "sid=next; Path=/api; Max-Age=120".clone(), "https://api.example.com/api/x".clone(), 1010i64)
+    assert updated.len() == 1u64 && updated[0u64].value == "next" && updated[0u64].expires_at == 1130i64
+    let deleted: Vec<BrowserCookie> = browser_cookie_apply(updated.clone(), "sid=gone; Path=/api; Max-Age=0".clone(), "https://api.example.com/api/x".clone(), 1020i64)
+    assert deleted.len() == 0u64
+    let wrong_domain: Vec<BrowserCookie> = browser_cookie_apply(empty.clone(), "other=1; Domain=evil.com; Path=/".clone(), "https://api.example.com/".clone(), 1000i64)
+    assert wrong_domain.len() == 0u64
+    let domain_ok: Vec<BrowserCookie> = browser_cookie_apply(empty.clone(), "shared=1; Domain=.example.com; Path=/".clone(), "https://api.example.com/".clone(), 1000i64)
+    assert domain_ok.len() == 1u64 && !domain_ok[0u64].host_only && domain_ok[0u64].domain == "example.com"
+    let invalid: Vec<BrowserCookie> = browser_cookie_apply(empty.clone(), "bad name=1; Path=/".clone(), "https://api.example.com/".clone(), 1000i64)
+    assert invalid.len() == 0u64
+    let default_path: Vec<BrowserCookie> = browser_cookie_apply(empty.clone(), "pref=dark".clone(), "https://site.example/a/b/c".clone(), 1000i64)
+    assert default_path.len() == 1u64 && default_path[0u64].path == "/a/b"
+}

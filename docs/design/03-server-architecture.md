@@ -1,14 +1,14 @@
 # 03 — Server architecture (Blood-first)
 
-**Status:** living architecture contract · updated 2026-12-29 (originally drafted 2026-12-22; current layout/status also summarized in [DEVELOPMENT](../DEVELOPMENT.md))  
+**Status:** living architecture contract · updated 2026-12-30 (originally drafted 2026-12-22; current layout/status also summarized in [DEVELOPMENT](../DEVELOPMENT.md))  
 **Depends on:** [01-product](01-product.md), [02-domain-model](02-domain-model.md), [07-api-contract](07-api-contract.md).  
-**Research input:** [07-blood-v0.0.19-release](../research/07-blood-v0.0.19-release.md) (historical initial evaluation), [17-blood-ecosystem-2026-12-29](../research/17-blood-ecosystem-2026-12-29.md) and [M42](../measurements/M42-blood-0.0.26-upgrade.md) (current v0.0.26 upgrade; [M41](../measurements/M41-blood-0.0.25-upgrade.md) previous), [03-acquisition-and-metadata](../research/03-acquisition-and-metadata.md), [06-rune-platform](../research/06-rune-platform.md) (fallback/donor evidence only).
+**Research input:** [07-blood-v0.0.19-release](../research/07-blood-v0.0.19-release.md) (historical initial evaluation), [19-blood-ecosystem-2026-12-30](../research/19-blood-ecosystem-2026-12-30.md) and [M60](../measurements/M60-blood-0.0.28-upgrade-community.md) (current v0.0.28 upgrade; [M42](../measurements/M42-blood-0.0.26-upgrade.md) previous), [03-acquisition-and-metadata](../research/03-acquisition-and-metadata.md), [06-rune-platform](../research/06-rune-platform.md) (fallback/donor evidence only).
 
 ---
 
 ## 1. Shape
 
-Redspine is a **Blood-first** workspace. The server, shared client, sync-store, Web host, Android app/reader and acquisition code are written in **Blood** (currently pinned to **v0.0.26**, upgraded 2026-12-29; originally started on v0.0.19 — see [M42](../measurements/M42-blood-0.0.26-upgrade.md) and [M41](../measurements/M41-blood-0.0.25-upgrade.md)). Rust/Rune are not part of the runtime baseline; they are donor code for ports and a gated fallback UI option only (ADR-014/016).
+Redspine is a **Blood-first** workspace. The server, shared client, sync-store, Web host, Android app/reader and acquisition code are written in **Blood** (currently pinned to **v0.0.28**, upgraded 2026-12-30 — see [M60](../measurements/M60-blood-0.0.28-upgrade-community.md), [M42](../measurements/M42-blood-0.0.26-upgrade.md) and [M41](../measurements/M41-blood-0.0.25-upgrade.md); originally started on v0.0.19). Rust/Rune are not part of the runtime baseline; they are donor code for ports and a gated fallback UI option only (ADR-014/016).
 
 ```text
  Shared client (Web wasm + Android shared shell) ──HTTPS──┐
@@ -34,7 +34,7 @@ Redspine is a **Blood-first** workspace. The server, shared client, sync-store, 
 2. **No Rust/Rune in the baseline build.** The server binary, web bundle and Android APK must build from the Blood workspace plus system/native libraries, without requiring Rust or Rune. Rune may return only as an explicit, spike-gated fallback UI decision (ADR-016), never silently.
 3. **Security boundaries use audited native code where Blood's own crypto is not ready.** Inbound TLS terminates at Caddy/nginx; outbound TLS (providers, IRC) and password/token KDF use audited native libraries through FFI until Blood's crypto/TLS are audited. Blood's `std.crypto.Argon2` is used in tests/development layers so we exercise it, not as the production KDF (doc 03 §8, research 07).
 4. **Every gap has an owner and a register entry.** `docs/gap-register.md` lists each built/ported/wrapped gap, why, source/licence, tests and removal trigger. Adding an FFI dependency requires an ADR update.
-5. **Pin the compiler.** Blood is early pre-alpha with no backward compatibility before 1.0; the workspace pins one compiler version (currently **v0.0.26** in `.blood-version`/`workspace.blood`; v0.0.19 was the initial pin) and upgrades in dedicated commits with all golden tests and builds (server, wasm, Android).
+5. **Pin the compiler.** Blood is early pre-alpha with no backward compatibility before 1.0; the workspace pins one compiler version (currently **v0.0.28** in `.blood-version`/`workspace.blood`; v0.0.19 was the initial pin) and upgrades in dedicated commits with all golden tests and builds (server, wasm, Android).
 
 ---
 
@@ -44,7 +44,7 @@ As built (2026-12-27) the root workspace contains one Blood toolchain pin and th
 
 ```text
 redspine/
-├── .blood-version / workspace.blood   pinned Blood v0.0.26 (members + native grants)
+├── .blood-version / workspace.blood   pinned Blood v0.0.28 (members + native grants)
 ├── package.lock                       single root lockfile
 ├── packages/
 │   ├── server/                        pkg/http API, sql.sqlite schema/migrations/services,
@@ -80,7 +80,7 @@ The initial sketch's responsibilities are preserved, just organized differently:
 
 | Layer | Blood choice | Notes / gaps to build or port |
 |---|---|---|
-| Compiler/toolchain | **Blood v0.0.26** (current pin, upgraded 2026-12-29; Linux x86-64-v3 build; Clang 16+ at build time; M42) | Early pre-alpha; checksum-verified release archive or self-built from source; no auto-update. |
+| Compiler/toolchain | **Blood v0.0.28** (current pin, upgraded 2026-12-30; Linux x86-64-v3 build; Clang 16+ at build time; M60) | Early pre-alpha; checksum-verified release archive or self-built from source; no auto-update. |
 | HTTP server/API | **`pkg/http`** HTTP/1.1 + HTTP/2 server, routing, `@derive(http.Api)`, cookies, SSE, streaming, OpenAPI | Implemented in `packages/server` behind Caddy/nginx; problem+json, Range/ETag/304/416, strict JSON and static `/view` CSP are wired. Verify keep-alive/cookie/CSRF behavior under load. |
 | Outbound HTTPS | **Native TLS egress** (`packages/egress`, OpenSSL via FFI) behind an `http.Tls` service seam | Implemented for metadata providers and IRC; `pkg/http/tls` (unaudited Blood TLS) is not used for production auth/provider egress. |
 | SQLite | **`bsqlite` + `sql` + `sql.sqlite`** (pure Blood; SQLite 3 format, WAL, transactions, savepoints, triggers, reader pool, prepared-statement LRU) | Verified FTS5 probe. Writer: `synchronous=FULL` (not NORMAL), foreign_keys ON, explicit clock; avoid unsupported SQL (no recursive CTE, RIGHT/FULL/NATURAL joins, GLOB/REGEXP/MATCH, custom collations, non-FTS5 virtual tables, UTF-16, general correlated subqueries, virtual columns). |
@@ -108,9 +108,9 @@ For every missing capability, in order:
 
 No "temporary" Rust/Rune dependency in the runtime baseline. Experimental branches may use a donor implementation to generate vectors or compare behavior, but the merged path is Blood + the registered native libraries.
 
-### 3.3 What we knew about Blood v0.0.19 at initial evaluation (2026-12-22; current pin v0.0.26)
+### 3.3 What we knew about Blood v0.0.19 at initial evaluation (2026-12-22; current pin v0.0.28)
 
-*Historical baseline: releases v0.0.20–v0.0.26 have since shipped; M42 (2026-12-29) refreshed locks, CLI wrappers and the vendored Android host to v0.0.26, M41 (2026-12-27) refreshed 0.0.25, and v0.0.24 split `pkg/ui` into color/motion/gpu helpers noted in [research 15](../research/15-blood-ecosystem-2026-12-27.md). The facts below describe the initial evaluation only.*
+*Historical baseline: releases v0.0.20–v0.0.26 have since shipped; M60 (2026-12-30) upgraded to v0.0.28 across v0.0.27+v0.0.28 (AWS-LC, explicit TLS/crypto capabilities, `.Random` seeding) and M42 (2026-12-29) upgraded v0.0.26, M41 (2026-12-27) refreshed 0.0.25, and v0.0.24 split `pkg/ui` into color/motion/gpu helpers noted in [research 15](../research/15-blood-ecosystem-2026-12-27.md). The facts below describe the initial evaluation only.*
 
 Hands-on verification (research 07): checksum-verified Linux archive, compiler ran, native hello binary built in ~0.4 s, public packages fetched and locked, pure-Blood FTS5 probe passed, `@derive(http.Api)` loopback probe passed.
 
@@ -120,7 +120,7 @@ What is still true and shapes this design: early pre-alpha, no backward compatib
 
 ### 3.4 Compiler pin and upgrade policy
 
-- Pin Blood **v0.0.26** (current; originally v0.0.19) in `.blood-version` and `workspace.blood`, plus CI images; install from the checksummed GitHub archive (or build the compiler from the matching tag when reproducibility is needed). Upgrades such as M42 (2026-12-29) and M41 (2026-12-27) are dedicated commits with lock refreshes and full verification.
+- Pin Blood **v0.0.28** (current; originally v0.0.19) in `.blood-version` and `workspace.blood`, plus CI images; install from the checksummed GitHub archive (or build the compiler from the matching tag when reproducibility is needed). Upgrades such as M42 (2026-12-29) and M41 (2026-12-27) are dedicated commits with lock refreshes and full verification.
 - No automatic `blood update` in CI/prod. Upgrades are dedicated commits: bump toolchain + `package.lock`, run `blood check`, `blood test`, `blood lint`, `blood build`, web wasm build, Android APK build, golden vectors, Android/web smoke tests, and `blood bench --compare` before/after; record results.
 - Because 0.x releases can break syntax/APIs, budget upgrade time every release; keep package boundaries small and tests dense (`blood test` runs only affected tests, which makes this cheap).
 
@@ -251,7 +251,7 @@ Schema rules: use only bsqlite-supported SQL (no recursive CTE, RIGHT/FULL/NATUR
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| Blood compiler/language bugs (pre-alpha, ownership-checker gaps, no back-compat; current pin v0.0.26) | High | Medium–High | Pin compiler version; small packages; `blood test`/property tests/golden vectors; avoid clever compiler features; keep donor implementations for differential tests; scheduled upgrade commits; report bugs upstream; keep backups and rollback binaries. |
+| Blood compiler/language bugs (pre-alpha, ownership-checker gaps, no back-compat; current pin v0.0.28) | High | Medium–High | Pin compiler version; small packages; `blood test`/property tests/golden vectors; avoid clever compiler features; keep donor implementations for differential tests; scheduled upgrade commits; report bugs upstream; keep backups and rollback binaries. |
 | `pkg/ui` Android host/packaging too immature (manual C23/Vulkan/JNI, no turnkey APK, text/a11y/keyboard gaps) | Medium–High | High (app UI) | Spike S4 first (build/install minimal APK, text/IME/touch/a11y/perf). Build/port missing host pieces in `android/` + Blood. If irrecoverable, explicit owner decision to use Rune UI for the app while keeping Blood server/core/reader; recorded as ADR-016 fallback. |
 | `pkg/ui` web host too immature for admin | Medium | Medium (admin only) | Spike S5; fallback to Blood `pkg/http` server-rendered HTML + minimal JS, still Blood-first; optimize wasm build/browser matrix. |
 | bsqlite SQL/FTS5/durability limitations or bugs | Medium | High (data) | Stick to supported SQL; `synchronous=FULL`, FK ON, explicit clock, SecureMap keys; our schema + ACID oracle + WAL reader/checkpoint/backup tests; benchmark D1; custom BM25 in Blood; contributefix upstream if needed. |

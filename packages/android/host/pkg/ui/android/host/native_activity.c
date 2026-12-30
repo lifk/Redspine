@@ -38,6 +38,9 @@
 #include "android_renderer.h"
 #include "image_store.h"
 #include "font_assets.h"
+#ifdef BLOOD_ANDROID_VIEW
+#include "a11y_announce.h"
+#endif
 
 extern int redspine_android_reader_fullscreen_is_active(void);
 extern void redspine_android_reader_gesture_set(int zoom_pct, int pan_x_dp, int pan_y_dp);
@@ -243,6 +246,8 @@ typedef struct BloodAndroidHost {
     // Local references borrowed only during the JNI tick call.
     JNIEnv                     *view_env;
     jbooleanArray               surface_live;
+    bool                        a11y_enabled;
+    BloodAndroidAnnouncements   announcements;
 #endif
 } BloodAndroidHost;
 
@@ -600,6 +605,9 @@ static bool blood_android_unpin(BloodAndroidHost *host) {
             free(host->a11y_payload);
             host->a11y_payload = NULL;
             host->a11y_payload_len = 0;
+#ifdef BLOOD_ANDROID_VIEW
+            blood_android_announce_close(&host->announcements);
+#endif
             for (uint32_t id = 1; id <= ANDROID_IMAGE_SLOTS; id++) android_image_release(&host->images, id);
             free(host);
             return false;
@@ -1785,6 +1793,22 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_font_metrics(
     }
     (void)blood_android_unpin(s);
     return written;
+}
+
+// Return 0 so pkg/ui/field/offsets.blood falls back to bidi_offsets over blood_ui_measure_text.
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_field_offsets(
+    uint64_t host,
+    const uint8_t *text_ptr,
+    uint64_t text_len,
+    float size_pt,
+    uint64_t face,
+    const uint64_t *bytes_ptr,
+    uint64_t bytes_len,
+    float *out_ptr,
+    uint64_t out_len) {
+    (void)host; (void)text_ptr; (void)text_len; (void)size_pt; (void)face;
+    (void)bytes_ptr; (void)bytes_len; (void)out_ptr; (void)out_len;
+    return 0uLL;
 }
 
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_window_display(

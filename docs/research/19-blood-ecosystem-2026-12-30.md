@@ -3,7 +3,7 @@
 **Date:** 2026-12-30  
 **Scope:** daily Redspine check: latest Blood release/tag vs `.blood-version`, community/ecosystem changes since [note 17](17-blood-ecosystem-2026-12-29.md), and new/updated Blood skills/docs.  
 **Tags:** `[V]` checked via API/local files, `[C]` upstream/README claim not independently re-run, `[I]` recommendation.  
-**Baseline:** Redspine pinned to **Blood v0.0.26**; latest published release is **v0.0.27** (note 18 is the separate Android performance survey).
+**Baseline:** Redspine pinned to **Blood v0.0.26** when this note was first written; latest published release was **v0.0.27** (note 18 is the separate Android performance survey). **Late update:** Blood **v0.0.28** was released later on 2026-12-30 and applied together with v0.0.27 in M60 — see §6.
 
 ---
 
@@ -85,3 +85,13 @@ If the manifest still has `toolchain: "0.0.26"` with root `Grant` entries, add `
 - Local skill refresh from dev to `~/.config/opencode/skills/blood/` (`0.0.27-dev-2026-12-30`); updated `docs/agents/blood-reference.md`.
 - Topic total **1,739** / pushed-since-12-29 slice; `https://awesome-blood.pages.dev/data/compat.json` (updated 2026-12-30T07:59Z, Blood 0.0.27, 253 results); repo metadata/READMEs/feeds/releases for `Blood-Libs/*`, `ilyasakin/bloodpdf`, `luisfelipeluis49/blood-pdf`, `dallas-ng/bsoup`, `sickerine/sic`, `vinny/bloodread`, `vinny/blood-android-fs`, `DE5DES/just-manga`, `adonm/vixen`, `AhmetSIRIM/biopsy`, `consolelabs/bloodbank`.
 - Local manifests: `.blood-version`/`workspace.blood` (`0.0.26`), `blood --version` (`0.0.26`), `packages/cli/package.blood` and `packages/metadata/package.blood` capability grants.
+
+---
+
+## 6. Late update — Blood v0.0.28 released and applied (2026-12-30, M60)
+
+- **v0.0.28 released** 2026-12-30T09:29:24Z (tag commit `c3b7430d145ebedb7248e0b92a86780d14c8c211`). It removes `crypto.openssl`/`tls.openssl` and replaces them with pinned AWS-LC `crypto.awslc`/`tls.awslc` (AWS-LC v5.19.0-1 + Argon2, TLS 1.3 server; offline archive fetched on first target build), adds smooth wheel-notch scrolling/word-boundary punctuation, otel User-Agent, and 4 removed/3 changed/46 added public symbols (see release `UPGRADE.md`).
+- **M60 applied v0.0.26 → v0.0.28 directly**: toolchain/lock/tag bump, root `Grant.source: .Blood`, `.Random` caps/grants/test providers for `sql.sqlite`/`bsqlite`, illegal inner `sql.sqlite.Open` provide fix, refreshed vendored Android host/headers (a11y announce, `blood_ui_field_offsets` fallback) preserving Redspine gesture/texture/text hooks. Redspine's egress OpenSSL FFI was kept (no direct tls/crypto package swap).
+- **Community follow-ups adopted:** source endpoint `fallback_urls` mirror fallback with allowlist validation/aggregated errors (`openpanama`), persistent per-source Cookie jar from Set-Cookie across redirects cleared on delete (`blood-cookie`), sibling combinators + structural pseudo-classes + `:not()` in the HTML selector engine (`bsoup` v0.3.3), ComicInfo `Publisher` + BMP dimension sniffing (`bloodread`/`bloodfile`), and explicit `caps`/`test_caps` in `packages/cli/package.blood` to fix the Bank no-install.
+- **Verification:** `blood check` OK; server **77/77** (sources 19/19, sources_html 19/19, source_cookie 3/3, CBZ 4/4, API 22/22), client **150/150**, sync-store **11/11**, egress **4/4**, metadata **8/8**, live suites **78/86/120/33**, TLS **21/21**, backup **26**, Calibre **3 works**, web smoke OK, offline gate **PASS=20 FAIL=0**, full gate with Android **PASS=22 FAIL=0**, Android core **56/56**, APK 0.2.163 SHA-256 `7c294c359855e8e90b1673bf4c11ea6613371e03640cb2c8ba92a105057b9b9d`. See [M60](../measurements/M60-blood-0.0.28-upgrade-community.md).
+- **Still open from this note:** RSS/Atom/JSON Feed discovery (`web-feeds`), source cookie inspection/clear UI, richer source diagnostics, archive/SAF donor pieces from `bloodfile`/`bloodread`, and Bank re-index to confirm `redspine_cli`/`redspine_android`.

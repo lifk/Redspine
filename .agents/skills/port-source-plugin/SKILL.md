@@ -53,10 +53,13 @@ Prefer `descriptor_type: "json"` whenever a clean public JSON API exists; fall b
 - **HTML descriptors:** `html_search`, `html_chapters`, `html_pages` (plus optional `html_popular` and `html_latest` with `{page}`).
 - **JSON descriptors:** `search`, `chapters`, `pages` (plus optional `popular` and `latest`).
 - **Optional filter sheets:** top-level `filters: { genres?: [{label, value?}], statuses?: [{label, value?}], orders?: [{label, value?}] }`; use `{genre}`, `{status}`, `{order}` placeholders in search/popular/latest URLs (values are URL-encoded; omitted selections become empty strings).
+- **Optional mirror fallbacks:** add `"fallback_urls": ["https://mirror.example/..."]` (max 8) to any JSON/HTML search/popular/latest/chapters/pages endpoint spec. Mirrors use the same placeholders, must appear in `manifest.allowed_hosts`, and are tried in order when the primary fails; total failure reports each mirror's error.
+- **Persistent cookies:** the server automatically stores `Set-Cookie` values per source (scoped by domain/path/`Max-Age`, cleared when the source is deleted) and sends matching `Cookie` headers on later source requests — descriptors need no cookie configuration, and Cloudflare/login cookies survive across search/chapter/page fetches.
 
 ### Common Redspine gotchas
 - `render_url_template` **percent-encodes** `{query}`, `{id}`, and `{chapter_id}` (so `/` in an extracted ID becomes `%2F`). Prefer bare slugs or verify how the target server accepts encoded paths.
 - `exec_search_html` skips blank-title items and deduplicates repeated `remote_id`s, but still pick the cleanest card selector (`div.series-card`, `div.novel-item`, etc.) for speed.
+- HTML selectors support tag/`#id`/`.class`, attribute operators (`=`, `*=`, `^=`, `$=`, `~=`, `|=`) and presence, combinators (` `, `>`, `+`, `~`), comma lists, and structural pseudo-classes `:first-child`, `:last-child`, `:only-child`, `:nth-child(odd|even|N)`, `:not(<simple>)`.
 - Keep `packages/client/src/model.blood`'s `builtin_source_templates()` **byte-identical** to minified `plugins/*.json` when shipping a built-in opt-in template.
 
 ## 4. Validate and test

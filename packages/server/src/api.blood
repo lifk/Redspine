@@ -2499,12 +2499,16 @@ fn handle_source_search(req: http.Request) -> http.Response
     } else {
         Option.None
     }
-    let endpoint_url: str = match html_spec {
+    let endpoint_url: str = match html_spec.clone() {
         .Some(s) => s.url.clone(),
         .None => desc.search.url.clone(),
     }
-    let rendered: str = render_filtered_url_template(endpoint_url, query, "".clone(), "".clone(), genre, status, order)
-    let body: str = match fetch_source_text_typed(rendered, source.allowed_hosts.clone(), dtype == "html") {
+    let fallback_urls: Vec<str> = match html_spec.clone() {
+        .Some(s) => s.fallback_urls.clone(),
+        .None => desc.search.fallback_urls.clone(),
+    }
+    let rendered_urls: Vec<str> = render_url_candidates(endpoint_url, fallback_urls, query.clone(), "".clone(), "".clone(), genre.clone(), status.clone(), order.clone(), 0u64)
+    let body: str = match fetch_source_text_for(source.clone(), rendered_urls, dtype == "html") {
         .Ok(b) => b,
         .Err(e) => return source_fetch_problem(e),
     }
@@ -2577,8 +2581,11 @@ fn handle_source_feed(req: http.Request, feed: str) -> http.Response
                 .None => return problem_response(404u16, "Not Found", "source_feed_unavailable", "source does not define a ${feed} feed"),
             },
         }
-        let rendered: str = render_browse_url_template(render_filtered_url_template(spec.url.clone(), "".clone(), "".clone(), "".clone(), genre.clone(), status.clone(), order.clone()), page)
-        let body: str = match fetch_source_text_typed(rendered, source.allowed_hosts.clone(), dtype == "html") {
+        let rendered_urls: Vec<str> = render_url_candidates(
+            spec.url.clone(), spec.fallback_urls.clone(), "".clone(), "".clone(), "".clone(),
+            genre.clone(), status.clone(), order.clone(), page,
+        )
+        let body: str = match fetch_source_text_for(source.clone(), rendered_urls, dtype == "html") {
             .Ok(b) => b,
             .Err(e) => return source_fetch_problem(e),
         }
@@ -2608,8 +2615,11 @@ fn handle_source_feed(req: http.Request, feed: str) -> http.Response
             desc.search.clone()
         },
     }
-    let rendered_json: str = render_browse_url_template(render_filtered_url_template(spec_json.url.clone(), "".clone(), "".clone(), "".clone(), genre.clone(), status.clone(), order.clone()), page)
-    let body_json: str = match fetch_source_text_typed(rendered_json, source.allowed_hosts.clone(), dtype == "html") {
+    let rendered_json_urls: Vec<str> = render_url_candidates(
+        spec_json.url.clone(), spec_json.fallback_urls.clone(), "".clone(), "".clone(), "".clone(),
+        genre.clone(), status.clone(), order.clone(), page,
+    )
+    let body_json: str = match fetch_source_text_for(source.clone(), rendered_json_urls, dtype == "html") {
         .Ok(b) => b,
         .Err(e) => return source_fetch_problem(e),
     }
@@ -2670,12 +2680,19 @@ fn handle_source_chapters(req: http.Request) -> http.Response
     } else {
         Option.None
     }
-    let endpoint_url: str = match html_spec {
+    let endpoint_url: str = match html_spec.clone() {
         .Some(s) => s.url.clone(),
         .None => desc.chapters.url.clone(),
     }
-    let rendered: str = render_url_template(endpoint_url, "".clone(), remote_id.clone(), "".clone())
-    let page_body: str = match fetch_source_text_typed(rendered, source.allowed_hosts.clone(), dtype == "html") {
+    let fallback_urls: Vec<str> = match html_spec.clone() {
+        .Some(s) => s.fallback_urls.clone(),
+        .None => desc.chapters.fallback_urls.clone(),
+    }
+    let rendered_urls: Vec<str> = render_url_candidates(
+        endpoint_url, fallback_urls, "".clone(), remote_id.clone(), "".clone(),
+        "".clone(), "".clone(), "".clone(), 0u64,
+    )
+    let page_body: str = match fetch_source_text_for(source.clone(), rendered_urls, dtype == "html") {
         .Ok(b) => b,
         .Err(e) => return source_fetch_problem(e),
     }
@@ -2765,12 +2782,19 @@ fn handle_source_pages(req: http.Request) -> http.Response
     } else {
         Option.None
     }
-    let endpoint_url: str = match html_spec {
+    let endpoint_url: str = match html_spec.clone() {
         .Some(s) => s.url.clone(),
         .None => desc.pages.url.clone(),
     }
-    let rendered: str = render_url_template(endpoint_url, "".clone(), series_id, chapter_id.clone())
-    let body: str = match fetch_source_text_typed(rendered, source.allowed_hosts.clone(), dtype == "html") {
+    let fallback_urls: Vec<str> = match html_spec.clone() {
+        .Some(s) => s.fallback_urls.clone(),
+        .None => desc.pages.fallback_urls.clone(),
+    }
+    let rendered_urls: Vec<str> = render_url_candidates(
+        endpoint_url, fallback_urls, "".clone(), series_id, chapter_id.clone(), "".clone(),
+        "".clone(), "".clone(), 0u64,
+    )
+    let body: str = match fetch_source_text_for(source.clone(), rendered_urls, dtype == "html") {
         .Ok(b) => b,
         .Err(e) => return source_fetch_problem(e),
     }
@@ -2841,7 +2865,7 @@ enum SourceChapterFetchError {
 
 /// Runs the optional two-step AJAX chapter fetch for HTML descriptors.
 fn resolve_chapters_fetch_body(source: StoredSource, spec: HtmlEndpointSpec, page_body: str) -> Result<str, SourceChapterFetchError>
-    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    needs { sql.Db, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
     if !chapters_ajax_configured(spec.clone()) {
         return Result.Ok(page_body.clone())
     }
@@ -2853,7 +2877,8 @@ fn resolve_chapters_fetch_body(source: StoredSource, spec: HtmlEndpointSpec, pag
         .Ok(()) => (),
         .Err(detail) => return Result.Err(SourceChapterFetchError.Fetch { err: SourceFetchError.Blocked { detail: detail } }),
     }
-    match fetch_source_text_typed(ajax_url, source.allowed_hosts.clone(), true) {
+    let ajax_urls: Vec<str> = [ajax_url].to_vec()
+    match fetch_source_text_for(source.clone(), ajax_urls, true) {
         .Ok(v) => Result.Ok(v),
         .Err(e) => Result.Err(SourceChapterFetchError.Fetch { err: e }),
     }
@@ -2861,7 +2886,7 @@ fn resolve_chapters_fetch_body(source: StoredSource, spec: HtmlEndpointSpec, pag
 
 /// Shared chapter fetch path: descriptor decode, validated HTTPS fetch, JSON/HTML executor.
 fn source_fetch_chapter_items(source: StoredSource, remote_id: str) -> Result<Vec<SourceChapterItem>, SourceChapterFetchError>
-    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    needs { sql.Db, std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
     let desc: SourceDescriptor = match source_decode_descriptor(source) {
         .Some(d) => d,
         .None => return Result.Err(SourceChapterFetchError.Parse { detail: "source descriptor is invalid".clone() }),
@@ -2875,12 +2900,19 @@ fn source_fetch_chapter_items(source: StoredSource, remote_id: str) -> Result<Ve
     } else {
         Option.None
     }
-    let endpoint_url: str = match html_spec {
+    let endpoint_url: str = match html_spec.clone() {
         .Some(s) => s.url.clone(),
         .None => desc.chapters.url.clone(),
     }
-    let rendered: str = render_url_template(endpoint_url, "".clone(), remote_id, "".clone())
-    let page_body: str = match fetch_source_text_typed(rendered, source.allowed_hosts.clone(), dtype == "html") {
+    let fallback_urls: Vec<str> = match html_spec.clone() {
+        .Some(s) => s.fallback_urls.clone(),
+        .None => desc.chapters.fallback_urls.clone(),
+    }
+    let rendered_urls: Vec<str> = render_url_candidates(
+        endpoint_url, fallback_urls, "".clone(), remote_id, "".clone(), "".clone(),
+        "".clone(), "".clone(), 0u64,
+    )
+    let page_body: str = match fetch_source_text_for(source.clone(), rendered_urls, dtype == "html") {
         .Ok(b) => b,
         .Err(e) => return Result.Err(SourceChapterFetchError.Fetch { err: e }),
     }
@@ -3222,8 +3254,11 @@ fn source_backfill_missing_cover(work_id: str, remote_id: str, source: StoredSou
         let searched: Vec<SourceSearchItem> = if dtype == "html" {
             match desc.html_search.clone() {
                 .Some(spec) => {
-                    let rendered: str = render_url_template(spec.url.clone(), title.clone(), "".clone(), "".clone())
-                    match fetch_source_text_typed(rendered, hosts.clone(), true) {
+                    let urls: Vec<str> = render_url_candidates(
+                        spec.url.clone(), spec.fallback_urls.clone(), title.clone(), "".clone(), "".clone(),
+                        "".clone(), "".clone(), "".clone(), 0u64,
+                    )
+                    match fetch_source_text_for(source.clone(), urls, true) {
                         .Ok(body) => match exec_search_html(source.id.clone(), body, spec) {
                             .Ok(v) => v,
                             .Err(_) => Vec.new<SourceSearchItem>(),
@@ -3234,8 +3269,11 @@ fn source_backfill_missing_cover(work_id: str, remote_id: str, source: StoredSou
                 .None => Vec.new<SourceSearchItem>(),
             }
         } else if desc.search.url.trim().len() > 0u64 && desc.search.items_path.trim().len() > 0u64 {
-            let rendered: str = render_url_template(desc.search.url.clone(), title.clone(), "".clone(), "".clone())
-            match fetch_source_text_typed(rendered, hosts.clone(), false) {
+            let urls: Vec<str> = render_url_candidates(
+                desc.search.url.clone(), desc.search.fallback_urls.clone(), title.clone(), "".clone(), "".clone(),
+                "".clone(), "".clone(), "".clone(), 0u64,
+            )
+            match fetch_source_text_for(source.clone(), urls, false) {
                 .Ok(body) => match exec_search_json(source.id.clone(), body, desc.search.clone()) {
                     .Ok(v) => v,
                     .Err(_) => Vec.new<SourceSearchItem>(),
@@ -3263,8 +3301,11 @@ fn source_backfill_missing_cover(work_id: str, remote_id: str, source: StoredSou
             }
             match spec_opt {
                 .Some(spec) => {
-                    let rendered: str = render_browse_url_template(render_url_template(spec.url.clone(), "".clone(), "".clone(), "".clone()), 1u64)
-                    match fetch_source_text_typed(rendered, hosts.clone(), true) {
+                    let urls: Vec<str> = render_url_candidates(
+                        spec.url.clone(), spec.fallback_urls.clone(), "".clone(), "".clone(), "".clone(),
+                        "".clone(), "".clone(), "".clone(), 1u64,
+                    )
+                    match fetch_source_text_for(source.clone(), urls, true) {
                         .Ok(body) => match exec_search_html(source.id.clone(), body, spec) {
                             .Ok(v) => v,
                             .Err(_) => Vec.new<SourceSearchItem>(),
@@ -3281,8 +3322,11 @@ fn source_backfill_missing_cover(work_id: str, remote_id: str, source: StoredSou
             }
             match spec_json_opt {
                 .Some(spec) => {
-                    let rendered: str = render_browse_url_template(render_url_template(spec.url.clone(), "".clone(), "".clone(), "".clone()), 1u64)
-                    match fetch_source_text_typed(rendered, hosts.clone(), false) {
+                    let urls: Vec<str> = render_url_candidates(
+                        spec.url.clone(), spec.fallback_urls.clone(), "".clone(), "".clone(), "".clone(),
+                        "".clone(), "".clone(), "".clone(), 1u64,
+                    )
+                    match fetch_source_text_for(source.clone(), urls, false) {
                         .Ok(body) => match exec_search_json(source.id.clone(), body, spec) {
                             .Ok(v) => v,
                             .Err(_) => Vec.new<SourceSearchItem>(),

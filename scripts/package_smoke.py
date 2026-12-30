@@ -24,8 +24,8 @@ WEB_CALLBACKS = [
 ]
 
 UI_GRANTS = [
-    'Grant { via: ["{root}", "ui"], allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }',
-    'Grant { via: ["{root}", "ui.android"], allow_ffi: true }',
+    'Grant { via: ["{root}", "ui"], allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"], source: .Blood }',
+    'Grant { via: ["{root}", "ui.android"], allow_ffi: true, source: .Blood }',
 ]
 
 PACKAGES = [
@@ -38,12 +38,22 @@ PACKAGES = [
     {
         "name": "redspine_sync_store",
         "path": "packages/sync-store",
-        "extra": ["--caps", "Clock,Fs,Stdio"],
+        "extra": ["--caps", "Clock,Fs,Random,Stdio"],
         "grants": [
-            'Grant { via: ["{root}", "sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }',
-            'Grant { via: ["{root}", "spike_sync"], caps: [.Stdio] }',
-            'Grant { via: ["{root}", "sql"], caps: [.Clock] }',
-            'Grant { via: ["{root}", "sql.sqlite"], caps: [.Clock, .Fs, .Stdio] }',
+            'Grant { via: ["{root}", "sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio], source: .Blood }',
+            'Grant { via: ["{root}", "spike_sync"], caps: [.Stdio], source: .Blood }',
+            'Grant { via: ["{root}", "sql"], caps: [.Clock], source: .Blood }',
+            'Grant { via: ["{root}", "sql.sqlite"], caps: [.Clock, .Fs, .Random, .Stdio], source: .Blood }',
+        ],
+    },
+    {
+        "name": "redspine_cli",
+        "path": "packages/cli",
+        "extra": ["--caps", "Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio,Tty"],
+        "grants": [
+            'Grant { via: ["{root}", "redspine_egress"], allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], source: .Blood }',
+            'Grant { via: ["{root}", "redspine_metadata"], allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], source: .Blood }',
+            'Grant { via: ["{root}", "spike_pdf"], allow_ffi: true, caps: [.Env, .Fs, .Process, .Stdio], source: .Blood }',
         ],
     },
     {

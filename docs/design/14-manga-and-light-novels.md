@@ -1,6 +1,6 @@
 # 14 — Manga, Webtoons & Light Novels Architecture
 
-**Status:** Phases 1–3 largely **implemented** (updated 2026-12-29) — see [15-unified-roadmap.md](15-unified-roadmap.md) for remaining TODOs.  
+**Status:** Phases 1–3 largely **implemented** (updated 2026-12-30) — see [15-unified-roadmap.md](15-unified-roadmap.md) for remaining TODOs.  
 **Related:** [ideas.md](../ideas.md), [08-roadmap.md](08-roadmap.md), [15-unified-roadmap.md](15-unified-roadmap.md), [02-domain-model.md](02-domain-model.md), [16-blood-ecosystem-2026-12-28.md](../research/16-blood-ecosystem-2026-12-28.md)
 
 ## Locked Product Decisions (2026-12-28)
@@ -35,7 +35,7 @@ From [research note 16](../research/16-blood-ecosystem-2026-12-28.md) and GitHub
 
 ## Phase 2 — CBZ Ingest, Infinite-Scrolling Reader & LN Lightbox — `[MOSTLY DONE]`
 
-- `[x]` Server CBZ ingest (`cbz.blood`, `ComicInfo.xml`, natural sort, dimension sniff, page-serving API).
+- `[x]` Server CBZ ingest (`cbz.blood`, `ComicInfo.xml` incl. Publisher, natural sort, PNG/JPEG/GIF/WebP/BMP dimension sniff, page-serving API).
 - `[x]` Infinite-scrolling reader for CBZ/Manga/Webtoon + **online source chapters** (cached image proxy, fullscreen center-tap overlay HUD, pinch/double-tap-hold zoom bridge, 2-pass `inSampleSize` decode). Mihon-style priority prefetch, OverScroller spline fling/historical touch velocity, paint-only image texture updates and a 1536 px decode budget were added in M46; the Blood Android ecosystem survey is in `docs/research/18-blood-android-performance-survey-2026-12-29.md`.
 - `[x]` Pure-Blood **online Light Novel text chapter reader** (`e50366d`).
 - `[x]` Background `pthread` HTTP + decode queue & `BitmapRegionDecoder` tall-strip tiling (roadmap 1.1, 1.2: `AndroidImgQ` with 4-entry strip cache, generation cancellation, 1500px tiles decoded via `BitmapRegionDecoder`).
@@ -56,5 +56,6 @@ From [research note 16](../research/16-blood-ecosystem-2026-12-28.md) and GitHub
 - `[x]` New-chapter unread count badge on Library cover cards (roadmap 2.3).
 - `[x]` Built-in public-domain source `gutendex-books` **v1.0.0** (roadmap 4.3).
 - `[x]` Declarative source filter sheets (genre/status/order) (roadmap 1.4 follow-up): `filters` choices in descriptors, `{genre}`/`{status}`/`{order}` URL placeholders, filtered search/popular/latest requests, and shared `SourceBrowse` filter sheet.
+- `[x]` M60 community-inspired source hardening: endpoint `fallback_urls` mirrors (max 8, allowlist-validated, aggregated errors) across search/feeds/chapters/pages/AJAX/backfill (`openpanama`); persistent per-source Cookie jar in `app_setting` captured from `Set-Cookie` across redirects and cleared on source delete (`blood-cookie`); extended HTML selectors with `+`/`~` combinators and `:first-child`/`:last-child`/`:only-child`/`:nth-child()`/`:not()` (`bsoup` v0.3.3).
 
 *(Not a current roadmap TODO: the PsychoScript escape hatch is only considered if declarative descriptors hit a real blocker, and must be re-verified on Blood v0.0.25+ before adoption.)*
