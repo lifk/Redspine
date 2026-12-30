@@ -1022,6 +1022,36 @@ fn auto_approve_eligible(p: ImportProposal) -> bool needs { sql.Db } {
     n == 0i64
 }
 
+/// CBZ imports become readable manga chapters: tag the work as manga and attach a
+/// first chapter backed by the uploaded CBZ asset so the shared chapter reader can open it.
+fn ensure_cbz_chapter_after_approve(work_id: str, asset_id: str, p: ImportProposal, now_ms: i64) -> bool needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let is_cbz: bool = p.format == "cbz" || p.media_type == "application/vnd.comicbook+zip"
+    if !is_cbz { return true }
+    let now_u: u64 = if now_ms > 0i64 { now_ms.to_u64() } else { 0u64 }
+    let _ = set_media_kind(work_id.clone(), "manga".clone(), now_u)
+    let pages: u64 = match p.page_count { .Some(v) => v, .None => p.coord_total }
+    let title: str = p.title.trim().clone()
+    try {
+        let _ = create_chapter(
+            work_id,
+            1.0,
+            "Ch. 1".clone(),
+            title,
+            Option.None,
+            Option.Some(asset_id.clone()),
+            pages,
+            Option.None,
+            Option.None,
+            Option.None,
+            Option.None,
+            now_u,
+        )?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
 fn auto_approve_new_work(row: StagedRow, p: ImportProposal, now: i64) -> Result<ApproveResponse, str> needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv } {
     let new_title: str = p.title.trim().clone()
     let new_authors: Vec<str> = Vec.with_capacity<str>(p.authors.len())
@@ -1096,6 +1126,7 @@ fn auto_approve_new_work(row: StagedRow, p: ImportProposal, now: i64) -> Result<
     if row.cover_sha256.len > 0u64 {
         let _ = cover_store_from_blob(work_id.clone(), row.cover_sha256.clone(), "embedded".clone(), row.filename.clone(), now, false)
     }
+    let _ = ensure_cbz_chapter_after_approve(work_id.clone(), asset_id.clone(), p.clone(), now)
     Result.Ok(ApproveResponse { work_id: work_id, edition_id: edition_id, copy_id: copy_id, asset_id: asset_id })
 }
 
@@ -1567,6 +1598,7 @@ pub fn handle_import_approve(req: http.Request) -> http.Response needs { sql.Db,
         let stored: Option<str> = cover_store_from_blob(work_id.clone(), row.cover_sha256.clone(), "embedded".clone(), row.filename.clone(), now, false)
         let _ = stored
     }
+    let _ = ensure_cbz_chapter_after_approve(work_id.clone(), asset_id.clone(), p.clone(), now)
     let body: ApproveResponse = ApproveResponse { work_id: work_id, edition_id: edition_id, copy_id: copy_id, asset_id: asset_id }
     http.Response.json(200u16, body)
 }

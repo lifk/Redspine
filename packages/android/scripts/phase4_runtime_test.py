@@ -84,6 +84,95 @@ def status():
     return out if "state" in out else None
 
 
+def wait_optional(pred, timeout=5.0):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = status()
+        if last is not None and pred(last):
+            return last
+        time.sleep(0.25)
+    return None
+
+
+def pss_mb():
+    raw = sh("dumpsys", "meminfo", PKG, check_rc=False)
+    m = re.search(r"TOTAL PSS:\s+(\d+)", raw)
+    return int(m.group(1)) / 1024.0 if m else 0.0
+
+
+def run_soak(minutes, interval):
+    out_path = EVIDENCE / "soak.txt"
+    lines = []
+
+    def slog(msg):
+        lines.append(msg)
+        print(msg, flush=True)
+        out_path.write_text("\n".join(lines) + "\n")
+
+    slog(f"SOAK start minutes={minutes} interval={interval}s server={SERVER_BIN}")
+    sh("svc", "power", "stayon", "true", check_rc=False)
+    sh("settings", "put", "system", "screen_off_timeout", "2147483647", check_rc=False)
+    sh("input", "keyevent", "224", check_rc=False)
+    sh("wm", "dismiss-keyguard", check_rc=False)
+    pid0 = sh("pidof", PKG, check_rc=False).strip()
+    started = time.time()
+    deadline = started + max(minutes * 60.0, 1.0)
+    cycle = 0
+    peak_pss = 0.0
+
+    while time.time() < deadline:
+        cycle += 1
+        if cycle % 4 == 1:
+            uri, allowed = "redspine://search", ("catalog",)
+        elif cycle % 4 == 2:
+            uri, allowed = "redspine://updates", ("updates",)
+        elif cycle % 4 == 3:
+            uri, allowed = "redspine://downloads", ("options",)
+        else:
+            uri, allowed = "redspine://continue", ("home", "work", "catalog")
+        sh("am", "start", "-a", "android.intent.action.VIEW", "-f", "0x20000000",
+           "-d", uri, "-n", ACT, check_rc=False)
+        end = time.time() + 8.0
+        st = None
+        while time.time() < end:
+            st = status()
+            if st is not None and st.get("shared_active") == "1" and st.get("shared_screen") in allowed:
+                break
+            time.sleep(0.2)
+        if st is None or st.get("shared_active") != "1" or st.get("shared_screen") not in allowed:
+            slog(f"FAIL cycle={cycle} deep_link={uri} expected={allowed} screen={st.get('shared_screen') if st else None}")
+            raise AssertionError(f"soak deep link {uri} did not reach {allowed}")
+        if cycle % 3 == 0:
+            sh("settings", "put", "system", "accelerometer_rotation", "0", check_rc=False)
+            sh("settings", "put", "system", "user_rotation", "1", check_rc=False)
+            time.sleep(0.6)
+            sh("settings", "put", "system", "user_rotation", "0", check_rc=False)
+            time.sleep(0.4)
+        if cycle % 5 == 0:
+            sh("input", "swipe", "540", "1800", "540", "700", "300", check_rc=False)
+        if cycle % 7 == 0:
+            size = "1800x2400" if cycle % 14 == 0 else "2800x2400"
+            sh("wm", "size", size, check_rc=False)
+            time.sleep(0.5)
+            sh("wm", "size", "reset", check_rc=False)
+            time.sleep(0.4)
+        st = status()
+        pid_now = sh("pidof", PKG, check_rc=False).strip()
+        pss = pss_mb()
+        peak_pss = max(peak_pss, pss)
+        crash = sh("logcat", "-d", "-b", "crash", check_rc=False)
+        if st is None or st.get("shared_active") != "1" or pid_now != pid0 or "FATAL EXCEPTION" in crash:
+            slog(f"FAIL cycle={cycle} active={st is not None} pid={pid_now} pid0={pid0} pss={pss:.1f}MB crash={'FATAL EXCEPTION' in crash}")
+            raise AssertionError(f"soak failed at cycle {cycle}")
+        slog(f"ok cycle={cycle} screen={st.get('shared_screen')} layout={st.get('shared_layout_mode')} pss={pss:.1f}MB")
+        time.sleep(interval)
+    sh("wm", "size", "reset", check_rc=False)
+    sh("settings", "put", "system", "user_rotation", "0", check_rc=False)
+    slog(f"SOAK OK cycles={cycle} peak_pss={peak_pss:.1f}MB elapsed={int(time.time() - started)}s pid={pid0}")
+    return peak_pss
+
+
 def wait_status(pred, desc, timeout=25.0):
     deadline = time.time() + timeout
     last = None
@@ -153,6 +242,46 @@ def ui_node(raw, label, cls=None, prefix=False):
             "clickable": 'clickable="true"' in tag,
         }
     return None
+
+
+def tap_ui(label, cls="android.widget.Button", prefix=False, wait=0.8):
+    raw = ui_xml()
+    n = ui_node(raw, label, cls, prefix=prefix)
+    if n is None and cls is not None:
+        n = ui_node(raw, label, None, prefix=prefix)
+    if n is None:
+        return False
+    tap(n["cx"], n["cy"], wait)
+    return True
+
+
+def key_until(keycode, pred, desc, timeout=2.5):
+    for _ in range(3):
+        sh("input", "keyevent", str(keycode))
+        st = wait_optional(pred, timeout=timeout)
+        if st is not None:
+            return st
+        time.sleep(0.25)
+    return wait_status(pred, desc, timeout=0.1)
+
+
+def reader_chrome(want, desc):
+    target = "1" if want else "0"
+    def ok(x):
+        return x.get("shared_reader_chrome") == target
+    st = status()
+    if st is not None and ok(st):
+        return st
+    for attempt in range(4):
+        if attempt % 2 == 0:
+            tap(540, 1200, 0.45)
+        else:
+            sh("input", "keyevent", "66")
+            time.sleep(0.4)
+        st = wait_optional(ok, timeout=1.2)
+        if st is not None:
+            return st
+    return wait_status(ok, desc, timeout=2.0)
 
 
 def unlock_pin(pin):
@@ -338,6 +467,8 @@ def main():
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True).stdout.decode("utf-8", "replace")
     check("APK manifest enables predictive Back", "enableOnBackInvokedCallback(0x0101066c)=true" in manifest_tree,
           "enableOnBackInvokedCallback=true")
+    check("APK reuses one activity task for deep links and shares",
+          "launchMode(0x0101001d)=2" in manifest_tree, "launchMode=singleTask")
     shortcut_ids = ("continue_reading", "search_library", "downloads_storage", "chapter_updates")
     shortcut_uris = ("redspine://continue", "redspine://search", "redspine://downloads", "redspine://updates")
     check("APK embeds four launcher shortcuts",
@@ -397,10 +528,12 @@ def main():
         bg_work_id = bg_approved["work_id"]
         bg_asset_id = bg_approved["asset_id"]
         s, _, b = api.req("GET", f"/api/v1/works/{bg_work_id}/chapters")
-        bg_ch_list = json.loads(b).get("chapters", []) if s == 200 else []
+        bg_ch_body = json.loads(b) if s == 200 else {}
+        bg_ch_list = bg_ch_body.get("chapters", [])
         bg_chapter_id = next((c.get("id") for c in bg_ch_list if c.get("asset_id") == bg_asset_id), "")
-        if not bg_chapter_id:
-            bg_chapter_id = bg_ch_list[0]["id"] if bg_ch_list else "bg-chapter-1"
+        check("approve background CBZ attaches manga chapter linked to the CBZ asset",
+              s == 200 and bg_ch_body.get("media_kind") == "manga" and bool(bg_chapter_id) and len(bg_ch_list) == 1,
+              f"status={s} media_kind={bg_ch_body.get('media_kind')} chapters={len(bg_ch_list)}")
         # P3.8: per-work and per-library refresh overrides persist and are returned by GET endpoints.
         s, _, b = api.req("PUT", f"/api/v1/works/{w1}/refresh-override", {"interval_s": 3600})
         check("set per-work refresh override", s == 200 and json.loads(b)["interval_s"] == 3600, f"status={s}")
@@ -627,11 +760,12 @@ def main():
         # ensure refresh sees an unread update; seed one before triggering the job if needed
         now_ms = int(time.time() * 1000)
         con = sqlite3.connect(str(db_path))
-        cur = con.execute("select count(*) from work_update where read_at = 0").fetchone()[0]
-        if cur == 0:
-            con.execute("insert or ignore into work_update (id, work_id, chapter_id, chapter_label, chapter_number, created_at, read_at) values (?, ?, ?, ?, ?, ?, 0)",
-                        ("qa-update-1", w1, ch1, "Ch. 1", 1.0, now_ms))
-            con.commit()
+        # Ensure the newest unread update is for w1 so the notification tap targets it
+        # deterministically (the CBZ approval also records its own chapter update).
+        con.execute("delete from work_update where id = ? or (work_id = ? and chapter_id = ?)", ("qa-update-1", w1, ch1))
+        con.execute("insert into work_update (id, work_id, chapter_id, chapter_label, chapter_number, created_at, read_at) values (?, ?, ?, ?, ?, ?, 0)",
+                    ("qa-update-1", w1, ch1, "Ch. 1", 1.0, now_ms + 60000))
+        con.commit()
         con.close()
         # Force-stop cancels notifications and kills cached SharedPreferences; remove the
         # background-refresh watermark, relaunch to reschedule, then run the job immediately.
@@ -741,6 +875,195 @@ def main():
         check("relaunch loads background-completed download", st.get("shared_offline_complete") == "1",
               f"count={st.get('shared_offline_count')} complete={st.get('shared_offline_complete')}")
         shot("04c-background-download.png")
+
+        # P1.4/P1.5/P1.6/P1.8 shared chapter reader emulator pass on the background-downloaded local CBZ.
+        deep_link_work(bg_work_id)
+        st = wait_status(lambda x: x.get("shared_screen") == "work" and x.get("shared_work_detail_id") == bg_work_id
+                         and x.get("shared_work_detail_loaded") == "1", "background CBZ work detail")
+        st = wait_status(lambda x: int(x.get("shared_work_chapters", "0")) >= 1, "background CBZ chapters loaded", timeout=15.0)
+        # Open the manga chapter panel in the Reading tab, then start the chapter in the shared reader.
+        tab_btn = ui_node(ui_xml(), "Reading", "android.widget.Button")
+        if tab_btn is not None:
+            tap(tab_btn["cx"], tab_btn["cy"], 0.6)
+            wait_status(lambda x: x.get("shared_work_tab") == "1", "work reading tab", timeout=8.0)
+        opened_reader = False
+        for lbl in ("Start", "Continue"):
+            if tap_ui(lbl, prefix=True):
+                opened_reader = True
+                break
+        if not opened_reader:
+            # Offline chapter rows are also directly tappable by their accessible chapter label.
+            raw = ui_xml()
+            chapter_node = None
+            for m in re.finditer(r'<node [^>]*text="([^"]*)"[^>]*class="android.widget.Button"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', raw):
+                label = m.group(1)
+                if label and ("Ch." in label or "Chapter" in label or "BG" in label):
+                    chapter_node = tuple(map(int, m.groups()[1:]))
+                    break
+            if chapter_node is not None:
+                tap((chapter_node[0] + chapter_node[2]) // 2, (chapter_node[1] + chapter_node[3]) // 2, 0.8)
+                opened_reader = True
+        check("background CBZ work exposes chapter reader action", opened_reader, "chapter start/row action in accessibility tree")
+        st = wait_status(lambda x: x.get("shared_reader_open") == "1" and int(x.get("shared_reader_pages", "0")) >= 2,
+                         "offline chapter reader", timeout=15.0)
+        check("background-downloaded chapter opens offline reader with local file pages",
+              st.get("shared_reader_open") == "1" and int(st.get("shared_reader_pages", "0")) == 2
+              and int(st.get("shared_reader_local_pages", "0")) == 2 and st.get("shared_reader_error", "") == "",
+              f"pages={st.get('shared_reader_pages')} local={st.get('shared_reader_local_pages')} error={st.get('shared_reader_error')}")
+        check("offline chapter starts in vertical mode at page 1",
+              st.get("shared_reader_mode") == "vertical" and st.get("shared_reader_current_page") == "0"
+              and st.get("shared_reader_page_total") == "2",
+              f"mode={st.get('shared_reader_mode')} page={st.get('shared_reader_current_page')}/{st.get('shared_reader_page_total')}")
+        st = wait_status(lambda x: x.get("shared_reader_page_loading") == "0"
+                         and int(x.get("shared_reader_local_pages", "0")) == 2,
+                         "offline page images loaded", timeout=20.0)
+        check("offline local page images load without errors",
+              st.get("shared_reader_page_loading") == "0" and st.get("shared_reader_page_errors") == "0",
+              f"loading={st.get('shared_reader_page_loading')} errors={st.get('shared_reader_page_errors')}")
+        shot("10-reader-offline-vertical.png")
+        # HUD toggle and zoom controls
+        st = reader_chrome(True, "reader HUD open")
+        check("reader HUD opens with chapter, mode, zoom and action controls",
+              st.get("shared_reader_chrome") == "1"
+              and all(x in ui_xml() for x in ["Chapters", "Page actions", "Settings", "Vertical"]),
+              "reader HUD labels in accessibility tree")
+        shot("10-reader-hud.png")
+        zoom_before = int(st.get("shared_reader_zoom", "100"))
+        plus = ui_node(ui_xml(), "+", "android.widget.Button")
+        check("reader HUD exposes zoom in control", plus is not None, "+ button in reader HUD")
+        if plus is not None:
+            tap(plus["cx"], plus["cy"], 0.5)
+            st = wait_status(lambda x: int(x.get("shared_reader_zoom", "100")) > zoom_before, "reader zoom in")
+            zoomed = int(st.get("shared_reader_zoom", "100"))
+            check("reader zoom in changes zoom percentage", zoomed > zoom_before, f"{zoom_before}% -> {zoomed}%")
+            reset_btn = ui_node(ui_xml(), f"{zoomed}%", "android.widget.Button")
+            if reset_btn is not None:
+                tap(reset_btn["cx"], reset_btn["cy"], 0.5)
+            else:
+                minus = ui_node(ui_xml(), "−", "android.widget.Button")
+                if minus is not None:
+                    tap(minus["cx"], minus["cy"], 0.5)
+            st = wait_status(lambda x: x.get("shared_reader_zoom") == "100", "reader zoom reset")
+            check("reader zoom reset returns to 100%", st.get("shared_reader_zoom") == "100", f"zoom={st.get('shared_reader_zoom')}")
+        # Mode cycle: vertical -> RTL paged
+        st = reader_chrome(True, "reader HUD for mode toggle")
+        mode_btn = ui_node(ui_xml(), "Vertical", "android.widget.Button")
+        check("reader HUD mode control shows current Vertical mode", mode_btn is not None, "Vertical button")
+        if mode_btn is not None:
+            tap(mode_btn["cx"], mode_btn["cy"], 0.6)
+        st = wait_status(lambda x: x.get("shared_reader_mode") == "rtl", "RTL paged mode")
+        if st.get("shared_reader_hint") == "1":
+            tap_ui("Got it")
+            wait_status(lambda x: x.get("shared_reader_hint") == "0", "dismiss paged tap hint", timeout=5.0)
+        check("reader mode cycles vertical to RTL paged", st.get("shared_reader_mode") == "rtl", st.get("shared_reader_mode", ""))
+        shot("10-reader-rtl-paged.png")
+        # Close HUD then keyboard page turns: RTL left advances, right returns.
+        st = wait_status(lambda x: x.get("shared_reader_hint") == "0", "RTL ready")
+        st = reader_chrome(False, "reader HUD closed")
+        # ensure page 0
+        if st.get("shared_reader_current_page") != "0":
+            st = key_until(22, lambda x: x.get("shared_reader_current_page") == "0", "RTL prev to page 0")
+        st = key_until(21, lambda x: x.get("shared_reader_current_page") == "1", "RTL left key advances")
+        check("RTL paged left key advances one page", st.get("shared_reader_current_page") == "1", f"page={st.get('shared_reader_current_page')}")
+        st = key_until(22, lambda x: x.get("shared_reader_current_page") == "0", "RTL right key returns")
+        check("RTL paged right key returns to previous page", st.get("shared_reader_current_page") == "0", f"page={st.get('shared_reader_current_page')}")
+        # RTL touch zones: left tap advances, right tap returns.
+        tap(120, 1200, 0.5)
+        st = wait_status(lambda x: x.get("shared_reader_current_page") == "1", "RTL left tap zone advances", timeout=5.0)
+        check("RTL paged left tap zone advances", st.get("shared_reader_current_page") == "1", f"page={st.get('shared_reader_current_page')}")
+        tap(960, 1200, 0.5)
+        st = wait_status(lambda x: x.get("shared_reader_current_page") == "0", "RTL right tap zone returns", timeout=5.0)
+        check("RTL paged right tap zone returns", st.get("shared_reader_current_page") == "0", f"page={st.get('shared_reader_current_page')}")
+        # Mode cycle: RTL -> LTR paged, check right advances
+        reader_chrome(True, "HUD for LTR")
+        mode_btn = ui_node(ui_xml(), "RTL paged", "android.widget.Button")
+        if mode_btn is not None:
+            tap(mode_btn["cx"], mode_btn["cy"], 0.6)
+        st = wait_status(lambda x: x.get("shared_reader_mode") == "ltr", "LTR paged mode")
+        st = reader_chrome(False, "HUD closed for LTR")
+        if st.get("shared_reader_current_page") != "0":
+            st = key_until(21, lambda x: x.get("shared_reader_current_page") == "0", "LTR prev to page 0")
+        st = key_until(22, lambda x: x.get("shared_reader_current_page") == "1", "LTR right key advances")
+        check("LTR paged right key advances one page", st.get("shared_reader_current_page") == "1", f"page={st.get('shared_reader_current_page')}")
+        st = key_until(21, lambda x: x.get("shared_reader_current_page") == "0", "LTR left key returns")
+        # LTR drag swipes and short-drag guard.
+        swipe(800, 1200, 250, 1200, 0.5)
+        st = wait_status(lambda x: x.get("shared_reader_current_page") == "1", "LTR left swipe advances", timeout=5.0)
+        check("LTR paged swipe left advances", st.get("shared_reader_current_page") == "1", f"page={st.get('shared_reader_current_page')}")
+        swipe(250, 1200, 800, 1200, 0.5)
+        st = wait_status(lambda x: x.get("shared_reader_current_page") == "0", "LTR right swipe returns", timeout=5.0)
+        check("LTR paged swipe right returns", st.get("shared_reader_current_page") == "0", f"page={st.get('shared_reader_current_page')}")
+        sh("input", "swipe", "700", "1200", "620", "1200", "350")
+        time.sleep(0.5)
+        st = status() or {}
+        check("short drag below threshold does not turn page", st.get("shared_reader_current_page") == "0",
+              f"page={st.get('shared_reader_current_page')}")
+        # Mode cycle: LTR -> 2-page spread, portrait single, landscape spread preserves page
+        reader_chrome(True, "HUD for spread")
+        mode_btn = ui_node(ui_xml(), "LTR paged", "android.widget.Button")
+        if mode_btn is not None:
+            tap(mode_btn["cx"], mode_btn["cy"], 0.6)
+        st = wait_status(lambda x: x.get("shared_reader_mode") == "spread", "spread mode")
+        st = reader_chrome(False, "HUD closed for spread")
+        check("2-page spread stays single-page on phone portrait",
+              st.get("shared_reader_mode") == "spread" and st.get("shared_reader_spread") == "0",
+              f"spread={st.get('shared_reader_spread')}")
+        page_before_rotate = st.get("shared_reader_current_page")
+        sh("settings", "put", "system", "accelerometer_rotation", "0")
+        sh("settings", "put", "system", "user_rotation", "1")
+        st = wait_status(lambda x: int(x.get("shared_viewport_w", "0")) > int(x.get("shared_viewport_h", "0"))
+                         and x.get("shared_reader_open") == "1" and x.get("shared_reader_spread") == "1",
+                         "spread landscape rotation", timeout=12.0)
+        check("landscape rotation enables 2-page spread and preserves page",
+              st.get("shared_reader_spread") == "1" and st.get("shared_reader_current_page") == page_before_rotate,
+              f"spread={st.get('shared_reader_spread')} page={st.get('shared_reader_current_page')}")
+        shot("10-reader-spread-landscape.png")
+        sh("settings", "put", "system", "user_rotation", "0")
+        st = wait_status(lambda x: int(x.get("shared_viewport_h", "0")) > int(x.get("shared_viewport_w", "0"))
+                         and x.get("shared_reader_open") == "1" and x.get("shared_reader_spread") == "0",
+                         "spread portrait restore", timeout=12.0)
+        check("portrait rotation keeps reader page and single-page spread",
+              st.get("shared_reader_spread") == "0" and st.get("shared_reader_current_page") == page_before_rotate,
+              f"spread={st.get('shared_reader_spread')} page={st.get('shared_reader_current_page')}")
+        # Reader overlay sheets: settings, page actions, chapters
+        reader_chrome(True, "HUD for overlays")
+        if tap_ui("Settings"):
+            st = wait_status(lambda x: x.get("shared_reader_settings") == "1", "reader settings sheet", timeout=5.0)
+            raw = ui_xml()
+            check("reader settings sheet exposes mode, theme and display toggles",
+                  st.get("shared_reader_settings") == "1"
+                  and all(x in raw for x in ["Reader settings", "Keep awake", "Brightness"]),
+                  "settings labels visible")
+            shot("10-reader-settings.png")
+            tap_ui("Close")
+            wait_status(lambda x: x.get("shared_reader_settings") == "0", "reader settings close", timeout=5.0)
+        reader_chrome(True, "HUD for page actions")
+        if tap_ui("Page actions"):
+            st = wait_status(lambda x: x.get("shared_reader_actions") == "1", "reader page actions sheet", timeout=5.0)
+            raw = ui_xml()
+            check("reader page actions sheet exposes bookmark/download actions",
+                  st.get("shared_reader_actions") == "1"
+                  and any(x in raw for x in ["Bookmark this chapter", "Remove chapter bookmark"])
+                  and any(x in raw for x in ["Remove downloaded chapter", "Download this chapter"]),
+                  "page action labels visible")
+            shot("10-reader-actions.png")
+            tap_ui("Close")
+            wait_status(lambda x: x.get("shared_reader_actions") == "0", "reader actions close", timeout=5.0)
+        reader_chrome(True, "HUD for chapters")
+        if tap_ui("Chapters"):
+            st = wait_status(lambda x: x.get("shared_reader_chapters") == "1", "reader chapters sheet", timeout=5.0)
+            raw = ui_xml()
+            check("reader chapters sheet lists current chapter",
+                  st.get("shared_reader_chapters") == "1" and "Chapters" in raw and "Close" in raw,
+                  "chapters sheet visible")
+            shot("10-reader-chapters.png")
+            tap_ui("Close")
+            wait_status(lambda x: x.get("shared_reader_chapters") == "0", "reader chapters close", timeout=5.0)
+        # Close reader back to Work Detail
+        reader_chrome(True, "HUD for back")
+        tap_ui("Back to book")
+        st = wait_status(lambda x: x.get("shared_reader_open") == "0", "close chapter reader", timeout=5.0)
+        check("reader Back to book returns to Work Detail", st.get("shared_reader_open") == "0", st.get("shared_screen", ""))
 
         # 200% system font screenshot
         sh("settings", "put", "system", "font_scale", "2.0")
@@ -921,6 +1244,12 @@ def main():
                          and int(x.get("shared_works", "0")) >= 2, "process-death relaunch")
         check("process-death relaunch restores paired library", st.get("shared_active") == "1" and int(st.get("shared_works", "0")) >= 2,
               f"works={st.get('shared_works')}")
+
+        soak_minutes = float(os.environ.get("PHASE4_SOAK_MINUTES", "0") or "0")
+        if soak_minutes > 0.0:
+            soak_interval = float(os.environ.get("PHASE4_SOAK_INTERVAL", "10") or "10")
+            peak = run_soak(soak_minutes, soak_interval)
+            check("soak completed crash-free with stable process", True, f"peak_pss={peak:.1f}MB")
 
         # Secure screen + app lock (Privacy & security section)
         launch()

@@ -41,8 +41,9 @@ From [research note 16](../research/16-blood-ecosystem-2026-12-28.md) and GitHub
 - `[x]` Background `pthread` HTTP + decode queue & `BitmapRegionDecoder` tall-strip tiling (roadmap 1.1, 1.2: `AndroidImgQ` with 4-entry strip cache, generation cancellation, 1500px tiles decoded via `BitmapRegionDecoder`).
 - `[x]` Pan-while-zoomed + double-tap-drag scroll lock (roadmap 1.3).
 - `[x]` Seamless next-chapter scroll (roadmap 1.5a): the shared reader auto-appends the next readable CBZ/source chapter below the current chapter with boundary labels and inline end-card continuation.
-- `[ ]` Offline chapter downloads (roadmap 1.5b).
-- `[ ]` Paged RTL/LTR manga mode & foldable 2-page spread (roadmap 1.6).
+- `[x]` Offline chapter downloads (roadmap 1.5b): persisted JobScheduler service (`OfflineDownloadJobService`, job 4206) completes queued CBZ/source downloads after process kill with atomic local pages; offline local page images and reader modes are verified on the emulator (M54).
+- `[x]` Paged RTL/LTR manga mode & foldable 2-page spread (roadmap 1.6): HUD mode cycle, keyboard/tap/swipe turns, spread only on wide/landscape viewports and rotation page preservation verified on the emulator (M54).
+- `[x]` CBZ upload/import approval marks the work as `manga` and attaches a `Ch. 1` chapter backed by the CBZ asset so approved CBZ files open directly in the shared chapter reader.
 - `[x]` Illustration tap-to-zoom lightbox for EPUB/LN images (roadmap 2.4): tap an embedded image in the native EPUB/LN reader for a full-screen 50–400% zoom/pan lightbox, Back/Escape close, pinch/double-tap-drag bridge and on-demand 1024px hi-res decode.
 
 ## Phase 3 — Declarative-First Source Plugins — `[MOSTLY DONE]`
