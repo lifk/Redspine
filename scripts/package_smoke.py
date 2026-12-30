@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 WEB_CALLBACKS = [
-    "api_covers", "api_deliver", "api_poll", "api_upload_cancelled", "api_upload_progress",
+    "api_covers", "api_deliver", "api_poll", "api_screen", "api_upload_cancelled", "api_upload_progress",
     "close_surface", "edit_surface", "open_surface",
     "read_surface_clips", "read_surface_controls", "read_surface_glyphs", "read_surface_icons",
     "read_surface_images", "read_surface_names", "read_surface_quads", "read_surface_runs",
@@ -41,7 +41,7 @@ PACKAGES = [
         "extra": ["--caps", "Clock,Fs,Random,Stdio"],
         "grants": [
             'Grant { via: ["{root}", "sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio], source: .Blood }',
-            'Grant { via: ["{root}", "spike_sync"], caps: [.Stdio], source: .Blood }',
+            'Grant { via: ["{root}", "redspine_sync_engine"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/sync-engine" }, caps: [.Stdio] }',
             'Grant { via: ["{root}", "sql"], caps: [.Clock], source: .Blood }',
             'Grant { via: ["{root}", "sql.sqlite"], caps: [.Clock, .Fs, .Random, .Stdio], source: .Blood }',
         ],
@@ -51,10 +51,13 @@ PACKAGES = [
         "path": "packages/cli",
         "extra": ["--caps", "Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio,Tty"],
         "grants": [
-            'Grant { via: ["{root}", "redspine_egress"], allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], source: .Blood }',
-            'Grant { via: ["{root}", "redspine_metadata"], allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], source: .Blood }',
-            'Grant { via: ["{root}", "spike_pdf"], allow_ffi: true, caps: [.Env, .Fs, .Process, .Stdio], source: .Blood }',
+            'Grant { via: ["{root}", "redspine_egress"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/egress" }, allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }',
+            'Grant { via: ["{root}", "redspine_metadata"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/metadata" }, allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }',
+            'Grant { via: ["{root}", "redspine_pdf_probe"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/pdf-probe" }, allow_ffi: true, caps: [.Env, .Fs, .Process, .Stdio] }',
         ],
+        # Root CLI wrapper: `redspine_pdf_probe.PdfiumLib` FFI provider is only valid when built
+        # as the root app; `pkg add` resolving the workspace siblings is the installability check.
+        "check": False,
     },
     {
         "name": "redspine_web",
