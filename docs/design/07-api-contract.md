@@ -77,7 +77,7 @@
 
 ### 3.1 `GET /api/v1/works`
 
-Query parameters (unknown ones ignored): `q` (title/author/series/ISBN text via FTS), `author`, `series`, `genre` (string/genre name; no genre tree), `media_kind` (`book|light_novel|manga|webtoon`; invalid → `422`), `library`/`library_id`, `collection`/`collection_id`, `min_rating`, `sort` (`recent|title|author|rating`, default recent), `limit` (1–200, default 50), `cursor`/`offset` (non-negative numeric offset), `has_file`/`files_only`, `physical`/`is_physical`/`physical_only`. Response includes `next_cursor` (next numeric offset string, or `null` when exhausted) and `facets`. Filters `format`, ownership and tags are not live query filters yet.
+Query parameters (unknown ones ignored): `q` (title/author/series/ISBN text via FTS), `author`, `series`, `genre` (string/genre name; no genre tree), `media_kind` (`book|light_novel|manga|webtoon`; invalid → `422`), `library`/`library_id`, `collection`/`collection_id`, `min_rating`, `sort` (`recent|title|author|rating`, default recent = most recently read first by the caller's `reading_history` activity, falling back to the work's `updated_at`), `limit` (1–200, default 50), `cursor`/`offset` (non-negative numeric offset), `has_file`/`files_only`, `physical`/`is_physical`/`physical_only`. Response includes `next_cursor` (next numeric offset string, or `null` when exhausted) and `facets`. Filters `format`, ownership and tags are not live query filters yet.
 
 Response: `{ "items": [WorkView], "next_cursor": "200"|null, "facets": { authors:[FacetCount], series:[FacetCount], genres:[FacetCount], libraries:[CollectionView], collections:[CollectionView] } }` with `FacetCount {name, count}`.
 

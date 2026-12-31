@@ -2475,3 +2475,77 @@ test "all bundled plugins/*.json descriptors install against real schema and CSV
         }
     }
 }
+
+test "catalog default order puts most recently read works first" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 24u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), redspine_egress.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            assert srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone()))).status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            let a_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Zeta Read".clone(),
+                authors: ["Author A".clone()],
+                subtitle: Option.None,
+                description: Option.None,
+                genres: Option.Some(["Speculative".clone()]),
+            }))
+            assert a_res.status == 201u16
+            let a_id: str = a_res.json<WorkView>()?.id.clone()
+            let b_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Beta Book".clone(),
+                authors: ["Author B".clone()],
+                subtitle: Option.None,
+                description: Option.None,
+                genres: Option.Some(["Speculative".clone()]),
+            }))
+            assert b_res.status == 201u16
+            let b_id: str = b_res.json<WorkView>()?.id.clone()
+            let c_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Gamma Book".clone(),
+                authors: ["Author C".clone()],
+                subtitle: Option.None,
+                description: Option.None,
+                genres: Option.Some(["Speculative".clone()]),
+            }))
+            assert c_res.status == 201u16
+            let c_id: str = c_res.json<WorkView>()?.id.clone()
+            // Deterministic creation order: C is newest under the old updated_at ordering.
+            let _ = sql.exec("UPDATE works SET updated_at = ? WHERE id = ?", [sql.int(100i64), sql.text(a_id.clone())])?
+            let _ = sql.exec("UPDATE works SET updated_at = ? WHERE id = ?", [sql.int(200i64), sql.text(b_id.clone())])?
+            let _ = sql.exec("UPDATE works SET updated_at = ? WHERE id = ?", [sql.int(300i64), sql.text(c_id.clone())])?
+
+            let before: CatalogPage = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert before.items.len() == 3u64 && before.items[0].id == c_id
+
+            let marked: http.TestRes = srv.call(http.TestReq.patch("/api/v1/works/${a_id}/read-status").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"status\":\"read\"}"))
+            assert marked.status == 200u16
+            let after_default: CatalogPage = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert after_default.items[0].id == a_id
+            let after_recent: CatalogPage = srv.call(http.TestReq.get("/api/v1/works?sort=recent").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert after_recent.items[0].id == a_id
+            let after_filtered: CatalogPage = srv.call(http.TestReq.get("/api/v1/works?genre=Speculative").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert after_filtered.items[0].id == a_id
+            let by_title: CatalogPage = srv.call(http.TestReq.get("/api/v1/works?sort=title").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert by_title.items[0].id == b_id && by_title.items[2].id == a_id
+
+            // Make B the most recent reading activity; default ordering follows it.
+            let marked_b: http.TestRes = srv.call(http.TestReq.patch("/api/v1/works/${b_id}/read-status").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"status\":\"read\"}"))
+            assert marked_b.status == 200u16
+            let _ = sql.exec("UPDATE reading_history SET updated_at = ? WHERE work_id = ?", [sql.int(9000000000002i64), sql.text(b_id.clone())])?
+            let after_b: CatalogPage = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert after_b.items[0].id == b_id && after_b.items[1].id == a_id && after_b.items[2].id == c_id
+            let filtered_b: CatalogPage = srv.call(http.TestReq.get("/api/v1/works?genre=Speculative").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert filtered_b.items[0].id == b_id && filtered_b.items[1].id == a_id
+
+            let cleared: http.TestRes = srv.call(http.TestReq.delete("/api/v1/reading/history").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert cleared.status == 204u16 || cleared.status == 200u16
+            let after_clear: CatalogPage = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert after_clear.items[0].id == c_id
+        }
+    }
+}

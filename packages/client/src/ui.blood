@@ -3,7 +3,7 @@
 /// backed by a small host request bridge shared by Web and Android.
 namespace redspine_client.ui
 
-pub fn catalog_page_size() -> u64 { 24u64 }
+pub fn catalog_page_size() -> u64 { redspine_client.model.catalog_page_size() }
 
 /// External image slot window reserved for CBZ/source page images (slots 40..59, clear of
 /// logo/explore 30..34, detail 60, home continue 61..64 and lookup 100+).
@@ -45,6 +45,41 @@ pub fn source_browse_cover_slot(index: u64) -> u64 {
     if index < 29u64 {
         index + 1u64
     } else if index < 59u64 {
+        index + 6u64
+    } else {
+        0u64
+    }
+}
+
+/// Node id of the Library infinite-scroll sentinel. Mirrors the container path
+/// `app-root > root > shell > shell-body > main > catalog-workbench > catalog-scroll-<view_rev>`.
+pub fn catalog_sentinel_id(view_rev: u64) -> ui.Id {
+    let scroll_key = "catalog-scroll-${view_rev}"
+    ui.key("app-root").child("root").child("shell").child("shell-body").child("main").child("catalog-workbench").child(scroll_key).child("catalog-sentinel")
+}
+
+/// Prefetch band below the Library viewport: none for the first batch so covers are not
+/// starved, then a 480px look-ahead while scrolling.
+pub fn catalog_prefetch_margin(loaded_count: u64) -> f32 {
+    if loaded_count > redspine_client.model.catalog_page_size() { 480.0 } else { 0.0 }
+}
+
+/// True when the Library sentinel is within the prefetch band below the viewport.
+pub fn catalog_sentinel_reached<Msg>(win: ui.Scene<Msg>, view_rev: u64, margin: f32) -> bool {
+    let vp = ui.Scene.vp(win)
+    let band: f32 = if std.f32.is_finite(margin) && margin > 0.0 { margin } else { 0.0 }
+    match ui.Scene.rect_of(win, catalog_sentinel_id(view_rev)) {
+        .Some(r) => r.y <= vp.h + band,
+        .None => false,
+    }
+}
+
+/// Maps Library item indices onto free external cover slots 1..29 and 35..59, skipping the
+/// logo/explore slots 30..34 and leaving detail/continue slots free.
+pub fn catalog_cover_slot(index: u64) -> u64 {
+    if index < 29u64 {
+        index + 1u64
+    } else if index < 54u64 {
         index + 6u64
     } else {
         0u64
@@ -373,8 +408,6 @@ enum Msg {
     SetPhysicalRead(str)
     AcceptClaim(str, str, str)
     ToggleLock(str, bool)
-    CatalogPrevPage
-    CatalogNextPage
     CatalogToggleView
     CatalogSetViewMode(u8)
     ToggleSelectWork(str)
@@ -2625,6 +2658,7 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.SubmitLogin => s.submit_login()
         Msg.SearchChanged(value) => {
             s.search_query = move value
+            s.catalog_page = 0u64
         }
         Msg.SearchSubmit => s.search()
         Msg.Refresh => {
@@ -3173,14 +3207,6 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.SetPhysicalRead(status) => s.set_physical_read_status(status)
         Msg.AcceptClaim(field, source_kind, source_name) => s.accept_claim(field, source_kind, source_name)
         Msg.ToggleLock(field, locked) => s.toggle_metadata_lock(field, locked)
-        Msg.CatalogPrevPage => {
-            if s.catalog_page > 0u64 { s.catalog_page = s.catalog_page - 1u64 }
-            s.view_rev = s.view_rev + 1u64
-        }
-        Msg.CatalogNextPage => {
-            s.catalog_page = s.catalog_page + 1u64
-            s.view_rev = s.view_rev + 1u64
-        }
         Msg.CatalogToggleView => {
             let next: u8 = if s.catalog_view_mode == 0u8 { 1u8 } else { 0u8 }
             s.set_catalog_view_mode(next)
@@ -3484,22 +3510,25 @@ pub fn covers_payload(m: redspine_client.model.Model) -> str {
             out.push(proxy_url)
             out.push(";")
         }
+    } else if m.screen == .Catalog {
+        let visible = redspine_client.model.visible_catalog_works(m.clone())
+        let maxn = if visible.len() > 54u64 { 54u64 } else { visible.len() }
+        for i in 0..maxn {
+            let w = visible[i]
+            if w.cover_url.len == 0u64 { continue }
+            let slot_id = catalog_cover_slot(i)
+            if slot_id == 0u64 { continue }
+            let card_url: str = if w.cover_thumb_url.len > 0u64 { w.cover_thumb_url.clone() } else { w.cover_url.clone() }
+            out.push_u64(slot_id)
+            out.push("|")
+            out.push(card_url)
+            out.push(";")
+        }
     } else {
         let n = m.works.len()
-        let page_size = redspine_client.ui.catalog_page_size()
-        let base = 0u64
-        let maxn = 12u64
-        if m.screen == .Catalog {
-            let pages = (n + page_size - 1u64) / page_size
-            let pg = if m.catalog_page < pages { m.catalog_page } else if pages > 0u64 { pages - 1u64 } else { 0u64 }
-            base = pg * page_size
-            maxn = if n > base { n - base } else { 0u64 }
-            if maxn > page_size { maxn = page_size }
-        } else if n < maxn {
-            maxn = n
-        }
+        let maxn = if n < 12u64 { n } else { 12u64 }
         for i in 0..maxn {
-            let w = m.works[base + i]
+            let w = m.works[i]
             if w.cover_url.len == 0u64 { continue }
             let card_url: str = if w.cover_thumb_url.len > 0u64 { w.cover_thumb_url.clone() } else { w.cover_url.clone() }
             out.push_u64(i + 1u64)
