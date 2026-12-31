@@ -112,6 +112,35 @@ struct MetadataEnrichResponse {
 
 const JOB_SELECT: str = "SELECT id AS id, kind AS kind, state AS state, payload_json AS payload_json, result_json AS result_json, COALESCE(error, '') AS error, attempts AS attempts, max_attempts AS max_attempts, COALESCE(dedupe_key, '') AS dedupe_key, priority AS priority, progress AS progress, run_after AS run_after, COALESCE(lease_until, 0) AS lease_until, cancel_requested AS cancel_requested, created_at AS created_at, updated_at AS updated_at, COALESCE(started_at, 0) AS started_at, COALESCE(finished_at, 0) AS finished_at FROM job"
 
+fn job_log(event: str, detail: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[redspine.job] event=${event} ${detail}")
+}
+
+fn job_phase_message(phase: str, reason: str) -> str {
+    "phase=${phase}: ${reason}"
+}
+
+fn job_exit_desc(exit_status: std.sys.Exit) -> str {
+    match exit_status {
+        std.sys.Exit.Code { code } => "exit_code=${code.to_u64()}",
+        std.sys.Exit.Signal { number } => "signal=${number.to_u64()}",
+        std.sys.Exit.Unknown => "unknown".clone(),
+    }
+}
+
+fn job_worker_timeout_ms() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("REDSPINE_JOB_WORKER_TIMEOUT_S") {
+        .Some(raw) => {
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(raw.trim().clone())?) } catch { _ => Option.None }
+            match parsed {
+                .Some(secs) => if secs < 1u64 { 600u64 } else if secs > 3600u64 { 3600u64 } else { secs },
+                .None => 600u64,
+            }
+        }
+        .None => 600u64,
+    }
+}
+
 fn job_view(r: JobRow) -> JobView {
     JobView {
         id: r.id.clone()
@@ -243,7 +272,7 @@ pub fn sources_refresh_enqueue_due(now_ms: i64) -> Option<JobView> needs { sql.D
     )
 }
 
-fn job_claim_row(id: str, now_ms: i64) -> Option<JobRow> needs { sql.Db } {
+fn job_claim_row(id: str, now_ms: i64) -> Option<JobRow> needs { sql.Db, std.sys.Stdio } {
     let row: JobRow = match job_row_get(id.clone()) {
         .Some(r) => r,
         .None => return Option.None,
@@ -258,10 +287,19 @@ fn job_claim_row(id: str, now_ms: i64) -> Option<JobRow> needs { sql.Db } {
         )?
     } catch { _ => -1i64 }
     if changed != 1i64 { return Option.None }
-    job_row_get(id)
+    match job_row_get(id) {
+        .Some(claimed) => {
+            job_log(
+                "claim".clone(),
+                "id=${claimed.id} kind=${claimed.kind} attempt=${claimed.attempts}/${claimed.max_attempts} previous_state=${row.state} lease_until=${lease_until}",
+            )
+            Option.Some(claimed)
+        }
+        .None => Option.None,
+    }
 }
 
-fn job_claim_next(now_ms: i64) -> Option<JobRow> needs { sql.Db } {
+fn job_claim_next(now_ms: i64) -> Option<JobRow> needs { sql.Db, std.sys.Stdio } {
     let q: str = "${JOB_SELECT} WHERE state IN ('queued', 'waiting_retry') AND run_after <= ? ORDER BY priority DESC, run_after ASC, created_at ASC, id ASC LIMIT 1"
     let row: Option<JobRow> = try { sql.query_opt<JobRow>(q, [sql.int(now_ms)])? } catch { _ => Option.None }
     match row {
@@ -270,39 +308,64 @@ fn job_claim_next(now_ms: i64) -> Option<JobRow> needs { sql.Db } {
     }
 }
 
-fn job_finish(id: str, state: str, result_json: str, error: str, progress: u64, now_ms: i64) needs { sql.Db } {
-    let _ = try {
+fn job_finish(id: str, state: str, result_json: str, error: str, progress: u64, now_ms: i64) needs { sql.Db, std.sys.Stdio } {
+    let ok: bool = try {
         let finished: sql.Val = if state == "running" || state == "queued" || state == "waiting_retry" { sql.null() } else { sql.int(now_ms) }
         let _ = sql.exec(
             "UPDATE job SET state = CASE WHEN cancel_requested != 0 AND state = 'running' AND ? IN ('succeeded', 'failed') THEN 'canceled' ELSE ? END, result_json = ?, error = ?, progress = ?, updated_at = ?, finished_at = ?, lease_until = NULL WHERE id = ?",
-            [sql.text(state.clone()), sql.text(state), sql.text(result_json), sql.text(error), sql.int(progress.to_i64()), sql.int(now_ms), finished, sql.text(id)],
+            [sql.text(state.clone()), sql.text(state), sql.text(result_json), sql.text(error), sql.int(progress.to_i64()), sql.int(now_ms), finished, sql.text(id.clone())],
         )?
         true
     } catch { _ => false }
+    if ok {
+        if state == "failed" {
+            job_log("finish".clone(), "id=${id} state=failed progress=${progress} error=${error}")
+        } else {
+            job_log("finish".clone(), "id=${id} state=${state} progress=${progress}")
+        }
+    } else {
+        job_log("finish_failed".clone(), "id=${id} state=${state} reason=update_failed")
+    }
 }
 
-fn job_fail_or_retry(row: JobRow, result_json: str, error: str, now_ms: i64) needs { sql.Db } {
+fn job_fail_or_retry(row: JobRow, result_json: str, error: str, now_ms: i64) needs { sql.Db, std.sys.Stdio } {
     if row.attempts < row.max_attempts {
         let delay: i64 = 1000i64 * row.attempts * row.attempts
         let retry_at: i64 = now_ms + delay
-        let _ = try {
+        let ok: bool = try {
             let _ = sql.exec(
                 "UPDATE job SET state = 'waiting_retry', result_json = ?, error = ?, progress = 0, updated_at = ?, run_after = ?, lease_until = NULL WHERE id = ?",
-                [sql.text(result_json), sql.text(error), sql.int(now_ms), sql.int(retry_at), sql.text(row.id.clone())],
+                [sql.text(result_json), sql.text(error.clone()), sql.int(now_ms), sql.int(retry_at), sql.text(row.id.clone())],
             )?
             true
         } catch { _ => false }
+        if ok {
+            job_log(
+                "retry_scheduled".clone(),
+                "id=${row.id} kind=${row.kind} attempt=${row.attempts}/${row.max_attempts} retry_at=${retry_at} error=${error}",
+            )
+        } else {
+            job_log("retry_failed".clone(), "id=${row.id} kind=${row.kind} reason=update_failed error=${error}")
+        }
     } else {
+        job_log(
+            "fail".clone(),
+            "id=${row.id} kind=${row.kind} attempt=${row.attempts}/${row.max_attempts} error=${error}",
+        )
         job_finish(row.id.clone(), "failed".clone(), result_json, error, 0u64, now_ms)
     }
 }
 
-fn job_reclaim_expired(now_ms: i64) needs { sql.Db } {
+fn job_reclaim_expired(now_ms: i64) needs { sql.Db, std.sys.Stdio } {
     let q: str = "${JOB_SELECT} WHERE state = 'running' AND lease_until IS NOT NULL AND lease_until < ? ORDER BY created_at ASC LIMIT 20"
     let expired: Vec<JobRow> = try { sql.query_as<JobRow>(q, [sql.int(now_ms)])? } catch { _ => Vec.new<JobRow>() }
     for i in 0..expired.len() {
         let r: JobRow = expired[i].clone()
-        job_fail_or_retry(r, "{}".clone(), "worker lease expired".clone(), now_ms)
+        job_log(
+            "timeout".clone(),
+            "id=${r.id} kind=${r.kind} phase=lease reason=worker_lease_expired lease_until=${r.lease_until} now=${now_ms}",
+        )
+        job_fail_or_retry(r, "{}".clone(), job_phase_message("timeout".clone(), "worker lease expired".clone()), now_ms)
     }
 }
 
@@ -325,7 +388,7 @@ pub fn quarantine_cleanup(path: str) needs { std.sys.Fs } {
     let _: bool = try { std.sys.Fs.remove(path.clone())?; true } catch { _ => false }
 }
 
-fn job_execute(row: JobRow, now_ms: i64) -> JobView needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
+fn job_execute(row: JobRow, now_ms: i64) -> JobView needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
     let qroot = "${ServerEnv.blob_dir()}/quarantine"
     let _: bool = try { std.sys.Fs.make_dir_all(qroot.clone())?; true } catch { _ => false }
     let quarantine = "${qroot}/${row.id}"
@@ -335,7 +398,12 @@ fn job_execute(row: JobRow, now_ms: i64) -> JobView needs { sql.Db, std.sys.Cloc
         ServerEnv.set_quarantine_dir("".clone())
         quarantine_cleanup(quarantine.clone())
     }
+    job_log(
+        "execute_start".clone(),
+        "id=${row.id} kind=${row.kind} attempt=${row.attempts}/${row.max_attempts}",
+    )
     if row.cancel_requested != 0i64 {
+        job_log("cancel".clone(), "id=${row.id} kind=${row.kind} phase=claim reason=canceled_by_user")
         job_finish(row.id.clone(), "canceled".clone(), "{}".clone(), "canceled".clone(), 0u64, now_ms)
         match job_get(row.id) { .Some(v) => return v, .None => {} }
     }
@@ -344,7 +412,9 @@ fn job_execute(row: JobRow, now_ms: i64) -> JobView needs { sql.Db, std.sys.Cloc
             std.json.decode<AcquireJobPayload>(row.payload_json.clone())?
         } catch {
             _ => {
-                job_finish(row.id.clone(), "failed".clone(), "{}".clone(), "invalid acquire.irc payload".clone(), 0u64, now_ms)
+                let msg: str = job_phase_message("payload".clone(), "invalid acquire.irc payload".clone())
+                job_log("fail".clone(), "id=${row.id} kind=${row.kind} phase=payload reason=invalid_payload")
+                job_finish(row.id.clone(), "failed".clone(), "{}".clone(), msg, 0u64, now_ms)
                 return match job_get(row.id) { .Some(v) => v, .None => job_view(row) }
             }
         }
@@ -354,8 +424,14 @@ fn job_execute(row: JobRow, now_ms: i64) -> JobView needs { sql.Db, std.sys.Cloc
                 job_finish(row.id.clone(), "succeeded".clone(), result_json, "".clone(), 100u64, now_ms)
             }
             .Err(e) => {
-                let msg: str = e.message()
-                if e.retryable() && row.attempts < row.max_attempts {
+                let phase: str = e.phase()
+                let msg: str = e.message_with_phase()
+                let will_retry: bool = e.retryable() && row.attempts < row.max_attempts
+                job_log(
+                    "fail".clone(),
+                    "id=${row.id} kind=${row.kind} phase=acquire.${phase} retryable=${will_retry} error=${msg}",
+                )
+                if will_retry {
                     acquire_mark_retry(payload.request_id.clone(), msg.clone(), now_ms)
                     job_fail_or_retry(row.clone(), "{}".clone(), msg, now_ms)
                 } else {
@@ -371,7 +447,9 @@ fn job_execute(row: JobRow, now_ms: i64) -> JobView needs { sql.Db, std.sys.Cloc
             std.json.decode<IngestAnalyzePayload>(row.payload_json.clone())?
         } catch {
             _ => {
-                job_finish(row.id.clone(), "failed".clone(), "{}".clone(), "invalid ingest.analyze payload".clone(), 0u64, now_ms)
+                let msg: str = job_phase_message("payload".clone(), "invalid ingest.analyze payload".clone())
+                job_log("fail".clone(), "id=${row.id} kind=${row.kind} phase=payload reason=invalid_payload")
+                job_finish(row.id.clone(), "failed".clone(), "{}".clone(), msg, 0u64, now_ms)
                 return match job_get(row.id) { .Some(v) => v, .None => job_view(row) }
             }
         }
@@ -381,7 +459,8 @@ fn job_execute(row: JobRow, now_ms: i64) -> JobView needs { sql.Db, std.sys.Cloc
                 job_finish(row.id.clone(), "succeeded".clone(), result_json, "".clone(), 100u64, now_ms)
             }
             .Err(msg) => {
-                job_fail_or_retry(row.clone(), "{}".clone(), msg, now_ms)
+                job_log("fail".clone(), "id=${row.id} kind=${row.kind} phase=ingest reason=${msg}")
+                job_fail_or_retry(row.clone(), "{}".clone(), job_phase_message("ingest".clone(), msg), now_ms)
             }
         }
         return match job_get(row.id) { .Some(v) => v, .None => job_view(row) }
@@ -391,7 +470,9 @@ fn job_execute(row: JobRow, now_ms: i64) -> JobView needs { sql.Db, std.sys.Cloc
             std.json.decode<CoverFetchPayload>(row.payload_json.clone())?
         } catch {
             _ => {
-                job_finish(row.id.clone(), "failed".clone(), "{}".clone(), "invalid cover.fetch payload".clone(), 0u64, now_ms)
+                let msg: str = job_phase_message("payload".clone(), "invalid cover.fetch payload".clone())
+                job_log("fail".clone(), "id=${row.id} kind=${row.kind} phase=payload reason=invalid_payload")
+                job_finish(row.id.clone(), "failed".clone(), "{}".clone(), msg, 0u64, now_ms)
                 return match job_get(row.id) { .Some(v) => v, .None => job_view(row) }
             }
         }
@@ -405,13 +486,19 @@ fn job_execute(row: JobRow, now_ms: i64) -> JobView needs { sql.Db, std.sys.Cloc
                 job_finish(row.id.clone(), "succeeded".clone(), result_json, "".clone(), 100u64, now_ms)
             }
             .Retryable => {
-                job_fail_or_retry(row.clone(), "{}".clone(), "cover fetch transient failure".clone(), now_ms)
+                let msg: str = job_phase_message("cover".clone(), "cover fetch transient failure".clone())
+                job_log("fail".clone(), "id=${row.id} kind=${row.kind} phase=cover reason=transient_failure")
+                job_fail_or_retry(row.clone(), "{}".clone(), msg, now_ms)
             }
             .Invalid => {
-                job_finish(row.id.clone(), "failed".clone(), "{}".clone(), "cover URL invalid or work missing".clone(), 0u64, now_ms)
+                let msg: str = job_phase_message("cover".clone(), "cover URL invalid or work missing".clone())
+                job_log("fail".clone(), "id=${row.id} kind=${row.kind} phase=cover reason=invalid_url_or_missing_work")
+                job_finish(row.id.clone(), "failed".clone(), "{}".clone(), msg, 0u64, now_ms)
             }
             .NoUrl => {
-                job_finish(row.id.clone(), "failed".clone(), "{}".clone(), "cover URL missing".clone(), 0u64, now_ms)
+                let msg: str = job_phase_message("cover".clone(), "cover URL missing".clone())
+                job_log("fail".clone(), "id=${row.id} kind=${row.kind} phase=cover reason=missing_url")
+                job_finish(row.id.clone(), "failed".clone(), "{}".clone(), msg, 0u64, now_ms)
             }
         }
         return match job_get(row.id) { .Some(v) => v, .None => job_view(row) }
@@ -424,14 +511,18 @@ fn job_execute(row: JobRow, now_ms: i64) -> JobView needs { sql.Db, std.sys.Cloc
         return match job_get(row.id) { .Some(v) => v, .None => job_view(row) }
     }
     if row.kind != JOB_KIND_METADATA_ENRICH {
-        job_finish(row.id.clone(), "failed".clone(), "{}".clone(), "unknown job kind".clone(), 0u64, now_ms)
+        let msg: str = job_phase_message("dispatch".clone(), "unknown job kind".clone())
+        job_log("fail".clone(), "id=${row.id} kind=${row.kind} phase=dispatch reason=unknown_kind")
+        job_finish(row.id.clone(), "failed".clone(), "{}".clone(), msg, 0u64, now_ms)
         return match job_get(row.id) { .Some(v) => v, .None => job_view(row) }
     }
     let payload: MetadataEnrichJobPayload = try {
         std.json.decode<MetadataEnrichJobPayload>(row.payload_json.clone())?
     } catch {
         _ => {
-            job_finish(row.id.clone(), "failed".clone(), "{}".clone(), "invalid metadata.enrich payload".clone(), 0u64, now_ms)
+            let msg: str = job_phase_message("payload".clone(), "invalid metadata.enrich payload".clone())
+            job_log("fail".clone(), "id=${row.id} kind=${row.kind} phase=payload reason=invalid_payload")
+            job_finish(row.id.clone(), "failed".clone(), "{}".clone(), msg, 0u64, now_ms)
             return match job_get(row.id) { .Some(v) => v, .None => job_view(row) }
         }
     }
@@ -448,36 +539,74 @@ fn job_execute(row: JobRow, now_ms: i64) -> JobView needs { sql.Db, std.sys.Cloc
             job_finish(row.id.clone(), "succeeded".clone(), result_json, "".clone(), 100u64, now_ms)
         }
         .Err(msg) => {
-            job_fail_or_retry(row.clone(), "{}".clone(), msg, now_ms)
+            job_log("fail".clone(), "id=${row.id} kind=${row.kind} phase=metadata reason=${msg}")
+            job_fail_or_retry(row.clone(), "{}".clone(), job_phase_message("metadata".clone(), msg), now_ms)
         }
     }
     match job_get(row.id) { .Some(v) => v, .None => job_view(row) }
 }
 
-pub fn job_run_id(id: str, now_ms: i64) -> Option<JobView> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
+pub fn job_run_id(id: str, now_ms: i64) -> Option<JobView> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
+    job_log("run_id".clone(), "id=${id}")
     let row: JobRow = match job_claim_row(id.clone(), now_ms) {
         .Some(r) => r,
-        .None => return Option.None,
+        .None => {
+            job_log("claim_skip".clone(), "id=${id} reason=not_claimable")
+            return Option.None
+        }
     }
     if row.state != "running" {
+        job_log("claim_skip".clone(), "id=${row.id} state=${row.state} reason=not_running")
         return Option.Some(job_view(row))
     }
-    Option.Some(job_execute(row, now_ms))
+    let view: JobView = job_execute(row, now_ms)
+    job_log("run_done".clone(), "id=${view.id} state=${view.state} attempts=${view.attempts}")
+    Option.Some(view)
 }
 
-priv fn job_run_worker_process(id: str) -> bool needs { std.sys.Process } {
+priv fn job_run_worker_process(id: str) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    let timeout_ms: u64 = job_worker_timeout_ms()
+    let timeout_ns: u64 = timeout_ms * 1_000_000u64
     let cmd = std.sys.command("/proc/self/exe")
     std.sys.arg(mut cmd, "--job-run-id")
     std.sys.arg(mut cmd, id.clone())
-    try {
-        let _out = std.sys.Process.run(cmd)?
-        true
-    } catch { _ => false }
+    cmd.stderr = std.sys.Stream.Inherit
+    cmd.timeout_ns = timeout_ns
+    job_log("worker_spawn".clone(), "id=${id} timeout_ms=${timeout_ms}")
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => {
+            let status_desc: str = job_exit_desc(out.status)
+            if out.timed_out {
+                job_log(
+                    "worker_timeout".clone(),
+                    "id=${id} phase=worker timeout_ms=${timeout_ms} elapsed_ms=${out.elapsed_ms} status=${status_desc}",
+                )
+                false
+            } else {
+                job_log(
+                    "worker_exit".clone(),
+                    "id=${id} status=${status_desc} elapsed_ms=${out.elapsed_ms}",
+                )
+                match out.status {
+                    std.sys.Exit.Code { code } => code == 0u8,
+                    std.sys.Exit.Signal { .. } => false,
+                    std.sys.Exit.Unknown => false,
+                }
+            }
+        }
+        .Err(e) => {
+            job_log(
+                "worker_spawn_failed".clone(),
+                "id=${id} phase=spawn timeout_ms=${timeout_ms} reason=${std.text.show(e)}",
+            )
+            false
+        }
+    }
 }
 
 /// Runs up to `limit` runnable jobs one at a time in isolated worker subprocesses and returns
 /// the resulting job rows. Used by `POST /api/v1/jobs/run` in the real server process.
-pub fn job_run_isolated(limit: u64, now_ms: i64) -> Vec<JobView> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
+pub fn job_run_isolated(limit: u64, now_ms: i64) -> Vec<JobView> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
     let out: Vec<JobView> = []
     job_reclaim_expired(now_ms)
     let cap: u64 = if limit == 0u64 { 10u64 } else if limit > 50u64 { 50u64 } else { limit }
@@ -485,7 +614,10 @@ pub fn job_run_isolated(limit: u64, now_ms: i64) -> Vec<JobView> needs { sql.Db,
     let rows: Vec<JobRow> = try { sql.query_as<JobRow>(q, [sql.int(now_ms), sql.int(cap.to_i64())])? } catch { _ => Vec.new<JobRow>() }
     for i in 0..rows.len() {
         let id: str = rows[i].id.clone()
-        let _ = job_run_worker_process(id.clone())
+        let worker_ok: bool = job_run_worker_process(id.clone())
+        if !worker_ok {
+            job_log("worker_result".clone(), "id=${id} ok=false reason=worker_failed_or_timed_out")
+        }
         match job_get(id) {
             .Some(v) => out.push(v)
             .None => {}
@@ -494,7 +626,7 @@ pub fn job_run_isolated(limit: u64, now_ms: i64) -> Vec<JobView> needs { sql.Db,
     out
 }
 
-pub fn job_run_all(limit: u64, now_ms: i64) -> Vec<JobView> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
+pub fn job_run_all(limit: u64, now_ms: i64) -> Vec<JobView> needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
     let out: Vec<JobView> = []
     job_reclaim_expired(now_ms)
     let cap: u64 = if limit == 0u64 { 10u64 } else if limit > 50u64 { 50u64 } else { limit }
@@ -566,7 +698,7 @@ pub fn handle_work_metadata(req: http.Request) -> http.Response needs { sql.Db, 
     }
 }
 
-pub fn handle_work_metadata_enrich(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
+pub fn handle_work_metadata_enrich(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
     let _user: UserView = match require_write_auth(req) {
         .Allowed(u) => u,
         .Denied(r) => return r,
@@ -741,7 +873,7 @@ pub fn handle_job_retry(req: http.Request) -> http.Response needs { sql.Db, std.
     }
 }
 
-pub fn handle_jobs_run(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
+pub fn handle_jobs_run(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, ServerEnv, redspine_egress.TlsNative, std.mem.Arena } {
     let _user: UserView = match require_write_auth(req) {
         .Allowed(u) => u,
         .Denied(r) => return r,
