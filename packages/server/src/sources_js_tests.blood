@@ -1,0 +1,191 @@
+/// Offline unit tests for tier-2 PsychoScript JS source plugins, wildcard allowlists, and AVIF sniff.
+namespace redspine_server
+
+layer MockJsHost: ps.Host {
+    fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
+        ps.Return.Fail { failure: ps.failure("HostFailure", "no host function: ${name}") }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("NotFound", "no host resolver") }
+    }
+    fn module(_name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "no host modules") }
+    }
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse {
+        if req.url == "https://ltn.gold-usergeneratedcontent.net/index-english.nozomi" {
+            // Two big-endian gallery IDs: 42 and 99
+            let body: Vec<u8> = [0u8, 0u8, 0u8, 42u8, 0u8, 0u8, 0u8, 99u8].to_vec()
+            return ps.FetchResponse.Ok {
+                status: 206u32,
+                status_text: "Partial Content".clone(),
+                headers: [ps.FetchHeader { name: "Content-Range".clone(), value: "bytes 0-7/8".clone() }].to_vec(),
+                body: body,
+            }
+        }
+        if req.url == "https://ltn.gold-usergeneratedcontent.net/galleries/42.js" {
+            let txt: str = "var galleryinfo = {\"id\":42,\"title\":\"Mock Gallery\",\"type\":\"manga\",\"language\":\"english\",\"artists\":[{\"artist\":\"Alice\"}],\"tags\":[{\"tag\":\"fantasy\"}],\"files\":[{\"hash\":\"abcdef123\",\"hasavif\":1,\"width\":800,\"height\":1200}]}"
+            return ps.FetchResponse.Ok {
+                status: 200u32,
+                status_text: "OK".clone(),
+                headers: Vec.new<ps.FetchHeader>(),
+                body: std.bytes.of_str(txt),
+            }
+        }
+        ps.FetchResponse.Err { kind: "TypeError".clone(), message: "blocked: unexpected url ${req.url}".clone() }
+    }
+}
+
+test "wildcard allowed_hosts accepts scoped subdomains and rejects broad or private entries" {
+    let rules: Vec<str> = ["hitomi.la".clone(), "*.gold-usergeneratedcontent.net".clone()].to_vec()
+    assert url_allowed_for_source("https://hitomi.la/index.html".clone(), rules.clone()).is_ok()
+    assert url_allowed_for_source("https://a2.gold-usergeneratedcontent.net/1/2/3.avif".clone(), rules.clone()).is_ok()
+    assert url_allowed_for_source("https://tn.gold-usergeneratedcontent.net/webpbigtn/a/bc/x.webp".clone(), rules.clone()).is_ok()
+    assert url_allowed_for_source("https://gold-usergeneratedcontent.net/x".clone(), rules.clone()).is_err()
+    assert url_allowed_for_source("https://evil-gold-usergeneratedcontent.net/x".clone(), rules.clone()).is_err()
+    assert url_allowed_for_source("https://localhost/x".clone(), ["*.localhost".clone()].to_vec()).is_err()
+
+    assert validate_allowed_host_entry("*.gold-usergeneratedcontent.net".clone()).is_ok()
+    assert validate_allowed_host_entry("*.com".clone()).is_err()
+    assert validate_allowed_host_entry("*".clone()).is_err()
+    assert validate_allowed_host_entry("*.*.example.com".clone()).is_err()
+    assert validate_allowed_host_entry("*.localhost".clone()).is_err()
+}
+
+test "sniff_source_image_mime detects AVIF ftyp brands and rejects non-image ftyp" {
+    let avif: [u8] = [0u8, 0u8, 0u8, 28u8, 102u8, 116u8, 121u8, 112u8, 97u8, 118u8, 105u8, 102u8]
+    match sniff_source_image_mime(avif) {
+        .Some(m) => assert m == "image/avif",
+        .None => assert false,
+    }
+    let mif1: [u8] = [0u8, 0u8, 0u8, 24u8, 102u8, 116u8, 121u8, 112u8, 109u8, 105u8, 102u8, 49u8]
+    match sniff_source_image_mime(mif1) {
+        .Some(m) => assert m == "image/avif",
+        .None => assert false,
+    }
+    let mp4: [u8] = [0u8, 0u8, 0u8, 24u8, 102u8, 116u8, 121u8, 112u8, 105u8, 115u8, 111u8, 109u8]
+    assert sniff_source_image_mime(mp4) is .None
+}
+
+test "validate_source_descriptor validates js descriptors and rejects missing or bad scripts" {
+    let empty_ep: JsonEndpointSpec = JsonEndpointSpec { url: "".clone(), items_path: "".clone() }
+    let good: SourceDescriptor = SourceDescriptor {
+        manifest: SourceManifestSpec {
+            id: "js-demo".clone(),
+            name: "JS Demo".clone(),
+            version: "1.0.0".clone(),
+            media_kind: "manga".clone(),
+            language: "en".clone(),
+            allowed_hosts: ["hitomi.la".clone(), "*.gold-usergeneratedcontent.net".clone()].to_vec(),
+            descriptor_type: "js".clone(),
+            referer: Option.Some("https://hitomi.la/".clone()),
+        },
+        search: empty_ep.clone(),
+        chapters: empty_ep.clone(),
+        pages: empty_ep.clone(),
+        script: Option.Some("const plugin = { search() { return []; } };".clone()),
+    }
+    assert validate_source_descriptor(good.clone()).is_ok()
+
+    let missing_script: SourceDescriptor = SourceDescriptor {
+        manifest: good.manifest.clone(),
+        search: empty_ep.clone(),
+        chapters: empty_ep.clone(),
+        pages: empty_ep.clone(),
+        script: Option.None,
+    }
+    assert validate_source_descriptor(missing_script).is_err()
+
+    let bad_ref: SourceDescriptor = SourceDescriptor {
+        manifest: SourceManifestSpec {
+            id: "js-demo".clone(),
+            name: "JS Demo".clone(),
+            version: "1.0.0".clone(),
+            media_kind: "manga".clone(),
+            language: "en".clone(),
+            allowed_hosts: ["hitomi.la".clone()].to_vec(),
+            descriptor_type: "js".clone(),
+            referer: Option.Some("http://insecure.example/".clone()),
+        },
+        search: empty_ep.clone(),
+        chapters: empty_ep.clone(),
+        pages: empty_ep.clone(),
+        script: Option.Some("const plugin = { search() { return []; } };".clone()),
+    }
+    assert validate_source_descriptor(bad_ref).is_err()
+}
+
+test "psychoscript runner executes binary fetch, SHA-256, and normalized search/chapters/pages" {
+    let script: str = """
+const plugin = {
+  async popular(ctx) {
+    const r1 = await fetch('https://ltn.gold-usergeneratedcontent.net/index-english.nozomi', { headers: { Range: 'bytes=0-7' } });
+    const buf = new Uint8Array(await r1.arrayBuffer());
+    const id = ((buf[0] << 24) | (buf[1] << 16) | (buf[2] << 8) | buf[3]) >>> 0;
+    const r2 = await fetch('https://ltn.gold-usergeneratedcontent.net/galleries/' + id + '.js');
+    const txt = await r2.text();
+    const g = JSON.parse(txt.slice(txt.indexOf('{')));
+    const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc')));
+    return [{
+      id: String(g.id),
+      title: g.title,
+      author: g.artists[0].artist,
+      cover_url: 'https://tn.gold-usergeneratedcontent.net/webpbigtn/3/12/abcdef123.webp',
+      summary: 'sha=' + h[0],
+      genres: ['fantasy']
+    }];
+  },
+  async chapters(ctx) {
+    return [{ id: ctx.remote_id, number: 1, label: 'Ch. 1', title: 'Mock Gallery' }];
+  },
+  async pages(ctx) {
+    return [{ url: 'https://a2.gold-usergeneratedcontent.net/1/2/abcdef123.avif', width: 800, height: 1200 }];
+  }
+};
+"""
+    provide { MockJsHost, ps.InternalSecrets, std.sys.Clock.Live } {
+        let pop_raw: str = match run_source_js_with_host("mock-hitomi".clone(), script.clone(), SourceJsContext { op: "popular".clone(), page: 1u64 }, "Redspine-Test/1.0".clone()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; "".clone() },
+        }
+        let items: Vec<SourceSearchItem> = match parse_js_search_items("mock-hitomi".clone(), pop_raw) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; Vec.new<SourceSearchItem>() },
+        }
+        assert items.len() == 1u64
+        assert items[0u64].remote_id == "42"
+        assert items[0u64].title == "Mock Gallery"
+        assert items[0u64].author == "Alice"
+        assert items[0u64].summary == "sha=186"
+        assert items[0u64].genres.len() == 1u64 && items[0u64].genres[0u64] == "fantasy"
+
+        let ch_raw: str = match run_source_js_with_host("mock-hitomi".clone(), script.clone(), SourceJsContext { op: "chapters".clone(), remote_id: "42".clone() }, "Redspine-Test/1.0".clone()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; "".clone() },
+        }
+        let chapters: Vec<SourceChapterItem> = match parse_js_chapters("mock-hitomi".clone(), ch_raw) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; Vec.new<SourceChapterItem>() },
+        }
+        assert chapters.len() == 1u64 && chapters[0u64].remote_id == "42" && chapters[0u64].chapter_label == "Ch. 1"
+
+        let pg_raw: str = match run_source_js_with_host("mock-hitomi".clone(), script.clone(), SourceJsContext { op: "pages".clone(), chapter_id: "42".clone() }, "Redspine-Test/1.0".clone()) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; "".clone() },
+        }
+        let pages: Vec<SourcePageItem> = match parse_js_pages(pg_raw) {
+            .Ok(v) => v,
+            .Err(_) => { assert false; Vec.new<SourcePageItem>() },
+        }
+        assert pages.len() == 1u64 && pages[0u64].width == 800u64 && pages[0u64].height == 1200u64
+    }
+}
+
+test "psychoscript runner terminates infinite loops via step limit" {
+    let bad_script: str = "const plugin = { search() { while (true) {} } };"
+    provide { MockJsHost, ps.InternalSecrets, std.sys.Clock.Live } {
+        let res = run_source_js_with_host("loop-test".clone(), bad_script, SourceJsContext { op: "search".clone(), query: "x".clone() }, "Redspine-Test/1.0".clone())
+        assert res.is_err()
+    }
+}

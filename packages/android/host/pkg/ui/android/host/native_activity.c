@@ -2804,6 +2804,32 @@ static int blood_android_handle_back(BloodAndroidHost *host, const AInputEvent *
 
 static int blood_android_handle_key(BloodAndroidHost *host, const AInputEvent *ev) {
     int32_t action = AKeyEvent_getAction(ev);
+    if (action == AKEY_EVENT_ACTION_MULTIPLE) {
+        int32_t key_code = AKeyEvent_getKeyCode(ev);
+        int32_t count = AKeyEvent_getRepeatCount(ev);
+        if (count <= 0) count = 1;
+        if (count > 64) count = 64;
+        if (key_code == AKEYCODE_DEL) {
+            for (int32_t i = 0; i < count; i++) {
+                blood_android_dispatch_key(host, ev, BLOOD_ANDROID_EV_KEY, UI_KEY_BACKSPACE);
+            }
+            return 1;
+        }
+        if (key_code == AKEYCODE_FORWARD_DEL) {
+            for (int32_t i = 0; i < count; i++) {
+                blood_android_dispatch_key(host, ev, BLOOD_ANDROID_EV_KEY, UI_KEY_DELETE);
+            }
+            return 1;
+        }
+        int32_t base_m = blood_android_base_character(key_code);
+        if (base_m != 0) {
+            for (int32_t i = 0; i < count; i++) {
+                blood_android_handle_character_key(host, ev, BLOOD_ANDROID_EV_KEY, base_m);
+            }
+            return 1;
+        }
+        return 0;
+    }
     uint32_t kind = 0u;
     if (action == AKEY_EVENT_ACTION_DOWN) {
         kind = BLOOD_ANDROID_EV_KEY;
@@ -2828,6 +2854,7 @@ static int blood_android_handle_key(BloodAndroidHost *host, const AInputEvent *e
         case AKEYCODE_TAB:          wire_key = UI_KEY_TAB; break;
         case AKEYCODE_ESCAPE:       wire_key = UI_KEY_ESCAPE; break;
         case AKEYCODE_DEL:          wire_key = UI_KEY_BACKSPACE; break;
+        case AKEYCODE_FORWARD_DEL:  wire_key = UI_KEY_DELETE; break;
         case AKEYCODE_DPAD_UP:      wire_key = UI_KEY_UP; break;
         case AKEYCODE_DPAD_DOWN:    wire_key = UI_KEY_DOWN; break;
         case AKEYCODE_DPAD_LEFT:    wire_key = UI_KEY_LEFT; break;

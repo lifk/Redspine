@@ -5,7 +5,8 @@ namespace redspine_server
 pub const SOURCE_FETCH_MAX_BYTES: u64 = 4_194_304u64
 pub const SOURCE_FETCH_TIMEOUT_MS: u32 = 15_000u32
 pub const SOURCE_FETCH_MAX_REDIRECTS: u64 = 3u64
-pub const SOURCE_DESCRIPTOR_BODY_MAX: u64 = 65_536u64
+pub const SOURCE_DESCRIPTOR_BODY_MAX: u64 = 131_072u64
+pub const SOURCE_JS_SCRIPT_MAX_BYTES: u64 = 98_304u64
 
 /// Manifest DTO exposed by the API (descriptor_type is "json" or "html").
 @derive(std.Json)
@@ -121,6 +122,7 @@ pub struct SourceDescriptor {
     pub html_chapters: Option<HtmlEndpointSpec> = Option.None,
     pub html_pages: Option<HtmlEndpointSpec> = Option.None,
     pub filters: Option<SourceFilterSpec> = Option.None,
+    pub script: Option<str> = Option.None,
 }
 
 /// Manifest normalized from a descriptor (defaults version/language and lowercase hosts).
@@ -398,7 +400,7 @@ pub fn parse_https_url(url: str) -> Result<HttpsUrlParts, str> {
     Result.Ok(HttpsUrlParts { host: lower_host, port: port_val.to_u32(), path: final_path })
 }
 
-/// Enforces https-only, SSRF blocking and exact host allowlist membership.
+/// Enforces https-only, SSRF blocking and exact or scoped-wildcard (*.domain.tld) allowlist membership.
 pub fn url_allowed_for_source(url: str, allowed_hosts: Vec<str>) -> Result<(), str> {
     let parts: HttpsUrlParts = match parse_https_url(url) {
         .Ok(p) => p,
@@ -412,7 +414,12 @@ pub fn url_allowed_for_source(url: str, allowed_hosts: Vec<str>) -> Result<(), s
         let allowed: str = allowed_hosts[i].trim().clone()
         if allowed.len() == 0u64 { continue }
         let lower_allowed: str = std.text.ascii_lower_str(allowed)
-        if lower_allowed == host {
+        if lower_allowed.starts_with("*.") {
+            let suffix: str = lower_allowed[1u64..lower_allowed.len()].clone()
+            if host.len() > suffix.len() && host.ends_with(suffix) {
+                return Result.Ok(())
+            }
+        } else if lower_allowed == host {
             return Result.Ok(())
         }
     }
@@ -1053,8 +1060,10 @@ fn validate_allowed_host_entry(raw: str) -> Result<str, str> {
     let t: str = raw.trim().clone()
     if t.len() == 0u64 { return Result.Err("allowed_hosts entry must not be empty".clone()) }
     if t.len() > 253u64 { return Result.Err("allowed_hosts entry is too long".clone()) }
-    let host: str = ascii_lower(t)
-    if host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+    let full: str = ascii_lower(t)
+    let is_wild: bool = full.starts_with("*.")
+    let host: str = if is_wild { full[2u64..full.len()].clone() } else { full.clone() }
+    if host.len() == 0u64 || host.starts_with(".") || host.ends_with(".") || host.contains("..") {
         return Result.Err("allowed_hosts entry is not a valid hostname".clone())
     }
     for i in 0..host.len() {
@@ -1063,6 +1072,9 @@ fn validate_allowed_host_entry(raw: str) -> Result<str, str> {
         if !ok { return Result.Err("allowed_hosts entry is not a valid hostname".clone()) }
     }
     let labels: Vec<str> = host.split(".")
+    if is_wild && labels.len() < 2u64 {
+        return Result.Err("wildcard allowed_hosts entry must scope at least two domain labels".clone())
+    }
     for i in 0..labels.len() {
         let lab: str = labels[i].clone()
         if lab.len() == 0u64 || lab.len() > 63u64 { return Result.Err("allowed_hosts entry has an invalid label".clone()) }
@@ -1073,7 +1085,7 @@ fn validate_allowed_host_entry(raw: str) -> Result<str, str> {
     if is_blocked_host(host.clone()) {
         return Result.Err("allowed_hosts must not include a blocked host".clone())
     }
-    Result.Ok(host)
+    Result.Ok(full)
 }
 
 fn validate_endpoint_url(label: str, url: str, allowed_hosts: Vec<str>) -> Result<(), str> {
@@ -1351,8 +1363,8 @@ pub fn validate_source_descriptor(desc: SourceDescriptor) -> Result<(), str> {
     if !validate_source_id(manifest.id.clone()) {
         return Result.Err("manifest.id must match [a-z0-9_-]{2,64}".clone())
     }
-    if manifest.descriptor_type != "json" && manifest.descriptor_type != "html" {
-        return Result.Err("manifest.descriptor_type must be json or html".clone())
+    if manifest.descriptor_type != "json" && manifest.descriptor_type != "html" && manifest.descriptor_type != "js" {
+        return Result.Err("manifest.descriptor_type must be json, html or js".clone())
     }
     if manifest.name.len() == 0u64 || manifest.name.len() > 200u64 {
         return Result.Err("manifest.name must be 1..200 characters".clone())
@@ -1402,6 +1414,44 @@ pub fn validate_source_descriptor(desc: SourceDescriptor) -> Result<(), str> {
             }
         },
         .None => (),
+    }
+    match desc.manifest.referer.clone() {
+        .Some(raw) => {
+            let ref_s: str = raw.trim().clone()
+            if ref_s.len() == 0u64 || ref_s.len() > 2048u64 {
+                return Result.Err("manifest.referer must be 1..2048 characters".clone())
+            }
+            if !ref_s.starts_with("https://") {
+                return Result.Err("manifest.referer must be an https:// URL".clone())
+            }
+            for ri in 0..ref_s.len() {
+                let rc: u8 = ref_s.byte(ri)
+                if rc < 32u8 || rc > 126u8 {
+                    return Result.Err("manifest.referer contains invalid characters".clone())
+                }
+            }
+        },
+        .None => (),
+    }
+
+    if manifest.descriptor_type == "js" {
+        let code_opt: Option<str> = desc.script.clone()
+        let code: str = match code_opt {
+            .Some(c) => c,
+            .None => return Result.Err("script is required for js descriptors".clone()),
+        }
+        if code.trim().len() == 0u64 {
+            return Result.Err("script must not be empty".clone())
+        }
+        if code.len() > SOURCE_JS_SCRIPT_MAX_BYTES {
+            return Result.Err("script exceeds maximum size (96 KiB)".clone())
+        }
+        for si in 0..code.len() {
+            if code.byte(si) == 0u8 {
+                return Result.Err("script must not contain NUL bytes".clone())
+            }
+        }
+        return Result.Ok(())
     }
 
     let has_html_search: bool = desc.html_search is .Some(_)
@@ -1515,7 +1565,7 @@ pub fn is_redirect_status(status: u16) -> bool {
     status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
 }
 
-const SOURCE_BROWSER_USER_AGENT: str = "Mozilla/5.0 (compatible; Redspine/0.2)"
+const SOURCE_BROWSER_USER_AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 /// Builds request headers appropriate for HTML scraping or JSON API descriptors.
 pub fn fetch_headers_for_agent(is_html: bool, ua_override: Option<str>) -> Vec<redspine_egress.HttpHeader> {
@@ -1993,6 +2043,23 @@ pub fn sniff_source_image_mime(bytes: [u8]) -> Option<str> {
     if bytes.len() >= 12u64 && bytes[0] == 82u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 70u8
         && bytes[8] == 87u8 && bytes[9] == 69u8 && bytes[10] == 66u8 && bytes[11] == 80u8 {
         return Option.Some("image/webp".clone())
+    }
+    // ISO BMFF AVIF container: bytes[4..8] == "ftyp" and brand in bytes[8..min(32, len)] is avif/avis/mif1.
+    if bytes.len() >= 12u64 && bytes[4] == 102u8 && bytes[5] == 116u8 && bytes[6] == 121u8 && bytes[7] == 112u8 {
+        let scan_end: u64 = if bytes.len() < 32u64 { bytes.len() } else { 32u64 }
+        let off: u64 = 8u64
+        while off + 4u64 <= scan_end {
+            let b0: u8 = bytes[off]
+            let b1: u8 = bytes[off + 1u64]
+            let b2: u8 = bytes[off + 2u64]
+            let b3: u8 = bytes[off + 3u64]
+            let is_avif: bool = b0 == 97u8 && b1 == 118u8 && b2 == 105u8 && (b3 == 102u8 || b3 == 115u8)
+            let is_mif1: bool = b0 == 109u8 && b1 == 105u8 && b2 == 102u8 && b3 == 49u8
+            if is_avif || is_mif1 {
+                return Option.Some("image/avif".clone())
+            }
+            off += 4u64
+        }
     }
     Option.None
 }

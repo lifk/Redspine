@@ -5,7 +5,7 @@ description: Port Mihon/Keiyoushi (Kotlin) and LNReader (TypeScript) manga, webt
 
 # Porting Mihon & LNReader Plugins to Redspine
 
-Redspine uses **declarative JSON source descriptors** (`descriptor_type: "json"` or `"html"`), validated by `packages/server/src/sources.blood` and executed server-side with strict HTTPS + exact `allowed_hosts` + SSRF checks. No arbitrary Kotlin/JS runs on the server or client.
+Redspine uses **declarative JSON/HTML source descriptors** (`descriptor_type: "json"` or `"html"`) first, and supports **tier-2 sandboxed JavaScript plugins** (`descriptor_type: "js"`, backed by pure-Blood PsychoScript in `packages/server/src/sources_js.blood`) when a site requires binary index parsing, crypto hashing, or dynamic URL derivation (like `hitomi-la.json`). All descriptors are validated by `packages/server/src/sources.blood` and executed server-side with strict HTTPS + `allowed_hosts` (exact or scoped `*.domain.tld`) + DNS-pinned SSRF checks.
 
 ## 1. Read the official upstream plugin first
 
@@ -71,7 +71,7 @@ Prefer `descriptor_type: "json"` whenever a clean public JSON API exists; fall b
 - `exec_search_html` skips blank-title items and deduplicates repeated `remote_id`s, but still pick the cleanest card selector (`div.series-card`, `div.novel-item`, etc.) for speed.
 - HTML selectors support tag/`#id`/`.class`, attribute operators (`=`, `*=`, `^=`, `$=`, `~=`, `|=`) and presence, combinators (` `, `>`, `+`, `~`), comma lists, and structural pseudo-classes `:first-child`, `:last-child`, `:only-child`, `:nth-child(odd|even|N)`, `:not(<simple>)`.
 - Keep `packages/client/src/model.blood`'s `builtin_source_templates()` **byte-identical** to minified `plugins/*.json` when shipping a built-in opt-in template, and add the id/name in `source_display_name` / `work_origin_label`. Update `packages/client/src/model_tests.blood` counts/order.
-- **Sites that cannot be declarative:** Hitomi (`hitomi.la`) is not portable: search uses a binary `nozomi` range index, gallery metadata is `galleries/<id>.js` JS, and page image URLs need the JS `gg.js` hash/subdomain mapping. Document it as unsupported instead of shipping a broken selector; the same applies to pixel-descrambled or JS-only image sources.
+- **Tier-2 PsychoScript JS plugins (`descriptor_type: "js"`):** When a site cannot be expressed declaratively (e.g. `hitomi-la.json`: binary `nozomi` Range index, SHA-256 B-tree search, `galleries/<id>.js`, `gg.js` subdomain/hash mapping), set `manifest.descriptor_type: "js"` and provide a `script` string exporting `const plugin = { async search(ctx), async popular(ctx), async latest(ctx), async chapters(ctx), async pages(ctx) }`. Scripts run in `ps.run_pure` (`ps.NoOs`, no FS/env/process/raw sockets) with strict step/heap/time/request budgets, and every `fetch()` is enforced by `RedspineJsHost` against `manifest.allowed_hosts` (exact or scoped `*.domain.tld`) and `block_private: true`. Keep declarative JSON/HTML as the default for simple sites.
 
 ## 4. Validate and test
 

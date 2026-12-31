@@ -1,0 +1,633 @@
+/// Tier-2 sandboxed JavaScript source plugin runner backed by pure-Blood PsychoScript.
+///
+/// Plugins with `manifest.descriptor_type == "js"` run inside `ps.run_pure` with `ps.NoOs`
+/// (zero filesystem, env, process, or raw socket access) and strict step/heap/time limits.
+/// Every `fetch()` call is routed through `RedspineJsHost`, which enforces HTTPS-only,
+/// exact or scoped-wildcard `allowed_hosts`, SSRF/DNS-pinned `block_private: true`,
+/// per-run request and byte budgets, and safe redirect validation.
+namespace redspine_server
+
+pub const SOURCE_JS_MAX_REQUESTS: u64 = 32u64
+pub const SOURCE_JS_MAX_TOTAL_BYTES: u64 = 16_777_216u64
+pub const SOURCE_JS_TIMEOUT_MS: u64 = 25_000u64
+pub const SOURCE_JS_MAX_STEPS: u64 = 10_000_000u64
+pub const SOURCE_JS_MAX_HEAP_BYTES: u64 = 64_000_000u64
+pub const SOURCE_JS_MAX_OUTPUT_BYTES: u64 = 2_000_000u64
+pub const SOURCE_JS_MAX_RESULT_BYTES: u64 = 2_000_000u64
+
+@derive(std.Json)
+pub struct SourceJsContext {
+    pub op: str,
+    pub query: str = "",
+    pub page: u64 = 1u64,
+    pub genre: str = "",
+    pub status: str = "",
+    pub order: str = "",
+    pub remote_id: str = "",
+    pub chapter_id: str = "",
+    pub series_id: str = "",
+}
+
+pub enum SourceJsError {
+    Invalid { detail: str },
+    Runtime { detail: str },
+    Timeout { detail: str },
+    Parse { detail: str },
+}
+
+pub struct JsFetchState {
+    pub allowed_hosts: Vec<str>,
+    pub default_ua: str,
+    pub default_referer: Option<str>,
+    pub max_requests: u64,
+    pub max_total_bytes: u64,
+    pub max_response_bytes: u64,
+    pub timeout_ms: u32,
+    pub requests: u64,
+    pub total_bytes: u64,
+}
+
+pub service JsFetchCtrl {
+    fn configure(
+        hosts: Vec<str>,
+        default_ua: str,
+        default_referer: Option<str>,
+        max_requests: u64,
+        max_total_bytes: u64,
+        max_response_bytes: u64,
+        timeout_ms: u32,
+    )
+    fn begin() -> Option<str>
+    fn add_bytes(bytes: u64) -> Option<str>
+    fn limits() -> (u64, u32)
+    fn allowed() -> Vec<str>
+    fn defaults() -> (str, Option<str>)
+}
+
+fn make_js_fetch_state() -> std.sync.Shared<std.sync.Mutex<JsFetchState>> {
+    std.sync.Shared.new_mutex<JsFetchState>(JsFetchState {
+        allowed_hosts: [],
+        default_ua: "Redspine/0.2".clone(),
+        default_referer: Option.None,
+        max_requests: SOURCE_JS_MAX_REQUESTS,
+        max_total_bytes: SOURCE_JS_MAX_TOTAL_BYTES,
+        max_response_bytes: SOURCE_FETCH_MAX_BYTES,
+        timeout_ms: SOURCE_FETCH_TIMEOUT_MS,
+        requests: 0u64,
+        total_bytes: 0u64,
+    })
+}
+
+pub layer JsFetchCtrlMem: JsFetchCtrl {
+    let st: std.sync.Shared<std.sync.Mutex<JsFetchState>> = make_js_fetch_state()
+
+    fn configure(
+        hosts: Vec<str>,
+        default_ua: str,
+        default_referer: Option<str>,
+        max_requests: u64,
+        max_total_bytes: u64,
+        max_response_bytes: u64,
+        timeout_ms: u32,
+    ) {
+        std.sync.Shared.with_mutex<JsFetchState, ()>(st, |mut s: JsFetchState| {
+            s.allowed_hosts = hosts.clone()
+            s.default_ua = default_ua.clone()
+            s.default_referer = default_referer.clone()
+            s.max_requests = max_requests
+            s.max_total_bytes = max_total_bytes
+            s.max_response_bytes = max_response_bytes
+            s.timeout_ms = timeout_ms
+            s.requests = 0u64
+            s.total_bytes = 0u64
+        })
+    }
+
+    fn begin() -> Option<str> {
+        std.sync.Shared.with_mutex<JsFetchState, Option<str>>(st, |mut s: JsFetchState| -> Option<str> {
+            if s.requests >= s.max_requests {
+                return Option.Some("fetch request budget exceeded (${s.max_requests})".clone())
+            }
+            s.requests += 1u64
+            Option.None
+        })
+    }
+
+    fn add_bytes(bytes: u64) -> Option<str> {
+        std.sync.Shared.with_mutex<JsFetchState, Option<str>>(st, |mut s: JsFetchState| -> Option<str> {
+            if s.total_bytes + bytes > s.max_total_bytes {
+                return Option.Some("fetch total byte budget exceeded (${s.max_total_bytes})".clone())
+            }
+            s.total_bytes += bytes
+            Option.None
+        })
+    }
+
+    fn limits() -> (u64, u32) {
+        std.sync.Shared.with_mutex<JsFetchState, (u64, u32)>(st, |mut s: JsFetchState| -> (u64, u32) {
+            (s.max_response_bytes, s.timeout_ms)
+        })
+    }
+
+    fn allowed() -> Vec<str> {
+        std.sync.Shared.with_mutex<JsFetchState, Vec<str>>(st, |mut s: JsFetchState| -> Vec<str> {
+            s.allowed_hosts.clone()
+        })
+    }
+
+    fn defaults() -> (str, Option<str>) {
+        std.sync.Shared.with_mutex<JsFetchState, (str, Option<str>)>(st, |mut s: JsFetchState| -> (str, Option<str>) {
+            (s.default_ua.clone(), s.default_referer.clone())
+        })
+    }
+}
+
+fn js_fetch_err(kind: str, message: str) -> ps.FetchResponse {
+    ps.FetchResponse.Err { kind: kind.clone(), message: message.clone() }
+}
+
+fn js_egress_err_text(e: redspine_egress.EgressError) -> str {
+    match e {
+        .InvalidRequest { detail } => "egress invalid request: ${detail}".clone(),
+        .Resolve { detail } => "egress resolve failed: ${detail}".clone(),
+        .Connect { detail } => "egress connect failed: ${detail}".clone(),
+        .Timeout { detail } => "egress timeout: ${detail}".clone(),
+        .TlsInit { detail } => "egress TLS init failed: ${detail}".clone(),
+        .Handshake { detail } => "egress TLS handshake failed: ${detail}".clone(),
+        .Certificate { detail } => "egress certificate failed: ${detail}".clone(),
+        .Hostname { detail } => "egress hostname failed: ${detail}".clone(),
+        .Io { detail } => "egress IO failed: ${detail}".clone(),
+        .HttpProto { detail } => "egress HTTP protocol error: ${detail}".clone(),
+        .ResponseTooLarge { limit } => "egress response exceeded ${limit} bytes".clone(),
+    }
+}
+
+/// Custom ps.Host layer: routes JS fetch() through Redspine's allowlist + DNS-pinned HTTPS egress.
+pub layer RedspineJsHost: ps.Host needs { JsFetchCtrl, redspine_egress.TlsNative, std.mem.Arena } {
+    fn call(name: str, _args: Vec<ps.Value>) -> ps.Return {
+        ps.Return.Fail { failure: ps.failure("HostFailure", "no host function: ${name}") }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("NotFound", "no host resolver") }
+    }
+    fn module(_name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "no host modules") }
+    }
+
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse {
+        let rules: Vec<str> = JsFetchCtrl.allowed()
+        let defs: (str, Option<str>) = JsFetchCtrl.defaults()
+        let lim: (u64, u32) = JsFetchCtrl.limits()
+        let method_upper: str = std.text.ascii_upper_str(req.method.trim().clone())
+        let method: str = if method_upper.len() > 0u64 { method_upper } else { "GET".clone() }
+        if method != "GET" && method != "HEAD" && method != "POST" {
+            return js_fetch_err("TypeError", "blocked: HTTP method not allowed: ${method}")
+        }
+
+        let current_url: str = req.url.clone()
+        let current_method: str = method.clone()
+        let current_body: Vec<u8> = req.body.clone()
+        let current_headers: Vec<redspine_egress.HttpHeader> = Vec.with_capacity<redspine_egress.HttpHeader>(req.headers.len() + 2u64)
+        let has_ua: bool = false
+        let has_ref: bool = false
+        for i in 0..req.headers.len() {
+            let h = req.headers[i].clone()
+            let low: str = std.text.ascii_lower_str(h.name.trim().clone())
+            if low == "host" || low == "content-length" || low == "connection" || low == "transfer-encoding" { continue }
+            if low == "user-agent" { has_ua = true }
+            if low == "referer" { has_ref = true }
+            current_headers.push(redspine_egress.HttpHeader { name: h.name.clone(), value: h.value.clone() })
+        }
+        if !has_ua && defs.0.len() > 0u64 {
+            current_headers.push(redspine_egress.HttpHeader { name: "User-Agent".clone(), value: defs.0.clone() })
+        }
+        if !has_ref {
+            match defs.1.clone() {
+                .Some(r) => if r.len() > 0u64 {
+                    current_headers.push(redspine_egress.HttpHeader { name: "Referer".clone(), value: r })
+                },
+                .None => (),
+            }
+        }
+
+        let hops: u64 = 0u64
+        while hops <= SOURCE_FETCH_MAX_REDIRECTS {
+            match url_allowed_for_source(current_url.clone(), rules.clone()) {
+                .Ok(()) => (),
+                .Err(e) => return js_fetch_err("TypeError", "blocked: ${e}"),
+            }
+            let parsed: HttpsUrlParts = match parse_https_url(current_url.clone()) {
+                .Ok(p) => p,
+                .Err(e) => return js_fetch_err("TypeError", "blocked: ${e}"),
+            }
+            match JsFetchCtrl.begin() {
+                .Some(e) => return js_fetch_err("TypeError", e),
+                .None => (),
+            }
+            let opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
+                timeout_ms: lim.1,
+                ca_file: "".clone(),
+                max_response_bytes: lim.0,
+                block_private: true,
+            }
+            let result: Result<redspine_egress.HttpsResponse, redspine_egress.EgressError> = try {
+                .Ok(redspine_egress.https_request(
+                    current_method.clone(),
+                    parsed.host.clone(),
+                    parsed.port,
+                    parsed.path.clone(),
+                    current_headers.view_of(),
+                    current_body.view_of(),
+                    opts,
+                )?)
+            } catch {
+                e => .Err(e),
+            }
+            let resp: redspine_egress.HttpsResponse = match result {
+                .Ok(r) => r,
+                .Err(e) => return js_fetch_err("TypeError", js_egress_err_text(e)),
+            }
+            if is_redirect_status(resp.status) && hops < SOURCE_FETCH_MAX_REDIRECTS {
+                match response_location(resp.headers.view_of()) {
+                    .Some(loc) => {
+                        let next_url: str = resolve_redirect_url(current_url.clone(), loc)
+                        let next_host: str = match parse_https_url(next_url.clone()) {
+                            .Ok(np) => np.host,
+                            .Err(_) => "".clone(),
+                        }
+                        if next_host != parsed.host {
+                            let filtered: Vec<redspine_egress.HttpHeader> = Vec.with_capacity<redspine_egress.HttpHeader>(current_headers.len())
+                            for hi in 0..current_headers.len() {
+                                let ch = current_headers[hi].clone()
+                                let low: str = std.text.ascii_lower_str(ch.name.trim().clone())
+                                if low == "authorization" || low == "cookie" { continue }
+                                filtered.push(ch)
+                            }
+                            current_headers = filtered
+                        }
+                        if resp.status == 301u16 || resp.status == 302u16 || resp.status == 303u16 {
+                            current_method = "GET".clone()
+                            current_body = Vec.new<u8>()
+                        }
+                        current_url = next_url
+                        hops += 1u64
+                        continue
+                    },
+                    .None => (),
+                }
+            }
+            match JsFetchCtrl.add_bytes(resp.body.len()) {
+                .Some(e) => return js_fetch_err("TypeError", e),
+                .None => (),
+            }
+            let out_headers: Vec<ps.FetchHeader> = Vec.with_capacity<ps.FetchHeader>(resp.headers.len())
+            for i in 0..resp.headers.len() {
+                let h = resp.headers[i].clone()
+                out_headers.push(ps.FetchHeader { name: h.name.clone(), value: h.value.clone() })
+            }
+            return ps.FetchResponse.Ok {
+                status: resp.status.to_u32(),
+                status_text: "".clone(),
+                headers: out_headers,
+                body: resp.body,
+            }
+        }
+        js_fetch_err("TypeError", "blocked: too many redirects".clone())
+    }
+}
+
+/// Wraps a plugin script with the standard Redspine JS plugin entry-point harness.
+pub fn wrap_source_js_script(script: str, ctx: SourceJsContext) -> str {
+    let ctx_json: str = std.json.encode<SourceJsContext>(ctx)
+    let b: std.text.Builder = std.text.Builder.with_capacity(script.len() + ctx_json.len() + 512u64)
+    b.push_str("const __rs_ctx = Object.freeze(")
+    b.push_str(ctx_json)
+    b.push_str(");\n")
+    b.push_str(script)
+    b.push_str("\nconst __rs_op = __rs_ctx.op;\n")
+    b.push_str("const __rs_p = (typeof plugin === \"object\" && plugin !== null) ? plugin : null;\n")
+    b.push_str("let __rs_fn = (__rs_p && typeof __rs_p[__rs_op] === \"function\") ? __rs_p[__rs_op] : null;\n")
+    b.push_str("if (!__rs_fn && __rs_op === \"latest\" && __rs_p && typeof __rs_p.popular === \"function\") __rs_fn = __rs_p.popular;\n")
+    b.push_str("if (!__rs_fn && (__rs_op === \"popular\" || __rs_op === \"latest\") && __rs_p && typeof __rs_p.search === \"function\") __rs_fn = __rs_p.search;\n")
+    b.push_str("if (!__rs_fn && typeof globalThis[__rs_op] === \"function\") __rs_fn = globalThis[__rs_op];\n")
+    b.push_str("if (!__rs_fn) throw new Error(\"JS plugin does not export \" + __rs_op + \"(ctx)\");\n")
+    b.push_str("const __rs_res = await __rs_fn(__rs_ctx);\n")
+    b.push_str("return JSON.stringify(__rs_res === undefined || __rs_res === null ? [] : __rs_res);\n")
+    b.finish()
+}
+
+/// Runs a JS plugin script purely under PsychoScript with a supplied `ps.Host` (used by tests & live runner).
+pub fn run_source_js_with_host(
+    source_id: str,
+    script: str,
+    ctx: SourceJsContext,
+    user_agent: str,
+) -> Result<str, SourceJsError> needs { ps.Host, ps.Secrets, std.sys.Clock } {
+    let wrapped: str = wrap_source_js_script(script, ctx.clone())
+    let spec: ps.RunSpec = ps.run_spec_default()
+    spec.std = Option.Some(ps.Std { cwd: "/".clone(), user_agent: user_agent.clone() })
+    spec.limits.timeout_ms = Option.Some(SOURCE_JS_TIMEOUT_MS)
+    spec.limits.max_steps = Option.Some(SOURCE_JS_MAX_STEPS)
+    spec.limits.max_heap_bytes = Option.Some(SOURCE_JS_MAX_HEAP_BYTES)
+    spec.limits.max_output_bytes = Option.Some(SOURCE_JS_MAX_OUTPUT_BYTES)
+    spec.limits.max_result_bytes = Option.Some(SOURCE_JS_MAX_RESULT_BYTES)
+
+    let out: ps.Outcome = ps.run_pure(spec, ps.Script {
+        name: "${source_id}:${ctx.op}.js".clone(),
+        code: wrapped,
+    })
+    match out.result {
+        .Done { value } => match ps.Value.text(value) {
+            .Some(s) => Result.Ok(s),
+            .None => Result.Err(SourceJsError.Parse { detail: "JS plugin did not return a JSON string".clone() }),
+        },
+        .Failed { error } => {
+            let kind: str = error.kind.clone()
+            let msg: str = "${kind}: ${error.message}".clone()
+            if kind == "Timeout" || kind == "StepLimit" || kind == "TimeLimit" {
+                Result.Err(SourceJsError.Timeout { detail: msg })
+            } else {
+                Result.Err(SourceJsError.Runtime { detail: msg })
+            }
+        },
+    }
+}
+
+/// Runs a stored JS plugin through Redspine's allowlisted, DNS-pinned egress host bridge.
+pub fn run_source_js_live(
+    source: StoredSource,
+    desc: SourceDescriptor,
+    ctx: SourceJsContext,
+) -> Result<str, SourceJsError> needs { std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    let script: str = match desc.script.clone() {
+        .Some(s) => s,
+        .None => return Result.Err(SourceJsError.Invalid { detail: "js descriptor is missing script".clone() }),
+    }
+    let ua: str = match source_user_agent(desc.clone()) {
+        .Some(v) => v,
+        .None => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".clone(),
+    }
+    let referer: Option<str> = match desc.manifest.referer.clone() {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() > 0u64 { Option.Some(t) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+    provide { JsFetchCtrlMem, RedspineJsHost, ps.InternalSecrets } {
+        JsFetchCtrl.configure(
+            source.allowed_hosts.clone(),
+            ua.clone(),
+            referer,
+            SOURCE_JS_MAX_REQUESTS,
+            SOURCE_JS_MAX_TOTAL_BYTES,
+            SOURCE_FETCH_MAX_BYTES,
+            SOURCE_FETCH_TIMEOUT_MS,
+        )
+        run_source_js_with_host(source.id.clone(), script, ctx, ua)
+    }
+}
+
+fn js_val_str(obj: std.json.Value, key: str) -> str {
+    let v: std.json.Value = obj.get(key) ?? std.json.Value.Null
+    match json_scalar_string(v) {
+        .Some(s) => s.trim().clone(),
+        .None => "".clone(),
+    }
+}
+
+fn js_val_opt_f64(obj: std.json.Value, key: str) -> Option<f64> {
+    let v: std.json.Value = obj.get(key) ?? std.json.Value.Null
+    json_scalar_f64(v)
+}
+
+fn js_val_str_list(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v: std.json.Value = obj.get(key) ?? std.json.Value.Null
+    if v.is_array() {
+        let n: u64 = v.len()
+        for i in 0..n {
+            let item: std.json.Value = v.at(i) ?? std.json.Value.Null
+            match json_scalar_string(item) {
+                .Some(s) => {
+                    let t: str = s.trim().clone()
+                    if t.len() > 0u64 && !out.contains(t.clone()) { out.push(t) }
+                },
+                .None => (),
+            }
+        }
+    }
+    out
+}
+
+/// Parses normalized JSON array output from a JS plugin's `search`/`popular`/`latest`.
+pub fn parse_js_search_items(source_id: str, json_text: str) -> Result<Vec<SourceSearchItem>, str> {
+    let root: std.json.Value = try { std.json.decode<std.json.Value>(json_text.clone())? } catch { _ => return Result.Err("JS search result is not valid JSON".clone()) }
+    if !root.is_array() {
+        return Result.Err("JS search result must be a JSON array".clone())
+    }
+    let n: u64 = root.len()
+    let out: Vec<SourceSearchItem> = Vec.with_capacity<SourceSearchItem>(n)
+    let seen: Vec<str> = Vec.with_capacity<str>(n)
+    for i in 0..n {
+        let item: std.json.Value = root.at(i) ?? std.json.Value.Null
+        let remote_id: str = js_val_str(item, "id")
+        if remote_id.len() == 0u64 { remote_id = js_val_str(item, "remote_id") }
+        let title: str = js_val_str(item, "title")
+        if remote_id.len() == 0u64 || title.len() == 0u64 { continue }
+        if seen.contains(remote_id.clone()) { continue }
+        seen.push(remote_id.clone())
+        let author: str = js_val_str(item, "author")
+        let artist: str = js_val_str(item, "artist")
+        if author.len() == 0u64 && artist.len() > 0u64 { author = artist.clone() }
+        let cover_url: str = js_val_str(item, "cover_url")
+        if cover_url.len() == 0u64 { cover_url = js_val_str(item, "cover") }
+        let summary: str = js_val_str(item, "summary")
+        let url: str = js_val_str(item, "url")
+        let status: str = js_val_str(item, "status")
+        let genres: Vec<str> = js_val_str_list(item, "genres")
+        out.push(SourceSearchItem {
+            source_id: source_id.clone(),
+            remote_id: remote_id,
+            title: title,
+            author: author,
+            cover_url: cover_url,
+            summary: summary,
+            url: url,
+            in_library: false,
+            artist: artist,
+            status: status,
+            genres: genres,
+        })
+    }
+    Result.Ok(out)
+}
+
+/// Parses normalized JSON array output from a JS plugin's `chapters`.
+pub fn parse_js_chapters(source_id: str, json_text: str) -> Result<Vec<SourceChapterItem>, str> {
+    let root: std.json.Value = try { std.json.decode<std.json.Value>(json_text.clone())? } catch { _ => return Result.Err("JS chapters result is not valid JSON".clone()) }
+    if !root.is_array() {
+        return Result.Err("JS chapters result must be a JSON array".clone())
+    }
+    let n: u64 = root.len()
+    let out: Vec<SourceChapterItem> = Vec.with_capacity<SourceChapterItem>(n)
+    for i in 0..n {
+        let item: std.json.Value = root.at(i) ?? std.json.Value.Null
+        let remote_id: str = js_val_str(item, "id")
+        if remote_id.len() == 0u64 { remote_id = js_val_str(item, "remote_id") }
+        if remote_id.len() == 0u64 { continue }
+        let number: f64 = js_val_opt_f64(item, "number") ?? (i + 1u64).to_f64()
+        let label: str = js_val_str(item, "label")
+        if label.len() == 0u64 { label = "Ch. ${number}" }
+        let title: str = js_val_str(item, "title")
+        let volume: Option<f64> = js_val_opt_f64(item, "volume")
+        let pub_raw: str = js_val_str(item, "published_at")
+        let published_at: Option<str> = if pub_raw.len() > 0u64 { Option.Some(pub_raw) } else { Option.None }
+        let scanlator: str = js_val_str(item, "scanlator")
+        out.push(SourceChapterItem {
+            source_id: source_id.clone(),
+            remote_id: remote_id,
+            chapter_number: number,
+            chapter_label: label,
+            title: title,
+            volume_number: volume,
+            published_at: published_at,
+            scanlator: scanlator,
+        })
+    }
+    Result.Ok(out)
+}
+
+/// Parses normalized JSON array output from a JS plugin's `pages` (strings or `{url, width?, height?}`).
+pub fn parse_js_pages(json_text: str) -> Result<Vec<SourcePageItem>, str> {
+    let root: std.json.Value = try { std.json.decode<std.json.Value>(json_text.clone())? } catch { _ => return Result.Err("JS pages result is not valid JSON".clone()) }
+    if !root.is_array() {
+        return Result.Err("JS pages result must be a JSON array".clone())
+    }
+    let n: u64 = root.len()
+    let out: Vec<SourcePageItem> = Vec.with_capacity<SourcePageItem>(n)
+    for i in 0..n {
+        let item: std.json.Value = root.at(i) ?? std.json.Value.Null
+        let url: str = match json_scalar_string(item) {
+            .Some(s) => s.trim().clone(),
+            .None => js_val_str(item, "url"),
+        }
+        if url.len() == 0u64 { continue }
+        let w: u64 = match js_val_opt_f64(item, "width") { .Some(v) => if v > 0.0 { v.to_u64() } else { 0u64 }, .None => 0u64 }
+        let h: u64 = match js_val_opt_f64(item, "height") { .Some(v) => if v > 0.0 { v.to_u64() } else { 0u64 }, .None => 0u64 }
+        out.push(SourcePageItem { index: out.len(), url: url, width: w, height: h })
+    }
+    Result.Ok(out)
+}
+
+pub fn exec_js_search(
+    source: StoredSource,
+    desc: SourceDescriptor,
+    query: str,
+    genre: str,
+    status: str,
+    order: str,
+) -> Result<Vec<SourceSearchItem>, SourceJsError> needs { std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    let ctx: SourceJsContext = SourceJsContext {
+        op: "search".clone(),
+        query: query.clone(),
+        page: 1u64,
+        genre: genre.clone(),
+        status: status.clone(),
+        order: order.clone(),
+    }
+    let raw: str = match run_source_js_live(source.clone(), desc, ctx) {
+        .Ok(s) => s,
+        .Err(e) => return Result.Err(e),
+    }
+    match parse_js_search_items(source.id.clone(), raw) {
+        .Ok(items) => Result.Ok(items),
+        .Err(d) => Result.Err(SourceJsError.Parse { detail: d }),
+    }
+}
+
+pub fn exec_js_feed(
+    source: StoredSource,
+    desc: SourceDescriptor,
+    feed: str,
+    page: u64,
+    genre: str,
+    status: str,
+    order: str,
+) -> Result<Vec<SourceSearchItem>, SourceJsError> needs { std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    let ctx: SourceJsContext = SourceJsContext {
+        op: feed.clone(),
+        page: page,
+        genre: genre.clone(),
+        status: status.clone(),
+        order: order.clone(),
+    }
+    let raw: str = match run_source_js_live(source.clone(), desc, ctx) {
+        .Ok(s) => s,
+        .Err(e) => return Result.Err(e),
+    }
+    match parse_js_search_items(source.id.clone(), raw) {
+        .Ok(items) => Result.Ok(items),
+        .Err(d) => Result.Err(SourceJsError.Parse { detail: d }),
+    }
+}
+
+pub fn exec_js_chapters(
+    source: StoredSource,
+    desc: SourceDescriptor,
+    remote_id: str,
+) -> Result<Vec<SourceChapterItem>, SourceJsError> needs { std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    let ctx: SourceJsContext = SourceJsContext {
+        op: "chapters".clone(),
+        remote_id: remote_id.clone(),
+    }
+    let raw: str = match run_source_js_live(source.clone(), desc, ctx) {
+        .Ok(s) => s,
+        .Err(e) => return Result.Err(e),
+    }
+    match parse_js_chapters(source.id.clone(), raw) {
+        .Ok(items) => Result.Ok(items),
+        .Err(d) => Result.Err(SourceJsError.Parse { detail: d }),
+    }
+}
+
+pub fn exec_js_pages(
+    source: StoredSource,
+    desc: SourceDescriptor,
+    chapter_id: str,
+    series_id: str,
+) -> Result<Vec<SourcePageItem>, SourceJsError> needs { std.sys.Clock, redspine_egress.TlsNative, std.mem.Arena } {
+    let ctx: SourceJsContext = SourceJsContext {
+        op: "pages".clone(),
+        chapter_id: chapter_id.clone(),
+        series_id: series_id.clone(),
+    }
+    let raw: str = match run_source_js_live(source.clone(), desc, ctx) {
+        .Ok(s) => s,
+        .Err(e) => return Result.Err(e),
+    }
+    match parse_js_pages(raw) {
+        .Ok(items) => Result.Ok(items),
+        .Err(d) => Result.Err(SourceJsError.Parse { detail: d }),
+    }
+}
+
+pub fn source_js_error_detail(e: SourceJsError) -> str {
+    match e {
+        .Invalid { detail } => detail.clone(),
+        .Runtime { detail } => detail.clone(),
+        .Timeout { detail } => detail.clone(),
+        .Parse { detail } => detail.clone(),
+    }
+}
+
+pub fn source_js_problem(e: SourceJsError) -> http.Response {
+    match e {
+        .Invalid { detail } => problem_response(400u16, "Bad Request", "invalid_source", detail),
+        .Timeout { detail } => problem_response(504u16, "Gateway Timeout", "source_timeout", detail),
+        .Runtime { detail } => problem_response(502u16, "Bad Gateway", "source_js_failed", detail),
+        .Parse { detail } => problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+    }
+}
