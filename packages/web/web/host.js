@@ -52,11 +52,11 @@ const HOST_STYLE_CSS = `@layer blood-ui-host {
   #surface { position: relative; overflow: clip; }
   #surface > :is(canvas, #access, #access-overlay),
   :is(#access, #access-overlay) button { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-  :is(#access, #access-overlay) button { margin: 0; background: none; border: 0; padding: 0; color: transparent; border-radius: 6px; }
-  :is(#access, #access-overlay) button:focus-visible { outline: 1.5px solid #dee2e7; outline-offset: -5px; border-radius: 12px; }
-  :is(#access, #access-overlay) input { position: absolute; top: 0; left: 0; margin: 0; pointer-events: auto; user-select: text; touch-action: auto; background: transparent; border: 0; padding: 0 10px; font: 13px system-ui; color: #f2eae2; caret-color: #c23b4e; border-radius: 6px; min-width: 0; box-sizing: border-box; outline: none; }
+  :is(#access, #access-overlay) button { margin: 0; background: none; border: 0; padding: 0; color: transparent; border-radius: 10px; }
+  :is(#access, #access-overlay) button:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; border-radius: 10px; }
+  :is(#access, #access-overlay) input { position: absolute; top: 0; left: 0; margin: 0; pointer-events: auto; user-select: text; touch-action: auto; background: transparent; border: 0; padding: 0 10px; font: 13px system-ui; color: var(--ink); caret-color: var(--accent); border-radius: 10px; min-width: 0; box-sizing: border-box; outline: none; }
   :is(#access, #access-overlay):not(.blood-focus) input:focus-visible,
-  :is(#access, #access-overlay).no-shapes input:focus-visible { outline: 1.5px solid #dee2e7; outline-offset: 2px; }
+  :is(#access, #access-overlay).no-shapes input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   @media (forced-colors: none) {
     :is(#access, #access-overlay).blood-focus:not(.no-shapes) button:focus-visible { outline: none; }
   }
