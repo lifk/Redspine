@@ -1,6 +1,6 @@
 # Blood agent reference
 
-Last updated: **2026-12-30** (Blood v0.0.28 upgrade applied in M60; daily ecosystem check).  
+Last updated: **2026-12-31** (daily ecosystem check; Blood v0.0.28 pinned = latest).  
 Source of truth: official [`anomalyco/blood`](https://github.com/anomalyco/blood) docs and skill, checked against Redspine's [`.blood-version`](../../.blood-version).
 
 ## Current state
@@ -12,7 +12,7 @@ Source of truth: official [`anomalyco/blood`](https://github.com/anomalyco/blood
 - **Previous upgrades preserved:** M42 (v0.0.25 → v0.0.26), M41 (v0.0.23 → v0.0.25) and earlier measurement records below.
 - Official `blood` skill is installed globally at `~/.config/opencode/skills/blood/`; local copy was refreshed 2026-12-30 from upstream dev and reports `0.0.27-dev-2026-12-30` (syntax snapshot `v0.0.27`), including `references/packages.md`. **Load it before editing `.blood` files**; for exact signatures under the pinned 0.0.28 compiler run `blood guide <topic>` / `blood map --sig` and prefer the compiler if the skill lags. Re-check/refresh skill on each release. Community skill `Alyhnte/blood-agent-skill` (MIT) remains optional.
 - **M60 community-inspired server features now in tree:** source endpoint `fallback_urls` mirror fallback (max 8, allowlist-validated, aggregated failure details), persistent per-source Cookie jar in `app_setting` (blood-cookie pattern, captured from Set-Cookie across redirects, cleared on delete), extended HTML selectors (`+`, `~`, `:first-child`, `:last-child`, `:only-child`, `:nth-child()`, `:not()`), ComicInfo Publisher in upload manifests and BMP dimension sniffing, and `redspine_cli` explicit `caps`/`test_caps`.
-- **Blood Bank status (last checked 2026-12-30T01:48:33Z, pre-M60):** 1,563 packages on Blood 0.0.26 (1,091 work / 293 fail / 179 no-install); Redspine `redspine_android_core`, `redspine_client`, `redspine_egress`, `redspine_metadata`, `redspine_sync_store`, `redspine_web` **work**; `redspine_cli` was **no-install** due to caps ceiling (fixed in M60, re-index pending); `redspine_android` still **fails** externally on its `Pdfium` provider missing `.Unsafe` capability (known external-check limitation). Bank had not yet re-indexed v0.0.27/0.0.28.
+- **Blood Bank status (last checked 2026-12-31T01:54:47Z):** 1,660 packages on Blood 0.0.28 (1,178 work / 256 fail / 226 no-install); **no `lifk/Redspine` packages appear in this snapshot** (all 8 prior entries absent although the repo is public and pushed 2026-12-31T00:32Z) — verify inclusion on the next Bank index. Prior 0.0.26 snapshot had six works, `redspine_android` external `Pdfium` `.Unsafe` failure and `redspine_cli` caps no-install (caps fixed in M60, awaiting re-index); see [research 22](../research/22-blood-ecosystem-2026-12-31.md).
 
 ## Repository-specific working notes
 
