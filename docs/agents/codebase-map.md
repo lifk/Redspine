@@ -107,8 +107,8 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 - `packages/protocol/`: Pure (`caps: []`) shared route registry (`RouteSpec`: id/method/path/auth class/body plan/response surface), lookup/path helpers and policy tests (`redspine_protocol`); drives server route registration, default-deny credential guard, and CSP/cache classification.
 - `packages/store/`: Core SQLite schema (migrations 1–6), FTS5 search, and store helpers (`redspine_store`).
 - `packages/sync-engine/`: Pure-Blood reading sync state machine, canonical HLC/op replay, and conflict resolution (`redspine_sync_engine`).
-- `packages/sync-store/`: Pure-Blood sync op codec, persistence, replay, snapshot JSON, full-fidelity `state_snapshot` hydration (replays only the tail after `snapshot_seq`), and archive/compaction (`redspine_sync_store`).
-- `packages/epub/`: Pure-Blood EPUB parser (incremental + whole-book, TOC/resources, cover extraction), text flow, word-aware layout, and reading coordinate tracker (`redspine_epub`), shared by the server and Android core/host.
+- `packages/sync-store/`: Pure-Blood sync op codec, persistence, replay, snapshot JSON, full-fidelity `state_snapshot` hydration (replays only the tail after `snapshot_seq`), and archive/compaction (`redspine_sync_store`); property tests use `verify` to roundtrip arbitrary LWW/evidence/mask/history state.
+- `packages/epub/`: Pure-Blood EPUB parser (incremental + whole-book, TOC/resources, cover extraction), text flow, word-aware layout, and reading coordinate tracker (`redspine_epub`), shared by the server and Android core/host; `verify` property tests cover range normalization and layout determinism/pagination invariants.
 - `packages/pdf-probe/`: PDF probing and rasterizer backend abstraction (`redspine_pdf_probe`).
 - `packages/egress/`: Pure (`caps: []`) HTTP/1.1 wire framing, URL/SSRF/allowlist/redirect policy, and redirect header sanitization (`redspine_egress`). `packages/egress_tls/`: narrow OpenSSL FFI HTTPS/raw-TLS transport with DNS/IP pinning (`block_private`) and no plaintext fallback (`redspine_egress_tls`).
 - `packages/metadata/`: ISBN validation + Open Library, Google Books, Hardcover, and Goodreads/Amazon scraper adapters.
@@ -157,9 +157,9 @@ These files are a locally patched copy of Blood's `pkg/ui/android` host (refresh
 ## 4. Cookbook: Where to Make Common Changes
 
 1. **Add a server HTTP endpoint:**
-   - Add a `ROUTE_*` constant and register it in `RedspineRoutes.routes` + `on_request` in [`packages/server/src/api.blood`](../../packages/server/src/api.blood).
-   - Implement the handler in the matching domain `*_api.blood` file (always use `require_write_auth` for mutating endpoints and `?`-bound SQL).
-   - Add a test in [`packages/server/src/api_tests.blood`](../../packages/server/src/api_tests.blood).
+   - Add a `ROUTE_*` constant and a `RouteSpec` entry (method, path, auth class, body flag, response surface) in [`packages/protocol/src/routes.blood`](../../packages/protocol/src/routes.blood); `RedspineRoutes.routes`, the default-deny credential precheck, and `on_send` CSP/cache classification all derive from that table.
+   - Add the dispatch branch in `RedspineRoutes.handle` in [`packages/server/src/api.blood`](../../packages/server/src/api.blood) and implement the handler in the matching domain `*_api.blood` file (continue using `require_write_auth` for mutating endpoints and `?`-bound SQL).
+   - Add/extend tests in [`packages/protocol/src/tests.blood`](../../packages/protocol/src/tests.blood) (table invariants) and [`packages/server/src/api_tests.blood`](../../packages/server/src/api_tests.blood) (HTTP behavior). Rebuild `packages/web/web/surface.wasm` when changing `packages/client/src` or `packages/web/src`.
 2. **Add a SQLite migration:**
    - Add `migration_N_up()` and push it in `all_migrations()` in [`packages/server/src/db.blood`](../../packages/server/src/db.blood).
    - Update `assert prepare_database()? == <N>u64` in `api_tests.blood` and the migration count in [`OPERATIONS.md`](../../OPERATIONS.md).
@@ -188,4 +188,5 @@ These files are a locally patched copy of Blood's `pkg/ui/android` host (refresh
 - **Linear types (`std.sys.Fs.Lock`, `std.os.Fd`):** Must be consumed via `move` on every exit path (use a small helper `match move opt { .Some(x) => release(move x), .None => () }` rather than `if opt is .Some(x)` which borrows).
 - **Landlock (`sandbox_shim.c` / `sandbox.blood`):** `ruleset_attr.handled_access_fs` must include `LANDLOCK_ACCESS_FS_EXECUTE` so the kernel enforces no-exec on RW paths (where `add_path_rule` strips `LANDLOCK_ACCESS_FS_EXECUTE`) while allowing library mapping on RO paths.
 - **Android custom CA & foreground sync:** Both `android_platform_shim.c` and the Java `JobService` classes (`RefreshJobService`, `OfflineDownloadJobService`) read `ca_file` from `redspine.conf`. Any background service writing `offline_downloads.json` must re-check `RedspineActivity.rpInForeground`.
+- **Architecture fitness gates (`scripts/check_architecture.py` + `blood-lint.json` + `blood lint`):** pure packages (`redspine_protocol`, `redspine_egress`, `redspine_sync_engine`, `redspine_epub`, `redspine_client`) may not declare caps/FFI; forbidden package edges (client/server/Android/epub/egress layering) fail; Android core must depend on `redspine_epub` with no duplicated reader files; required packages declare production/test `batches` with a `.Leaf` test batch; production files stay <= 4,000 lines. Run `python3 scripts/check_architecture.py` and `blood lint` with `blood check`.
 - **Verification commands:** See [`AGENTS.md`](../../AGENTS.md#build-and-verify) and [`docs/DEVELOPMENT.md`](../DEVELOPMENT.md#local-build-and-verification-requires-blood-v0028). Always run `REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 bash scripts/verify-m2.sh` before claiming done.

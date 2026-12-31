@@ -1,0 +1,98 @@
+namespace redspine_epub
+
+test "range normalize preserves coverage, ordering, merging and idempotence (property)" {
+    verify.property(name: "epub_range_normalize", seed: 0xE9B0_1234_5678_9ABCu64, trials: 64u64, shrink_replays: 128u64) { mut t =>
+        let n = t.uint_span(0u64, 16u64)
+        let input: Vec<redspine_epub.ranges.Range> = Vec.with_capacity<redspine_epub.ranges.Range>(n)
+        let sum: u64 = 0u64
+        for i in 0..n {
+            let a = t.uint_span(0u64, 200u64)
+            let b = t.uint_span(0u64, 200u64)
+            let r: redspine_epub.ranges.Range = if a <= b {
+                redspine_epub.ranges.Range { start: a, end: b }
+            } else {
+                redspine_epub.ranges.Range { start: b, end: a }
+            }
+            input.push(r)
+            if r.end > r.start { sum += r.end - r.start }
+        }
+        let input_copy = input.clone()
+        let out = redspine_epub.ranges.normalize(mut input_copy)
+        if redspine_epub.ranges.total(out) > sum { return false }
+        for i in 0..out.len() {
+            if out[i].end <= out[i].start { return false }
+            if i > 0u64 {
+                if out[i].start <= out[i - 1u64].end { return false }
+            }
+        }
+        for r in input {
+            if r.end <= r.start { continue }
+            let covered = false
+            for o in out {
+                if o.start <= r.start && o.end >= r.end {
+                    covered = true
+                    break
+                }
+            }
+            if !covered { return false }
+        }
+        let out_copy = out.clone()
+        let again = redspine_epub.ranges.normalize(mut out_copy)
+        if again.len() != out.len() { return false }
+        for i in 0..out.len() {
+            if again[i].start != out[i].start || again[i].end != out[i].end { return false }
+        }
+        true
+    }
+}
+
+test "layout is deterministic and page ranges stay normalized within borders (property)" {
+    verify.property(name: "epub_layout_deterministic", seed: 0x51A7_E123_4567_89ABu64, trials: 48u64, shrink_replays: 64u64) { mut t =>
+        let nwords = t.uint_span(0u64, 28u64)
+        let text: str = ""
+        for i in 0..nwords {
+            if i > 0u64 { text.push(" ") }
+            let k = t.uint_span(0u64, 4u64)
+            if k == 0u64 { text.push("alpha") }
+            else if k == 1u64 { text.push("bb") }
+            else if k == 2u64 { text.push("gamma") }
+            else if k == 3u64 { text.push("delta") }
+            else { text.push("epsilon") }
+        }
+        let html = "<html><body><h1>Heading</h1><p>${text}</p></body></html>"
+        let flow = try {
+            redspine_epub.flow.build_xhtml(html, "ch.xhtml".clone())?
+        } catch {
+            _ => return false
+        }
+        let cfg = redspine_epub.layout.LayoutConfig {
+            viewport_width: t.uint_span(220u64, 500u64),
+            viewport_height: t.uint_span(260u64, 800u64),
+            margin: 16u64,
+            font_size: t.uint_span(12u64, 24u64),
+            line_height_milli: 1400u64,
+            paragraph_gap_milli: 500u64,
+            list_indent: 24u64,
+        }
+        let l1 = redspine_epub.layout.lay_out(flow, cfg)
+        let l2 = redspine_epub.layout.lay_out(flow, cfg)
+        if l1.page_count != l2.page_count { return false }
+        if redspine_epub.layout.all_pages_dump(l1) != redspine_epub.layout.all_pages_dump(l2) { return false }
+        if !flow.text.is_empty() && l1.page_count == 0u64 { return false }
+        for g in l1.glyphs {
+            if g.cp_end < g.cp_start { return false }
+            if g.page >= l1.page_count { return false }
+            if g.x < cfg.margin { return false }
+        }
+        for p in 0..l1.page_count {
+            let rs = redspine_epub.layout.page_ranges(l1, p)
+            for i in 0..rs.len() {
+                if rs[i].end <= rs[i].start { return false }
+                if i > 0u64 {
+                    if rs[i].start <= rs[i - 1u64].end { return false }
+                }
+            }
+        }
+        true
+    }
+}

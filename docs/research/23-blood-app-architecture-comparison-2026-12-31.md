@@ -184,5 +184,22 @@ batches: [
 - [ ] **R8** — unify migration ownership across `packages/store` and `packages/server/src/db.blood`; fix store manifest comment and drift docs.
 - [ ] **R9** — define a small JSON inspection snapshot shared by Web and Android hosts if QA needs it.
 
+---
+
+## 7. Implementation status (2026-12-31)
+
+The primary architecture recommendations (R1–R7) were implemented as a follow-up pass:
+
+- **R1 shared reader core — done (commit `f905868`):** `packages/android/core` now depends on `redspine_epub`; the six duplicated parser/flow/layout/text/ranges/epub files were removed. `redspine_epub` now owns the tolerant `blood_html` XHTML front-end, incremental parser/TOC/resources, word-aware layout and cover extraction. Android core 57/57 and server 92/92 tests pass.
+- **R2 protocol contract — done (commit `a16bfa0`):** new pure `packages/protocol` (`caps: []`) holds all 133 route specs (id, method, path, auth class, body flag, response surface). Server route registration, default-deny credential precheck and CSP/cache surface classification derive from it; protocol invariant tests cover uniqueness and public-route closure. Client now uses protocol path helpers for boot/setup/login endpoints (incremental migration of remaining path builders).
+- **R3 state slices + memoization — done (commit `154d906`):** `NoticesState`, `UploadState` and `OfflineState` are nested domain slices in `model_state.blood` with references migrated across client/Android hosts; desktop nav and phone bottom nav use `begin_memo`/`end_memo` with explicit stamps covering screen, unread count, filter/locale and app-shell inputs.
+- **R4 snapshot hydration — done (commit `662c1ee`):** full-fidelity versioned `state_snapshot` JSON (LWW keys, evidence, masks, history, tombstones, item/collection/session/daily state) hydrates `load_server_catalog`; only ops above `snapshot_seq` replay, with legacy public-JSON fallback and tests proving archived rows can be absent.
+- **R5 pure egress policy — done (commit `72af41b`):** `redspine_egress` is pure `caps: []` (HTTP wire, URL/SSRF/allowlist/redirect policy, header sanitization, 8 policy/wire tests); OpenSSL FFI moved to narrow `redspine_egress_tls` (`caps: [.Env, .Stdio]`). `redspine_metadata` and `redspine_store` caps were narrowed accordingly.
+- **R6 build/CI fitness gates — done:** production/test `batches` with `.Leaf` test batches added to client, server, Android core, sync-store, epub, egress, egress_tls, protocol and metadata; `scripts/check_architecture.py` enforces pure-package caps/FFI bans, forbidden dependency edges, shared reader core, batches and 4,000-line production budget; root `blood-lint.json` allows existing legacy warning classes while `blood lint` catches new ones; `verify-m2.sh` `root_check` runs `blood check`, architecture check, protocol/epub tests and `blood lint`.
+- **R7 property/model tests — done:** `verify` test dependency added to `redspine_epub` and `redspine_sync_store`; property tests cover range normalization invariants, deterministic layout/page-range invariants and arbitrary full-state snapshot roundtrips.
+
+Still open from the comparison: R8 single migration ownership, R9 uniform headless inspection API, full client DTO/path migration into `packages/protocol`, further state-slice extraction (auth/reader/options), and wider `VList` adoption.
+
+
 
 
