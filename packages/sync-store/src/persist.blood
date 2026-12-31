@@ -397,6 +397,28 @@ pub fn load_server_catalog(
         "SELECT seq, op_id, type, hlc, base_seq, payload_json, server_received_at FROM sync_op WHERE user_id = ? ORDER BY seq ASC",
         [sql.text(user_id)],
     )?
+    let snapshot_state_json = sql.scalar_opt<str>(
+        "SELECT state_json FROM sync_snapshot WHERE user_id = ?",
+        [sql.text(user_id)],
+    )?
+    let hydrated_base = redspine_sync_engine.UserState.new()
+    let hydrated: bool = false
+    if srv.base_seq > 0u64 {
+        match snapshot_state_json {
+            .Some(raw) => {
+                match decode_state_snapshot(raw) {
+                    .Some(st) => {
+                        hydrated_base = st.clone()
+                        srv.state = st.clone()
+                        srv.base_state = st
+                        hydrated = true
+                    }
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+    }
     let base_state = redspine_sync_engine.UserState.new()
     let max_recv: u64 = 0u64
     let archived_n: u64 = archived_rows.len()
@@ -418,9 +440,15 @@ pub fn load_server_catalog(
             .Ok(s) => s,
             .Err(_) => fail sql.Error.Decode,
         }
-        let _ = srv.state.apply(stored.op, stored.seq, srv.catalog)
-        if srv.base_seq > 0u64 && stored.seq <= srv.base_seq {
-            let _ = base_state.apply(stored.op, stored.seq, srv.catalog)
+        if hydrated {
+            if stored.seq > srv.base_seq {
+                let _ = srv.state.apply(stored.op, stored.seq, srv.catalog)
+            }
+        } else {
+            let _ = srv.state.apply(stored.op, stored.seq, srv.catalog)
+            if srv.base_seq > 0u64 && stored.seq <= srv.base_seq {
+                let _ = base_state.apply(stored.op, stored.seq, srv.catalog)
+            }
         }
         if stored.seq > srv.seq { srv.seq = stored.seq }
         if stored.server_received_at_ms > max_recv { max_recv = stored.server_received_at_ms }
@@ -438,7 +466,7 @@ pub fn load_server_catalog(
         })
     }
     if srv.base_seq > 0u64 {
-        srv.base_state = base_state
+        srv.base_state = if hydrated { hydrated_base } else { base_state }
         if srv.base_seq > srv.seq { srv.base_seq = srv.seq }
     }
     // Re-record rejections and any accepted processed rows not present in sync_op.
@@ -560,7 +588,7 @@ pub fn load_pull_page(
     resp
 }
 
-/// Materialize the personal state JSON for ops with seq <= `through_seq` (archived + active).
+/// Materialize the full-fidelity hydratable state snapshot JSON for ops with seq <= `through_seq`.
 pub fn replay_state_json_through(
     user_id: str,
     through_seq: u64,
@@ -600,7 +628,7 @@ pub fn replay_state_json_through(
         }
         let _ = srv.state.apply(stored.op, stored.seq, srv.catalog.clone())
     }
-    encode_personal_state(srv.state)
+    encode_state_snapshot(srv.state)
 }
 
 /// Compact the active personal sync log through `through_seq`: copy rows to sync_archive,

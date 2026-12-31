@@ -105,7 +105,7 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 
 - `packages/store/`: Core SQLite schema (migrations 1–6), FTS5 search, and store helpers (`redspine_store`).
 - `packages/sync-engine/`: Pure-Blood reading sync state machine, canonical HLC/op replay, and conflict resolution (`redspine_sync_engine`).
-- `packages/sync-store/`: Pure-Blood sync op codec, persistence, replay, snapshot JSON, and archive/compaction (`redspine_sync_store`).
+- `packages/sync-store/`: Pure-Blood sync op codec, persistence, replay, snapshot JSON, full-fidelity `state_snapshot` hydration (replays only the tail after `snapshot_seq`), and archive/compaction (`redspine_sync_store`).
 - `packages/epub/`: Pure-Blood EPUB parser (incremental + whole-book, TOC/resources, cover extraction), text flow, word-aware layout, and reading coordinate tracker (`redspine_epub`), shared by the server and Android core/host.
 - `packages/pdf-probe/`: PDF probing and rasterizer backend abstraction (`redspine_pdf_probe`).
 - `packages/egress/`: OpenSSL FFI HTTPS + raw TLS client with DNS/IP pinning (`block_private`) and no plaintext fallback.

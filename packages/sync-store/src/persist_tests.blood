@@ -640,3 +640,37 @@ test "compaction archives active ops, preserves replay state and enforces cursor
         }
     }
 }
+
+test "load_server hydrates from snapshot state and replays only the tail" {
+    provide { sql.sqlite.Memory, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        setup_schema()?
+        let srv = mk_server("u1", P_EPOCH1)
+        let (live_srv, _copy_id) = build_main_scenario(mut srv, "u1")?
+        let full_hash = redspine_sync_engine.state_hash(live_srv.state)
+        let assets = [redspine_sync_engine.AssetInfo { asset_id: "asset-a", coord_total: 100u64, coord_version: "fixed_pages", deleted: false }]
+        let partial_state = replay_state_json_through("u1", 10u64, assets)?
+        assert decode_state_snapshot(partial_state.clone()) is .Some(_)
+        let _ = compact_archive("u1", 10u64, partial_state, 7u64, P_EPOCH1, P_T0 + 200u64)?
+        // Remove archived rows: only a state snapshot can preserve the effects of seqs 1..10.
+        let _ = sql.exec("DELETE FROM sync_archive WHERE user_id = 'u1'", [])?
+        let loaded = load_server("u1", P_EPOCH1, [P_D1, P_D2], [("asset-a", 100u64, "fixed_pages")])?
+        assert loaded.seq == 16u64 && loaded.base_seq == 10u64
+        assert loaded.archive_ops.len() == 0u64 && loaded.live_ops.len() == 6u64
+        assert redspine_sync_engine.state_hash(loaded.state) == full_hash
+    }
+}
+
+test "load_server falls back to replay when snapshot uses legacy public JSON" {
+    provide { sql.sqlite.Memory, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        setup_schema()?
+        let srv = mk_server("u1", P_EPOCH1)
+        let (live_srv, _copy_id) = build_main_scenario(mut srv, "u1")?
+        let full_hash = redspine_sync_engine.state_hash(live_srv.state)
+        let legacy_public = encode_personal_state(live_srv.state)
+        assert decode_state_snapshot(legacy_public.clone()) is .None
+        let _ = compact_archive("u1", 10u64, legacy_public, 7u64, P_EPOCH1, P_T0 + 200u64)?
+        let loaded = load_server("u1", P_EPOCH1, [P_D1, P_D2], [("asset-a", 100u64, "fixed_pages")])?
+        assert loaded.seq == 16u64 && loaded.base_seq == 10u64
+        assert redspine_sync_engine.state_hash(loaded.state) == full_hash
+    }
+}
