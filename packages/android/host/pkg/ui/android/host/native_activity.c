@@ -112,6 +112,8 @@ void blood_android_reader_gesture_reset(void) {
 // Private EV_SCROLL mods bit (unused by ui wheel phase/momentum/precise bits 16..22)
 // marking direct-touch scrolls so the ABI can suppress hover re-picking for them.
 #define BLOOD_ANDROID_EV_SCROLL_TOUCH        0x00800000u
+// Matches ui.ios.EV_SELECT: focused single-line field selection in UTF-16 units.
+#define BLOOD_ANDROID_EV_SELECT              256u
 #define BLOOD_ANDROID_WHEEL_NOTCH_DP        24.0f
 #define BLOOD_ANDROID_MIN_SCALE             0.5f
 #define BLOOD_ANDROID_MAX_SCALE             8.0f
@@ -176,6 +178,14 @@ typedef struct BloodAndroidHost {
     size_t                      saved_state_len;
     uint8_t                    *a11y_payload;
     size_t                      a11y_payload_len;
+    uint64_t                    editor_field;
+    int32_t                     editor_sel_start;
+    int32_t                     editor_sel_end;
+    uint8_t                    *editor_value;
+    size_t                      editor_value_len;
+    bool                        editor_valid;
+    bool                        editor_dirty;
+    uint32_t                    editor_batch_depth;
     uint32_t                    width_px;
     uint32_t                    height_px;
     float                       scale;
@@ -605,6 +615,11 @@ static bool blood_android_unpin(BloodAndroidHost *host) {
             free(host->a11y_payload);
             host->a11y_payload = NULL;
             host->a11y_payload_len = 0;
+            free(host->editor_value);
+            host->editor_value = NULL;
+            host->editor_value_len = 0;
+            host->editor_valid = false;
+            host->editor_dirty = false;
 #ifdef BLOOD_ANDROID_VIEW
             blood_android_announce_close(&host->announcements);
 #endif
@@ -998,6 +1013,36 @@ static bool blood_android_jni_a11y_apply(ANativeActivity *activity, const uint8_
     return ok;
 }
 
+static bool blood_android_jni_editor_state(
+    BloodAndroidHost *h, uint64_t field_id, const uint8_t *value, size_t len,
+    int32_t sel_start, int32_t sel_end) {
+    if (h == NULL || h->activity == NULL || h->activity->clazz == NULL ||
+        (len > 0u && value == NULL) || len > (16u << 20)) {
+        return false;
+    }
+    ANativeActivity *activity = h->activity;
+    bool attached = false;
+    JNIEnv *env = blood_android_jni_env(activity, &attached);
+    if (env == NULL) return false;
+    bool ok = false;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+    if (arr != NULL) {
+        if (len > 0u) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)value);
+        if (!blood_android_jni_clear_exception(env)) {
+            jmethodID mid = blood_android_jni_method(
+                env, activity->clazz, "rpSetEditorState", "(J[BII)V");
+            if (mid != NULL) {
+                (*env)->CallVoidMethod(env, activity->clazz, mid,
+                    (jlong)field_id, arr, (jint)sel_start, (jint)sel_end);
+                ok = !blood_android_jni_clear_exception(env);
+            }
+        }
+        (*env)->DeleteLocalRef(env, arr);
+    }
+    if (attached && activity->vm != NULL) (*activity->vm)->DetachCurrentThread(activity->vm);
+    return ok;
+}
+
 static bool blood_android_jni_a11y_announce(ANativeActivity *activity, const uint8_t *text, size_t len) {
     if (activity == NULL || activity->clazz == NULL || text == NULL || len == 0u || len > 65536u) return false;
     bool attached = false;
@@ -1067,6 +1112,12 @@ static bool blood_android_read_reduce_motion(BloodAndroidHost *host) {
 // on the window DecorView instead, and use its window token when hiding.
 static bool blood_android_jni_keyboard(ANativeActivity *activity, JNIEnv *env, bool show) {
     bool ok = false;
+    jmethodID toggle = blood_android_jni_method(
+        env, activity->clazz, show ? "rpShowTextInput" : "rpHideTextInput", "()Z");
+    if (toggle != NULL) {
+        jboolean handled = (*env)->CallBooleanMethod(env, activity->clazz, toggle);
+        if (!blood_android_jni_clear_exception(env)) return handled == JNI_TRUE;
+    }
     jobject imm = NULL;
     jobject window = NULL;
     jobject decor = NULL;
@@ -2048,6 +2099,53 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_a11y_update(
     }
     BloodAndroidHost *h = blood_android_host_for_handle(host);
     if (h == NULL || h->destroyed || h->activity == NULL) return 0uLL;
+    // ui.ios.Surface.push_editor sends the focused single-line field as one zero-area
+    // TextField node whose value points into the declaration bytes and whose
+    // pos_in_set/set_size are the UTF-16 selection. Mirror it to the native EditText.
+    if (nodes_len == 1u && nodes_ptr != NULL && focus_id != 0u &&
+        (text_bytes_len == 0u || text_bytes_ptr != NULL)) {
+        const A11yNode *en = &nodes_ptr[0];
+        if (en->id == focus_id && en->role == 8u && en->label_len == 0u &&
+            en->x == 0.0f && en->y == 0.0f && en->w == 0.0f && en->h == 0.0f &&
+            (uint64_t)en->value_at <= text_bytes_len &&
+            (uint64_t)en->value_len <= text_bytes_len - (uint64_t)en->value_at) {
+            const uint8_t *value = text_bytes_len > 0u ? text_bytes_ptr + en->value_at : NULL;
+            size_t vlen = (size_t)en->value_len;
+            int32_t ss = (int32_t)en->pos_in_set;
+            int32_t se = (int32_t)en->set_size;
+            bool changed = !h->editor_valid || h->editor_field != focus_id ||
+                h->editor_sel_start != ss || h->editor_sel_end != se ||
+                h->editor_value_len != vlen ||
+                (vlen > 0u && (h->editor_value == NULL || memcmp(h->editor_value, value, vlen) != 0));
+            if (changed) {
+                if (vlen > 0u) {
+                    uint8_t *copy = (uint8_t *)realloc(h->editor_value, vlen);
+                    if (copy != NULL) {
+                        memcpy(copy, value, vlen);
+                        h->editor_value = copy;
+                        h->editor_value_len = vlen;
+                    } else {
+                        h->editor_value_len = 0u;
+                    }
+                } else {
+                    free(h->editor_value);
+                    h->editor_value = NULL;
+                    h->editor_value_len = 0u;
+                }
+                h->editor_field = focus_id;
+                h->editor_sel_start = ss;
+                h->editor_sel_end = se;
+                h->editor_valid = true;
+                h->editor_dirty = true;
+            }
+            if (h->editor_dirty && h->editor_batch_depth == 0u) {
+                if (blood_android_jni_editor_state(h, focus_id,
+                        vlen > 0u ? value : NULL, vlen, ss, se)) {
+                    h->editor_dirty = false;
+                }
+            }
+        }
+    }
     uint64_t payload_len = 16u + nodes_len * sizeof(A11yNode) + text_bytes_len;
     if (payload_len > (size_t)(16u << 20)) return 0uLL;
     if (h->a11y_payload_len != (size_t)payload_len) {
@@ -2804,32 +2902,6 @@ static int blood_android_handle_back(BloodAndroidHost *host, const AInputEvent *
 
 static int blood_android_handle_key(BloodAndroidHost *host, const AInputEvent *ev) {
     int32_t action = AKeyEvent_getAction(ev);
-    if (action == AKEY_EVENT_ACTION_MULTIPLE) {
-        int32_t key_code = AKeyEvent_getKeyCode(ev);
-        int32_t count = AKeyEvent_getRepeatCount(ev);
-        if (count <= 0) count = 1;
-        if (count > 64) count = 64;
-        if (key_code == AKEYCODE_DEL) {
-            for (int32_t i = 0; i < count; i++) {
-                blood_android_dispatch_key(host, ev, BLOOD_ANDROID_EV_KEY, UI_KEY_BACKSPACE);
-            }
-            return 1;
-        }
-        if (key_code == AKEYCODE_FORWARD_DEL) {
-            for (int32_t i = 0; i < count; i++) {
-                blood_android_dispatch_key(host, ev, BLOOD_ANDROID_EV_KEY, UI_KEY_DELETE);
-            }
-            return 1;
-        }
-        int32_t base_m = blood_android_base_character(key_code);
-        if (base_m != 0) {
-            for (int32_t i = 0; i < count; i++) {
-                blood_android_handle_character_key(host, ev, BLOOD_ANDROID_EV_KEY, base_m);
-            }
-            return 1;
-        }
-        return 0;
-    }
     uint32_t kind = 0u;
     if (action == AKEY_EVENT_ACTION_DOWN) {
         kind = BLOOD_ANDROID_EV_KEY;
@@ -3465,6 +3537,164 @@ static jboolean blood_android_jni_back_pressed(JNIEnv *env, jobject thiz) {
     return handled;
 }
 
+static BloodAndroidHost *blood_android_jni_editor_host(JNIEnv *env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    uint64_t tokens[UI_MAX_WINDOWS];
+    uint32_t n = 0u;
+    pthread_mutex_lock(&g_slot_mu);
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        if (g_host_slots[i].host != NULL && g_host_slots[i].gen != 0u) {
+            tokens[n++] = ((uint64_t)g_host_slots[i].gen << 32) | (uint64_t)(i + 1u);
+        }
+    }
+    pthread_mutex_unlock(&g_slot_mu);
+    for (uint32_t i = 0u; i < n; i++) {
+        BloodAndroidHost *host = blood_android_host_from_token(tokens[i]);
+        if (host == NULL) continue;
+        blood_android_pin(host);
+        bool live = !host->destroyed && !host->stopped && !host->trapped && host->configured &&
+            !host->paused && host->window != NULL && host->handle != 0uLL &&
+            !host->event_in_flight && !host->configure_in_flight && !host->draining_retired;
+        if (live) return host;
+        (void)blood_android_unpin(host);
+    }
+    return NULL;
+}
+
+static void blood_android_jni_editor_flush(BloodAndroidHost *host) {
+    if (host == NULL || !host->editor_valid || !host->editor_dirty || host->editor_batch_depth != 0u) return;
+    if (blood_android_jni_editor_state(host, host->editor_field,
+            host->editor_value_len > 0u ? host->editor_value : NULL,
+            host->editor_value_len, host->editor_sel_start, host->editor_sel_end)) {
+        host->editor_dirty = false;
+    }
+}
+
+static jint blood_android_utf8_next(const uint8_t *s, size_t len, size_t *pos) {
+    size_t i = *pos;
+    if (i >= len) return 0;
+    uint8_t b0 = s[i++];
+    uint32_t cp = 0xFFFDu;
+    if (b0 < 0x80u) {
+        cp = b0;
+    } else if ((b0 & 0xE0u) == 0xC0u && i < len) {
+        uint8_t b1 = s[i];
+        if ((b1 & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+            i += 1u;
+            if (cp < 0x80u) cp = 0xFFFDu;
+        }
+    } else if ((b0 & 0xF0u) == 0xE0u && i + 1u < len) {
+        uint8_t b1 = s[i], b2 = s[i + 1u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+            i += 2u;
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) cp = 0xFFFDu;
+        }
+    } else if ((b0 & 0xF8u) == 0xF0u && i + 2u < len) {
+        uint8_t b1 = s[i], b2 = s[i + 1u], b3 = s[i + 2u];
+        if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12) |
+                 ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu);
+            i += 3u;
+            if (cp < 0x10000u || cp > 0x10FFFFu) cp = 0xFFFDu;
+        }
+    }
+    *pos = i;
+    return (jint)cp;
+}
+
+static void blood_android_jni_editor_select(JNIEnv *env, jobject thiz, jint anchor, jint caret) {
+    BloodAndroidHost *host = blood_android_jni_editor_host(env, thiz);
+    if (host == NULL) return;
+    int32_t a = anchor < 0 ? 0 : anchor;
+    int32_t c = caret < 0 ? 0 : caret;
+    if (!host->destroyed && !host->stopped && !host->trapped && host->configured &&
+        !host->paused && host->window != NULL && host->handle != 0uLL &&
+        !host->event_in_flight && !host->configure_in_flight && !host->draining_retired) {
+        host->editor_batch_depth++;
+        (void)blood_android_dispatch_pinned(host, BLOOD_ANDROID_EV_SELECT, 0u, a, c,
+            blood_android_mono_ns(), NULL, 0, false);
+        if (host->editor_batch_depth > 0u) host->editor_batch_depth--;
+        blood_android_jni_editor_flush(host);
+    }
+    (void)blood_android_unpin(host);
+}
+
+static void blood_android_jni_editor_replace(
+    JNIEnv *env, jobject thiz, jint start, jint end, jbyteArray insert_utf8) {
+    uint8_t *bytes = NULL;
+    size_t len = 0u;
+    if (insert_utf8 != NULL) {
+        jsize n = (*env)->GetArrayLength(env, insert_utf8);
+        if (n > 0) {
+            if (n > (16 << 20)) return;
+            bytes = (uint8_t *)malloc((size_t)n);
+            if (bytes == NULL) return;
+            (*env)->GetByteArrayRegion(env, insert_utf8, 0, n, (jbyte *)bytes);
+            if (blood_android_jni_clear_exception(env)) {
+                free(bytes);
+                return;
+            }
+            len = (size_t)n;
+        }
+    }
+    BloodAndroidHost *host = blood_android_jni_editor_host(env, thiz);
+    if (host == NULL) {
+        free(bytes);
+        return;
+    }
+    int32_t a = start < 0 ? 0 : start;
+    int32_t e = end < start ? a : end;
+    if (!host->destroyed && !host->stopped && !host->trapped && host->configured &&
+        !host->paused && host->window != NULL && host->handle != 0uLL &&
+        !host->event_in_flight && !host->configure_in_flight && !host->draining_retired) {
+        host->editor_batch_depth++;
+        if (!host->editor_valid || host->editor_sel_start != a || host->editor_sel_end != e) {
+            (void)blood_android_dispatch_pinned(host, BLOOD_ANDROID_EV_SELECT, 0u, a, e,
+                blood_android_mono_ns(), NULL, 0, false);
+        }
+        if (len > 0u) {
+            size_t pos = 0u;
+            int guard = 0;
+            while (pos < len && guard < 4096) {
+                guard++;
+                jint cp = blood_android_utf8_next(bytes, len, &pos);
+                if (cp <= 0) continue;
+                if (cp < 32 && cp != 9) continue;
+                (void)blood_android_dispatch_pinned(host, BLOOD_ANDROID_EV_TEXT, 0u, 0, cp,
+                    blood_android_mono_ns(), NULL, 0, false);
+                if (host->destroyed || host->trapped) break;
+            }
+        } else if (e > a) {
+            (void)blood_android_dispatch_pinned(host, BLOOD_ANDROID_EV_KEY, 0u, UI_KEY_BACKSPACE, 0,
+                blood_android_mono_ns(), NULL, 0, false);
+        }
+        if (host->editor_batch_depth > 0u) host->editor_batch_depth--;
+        blood_android_jni_editor_flush(host);
+    }
+    (void)blood_android_unpin(host);
+    free(bytes);
+}
+
+static void blood_android_jni_editor_key(JNIEnv *env, jobject thiz, jint key_code) {
+    BloodAndroidHost *host = blood_android_jni_editor_host(env, thiz);
+    if (host == NULL) return;
+    if (!host->destroyed && !host->stopped && !host->trapped && host->configured &&
+        !host->paused && host->window != NULL && host->handle != 0uLL &&
+        !host->event_in_flight && !host->configure_in_flight && !host->draining_retired) {
+        host->editor_batch_depth++;
+        if (key_code == 13) {
+            (void)blood_android_dispatch_pinned(host, BLOOD_ANDROID_EV_KEY, 0u, UI_KEY_ENTER, 0,
+                blood_android_mono_ns(), NULL, 0, false);
+        }
+        if (host->editor_batch_depth > 0u) host->editor_batch_depth--;
+        blood_android_jni_editor_flush(host);
+    }
+    (void)blood_android_unpin(host);
+}
+
 extern void redspine_android_platform_set_vm(JavaVM *vm);
 extern void redspine_android_platform_set_activity(JNIEnv *env, jobject activity);
 extern void redspine_android_platform_clear_activity(JNIEnv *env);
@@ -3479,12 +3709,15 @@ BLOOD_ANDROID_EXPORT void ANativeActivity_onCreate(
         // register the inset-listener callback explicitly against this Activity class.
         jclass activity_cls = (*activity->env)->GetObjectClass(activity->env, activity->clazz);
         if (activity_cls != NULL) {
-            JNINativeMethod inset_methods[3] = {
+            JNINativeMethod inset_methods[6] = {
                 { (char *)"rpNativeInsetsChanged", (char *)"()V", (void *)blood_android_jni_insets_changed },
                 { (char *)"rpNativeBackPressed", (char *)"()Z", (void *)blood_android_jni_back_pressed },
-                { (char *)"rpNativeA11yAction", (char *)"(JI)Z", (void *)blood_android_jni_a11y_action }
+                { (char *)"rpNativeA11yAction", (char *)"(JI)Z", (void *)blood_android_jni_a11y_action },
+                { (char *)"rpNativeEditorSelect", (char *)"(II)V", (void *)blood_android_jni_editor_select },
+                { (char *)"rpNativeEditorReplace", (char *)"(II[B)V", (void *)blood_android_jni_editor_replace },
+                { (char *)"rpNativeEditorKey", (char *)"(I)V", (void *)blood_android_jni_editor_key }
             };
-            if ((*activity->env)->RegisterNatives(activity->env, activity_cls, inset_methods, 3) != JNI_OK) {
+            if ((*activity->env)->RegisterNatives(activity->env, activity_cls, inset_methods, 6) != JNI_OK) {
                 __android_log_print(ANDROID_LOG_ERROR, BLOOD_ANDROID_LOG_TAG,
                     "RegisterNatives failed for RedspineActivity callbacks");
                 (*activity->env)->ExceptionClear(activity->env);

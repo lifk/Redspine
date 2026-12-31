@@ -36,9 +36,13 @@ import android.os.Environment;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
+import android.icu.text.BreakIterator;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.DisplayCutout;
 import android.view.GestureDetector;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
@@ -53,6 +57,8 @@ import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
 import android.view.accessibility.AccessibilityNodeProvider;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -165,9 +171,24 @@ public class RedspineActivity extends NativeActivity {
     private long rpLastZoomWakeMs = 0L;
     private ScaleGestureDetector rpScaleDetector;
     private GestureDetector rpGestureDetector;
+    private RpTextInputEditText rpTextInput;
+    private boolean rpTextInputActive = false;
+    private boolean rpTextInputSyncing = false;
+    private boolean rpTextInputApplying = false;
+    private String rpTextInputLast = "";
+    private int rpTextInputSelStart = 0;
+    private int rpTextInputSelEnd = 0;
+    private boolean rpTextInputPending = false;
+    private long rpTextInputPendingField = 0L;
+    private String rpTextInputPendingText = "";
+    private int rpTextInputPendingStart = 0;
+    private int rpTextInputPendingEnd = 0;
 
     private native void rpNativeInsetsChanged();
     private native boolean rpNativeBackPressed();
+    private native void rpNativeEditorSelect(int anchor, int caret);
+    private native void rpNativeEditorReplace(int start, int end, byte[] insertUtf8);
+    private native void rpNativeEditorKey(int keyCode);
 
     public boolean rpReduceMotion() {
         try {
@@ -175,6 +196,239 @@ public class RedspineActivity extends NativeActivity {
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private void rpInstallTextInput() {
+        try {
+            if (rpTextInput != null) return;
+            RpTextInputEditText edit = new RpTextInputEditText(this);
+            edit.setBackground(null);
+            edit.setPadding(0, 0, 0, 0);
+            edit.setTextColor(0x00000000);
+            edit.setAlpha(0f);
+            edit.setCursorVisible(false);
+            edit.setSingleLine(true);
+            edit.setTextSize(1f);
+            edit.setInputType(InputType.TYPE_CLASS_TEXT);
+            edit.setImeOptions(EditorInfo.IME_ACTION_DONE);
+            edit.setFocusable(false);
+            edit.setFocusableInTouchMode(false);
+            edit.setClickable(false);
+            edit.setLongClickable(false);
+            edit.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            edit.setText("");
+            edit.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                @Override public void afterTextChanged(Editable s) {
+                    if (rpTextInputSyncing || rpTextInputApplying || !rpTextInputActive) return;
+                    rpOnTextInputChanged(s == null ? "" : s.toString());
+                }
+            });
+            rpTextInput = edit;
+            Window win = getWindow();
+            View decor = win == null ? null : win.getDecorView();
+            if (decor instanceof ViewGroup) {
+                ((ViewGroup) decor).addView(edit, new ViewGroup.LayoutParams(1, 1));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public boolean rpShowTextInput() {
+        try {
+            if (rpTextInput == null) return false;
+            rpTextInputActive = true;
+            rpTextInput.setFocusable(true);
+            rpTextInput.setFocusableInTouchMode(true);
+            rpTextInput.requestFocus();
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            boolean shown = imm != null && imm.showSoftInput(rpTextInput, 0);
+            return shown || rpTextInput.isFocused();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public boolean rpHideTextInput() {
+        try {
+            if (rpTextInput == null) return false;
+            rpTextInputActive = false;
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                try { imm.hideSoftInputFromWindow(rpTextInput.getWindowToken(), 0); } catch (Throwable ignored) {}
+            }
+            rpTextInputSyncing = true;
+            try {
+                rpTextInput.clearFocus();
+                rpTextInput.setFocusable(false);
+                rpTextInput.setFocusableInTouchMode(false);
+                Window win = getWindow();
+                View decor = win == null ? null : win.getDecorView();
+                if (decor != null) decor.requestFocus();
+            } finally {
+                rpTextInputSyncing = false;
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public void rpSetEditorState(final long fieldId, final byte[] valueUtf8, final int selStart, final int selEnd) {
+        final String value = valueUtf8 == null ? "" : new String(valueUtf8, StandardCharsets.UTF_8);
+        Runnable apply = new Runnable() {
+            @Override
+            public void run() {
+                if (rpTextInputApplying) {
+                    rpTextInputPending = true;
+                    rpTextInputPendingField = fieldId;
+                    rpTextInputPendingText = value;
+                    rpTextInputPendingStart = selStart;
+                    rpTextInputPendingEnd = selEnd;
+                    return;
+                }
+                rpApplyEditorState(fieldId, value, selStart, selEnd);
+            }
+        };
+        try {
+            if (Looper.myLooper() == Looper.getMainLooper()) apply.run();
+            else runOnUiThread(apply);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void rpApplyEditorState(long fieldId, String value, int selStart, int selEnd) {
+        if (rpTextInput == null) return;
+        String text = value == null ? "" : value;
+        int len = text.length();
+        int s = Math.max(0, Math.min(selStart, len));
+        int e = Math.max(0, Math.min(selEnd, len));
+        rpTextInputSyncing = true;
+        try {
+            Editable cur = rpTextInput.getText();
+            if (cur == null) {
+                rpTextInput.setText(text);
+            } else if (!text.equals(cur.toString())) {
+                String curText = cur.toString();
+                int[] bounds = rpGraphemeDiffBounds(curText, text);
+                cur.replace(bounds[0], bounds[1], text.substring(bounds[2], bounds[3]));
+            }
+            Editable now = rpTextInput.getText();
+            int nowLen = now == null ? 0 : now.length();
+            int cs = Math.max(0, Math.min(s, nowLen));
+            int ce = Math.max(0, Math.min(e, nowLen));
+            if (rpTextInput.getSelectionStart() != cs || rpTextInput.getSelectionEnd() != ce) {
+                rpTextInput.setSelection(cs, ce);
+            }
+            rpTextInputLast = text;
+            rpTextInputSelStart = cs;
+            rpTextInputSelEnd = ce;
+        } catch (Throwable ignored) {
+        } finally {
+            rpTextInputSyncing = false;
+        }
+    }
+
+    private void rpFlushPendingEditorState() {
+        if (!rpTextInputPending) return;
+        rpTextInputPending = false;
+        long f = rpTextInputPendingField;
+        String t = rpTextInputPendingText;
+        int s = rpTextInputPendingStart;
+        int e = rpTextInputPendingEnd;
+        rpApplyEditorState(f, t, s, e);
+    }
+
+    void rpOnTextInputChanged(String nextText) {
+        if (rpTextInput == null) return;
+        String oldText = rpTextInputLast;
+        if (nextText.equals(oldText)) return;
+        rpTextInputLast = nextText;
+        int[] bounds = rpGraphemeDiffBounds(oldText, nextText);
+        int start = bounds[0];
+        int end = bounds[1];
+        String insert = nextText.substring(bounds[2], bounds[3]);
+        byte[] utf8 = insert.getBytes(StandardCharsets.UTF_8);
+        rpTextInputApplying = true;
+        try {
+            rpNativeEditorReplace(start, end, utf8);
+        } catch (Throwable ignored) {
+        } finally {
+            rpTextInputApplying = false;
+            rpFlushPendingEditorState();
+        }
+    }
+
+    void rpOnTextInputSelectionChanged(int selStart, int selEnd) {
+        if (rpTextInput == null || rpTextInputSyncing || rpTextInputApplying || !rpTextInputActive) return;
+        Editable ed = rpTextInput.getText();
+        if (ed == null || !ed.toString().equals(rpTextInputLast)) return;
+        if (selStart == rpTextInputSelStart && selEnd == rpTextInputSelEnd) return;
+        rpTextInputSelStart = selStart;
+        rpTextInputSelEnd = selEnd;
+        rpTextInputApplying = true;
+        try {
+            rpNativeEditorSelect(selStart, selEnd);
+        } catch (Throwable ignored) {
+        } finally {
+            rpTextInputApplying = false;
+            rpFlushPendingEditorState();
+        }
+    }
+
+    void rpOnTextInputEnter() {
+        if (rpTextInput == null) return;
+        rpTextInputApplying = true;
+        try {
+            rpNativeEditorKey(13);
+        } catch (Throwable ignored) {
+        } finally {
+            rpTextInputApplying = false;
+            rpFlushPendingEditorState();
+        }
+    }
+
+    // Returns UTF-16 [oldStart, oldEnd, nextStart, nextEnd] for the differing grapheme run.
+    private static int[] rpGraphemeDiffBounds(String oldText, String nextText) {
+        int[] a = rpGraphemeOffsets(oldText);
+        int[] b = rpGraphemeOffsets(nextText);
+        int na = a.length - 1;
+        int nb = b.length - 1;
+        int prefix = 0;
+        while (prefix < na && prefix < nb
+                && oldText.substring(a[prefix], a[prefix + 1]).equals(nextText.substring(b[prefix], b[prefix + 1]))) {
+            prefix++;
+        }
+        int suffix = 0;
+        int maxSuffix = Math.min(na - prefix, nb - prefix);
+        while (suffix < maxSuffix
+                && oldText.substring(a[na - suffix - 1], a[na - suffix]).equals(nextText.substring(b[nb - suffix - 1], b[nb - suffix]))) {
+            suffix++;
+        }
+        return new int[] { a[prefix], a[na - suffix], b[prefix], b[nb - suffix] };
+    }
+
+    private static int[] rpGraphemeOffsets(String text) {
+        if (text == null) text = "";
+        int n = text.length();
+        if (n == 0) return new int[] { 0 };
+        ArrayList<Integer> out = new ArrayList<>();
+        out.add(0);
+        try {
+            BreakIterator bi = BreakIterator.getCharacterInstance();
+            bi.setText(text);
+            int p = bi.next();
+            while (p != BreakIterator.DONE && p < n) {
+                out.add(p);
+                p = bi.next();
+            }
+        } catch (Throwable ignored) {
+        }
+        if (out.get(out.size() - 1) != n) out.add(n);
+        int[] res = new int[out.size()];
+        for (int i = 0; i < res.length; i++) res[i] = out.get(i);
+        return res;
     }
 
     public void rpSetKeepAwake(final boolean enabled) {
@@ -1064,6 +1318,7 @@ public class RedspineActivity extends NativeActivity {
         super.onCreate(savedInstanceState);
         rpInstallPredictiveBack();
         rpInstallAccessibility();
+        rpInstallTextInput();
         rpCaptureNotificationIntent(getIntent());
         rpScheduleBackgroundRefresh();
         if (rpAppLockEnabled()) { rpUnlocked = false; rpLastPauseMs = 0L; }
@@ -2046,6 +2301,42 @@ public class RedspineActivity extends NativeActivity {
             return item == null ? null : item.toString();
         } catch (Throwable e) {
             return null;
+        }
+    }
+
+    private static final class RpTextInputEditText extends EditText {
+        private final RedspineActivity owner;
+
+        RpTextInputEditText(RedspineActivity activity) {
+            super(activity);
+            owner = activity;
+        }
+
+        @Override
+        protected void onSelectionChanged(int selStart, int selEnd) {
+            super.onSelectionChanged(selStart, selEnd);
+            if (owner != null) owner.rpOnTextInputSelectionChanged(selStart, selEnd);
+        }
+
+        @Override
+        public void onEditorAction(int actionId) {
+            if (owner != null) owner.rpOnTextInputEnter();
+        }
+
+        @Override
+        public boolean dispatchKeyEvent(KeyEvent event) {
+            if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                    if (owner != null) owner.rpOnTextInputEnter();
+                }
+                return true;
+            }
+            return super.dispatchKeyEvent(event);
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            return false;
         }
     }
 }
