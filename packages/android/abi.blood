@@ -1557,8 +1557,11 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
     }
     let path = h.state.pdf_path.clone()
     let changed = false
-    if h.pdf_doc_path != path || h.pdf_doc is .None {
+    // Keep pdf_doc_path set while the open job is in flight (and after a failure) so
+    // frame ticks do not cancel and restart the same open job before it can finish.
+    if h.pdf_doc_path != path {
         pdf_close_doc(mut h)
+        h.pdf_doc_path = path.clone()
         let path_bytes: [u8] = path
         let job = Pdfium.async_open_path(path_bytes)
         if job == 0u64 {
@@ -1566,7 +1569,6 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
             return true
         }
         h.pdf_open_job = job
-        h.pdf_doc_path = path.clone()
         return true
     }
     if h.pdf_open_job != 0u64 {
@@ -1577,7 +1579,6 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
         let doc = match opened {
             .Some(d) => d
             .None => {
-                h.pdf_doc_path = ""
                 redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF could not be opened by PDFium".clone()))
                 return true
             }
@@ -1597,6 +1598,7 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
             h.pdf_content_path = path.clone()
         }
     }
+    if h.pdf_doc is .None { return changed }
     if h.pdf_content_job != 0u64 {
         let cstatus = Pdfium.async_content_poll(h.pdf_content_job)
         if cstatus == 0i32 { return true }
@@ -3936,7 +3938,13 @@ priv fn sync_native_viewport(mut h: AppHost, handle: u64) needs { ui.WindowHost 
 priv fn native_surface_requests(mut h: AppHost) -> u32 needs { ui.WindowHost } {
     let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
     let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
-    h.surface.requests(editor_bytes, false)
+    let req = h.surface.requests(editor_bytes, false)
+    if h.open_stage != 0u8 || h.pdf_open_job != 0u64 || h.pdf_content_job != 0u64 ||
+        h.pdf_render_job != 0u64 || h.images_busy {
+        req | ui.android.REQ_WANTS_FRAME
+    } else {
+        req
+    }
 }
 
 priv fn client_surface_requests(mut h: AppHost) -> u32 needs { ui.WindowHost } {
@@ -4865,12 +4873,38 @@ pub fn android_event(
                     // cannot block an active scroll gesture.
                     let scrolling = h.last_scroll_ns > 0u64 && now_ns > h.last_scroll_ns &&
                         now_ns - h.last_scroll_ns < 120_000_000u64
+                    let had_open_stage = h.open_stage != 0u8
+                    if had_open_stage {
+                        process_pending_host(mut h)
+                        h.surface.inner.window.invalidate()
+                    }
                     if h.images_busy {
                         if sync_reader_images(mut h, handle, 1u64) {
                             h.surface.inner.window.invalidate()
                         } else {
                             h.images_busy = false
                         }
+                    }
+                    if reader_mode {
+                        if pdf_sync(mut h, handle) {
+                            h.surface.inner.window.invalidate()
+                            if h.pdf_open_job == 0u64 && h.pdf_content_job == 0u64 && h.pdf_render_job == 0u64 {
+                                write_status(h.state)
+                            }
+                        }
+                    }
+                    if had_open_stage && h.open_stage == 0u8 {
+                        if h.state.want_sync {
+                            process_pending_host(mut h)
+                            h.surface.inner.window.invalidate()
+                        }
+                        if sync_reader_images(mut h, handle, 2u64) {
+                            h.surface.inner.window.invalidate()
+                            h.images_busy = true
+                        } else {
+                            h.images_busy = false
+                        }
+                        write_status(h.state)
                     }
                     if h.state.outbox_dirty { save_outbox(mut h.state) }
                     h.surface.frame(h.state, handle)
@@ -4883,6 +4917,7 @@ pub fn android_event(
                         // Network results mutate state outside App.on; mark the scene dirty
                         // and rebuild so the post-request screen is actually presented.
                         h.surface.inner.window.invalidate()
+                        if h.open_stage == 0u8 { write_status(h.state) }
                     } else {
                         save_outbox(mut h.state)
                         write_status(h.state)
