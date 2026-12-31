@@ -879,6 +879,8 @@ const isNavKey = key => typeof key === 'string' && (
 )
 const keyCode = key => key === 'Enter' ? 13
   : key === 'Escape' ? 27
+  : key === 'Backspace' ? 127
+  : key === 'Delete' ? 63272
   : typeof key === 'string' && key.length === 1 ? key.codePointAt(0)
   : 0
 

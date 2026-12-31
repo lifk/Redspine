@@ -4737,7 +4737,14 @@ test "updates settings upcoming backup export and privacy lock client flows" {
     lock.enable_app_lock()
     assert lock.app_lock_enabled && lock.want_set_app_lock && lock.want_app_lock_pin == "1234" && lock.app_lock_pin_input == ""
     lock.app_lock_delay_changed("45".clone())
-    assert lock.want_set_app_lock_delay && lock.app_lock_delay_s == 45u64
+    assert lock.want_set_app_lock_delay && lock.app_lock_delay_s == 45u64 && lock.app_lock_delay_input == "45"
+    // Live typing keeps raw text (spaces and backspace to empty never snap back).
+    lock.app_lock_delay_changed("4 5".clone())
+    assert lock.app_lock_delay_input == "4 5" && lock.app_lock_delay_s == 45u64 && lock.app_lock_error.contains("number")
+    lock.app_lock_delay_changed("".clone())
+    assert lock.app_lock_delay_input == "" && lock.app_lock_delay_s == 45u64
+    lock.app_lock_delay_changed("45".clone())
+    assert lock.app_lock_delay_input == "45" && lock.app_lock_delay_s == 45u64 && lock.app_lock_error == ""
     lock.set_secure_screen(true)
     assert lock.app_secure_screen && lock.want_set_secure_screen
     let prefs = redspine_client.model.shared_reader_prefs_text(lock.clone())
@@ -4745,6 +4752,7 @@ test "updates settings upcoming backup export and privacy lock client flows" {
     let restored = redspine_client.model.Model {}
     restored.apply_shared_reader_prefs_text(prefs)
     assert restored.app_secure_screen && restored.app_lock_enabled && restored.app_lock_delay_s == 45u64
+    assert restored.app_lock_delay_input == "45"
     lock.disable_app_lock()
     assert !lock.app_lock_enabled && lock.want_set_app_lock && lock.want_app_lock_pin == ""
 }
@@ -5099,6 +5107,11 @@ test "storage server status, delete range and bulk delete confirmation" {
     assert redspine_client.model.storage_range_valid(m.clone()) is .None
     m.arm_storage_delete_range()
     assert m.storage_delete_confirm == "" && m.offline_error.contains("start at 1")
+    // Draft text preserves spaces while editing; range parsing trims when applying.
+    m.set_storage_range_from(" 2 ".clone())
+    m.set_storage_range_to(" 2 ".clone())
+    assert m.storage_range_from == " 2 " && m.storage_range_to == " 2 "
+    assert redspine_client.model.storage_range_valid(m.clone()) is .Some(_) && redspine_client.model.storage_range_error(m.clone()) == ""
     m.set_storage_range_from("2".clone())
     m.set_storage_range_to("1".clone())
     assert redspine_client.model.storage_range_error(m.clone()).contains("greater than or equal")
@@ -5147,6 +5160,7 @@ test "refresh override parsing paths validation and response handlers" {
 
     let m = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, csrf: "c-r".clone(), work_detail_id: "w1".clone() }
     m.set_work_refresh_override_input(" 899 ")
+    assert m.work_refresh_override_input == " 899 "
     m.save_work_refresh_override()
     assert m.work_refresh_override_error.contains("900") && m.outbox.take() is .None
     m.set_work_refresh_override_input("3600".clone())
@@ -5162,6 +5176,15 @@ test "refresh override parsing paths validation and response handlers" {
     let wreq0 = unwrap_req(move m.outbox.take())
     m.on_response(200u32, "{\"target_id\":\"w1\",\"interval_s\":0}")
     assert m.work_refresh_override_notice == "Per-work refresh uses the global schedule"
+
+    // Filter tag draft keeps spaces/backspace; only applying trims for requests.
+    let tm = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog }
+    tm.set_filter_tag(" my tag ".clone())
+    assert tm.filter_tag == " my tag " && tm.active_filter_count() == 1u64 && tm.has_active_filters()
+    let tpath = redspine_client.model.works_path_filtered_rich("", "".clone(), "".clone(), "".clone(), "".clone(), "".clone(), tm.filter_tag.clone(), "".clone(), "".clone(), false, false, "".clone())
+    assert tpath.contains("&tag=my%20tag") && !tpath.contains("tag=%20")
+    tm.set_filter_tag("".clone())
+    assert tm.filter_tag == "" && !tm.has_active_filters()
 
     let lm = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c-l".clone() }
     lm.facets.libraries = [
