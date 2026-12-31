@@ -96,6 +96,7 @@ void blood_android_reader_gesture_reset(void) {
 }
 
 #define BLOOD_ANDROID_LOG_TAG            "BloodAndroid"
+#define REDSPINE_INPUT_LOG_TAG           "RedspineInput"
 // Keep instance-state snapshots safely below Android's shared ~1 MiB per-process Binder
 // transaction buffer (TransactionTooLargeException); persist larger state externally under
 // `activity->internalDataPath`.
@@ -1193,11 +1194,24 @@ static bool blood_android_sync_keyboard(BloodAndroidHost *host) {
         shown = blood_android_jni_keyboard(activity, env, act > 0);
         if (attached) (void)(*activity->vm)->DetachCurrentThread(activity->vm);
     } else if (act > 0) {
+        __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+            "ime show fallback reason=jni-env-unavailable");
         ANativeActivity_showSoftInput(activity, ANATIVEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT);
     } else {
+        __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+            "ime hide fallback reason=jni-env-unavailable");
         ANativeActivity_hideSoftInput(activity, ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY);
     }
     bool seq_changed = host->keyboard_show_seq != show_seq;
+    if (act > 0 && !shown) {
+        __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+            "ime sync show rejected focused=%d wants=%d dismissed=%d",
+            host->window_focused ? 1 : 0, host->wants_keyboard ? 1 : 0, host->keyboard_dismissed ? 1 : 0);
+    } else if (act < 0 && !shown) {
+        __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+            "ime sync hide failed focused=%d wants=%d",
+            host->window_focused ? 1 : 0, host->wants_keyboard ? 1 : 0);
+    }
     if (act < 0) {
         host->keyboard_open = false;
     } else if (shown) {
@@ -1239,6 +1253,16 @@ static bool blood_android_sync_keyboard(BloodAndroidHost *host) {
 
 // Caller must hold a pin on `host`. Returns true if `host` is not destroyed after
 // dispatch or skip, and false if `host` is NULL or was marked destroyed during dispatch.
+static bool blood_android_is_input_kind(uint32_t kind) {
+    return kind == BLOOD_ANDROID_EV_KEY || kind == BLOOD_ANDROID_EV_KEY_UP ||
+        kind == BLOOD_ANDROID_EV_TEXT || kind == BLOOD_ANDROID_EV_SELECT;
+}
+
+static void blood_android_log_input_dropped(const char *reason, uint32_t kind, int32_t a) {
+    __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+        "native input dropped reason=%s kind=%u a=%d", reason, (unsigned)kind, a);
+}
+
 static bool blood_android_dispatch_pinned(
     BloodAndroidHost *host,
     uint32_t kind,
@@ -1249,13 +1273,30 @@ static bool blood_android_dispatch_pinned(
     const uint8_t *text,
     size_t text_len,
     bool allow_paused) {
-    if (host == NULL || host->destroyed) return false;
+    if (host == NULL || host->destroyed) {
+        if (host != NULL && blood_android_is_input_kind(kind)) {
+            blood_android_log_input_dropped("destroyed", kind, a);
+        }
+        return false;
+    }
     pthread_t self = pthread_self();
     if (host->stopped || host->trapped || !host->configured ||
         (host->paused && !allow_paused) || host->window == NULL ||
         host->handle == 0uLL || host->event_in_flight ||
         host->configure_in_flight || host->draining_retired ||
         pthread_equal(host->ui_thread, self) == 0) {
+        if (blood_android_is_input_kind(kind)) {
+            const char *reason = host->stopped ? "stopped" :
+                host->trapped ? "trapped" :
+                !host->configured ? "unconfigured" :
+                (host->paused && !allow_paused) ? "paused" :
+                host->window == NULL ? "no-window" :
+                host->handle == 0uLL ? "no-handle" :
+                host->event_in_flight ? "event-in-flight" :
+                host->configure_in_flight ? "configure-in-flight" :
+                host->draining_retired ? "draining-retired" : "wrong-thread";
+            blood_android_log_input_dropped(reason, kind, a);
+        }
         return true;
     }
     uint64_t handle = host->handle;
@@ -3001,6 +3042,18 @@ static int blood_android_on_input(int fd, int events, void *data) {
             host->event_in_flight || host->configure_in_flight ||
             host->draining_retired || !host->configured ||
             host->pending_input_event != NULL) {
+            if (AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_KEY) {
+                const char *reason = host->paused ? "paused" :
+                    host->stopped ? "stopped" :
+                    host->trapped ? "trapped" :
+                    host->event_in_flight ? "event-in-flight" :
+                    host->configure_in_flight ? "configure-in-flight" :
+                    host->draining_retired ? "draining-retired" :
+                    !host->configured ? "unconfigured" : "pending-input";
+                __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+                    "native key dropped reason=%s keyCode=%d action=%d",
+                    reason, AKeyEvent_getKeyCode(ev), AKeyEvent_getAction(ev));
+            }
             int back_handled = is_back ? blood_android_handle_back(host, ev, false) : 0;
             AInputQueue_finishEvent(queue, ev, back_handled);
             ev = NULL;
@@ -3032,6 +3085,11 @@ static void blood_android_finish_pending_input(BloodAndroidHost *host, AInputQue
     if (host != NULL && queue != NULL && host->pending_input_event != NULL) {
         AInputEvent *pev = host->pending_input_event;
         host->pending_input_event = NULL;
+        if (AInputEvent_getType(pev) == AINPUT_EVENT_TYPE_KEY) {
+            __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+                "native key dropped reason=queue-destroyed keyCode=%d action=%d",
+                AKeyEvent_getKeyCode(pev), AKeyEvent_getAction(pev));
+        }
         AInputQueue_finishEvent(queue, pev, 0);
     }
 }
@@ -3607,9 +3665,13 @@ static jint blood_android_utf8_next(const uint8_t *s, size_t len, size_t *pos) {
 
 static void blood_android_jni_editor_select(JNIEnv *env, jobject thiz, jint anchor, jint caret) {
     BloodAndroidHost *host = blood_android_jni_editor_host(env, thiz);
-    if (host == NULL) return;
     int32_t a = anchor < 0 ? 0 : anchor;
     int32_t c = caret < 0 ? 0 : caret;
+    if (host == NULL) {
+        __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+            "ime select dropped reason=no-host a=%d c=%d", a, c);
+        return;
+    }
     if (!host->destroyed && !host->stopped && !host->trapped && host->configured &&
         !host->paused && host->window != NULL && host->handle != 0uLL &&
         !host->event_in_flight && !host->configure_in_flight && !host->draining_retired) {
@@ -3618,6 +3680,9 @@ static void blood_android_jni_editor_select(JNIEnv *env, jobject thiz, jint anch
             blood_android_mono_ns(), NULL, 0, false);
         if (host->editor_batch_depth > 0u) host->editor_batch_depth--;
         blood_android_jni_editor_flush(host);
+    } else {
+        __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+            "ime select dropped reason=host-unavailable a=%d c=%d", a, c);
     }
     (void)blood_android_unpin(host);
 }
@@ -3629,11 +3694,21 @@ static void blood_android_jni_editor_replace(
     if (insert_utf8 != NULL) {
         jsize n = (*env)->GetArrayLength(env, insert_utf8);
         if (n > 0) {
-            if (n > (16 << 20)) return;
+            if (n > (16 << 20)) {
+                __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+                    "ime replace dropped reason=too-large len=%d", (int)n);
+                return;
+            }
             bytes = (uint8_t *)malloc((size_t)n);
-            if (bytes == NULL) return;
+            if (bytes == NULL) {
+                __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+                    "ime replace dropped reason=alloc-failed len=%d", (int)n);
+                return;
+            }
             (*env)->GetByteArrayRegion(env, insert_utf8, 0, n, (jbyte *)bytes);
             if (blood_android_jni_clear_exception(env)) {
+                __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+                    "ime replace dropped reason=jni-read-failed len=%d", (int)n);
                 free(bytes);
                 return;
             }
@@ -3642,6 +3717,9 @@ static void blood_android_jni_editor_replace(
     }
     BloodAndroidHost *host = blood_android_jni_editor_host(env, thiz);
     if (host == NULL) {
+        __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+            "ime replace dropped reason=no-host start=%d end=%d len=%zu",
+            (int)start, (int)end, len);
         free(bytes);
         return;
     }
@@ -3673,6 +3751,10 @@ static void blood_android_jni_editor_replace(
         }
         if (host->editor_batch_depth > 0u) host->editor_batch_depth--;
         blood_android_jni_editor_flush(host);
+    } else {
+        __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+            "ime replace dropped reason=host-unavailable start=%d end=%d len=%zu",
+            a, e, len);
     }
     (void)blood_android_unpin(host);
     free(bytes);
@@ -3680,7 +3762,11 @@ static void blood_android_jni_editor_replace(
 
 static void blood_android_jni_editor_key(JNIEnv *env, jobject thiz, jint key_code) {
     BloodAndroidHost *host = blood_android_jni_editor_host(env, thiz);
-    if (host == NULL) return;
+    if (host == NULL) {
+        __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+            "ime key dropped reason=no-host keyCode=%d", (int)key_code);
+        return;
+    }
     if (!host->destroyed && !host->stopped && !host->trapped && host->configured &&
         !host->paused && host->window != NULL && host->handle != 0uLL &&
         !host->event_in_flight && !host->configure_in_flight && !host->draining_retired) {
@@ -3691,6 +3777,9 @@ static void blood_android_jni_editor_key(JNIEnv *env, jobject thiz, jint key_cod
         }
         if (host->editor_batch_depth > 0u) host->editor_batch_depth--;
         blood_android_jni_editor_flush(host);
+    } else {
+        __android_log_print(ANDROID_LOG_DEBUG, REDSPINE_INPUT_LOG_TAG,
+            "ime key dropped reason=host-unavailable keyCode=%d", (int)key_code);
     }
     (void)blood_android_unpin(host);
 }

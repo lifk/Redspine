@@ -118,6 +118,9 @@ struct AppHost {
     last_notified_error: str
     notified_downloads_complete: u64
     notified_downloads_valid: bool
+    log_native_screen_reader: bool
+    log_shared_reader_open: bool
+    log_reader_chapter_id: str
 }
 
 // Matches BLOOD_ANDROID_EV_SCROLL_TOUCH in host/pkg/ui/android/host/native_activity.c:
@@ -251,6 +254,13 @@ pub shareable extern service AndroidPlatform {
     priv fn set_secure_screen(enabled: u64) -> u64 = "redspine_android_platform_set_secure_screen";
     priv fn set_app_lock(pin: [u8]) -> u64 = "redspine_android_platform_set_app_lock";
     priv fn set_app_lock_delay(seconds: u64) -> u64 = "redspine_android_platform_set_app_lock_delay";
+    priv fn log(tag: [u8], msg: [u8]) -> u64 = "redspine_android_platform_log";
+}
+
+priv fn telemetry_log(tag: str, msg: str) needs { AndroidPlatform } {
+    let tag_b: [u8] = tag
+    let msg_b: [u8] = msg
+    let _ = AndroidPlatform.log(tag_b, msg_b)
 }
 
 @derive(std.Json)
@@ -764,7 +774,8 @@ priv fn open_start_reading_stage(mut h: AppHost) -> bool needs { AndroidHttps } 
     true
 }
 
-priv fn open_fail(mut h: AppHost, msg: str) {
+priv fn open_fail(mut h: AppHost, msg: str) needs { AndroidPlatform } {
+    telemetry_log("RedspineReader", "open failed work=${h.open_work_id} asset=${h.open_asset_id} error=${msg}")
     h.open_stage = 0u8
     h.open_req_id = 0u64
     h.epub_parser = Option.None
@@ -774,7 +785,7 @@ priv fn open_fail(mut h: AppHost, msg: str) {
     redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderFailed(msg.clone()))
 }
 
-priv fn open_loaded_reader(mut h: AppHost, move reader_book: redspine_android_core.reader.ReaderBook) -> bool {
+priv fn open_loaded_reader(mut h: AppHost, move reader_book: redspine_android_core.reader.ReaderBook) -> bool needs { AndroidPlatform } {
     if reader_book.pages.len() == 0u64 {
         open_fail(mut h, "Book produced no readable pages".clone())
         return true
@@ -804,6 +815,9 @@ priv fn open_loaded_reader(mut h: AppHost, move reader_book: redspine_android_co
     let page = resume.page
     let resumed = resume.resumed
     let covered = resume.covered_units
+    let kind = if h.open_is_pdf { "pdf" } else { "epub" }
+    let resumed_s = if resumed { "1" } else { "0" }
+    telemetry_log("RedspineReader", "open complete work=${h.open_work_id} asset=${h.open_asset_id} kind=${kind} pages=${reader_book.pages.len()} page=${page} resumed=${resumed_s}")
     redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderLoaded(reader_book, page, resumed, covered))
     redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReadingAnnotationsLoaded(annotations, covered))
     h.open_stage = 0u8
@@ -834,6 +848,7 @@ priv fn open_poll_stage(mut h: AppHost) -> bool needs { std.sys.Fs, AndroidHttps
                     h.epub_parser = Option.Some(move parser)
                     return true
                 }
+                telemetry_log("RedspineReader", "open phase=layout work=${h.open_work_id} asset=${h.open_asset_id}")
                 let mut_epub = redspine_android_core.epub.finish_epub_parse(mut parser)
                 let work_id = h.open_work_id.clone()
                 let asset_id = h.open_asset_id.clone()
@@ -943,6 +958,7 @@ priv fn open_poll_stage(mut h: AppHost) -> bool needs { std.sys.Fs, AndroidHttps
         h.open_coord_version = match asset.coord_version { .Some(v) => v, .None => "fixed_pages".clone() }
         let cached = try { std.sys.Fs.stat(path.clone())?.len > 0u64 } catch { _ => false }
         if cached {
+            telemetry_log("RedspineReader", "open phase=reading work=${h.open_work_id} asset=${h.open_asset_id} cached=1")
             if !open_start_reading_stage(mut h) { open_fail(mut h, "Open book failed: could not start request".clone()); return true }
             return true
         }
@@ -951,6 +967,7 @@ priv fn open_poll_stage(mut h: AppHost) -> bool needs { std.sys.Fs, AndroidHttps
         if rid == 0u64 { open_fail(mut h, "Open book failed: could not start download".clone()); return true }
         h.open_req_id = rid
         h.open_stage = 2u8
+        telemetry_log("RedspineReader", "open phase=download work=${h.open_work_id} asset=${h.open_asset_id}")
         return true
     }
     if h.open_stage == 2u8 {
@@ -966,6 +983,7 @@ priv fn open_poll_stage(mut h: AppHost) -> bool needs { std.sys.Fs, AndroidHttps
             true
         } catch { _ => false }
         if !saved { open_fail(mut h, "Download failed: could not save book file".clone()); return true }
+        telemetry_log("RedspineReader", "open phase=reading work=${h.open_work_id} asset=${h.open_asset_id} cached=0")
         if !open_start_reading_stage(mut h) { open_fail(mut h, "Open book failed: could not start reading request".clone()); return true }
         return true
     }
@@ -993,6 +1011,7 @@ priv fn open_poll_stage(mut h: AppHost) -> bool needs { std.sys.Fs, AndroidHttps
         let reader_book = redspine_android_core.reader.build_pdf_reader_book(work_id, asset_id, title, authors, path.clone(), server_pages, coord_version)
         return open_loaded_reader(mut h, move reader_book)
     }
+    telemetry_log("RedspineReader", "open phase=epub-parse work=${h.open_work_id} asset=${h.open_asset_id} bytes=${bytes.len()}")
     let parser = redspine_android_core.epub.start_epub_parse(bytes.view_of())
     h.epub_parser = Option.Some(move parser)
     h.open_stage = 4u8
@@ -1013,11 +1032,13 @@ priv fn process_pending_host(mut h: AppHost) needs { std.sys.Net, std.sys.Clock,
             h.state.want_open_book = false
             h.open_work_id = h.state.open_work_id.clone()
             if h.open_work_id.len == 0u64 { return }
+            telemetry_log("RedspineReader", "open start work=${h.open_work_id}")
             let detail_path = "/api/v1/works/${h.open_work_id}"
             let rid = native_https_start(mut h, "GET", detail_path, "")
             if rid == 0u64 { open_fail(mut h, "Open book failed: could not start request".clone()); return }
             h.open_req_id = rid
             h.open_stage = 1u8
+            telemetry_log("RedspineReader", "open phase=detail work=${h.open_work_id}")
             return
         }
     }
@@ -1249,10 +1270,13 @@ priv fn do_sync_ops(mut s: redspine_android_core.AppState) needs { std.sys.Net, 
 priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidPlatform } {
     let work_id = s.open_work_id.clone()
     if work_id.len == 0u64 { return }
+    telemetry_log("RedspineReader", "open start work=${work_id}")
+    telemetry_log("RedspineReader", "open phase=detail work=${work_id}")
     let detail_path = "/api/v1/works/${work_id}"
     let reply = http_request("GET", s.server_url, detail_path, s.token, "", s.ca_file.clone())
     if !reply.connected {
         let msg = "Open book failed: ${reply.error}"
+        telemetry_log("RedspineReader", "open failed work=${work_id} error=${msg}")
         redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
         return
     }
@@ -1263,12 +1287,14 @@ priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net,
     }
     if reply.status != 200u16 {
         let msg = redspine_android_core.http_error_message("Open book", reply.status, reply.body.view_of())
+        telemetry_log("RedspineReader", "open failed work=${work_id} error=${msg}")
         redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
         return
     }
     let detail = match redspine_android_core.parse_work_detail(reply.body.view_of()) {
         .Some(d) => d
         .None => {
+            telemetry_log("RedspineReader", "open failed work=${work_id} error=invalid-work-detail")
             redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed("Open book failed: invalid work detail from server".clone()))
             return
         }
@@ -1305,6 +1331,7 @@ priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net,
             } else {
                 "No readable EPUB or PDF asset for \"${title}\". Import an EPUB or PDF to read it here.".clone()
             }
+            telemetry_log("RedspineReader", "open failed work=${work_id} error=${msg}")
             redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
             return
         }
@@ -1324,10 +1351,12 @@ priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net,
         .None => {}
     }
     if !have_bytes {
+        telemetry_log("RedspineReader", "open phase=download work=${work_id} asset=${asset_id}")
         let get_path = "/api/v1/assets/${asset_id}/file"
         let dl = http_request("GET", s.server_url, get_path, s.token, "", s.ca_file.clone())
         if !dl.connected {
             let msg = "Download failed: ${dl.error}"
+            telemetry_log("RedspineReader", "open failed work=${work_id} asset=${asset_id} error=${msg}")
             redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
             return
         }
@@ -1338,6 +1367,7 @@ priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net,
         }
         if dl.status != 200u16 {
             let msg = redspine_android_core.http_error_message("Download", dl.status, dl.body.view_of())
+            telemetry_log("RedspineReader", "open failed work=${work_id} asset=${asset_id} error=${msg}")
             redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
             return
         }
@@ -1367,6 +1397,7 @@ priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net,
             work_id.clone(), asset_id.clone(), title.clone(), authors_join.clone(),
             book_path.clone(), server_pages, coord_version)
     } else {
+        telemetry_log("RedspineReader", "open phase=epub-parse work=${work_id} asset=${asset_id} bytes=${bytes.len()}")
         let parsed: Option<redspine_android_core.epub.EpubBook> = try {
             Option.Some(redspine_android_core.epub.open_epub(bytes.view_of())?)
         } catch { _ => Option.None }
@@ -1374,6 +1405,7 @@ priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net,
             .Some(e) => e
             .None => {
                 let msg = "EPUB parse failed for \"${title}\": not a supported reflowable EPUB".clone()
+                telemetry_log("RedspineReader", "open failed work=${work_id} asset=${asset_id} error=${msg}")
                 redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
                 return
             }
@@ -1385,6 +1417,7 @@ priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net,
         built
     }
     if reader_book.pages.len() == 0u64 {
+        telemetry_log("RedspineReader", "open failed work=${work_id} asset=${asset_id} error=no-readable-pages")
         redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed("Book produced no readable pages".clone()))
         return
     }
@@ -1410,6 +1443,9 @@ priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net,
     let page = resume.page
     let resumed = resume.resumed
     let covered = resume.covered_units
+    let book_kind = if is_pdf { "pdf" } else { "epub" }
+    let resumed_s = if resumed { "1" } else { "0" }
+    telemetry_log("RedspineReader", "open complete work=${work_id} asset=${asset_id} kind=${book_kind} pages=${reader_book.pages.len()} page=${page} resumed=${resumed_s}")
     redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderLoaded(reader_book, page, resumed, covered))
     redspine_android_core.update(mut s, redspine_android_core.Msg.ReadingAnnotationsLoaded(annotations, covered))
 }
@@ -1504,24 +1540,29 @@ priv fn pdf_rd_u32(data: [u8], off: u64) -> u32 {
     data[off].to_u32() | (data[off + 1u64].to_u32() << 8u32) | (data[off + 2u64].to_u32() << 16u32) | (data[off + 3u64].to_u32() << 24u32)
 }
 
-priv fn pdf_finish_content(mut h: AppHost, pages: u64) needs { Pdfium } {
+priv fn pdf_finish_content(mut h: AppHost, pages: u64) needs { Pdfium, AndroidPlatform } {
     let job = h.pdf_content_job
     h.pdf_content_job = 0u64
     if job == 0u64 { return }
     let status = Pdfium.async_content_poll(job)
     if status <= 0i32 {
+        telemetry_log("RedspinePdf", "content fail job=${job} status=${status} path=${h.pdf_content_path}")
         Pdfium.async_content_release(job)
         return
     }
     let total = Pdfium.async_content_len(job)
     if total == 0u64 || total > 134217728u64 {
+        telemetry_log("RedspinePdf", "content fail job=${job} reason=bad-size total=${total} path=${h.pdf_content_path}")
         Pdfium.async_content_release(job)
         return
     }
     let buf = std.bytes.Bytes.zeroed(total)
     let copied = Pdfium.async_content_copy(job, mut buf.slice_mut(0u64, total), total)
     Pdfium.async_content_release(job)
-    if copied != total { return }
+    if copied != total {
+        telemetry_log("RedspinePdf", "content fail job=${job} reason=copy-mismatch copied=${copied} total=${total}")
+        return
+    }
     let data = buf.view_of()
     let off: u64 = 0u64
     let toc_len = pdf_rd_u32(data, off).to_u64()
@@ -1544,10 +1585,11 @@ priv fn pdf_finish_content(mut h: AppHost, pages: u64) needs { Pdfium } {
         }
         page_lines.push(redspine_android_core.reader.PdfPageLines { lines: lines })
     }
+    telemetry_log("RedspinePdf", "content complete job=${job} pages=${pages} toc=${toc_entries.len()}")
     redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfContentLoaded(toc_entries, page_lines))
 }
 
-priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std.sys.Fs, Pdfium } {
+priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std.sys.Fs, Pdfium, AndroidPlatform } {
     let state_pdf = h.state.reader_kind == "pdf" && h.state.reader_loaded && h.state.pdf_path.len > 0u64
     if !state_pdf {
         let had = h.pdf_doc is .Some || h.pdf_doc_path.len > 0u64 || !ui.ImageId.is_none(h.pdf_image)
@@ -1565,13 +1607,16 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
         let path_bytes: [u8] = path
         let job = Pdfium.async_open_path(path_bytes)
         if job == 0u64 {
+            telemetry_log("RedspinePdf", "open fail path=${path} error=start-failed")
             redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("Could not start PDF open".clone()))
             return true
         }
         h.pdf_open_job = job
+        telemetry_log("RedspinePdf", "open start job=${job} path=${path}")
         return true
     }
     if h.pdf_open_job != 0u64 {
+        let open_job = h.pdf_open_job
         let status: i32 = 0i32
         let opened = Pdfium.async_open_poll(h.pdf_open_job, mut status)
         if status == 0i32 { return true }
@@ -1579,6 +1624,7 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
         let doc = match opened {
             .Some(d) => d
             .None => {
+                telemetry_log("RedspinePdf", "open fail job=${open_job} status=${status} path=${path}")
                 redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF could not be opened by PDFium".clone()))
                 return true
             }
@@ -1586,6 +1632,7 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
         h.pdf_doc = Option.Some(doc)
         changed = true
         let raster_pages = Pdfium.page_count(doc)
+        telemetry_log("RedspinePdf", "open complete job=${open_job} pages=${raster_pages} path=${path}")
         let server_pages = h.state.reader_total
         if !redspine_android_core.reader.pdf_page_count_matches(raster_pages, server_pages) {
             redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfPageCountMismatch(raster_pages, server_pages))
@@ -1596,6 +1643,9 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
         if cjob != 0u64 {
             h.pdf_content_job = cjob
             h.pdf_content_path = path.clone()
+            telemetry_log("RedspinePdf", "content start job=${cjob} pages=${raster_pages} path=${path}")
+        } else {
+            telemetry_log("RedspinePdf", "content fail path=${path} error=start-failed")
         }
     }
     if h.pdf_doc is .None { return changed }
@@ -1607,6 +1657,7 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
         changed = true
     }
     if h.pdf_render_job != 0u64 {
+        let render_job = h.pdf_render_job
         let status = Pdfium.async_render_poll(h.pdf_render_job)
         if status == 0i32 { return true }
         let page = h.pdf_render_page
@@ -1623,13 +1674,17 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
                     redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfPageReady(img, page, out_w.to_u64(), out_h.to_u64()))
                     changed = true
                 } else {
+                    telemetry_log("RedspinePdf", "render fail job=${render_job} page=${page} reason=upload-failed")
                     redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("Could not upload PDF page image".clone()))
                 }
+            } else {
+                telemetry_log("RedspinePdf", "render fail job=${render_job} page=${page} reason=copy-mismatch copied=${copied} bytes=${byte_len}")
             }
         }
         Pdfium.async_render_release(h.pdf_render_job)
         h.pdf_render_job = 0u64
         if status < 0i32 {
+            telemetry_log("RedspinePdf", "render fail job=${render_job} page=${page} status=${status} path=${path}")
             redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF page rasterization failed".clone()))
             return true
         }
@@ -1654,20 +1709,24 @@ priv fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std
         let out_h: u32 = 0u32
         let sized = Pdfium.render_size(doc, page.to_u32(), max_dim, mut out_w, mut out_h)
         if sized == 0u64 || out_w == 0u32 || out_h == 0u32 {
+            telemetry_log("RedspinePdf", "render fail page=${page} reason=size-failed path=${path}")
             redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("Could not size PDF page raster".clone()))
             return true
         }
         let pixels = out_w.to_u64() * out_h.to_u64()
         if pixels == 0u64 || pixels > 8388608u64 {
+            telemetry_log("RedspinePdf", "render fail page=${page} reason=too-large pixels=${pixels}")
             redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF page raster is too large".clone()))
             return true
         }
         let zoom_permille: u32 = (zoom * 10u64).to_u32()
         let job = Pdfium.async_render_start(doc, page.to_u32(), zoom_permille, pan_x.to_u32(), pan_y.to_u32(), out_w, out_h)
         if job == 0u64 {
+            telemetry_log("RedspinePdf", "render fail page=${page} reason=start-failed path=${path}")
             redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF page rasterization failed to start".clone()))
             return true
         }
+        telemetry_log("RedspinePdf", "render start job=${job} page=${page} w=${out_w} h=${out_h} zoom=${zoom} path=${path}")
         h.pdf_render_job = job
         h.pdf_render_page = page
         h.pdf_render_w = out_w
@@ -4314,7 +4373,52 @@ priv fn android_poll_notifications(mut h: AppHost) needs { std.sys.Fs, std.sys.C
     android_maybe_notify(mut h)
 }
 
+priv fn log_reader_transitions(mut h: AppHost) needs { AndroidPlatform } {
+    let native_reader = h.state.screen == redspine_android_core.Screen.Reader
+    if native_reader != h.log_native_screen_reader {
+        h.log_native_screen_reader = native_reader
+        if native_reader {
+            telemetry_log("RedspineReader", "screen enter work=${h.state.reader_work_id} asset=${h.state.reader_asset_id} kind=${h.state.reader_kind}")
+        } else {
+            telemetry_log("RedspineReader", "screen exit work=${h.state.reader_work_id} kind=${h.state.reader_kind} page=${h.state.reader_page}")
+        }
+    }
+    let shared_reader = h.client.reader_open
+    if shared_reader != h.log_shared_reader_open {
+        h.log_shared_reader_open = shared_reader
+        if shared_reader {
+            let work = h.client.reader_work_id.clone()
+            let chapter = h.client.reader_chapter_id.clone()
+            let pages = h.client.reader_pages.len()
+            telemetry_log("RedspineReader", "reader enter work=${work} chapter=${chapter} pages=${pages}")
+            h.log_reader_chapter_id = chapter.clone()
+            if chapter.len > 0u64 {
+                telemetry_log("RedspineReader", "chapter enter id=${chapter} label=${h.client.reader_chapter_label}")
+            }
+        } else {
+            let work = h.client.reader_work_id.clone()
+            let chapter = h.client.reader_chapter_id.clone()
+            telemetry_log("RedspineReader", "reader exit work=${work} chapter=${chapter}")
+            if h.log_reader_chapter_id.len > 0u64 {
+                telemetry_log("RedspineReader", "chapter exit id=${h.log_reader_chapter_id}")
+            }
+            h.log_reader_chapter_id = "".clone()
+        }
+    } else if shared_reader {
+        if h.client.reader_chapter_id != h.log_reader_chapter_id {
+            let old = h.log_reader_chapter_id.clone()
+            if old.len > 0u64 {
+                telemetry_log("RedspineReader", "chapter exit id=${old}")
+            }
+            let chapter = h.client.reader_chapter_id.clone()
+            h.log_reader_chapter_id = chapter.clone()
+            telemetry_log("RedspineReader", "chapter enter id=${chapter} label=${h.client.reader_chapter_label}")
+        }
+    }
+}
+
 priv fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: bool, quiet_scroll: bool, kind: u32) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, AndroidImgQ, AndroidGpu } {
+    log_reader_transitions(mut h)
     sync_fullscreen(mut h, h.client.reader_open)
     let gesture_active = h.client.reader_open && AndroidPlatform.reader_gesture_active() != 0u64
     let is_tick = kind == ui.engine.EV_TICK
@@ -4556,7 +4660,9 @@ priv fn open_shared_main(mut h: AppHost, handle: u64, allow_covers: bool) -> u32
         ui.android.route(mut h.client_surface.inner.window, mut h.client, tick_ev)
     }
     h.client_surface.inner.window.invalidate()
-    client_frame_and_requests(mut h, handle, allow_covers, false, 0u32)
+    let bits = client_frame_and_requests(mut h, handle, allow_covers, false, 0u32)
+    log_reader_transitions(mut h)
+    bits
 }
 
 priv fn handle_client_event(mut h: AppHost, handle: u64, ev: ui.engine.HostEvent, kind: u32, a: i32) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, AndroidImgQ, AndroidGpu, Pdfium } {
@@ -4752,6 +4858,9 @@ pub fn android_open(snapshot: [u8]) -> u64 {
         last_notified_error: "".clone(),
         notified_downloads_complete: 0u64,
         notified_downloads_valid: false,
+        log_native_screen_reader: false,
+        log_shared_reader_open: false,
+        log_reader_chapter_id: "".clone(),
     }
     match std.hot.try_box_new<AppHost>(move host) {
         .Ok(handle) => handle
@@ -4940,6 +5049,7 @@ pub fn android_event(
                     }
                     h.surface.frame(h.state, handle)
                 }
+                log_reader_transitions(mut h)
                 let out_bits = native_surface_requests(mut h)
                 if h.state.want_open_update {
                     h.state.want_open_update = false
