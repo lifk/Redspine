@@ -2,8 +2,8 @@
 /// pure URL-template and JSON-path execution, recorded-fixture parsing and the plugin DB store.
 namespace redspine_server
 
-pub const SOURCE_FETCH_MAX_BYTES: u64 = 2_097_152u64
-pub const SOURCE_FETCH_TIMEOUT_MS: u32 = 10_000u32
+pub const SOURCE_FETCH_MAX_BYTES: u64 = 4_194_304u64
+pub const SOURCE_FETCH_TIMEOUT_MS: u32 = 15_000u32
 pub const SOURCE_FETCH_MAX_REDIRECTS: u64 = 3u64
 pub const SOURCE_DESCRIPTOR_BODY_MAX: u64 = 65_536u64
 
@@ -30,6 +30,7 @@ pub struct SourceManifestSpec {
     pub allowed_hosts: Vec<str> = [],
     pub descriptor_type: str = "json",
     pub user_agent: Option<str> = Option.None,
+    pub referer: Option<str> = Option.None,
 }
 
 @derive(std.Json)
@@ -160,6 +161,21 @@ pub fn stored_source_user_agent(source: StoredSource) -> Option<str> {
     let desc_opt: Option<SourceDescriptor> = try { Option.Some(std.json.decode<SourceDescriptor>(source.descriptor_json.clone())?) } catch { _ => Option.None }
     match desc_opt {
         .Some(desc) => source_user_agent(desc),
+        .None => Option.None,
+    }
+}
+
+/// Decodes a stored source descriptor to read its optional Referer override for hotlink-protected CDNs.
+pub fn stored_source_referer(source: StoredSource) -> Option<str> {
+    let desc_opt: Option<SourceDescriptor> = try { Option.Some(std.json.decode<SourceDescriptor>(source.descriptor_json.clone())?) } catch { _ => Option.None }
+    match desc_opt {
+        .Some(desc) => match desc.manifest.referer {
+            .Some(raw) => {
+                let t: str = raw.trim().clone()
+                if t.len() > 0u64 { Option.Some(t) } else { Option.None }
+            },
+            .None => Option.None,
+        },
         .None => Option.None,
     }
 }
@@ -438,11 +454,38 @@ pub fn url_encode_value(input: str) -> str {
     b.finish()
 }
 
-/// Substitutes URL-encoded {query}, {id} and {chapter_id} placeholders.
+/// Percent-encodes a relative path placeholder while preserving `/` segment separators
+/// and stripping leading slashes or `..` traversal segments.
+pub fn url_encode_path_value(raw: str) -> str {
+    let trimmed: str = raw.trim().clone()
+    let b: std.text.Builder = std.text.Builder.with_capacity(trimmed.len() + 8u64)
+    let start: u64 = 0u64
+    let n: u64 = trimmed.len()
+    let wrote: bool = false
+    while start <= n {
+        let end: u64 = start
+        while end < n && trimmed.byte(end) != 47u8 { end += 1u64 }
+        if end > start {
+            let seg: str = trimmed[start..end].clone()
+            if seg != "." && seg != ".." {
+                if wrote { b.push_byte(47u8) }
+                b.push_str(url_encode_value(seg))
+                wrote = true
+            }
+        }
+        if end >= n { break }
+        start = end + 1u64
+    }
+    b.finish()
+}
+
+/// Substitutes URL-encoded {query}, {id}, {chapter_id}, {id_path} and {chapter_path} placeholders.
 pub fn render_url_template(tpl: str, query: str, id: str, chapter_id: str) -> str {
     let out: str = tpl.replace("{query}", url_encode_value(query))
-    let out2: str = out.replace("{id}", url_encode_value(id))
-    out2.replace("{chapter_id}", url_encode_value(chapter_id))
+    let out2: str = out.replace("{id_path}", url_encode_path_value(id.clone()))
+    let out3: str = out2.replace("{chapter_path}", url_encode_path_value(chapter_id.clone()))
+    let out4: str = out3.replace("{id}", url_encode_value(id))
+    out4.replace("{chapter_id}", url_encode_value(chapter_id))
 }
 
 /// Substitutes source filter placeholders ({genre}, {status}, {order}) in addition to the
@@ -864,7 +907,10 @@ pub fn exec_search_json(source_id: str, body: str, spec: JsonEndpointSpec) -> Re
                         .None => (),
                     }
                 }
-                if !found_fallback { return Result.Err(e) }
+                if !found_fallback {
+                    if spec.title_fallback_paths.len() > 0u64 { continue }
+                    return Result.Err(e)
+                }
                 fallback_title
             },
         }
@@ -1508,11 +1554,11 @@ pub fn fetch_headers_for(is_html: bool) -> Vec<redspine_egress.HttpHeader> {
     fetch_headers_for_agent(is_html, Option.None)
 }
 
-pub fn fetch_headers_for_image_agent(ua_override: Option<str>) -> Vec<redspine_egress.HttpHeader> {
+pub fn fetch_headers_for_image_agent_ref(ua_override: Option<str>, referer_override: Option<str>) -> Vec<redspine_egress.HttpHeader> {
     let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
     headers.push(redspine_egress.HttpHeader {
         name: "Accept".clone(),
-        value: "image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.8".clone(),
+        value: "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8,*/*;q=0.5".clone(),
     })
     let ua: str = match ua_override {
         .Some(raw) => {
@@ -1525,7 +1571,23 @@ pub fn fetch_headers_for_image_agent(ua_override: Option<str>) -> Vec<redspine_e
         name: "User-Agent".clone(),
         value: ua,
     })
+    match referer_override {
+        .Some(r) => {
+            let rt: str = r.trim().clone()
+            if rt.len() > 0u64 {
+                headers.push(redspine_egress.HttpHeader {
+                    name: "Referer".clone(),
+                    value: rt,
+                })
+            }
+        },
+        .None => (),
+    }
     headers
+}
+
+pub fn fetch_headers_for_image_agent(ua_override: Option<str>) -> Vec<redspine_egress.HttpHeader> {
+    fetch_headers_for_image_agent_ref(ua_override, Option.None)
 }
 
 /// Builds request headers for allowlisted source image fetches with default browser UA.
@@ -1942,10 +2004,10 @@ pub fn source_image_cache_key(source_id: str, url: str) -> str {
     std.enc.hex_str(digest)
 }
 
-/// Fetches an allowlisted HTTPS image using an explicit User-Agent override and validates magic bytes.
-pub fn fetch_source_image_with_user_agent(url: str, allowed_hosts: Vec<str>, ua_override: Option<str>) -> Result<(Vec<u8>, str), SourceFetchError>
+/// Fetches an allowlisted HTTPS image using an explicit User-Agent and Referer override and validates magic bytes.
+pub fn fetch_source_image_with_headers(url: str, allowed_hosts: Vec<str>, ua_override: Option<str>, referer_override: Option<str>) -> Result<(Vec<u8>, str), SourceFetchError>
     needs { redspine_egress.TlsNative, std.mem.Arena } {
-    let bytes: Vec<u8> = match fetch_source_bytes(url, allowed_hosts, SOURCE_FETCH_MAX_BYTES, fetch_headers_for_image_agent(ua_override)) {
+    let bytes: Vec<u8> = match fetch_source_bytes(url, allowed_hosts, SOURCE_FETCH_MAX_BYTES, fetch_headers_for_image_agent_ref(ua_override, referer_override)) {
         .Ok(b) => b,
         .Err(e) => return Result.Err(e),
     }
@@ -1955,10 +2017,16 @@ pub fn fetch_source_image_with_user_agent(url: str, allowed_hosts: Vec<str>, ua_
     }
 }
 
-/// Fetches an allowlisted HTTPS image for a stored source (honouring manifest.user_agent).
+/// Fetches an allowlisted HTTPS image using an explicit User-Agent override and validates magic bytes.
+pub fn fetch_source_image_with_user_agent(url: str, allowed_hosts: Vec<str>, ua_override: Option<str>) -> Result<(Vec<u8>, str), SourceFetchError>
+    needs { redspine_egress.TlsNative, std.mem.Arena } {
+    fetch_source_image_with_headers(url, allowed_hosts, ua_override, Option.None)
+}
+
+/// Fetches an allowlisted HTTPS image for a stored source (honouring manifest.user_agent and manifest.referer).
 pub fn fetch_source_image_for(source: StoredSource, url: str) -> Result<(Vec<u8>, str), SourceFetchError>
     needs { redspine_egress.TlsNative, std.mem.Arena } {
-    fetch_source_image_with_user_agent(url, source.allowed_hosts.clone(), stored_source_user_agent(source))
+    fetch_source_image_with_headers(url, source.allowed_hosts.clone(), stored_source_user_agent(source), stored_source_referer(source))
 }
 
 /// Fetches an allowlisted HTTPS image and validates its magic bytes.

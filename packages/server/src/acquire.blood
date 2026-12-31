@@ -556,7 +556,7 @@ fn acq_wait_offer(
         }
         let _ = tracker.feed(line)
         if parsed_offer is .Some(offer) {
-            let is_results = offer.offered_name.contains("_results_for")
+            let is_results = std.text.ascii_lower_str(offer.offered_name.clone()).contains("_results_for")
             if is_results == want_results {
                 return offer
             }
@@ -737,20 +737,28 @@ fn acq_join_delay_ms() -> u64 needs { std.sys.Env } {
 fn acq_join_channel(cfg: AcqConfig, stream: redspine_egress.TlsStream) -> (AcqTlsBuf, NamesTracker) needs { redspine_egress.TlsNative, std.sys.Clock, std.sys.Env } fails { AcqError } {
     let lb = acq_tls_buf_new()
     let tracker = NamesTracker.new()
+    let reg_timeout_ms: u64 = if cfg.timeout_ms.to_u64() > 15_000u64 { cfg.timeout_ms.to_u64() } else { 15_000u64 }
+    let nick_attempts: u64 = 0u64
     acq_tls_send(stream, "NICK ${cfg.nick}\r\nUSER ${cfg.nick} 0 * :Redspine ${SERVICE_VERSION}\r\n")?
     let registered = false
     while !registered {
-        let raw = acq_tls_read_line(stream, mut lb, 5_000u64, "register")?
+        let raw = acq_tls_read_line(stream, mut lb, reg_timeout_ms, "register")?
         let line = parse_line(raw) catch { e => fail AcqError.Protocol { reason: std.text.show(e) } }
         if acq_handle_control_lines(stream, line)? { continue }
         if line.command == "001" { registered = true }
+        else if line.command == "433" && nick_attempts < 3u64 {
+            nick_attempts += 1u64
+            let suffix: u64 = (std.sys.Clock.now() / 1_000u64 + nick_attempts * 137u64) % 9000u64 + 1000u64
+            let alt_nick: str = "${cfg.nick}${suffix}"
+            acq_tls_send(stream, "NICK ${alt_nick}\r\n")?
+        }
         else if line.command == "433" || line.command == "464" || line.command == "465" {
             fail AcqError.Protocol { reason: "IRC registration rejected (${line.command})" }
         }
     }
     acq_tls_send(stream, "JOIN ${cfg.channel}\r\n")?
     while !tracker.complete {
-        let raw = acq_tls_read_line(stream, mut lb, 5_000u64, "names")?
+        let raw = acq_tls_read_line(stream, mut lb, reg_timeout_ms, "names")?
         let line = parse_line(raw) catch { e => fail AcqError.Protocol { reason: std.text.show(e) } }
         if acq_handle_control_lines(stream, line)? { continue }
         let _ = tracker.feed(line)
@@ -760,6 +768,51 @@ fn acq_join_channel(cfg: AcqConfig, stream: redspine_egress.TlsStream) -> (AcqTl
         std.time.sleep(std.time.millis(settle_ms.to_i64()))
     }
     (lb, tracker)
+}
+
+/// Real #ebooks search bots send DCC results as `.txt.zip`; extract the first `.txt` entry when zipped.
+fn acq_unpack_results_bytes(move data: Vec<u8>) -> Vec<u8> {
+    if data.len() < 4u64 || data[0] != 80u8 || data[1] != 75u8 {
+        return data
+    }
+    let opts = zip.Options {
+        max_archive_bytes: 4_194_304u64,
+        max_entries: 32u64,
+        max_entry_bytes: 4_194_304u64,
+        max_inflated_bytes: 8_388_608u64,
+        max_inflate_bytes: 4_194_304u64,
+    }
+    let arch_opt: Option<zip.Archive> = try { Option.Some(zip.Archive.from_bytes_with(data.view_of(), opts)?) } catch { _ => Option.None }
+    let arch: zip.Archive = match arch_opt {
+        .Some(a) => a,
+        .None => return data,
+    }
+    let entries = zip.Archive.entries(arch)
+    let fallback_idx: Option<u64> = Option.None
+    for i in 0..entries.len() {
+        let entry: zip.Entry = entries[i]
+        if entry.path.ends_with("/") { continue }
+        let lower_name: str = std.text.ascii_lower_str(entry.path.clone())
+        if lower_name.ends_with(".txt") {
+            let unpacked: Option<Vec<u8>> = try { Option.Some(zip.Archive.bytes_at(arch, i, opts)?) } catch { _ => Option.None }
+            match unpacked {
+                .Some(b) => return b,
+                .None => (),
+            }
+        }
+        if fallback_idx is .None { fallback_idx = Option.Some(i) }
+    }
+    match fallback_idx {
+        .Some(idx) => {
+            let unpacked: Option<Vec<u8>> = try { Option.Some(zip.Archive.bytes_at(arch, idx, opts)?) } catch { _ => Option.None }
+            match unpacked {
+                .Some(b) => return b,
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    data
 }
 
 fn acq_search_results(
@@ -773,7 +826,8 @@ fn acq_search_results(
     let joined = acq_join_channel(cfg.clone(), stream)?
     let lb = joined.0
     let tracker = joined.1
-    let search_cmd_opt = format_search_command(cfg.channel.clone(), cfg.searchbot.clone(), run.query.clone())
+    let full_query: str = run.query.trim().clone()
+    let search_cmd_opt = format_search_command(cfg.channel.clone(), cfg.searchbot.clone(), full_query)
     let search_cmd: str = match search_cmd_opt { .Some(v) => v, .None => fail AcqError.Config { reason: "invalid search query" } }
     acq_tls_send(stream, search_cmd)?
     let offer_wait = (cfg.timeout_ms.to_u64() + 4_000u64) * 1_000_000u64
@@ -790,7 +844,8 @@ fn acq_search_results(
     }
     DccPolicy.check(results_policy, results_offer, results_sender.clone(), tracker.clone(), Vec.new<str>()) catch { e => fail AcqError.Policy { reason: std.text.show(e) } }
     let results_dl = acq_dcc_receive(results_offer, results_policy, "results")?
-    let results_text = decode_results_text(results_dl.data.view_of())
+    let unpacked_bytes = acq_unpack_results_bytes(move results_dl.data)
+    let results_text = decode_results_text(unpacked_bytes.view_of())
     let allowed = acq_allowed_formats()
     let out: Vec<SearchResult> = Vec.with_capacity<SearchResult>(8u64)
     for raw_line in results_text.lines() {

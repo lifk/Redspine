@@ -337,6 +337,65 @@ pub fn decode_results_text(data: [u8]) -> str {
     }
 }
 
+/// Parse a raw byte count ("1048576") or human-readable size ("450.5KB", "1.2 MB", "842KB").
+fn parse_result_size_bytes(info: str) -> u64 fails { ResultError } {
+    let tokens = info.split(" ")
+    if tokens.len() == 0u64 { fail ResultError.BadSize }
+    let t0 = tokens[0].trim().clone()
+    if t0.len() == 0u64 { fail ResultError.BadSize }
+    let i: u64 = 0u64
+    let int_part: u64 = 0u64
+    let frac_part: u64 = 0u64
+    let frac_scale: u64 = 1u64
+    let seen_digit: bool = false
+    let seen_dot: bool = false
+    while i < t0.len() {
+        let b = t0.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            seen_digit = true
+            let d: u64 = (b - 48u8).to_u64()
+            if !seen_dot {
+                if int_part > 1_000_000_000_000u64 { fail ResultError.BadSize }
+                int_part = int_part * 10u64 + d
+            } else if frac_scale < 1000u64 {
+                frac_part = frac_part * 10u64 + d
+                frac_scale = frac_scale * 10u64
+            }
+            i += 1u64
+        } else if b == 46u8 && !seen_dot {
+            seen_dot = true
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if !seen_digit { fail ResultError.BadSize }
+    let unit_raw: str = if i < t0.len() {
+        t0[i..].trim().clone()
+    } else if tokens.len() > 1u64 {
+        tokens[1].trim().clone()
+    } else {
+        "".clone()
+    }
+    let unit = std.text.ascii_lower_str(unit_raw)
+    let mult: u64 = if unit.len() == 0u64 || unit == "b" || unit == "bytes" {
+        1u64
+    } else if unit == "k" || unit == "kb" || unit == "kib" {
+        1024u64
+    } else if unit == "m" || unit == "mb" || unit == "mib" {
+        1048576u64
+    } else if unit == "g" || unit == "gb" || unit == "gib" {
+        1073741824u64
+    } else if i < t0.len() {
+        fail ResultError.BadSize
+    } else {
+        1u64
+    }
+    let bytes: u64 = int_part * mult + (frac_part * mult) / frac_scale
+    if bytes == 0u64 { fail ResultError.BadSize }
+    bytes
+}
+
 /// Parse one result line. Leading/trailing whitespace is ignored for grammar, but raw keeps
 /// the trimmed original line so it can be echoed back byte-for-byte.
 pub fn parse_search_result(line: str) -> SearchResult fails { ResultError } {
@@ -349,20 +408,7 @@ pub fn parse_search_result(line: str) -> SearchResult fails { ResultError } {
     let marker_at = body.find(info_marker) catch { _ => fail ResultError.MissingInfo }
     let left = body[0..marker_at].trim().clone()
     let info = body[(marker_at + info_marker.len())..].trim().clone()
-    let digits = info.split(" ")[0]
-    if digits.len() == 0u64 {
-        fail ResultError.BadSize
-    }
-    let di: u64 = 0u64
-    while di < digits.len() {
-        let b = digits.byte(di)
-        if b < 48u8 || b > 57u8 { fail ResultError.BadSize }
-        di += 1u64
-    }
-    let size = std.num.parse_u64(digits) catch { _ => fail ResultError.BadSize }
-    if size == 0u64 {
-        fail ResultError.BadSize
-    }
+    let size = parse_result_size_bytes(info)?
     let sp = left.find(" ") catch { _ => fail ResultError.MissingServer }
     let server = left[0..sp].clone()
     if server.len() == 0u64 {
@@ -387,6 +433,21 @@ pub fn parse_search_result(line: str) -> SearchResult fails { ResultError } {
     }
     let title = title_ext[0..dot].clone()
     let ext = std.text.ascii_lower_str(title_ext[(dot + 1u64)..].clone())
+    // Real #ebooks bots frequently wrap books as .epub.zip / .pdf.zip / .cbz.zip; unwrap the inner ext.
+    if ext == "zip" {
+        match last_dot_index(title) {
+            .Some(inner_dot) => {
+                if inner_dot > 0u64 && inner_dot + 1u64 < title.len() {
+                    let inner_ext = std.text.ascii_lower_str(title[(inner_dot + 1u64)..].clone())
+                    if inner_ext == "epub" || inner_ext == "pdf" || inner_ext == "cbz" {
+                        title = title[0..inner_dot].clone()
+                        ext = inner_ext
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
     if title.len() == 0u64 {
         fail ResultError.MissingExtension
     }
