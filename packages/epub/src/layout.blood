@@ -53,6 +53,21 @@ pub struct Line {
     pub glyph_end: u64
     pub cp_start: u64
     pub cp_end: u64
+    pub block_kind: u8 = 0u8
+    pub is_bold: bool = false
+    pub is_italic: bool = false
+}
+
+pub fn block_kind_code(kind: redspine_epub.flow.BlockKind) -> u8 {
+    match kind {
+        .Heading1 => 1u8,
+        .Heading2 => 2u8,
+        .Heading3 => 3u8,
+        .Blockquote => 4u8,
+        .ListItem => 5u8,
+        .Pre => 6u8,
+        _ => 0u8,
+    }
 }
 
 pub struct LayoutImage {
@@ -95,6 +110,7 @@ struct Cursor {
     x: u64
     run_index: u64
     any_content: bool
+    block_kind: u8 = 0u8
 }
 
 priv fn has_line(c: Cursor) -> bool {
@@ -111,6 +127,20 @@ priv fn finish_line(mut c: Cursor) {
     let cp_s: u64 = c.glyphs[gs].cp_start
     let cp_e: u64 = c.glyphs[ge - 1u64].cp_end
     let line_w: u64 = if last_x + last_w >= first_x { last_x + last_w - first_x } else { 0u64 }
+    let nonspace_n: u64 = 0u64
+    let bold_n: u64 = 0u64
+    let italic_n: u64 = 0u64
+    for gi in gs..ge {
+        let g = c.glyphs[gi]
+        let is_sp = g.text.len == 1u64 && (g.text.byte(0) == 32u8 || g.text.byte(0) == 9u8 || g.text.byte(0) == 10u8 || g.text.byte(0) == 13u8)
+        if !is_sp {
+            nonspace_n += 1u64
+            if g.style.bold { bold_n += 1u64 }
+            if g.style.italic { italic_n += 1u64 }
+        }
+    }
+    let is_bold = bold_n > 0u64 && bold_n * 2u64 >= nonspace_n
+    let is_italic = italic_n > 0u64 && italic_n * 2u64 >= nonspace_n
     c.lines.push(Line {
         page: c.page,
         x: first_x,
@@ -121,6 +151,9 @@ priv fn finish_line(mut c: Cursor) {
         glyph_end: ge,
         cp_start: cp_s,
         cp_end: cp_e,
+        block_kind: c.block_kind,
+        is_bold,
+        is_italic,
     })
     c.y += c.line_h
     c.line_start = ge
@@ -179,6 +212,7 @@ priv fn place_text_run(
     let at: u64 = 0u64
     let cps: u64 = 0u64
     let n: u64 = run.text.len
+    let at_word_start: bool = true
     while at < n {
         let nb: u64 = std.text.next_grapheme(run.text, at)
         let cluster: str = run.text[at..nb].clone()
@@ -188,7 +222,29 @@ priv fn place_text_run(
         let cp_e: u64 = cp_s + cpc
         cps += cpc
         let adv: u64 = advance(fs, cells)
-        if has_line(c) && adv > 0u64 && c.x + adv > right && c.x > left {
+        let is_space: bool = nb == at + 1u64 && (run.text.byte(at) == 32u8 || run.text.byte(at) == 9u8 || run.text.byte(at) == 10u8 || run.text.byte(at) == 13u8)
+        // Word-aware wrapping: when a new word starts, measure it once and break the line
+        // before the word when it would overflow. Long single words still fall back to
+        // grapheme wrapping below, and spaces stay on the previous line so canonical
+        // ranges remain contiguous.
+        if at_word_start && !is_space && has_line(c) && c.x > left {
+            let j: u64 = at
+            let word_w: u64 = 0u64
+            while j < n {
+                let jn: u64 = std.text.next_grapheme(run.text, j)
+                let space_next: bool = jn == j + 1u64 && (run.text.byte(j) == 32u8 || run.text.byte(j) == 9u8 || run.text.byte(j) == 10u8 || run.text.byte(j) == 13u8)
+                if space_next { break }
+                let wcells: u64 = std.text.grapheme_width(run.text[j..jn])
+                word_w += advance(fs, wcells)
+                if c.x + word_w > right { break }
+                j = jn
+            }
+            if word_w > 0u64 && c.x + word_w > right {
+                finish_line(mut c)
+            }
+        }
+        at_word_start = is_space
+        if !is_space && has_line(c) && adv > 0u64 && c.x + adv > right && c.x > left {
             finish_line(mut c)
         }
         if !has_line(c) {
@@ -280,6 +336,7 @@ pub fn lay_out(flow: redspine_epub.flow.ChapterFlow, cfg: LayoutConfig) -> Layou
         let fs: u64 = block_font_size(block.kind, cfg.font_size)
         let lh: u64 = block_line_height(fs, cfg)
         let left: u64 = cfg.margin + block_indent(block.kind, cfg)
+        c.block_kind = block_kind_code(block.kind)
         for ri in 0..block.runs.len() {
             let run = block.runs[ri]
             if run.kind is .Text {

@@ -184,7 +184,7 @@ def check_artifacts() -> int:
                 "packages/android/android", "packages/android/android_platform_shim.c",
                 "packages/android/pdfium_shim.c", "packages/android/package.blood",
                 "packages/android/host", "packages/android/core", "packages/android/vendor",
-                "packages/client/src", "packages/client/package.blood",
+                "packages/epub", "packages/client/src", "packages/client/package.blood",
                 "workspace.blood", "package.lock",
             ],
             "cd packages/android && ./build-apk.sh",

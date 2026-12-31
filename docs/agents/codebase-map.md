@@ -34,7 +34,7 @@ All Blood packages live in one root workspace ([`workspace.blood`](../../workspa
                        │            │            │            │
                        ▼            ▼            ▼            ▼
              packages/store     sync-store     egress     metadata + epub
-             (migrations 1–6)  (+ sync-engine) (OpenSSL)  (OL/GB/HC + EPUB)
+             (migrations 1–6)  (+ sync-engine) (OpenSSL)  (OL/GB/HC + EPUB; shared with Android)
 ```
 
 > **Note on `spikes/`:** All four former spike libraries (`spike_store`, `spike_sync`, `spike_reader`, `spike_pdf`) have been promoted into first-class packages (`packages/store`, `packages/sync-engine`, `packages/epub`, `packages/pdf-probe`). Production code under `packages/` has **zero** compile dependencies on `spikes/`; `spikes/` is kept solely as historical M1 evidence.
@@ -91,7 +91,7 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 
 ### `packages/android/` (`redspine_android` & `redspine_android_core`)
 
-- `core/`: Pure-Blood offline EPUB/PDF reader state, layout, dwell tracking, reading outbox, and plain-HTTP client (`app.blood` coordinator, `app_state.blood` DTOs/codecs/snapshot, `app_reader.blood` reader transitions/layout/dwell, `app_ui.blood` UI rendering, `reader.blood`, `app_tests.blood`). Runs native unit tests via `packages/android/run-tests.sh`.
+- `core/`: Pure-Blood offline EPUB/PDF reader state, dwell tracking, reading outbox, and plain-HTTP client (`app.blood` coordinator, `app_state.blood` DTOs/codecs/snapshot, `app_reader.blood` reader transitions/layout/dwell, `app_ui.blood` UI rendering, `reader.blood`, `app_tests.blood`). EPUB container/parser/flow/layout/text model lives in the shared pure `packages/epub` package (`redspine_epub`) instead of duplicated Android copies. Runs native unit tests via `packages/android/run-tests.sh`.
 - `abi.blood`, `abi_ffi.blood`, `abi_net.blood`, `abi_reader.blood`: Modularized Android host glue (`abi.blood` `AppHost`/event/tick pump, `abi_ffi.blood` C/JNI externs & log/path helpers, `abi_net.blood` HTTPS/config/outbox/pairing/downloads, `abi_reader.blood` PDFium/EPUB async ticks & `AndroidImgQ` pipeline) connecting `redspine_client` (when paired) and `redspine_android_core` (pairing + native EPUB/PDF reader) to Vulkan/C/JNI.
 - `android_platform_shim.c`: C/JNI bridges — cancellable async HTTPS worker pool, Keystore AES-GCM token encryption, `AndroidImgQ` priority pthread fetch/decode queue + bounded disk cache, `BitmapRegionDecoder` tiling, SAF/MediaStore/share/notification/pin bridges.
 - `pdfium_shim.c`: Async cancellable PDFium open, TOC/text extraction, and page rasterization.
@@ -106,7 +106,7 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 - `packages/store/`: Core SQLite schema (migrations 1–6), FTS5 search, and store helpers (`redspine_store`).
 - `packages/sync-engine/`: Pure-Blood reading sync state machine, canonical HLC/op replay, and conflict resolution (`redspine_sync_engine`).
 - `packages/sync-store/`: Pure-Blood sync op codec, persistence, replay, snapshot JSON, and archive/compaction (`redspine_sync_store`).
-- `packages/epub/`: Pure-Blood EPUB parser, text flow, layout, and reading coordinate tracker (`redspine_epub`).
+- `packages/epub/`: Pure-Blood EPUB parser (incremental + whole-book, TOC/resources, cover extraction), text flow, word-aware layout, and reading coordinate tracker (`redspine_epub`), shared by the server and Android core/host.
 - `packages/pdf-probe/`: PDF probing and rasterizer backend abstraction (`redspine_pdf_probe`).
 - `packages/egress/`: OpenSSL FFI HTTPS + raw TLS client with DNS/IP pinning (`block_private`) and no plaintext fallback.
 - `packages/metadata/`: ISBN validation + Open Library, Google Books, Hardcover, and Goodreads/Amazon scraper adapters.
