@@ -70,13 +70,13 @@ Prefer `descriptor_type: "json"` whenever a clean public JSON API exists; fall b
 - `render_url_template` **percent-encodes** `{query}`, `{id}`, and `{chapter_id}` (so `/` in an extracted ID becomes `%2F`). Prefer bare slugs or verify how the target server accepts encoded paths.
 - `exec_search_html` skips blank-title items and deduplicates repeated `remote_id`s, but still pick the cleanest card selector (`div.series-card`, `div.novel-item`, etc.) for speed.
 - HTML selectors support tag/`#id`/`.class`, attribute operators (`=`, `*=`, `^=`, `$=`, `~=`, `|=`) and presence, combinators (` `, `>`, `+`, `~`), comma lists, and structural pseudo-classes `:first-child`, `:last-child`, `:only-child`, `:nth-child(odd|even|N)`, `:not(<simple>)`.
-- Keep `packages/client/src/model.blood`'s `builtin_source_templates()` **byte-identical** to minified `plugins/*.json` when shipping a built-in opt-in template, and add the id/name in `source_display_name` / `work_origin_label`. Update `packages/client/src/model_tests.blood` counts/order.
+- Keep `packages/client/src/model_parsers.blood`'s `builtin_source_templates()` **byte-identical** to minified `plugins/*.json` when shipping a built-in opt-in template, and add the id/name in `source_display_name` / `work_origin_label`. Update `packages/client/src/model_tests.blood` counts/order.
 - **Tier-2 PsychoScript JS plugins (`descriptor_type: "js"`):** When a site cannot be expressed declaratively (e.g. `hitomi-la.json`: binary `nozomi` Range index, SHA-256 B-tree search, `galleries/<id>.js`, `gg.js` subdomain/hash mapping), set `manifest.descriptor_type: "js"` and provide a `script` string exporting `const plugin = { async search(ctx), async popular(ctx), async latest(ctx), async chapters(ctx), async pages(ctx) }`. Scripts run in `ps.run_pure` (`ps.NoOs`, no FS/env/process/raw sockets) with strict step/heap/time/request budgets, and every `fetch()` is enforced by `RedspineJsHost` against `manifest.allowed_hosts` (exact or scoped `*.domain.tld`) and `block_private: true`. Keep declarative JSON/HTML as the default for simple sites.
 
 ## 4. Validate and test
 
 1. **Byte-for-byte template sync** (for built-in templates):
-   Verify minified `plugins/<id>.json` equals the string in `builtin_source_templates()` in `packages/client/src/model.blood`.
+   Verify minified `plugins/<id>.json` equals the string in `builtin_source_templates()` in `packages/client/src/model_parsers.blood`.
 2. **Server descriptor validation test**:
    Add or update a test in `packages/server/src/sources_html_tests.blood` (or `sources_tests.blood`) that decodes the descriptor into `SourceInstallRequest` and asserts `validate_source_descriptor(...).is_ok()`.
 3. **Run checks**:

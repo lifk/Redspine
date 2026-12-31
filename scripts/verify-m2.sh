@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Product verification: server + ingest + sync + metadata + WebView + egress + Android app build.
 # Requires Blood v0.0.28 on PATH (or BLOOD_BIN), Firefox for the headless browser smoke, and an
-# Android SDK/NDK (ANDROID_HOME / ANDROID_SDK_ROOT, or ~/Android/Sdk) for the APK build.
+# Android SDK/NDK (ANDROID_HOME / ANDROID_SDK_ROOT, ~/Android/Sdk, or ~/.cache/android-sdk) for the APK build.
 # Public-network checks (public TLS endpoints, OpenLibrary lookup, web metadata lookup) run by
 # default; set REDSPINE_SKIP_PUBLIC=1 + TLS_LOCAL_ONLY=1 for an offline-only CI gate.
 # Android on-device runtime tests are separate (need an emulator/device):
@@ -42,7 +42,18 @@ SERVER_BIN="$BIN_DIR/redspine-server"
 EGRESS_BIN="$BIN_DIR/redspine-egress"
 METADATA_BIN="$BIN_DIR/redspine-metadata"
 export EGRESS_BIN REDSPINE_SERVER_BIN="$SERVER_BIN" REDSPINE_SERVER="$SERVER_BIN"
-export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+if [ -z "${ANDROID_HOME:-}" ]; then
+  if [ -n "${ANDROID_SDK_ROOT:-}" ]; then
+    ANDROID_HOME="$ANDROID_SDK_ROOT"
+  elif [ -d "$HOME/Android/Sdk" ]; then
+    ANDROID_HOME="$HOME/Android/Sdk"
+  elif [ -d "$HOME/.cache/android-sdk" ]; then
+    ANDROID_HOME="$HOME/.cache/android-sdk"
+  else
+    ANDROID_HOME="$HOME/Android/Sdk"
+  fi
+fi
+export ANDROID_HOME
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
 if [ -z "${ANDROID_NDK_HOME:-}" ]; then
   NDK_DIR="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -1 || true)"
@@ -60,7 +71,7 @@ run_step() {
   local out="$LOG_DIR/${name}.log"
   if "$@" > "$out" 2>&1; then
     PASS=$((PASS + 1))
-    printf 'PASS %-32s %s\n' "$name" "$(grep -E 'ok: check|ok listed=|SUMMARY:|METADATA_LIVE_TESTS|INGEST_LIVE_TESTS|ACQUIRE_LIVE_TESTS|BACKUP_TEST_OK|CALIBRE_TEST_OK|TLS_LIVE_TESTS|WEB REAL SMOKE OK|^ok: built' "$out" | tail -1)" | tee -a "$STEP_LOG"
+    printf 'PASS %-32s %s\n' "$name" "$(grep -E 'ok: check|ok listed=|ok: agent docs check|SUMMARY:|METADATA_LIVE_TESTS|INGEST_LIVE_TESTS|ACQUIRE_LIVE_TESTS|BACKUP_TEST_OK|CALIBRE_TEST_OK|TLS_LIVE_TESTS|WEB REAL SMOKE OK|^ok: built' "$out" | tail -1)" | tee -a "$STEP_LOG"
   else
     FAIL=$((FAIL + 1))
     printf 'FAIL %-32s (see %s)\n' "$name" "$out" | tee -a "$STEP_LOG"
@@ -95,6 +106,7 @@ if [ "${REDSPINE_SKIP_ANDROID:-0}" != "1" ]; then
   run_step android_tests bash -c "cd packages/android && ./run-tests.sh"
   run_step android_build_apk bash -c "cd packages/android && ./build-apk.sh"
 fi
+run_step agent_docs python3 scripts/check_agent_docs.py
 
 echo "M2_CHECKS PASS=$PASS FAIL=$FAIL"
 echo "logs: $LOG_DIR"

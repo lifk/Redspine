@@ -169,12 +169,19 @@ For HTTPS, use a certificate trusted by Android. Private/test CAs require an exp
 | `REDSPINE_IRC_TIMEOUT_MS` | `15000` | Connect/offer timeout in milliseconds |
 | `REDSPINE_IRC_JOIN_DELAY_MS` | `8000` | Wait after channel NAMES before sending `@search`/result echo (IRC Highway drops messages sent <~5s after JOIN) |
 | `REDSPINE_IRC_ALLOW_LOOPBACK=1` | off | Allow loopback DCC peers for local mock testing only |
-| `GOOGLE_BOOKS_API_KEY` | unset | Optional Google Books API key (can also be saved in Options; without it lookups fall back to Open Library when Google rate-limits) |
-| `HARDCOVER_API_KEY` | unset | Optional Hardcover GraphQL API token (can also be saved in Options; adds editions, series, genres, pages and covers) |
+| `GOOGLE_BOOKS_API_KEY` / `REDSPINE_GOOGLEBOOKS_KEY` | unset | Optional Google Books API key (can also be saved in Options; without it lookups fall back to Open Library when Google rate-limits) |
+| `HARDCOVER_API_KEY` / `REDSPINE_HARDCOVER_KEY` | unset | Optional Hardcover GraphQL API token (can also be saved in Options; adds editions, series, genres, pages and covers) |
 | `REDSPINE_GOOGLEBOOKS_FIXTURE=1` | off | Offline deterministic Google Books fixture (testing only) |
 | `REDSPINE_INBOX_DIR` | unset | Optional watched directory for auto-staging dropped EPUB/PDF/CBZ files (`.processed`/`.rejected`) |
 | `REDSPINE_INBOX_SETTLE_MS` | `1000` | Quiet settle window (ms) before ingesting a dropped inbox file |
 | `REDSPINE_ACQUISITION_RETENTION_S` | `604800` | Retention TTL (seconds, default 7 days) for pruning terminal acquisition requests and quarantine leftovers |
+| `REDSPINE_SOURCE_REFRESH_S` | `21600` | Automatic source chapter refresh interval in seconds (`0` disables; clamped 900–604800) |
+| `REDSPINE_JOB_WORKER_TIMEOUT_S` | `600` | Per-job worker timeout in seconds (clamped 1–3600) |
+| `REDSPINE_IRC_SEARCH_SPACING_MS` | `10000` | Minimum spacing between IRC channel searches in ms (clamped 10000–600000) |
+| `REDSPINE_ANILIST_CLIENT_ID` / `REDSPINE_ANILIST_CLIENT_SECRET` | unset | AniList OAuth client credentials for external tracking (fixture mode needs none) |
+| `REDSPINE_TRACKER_REDIRECT_URI` | `http://127.0.0.1:8080/api/v1/tracker/anilist/callback` | AniList OAuth redirect URI |
+| `REDSPINE_TRACKER_FIXTURE=1` | off | Offline deterministic AniList tracker fixture (testing only) |
+| `REDSPINE_WORKER_ALLOW_UNSANDBOXED=1` | off | Allow job workers without Landlock on kernels lacking it (testing only; logs a warning) |
 | `REDSPINE_WORKER_RO_PATHS` | unset | Optional newline-separated extra read-only paths for Landlock-confined job workers |
 | `REDSPINE_WORKER_RW_PATHS` | unset | Optional newline-separated extra read-write paths for Landlock-confined job workers |
 

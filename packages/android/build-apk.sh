@@ -7,7 +7,18 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -z "${BLOOD_BIN:-}" ]; then
   if command -v blood >/dev/null 2>&1; then BLOOD_BIN="$(command -v blood)"; else BLOOD_BIN="$HOME/.blood/bin/blood"; fi
 fi
-SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+if [ -z "${ANDROID_HOME:-}" ]; then
+  if [ -n "${ANDROID_SDK_ROOT:-}" ]; then
+    ANDROID_HOME="$ANDROID_SDK_ROOT"
+  elif [ -d "$HOME/Android/Sdk" ]; then
+    ANDROID_HOME="$HOME/Android/Sdk"
+  elif [ -d "$HOME/.cache/android-sdk" ]; then
+    ANDROID_HOME="$HOME/.cache/android-sdk"
+  else
+    ANDROID_HOME="$HOME/Android/Sdk"
+  fi
+fi
+SDK="$ANDROID_HOME"
 if [ -z "${ANDROID_NDK_HOME:-}" ]; then
   NDK_DIR="$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1 || true)"
   if [ -n "$NDK_DIR" ]; then export ANDROID_NDK_HOME="$NDK_DIR"; fi
