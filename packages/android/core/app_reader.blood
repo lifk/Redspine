@@ -1,0 +1,660 @@
+/// EPUB/PDF reader state transitions, annotations, layout and progress helpers.
+namespace redspine_android_core
+
+// ---------------------------------------------------------------------------
+// State transitions
+// ---------------------------------------------------------------------------
+
+pub fn apply_config(mut s: AppState, cfg: AppConfig) {
+    s.server_url = if cfg.server_url.len > 0u64 { cfg.server_url } else { DEFAULT_SERVER_URL.clone() }
+    s.ca_file = cfg.ca_file.clone()
+    s.device_name = if cfg.device_name.len > 0u64 { cfg.device_name } else { DEFAULT_DEVICE_NAME.clone() }
+    s.pair_code = normalize_pair_code(cfg.pair_code)
+    s.reader_prefs = redspine_android_core.reader.ReaderPrefs {
+        font_size: cfg.reader_font_size
+        line_height_milli: cfg.reader_line_height_milli
+        margin: cfg.reader_margin
+        paragraph_gap_milli: cfg.reader_paragraph_gap_milli
+        theme: cfg.reader_theme
+        continuous: cfg.reader_continuous
+        font_family: cfg.reader_font_family
+        two_column: cfg.reader_two_col
+    }
+    s.error = ""
+    if cfg.token.len > 0u64 {
+        s.token = cfg.token.clone()
+        s.device_id = cfg.device_id.clone()
+        s.paired = true
+        s.screen = Screen.Main
+        s.loading = true
+        s.want_refresh = true
+        s.want_status = true
+        s.want_overview = true
+        s.want_pair = false
+        s.want_forget = false
+    } else {
+        s.token = ""
+        s.device_id = ""
+        s.paired = false
+        s.screen = Screen.Pairing
+        s.loading = false
+        s.want_refresh = false
+        s.want_status = false
+        s.want_overview = false
+        if s.pair_code.len > 0u64 && server_url_valid(s.server_url) {
+            s.want_pair = true
+            s.loading = true
+        } else {
+            s.want_pair = false
+        }
+    }
+}
+
+pub fn clear_books(mut s: AppState) {
+    s.books = []
+    s.covers = []
+    s.overview = ReadingOverview {}
+    s.overview_loaded = false
+    s.overview_loading = false
+    s.overview_error = ""
+    s.want_overview = false
+    s.query = ""
+    s.filter_panel_open = false
+    s.filter_author = ""
+    s.filter_series = ""
+    s.filter_genre = ""
+    s.filter_min_rating = 0u64
+    s.filter_has_file = false
+    s.filter_library_id = ""
+    s.filter_collection_id = ""
+    s.libraries = []
+    s.collections = []
+    s.author_facets = []
+    s.series_facets = []
+    s.genre_facets = []
+    s.sync_valid = false
+    s.sync_seq = 0u64
+    s.min_retained_seq = 1u64
+    s.catalog_seq = 0u64
+    s.log_epoch = ""
+    s.server_time = ""
+    s.server_hlc = ""
+}
+
+pub fn dwell_ns(s: AppState) -> u64 {
+    if s.now_ns > s.page_shown_ns { s.now_ns - s.page_shown_ns } else { 0u64 }
+}
+
+fn next_hlc(mut s: AppState) -> str {
+    let ms = s.now_ns / 1_000_000u64
+    if ms > s.hlc_last_ms {
+        s.hlc_last_ms = ms
+        s.hlc_counter = 0u64
+    } else {
+        if s.hlc_last_ms == 0u64 { s.hlc_last_ms = ms }
+        s.hlc_counter += 1u64
+        if s.hlc_counter > 0xFFFFu64 {
+            s.hlc_counter = 0u64
+            s.hlc_last_ms += 1u64
+        }
+    }
+    redspine_android_core.reader.format_hlc(s.hlc_last_ms, s.hlc_counter, s.device_id.clone())
+}
+
+fn enqueue_evidence(mut s: AppState, page_idx: u64) {
+    if page_idx >= s.reader_pages.len() { return }
+    let ranges = s.reader_pages[page_idx].ranges.clone()
+    if ranges.len() == 0u64 { return }
+    s.op_seq += 1u64
+    let ms = s.now_ns / 1_000_000u64
+    let op_id = redspine_android_core.reader.make_op_id(ms, s.op_seq, s.device_id.clone())
+    let hlc = next_hlc(mut s)
+    let session = "android-${s.device_id}-${s.op_seq}"
+    let fingerprint: str = if s.reader_kind == "pdf" {
+        redspine_android_core.reader.PDF_LAYOUT_FINGERPRINT.clone()
+    } else {
+        let fp = "epub_flow:"
+        fp.push_u64(if s.reader_layout_w > 0u64 { s.reader_layout_w } else { 360u64 })
+        fp.push("x")
+        fp.push_u64(if s.reader_layout_h > 0u64 { s.reader_layout_h } else { 520u64 })
+        fp.push(":")
+        fp.push_u64(s.reader_prefs.margin)
+        fp.push("px")
+        fp
+    }
+    let json = redspine_android_core.reader.build_evidence_op(
+        op_id.clone(), hlc, s.reader_asset_id.clone(), ranges.view_of(), session,
+        fingerprint)
+    s.outbox.push(redspine_android_core.reader.OutboxOp { op_id: op_id, json: json })
+    s.outbox_dirty = true
+}
+
+fn enqueue_position(mut s: AppState, page_idx: u64, reason: str) {
+    if page_idx >= s.reader_pages.len() { return }
+    let asset = s.reader_asset_id.clone()
+    let page_one: u64 = page_idx + 1u64
+    let global_offset: u64 = s.reader_pages[page_idx].global_start
+    let progression: u64 = s.reader_pages[page_idx].progression_milli
+    s.op_seq += 1u64
+    let ms = s.now_ns / 1_000_000u64
+    let op_id = redspine_android_core.reader.make_op_id(ms, s.op_seq, s.device_id.clone())
+    let hlc = next_hlc(mut s)
+    let json: str = if s.reader_kind == "pdf" {
+        redspine_android_core.reader.build_position_op_kind(
+            op_id.clone(), hlc, asset, redspine_android_core.reader.PDF_LOCATOR_KIND.clone(),
+            page_one, global_offset, progression, reason)
+    } else {
+        redspine_android_core.reader.build_position_op(op_id.clone(), hlc, asset, page_one, global_offset, progression, reason)
+    }
+    s.outbox.push(redspine_android_core.reader.OutboxOp { op_id: op_id, json: json })
+    s.outbox_dirty = true
+}
+
+pub fn annotation_from_dto(a: ReadingAnnotation) -> AnnotationItem {
+    let item = AnnotationItem {
+        annotation_id: a.annotation_id.clone()
+        asset_id: a.asset_id.clone()
+        kind: a.kind.clone()
+        anchor: a.anchor.clone()
+        quote: a.quote.clone()
+        note: a.note.clone()
+        style: a.style.clone()
+        chapter_title: a.chapter_title.clone()
+        deleted: a.deleted
+        conflict_of: a.conflict_of.clone()
+    }
+    match a.range {
+        .Some(r) => {
+            item.has_range = true
+            item.range_start = r.start
+            item.range_end = r.end
+        }
+        .None => {}
+    }
+    item
+}
+
+pub fn annotation_on_page(a: AnnotationItem, page: redspine_android_core.reader.ReaderPage) -> bool {
+    if !a.has_range { return false }
+    for r in page.ranges {
+        if a.range_start < r.end && a.range_end > r.start { return true }
+    }
+    false
+}
+
+pub fn annotation_on_line(a: AnnotationItem, line: redspine_android_core.reader.ReaderLine) -> bool {
+    if !a.has_range { return false }
+    line.start < a.range_end && line.end > a.range_start
+}
+
+pub fn highlights_on_page(s: AppState) -> u64 {
+    if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return 0u64 }
+    let page = s.reader_pages[s.reader_page]
+    let n: u64 = 0u64
+    for i in 0..s.highlights.len() {
+        if annotation_on_page(s.highlights[i].clone(), page) { n += 1u64 }
+    }
+    n
+}
+
+fn line_highlighted_on_page(s: AppState, page_idx: u64, line_idx: u64) -> bool {
+    if s.reader_pages.len() == 0u64 || page_idx >= s.reader_pages.len() { return false }
+    let page = s.reader_pages[page_idx]
+    if line_idx >= page.line_ranges.len() { return false }
+    let line = page.line_ranges[line_idx]
+    for i in 0..s.highlights.len() {
+        if annotation_on_line(s.highlights[i].clone(), line) { return true }
+    }
+    false
+}
+
+fn line_highlighted(s: AppState, line_idx: u64) -> bool {
+    line_highlighted_on_page(s, s.reader_page, line_idx)
+}
+
+fn line_selected(s: AppState, line_idx: u64) -> bool {
+    if !s.highlight_mode || s.highlight_sel_start < 0i64 || s.highlight_sel_end < 0i64 { return false }
+    let a = s.highlight_sel_start.to_u64()
+    let b = s.highlight_sel_end.to_u64()
+    let lo: u64 = if a <= b { a } else { b }
+    let hi: u64 = if a <= b { b } else { a }
+    line_idx >= lo && line_idx <= hi
+}
+
+fn is_tombstoned(s: AppState, id: str) -> bool {
+    for i in 0..s.highlight_tombstones.len() {
+        if s.highlight_tombstones[i] == id { return true }
+    }
+    for i in 0..s.outbox.len() {
+        let j = s.outbox[i].json.clone()
+        if std.text.contains(j.clone(), "\"type\":\"annotation.delete\"") && std.text.contains(j, "\"annotation_id\":\"${id}\"") {
+            return true
+        }
+    }
+    false
+}
+
+fn has_pending_create(s: AppState, id: str) -> bool {
+    for i in 0..s.outbox.len() {
+        let j = s.outbox[i].json.clone()
+        if std.text.contains(j.clone(), "\"type\":\"annotation.create\"") && std.text.contains(j, "\"annotation_id\":\"${id}\"") {
+            return true
+        }
+    }
+    false
+}
+
+fn highlight_list_contains(items: [AnnotationItem], id: str) -> bool {
+    for i in 0..items.len() {
+        if items[i].annotation_id == id { return true }
+    }
+    false
+}
+
+fn current_selection(s: AppState) -> Option<redspine_android_core.reader.LineSelection> {
+    if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return .None }
+    if s.highlight_sel_start < 0i64 || s.highlight_sel_end < 0i64 { return .None }
+    let a = s.highlight_sel_start.to_u64()
+    let b = s.highlight_sel_end.to_u64()
+    redspine_android_core.reader.select_lines(s.reader_pages[s.reader_page], a, b)
+}
+
+pub fn highlight_selection_label(s: AppState) -> str {
+    if !s.highlight_mode { return "".clone() }
+    match current_selection(s) {
+        .Some(sel) => {
+            if sel.start_line == sel.end_line {
+                return "Selected line ${sel.start_line + 1u64} (${sel.start}..${sel.end}) · tap another line to extend or Save"
+            }
+            return "Selected lines ${sel.start_line + 1u64}-${sel.end_line + 1u64} (${sel.start}..${sel.end}) · Save or tap a line to restart"
+        }
+        .None => "Tap a line to select a highlight (single line is allowed)"
+    }
+}
+
+pub fn highlight_info_text(s: AppState) -> str {
+    let total = s.highlights.len()
+    let on_page = highlights_on_page(s)
+    if on_page > 0u64 {
+        return "Highlights: ${total} · on this page: ${on_page} · highlighted"
+    }
+    "Highlights: ${total} · on this page: 0"
+}
+
+pub fn highlight_summary_text(s: AppState) -> str {
+    let out = ""
+    for i in 0..s.highlights.len() {
+        let a = s.highlights[i]
+        if i > 0u64 { out.push(" || ") }
+        out.push(a.annotation_id.clone())
+        out.push("|")
+        std.text.push_u64(mut out, a.range_start)
+        out.push("-")
+        std.text.push_u64(mut out, a.range_end)
+        out.push("|")
+        out.push(one_line(a.quote.clone()))
+        out.push("|")
+        out.push(one_line(a.note.clone()))
+    }
+    out
+}
+
+pub fn bookmarks_on_page(s: AppState) -> u64 {
+    if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return 0u64 }
+    let page = s.reader_pages[s.reader_page]
+    let n: u64 = 0u64
+    for i in 0..s.bookmarks.len() {
+        if annotation_on_page(s.bookmarks[i].clone(), page) { n += 1u64 }
+    }
+    n
+}
+
+pub fn bookmark_summary_text(s: AppState) -> str {
+    let out = ""
+    for i in 0..s.bookmarks.len() {
+        let a = s.bookmarks[i]
+        if i > 0u64 { out.push(" || ") }
+        out.push(a.annotation_id.clone())
+        out.push("|")
+        std.text.push_u64(mut out, a.range_start)
+        out.push("-")
+        std.text.push_u64(mut out, a.range_end)
+        out.push("|")
+        out.push(one_line(a.anchor.clone()))
+        out.push("|")
+        out.push(one_line(a.quote.clone()))
+    }
+    out
+}
+
+fn bookmark_page_for(s: AppState, a: AnnotationItem) -> Option<u64> {
+    for i in 0..s.reader_pages.len() {
+        let p = s.reader_pages[i]
+        for r in p.ranges {
+            if a.range_start >= r.start && a.range_start < r.end { return .Some(i) }
+        }
+    }
+    if s.reader_pages.len() == 0u64 { return .None }
+    let best: u64 = 0u64
+    let best_dist: u64 = redspine_android_core.reader.u64_max()
+    for i in 0..s.reader_pages.len() {
+        let gs = s.reader_pages[i].global_start
+        let dist: u64 = if a.range_start >= gs { a.range_start - gs } else { gs - a.range_start }
+        if dist < best_dist {
+            best_dist = dist
+            best = i
+        }
+    }
+    .Some(best)
+}
+
+fn bookmark_range_for_page(s: AppState, page_idx: u64) -> Option<(u64, u64)> {
+    if page_idx >= s.reader_pages.len() || s.reader_total == 0u64 { return .None }
+    let page = s.reader_pages[page_idx]
+    let start: u64 = if page.ranges.len() > 0u64 { page.ranges[0].start } else { page.global_start }
+    if start >= s.reader_total { return .None }
+    .Some { value: (start, start + 1u64) }
+}
+
+fn bookmark_label_for_page(s: AppState, page_idx: u64) -> str {
+    if page_idx < s.reader_pages.len() {
+        let lines = s.reader_pages[page_idx].lines
+        for li in 0..lines.len() {
+            let t = std.text.trim(lines[li].clone())
+            if t.len > 0u64 { return redspine_android_core.reader.truncate_utf8(t, 200u64) }
+        }
+    }
+    if s.reader_kind == "pdf" { return "PDF page ${page_idx + 1u64}" }
+    "Page ${page_idx + 1u64}"
+}
+
+fn bookmark_chapter_for_page(s: AppState, page_idx: u64) -> str {
+    if s.reader_kind == "pdf" { return "Page ${page_idx + 1u64}" }
+    if page_idx < s.reader_pages.len() { return s.reader_pages[page_idx].flow_href.clone() }
+    "".clone()
+}
+
+fn jump_reader_page(mut s: AppState, page_idx: u64, reason: str) {
+    if !s.reader_loaded || page_idx >= s.reader_pages.len() { return }
+    if page_idx == s.reader_page { return }
+    if !s.reader_evidence_disabled && dwell_ns(s) >= redspine_android_core.reader.PAGE_DWELL_NS {
+        enqueue_evidence(mut s, s.reader_page)
+    }
+    s.reader_page = page_idx
+    s.page_shown_ns = s.now_ns
+    if s.reader_kind == "pdf" {
+        s.pdf_needs_image = true
+        s.pdf_error = ""
+    }
+    if s.highlight_mode {
+        s.highlight_sel_start = -1i64
+        s.highlight_sel_end = -1i64
+        s.highlight_error = ""
+    }
+    if !s.reader_evidence_disabled {
+        enqueue_position(mut s, page_idx, reason)
+    }
+    reader_scroll_anchor(mut s)
+    if s.outbox.len() > 0u64 { s.want_sync = true }
+}
+
+pub fn epub_search_result_text(s: AppState) -> str {
+    if !s.epub_search_ran { return "".clone() }
+    if s.epub_search_hits.len() == 0u64 {
+        return "No matches for \"${one_line(s.epub_search_query.clone())}\"".clone()
+    }
+    let idx: u64 = if s.epub_search_index < 0i64 { 0u64 } else { s.epub_search_index.to_u64() }
+    if idx >= s.epub_search_hits.len() { return "".clone() }
+    let h = s.epub_search_hits[idx]
+    "${idx + 1u64} of ${s.epub_search_hits.len()} · p.${h.page + 1u64}: ${one_line(h.snippet.clone())}"
+}
+
+pub fn reader_spread_active(s: AppState) -> bool {
+    s.reader_loaded && s.reader_kind == "epub" && !s.highlight_mode && redspine_android_core.reader.reader_is_two_column(s.reader_prefs, s.viewport_w)
+}
+
+fn step_reader_page(mut s: AppState, dir: i64) {
+    if !s.reader_loaded || s.reader_pages.len() == 0u64 { return }
+    let spread = reader_spread_active(s)
+    let cur = s.reader_page
+    let next: u64 = 0u64
+    if dir > 0i64 {
+        if spread {
+            if cur + 2u64 < s.reader_pages.len() {
+                next = cur + 2u64
+            } else if cur + 1u64 < s.reader_pages.len() {
+                next = cur + 1u64
+            } else {
+                return
+            }
+        } else {
+            if cur + 1u64 >= s.reader_pages.len() { return }
+            next = cur + 1u64
+        }
+    } else {
+        if cur == 0u64 { return }
+        if spread {
+            next = if cur >= 2u64 { cur - 2u64 } else { 0u64 }
+        } else {
+            next = cur - 1u64
+        }
+    }
+    if !s.reader_evidence_disabled && dwell_ns(s) >= redspine_android_core.reader.PAGE_DWELL_NS {
+        enqueue_evidence(mut s, cur)
+        if spread && cur + 1u64 < s.reader_pages.len() {
+            enqueue_evidence(mut s, cur + 1u64)
+        }
+    }
+    s.reader_page = next
+    s.page_shown_ns = s.now_ns
+    if s.reader_kind == "pdf" {
+        s.pdf_needs_image = true
+        s.pdf_error = ""
+    }
+    if s.highlight_mode {
+        s.highlight_sel_start = -1i64
+        s.highlight_sel_end = -1i64
+        s.highlight_error = ""
+    }
+    if !s.reader_evidence_disabled {
+        enqueue_position(mut s, next, "page_turn".clone())
+    }
+    if s.outbox.len() > 0u64 { s.want_sync = true }
+}
+
+pub fn clear_reader(mut s: AppState) {
+    s.reader_scroll_y = 0.0
+    s.reader_layout_w = 0u64
+    s.reader_layout_h = 0u64
+    s.reader_chrome_open = false
+    s.reader_display_open = false
+    s.want_relayout = false
+    s.reader_resources = []
+    s.reader_images = []
+    s.reader_loading = false
+    s.reader_loaded = false
+    s.reader_error = ""
+    s.reader_work_id = ""
+    s.reader_asset_id = ""
+    s.reader_title = ""
+    s.reader_authors = ""
+    s.reader_total = 0u64
+    s.reader_page = 0u64
+    s.reader_pages = []
+    s.reader_covered_units = 0u64
+    s.reader_resumed = false
+    s.page_shown_ns = 0u64
+    s.want_open_book = false
+    s.open_work_id = ""
+    s.highlight_mode = false
+    s.highlight_sel_start = -1i64
+    s.highlight_sel_end = -1i64
+    s.highlight_note = ""
+    s.highlight_error = ""
+    s.highlights = []
+    s.bookmarks = []
+    s.bookmark_panel_open = false
+    s.bookmark_error = ""
+    s.want_reader_refresh = false
+    s.reader_kind = "epub".clone()
+    s.reader_toc = []
+    s.epub_toc_open = false
+    s.epub_search_open = false
+    s.epub_search_query = ""
+    s.epub_search_hits = []
+    s.epub_search_index = -1i64
+    s.epub_search_ran = false
+    s.pdf_path = ""
+    s.pdf_image = ui.ImageId.none()
+    s.pdf_image_page = 0u64
+    s.pdf_image_w = 0u64
+    s.pdf_image_h = 0u64
+    s.pdf_needs_image = false
+    s.pdf_error = ""
+    s.pdf_position_pending = false
+    s.pdf_position_reason = ""
+    s.pdf_zoom_percent = 100u64
+    s.pdf_pan_x = 500u64
+    s.pdf_pan_y = 500u64
+    s.pdf_has_text = false
+    s.pdf_content_loaded = false
+    s.reader_evidence_disabled = false
+    s.reader_diagnostic = ""
+    clear_illustration(mut s)
+}
+
+pub fn hide_illustration(mut s: AppState) {
+    s.illustration_open = false
+    s.illustration_src = ""
+    s.illustration_zoom_percent = 100u64
+    s.illustration_pan_x = 500u64
+    s.illustration_pan_y = 500u64
+    s.illustration_hi_pending = false
+}
+
+pub fn clear_illustration(mut s: AppState) {
+    hide_illustration(mut s)
+    s.illustration_hi_src = ""
+    s.illustration_hi_image = ui.ImageId.none()
+    s.illustration_hi_w = 0u64
+    s.illustration_hi_h = 0u64
+}
+
+fn reader_line_box_height(s: AppState) -> f32 {
+    let rp = s.reader_prefs
+    (rp.font_size * rp.line_height_milli / 1000u64).to_f32() + 4.0
+}
+
+fn reader_content_width(s: AppState) -> f32 {
+    let w: f32 = if s.viewport_w >= 220u64 { s.viewport_w.to_f32() } else { 360.0 }
+    let m = s.reader_prefs.margin.to_f32()
+    if w > 2.0 * m + 40.0 { w - 2.0 * m } else { 200.0 }
+}
+
+fn reader_page_visual_height(s: AppState, pi: u64, line_h: f32, content_w: f32) -> f32 {
+    if pi >= s.reader_pages.len() { return 0.0 }
+    let page = s.reader_pages[pi]
+    let n_lines = page.lines.len()
+    let pimgs = page.images
+    let n_imgs = pimgs.len()
+    let n_text = if n_lines >= n_imgs { n_lines - n_imgs } else { n_lines }
+    // Image placeholders are replaced by the decoded tile when it is ready; count whichever
+    // child the renderer actually mounts so scroll geometry matches laid-out rows exactly.
+    let visible_lines = n_text
+    for ii in 0..n_imgs {
+        let src = pimgs[ii].src.clone()
+        let img = reader_image_for(s, src.clone())
+        let dims = reader_image_slot_dims(s, src.clone())
+        if ui.ImageId.is_none(img) || dims.0 == 0u64 || dims.1 == 0u64 {
+            visible_lines = visible_lines + 1u64
+        }
+    }
+    let h: f32 = 0.0
+    let children = 0u64
+    if visible_lines > 0u64 {
+        h = visible_lines.to_f32() * line_h
+        if visible_lines > 1u64 { h = h + (visible_lines - 1u64).to_f32() * 2.0 }
+        children = visible_lines
+    }
+    for ii in 0..n_imgs {
+        let src = pimgs[ii].src.clone()
+        let img = reader_image_for(s, src.clone())
+        let dims = reader_image_slot_dims(s, src.clone())
+        if ui.ImageId.is_none(img) || dims.0 == 0u64 || dims.1 == 0u64 { continue }
+        if children > 0u64 { h = h + 2.0 }
+        let iw = dims.0.to_f32()
+        let ih = dims.1.to_f32()
+        let max_w = if content_w > 60.0 { content_w } else { 240.0 }
+        let sw = max_w / iw
+        let sh = 400.0 / ih
+        let sc = if sw < sh { sw } else { sh }
+        h = h + ih * sc + 16.0
+        children = children + 1u64
+    }
+    h
+}
+
+fn reader_page_scroll_top_at_width(s: AppState, page: u64, cw: f32) -> f32 {
+    let line_h = reader_line_box_height(s)
+    let top: f32 = 0.0
+    let n = if page < s.reader_pages.len() { page } else { s.reader_pages.len() }
+    for pi in 0..n {
+        top = top + reader_page_visual_height(s, pi, line_h, cw) + 18.0
+    }
+    top
+}
+
+fn reader_page_scroll_top(s: AppState, page: u64) -> f32 {
+    reader_page_scroll_top_at_width(s, page, reader_content_width(s))
+}
+
+/// Fraction (0..1) read within the current continuous-mode page. Used to keep the same spot
+/// when a fold, rotation or font change reflows the book into a new pagination.
+pub fn reader_scroll_fraction(s: AppState) -> f32 {
+    if !s.reader_loaded || s.reader_kind != "epub" || !s.reader_prefs.continuous { return 0.0 }
+    let n = s.reader_pages.len()
+    if n == 0u64 || s.reader_page >= n { return 0.0 }
+    let old_w: f32 = if s.reader_layout_w > 0u64 { s.reader_layout_w.to_f32() } else if s.viewport_w >= 220u64 { s.viewport_w.to_f32() } else { 360.0 }
+    let m = s.reader_prefs.margin.to_f32()
+    let cw = if old_w > 2.0 * m + 40.0 { old_w - 2.0 * m } else { 200.0 }
+    let top = reader_page_scroll_top_at_width(s, s.reader_page, cw)
+    let ph = reader_page_visual_height(s, s.reader_page, reader_line_box_height(s), cw)
+    if !std.f32.is_finite(ph) || ph <= 1.0 { return 0.0 }
+    let f = (s.reader_scroll_y - top) / ph
+    if !std.f32.is_finite(f) || f <= 0.0 { 0.0 } else if f >= 1.0 { 1.0 } else { f }
+}
+
+fn reader_scroll_total(s: AppState) -> f32 {
+    let line_h = reader_line_box_height(s)
+    let cw = reader_content_width(s)
+    let total: f32 = 0.0
+    let n = s.reader_pages.len()
+    for pi in 0..n {
+        total = total + reader_page_visual_height(s, pi, line_h, cw) + 18.0
+    }
+    total
+}
+
+fn reader_scroll_page_at(s: AppState, y: f32) -> u64 {
+    let line_h = reader_line_box_height(s)
+    let cw = reader_content_width(s)
+    let top: f32 = 0.0
+    let n = s.reader_pages.len()
+    if n == 0u64 { return 0u64 }
+    for pi in 0..n {
+        let h = reader_page_visual_height(s, pi, line_h, cw)
+        if y < top + h + 18.0 { return pi }
+        top = top + h + 18.0
+    }
+    n - 1u64
+}
+
+fn reader_scroll_anchor(mut s: AppState) {
+    if s.reader_loaded && s.reader_kind == "epub" && s.reader_prefs.continuous {
+        s.reader_scroll_y = reader_page_scroll_top(s, s.reader_page)
+    } else {
+        s.reader_scroll_y = 0.0
+    }
+}
+
+
