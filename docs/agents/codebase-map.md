@@ -91,8 +91,8 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 
 ### `packages/android/` (`redspine_android` & `redspine_android_core`)
 
-- `core/`: Pure-Blood offline EPUB/PDF reader state, layout, dwell tracking, reading outbox, and plain-HTTP client (`app.blood`, `reader.blood`, `app_tests.blood`). Runs native unit tests via `packages/android/run-tests.sh`.
-- `abi.blood`: Android host glue connecting `redspine_client` (when paired) and `redspine_android_core` (pairing + native EPUB/PDF reader) to Vulkan/C/JNI.
+- `core/`: Pure-Blood offline EPUB/PDF reader state, layout, dwell tracking, reading outbox, and plain-HTTP client (`app.blood` coordinator, `app_state.blood` DTOs/codecs/snapshot, `app_reader.blood` reader transitions/layout/dwell, `app_ui.blood` UI rendering, `reader.blood`, `app_tests.blood`). Runs native unit tests via `packages/android/run-tests.sh`.
+- `abi.blood`, `abi_ffi.blood`, `abi_net.blood`, `abi_reader.blood`: Modularized Android host glue (`abi.blood` `AppHost`/event/tick pump, `abi_ffi.blood` C/JNI externs & log/path helpers, `abi_net.blood` HTTPS/config/outbox/pairing/downloads, `abi_reader.blood` PDFium/EPUB async ticks & `AndroidImgQ` pipeline) connecting `redspine_client` (when paired) and `redspine_android_core` (pairing + native EPUB/PDF reader) to Vulkan/C/JNI.
 - `android_platform_shim.c`: C/JNI bridges — cancellable async HTTPS worker pool, Keystore AES-GCM token encryption, `AndroidImgQ` priority pthread fetch/decode queue + bounded disk cache, `BitmapRegionDecoder` tiling, SAF/MediaStore/share/notification/pin bridges.
 - `pdfium_shim.c`: Async cancellable PDFium open, TOC/text extraction, and page rasterization.
 - `android/java/dev/luis/redspine/app/`:
@@ -147,7 +147,7 @@ These files are a locally patched copy of Blood's `pkg/ui/android` host (refresh
 
 ### Telemetry & Debugging
 
-- Android subsystem logs: `adb logcat -s RedspineInput:D RedspineReader:D RedspinePdf:D RedspineNet:D` (plus existing tags `RedspineJob` for `JobService`/refresh scheduling, `RedspinePlatform` for JNI/HTTPS/`AndroidImgQ` warnings in `android_platform_shim.c`, and `BloodAndroid` for the vendored host/Vulkan/text logs).
+- Android subsystem logs: `adb logcat -s RedspineInput:D RedspineReader:D RedspinePdf:D RedspineNet:D RedspineImgQ:D` (plus existing tags `RedspineJob` for `JobService`/refresh scheduling, `RedspinePlatform` for JNI/HTTPS/`AndroidImgQ` warnings in `android_platform_shim.c`, and `BloodAndroid` for the vendored host/Vulkan/text logs).
 - Server diagnostics are written to stderr with `[redspine.job]` (enqueue/claim/retry/worker), `[redspine.acquire]` (IRC/DCC/search/download), and `[redspine.sandbox]` (Landlock) prefixes, alongside `redspine_server:` lifecycle/Landlock lines such as `worker Landlock confinement failed`, `worker Landlock confinement self-check failed`, and `continuing worker WITHOUT Landlock (REDSPINE_WORKER_ALLOW_UNSANDBOXED set)`.
 
 ---
