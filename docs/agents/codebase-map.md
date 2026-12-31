@@ -49,7 +49,8 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 
 | File | Responsibility |
 |---|---|
-| `model.blood` | Core enums (`Screen`, `Platform`, `Await`), `Outbox` (64-item FIFO queue), DTO structs, and `struct Model` |
+| `model.blood` | Core enums (`Screen`, `Platform`, `Await`), `Outbox` (64-item FIFO queue), DTO structs, and `struct Model` (with nested domain slices for notices, upload and offline/storage state) |
+| `model_state.blood` | Domain state slices (`NoticesState`, `UploadState`, `OfflineState`) extracted from the flat Model |
 | `model_offline.blood` | `OfflineDownload`, download queue/retry/pause/delete/range-delete, and offline manifest JSON |
 | `model_parsers.blood` | URL/JSON encoders, query builders, JSON response parsers, `builtin_source_templates()`, and pure display helpers |
 | `model_reader.blood` | Chapter CRUD/filter/sort, shared chapter reader state machine (vertical/paged/spread/zoom/pan/progress), physical read status |
@@ -58,7 +59,7 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 | `model_catalog.blood` | Catalog filtering, libraries/shelves, imports, work detail actions, updates/history |
 | `model_workbench.blood` | Desktop workbench (view mode, bulk selection, inspector, command palette) and response helpers |
 | `model_responses.blood` | `Model.handle_back` and HTTP response dispatch (`Model.on_response`) |
-| `ui.blood` | External image slot constants (`READER_SLOT_BASE/WINDOW`, `candidate_cover_slot`), `enum Msg`, `draw()`, `on()`, `covers_payload()` |
+| `ui.blood` | External image slot constants (`READER_SLOT_BASE/WINDOW`, `candidate_cover_slot`), `enum Msg`, `draw()`, `on()`, `covers_payload()`, and `begin_memo`/`end_memo` chrome regions (desktop nav, mobile bottom nav) with explicit dependency stamps |
 | `ui_components.blood` | Formatters, Obsidian & Crimson style builders, badges, progress bars, cover cards, chrome/nav helpers |
 | `ui_work_catalog.blood` | Work chapters/metadata/tabs/action-bar/shelves/request panels + catalog toolbar/filters/strips |
 | `ui_sources_options.blood` | `SourceBrowse` screen, source series detail, source filters, and Options panels (reader/storage/privacy/app/sources) |
