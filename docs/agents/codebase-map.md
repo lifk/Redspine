@@ -34,7 +34,7 @@ All Blood packages live in one root workspace ([`workspace.blood`](../../workspa
                        │            │            │            │
                        ▼            ▼            ▼            ▼
              packages/store     sync-store     egress     metadata + epub
-             (migrations 1–6)  (+ sync-engine) (OpenSSL)  (OL/GB/HC + EPUB; shared with Android)
+             (migrations 1–24) (+ sync-engine) (OpenSSL)  (OL/GB/HC + EPUB; shared with Android)
 ```
 
 > **Note on `spikes/`:** All four former spike libraries (`spike_store`, `spike_sync`, `spike_reader`, `spike_pdf`) have been promoted into first-class packages (`packages/store`, `packages/sync-engine`, `packages/epub`, `packages/pdf-probe`). Production code under `packages/` has **zero** compile dependencies on `spikes/`; `spikes/` is kept solely as historical M1 evidence.
@@ -50,7 +50,7 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 | File | Responsibility |
 |---|---|
 | `model.blood` | Core enums (`Screen`, `Platform`, `Await`), `Outbox` (64-item FIFO queue), DTO structs, and `struct Model` (with nested domain slices for notices, upload and offline/storage state) |
-| `model_state.blood` | Domain state slices (`NoticesState`, `UploadState`, `OfflineState`) extracted from the flat Model |
+| `model_state.blood` | Domain state slices (`NoticesState`, `UploadState`, `OfflineState`, `AuthState`) extracted from the flat Model |
 | `model_offline.blood` | `OfflineDownload`, download queue/retry/pause/delete/range-delete, and offline manifest JSON |
 | `model_parsers.blood` | URL/JSON encoders, query builders, JSON response parsers, `builtin_source_templates()`, and pure display helpers |
 | `model_reader.blood` | Chapter CRUD/filter/sort, shared chapter reader state machine (vertical/paged/spread/zoom/pan/progress), physical read status |
@@ -59,7 +59,7 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 | `model_catalog.blood` | Catalog filtering, libraries/shelves, imports, work detail actions, updates/history |
 | `model_workbench.blood` | Desktop workbench (view mode, bulk selection, inspector, command palette) and response helpers |
 | `model_responses.blood` | `Model.handle_back` and HTTP response dispatch (`Model.on_response`) |
-| `ui.blood` | External image slot constants (`READER_SLOT_BASE/WINDOW`, `candidate_cover_slot`), `enum Msg`, `draw()`, `on()`, `covers_payload()`, and `begin_memo`/`end_memo` chrome regions (desktop nav, mobile bottom nav) with explicit dependency stamps |
+| `ui.blood` | External image slot constants (`READER_SLOT_BASE/WINDOW`, `candidate_cover_slot`), `enum Msg`, `draw()`, `on()`, `covers_payload()`, and `begin_memo`/`end_memo` chrome regions (desktop nav, mobile topbar/bottom nav, fold rail) with explicit dependency stamps |
 | `ui_components.blood` | Formatters, Obsidian & Crimson style builders, badges, progress bars, cover cards, chrome/nav helpers |
 | `ui_work_catalog.blood` | Work chapters/metadata/tabs/action-bar/shelves/request panels + catalog toolbar/filters/strips |
 | `ui_sources_options.blood` | `SourceBrowse` screen, source series detail, source filters, and Options panels (reader/storage/privacy/app/sources) |
@@ -77,7 +77,7 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 |---|---|
 | **Entrypoint & router** | `main.blood` (CLI flags `--port`, `--job-worker`, `--job-run-id`, 500ms ticker), `api.blood` (route IDs, auth middleware, `AssetStream` pull, `RedspineRoutes`, security headers) |
 | **Domain HTTP handlers** | `auth_api.blood` (setup/login/logout/me/pairing/devices), `works_api.blood` (catalog/work detail/create/refresh overrides), `chapters_api.blood` (work chapters + CBZ asset pages), `sources_api.blood` (source plugins CRUD/search/feeds/image proxy/sync), `sync_api.blood`, `reading_api.blood`, `metadata_api.blood`, `tracker_api.blood`, `uploads.blood`, `static_admin.blood` |
-| **Data & schema** | `db.blood` (migrations 7–24; 1–6 in `packages/store`), `model.blood` (DTOs/problem JSON), `auth_store.blood` (Argon2id/sessions/devices/rate limiter), `catalog.blood`, `detail.blood`, `chapters.blood`, `organize.blood`, `personal.blood`, `history.blood`, `updates.blood`, `stats.blood`, `duplicates.blood`, `taxonomy.blood`, `export.blood`, `backup.blood`, `settings.blood` |
+| **Data & schema** | `db.blood` (startup/timestamps/migration delegation; migrations owned by `packages/store`), `model.blood` (DTOs/problem JSON), `auth_store.blood` (Argon2id/sessions/devices/rate limiter), `catalog.blood`, `detail.blood`, `chapters.blood`, `organize.blood`, `personal.blood`, `history.blood`, `updates.blood`, `stats.blood`, `duplicates.blood`, `taxonomy.blood`, `export.blood`, `backup.blood`, `settings.blood` |
 | **Ingest, covers & sources** | `cbz.blood` (CBZ ZIP + `ComicInfo.xml` + dimension sniff), `covers.blood` (fetch/variants/ETag), `inbox.blood` (watched `REDSPINE_INBOX_DIR`), `sources.blood` (declarative JSON runner + SSRF/redirect checks), `sources_html.blood` (HTML/CSS selector runner), `sources_js.blood` (confined PsychoScript JS runner), `source_cookies.blood` (persistent cookie jar), `metadata_store.blood` |
 | **Jobs, acquisition & sandbox** | `jobs.blood` (durable queue, lease/retry/cancel, isolated worker dispatch), `sandbox.blood` + `sandbox_shim.c` (fail-closed Linux Landlock + libsodium secretbox FFI), `acquire.blood`, `acquire_protocol.blood`, `acquire_extract.blood`, `tracker.blood`, `tracker_sync.blood`, `kdf.blood` |
 | **Tests** | `api_tests.blood`, `sources_tests.blood`, `sources_html_tests.blood`, `sources_js_tests.blood`, `source_cookie_tests.blood`, `cbz_tests.blood`, `kdf_tests.blood`, `model_tests.blood`, plus live Python suites (`live_test.py`, `live_ingest_test.py`, `live_sync_test.py`, `live_acquire_test.py`, `live_metadata_test.py`) |
@@ -104,8 +104,8 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 
 ### Other packages & operational directories
 
-- `packages/protocol/`: Pure (`caps: []`) shared route registry (`RouteSpec`: id/method/path/auth class/body plan/response surface), lookup/path helpers and policy tests (`redspine_protocol`); drives server route registration, default-deny credential guard, and CSP/cache classification.
-- `packages/store/`: Core SQLite schema (migrations 1–6), FTS5 search, and store helpers (`redspine_store`).
+- `packages/protocol/`: Pure (`caps: []`) shared route registry (`RouteSpec`: id/method/path/auth class/body plan/response surface), lookup/path builders and policy tests (`redspine_protocol`); drives server route registration, default-deny credential guard, CSP/cache classification, and all client production URL path builders (zero literal `/api/v1` paths remain in client production sources).
+- `packages/store/`: SQLite schema and single migration owner (migrations 1–24: base 1–6 in `schema.blood`, product 7–24 in `product_migrations.blood`, combined `migrations()`), FTS5 search, and store helpers (`redspine_store`).
 - `packages/sync-engine/`: Pure-Blood reading sync state machine, canonical HLC/op replay, and conflict resolution (`redspine_sync_engine`).
 - `packages/sync-store/`: Pure-Blood sync op codec, persistence, replay, snapshot JSON, full-fidelity `state_snapshot` hydration (replays only the tail after `snapshot_seq`), and archive/compaction (`redspine_sync_store`); property tests use `verify` to roundtrip arbitrary LWW/evidence/mask/history state.
 - `packages/epub/`: Pure-Blood EPUB parser (incremental + whole-book, TOC/resources, cover extraction), text flow, word-aware layout, and reading coordinate tracker (`redspine_epub`), shared by the server and Android core/host; `verify` property tests cover range normalization and layout determinism/pagination invariants.
@@ -161,8 +161,8 @@ These files are a locally patched copy of Blood's `pkg/ui/android` host (refresh
    - Add the dispatch branch in `RedspineRoutes.handle` in [`packages/server/src/api.blood`](../../packages/server/src/api.blood) and implement the handler in the matching domain `*_api.blood` file (continue using `require_write_auth` for mutating endpoints and `?`-bound SQL).
    - Add/extend tests in [`packages/protocol/src/tests.blood`](../../packages/protocol/src/tests.blood) (table invariants) and [`packages/server/src/api_tests.blood`](../../packages/server/src/api_tests.blood) (HTTP behavior). Rebuild `packages/web/web/surface.wasm` when changing `packages/client/src` or `packages/web/src`.
 2. **Add a SQLite migration:**
-   - Add `migration_N_up()` and push it in `all_migrations()` in [`packages/server/src/db.blood`](../../packages/server/src/db.blood).
-   - Update `assert prepare_database()? == <N>u64` in `api_tests.blood` and the migration count in [`OPERATIONS.md`](../../OPERATIONS.md).
+   - Add `migration_N_up()` and push it in `migrations()` in [`packages/store/src/product_migrations.blood`](../../packages/store/src/product_migrations.blood) (single migration owner; update `SCHEMA_VERSION` in `schema.blood`). `packages/server/src/db.blood` only delegates `all_migrations()` to the store.
+   - Update `assert prepare_database()? == <N>u64` in `api_tests.blood` and the migration count in [`OPERATIONS.md`](../../OPERATIONS.md) and `docs/DEVELOPMENT.md`.
    - **Trap:** Blood's `bsqlite` does **not** support `ALTER TABLE ... RENAME TO ...`. To rebuild a table, copy into a temp table, `DROP TABLE`, `CREATE TABLE` with the original name, copy back, and `DROP TABLE` temp.
 3. **Add a shared client screen, sheet, or action:**
    - Add state fields in `model.blood`, transitions in `model_actions.blood` (or `model_reader.blood` / `model_offline.blood`), response handling in `model_responses.blood`, and parsers in `model_parsers.blood`.

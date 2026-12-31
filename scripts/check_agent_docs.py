@@ -84,27 +84,29 @@ def check_pins() -> str:
 
 def check_migrations() -> int:
     db = read("packages/server/src/db.blood")
-    try:
-        start = db.index("pub fn all_migrations")
-    except ValueError:
+    schema = read("packages/store/src/schema.blood")
+    product = read("packages/store/src/product_migrations.blood")
+    if "pub fn all_migrations" not in db:
         errors.append("packages/server/src/db.blood: all_migrations() not found")
         return 0
-    versions = [int(x) for x in re.findall(r"version:\s*(\d+)i64", db[start:])]
+    versions = [int(x) for x in re.findall(r"version:\s*(\d+)i64", schema + product)]
     if not versions:
-        errors.append("packages/server/src/db.blood: no migration versions parsed from all_migrations()")
+        errors.append("packages/store: no migration versions parsed")
         return 0
-    latest = versions[-1]
-    expect(versions == list(range(7, latest + 1)),
-           f"packages/server/src/db.blood: migrations 7..{latest} are not contiguous: {versions}")
-    expect(f"fn migration_{latest}_up()" in db,
-           f"packages/server/src/db.blood: missing fn migration_{latest}_up()")
+    latest = max(versions)
+    expect(sorted(versions) == list(range(1, latest + 1)) and len(versions) == latest,
+           f"packages/store migrations 1..{latest} are not contiguous: {versions}")
+    expect(f"fn migration_{latest}_up()" in product,
+           f"packages/store/src/product_migrations.blood: missing fn migration_{latest}_up()")
+    expect("redspine_store.migrations()" in db,
+           "packages/server/src/db.blood: all_migrations() must delegate to redspine_store.migrations()")
     expect(f"migrations 1–{latest}" in read("docs/DEVELOPMENT.md"),
            f"docs/DEVELOPMENT.md must say 'migrations 1–{latest}' (migration count drifted)")
     expect(f"currently at migration {latest}" in read("OPERATIONS.md"),
            f"OPERATIONS.md must say 'currently at migration {latest}' (migration count drifted)")
     codebase = read("docs/agents/codebase-map.md")
-    expect(f"migrations 7–{latest}" in codebase,
-           f"docs/agents/codebase-map.md must say 'migrations 7–{latest}'")
+    expect(f"migrations 1–{latest}" in codebase,
+           f"docs/agents/codebase-map.md must say 'migrations 1–{latest}'")
     expect(f"migration **{latest}**" in codebase,
            f"docs/agents/codebase-map.md header must say 'migration **{latest}**'")
     api_tests = read("packages/server/src/api_tests.blood")

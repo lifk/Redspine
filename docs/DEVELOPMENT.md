@@ -112,7 +112,7 @@ redspine/
 ├── assets/                           redspine-logo.png / -256.png / .svg
 ├── plugins/                          opt-in declarative JSON/HTML source descriptors + README.md
 ├── packages/
-│   ├── store/                        redspine_store (core SQLite migrations 1–6, FTS5 search, store helpers)
+│   ├── store/                        redspine_store (all SQLite migrations 1–24, FTS5 search, store helpers)
 │   ├── sync-engine/                  redspine_sync_engine (pure-Blood sync state machine, HLC/op replay)
 │   ├── epub/                         redspine_epub (pure-Blood EPUB parser, flow, layout, tracking)
 │   ├── pdf-probe/                    redspine_pdf_probe (PDF probe + rasterizer backend abstraction)
