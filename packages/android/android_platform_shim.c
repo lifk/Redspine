@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <dirent.h>
 #include <unistd.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,9 +30,73 @@
 #include <time.h>
 
 #define RP_LOG_TAG "RedspinePlatform"
+#define RP_NET_LOG_TAG "RedspineNet"
+#define RP_IMGQ_LOG_TAG "RedspineImgQ"
 #define RP_HTTP_MAX_BODY (256u * 1024u * 1024u)
 #define RP_CA_MAX_BYTES  (1024u * 1024u)
 #define RP_KEY_ALIAS     "redspine_token_v1"
+
+/* Lightweight Blood telemetry bridge: logcat DEBUG with a caller-supplied tag. */
+uint64_t redspine_android_platform_log(
+    const uint8_t *tag, size_t tag_len, const uint8_t *msg, size_t msg_len) {
+    if (tag == NULL || tag_len == 0u || msg == NULL) return 0u;
+    char tag_buf[64];
+    char msg_buf[1024];
+    size_t tl = tag_len < sizeof(tag_buf) - 1u ? tag_len : sizeof(tag_buf) - 1u;
+    size_t ml = msg_len < sizeof(msg_buf) - 1u ? msg_len : sizeof(msg_buf) - 1u;
+    memcpy(tag_buf, tag, tl);
+    tag_buf[tl] = '\0';
+    memcpy(msg_buf, msg, ml);
+    msg_buf[ml] = '\0';
+    __android_log_print(ANDROID_LOG_DEBUG, tag_buf, "%s", msg_buf);
+    return 1u;
+}
+
+static void rp_net_logw(const char *fmt, ...) {
+    char buf[768];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    __android_log_print(ANDROID_LOG_WARN, RP_NET_LOG_TAG, "%s", buf);
+}
+
+static void rp_safe_ascii(const uint8_t *src, size_t len, char *out, size_t cap) {
+    if (out == NULL || cap == 0u) return;
+    if (src == NULL) { out[0] = '\0'; return; }
+    size_t n = len < cap - 1u ? len : cap - 1u;
+    for (size_t i = 0u; i < n; i++) {
+        unsigned char c = src[i];
+        out[i] = (c >= 33u && c < 127u) ? (char)c : '?';
+    }
+    out[n] = '\0';
+}
+
+/* Host-only URL fragment so telemetry never logs paths, queries or bearer tokens. */
+static void rp_safe_net_host(const uint8_t *url, size_t url_len, char *out, size_t cap) {
+    if (out == NULL || cap == 0u) return;
+    out[0] = '\0';
+    if (url == NULL || url_len == 0u) return;
+    size_t start = 0u;
+    for (size_t i = 0u; i + 2u < url_len; i++) {
+        if (url[i] == (uint8_t)':' && url[i + 1u] == (uint8_t)'/' && url[i + 2u] == (uint8_t)'/') {
+            start = i + 3u;
+            break;
+        }
+    }
+    size_t end = start;
+    size_t host_start = start;
+    while (end < url_len) {
+        uint8_t c = url[end];
+        if (c == (uint8_t)'/' || c == (uint8_t)'?' || c == (uint8_t)'#' ||
+            c == (uint8_t)' ' || c == (uint8_t)'\r' || c == (uint8_t)'\n') break;
+        if (c == (uint8_t)'@') host_start = end + 1u;
+        end++;
+    }
+    if (host_start > end) host_start = start;
+    rp_safe_ascii(url + host_start, end - host_start, out, cap);
+}
 
 /* ------------------------------------------------------------------------- */
 /* JavaVM capture + JNI helpers                                              */
@@ -477,17 +542,20 @@ static void *rp_https_request_do(
         (bearer_len > 0u && bearer_ptr == NULL) || (body_len > 0u && body_ptr == NULL) ||
         (!wants_https && !wants_http) || body_len > RP_HTTP_MAX_BODY) {
         rp_http_set_err(res, "Invalid HTTP(S) request arguments");
+        rp_net_logw("https request rejected: invalid arguments");
         return res;
     }
     bool attached = false;
     JNIEnv *env = NULL;
     if (!rp_attach_env(&env, &attached)) {
         rp_http_set_err(res, "Android JVM unavailable for HTTPS");
+        rp_net_logw("https request failed: Android JVM unavailable");
         return res;
     }
     if ((*env)->PushLocalFrame(env, 256) != 0) {
         rp_detach_env(attached);
         rp_http_set_err(res, "Out of JNI local references");
+        rp_net_logw("https request failed: out of JNI local references");
         return res;
     }
 
@@ -727,6 +795,14 @@ static void *rp_https_request_do(
 
 done:
     if (!ok && res->status >= 0) res->status = -1;
+    if (!ok && res->error[0] != '\0' && strcmp(res->error, "request cancelled") != 0) {
+        char method_s[16];
+        char host_s[128];
+        rp_safe_ascii(method_ptr, method_len, method_s, sizeof(method_s));
+        rp_safe_net_host(url_ptr, url_len, host_s, sizeof(host_s));
+        rp_net_logw("https %s host=%s failed: %s", method_s[0] ? method_s : "-",
+            host_s[0] ? host_s : "-", res->error);
+    }
     if (conn != NULL && !ok) {
         if (disconnect != NULL && !(*env)->ExceptionCheck(env)) {
             (*env)->CallVoidMethod(env, conn, disconnect);
@@ -778,6 +854,7 @@ void *redspine_android_https_request(
     };
     pthread_t th;
     if (pthread_create(&th, NULL, rp_sync_http_worker, &call) != 0) {
+        rp_net_logw("https worker spawn failed (sync)");
         RpHttpResult *res = calloc(1u, sizeof(*res));
         if (res != NULL) {
             res->status = -1;
@@ -787,6 +864,7 @@ void *redspine_android_https_request(
     }
     void *out = NULL;
     if (pthread_join(th, &out) != 0 || out == NULL) {
+        rp_net_logw("https worker join failed (sync)");
         if (out != NULL) {
             RpHttpResult *stale = (RpHttpResult *)out;
             free(stale->body);
@@ -880,7 +958,11 @@ uint64_t redspine_android_https_start(
     for (size_t i = 0u; i < RP_HTTPS_SLOTS; i++) {
         if (!g_https_slots[i].used) { slot = &g_https_slots[i]; break; }
     }
-    if (slot == NULL) { pthread_mutex_unlock(&g_https_slots_mu); return 0u; }
+    if (slot == NULL) {
+        pthread_mutex_unlock(&g_https_slots_mu);
+        rp_net_logw("https queue full (%u slots)", (unsigned)RP_HTTPS_SLOTS);
+        return 0u;
+    }
     memset(slot, 0, sizeof(*slot));
     slot->used = 1;
     slot->id = g_https_next_id++;
@@ -901,6 +983,7 @@ uint64_t redspine_android_https_start(
         rp_https_slot_free_inputs(slot);
         memset(slot, 0, sizeof(*slot));
         pthread_mutex_unlock(&g_https_slots_mu);
+        rp_net_logw("https start rejected: out of memory copying request");
         return 0u;
     }
     uint64_t id = slot->id;
@@ -909,6 +992,7 @@ uint64_t redspine_android_https_start(
         rp_https_slot_free_inputs(slot);
         memset(slot, 0, sizeof(*slot));
         pthread_mutex_unlock(&g_https_slots_mu);
+        rp_net_logw("https worker spawn failed (async)");
         return 0u;
     }
     pthread_detach(th);
@@ -3012,11 +3096,25 @@ static void rp_disk_cache_write(const char *url, const char *extra, const uint8_
     char tmp[720];
     snprintf(tmp, sizeof(tmp), "%s.tmp.%u.%llu", path, (unsigned)getpid(), (unsigned long long)seq);
     FILE *f = fopen(tmp, "wb");
-    if (f == NULL) return;
+    if (f == NULL) {
+        __android_log_print(ANDROID_LOG_WARN, RP_IMGQ_LOG_TAG,
+            "disk cache write open failed len=%zu", len);
+        return;
+    }
     size_t wrote = fwrite(data, 1u, len, f);
     fclose(f);
-    if (wrote != len) { unlink(tmp); return; }
-    if (rename(tmp, path) != 0) { unlink(tmp); return; }
+    if (wrote != len) {
+        unlink(tmp);
+        __android_log_print(ANDROID_LOG_WARN, RP_IMGQ_LOG_TAG,
+            "disk cache write short len=%zu wrote=%zu", len, wrote);
+        return;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        __android_log_print(ANDROID_LOG_WARN, RP_IMGQ_LOG_TAG,
+            "disk cache rename failed len=%zu", len);
+        return;
+    }
     pthread_mutex_lock(&g_disk_cache_mu);
     static uint32_t writes = 0u;
     if ((++writes % 32u) == 0u) rp_disk_cache_prune_locked(dir);
@@ -3134,6 +3232,10 @@ static void *rp_imgq_worker_main(void *arg) {
         pthread_mutex_unlock(&g_imgq_mu);
 
         RpImgResult *res = (RpImgResult *)calloc(1u, sizeof(*res));
+        if (res == NULL) {
+            __android_log_print(ANDROID_LOG_WARN, RP_IMGQ_LOG_TAG,
+                "result allocation failed slot=%u", job.slot);
+        }
         if (res != NULL) {
             res->gen = job.gen;
             res->slot = job.slot;
@@ -3222,12 +3324,17 @@ static void *rp_imgq_worker_main(void *arg) {
                         img_len = http_res->body_len;
                     }
                 } else if (__atomic_load_n(&g_imgq_inflight[wid].cancel, __ATOMIC_ACQUIRE) == 0) {
-                    __android_log_print(ANDROID_LOG_WARN, RP_LOG_TAG,
-                        "imgq HTTP failed slot=%u status=%lld len=%zu err=%s",
+                    __android_log_print(ANDROID_LOG_WARN, RP_IMGQ_LOG_TAG,
+                        "HTTP failed slot=%u status=%lld len=%zu err=%s",
                         job.slot, http_res != NULL ? (long long)http_res->status : -1LL,
                         http_res != NULL ? http_res->body_len : 0u,
                         http_res != NULL ? http_res->error : "null");
                 }
+            }
+            if (wanted && __atomic_load_n(&g_imgq_inflight[wid].cancel, __ATOMIC_ACQUIRE) == 0 &&
+                img_bytes != NULL && img_len > 0u && (scratch == NULL || scratch_cap < max_bytes)) {
+                __android_log_print(ANDROID_LOG_WARN, RP_IMGQ_LOG_TAG,
+                    "scratch allocation failed slot=%u need=%zu", job.slot, max_bytes);
             }
             if (wanted && __atomic_load_n(&g_imgq_inflight[wid].cancel, __ATOMIC_ACQUIRE) == 0 &&
                 rp_imgq_key_desired(job.key) && img_bytes != NULL && img_len > 0u &&
@@ -3245,8 +3352,8 @@ static void *rp_imgq_worker_main(void *arg) {
                         img_bytes, img_len, scratch, (uint64_t)max_bytes, max_dim);
                 }
                 if (packed == 0u) {
-                    __android_log_print(ANDROID_LOG_WARN, RP_LOG_TAG,
-                        "imgq decode failed slot=%u y=%u h=%u len=%zu",
+                    __android_log_print(ANDROID_LOG_WARN, RP_IMGQ_LOG_TAG,
+                        "decode failed slot=%u y=%u h=%u len=%zu",
                         job.slot, job.crop_y, job.crop_h, img_len);
                 }
                 if (packed != 0u) {
@@ -3328,6 +3435,7 @@ uint64_t redspine_android_imgq_enqueue(
     pthread_mutex_lock(&g_imgq_mu);
     if (!rp_imgq_ensure_started_locked()) {
         pthread_mutex_unlock(&g_imgq_mu);
+        __android_log_print(ANDROID_LOG_WARN, RP_IMGQ_LOG_TAG, "worker start failed slot=%u", slot);
         return 0u;
     }
     for (uint32_t wi = 0u; wi < RP_IMGQ_WORKERS; wi++) {

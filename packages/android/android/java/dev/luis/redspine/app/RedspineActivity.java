@@ -40,6 +40,7 @@ import android.icu.text.BreakIterator;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
+import android.util.Log;
 import android.view.DisplayCutout;
 import android.view.GestureDetector;
 import android.view.KeyEvent;
@@ -58,6 +59,8 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
 import android.view.accessibility.AccessibilityNodeProvider;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputConnectionWrapper;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.window.OnBackInvokedCallback;
@@ -109,6 +112,7 @@ public class RedspineActivity extends NativeActivity {
     private static final int RP_REQ_PICK = 4201;
     private static final int RP_REQ_NOTIFY = 4202;
     private static final int RP_REQ_DEVICE_UNLOCK = 4203;
+    private static final String RP_INPUT_TAG = "RedspineInput";
     private static final String RP_LOCK_PREFS = "redspine_lock";
     private static final String RP_NOTIFY_CHANNEL = "redspine_updates";
     private static final long RP_BOOK_MAX = 32L * 1024L * 1024L;
@@ -235,25 +239,38 @@ public class RedspineActivity extends NativeActivity {
         }
     }
 
+    private static void rpLogInput(String msg) {
+        try { Log.d(RP_INPUT_TAG, msg); } catch (Throwable ignored) {}
+    }
+
     public boolean rpShowTextInput() {
         try {
-            if (rpTextInput == null) return false;
+            if (rpTextInput == null) {
+                rpLogInput("ime show skipped=no-input");
+                return false;
+            }
             rpTextInputActive = true;
             rpTextInput.setFocusable(true);
             rpTextInput.setFocusableInTouchMode(true);
             rpTextInput.requestFocus();
             InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
             boolean shown = imm != null && imm.showSoftInput(rpTextInput, 0);
+            rpLogInput("ime show shown=" + shown + " focused=" + rpTextInput.isFocused() + " active=" + rpTextInputActive);
             return shown || rpTextInput.isFocused();
         } catch (Throwable ignored) {
+            rpLogInput("ime show error");
             return false;
         }
     }
 
     public boolean rpHideTextInput() {
         try {
-            if (rpTextInput == null) return false;
+            if (rpTextInput == null) {
+                rpLogInput("ime hide skipped=no-input");
+                return false;
+            }
             rpTextInputActive = false;
+            rpLogInput("ime hide focused=" + rpTextInput.isFocused() + " active=false");
             InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
             if (imm != null) {
                 try { imm.hideSoftInputFromWindow(rpTextInput.getWindowToken(), 0); } catch (Throwable ignored) {}
@@ -271,6 +288,7 @@ public class RedspineActivity extends NativeActivity {
             }
             return true;
         } catch (Throwable ignored) {
+            rpLogInput("ime hide error");
             return false;
         }
     }
@@ -2320,12 +2338,46 @@ public class RedspineActivity extends NativeActivity {
 
         @Override
         public void onEditorAction(int actionId) {
+            rpLogInput("editorAction actionId=" + actionId + " focused=" + isFocused());
             if (owner != null) owner.rpOnTextInputEnter();
+        }
+
+        @Override
+        public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            InputConnection base = super.onCreateInputConnection(outAttrs);
+            if (base == null) {
+                rpLogInput("ime connect base=null focused=" + isFocused());
+                return null;
+            }
+            rpLogInput("ime connect focused=" + isFocused());
+            return new InputConnectionWrapper(base, false) {
+                @Override
+                public boolean commitText(CharSequence text, int newCursorPosition) {
+                    int len = text == null ? 0 : text.length();
+                    rpLogInput("commitText len=" + len + " cursor=" + newCursorPosition + " focused=" + isFocused());
+                    return super.commitText(text, newCursorPosition);
+                }
+
+                @Override
+                public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                    rpLogInput("deleteSurroundingText before=" + beforeLength + " after=" + afterLength + " focused=" + isFocused());
+                    return super.deleteSurroundingText(beforeLength, afterLength);
+                }
+
+                @Override
+                public boolean sendKeyEvent(KeyEvent event) {
+                    int keyCode = event == null ? -1 : event.getKeyCode();
+                    int action = event == null ? -1 : event.getAction();
+                    rpLogInput("sendKeyEvent keyCode=" + keyCode + " action=" + action + " focused=" + isFocused());
+                    return super.sendKeyEvent(event);
+                }
+            };
         }
 
         @Override
         public boolean dispatchKeyEvent(KeyEvent event) {
             if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER) {
+                rpLogInput("key enter action=" + event.getAction() + " repeat=" + event.getRepeatCount() + " focused=" + isFocused());
                 if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
                     if (owner != null) owner.rpOnTextInputEnter();
                 }

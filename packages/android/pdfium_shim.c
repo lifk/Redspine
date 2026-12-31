@@ -8,6 +8,7 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include <android/log.h>
 #include <dlfcn.h>
 #include <limits.h>
 #include <math.h>
@@ -17,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define REDSPINE_PDF_LOG_TAG "RedspinePdf"
 #define REDSPINE_PDFIUM_MAX_FILE_BYTES (256u * 1024u * 1024u)
 #define REDSPINE_PDFIUM_MAX_PIXELS     8388608u
 #define REDSPINE_PDFIUM_MAX_DIM        4096u
@@ -226,14 +228,23 @@ static bool resolve_symbol(void *lib, const char *name, void *out, size_t out_si
 
 #define RESOLVE(name, field) \
     do { \
-        if (!resolve_symbol(lib, name, &g_api.field, sizeof(g_api.field))) return false; \
+        if (!resolve_symbol(lib, name, &g_api.field, sizeof(g_api.field))) { \
+            __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG, \
+                "missing PDFium symbol %s", name); \
+            return false; \
+        } \
     } while (0)
 
 static bool load_api_locked(void) {
     const char *override = getenv("REDSPINE_PDFIUM_LIB");
     const char *path = (override != NULL && override[0] != '\0') ? override : "libpdfium.so";
     void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (lib == NULL) return false;
+    if (lib == NULL) {
+        const char *err = dlerror();
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "PDFium dlopen failed lib=%s err=%s", path, err != NULL ? err : "unknown");
+        return false;
+    }
     RESOLVE("FPDF_InitLibrary", InitLibrary);
     RESOLVE("FPDF_DestroyLibrary", DestroyLibrary);
     RESOLVE("FPDF_LoadMemDocument", LoadMemDocument);
@@ -277,15 +288,21 @@ static bool ensure_api(void) {
 
 static void *redspine_pdfium_open_owned(uint8_t *owned, uint64_t len) {
     if (owned == NULL || len == 0u || len > REDSPINE_PDFIUM_MAX_FILE_BYTES || len > (uint64_t)INT_MAX) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "open rejected: invalid size len=%llu", (unsigned long long)len);
         free(owned);
         return NULL;
     }
     if (!ensure_api()) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "open failed: PDFium library unavailable");
         free(owned);
         return NULL;
     }
     ShimDoc *sd = calloc(1u, sizeof(*sd));
     if (sd == NULL) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "open failed: document allocation failed len=%llu", (unsigned long long)len);
         free(owned);
         return NULL;
     }
@@ -293,12 +310,16 @@ static void *redspine_pdfium_open_owned(uint8_t *owned, uint64_t len) {
     sd->len = (size_t)len;
     sd->doc = g_api.LoadMemDocument(sd->bytes, (int)len, NULL);
     if (sd->doc == NULL) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "open failed: PDFium could not parse document len=%llu", (unsigned long long)len);
         free(sd->bytes);
         free(sd);
         return NULL;
     }
     int pages = g_api.GetPageCount(sd->doc);
     if (pages <= 0) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "open failed: PDFium page count=%d", pages);
         g_api.CloseDocument(sd->doc);
         free(sd->bytes);
         free(sd);
@@ -365,12 +386,21 @@ uint64_t redspine_pdfium_render(
         height > REDSPINE_PDFIUM_MAX_DIM ||
         (uint64_t)width * (uint64_t)height > (uint64_t)REDSPINE_PDFIUM_MAX_PIXELS ||
         (uint64_t)width * (uint64_t)height * 4u != out_len) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "render rejected: invalid args page=%u w=%u h=%u len=%llu",
+            page_index, width, height, (unsigned long long)out_len);
         return 0u;
     }
     void *page = g_api.LoadPage(sd->doc, (int)page_index);
-    if (page == NULL) return 0u;
+    if (page == NULL) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "render failed: LoadPage null page=%u", page_index);
+        return 0u;
+    }
     void *bitmap = g_api.Bitmap_CreateEx((int)width, (int)height, FPDFBitmap_BGRA, out, (int)(width * 4u));
     if (bitmap == NULL) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "render failed: bitmap alloc page=%u w=%u h=%u", page_index, width, height);
         g_api.ClosePage(page);
         return 0u;
     }
@@ -476,6 +506,9 @@ uint64_t redspine_pdfium_render_view(
         height > REDSPINE_PDFIUM_MAX_DIM ||
         (uint64_t)width * (uint64_t)height > (uint64_t)REDSPINE_PDFIUM_MAX_PIXELS ||
         (uint64_t)width * (uint64_t)height * 4u != out_len) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "render_view rejected: invalid args page=%u w=%u h=%u len=%llu",
+            page_index, width, height, (unsigned long long)out_len);
         return 0u;
     }
     if (zoom_per_mille < 1000u) zoom_per_mille = 1000u;
@@ -483,10 +516,16 @@ uint64_t redspine_pdfium_render_view(
     if (pan_x_permille > 1000u) pan_x_permille = 1000u;
     if (pan_y_permille > 1000u) pan_y_permille = 1000u;
     void *page = g_api.LoadPage(sd->doc, (int)page_index);
-    if (page == NULL) return 0u;
+    if (page == NULL) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "render_view failed: LoadPage null page=%u", page_index);
+        return 0u;
+    }
     double pw = (double)g_api.GetPageWidthF(page);
     double ph = (double)g_api.GetPageHeightF(page);
     if (!(pw > 0.0) || !(ph > 0.0) || !isfinite(pw) || !isfinite(ph)) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "render_view failed: invalid page size page=%u", page_index);
         g_api.ClosePage(page);
         return 0u;
     }
@@ -502,6 +541,8 @@ uint64_t redspine_pdfium_render_view(
     double sx = (double)width / win_w;
     double sy = (double)height / win_h;
     if (!isfinite(x0) || !isfinite(y0) || !isfinite(sx) || !isfinite(sy) || sx <= 0.0 || sy <= 0.0) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "render_view failed: invalid matrix page=%u", page_index);
         g_api.ClosePage(page);
         return 0u;
     }
@@ -521,6 +562,8 @@ uint64_t redspine_pdfium_render_view(
     clip.bottom = (float)height;
     void *bitmap = g_api.Bitmap_CreateEx((int)width, (int)height, FPDFBitmap_BGRA, out, (int)(width * 4u));
     if (bitmap == NULL) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "render_view failed: bitmap alloc page=%u w=%u h=%u", page_index, width, height);
         g_api.ClosePage(page);
         return 0u;
     }
@@ -569,8 +612,21 @@ static void *pdf_render_worker(void *arg) {
     if (__atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) != 0) return NULL;
     size_t len = (size_t)j->w * (size_t)j->h * 4u;
     uint8_t *buf = (uint8_t *)malloc(len);
-    if (buf == NULL) return NULL;
+    if (buf == NULL) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "render failed: allocation job=%llu page=%u bytes=%zu",
+            (unsigned long long)j->id, j->page, len);
+        pthread_mutex_lock(&g_rjobs_mu);
+        j->done = 1;
+        pthread_mutex_unlock(&g_rjobs_mu);
+        return NULL;
+    }
     uint64_t ok = redspine_pdfium_render_view(j->doc, j->page, j->zoom, j->px, j->py, j->w, j->h, buf, (uint64_t)len);
+    if (ok == 0u && __atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "render failed job=%llu page=%u w=%u h=%u",
+            (unsigned long long)j->id, j->page, j->w, j->h);
+    }
     pthread_mutex_lock(&g_rjobs_mu);
     if (__atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0 && ok != 0u) { j->rgba = buf; j->len = len; j->ok = 1; }
     else free(buf);
@@ -580,14 +636,30 @@ static void *pdf_render_worker(void *arg) {
 }
 
 uint64_t redspine_pdfium_async_render_start(void *doc, uint32_t page, uint32_t zoom, uint32_t px, uint32_t py, uint32_t w, uint32_t h) {
-    if (doc == NULL || w == 0u || h == 0u) return 0u;
+    if (doc == NULL || w == 0u || h == 0u) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "async render rejected: invalid args page=%u w=%u h=%u", page, w, h);
+        return 0u;
+    }
     pthread_mutex_lock(&g_rjobs_mu);
     PdfRenderJob *j = NULL;
     for (int i = 0; i < 4; i++) if (!g_rjobs[i].used) { j = &g_rjobs[i]; break; }
-    if (j == NULL) { pthread_mutex_unlock(&g_rjobs_mu); return 0u; }
+    if (j == NULL) {
+        pthread_mutex_unlock(&g_rjobs_mu);
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "async render rejected: job queue full page=%u", page);
+        return 0u;
+    }
     memset(j, 0, sizeof(*j));
     j->used = 1; j->id = g_rjob_seq++; j->doc = doc; j->page = page; j->zoom = zoom; j->px = px; j->py = py; j->w = w; j->h = h;
-    if (pthread_create(&j->th, NULL, pdf_render_worker, j) != 0) { memset(j, 0, sizeof(*j)); pthread_mutex_unlock(&g_rjobs_mu); return 0u; }
+    if (pthread_create(&j->th, NULL, pdf_render_worker, j) != 0) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "async render failed: worker spawn job=%llu page=%u",
+            (unsigned long long)j->id, page);
+        memset(j, 0, sizeof(*j));
+        pthread_mutex_unlock(&g_rjobs_mu);
+        return 0u;
+    }
     uint64_t id = j->id;
     pthread_mutex_unlock(&g_rjobs_mu);
     return id;
@@ -656,12 +728,33 @@ static void *pdf_open_worker(void *arg) {
                         if (fread(data, 1u, (size_t)sz, f) == (size_t)sz && __atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0) {
                             doc = redspine_pdfium_open_owned(data, (uint64_t)sz);
                         } else {
+                            if (__atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0) {
+                                __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+                                    "async open failed: read job=%llu path=%s",
+                                    (unsigned long long)j->id, j->path);
+                            }
                             free(data);
                         }
+                    } else if (__atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0) {
+                        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+                            "async open failed: allocation job=%llu bytes=%ld",
+                            (unsigned long long)j->id, sz);
                     }
+                } else if (__atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0) {
+                    __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+                        "async open failed: invalid size job=%llu bytes=%ld path=%s",
+                        (unsigned long long)j->id, sz, j->path);
                 }
+            } else if (__atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0) {
+                __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+                    "async open failed: seek job=%llu path=%s",
+                    (unsigned long long)j->id, j->path);
             }
             fclose(f);
+        } else if (__atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0) {
+            __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+                "async open failed: fopen job=%llu path=%s",
+                (unsigned long long)j->id, j->path);
         }
     }
     pthread_mutex_lock(&g_ojobs_mu);
@@ -671,17 +764,38 @@ static void *pdf_open_worker(void *arg) {
 }
 
 uint64_t redspine_pdfium_async_open_path(const uint8_t *path, uint64_t len) {
-    if (path == NULL || len == 0u || len > 4000u) return 0u;
+    if (path == NULL || len == 0u || len > 4000u) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "async open rejected: invalid path len=%llu", (unsigned long long)len);
+        return 0u;
+    }
     pthread_mutex_lock(&g_ojobs_mu);
     PdfOpenJob *j = NULL;
     for (int i = 0; i < 2; i++) if (!g_ojobs[i].used) { j = &g_ojobs[i]; break; }
-    if (j == NULL) { pthread_mutex_unlock(&g_ojobs_mu); return 0u; }
+    if (j == NULL) {
+        pthread_mutex_unlock(&g_ojobs_mu);
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "async open rejected: job queue full");
+        return 0u;
+    }
     memset(j, 0, sizeof(*j));
     j->path = (char *)malloc((size_t)len + 1u);
-    if (j->path == NULL) { pthread_mutex_unlock(&g_ojobs_mu); return 0u; }
+    if (j->path == NULL) {
+        pthread_mutex_unlock(&g_ojobs_mu);
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "async open failed: path allocation len=%llu", (unsigned long long)len);
+        return 0u;
+    }
     memcpy(j->path, path, (size_t)len); j->path[len] = '\0';
     j->used = 1; j->id = g_ojob_seq++;
-    if (pthread_create(&j->th, NULL, pdf_open_worker, j) != 0) { free(j->path); memset(j, 0, sizeof(*j)); pthread_mutex_unlock(&g_ojobs_mu); return 0u; }
+    if (pthread_create(&j->th, NULL, pdf_open_worker, j) != 0) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "async open failed: worker spawn job=%llu path=%s",
+            (unsigned long long)j->id, j->path);
+        free(j->path); memset(j, 0, sizeof(*j));
+        pthread_mutex_unlock(&g_ojobs_mu);
+        return 0u;
+    }
     uint64_t id = j->id;
     pthread_mutex_unlock(&g_ojobs_mu);
     return id;
@@ -796,6 +910,10 @@ static void *pdf_content_worker(void *arg) {
         if (ok && tlen > 0u && !cj_bytes(&buf, &len, &cap, tb, tlen)) ok = 0;
         free(tb);
     }
+    if (!ok && __atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "content failed job=%llu pages=%u", (unsigned long long)j->id, j->pages);
+    }
     pthread_mutex_lock(&g_cjobs_mu);
     if (ok && __atomic_load_n(&j->cancel, __ATOMIC_ACQUIRE) == 0) { j->buf = buf; j->len = len; j->ok = 1; }
     else free(buf);
@@ -805,13 +923,29 @@ static void *pdf_content_worker(void *arg) {
 }
 
 uint64_t redspine_pdfium_async_content_start(void *doc, uint32_t pages) {
-    if (doc == NULL || pages == 0u) return 0u;
+    if (doc == NULL || pages == 0u) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "async content rejected: invalid args pages=%u", pages);
+        return 0u;
+    }
     pthread_mutex_lock(&g_cjobs_mu);
     PdfContentJob *j = NULL;
     for (int i = 0; i < 2; i++) if (!g_cjobs[i].used) { j = &g_cjobs[i]; break; }
-    if (j == NULL) { pthread_mutex_unlock(&g_cjobs_mu); return 0u; }
+    if (j == NULL) {
+        pthread_mutex_unlock(&g_cjobs_mu);
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "async content rejected: job queue full pages=%u", pages);
+        return 0u;
+    }
     memset(j, 0, sizeof(*j)); j->used = 1; j->id = g_cjob_seq++; j->doc = doc; j->pages = pages;
-    if (pthread_create(&j->th, NULL, pdf_content_worker, j) != 0) { memset(j, 0, sizeof(*j)); pthread_mutex_unlock(&g_cjobs_mu); return 0u; }
+    if (pthread_create(&j->th, NULL, pdf_content_worker, j) != 0) {
+        __android_log_print(ANDROID_LOG_WARN, REDSPINE_PDF_LOG_TAG,
+            "async content failed: worker spawn job=%llu pages=%u",
+            (unsigned long long)j->id, pages);
+        memset(j, 0, sizeof(*j));
+        pthread_mutex_unlock(&g_cjobs_mu);
+        return 0u;
+    }
     uint64_t id = j->id;
     pthread_mutex_unlock(&g_cjobs_mu);
     return id;
