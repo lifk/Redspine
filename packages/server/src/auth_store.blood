@@ -23,7 +23,18 @@ struct CorpusCacheState {
     stats: redspine_store.CorpusStats,
 }
 
-pub service ServerEnv {
+struct JsHttpCacheEntry {
+    key: str,
+    status: u16,
+    body: Vec<u8>,
+    expires_ms: u64,
+}
+
+struct JsHttpCacheState {
+    entries: Vec<JsHttpCacheEntry>,
+}
+
+pub shareable service ServerEnv {
     fn port() -> u16;
     fn secure_cookie() -> bool;
     fn web_dir() -> str;
@@ -36,6 +47,8 @@ pub service ServerEnv {
     fn clear_login_failures(key: str);
     fn cached_corpus_stats(now_ms: i64, doc_count: u64) -> Option<redspine_store.CorpusStats>;
     fn store_corpus_stats(now_ms: i64, doc_count: u64, stats: redspine_store.CorpusStats);
+    fn js_cache_get(key: str, now_ms: u64) -> Option<(u16, Vec<u8>)>;
+    fn js_cache_put(key: str, status: u16, body: Vec<u8>, now_ms: u64, ttl_ms: u64);
 }
 
 pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: str, jobs_subprocess: bool): ServerEnv {
@@ -50,6 +63,7 @@ pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: 
             avg_contributors: 1.0, avg_series: 1.0, avg_genres: 1.0, avg_tags: 1.0, avg_description: 1.0,
         },
     })
+    let js_cache: std.sync.Mutex<JsHttpCacheState> = std.sync.Mutex.new<JsHttpCacheState>(JsHttpCacheState { entries: [] })
 
     fn port() -> u16 {
         port
@@ -160,6 +174,51 @@ pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: 
             c.updated_ms = now_ms
             c.doc_count = doc_count
             c.stats = stats
+        })
+    }
+
+    fn js_cache_get(key: str, now_ms: u64) -> Option<(u16, Vec<u8>)> {
+        std.sync.Mutex.with<JsHttpCacheState, Option<(u16, Vec<u8>)>>(js_cache, |mut c: JsHttpCacheState| -> Option<(u16, Vec<u8>)> {
+            for i in 0..c.entries.len() {
+                if c.entries[i].key == key {
+                    if now_ms < c.entries[i].expires_ms {
+                        return Option.Some((c.entries[i].status, c.entries[i].body.clone()))
+                    }
+                    return Option.None
+                }
+            }
+            Option.None
+        })
+    }
+
+    fn js_cache_put(key: str, status: u16, body: Vec<u8>, now_ms: u64, ttl_ms: u64) {
+        if body.len() > 524_288u64 || ttl_ms == 0u64 { return }
+        std.sync.Mutex.with<JsHttpCacheState, ()>(js_cache, |mut c: JsHttpCacheState| {
+            let exp: u64 = now_ms + ttl_ms
+            for i in 0..c.entries.len() {
+                if c.entries[i].key == key {
+                    c.entries[i] = JsHttpCacheEntry { key: key.clone(), status: status, body: body.clone(), expires_ms: exp }
+                    return
+                }
+            }
+            if c.entries.len() >= 256u64 {
+                let kept: Vec<JsHttpCacheEntry> = Vec.with_capacity<JsHttpCacheEntry>(256u64)
+                for i in 0..c.entries.len() {
+                    if now_ms < c.entries[i].expires_ms {
+                        kept.push(c.entries[i].clone())
+                    }
+                }
+                if kept.len() >= 256u64 {
+                    let trimmed: Vec<JsHttpCacheEntry> = Vec.with_capacity<JsHttpCacheEntry>(192u64)
+                    for i in 64u64..kept.len() {
+                        trimmed.push(kept[i].clone())
+                    }
+                    c.entries = trimmed
+                } else {
+                    c.entries = kept
+                }
+            }
+            c.entries.push(JsHttpCacheEntry { key: key.clone(), status: status, body: body.clone(), expires_ms: exp })
         })
     }
 }
