@@ -82,8 +82,8 @@ run_step() {
 run_step root_check blood check
 run_step sync_store_tests blood test packages/sync-store
 run_step server_tests blood test packages/server
-run_step egress_check bash -c "cd packages/egress && blood check ."
-run_step egress_tests bash -c "cd packages/egress && blood test ."
+run_step egress_check bash -c "cd packages/egress && blood check . && cd ../egress_tls && blood check ."
+run_step egress_tests bash -c "cd packages/egress && blood test . && cd ../egress_tls && blood test ."
 run_step build_server bash scripts/build-server.sh --release redspine_server.main -o "$SERVER_BIN"
 run_step build_web_wasm bash -c "cd packages/web && blood build redspine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm"
 run_step web_model_tests bash -c "cd packages/client && blood test src/model_tests.blood --engine vm"

@@ -51,8 +51,9 @@ PACKAGES = [
         "path": "packages/cli",
         "extra": ["--caps", "Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio,Tty"],
         "grants": [
-            'Grant { via: ["{root}", "redspine_egress"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/egress" }, allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }',
-            'Grant { via: ["{root}", "redspine_metadata"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/metadata" }, allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty] }',
+            'Grant { via: ["{root}", "redspine_egress"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/egress" } }',
+            'Grant { via: ["{root}", "redspine_egress_tls"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/egress_tls" }, allow_ffi: true, caps: [.Env, .Stdio] }',
+            'Grant { via: ["{root}", "redspine_metadata"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/metadata" }, allow_ffi: true, caps: [.Env, .Stdio] }',
             'Grant { via: ["{root}", "redspine_pdf_probe"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/pdf-probe" }, allow_ffi: true, caps: [.Env, .Fs, .Process, .Stdio] }',
         ],
         # Root CLI wrapper: `redspine_pdf_probe.PdfiumLib` FFI provider is only valid when built

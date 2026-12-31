@@ -91,22 +91,93 @@ test "rejects malformed, truncated, conflicting and oversized responses" {
     assert parse_err("HTTP/1.1 200 OK\r\nBad Header: x\r\nContent-Length: 0\r\n\r\n", "GET", 1024u64)
     assert parse_err("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n12345", "GET", 4u64)
 }
-
-test "connect_public rejects loopback and private resolved addresses" {
-    provide { TlsNative, std.mem.Arena } {
-        let denied1 = false
-        try {
-            let _s = connect_public("127.0.0.1", 443u32, 1000u32, "".clone())?
-        } catch {
-            _ => denied1 = true
-        }
-        assert denied1
-        let denied2 = false
-        try {
-            let _s = connect_public("localhost", 443u32, 1000u32, "".clone())?
-        } catch {
-            _ => denied2 = true
-        }
-        assert denied2
+test "URL parsing enforces https, rejects userinfo and normalizes path" {
+    let ok = match parse_https_url(" https://API.Example.com:8443/series/1?q=2#frag ") {
+        .Ok(p) => p,
+        .Err(_) => { assert false; HttpsUrlParts { host: "".clone(), port: 0u32, path: "".clone() } },
     }
+    assert ok.host == "api.example.com" && ok.port == 8443u32 && ok.path == "/series/1?q=2"
+    let empty_path = match parse_https_url("https://example.com#x") {
+        .Ok(p) => p,
+        .Err(_) => { assert false; HttpsUrlParts { host: "".clone(), port: 0u32, path: "".clone() } },
+    }
+    assert empty_path.path == "/"
+    assert parse_https_url("http://example.com/").is_err()
+    assert parse_https_url("file:///etc/passwd").is_err()
+    assert parse_https_url("https://user@example.com/").is_err()
+    assert parse_https_url("https://example.com:0/").is_err()
+    assert parse_https_url("https://example.com:70000/").is_err()
+    assert parse_https_url("https://example.com/a\nb").is_err()
+    let v6 = match parse_https_url("https://[::1]:443/a") {
+        .Ok(p) => p,
+        .Err(_) => { assert false; HttpsUrlParts { host: "".clone(), port: 0u32, path: "".clone() } },
+    }
+    assert v6.host == "::1"
+}
+
+test "SSRF host blocking covers private, loopback, link-local and public DNS names" {
+    assert is_blocked_host("")
+    assert is_blocked_host("localhost")
+    assert is_blocked_host("LOCALHOST")
+    assert is_blocked_host("foo.localhost")
+    assert is_blocked_host("127.0.0.1")
+    assert is_blocked_host("10.0.0.5")
+    assert is_blocked_host("172.16.0.1")
+    assert is_blocked_host("172.31.255.255")
+    assert is_blocked_host("192.168.1.10")
+    assert is_blocked_host("169.254.169.254")
+    assert is_blocked_host("0.0.0.0")
+    assert is_blocked_host("::1")
+    assert is_blocked_host("[::1]")
+    assert is_blocked_host("fc00::1")
+    assert is_blocked_host("fd00::1")
+    assert is_blocked_host("fe80::1")
+    assert !is_blocked_host("api.example.com")
+    assert !is_blocked_host("8.8.8.8")
+    assert !is_blocked_host("172.32.0.1")
+    assert !is_blocked_host("2001:4860:4860::8888")
+}
+
+test "source allowlist accepts exact and scoped wildcard hosts only" {
+    let allowed: Vec<str> = normalized_allowed_hosts(["API.Example.com".clone(), "CDN.example.com".clone(), "*.scans.example".clone(), "api.example.com".clone()])
+    assert allowed.len() == 3u64
+    assert url_allowed_for_source("https://api.example.com/search?q=dune", allowed.clone()).is_ok()
+    assert url_allowed_for_source("https://cdn.example.com/x", allowed.clone()).is_ok()
+    assert url_allowed_for_source("https://img.scans.example/x", allowed.clone()).is_ok()
+    assert url_allowed_for_source("http://api.example.com/search", allowed.clone()).is_err()
+    assert url_allowed_for_source("https://evil.example.com/search", allowed.clone()).is_err()
+    assert url_allowed_for_source("https://sub.api.example.com/search", allowed.clone()).is_err()
+    assert url_allowed_for_source("https://api.example.com@evil.example.com/search", allowed.clone()).is_err()
+    assert url_allowed_for_source("https://127.0.0.1/admin", allowed.clone()).is_err()
+    assert url_allowed_for_source("https://localhost/admin", allowed.clone()).is_err()
+    assert url_allowed_for_source("https://notexample.com/x", ["*.example.com".clone()]).is_err()
+}
+
+test "redirect resolution handles absolute, protocol-relative, root, query and relative targets" {
+    let base = "https://asura.example/series/42?old=1"
+    assert resolve_redirect_url(base.clone(), "https://other.example/a") == "https://other.example/a"
+    assert resolve_redirect_url(base.clone(), "//cdn.example/x") == "https://cdn.example/x"
+    assert resolve_redirect_url(base.clone(), "/latest?page=2") == "https://asura.example/latest?page=2"
+    assert resolve_redirect_url(base.clone(), "chapters/7") == "https://asura.example/series/chapters/7"
+    assert resolve_redirect_url(base.clone(), "?page=2") == "https://asura.example/series/42?page=2"
+    assert resolve_redirect_url("https://asura.example".clone(), "cover.jpg") == "https://asura.example/cover.jpg"
+    assert resolve_redirect_url(base.clone(), "") == ""
+}
+
+test "response_location is case-insensitive and redirect header sanitizer drops credentials cross-host" {
+    let hs: Vec<HttpHeader> = [
+        HttpHeader { name: "LoCaTiOn".clone(), value: " /manga/42 ".clone() },
+    ]
+    assert (response_location(hs.view_of()) ?? "") == "/manga/42"
+    let empty: Vec<HttpHeader> = [HttpHeader { name: "location".clone(), value: "   ".clone() }]
+    assert response_location(empty.view_of()) is .None
+    let req: Vec<HttpHeader> = [
+        HttpHeader { name: "Cookie".clone(), value: "session=1".clone() },
+        HttpHeader { name: "Authorization".clone(), value: "Bearer x".clone() },
+        HttpHeader { name: "Accept".clone(), value: "text/html".clone() },
+    ]
+    let same = sanitize_redirect_headers(req.view_of(), "api.example.com", "API.example.com")
+    assert same.len() == 3u64
+    let cross = sanitize_redirect_headers(req.view_of(), "api.example.com", "cdn.example.com")
+    assert cross.len() == 1u64 && cross[0].name == "Accept"
 }

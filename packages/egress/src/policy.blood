@@ -1,0 +1,387 @@
+/// Pure URL, SSRF, allowlist, redirect and HTTP wire policy for Redspine egress.
+/// No capabilities, FFI, clock or network: host transport lives in redspine_egress_tls.
+namespace redspine_egress
+
+priv fn url_lower(s: str) -> str {
+    std.text.ascii_lower_str(s.trim().clone())
+}
+
+fn is_numeric_dotted(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if !(c >= 48u8 && c <= 57u8) && c != 46u8 { return false }
+    }
+    true
+}
+
+fn parse_ipv4_octets(s: str) -> Option<(u64, u64, u64, u64)> {
+    let parts: Vec<str> = s.split(".")
+    if parts.len() != 4u64 { return Option.None }
+    let octets: Vec<u64> = Vec.with_capacity<u64>(4u64)
+    for i in 0..parts.len() {
+        let p: view str = parts[i].trim()
+        if p.len() == 0u64 || p.len() > 3u64 { return Option.None }
+        let n: Option<u64> = try { Option.Some(std.num.parse_u64(p)?) } catch { _ => Option.None }
+        match n {
+            .Some(v) => (),
+            .None => return Option.None,
+        }
+        let nv: u64 = n ?? 0u64
+        if nv > 255u64 { return Option.None }
+        octets.push(nv)
+
+    }
+    if octets.len() != 4u64 { return Option.None }
+    Option.Some((octets[0], octets[1], octets[2], octets[3]))
+}
+
+fn ipv6_first_hextet(s: str) -> Option<u64> {
+    let colon: u64 = s.find(":") ?? s.len()
+    if colon == 0u64 { return Option.None }
+    let head: str = s[0..colon].clone()
+    if head.len() > 4u64 { return Option.None }
+    let v: u64 = 0u64
+    for i in 0..head.len() {
+        let c: u8 = head.byte(i)
+        let d: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u64()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u64()
+        } else {
+            return Option.None
+        }
+        v = v * 16u64 + d
+    }
+    Option.Some(v)
+}
+
+fn is_blocked_ipv4(s: str) -> bool {
+    match parse_ipv4_octets(s) {
+        .Some(o) => {
+            let a: u64 = o.0
+            let b: u64 = o.1
+            if a == 0u64 || a == 10u64 || a == 127u64 { return true }
+            if a == 172u64 && b >= 16u64 && b <= 31u64 { return true }
+            if a == 192u64 && b == 168u64 { return true }
+            if a == 169u64 && b == 254u64 { return true }
+            false
+        },
+        .None => {
+            is_numeric_dotted(s) && (s.starts_with("127.") || s.starts_with("10.") || s.starts_with("192.168.") || s.starts_with("169.254.") || s.starts_with("0.") || s.starts_with("172."))
+        },
+    }
+}
+
+fn is_blocked_ipv6(s: str) -> bool {
+    if !s.contains(":") { return false }
+    if s == "::" || s == "::1" || s.starts_with("::1") { return true }
+    if s == "0:0:0:0:0:0:0:1" || s == "0:0:0:0:0:0:0:0" { return true }
+    if s.starts_with("::ffff:") {
+        let tail: str = s[7u64..s.len()].clone()
+        if is_blocked_ipv4(tail) { return true }
+    }
+    match ipv6_first_hextet(s) {
+        .Some(h) => {
+            if h >= 0xfc00u64 && h <= 0xfdffu64 { return true }
+            if h >= 0xfe80u64 && h <= 0xfebfu64 { return true }
+            false
+        },
+        .None => false,
+    }
+}
+
+/// Blocks loopback, RFC1918, link-local, unspecified and ULA/link-local IPv6 hosts.
+pub fn is_blocked_host(host: str) -> bool {
+    let raw: str = host.trim().clone()
+    if raw.len() == 0u64 { return true }
+    let lower: str = std.text.ascii_lower_str(raw)
+    let trimmed_dot: str = if lower.ends_with(".") { lower[0..lower.len() - 1u64].clone() } else { lower.clone() }
+    if trimmed_dot.len() == 0u64 { return true }
+    if trimmed_dot == "localhost" || trimmed_dot.ends_with(".localhost") { return true }
+    if trimmed_dot == "[::1]" { return true }
+    if trimmed_dot.starts_with("[") && trimmed_dot.ends_with("]") {
+        let inner: str = trimmed_dot[1u64..trimmed_dot.len() - 1u64].clone()
+        if is_blocked_ipv6(inner) { return true }
+        return false
+    }
+    if is_blocked_ipv6(trimmed_dot) { return true }
+    if is_blocked_ipv4(trimmed_dot) { return true }
+    false
+}
+
+/// Parsed HTTPS URL components used by the validated egress path.
+pub struct HttpsUrlParts {
+    pub host: str,
+    pub port: u32,
+    pub path: str,
+}
+
+/// Requires https://, rejects userinfo/control chars, validates port and splits host/path.
+pub fn parse_https_url(url: str) -> Result<HttpsUrlParts, str> {
+    let raw: str = url.trim().clone()
+    if raw.len() < 8u64 { return Result.Err("url must use https://".clone()) }
+    for i in 0..raw.len() {
+        let c: u8 = raw.byte(i)
+        if c < 32u8 || c == 127u8 { return Result.Err("url contains control characters".clone()) }
+    }
+    let scheme: view str = raw[0..8u64]
+    if !scheme.eq_ignore_ascii_case("https://") {
+        return Result.Err("url must use https://".clone())
+    }
+    let rest: str = raw[8u64..raw.len()].clone()
+    if rest.len() == 0u64 { return Result.Err("url is missing a host".clone()) }
+    let auth_end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let c: u8 = rest.byte(i)
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority: str = rest[0..auth_end].clone()
+    if authority.len() == 0u64 { return Result.Err("url is missing a host".clone()) }
+    if authority.contains("@") { return Result.Err("url userinfo is not allowed".clone()) }
+    let host_owned: str = ""
+    let port_val: u64 = 443u64
+    if authority.starts_with("[") {
+        if !authority.contains("]") { return Result.Err("invalid IPv6 host".clone()) }
+        let close: u64 = authority.find("]") ?? authority.len()
+        let after: str = authority[close + 1u64..authority.len()].clone()
+        if after.len() > 0u64 {
+            if !after.starts_with(":") { return Result.Err("invalid host suffix".clone()) }
+            let pstr: str = after[1u64..after.len()].clone()
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(pstr)?) } catch { _ => Option.None }
+            let pn: u64 = match parsed {
+                .Some(n) => n,
+                .None => return Result.Err("invalid port".clone()),
+            }
+            if pn == 0u64 || pn > 65535u64 { return Result.Err("invalid port".clone()) }
+            port_val = pn
+        }
+        host_owned = authority[1u64..close].clone()
+    } else if authority.contains(":") {
+        let colon: u64 = authority.find(":") ?? authority.len()
+        let pstr: str = authority[colon + 1u64..authority.len()].clone()
+        if pstr.len() == 0u64 { return Result.Err("invalid port".clone()) }
+        let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(pstr)?) } catch { _ => Option.None }
+        let pn: u64 = match parsed {
+            .Some(n) => n,
+            .None => return Result.Err("invalid port".clone()),
+        }
+        if pn == 0u64 || pn > 65535u64 { return Result.Err("invalid port".clone()) }
+        port_val = pn
+        host_owned = authority[0..colon].clone()
+    } else {
+        host_owned = authority.clone()
+    }
+    let lower_host: str = url_lower(host_owned)
+    if lower_host.len() == 0u64 || lower_host.len() > 253u64 { return Result.Err("invalid host".clone()) }
+    for i in 0..lower_host.len() {
+        let c: u8 = lower_host.byte(i)
+        if c <= 32u8 || c == 127u8 || c == 47u8 || c == 92u8 || c == 64u8 || c == 63u8 || c == 35u8 {
+            return Result.Err("invalid host".clone())
+        }
+    }
+    let path_part: str = rest[auth_end..rest.len()].clone()
+    let mut_path: str = path_part
+    if mut_path.contains("#") {
+        let f: u64 = mut_path.find("#") ?? mut_path.len()
+        mut_path = mut_path[0..f].clone()
+    }
+    let final_path: str = if mut_path.len() == 0u64 {
+        "/".clone()
+    } else if mut_path.starts_with("/") {
+        mut_path
+    } else {
+        let joined: std.text.Builder = std.text.Builder.with_capacity(mut_path.len() + 1u64)
+        joined.push_str("/")
+        joined.push_str(mut_path)
+        joined.finish()
+    }
+    Result.Ok(HttpsUrlParts { host: lower_host, port: port_val.to_u32(), path: final_path })
+}
+
+/// Enforces https-only, SSRF blocking and exact or scoped-wildcard (*.domain.tld) allowlist membership.
+pub fn url_allowed_for_source(url: str, allowed_hosts: Vec<str>) -> Result<(), str> {
+    let parts: HttpsUrlParts = match parse_https_url(url) {
+        .Ok(p) => p,
+        .Err(e) => return Result.Err(e),
+    }
+    if is_blocked_host(parts.host.clone()) {
+        return Result.Err("url host is blocked".clone())
+    }
+    let host: str = parts.host.clone()
+    for i in 0..allowed_hosts.len() {
+        let allowed: str = allowed_hosts[i].trim().clone()
+        if allowed.len() == 0u64 { continue }
+        let lower_allowed: str = std.text.ascii_lower_str(allowed)
+        if lower_allowed.starts_with("*.") {
+            let suffix: str = lower_allowed[1u64..lower_allowed.len()].clone()
+            if host.len() > suffix.len() && host.ends_with(suffix) {
+                return Result.Ok(())
+            }
+        } else if lower_allowed == host {
+            return Result.Ok(())
+        }
+    }
+    Result.Err("url host is not allowlisted".clone())
+}
+
+/// Lowercases, trims and deduplicates allowlist entries (validation rejects bad entries).
+pub fn normalized_allowed_hosts(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(raw.len())
+    for i in 0..raw.len() {
+        let h: str = url_lower(raw[i].clone())
+        if !out.contains(h.clone()) {
+            out.push(h)
+        }
+    }
+    out
+}
+
+/// Reads the Location header case-insensitively (empty values count as missing).
+pub fn response_location(headers: [redspine_egress.HttpHeader]) -> Option<str> {
+    for i in 0..headers.len() {
+        let h = headers[i]
+        if url_lower(h.name.clone()) == "location" {
+            let value: str = h.value.trim().clone()
+            if value.len() > 0u64 { return Option.Some(value) }
+            return Option.None
+        }
+    }
+    Option.None
+}
+
+fn has_url_scheme(raw: str) -> bool {
+    let pos_opt: Option<u64> = try { Option.Some(raw.find("://")?) } catch { _ => Option.None }
+    let pos: u64 = match pos_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if pos == 0u64 { return false }
+    for i in 0..pos {
+        let c: u8 = raw.byte(i)
+        let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 45u8 || c == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn url_scheme_prefix(url: str) -> str {
+    let pos_opt: Option<u64> = try { Option.Some(url.find("://")?) } catch { _ => Option.None }
+    match pos_opt {
+        .Some(pos) => if pos == 0u64 { "https".clone() } else { url[0..pos].clone() },
+        .None => "https".clone(),
+    }
+}
+
+fn url_origin_prefix(url: str) -> str {
+    let scheme_pos_opt: Option<u64> = try { Option.Some(url.find("://")?) } catch { _ => Option.None }
+    let scheme_end: u64 = match scheme_pos_opt {
+        .Some(pos) => pos + 3u64,
+        .None => return "".clone(),
+    }
+    let end: u64 = url.len()
+    for i in scheme_end..url.len() {
+        let c: u8 = url.byte(i)
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            end = i
+            break
+        }
+    }
+    url[0..end].clone()
+}
+
+fn url_without_query_fragment(url: str) -> str {
+    let end: u64 = url.len()
+    for i in 0..url.len() {
+        let c: u8 = url.byte(i)
+        if c == 63u8 || c == 35u8 {
+            end = i
+            break
+        }
+    }
+    url[0..end].clone()
+}
+
+fn url_directory_prefix(url: str) -> str {
+    let clean: str = url_without_query_fragment(url)
+    let scheme_pos: Option<u64> = try { Option.Some(clean.find("://")?) } catch { _ => Option.None }
+    let scheme_end: u64 = match scheme_pos {
+        .Some(pos) => pos + 3u64,
+        .None => 0u64,
+    }
+    let found: u64 = 0u64
+    let i: u64 = clean.len()
+    while i > scheme_end {
+        i -= 1u64
+        if clean.byte(i) == 47u8 {
+            found = i + 1u64
+            break
+        }
+    }
+    if found == 0u64 {
+        let origin: str = url_origin_prefix(clean)
+        if origin.len() == 0u64 { return "/".clone() }
+        let b: std.text.Builder = std.text.Builder.with_capacity(origin.len() + 1u64)
+        b.push_str(origin)
+        b.push_str("/")
+        return b.finish()
+    }
+    clean[0..found].clone()
+}
+
+/// Resolves an HTTP Location value (absolute, protocol-relative, root or relative) against the current URL.
+pub fn resolve_redirect_url(current_url: str, location: str) -> str {
+    let base: str = current_url.trim().clone()
+    let loc: str = location.trim().clone()
+    if loc.len() == 0u64 { return "".clone() }
+    if loc.starts_with("//") {
+        let scheme: str = url_scheme_prefix(base)
+        let b: std.text.Builder = std.text.Builder.with_capacity(scheme.len() + loc.len() + 1u64)
+        b.push_str(scheme)
+        b.push_str(":")
+        b.push_str(loc)
+        return b.finish()
+    }
+    if has_url_scheme(loc) { return loc }
+    if loc.starts_with("/") {
+        let origin: str = url_origin_prefix(base)
+        if origin.len() == 0u64 { return loc }
+        let b: std.text.Builder = std.text.Builder.with_capacity(origin.len() + loc.len())
+        b.push_str(origin)
+        b.push_str(loc)
+        return b.finish()
+    }
+    if loc.starts_with("?") {
+        let path_only: str = url_without_query_fragment(base)
+        let b: std.text.Builder = std.text.Builder.with_capacity(path_only.len() + loc.len())
+        b.push_str(path_only)
+        b.push_str(loc)
+        return b.finish()
+    }
+    if loc.starts_with("#") { return base }
+    let dir: str = url_directory_prefix(base)
+    let b: std.text.Builder = std.text.Builder.with_capacity(dir.len() + loc.len())
+    b.push_str(dir)
+    b.push_str(loc)
+    b.finish()
+}
+
+/// Drops Cookie/Authorization headers when a redirect crosses host origins.
+pub fn sanitize_redirect_headers(headers: [HttpHeader], from_host: str, to_host: str) -> Vec<HttpHeader> {
+    let out: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    let cross: bool = url_lower(from_host) != url_lower(to_host)
+    for i in 0..headers.len() {
+        let h = headers[i]
+        if cross {
+            let hn = url_lower(h.name.clone())
+            if hn == "cookie" || hn == "authorization" { continue }
+        }
+        out.push(HttpHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    out
+}
