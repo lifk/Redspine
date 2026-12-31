@@ -1,6 +1,6 @@
 # Redspine Codebase Map (Agent Onboarding Guide)
 
-Last updated: **2026-12-31** (Blood **v0.0.28**, migration **24**, post-M62 modularization + Android IME/async-reader fixes).
+Last updated: **2027-01-01** (Blood **v0.0.29**, migration **24**, M63 upgrade).
 
 Use this guide alongside [`blood-reference.md`](blood-reference.md) and [`AGENTS.md`](../../AGENTS.md) to navigate the repository quickly without scanning multi-thousand-line files.
 
