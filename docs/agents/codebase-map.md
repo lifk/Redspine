@@ -50,7 +50,7 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 | File | Responsibility |
 |---|---|
 | `model.blood` | Core enums (`Screen`, `Platform`, `Await`), `Outbox` (64-item FIFO queue), DTO structs, and `struct Model` (with nested domain slices for notices, upload and offline/storage state) |
-| `model_state.blood` | Domain state slices (`NoticesState`, `UploadState`, `OfflineState`, `AuthState`) extracted from the flat Model |
+| `model_state.blood` | Domain state slices (`NoticesState`, `UploadState`, `OfflineState`, `AuthState`, `ReaderPrefsState`, `OptionsState`) extracted from the flat Model |
 | `model_offline.blood` | `OfflineDownload`, download queue/retry/pause/delete/range-delete, and offline manifest JSON |
 | `model_parsers.blood` | URL/JSON encoders, query builders, JSON response parsers, `builtin_source_templates()`, and pure display helpers |
 | `model_reader.blood` | Chapter CRUD/filter/sort, shared chapter reader state machine (vertical/paged/spread/zoom/pan/progress), physical read status |
