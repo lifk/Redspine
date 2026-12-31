@@ -30,8 +30,13 @@ struct JsHttpCacheEntry {
     expires_ms: u64,
 }
 
+pub const JS_CACHE_MAX_ENTRIES: u64 = 256u64;
+pub const JS_CACHE_MAX_BODY_BYTES: u64 = 2_097_152u64;
+pub const JS_CACHE_MAX_TOTAL_BYTES: u64 = 67_108_864u64;
+
 struct JsHttpCacheState {
     entries: Vec<JsHttpCacheEntry>,
+    total_bytes: u64 = 0u64,
 }
 
 pub shareable service ServerEnv {
@@ -192,33 +197,46 @@ pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: 
     }
 
     fn js_cache_put(key: str, status: u16, body: Vec<u8>, now_ms: u64, ttl_ms: u64) {
-        if body.len() > 524_288u64 || ttl_ms == 0u64 { return }
+        let body_len: u64 = body.len()
+        if body_len > JS_CACHE_MAX_BODY_BYTES || ttl_ms == 0u64 { return }
         std.sync.Mutex.with<JsHttpCacheState, ()>(js_cache, |mut c: JsHttpCacheState| {
             let exp: u64 = now_ms + ttl_ms
-            for i in 0..c.entries.len() {
-                if c.entries[i].key == key {
-                    c.entries[i] = JsHttpCacheEntry { key: key.clone(), status: status, body: body.clone(), expires_ms: exp }
-                    return
+            let total: u64 = c.total_bytes
+            let i: u64 = 0u64
+            while i < c.entries.len() {
+                if c.entries[i].key == key || now_ms >= c.entries[i].expires_ms {
+                    let removed_opt: Option<JsHttpCacheEntry> = try {
+                        Option.Some(c.entries.remove(i)?)
+                    } catch {
+                        _ => Option.None
+                    }
+                    match removed_opt {
+                        .Some(removed) => {
+                            let rl: u64 = removed.body.len()
+                            if total >= rl { total = total - rl } else { total = 0u64 }
+                        },
+                        .None => { i += 1u64 },
+                    }
+                } else {
+                    i += 1u64
                 }
             }
-            if c.entries.len() >= 256u64 {
-                let kept: Vec<JsHttpCacheEntry> = Vec.with_capacity<JsHttpCacheEntry>(256u64)
-                for i in 0..c.entries.len() {
-                    if now_ms < c.entries[i].expires_ms {
-                        kept.push(c.entries[i].clone())
-                    }
+            while c.entries.len() >= JS_CACHE_MAX_ENTRIES || (c.entries.len() > 0u64 && total + body_len > JS_CACHE_MAX_TOTAL_BYTES) {
+                let dropped_opt: Option<JsHttpCacheEntry> = try {
+                    Option.Some(c.entries.remove(0u64)?)
+                } catch {
+                    _ => Option.None
                 }
-                if kept.len() >= 256u64 {
-                    let trimmed: Vec<JsHttpCacheEntry> = Vec.with_capacity<JsHttpCacheEntry>(192u64)
-                    for i in 64u64..kept.len() {
-                        trimmed.push(kept[i].clone())
-                    }
-                    c.entries = trimmed
-                } else {
-                    c.entries = kept
+                match dropped_opt {
+                    .Some(dropped) => {
+                        let dl: u64 = dropped.body.len()
+                        if total >= dl { total = total - dl } else { total = 0u64 }
+                    },
+                    .None => break,
                 }
             }
             c.entries.push(JsHttpCacheEntry { key: key.clone(), status: status, body: body.clone(), expires_ms: exp })
+            c.total_bytes = total + body_len
         })
     }
 }

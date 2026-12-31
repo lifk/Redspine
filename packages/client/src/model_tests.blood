@@ -3215,6 +3215,46 @@ test "source browse popular latest pagination and search tabs" {
     assert model.source_results.len() == 1u64 && !model.source_browse_has_more
 }
 
+test "source browse infinite scroll auto-loads next page, queues chapters, and retries failed pages" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse, csrf: "csrf-src".clone(), source_active_id: "manga-a".clone(), source_browse_tab: "popular".clone(), source_browse_page: 1u64, source_browse_has_more: true }
+    model.source_results = [
+        redspine_client.model.SourceSearchResult { source_id: "manga-a".clone(), remote_id: "r1".clone(), title: "Dune".clone() },
+    ]
+    assert model.maybe_load_more_source_feed()
+    assert model.source_feed_busy && model.source_browse_busy
+    let p2 = unwrap_req(move model.outbox.take())
+    assert p2.kind == redspine_client.model.Await.SourcePopular && redspine_client.model.field_u64(parse_val(p2.body), "page") == 2u64
+    assert !model.maybe_load_more_source_feed()
+
+    model.select_source_result("r1")
+    assert model.source_chapters_busy && model.source_browse_busy && model.source_chapters_error == ""
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"feed\":\"popular\",\"page\":2,\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r2\",\"title\":\"Beta\"}]}")
+    assert model.source_results.len() == 2u64 && model.source_browse_page == 2u64 && model.source_browse_has_more
+    assert !model.source_feed_busy && model.source_chapters_busy && model.source_browse_busy
+    let creq = unwrap_req(move model.outbox.take())
+    assert creq.kind == redspine_client.model.Await.SourceChapters
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"remote_id\":\"r1\",\"chapters\":[{\"source_id\":\"manga-a\",\"remote_id\":\"c1\",\"chapter_number\":1.0,\"chapter_label\":\"Ch. 1\"}]}")
+    assert !model.source_chapters_busy && !model.source_browse_busy && model.source_chapters.len() == 1u64
+
+    model.close_source_result()
+    assert model.maybe_load_more_source_feed()
+    let p3 = unwrap_req(move model.outbox.take())
+    assert redspine_client.model.field_u64(parse_val(p3.body), "page") == 3u64
+    model.on_response(502u32, "{\"detail\":\"upstream down\"}")
+    assert model.source_browse_error == "upstream down" && !model.source_browse_busy && !model.source_feed_busy
+    assert !model.maybe_load_more_source_feed() && model.outbox.take() is .None
+
+    model.retry_source_feed()
+    assert model.source_feed_busy && model.source_results.len() == 2u64
+    let retry = unwrap_req(move model.outbox.take())
+    assert redspine_client.model.field_u64(parse_val(retry.body), "page") == 3u64
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"feed\":\"popular\",\"page\":3,\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r3\",\"title\":\"Gamma\"}]}")
+    assert model.source_results.len() == 3u64 && model.source_browse_page == 3u64 && model.source_browse_error == ""
+
+    model.source_browse_tab = "search".clone()
+    assert !model.maybe_load_more_source_feed()
+}
+
 test "source result selection closes before leaving SourceBrowse" {
     let model = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse, csrf: "csrf-src".clone(), source_active_id: "manga-a".clone() }
     model.source_results = [

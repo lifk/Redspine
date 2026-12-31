@@ -1506,6 +1506,16 @@ fn log_reader_transitions(mut h: AppHost) needs { AndroidPlatform } {
     }
 }
 
+fn maybe_trigger_source_infinite_scroll(mut h: AppHost) -> bool needs { ui.WindowHost } {
+    if h.client.screen != redspine_client.model.Screen.SourceBrowse { return false }
+    if h.client.reader_open || h.client.source_selected_remote_id.len() > 0u64 { return false }
+    let prefetch_margin = redspine_client.ui.source_browse_prefetch_margin(h.client.source_results.len())
+    if !redspine_client.ui.source_browse_sentinel_reached(h.client_surface.inner.window, h.client.view_rev, prefetch_margin) { return false }
+    if !h.client.maybe_load_more_source_feed() { return false }
+    h.client_surface.inner.window.invalidate()
+    true
+}
+
 fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: bool, quiet_scroll: bool, kind: u32) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, AndroidImgQ, AndroidGpu } {
     log_reader_transitions(mut h)
     sync_fullscreen(mut h, h.client.reader_open)
@@ -1632,9 +1642,13 @@ fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: bool, qu
         if maybe_apply_reader_jump(mut h) {
             h.client_surface.step(h.client, handle)
         }
+        let source_triggered = maybe_trigger_source_infinite_scroll(mut h)
+        if source_triggered {
+            h.client_surface.step(h.client, handle)
+        }
         h.client_surface.show(handle)
         let req = client_surface_requests(mut h)
-        if quiet_scroll || h.covers_dirty || h.covers_pending || h.client_req_pending != 0u64 || h.open_stage != 0u8 || h.update_check_req != 0u64 {
+        if quiet_scroll || source_triggered || h.covers_dirty || h.covers_pending || h.client_req_pending != 0u64 || h.open_stage != 0u8 || h.update_check_req != 0u64 {
             req = req | ui.android.REQ_WANTS_FRAME
         }
         if h.media_stage != MediaStage.None { req = req | ui.android.REQ_WANTS_FRAME }
@@ -1653,18 +1667,22 @@ fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: bool, qu
     if maybe_apply_reader_jump(mut h) {
         h.client_surface.step(h.client, handle)
     }
+    let source_triggered = maybe_trigger_source_infinite_scroll(mut h)
+    if source_triggered {
+        h.client_surface.step(h.client, handle)
+    }
     h.client_surface.show(handle)
     let still_moving = ui.Scene.wants_frame_now(h.client_surface.inner.window)
     let media_active = h.media_stage != MediaStage.None
     if is_tick && still_moving && !media_active {
         // Animation frames only advance motion: skip network, covers, media and status work.
         let anim_req = client_surface_requests(mut h)
-        if h.client_req_pending != 0u64 || h.update_check_req != 0u64 { return anim_req | ui.android.REQ_WANTS_FRAME }
+        if source_triggered || h.client_req_pending != 0u64 || h.update_check_req != 0u64 { return anim_req | ui.android.REQ_WANTS_FRAME }
         return anim_req
     }
     let pre_drawn = zoom_changed || pan_changed
     let changed = pre_drawn
-    let post_changed = false
+    let post_changed = source_triggered
     let cover_changed = false
     if h.client.reader_open && h.client.reader_pages.len() > 0u64 && !quiet_scroll && !gesture_active {
         h.client.reader_progress_flush(h.state.now_ns, true)

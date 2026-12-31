@@ -378,7 +378,7 @@
 
 ### P5.2 Rich source browsing, filters and source settings — `[TODO]`
 **Requirements**
-- SourceBrowse parity: Popular/Latest/Search, load-more pagination, grid/list modes, column/density preference, hide-in-library or clear in-library badge, sort/filter preservation, refresh/retry.
+- SourceBrowse parity: Popular/Latest/Search, infinite-scroll pagination, grid/list modes, column/density preference, hide-in-library or clear in-library badge, sort/filter preservation, refresh/retry.
 - Descriptor filter schema expansion: text, single-select, checkbox-group, excludable checkbox-group, tri-state/switch, multi-text/autocomplete where feasible; per-source filter defaults persisted; filter sheet Reset/Apply/count; URL placeholder expansion server-side.
 - Per-source settings (language/display/filter prefs/custom headers? if safe), source-level incognito/hide, last-read chapter marker; login-required sources deferred to P5.4.
 - SourceBrowse/detail error handling, timeout/cancel, offline/queue behavior.

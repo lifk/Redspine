@@ -11,7 +11,7 @@ These declarative source descriptors are **not** pre-installed or enabled on the
 | `mangakakalot.json` | `mangagoku.com` (MangaKakalot) | `manga` | mixed `html` + `json` | Keiyoushi `mangakakalot` / MangaBox; HTML search/feeds/pages + JSON chapter API |
 | `mangadex.json` | `api.mangadex.org` | `manga` | `json` | Keiyoushi `src/all/mangadex`; MangaDex JSON API + uploads CDN |
 | `hentai2read.json` | `hentai2read.com` | `manga` | `html` + embedded JSON pages | Live Inertia/React site (upstream Keiyoushi Hentai2Read selectors predate the redesign); NSFW |
-| `hitomi-la.json` | `hitomi.la` | `manga` | `js` (PsychoScript) | Tier-2 confined JS plugin: binary `nozomi` Range feeds, SHA-256 B-tree search, `galleries/<id>.js`, `gg.js` subdomain/hash routing, WebP covers + AVIF pages; NSFW |
+| `hitomi-la.json` | `hitomi.la` | `manga` | `js` (PsychoScript) | Tier-2 confined JS plugin: 6-item feed pages, binary `nozomi` Range feeds, SHA-256 B-tree search, `galleries/<id>.js`, `gg.js` subdomain/hash routing, WebP covers + AVIF pages; NSFW |
 
 All 8 opt-in descriptors above are validated in `api_tests.blood` and included in `builtin_source_templates()` (disabled by default).
 
