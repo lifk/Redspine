@@ -70,7 +70,7 @@ def main():
         m.click("button[aria-label='More']")
         ws.wait_for(m, lambda s: ws.control(s, "button:Options"), "more for options")
         m.click("button[aria-label='Options']")
-        st = ws.wait_for(m, lambda s: "General & Updates" in s["screenText"] and "Sources & Plugins" in s["screenText"] and "Metadata & Requests" in s["screenText"], "phone options menu")
+        st = ws.wait_for(m, lambda s: "Reader & library" in s["screenText"] and "Sources & Plugins" in s["screenText"] and "Metadata & Requests" in s["screenText"], "phone options menu")
         capture(m, 390, 844, "options")
         m.click("button[aria-label*='Sources & Plugins']")
         st = ws.wait_for(m, lambda s: "← Options" in s["screenText"] and "Sources & Plugins" in s["screenText"], "phone options sources")
