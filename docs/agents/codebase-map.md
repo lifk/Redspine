@@ -103,6 +103,7 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 
 ### Other packages & operational directories
 
+- `packages/protocol/`: Pure (`caps: []`) shared route registry (`RouteSpec`: id/method/path/auth class/body plan/response surface), lookup/path helpers and policy tests (`redspine_protocol`); drives server route registration, default-deny credential guard, and CSP/cache classification.
 - `packages/store/`: Core SQLite schema (migrations 1–6), FTS5 search, and store helpers (`redspine_store`).
 - `packages/sync-engine/`: Pure-Blood reading sync state machine, canonical HLC/op replay, and conflict resolution (`redspine_sync_engine`).
 - `packages/sync-store/`: Pure-Blood sync op codec, persistence, replay, snapshot JSON, full-fidelity `state_snapshot` hydration (replays only the tail after `snapshot_seq`), and archive/compaction (`redspine_sync_store`).

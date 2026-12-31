@@ -173,7 +173,7 @@ def check_artifacts() -> int:
     artifacts = [
         (
             "packages/web/web/surface.wasm",
-            ["packages/client/src", "packages/web/src", "packages/web/package.blood", "workspace.blood", "package.lock"],
+            ["packages/client/src", "packages/web/src", "packages/web/package.blood", "package.lock"],
             "cd packages/web && blood build redspine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm",
         ),
         (
@@ -185,7 +185,7 @@ def check_artifacts() -> int:
                 "packages/android/pdfium_shim.c", "packages/android/package.blood",
                 "packages/android/host", "packages/android/core", "packages/android/vendor",
                 "packages/epub", "packages/client/src", "packages/client/package.blood",
-                "workspace.blood", "package.lock",
+                "package.lock",
             ],
             "cd packages/android && ./build-apk.sh",
         ),
