@@ -1,6 +1,6 @@
 # Redspine Codebase Map (Agent Onboarding Guide)
 
-Last updated: **2026-12-30** (Blood **v0.0.28**, migration **23**, post-M62 modularization).
+Last updated: **2026-12-31** (Blood **v0.0.28**, migration **24**, post-M62 modularization + Android IME/async-reader fixes).
 
 Use this guide alongside [`blood-reference.md`](blood-reference.md) and [`AGENTS.md`](../../AGENTS.md) to navigate the repository quickly without scanning multi-thousand-line files.
 
@@ -76,10 +76,10 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 |---|---|
 | **Entrypoint & router** | `main.blood` (CLI flags `--port`, `--job-worker`, `--job-run-id`, 500ms ticker), `api.blood` (route IDs, auth middleware, `AssetStream` pull, `RedspineRoutes`, security headers) |
 | **Domain HTTP handlers** | `auth_api.blood` (setup/login/logout/me/pairing/devices), `works_api.blood` (catalog/work detail/create/refresh overrides), `chapters_api.blood` (work chapters + CBZ asset pages), `sources_api.blood` (source plugins CRUD/search/feeds/image proxy/sync), `sync_api.blood`, `reading_api.blood`, `metadata_api.blood`, `tracker_api.blood`, `uploads.blood`, `static_admin.blood` |
-| **Data & schema** | `db.blood` (migrations 7–23; 1–6 in `packages/store`), `model.blood` (DTOs/problem JSON), `auth_store.blood` (Argon2id/sessions/devices/rate limiter), `catalog.blood`, `detail.blood`, `chapters.blood`, `organize.blood`, `personal.blood`, `history.blood`, `updates.blood`, `stats.blood`, `duplicates.blood`, `taxonomy.blood`, `export.blood`, `backup.blood`, `settings.blood` |
-| **Ingest, covers & sources** | `cbz.blood` (CBZ ZIP + `ComicInfo.xml` + dimension sniff), `covers.blood` (fetch/variants/ETag), `inbox.blood` (watched `REDSPINE_INBOX_DIR`), `sources.blood` (declarative JSON runner + SSRF/redirect checks), `sources_html.blood` (HTML/CSS selector runner), `source_cookies.blood` (persistent cookie jar), `metadata_store.blood` |
+| **Data & schema** | `db.blood` (migrations 7–24; 1–6 in `packages/store`), `model.blood` (DTOs/problem JSON), `auth_store.blood` (Argon2id/sessions/devices/rate limiter), `catalog.blood`, `detail.blood`, `chapters.blood`, `organize.blood`, `personal.blood`, `history.blood`, `updates.blood`, `stats.blood`, `duplicates.blood`, `taxonomy.blood`, `export.blood`, `backup.blood`, `settings.blood` |
+| **Ingest, covers & sources** | `cbz.blood` (CBZ ZIP + `ComicInfo.xml` + dimension sniff), `covers.blood` (fetch/variants/ETag), `inbox.blood` (watched `REDSPINE_INBOX_DIR`), `sources.blood` (declarative JSON runner + SSRF/redirect checks), `sources_html.blood` (HTML/CSS selector runner), `sources_js.blood` (confined PsychoScript JS runner), `source_cookies.blood` (persistent cookie jar), `metadata_store.blood` |
 | **Jobs, acquisition & sandbox** | `jobs.blood` (durable queue, lease/retry/cancel, isolated worker dispatch), `sandbox.blood` + `sandbox_shim.c` (fail-closed Linux Landlock + libsodium secretbox FFI), `acquire.blood`, `acquire_protocol.blood`, `acquire_extract.blood`, `tracker.blood`, `tracker_sync.blood`, `kdf.blood` |
-| **Tests** | `api_tests.blood`, `sources_tests.blood`, `sources_html_tests.blood`, `source_cookie_tests.blood`, `cbz_tests.blood`, `kdf_tests.blood`, `model_tests.blood`, plus live Python suites (`live_test.py`, `live_ingest_test.py`, `live_sync_test.py`, `live_acquire_test.py`, `live_metadata_test.py`) |
+| **Tests** | `api_tests.blood`, `sources_tests.blood`, `sources_html_tests.blood`, `sources_js_tests.blood`, `source_cookie_tests.blood`, `cbz_tests.blood`, `kdf_tests.blood`, `model_tests.blood`, plus live Python suites (`live_test.py`, `live_ingest_test.py`, `live_sync_test.py`, `live_acquire_test.py`, `live_metadata_test.py`) |
 
 ### `packages/web/` (`redspine_web` — WebView WASM host)
 
@@ -116,7 +116,43 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 
 ---
 
-## 3. Cookbook: Where to Make Common Changes
+## 3. Android Runtime & Host Boundaries
+
+### Text Input & IME Pipeline
+
+Redspine does **not** implement `InputConnection.commitText` / `deleteSurroundingText` in Java. `RedspineActivity.java` installs a hidden 1×1 `RpTextInputEditText` (`EditText`, added to the `DecorView` by `rpInstallTextInput`) so Android's IME creates and drives a real `InputConnection` on that view. The bridge is:
+
+`RedspineActivity.java` (`RpTextInputEditText` `TextWatcher` / `onSelectionChanged` / Enter `dispatchKeyEvent` → `rpOnTextInputChanged` grapheme diff → `rpNativeEditorSelect` / `rpNativeEditorReplace` / `rpNativeEditorKey(13)`) → `packages/android/host/pkg/ui/android/host/native_activity.c` (`blood_android_jni_editor_host` / `_select` / `_replace` / `_key` → `blood_android_dispatch_pinned`) → `abi.blood` `blood_android_event` (`android_event`) → `ui.android.route` (`ui.ios.route`) → focused field in either `redspine_client` or `redspine_android_core`.
+
+Key details:
+- Java→native edits become wire events: selection is `BLOOD_ANDROID_EV_SELECT` (`256`, matching `ui.ios.EV_SELECT`, UTF-16 offsets), UTF-8 code points are `BLOOD_ANDROID_EV_TEXT` (one scalar per event), backspace is `BLOOD_ANDROID_EV_KEY` + `UI_KEY_BACKSPACE`, Enter is `UI_KEY_ENTER`. `ui.ios.route` intercepts `EV_SELECT` with `select_utf16` before normal field dispatch; `EV_TEXT` / `EV_KEY` drive the focused `TextField`.
+- Native→Java state sync: `blood_ui_a11y_update` detects `ui.ios.Surface.push_editor`'s lone zero-area `TextField` node (role `8`, value bytes + UTF-16 selection) and calls `blood_android_jni_editor_state` → Java `rpSetEditorState`, guarded by `rpTextInputSyncing` / `rpTextInputApplying` and queued pending updates so IME edits do not loop.
+- `rpShowTextInput` / `rpHideTextInput` are the IME visibility path (called by `blood_android_jni_keyboard` on the `EditText`); `native_surface_requests` / `client_surface_requests` advertise a `4096`-byte editor budget while `ime_cursor.active`.
+- Hardware keys and Back still arrive through `AInputQueue` (`blood_android_on_input` → `blood_android_handle_key` / `blood_android_handle_character_key`): printable keys → `BLOOD_ANDROID_EV_TEXT`, named keys → `BLOOD_ANDROID_EV_KEY` (Back → Escape; `RpTextInputEditText.dispatchKeyEvent` intercepts Enter for the active editor). This is the fallback for physical keyboards; IME text never traverses `AInputQueue`.
+- `android_event` builds `ui.engine.HostEvent` and routes by mode: paired shared UI (including the shared online chapter reader) uses `handle_client_event` → `h.client_surface` (`redspine_client`); native pairing and the native EPUB/PDF reader use `h.surface` (`redspine_android_core`). `EV_KEY` `27` in shared UI calls `client.handle_back()`.
+
+### Vendored Host Override (do not grep `.blood/pkgs/`)
+
+`packages/android/package.blood` compiles the C host from **`packages/android/host/`**: `Ffi.common.Link.c_sources` lists `host/bridge.c` plus `host/pkg/ui/android/host/{native_activity,vulkan_android,vulkan_text_android,text_android,text_atlas_android,bootstrap_android}.c`, includes `host/pkg/ui` and `host/pkg/ui/android`, and defines `-DANativeActivity_onCreate=blood_redspine_native_activity_on_create`. `host/bridge.c` re-exports `blood_redspine_activity_entry` to `AndroidActivityEntry.on_create` → `@export("ANativeActivity_onCreate") native_activity_on_create` in `abi.blood`.
+
+These files are a locally patched copy of Blood's `pkg/ui/android` host (refreshed from upstream on each Blood upgrade). Cached copies under `.blood/pkgs/` / toolchain package caches are **not compiled**; `spikes/s4-android/host/` is historical only. Inspect and edit `packages/android/host/` when debugging IME, gestures, renderer, a11y, or window-host behavior. Preserve Redspine's local hooks across upgrades: bridge symbol rename, a11y/announce bridge, editor state sync, fling/pinch/double-tap reader gestures, external texture slots, `WindowHost` adopt/capabilities shims, and the `redspine_android_platform_set_vm` / `set_activity` hooks.
+
+### Async Reader State Machine
+
+- **Open stages (`AppHost.open_stage`)**: `1` GET work detail; `2` GET asset file (atomically cached at `files/books/<asset>.<ext>`); `3` GET reading resume/annotations; `4` incremental EPUB parse/layout. `process_pending_host` → `open_poll_stage` is called on events and, at the top of an `EV_TICK` when `open_stage != 0` (`had_open_stage`). Stage 4 alternates incremental parser steps (`redspine_android_core.epub.step_epub_parse(..., 2)`), then layout steps (`reader.step_reader_book_build(..., 2)`), at most `2` spine items per call, so large books never parse/layout on the UI thread in one go. Completion calls `open_loaded_reader` (`ReaderLoaded`), clears `open_stage`, and triggers `sync_reader_images`.
+- **`pdf_sync` job invariants**: the three single-slot handles `pdf_open_job`, `pdf_content_job`, `pdf_render_job` come from `Pdfium.async_*` (`pdfium_shim.c`) and are polled on frame ticks in reader mode and on non-tick events. A `0` poll status is pending and keeps `REQ_WANTS_FRAME`; a finished job clears its handle. `pdf_doc_path` is set when `async_open_path` starts and **kept** while the open is in flight (and after failure) so ticks do not cancel/restart the same open; only a changed `pdf_path` calls `pdf_close_doc` (cancel+wait/release render → content → open, then `Pdfium.close`) and starts a new open. On open success, `Pdfium.page_count` is validated against server `reader_total` (`pdf_page_count_matches` / `PdfPageCountMismatch`), then `async_content_start` extracts TOC + per-page text (`pdf_finish_content` → `PdfContentLoaded`). When `pdf_needs_image`, `async_render_start` renders `page`/`zoom`/`pan` at max dim `1024` (`2048` above `100%` zoom); on completion the RGBA pixels are uploaded via `pdf_upload_image` → `PdfPageReady` only if the page is still current, otherwise the stale result is released. Leaving PDF (`!state_pdf`) closes the doc and releases `pdf_image`.
+- **Frame requests**: `native_surface_requests` ORs `REQ_WANTS_FRAME` whenever `open_stage != 0`, any `pdf_*_job != 0`, or `images_busy`; `sync_reader_images` decodes/upload at most `1` image on busy ticks / `2` per tick or event and keeps `images_busy` while work remains.
+- **`AndroidImgQ` (async covers/pages)**: pthread queue in `android_platform_shim.c` (`4` workers, `48`-slot pending + ready rings, desired-key ranks published by `AndroidImgQ.retain`; rank-0 current page downloads alone first). `sync_client_covers` builds `ui.covers_payload`, enqueues missing slots via `AndroidImgQ.enqueue` (`slot`, key, URL, bearer, CA, max_dim, crop_y/crop_h), and `poll_async_imgq` detaches RGBA and uploads zero-copy through `AndroidGpu.upload_external_owned`. Reader pages decode at `1536` px (`2048` for the zoomed current page), covers at `256` px; tall webtoon strips use `BitmapRegionDecoder` + disk/strip caches. Failed keys stay in `client_cover_tried` for retry; leaving the reader calls `AndroidImgQ.clear()`. `AndroidImgQ.busy()` feeds `covers_pending` and `REQ_WANTS_FRAME`.
+- **Shared reader loop**: `client_frame_and_requests` handles ticks: within a `140 ms` quiet-scroll window it skips network/media/status I/O and only renders/polls image uploads; otherwise it runs `AndroidImgQ` polls, reader scroll/restore/jump tokens, auto-scroll, and `AndroidPlatform.poll_reader_zoom/pan_x/pan_y` gestures.
+
+### Telemetry & Debugging
+
+- Android subsystem logs: `adb logcat -s RedspineInput:D RedspineReader:D RedspinePdf:D RedspineNet:D` (plus existing tags `RedspineJob` for `JobService`/refresh scheduling, `RedspinePlatform` for JNI/HTTPS/`AndroidImgQ` warnings in `android_platform_shim.c`, and `BloodAndroid` for the vendored host/Vulkan/text logs).
+- Server diagnostics are written to stderr with `[redspine.job]` (enqueue/claim/retry/worker), `[redspine.acquire]` (IRC/DCC/search/download), and `[redspine.sandbox]` (Landlock) prefixes, alongside `redspine_server:` lifecycle/Landlock lines such as `worker Landlock confinement failed`, `worker Landlock confinement self-check failed`, and `continuing worker WITHOUT Landlock (REDSPINE_WORKER_ALLOW_UNSANDBOXED set)`.
+
+---
+
+## 4. Cookbook: Where to Make Common Changes
 
 1. **Add a server HTTP endpoint:**
    - Add a `ROUTE_*` constant and register it in `RedspineRoutes.routes` + `on_request` in [`packages/server/src/api.blood`](../../packages/server/src/api.blood).
@@ -136,7 +172,7 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 
 ---
 
-## 4. Critical Invariants & Traps
+## 5. Critical Invariants & Traps
 
 - **External image slot map (`packages/client/src/ui.blood`):**
   - `1..20`: catalog/library grid covers
