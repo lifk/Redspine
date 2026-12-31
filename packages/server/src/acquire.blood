@@ -226,13 +226,42 @@ pub enum AcqError {
     Config { reason: str }
     Timeout { phase: str }
     Eof { phase: str }
-    Protocol { reason: str }
-    Policy { reason: str }
+    Protocol { phase: str, reason: str }
+    Policy { phase: str, reason: str }
     Tls { reason: str }
     NoResults
     Extract { reason: str }
-    Network { reason: str }
-    Storage { reason: str }
+    Network { phase: str, reason: str }
+    Storage { phase: str, reason: str }
+}
+
+fn acq_phase_base(phase: str) -> str {
+    if phase == "tls_connect" || phase == "connect" {
+        "connect".clone()
+    } else if phase == "results" || phase.starts_with("results") || phase == "register" || phase == "names" || phase == "wait_offer" || phase == "offer" || phase == "search" || phase == "irc_write" {
+        "search".clone()
+    } else if phase == "book" || phase.starts_with("book") || phase == "dcc" || phase.starts_with("dcc") || phase == "download" {
+        "dcc".clone()
+    } else if phase == "extract" || phase == "stage" || phase == "config" || phase == "request" || phase == "payload" {
+        phase.clone()
+    } else {
+        phase.clone()
+    }
+}
+
+pub fn AcqError.phase(e: view AcqError) -> str {
+    match e {
+        AcqError.Config { .. } => "config".clone(),
+        AcqError.Timeout { phase } => acq_phase_base(phase.clone()),
+        AcqError.Eof { phase } => acq_phase_base(phase.clone()),
+        AcqError.Protocol { phase, .. } => acq_phase_base(phase.clone()),
+        AcqError.Policy { phase, .. } => acq_phase_base(phase.clone()),
+        AcqError.Tls { .. } => "connect".clone(),
+        AcqError.NoResults => "search".clone(),
+        AcqError.Extract { .. } => "extract".clone(),
+        AcqError.Network { phase, .. } => acq_phase_base(phase.clone()),
+        AcqError.Storage { phase, .. } => acq_phase_base(phase.clone()),
+    }
 }
 
 pub fn AcqError.message(e: view AcqError) -> str {
@@ -240,14 +269,18 @@ pub fn AcqError.message(e: view AcqError) -> str {
         AcqError.Config { reason } => "acquisition not configured: ${reason}",
         AcqError.Timeout { phase } => "timeout during ${phase}",
         AcqError.Eof { phase } => "connection closed during ${phase}",
-        AcqError.Protocol { reason } => "protocol error: ${reason}",
-        AcqError.Policy { reason } => "DCC policy rejected offer: ${reason}",
+        AcqError.Protocol { reason, .. } => "protocol error: ${reason}",
+        AcqError.Policy { reason, .. } => "DCC policy rejected offer: ${reason}",
         AcqError.Tls { reason } => "TLS error: ${reason}",
         AcqError.NoResults => "no allowed ebook result in results file",
         AcqError.Extract { reason } => "extraction rejected download: ${reason}",
-        AcqError.Network { reason } => "network error: ${reason}",
-        AcqError.Storage { reason } => "storage error: ${reason}",
+        AcqError.Network { reason, .. } => "network error: ${reason}",
+        AcqError.Storage { reason, .. } => "storage error: ${reason}",
     }
+}
+
+pub fn AcqError.message_with_phase(e: view AcqError) -> str {
+    "phase=${e.phase()}: ${e.message()}"
 }
 
 pub fn AcqError.retryable(e: view AcqError) -> bool {
@@ -257,6 +290,10 @@ pub fn AcqError.retryable(e: view AcqError) -> bool {
         AcqError.Network { .. } => true,
         _ => false,
     }
+}
+
+fn acq_log(event: str, detail: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[redspine.acquire] event=${event} ${detail}")
 }
 
 fn acq_env_opt(name: str) -> Option<str> needs { std.sys.Env } {
@@ -395,21 +432,21 @@ fn acq_tls_connect(cfg: AcqConfig) -> redspine_egress.TlsStream needs { redspine
             redspine_egress.EgressError.Hostname { detail } => fail AcqError.Tls { reason: "hostname mismatch: ${detail}" },
             redspine_egress.EgressError.TlsInit { detail } => fail AcqError.Tls { reason: "init failed: ${detail}" },
             redspine_egress.EgressError.Timeout { detail } => fail AcqError.Timeout { phase: "tls_connect" },
-            redspine_egress.EgressError.Resolve { detail } => fail AcqError.Network { reason: "DNS resolve failed: ${detail}" },
-            redspine_egress.EgressError.Connect { detail } => fail AcqError.Network { reason: "connect failed: ${detail}" },
-            redspine_egress.EgressError.Handshake { detail } => fail AcqError.Network { reason: "TLS handshake failed: ${detail}" },
-            _ => fail AcqError.Network { reason: "TLS connect failed" },
+            redspine_egress.EgressError.Resolve { detail } => fail AcqError.Network { phase: "connect".clone(), reason: "DNS resolve failed: ${detail}" },
+            redspine_egress.EgressError.Connect { detail } => fail AcqError.Network { phase: "connect".clone(), reason: "connect failed: ${detail}" },
+            redspine_egress.EgressError.Handshake { detail } => fail AcqError.Network { phase: "connect".clone(), reason: "TLS handshake failed: ${detail}" },
+            _ => fail AcqError.Network { phase: "connect".clone(), reason: "TLS connect failed" },
         }
     }
     stream
 }
 
-fn acq_tls_send(stream: redspine_egress.TlsStream, text: str) needs { redspine_egress.TlsNative } fails { AcqError } {
+fn acq_tls_send(stream: redspine_egress.TlsStream, text: str, phase: str) needs { redspine_egress.TlsNative } fails { AcqError } {
     let bytes = std.bytes.of_str(text)
     redspine_egress.write_all(stream, bytes.view_of()) catch {
         e => match e {
-            redspine_egress.EgressError.Timeout { .. } => fail AcqError.Timeout { phase: "irc_write" },
-            _ => fail AcqError.Network { reason: "TLS write failed" },
+            redspine_egress.EgressError.Timeout { .. } => fail AcqError.Timeout { phase: acq_phase_base(phase.clone()) },
+            _ => fail AcqError.Network { phase: acq_phase_base(phase.clone()), reason: "TLS write failed" },
         }
     }
 }
@@ -433,7 +470,7 @@ fn acq_tls_read_line(
         let n = redspine_egress.read_some(stream, mut rbuf.slice_mut(0u64, 8192u64)) catch {
             e => match e {
                 redspine_egress.EgressError.Timeout { .. } => fail AcqError.Timeout { phase: phase.clone() },
-                _ => fail AcqError.Network { reason: "TLS read failed" },
+                _ => fail AcqError.Network { phase: acq_phase_base(phase.clone()), reason: "TLS read failed" },
             }
         }
         if n == 0i64 {
@@ -441,21 +478,21 @@ fn acq_tls_read_line(
         }
         lb.buf.push_bytes(rbuf.view_of()[0..n.to_u64()])
         if lb.buf.len() > 65_536u64 {
-            fail AcqError.Protocol { reason: "IRC line exceeds 64 KiB" }
+            fail AcqError.Protocol { phase: acq_phase_base(phase.clone()), reason: "IRC line exceeds 64 KiB" }
         }
     }
     ""
 }
 
-fn acq_handle_control_lines(stream: redspine_egress.TlsStream, line: IrccLine) -> bool needs { redspine_egress.TlsNative } fails { AcqError } {
+fn acq_handle_control_lines(stream: redspine_egress.TlsStream, line: IrccLine, phase: str) -> bool needs { redspine_egress.TlsNative } fails { AcqError } {
     if line.command == "PING" {
         if line_argument(line) is .Some(token) {
-            acq_tls_send(stream, format_pong(token))?
+            acq_tls_send(stream, format_pong(token), phase.clone())?
             return true
         }
     }
     if ctcp_version_requester(line) is .Some(who) {
-        acq_tls_send(stream, format_ctcp_version_reply(who, SERVICE_VERSION))?
+        acq_tls_send(stream, format_ctcp_version_reply(who, SERVICE_VERSION), phase.clone())?
         return true
     }
     false
@@ -469,12 +506,12 @@ fn acq_ceil_div(a: u64, b: u64) -> u64 {
     if a == 0u64 { 1u64 } else { (a + b - 1u64) / b }
 }
 
-fn acq_wait_readable(fd: std.os.Fd, timeout_ms: u64) -> bool needs { std.sys.Poll } fails { AcqError } {
-    let poller = std.sys.Poll.open() catch { _ => fail AcqError.Storage { reason: "poll open failed" } }
+fn acq_wait_readable(fd: std.os.Fd, timeout_ms: u64, phase: str) -> bool needs { std.sys.Poll } fails { AcqError } {
+    let poller = std.sys.Poll.open() catch { _ => fail AcqError.Storage { phase: acq_phase_base(phase.clone()), reason: "poll open failed" } }
     defer { let _ = try std.sys.Poll.close(mut poller) }
-    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { _ => fail AcqError.Storage { reason: "poll register failed" } }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch { _ => fail AcqError.Storage { phase: acq_phase_base(phase.clone()), reason: "poll register failed" } }
     let events = Vec.new<std.sys.PollEvent>()
-    let n = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms * 1_000_000u64)) catch { _ => fail AcqError.Storage { reason: "poll wait failed" } }
+    let n = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms * 1_000_000u64)) catch { _ => fail AcqError.Storage { phase: acq_phase_base(phase.clone()), reason: "poll wait failed" } }
     n > 0u64
 }
 
@@ -502,12 +539,12 @@ fn acq_recv_exact(
         if now >= idle_deadline { fail AcqError.Timeout { phase: "${phase}.idle".clone() } }
         let wait_ns = std.num.min(total_deadline - now, idle_deadline - now)
         let wait_ms = acq_ceil_div(wait_ns, 1_000_000u64)
-        if !acq_wait_readable(fd, wait_ms)? {
+        if !acq_wait_readable(fd, wait_ms, phase.clone())? {
             continue
         }
         let before = buf.len()
         let remaining = size - before
-        let got = std.sys.Net.recv_upto(fd, mut buf, remaining) catch { _ => fail AcqError.Network { reason: "DCC recv failed" } }
+        let got = std.sys.Net.recv_upto(fd, mut buf, remaining) catch { _ => fail AcqError.Network { phase: acq_phase_base(phase.clone()), reason: "DCC recv failed" } }
         if got == 0u64 { fail AcqError.Eof { phase: phase.clone() } }
         hasher.update(buf.view_range(before, buf.len()))
         idle_deadline = std.sys.Clock.now() + policy.read_timeout_ms * 1_000_000u64
@@ -525,7 +562,7 @@ fn acq_dcc_receive(offer: DccOffer, policy: DccPolicy, phase: str) -> AcqDownloa
     let nsec = ((policy.connect_timeout_ms % 1_000u64) * 1_000_000u64).to_i64()
     let timeout = std.os.Timespec { sec, nsec }
     let start = std.sys.Clock.now()
-    let fd = std.sys.Net.connect(addr, .Some(timeout)) catch { _ => fail AcqError.Network { reason: "DCC connect failed" } }
+    let fd = std.sys.Net.connect(addr, .Some(timeout)) catch { _ => fail AcqError.Network { phase: acq_phase_base(phase.clone()), reason: "DCC connect failed" } }
     defer std.sys.Net.close_quiet(move fd)
     acq_recv_exact(fd, offer.size, policy, start, phase)?
 }
@@ -538,16 +575,17 @@ fn acq_wait_offer(
     want_results: bool,
 ) -> DccOffer needs { redspine_egress.TlsNative, std.sys.Clock } fails { AcqError } {
     let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let wait_phase: str = if want_results { "search".clone() } else { "dcc".clone() }
     loop {
         let now = std.sys.Clock.now()
         if now >= deadline {
             fail AcqError.Timeout { phase: if want_results { "results_offer".clone() } else { "book_offer".clone() } }
         }
         let rem_ms = acq_ceil_div(deadline - now, 1_000_000u64)
-        let raw = acq_tls_read_line(stream, mut lb, rem_ms, "wait_offer")?
+        let raw = acq_tls_read_line(stream, mut lb, rem_ms, wait_phase.clone())?
         if raw.len() == 0u64 { continue }
-        let line = parse_line(raw) catch { e => fail AcqError.Protocol { reason: std.text.show(e) } }
-        if acq_handle_control_lines(stream, line)? {
+        let line = parse_line(raw) catch { e => fail AcqError.Protocol { phase: wait_phase.clone(), reason: std.text.show(e) } }
+        if acq_handle_control_lines(stream, line, wait_phase.clone())? {
             continue
         }
         let parsed_offer: Option<DccOffer> = try {
@@ -740,30 +778,30 @@ fn acq_join_channel(cfg: AcqConfig, stream: redspine_egress.TlsStream) -> (AcqTl
     let tracker = NamesTracker.new()
     let reg_timeout_ms: u64 = if cfg.timeout_ms.to_u64() > 15_000u64 { cfg.timeout_ms.to_u64() } else { 15_000u64 }
     let nick_attempts: u64 = 0u64
-    acq_tls_send(stream, "NICK ${cfg.nick}\r\nUSER ${cfg.nick} 0 * :Redspine ${SERVICE_VERSION}\r\n")?
+    acq_tls_send(stream, "NICK ${cfg.nick}\r\nUSER ${cfg.nick} 0 * :Redspine ${SERVICE_VERSION}\r\n", "search".clone())?
     let registered = false
     while !registered {
         let raw = acq_tls_read_line(stream, mut lb, reg_timeout_ms, "register")?
         if raw.len() == 0u64 { continue }
-        let line = parse_line(raw) catch { e => fail AcqError.Protocol { reason: std.text.show(e) } }
-        if acq_handle_control_lines(stream, line)? { continue }
+        let line = parse_line(raw) catch { e => fail AcqError.Protocol { phase: "search".clone(), reason: std.text.show(e) } }
+        if acq_handle_control_lines(stream, line, "search".clone())? { continue }
         if line.command == "001" { registered = true }
         else if line.command == "433" && nick_attempts < 3u64 {
             nick_attempts += 1u64
             let suffix: u64 = (std.sys.Clock.now() / 1_000u64 + nick_attempts * 137u64) % 9000u64 + 1000u64
             let alt_nick: str = "${cfg.nick}${suffix}"
-            acq_tls_send(stream, "NICK ${alt_nick}\r\n")?
+            acq_tls_send(stream, "NICK ${alt_nick}\r\n", "search".clone())?
         }
         else if line.command == "433" || line.command == "464" || line.command == "465" {
-            fail AcqError.Protocol { reason: "IRC registration rejected (${line.command})" }
+            fail AcqError.Protocol { phase: "search".clone(), reason: "IRC registration rejected (${line.command})" }
         }
     }
-    acq_tls_send(stream, "JOIN ${cfg.channel}\r\n")?
+    acq_tls_send(stream, "JOIN ${cfg.channel}\r\n", "search".clone())?
     while !tracker.complete {
         let raw = acq_tls_read_line(stream, mut lb, reg_timeout_ms, "names")?
         if raw.len() == 0u64 { continue }
-        let line = parse_line(raw) catch { e => fail AcqError.Protocol { reason: std.text.show(e) } }
-        if acq_handle_control_lines(stream, line)? { continue }
+        let line = parse_line(raw) catch { e => fail AcqError.Protocol { phase: "search".clone(), reason: std.text.show(e) } }
+        if acq_handle_control_lines(stream, line, "search".clone())? { continue }
         let _ = tracker.feed(line)
     }
     let settle_ms = acq_join_delay_ms()
@@ -832,7 +870,7 @@ fn acq_search_results(
     let full_query: str = run.query.trim().clone()
     let search_cmd_opt = format_search_command(cfg.channel.clone(), cfg.searchbot.clone(), full_query)
     let search_cmd: str = match search_cmd_opt { .Some(v) => v, .None => fail AcqError.Config { reason: "invalid search query" } }
-    acq_tls_send(stream, search_cmd)?
+    acq_tls_send(stream, search_cmd, "search".clone())?
     let offer_wait = (cfg.timeout_ms.to_u64() + 4_000u64) * 1_000_000u64
     let results_offer = acq_wait_offer(stream, mut lb, mut tracker, offer_wait / 1_000_000u64, true)?
     let results_sender = results_offer.sender ?? ""
@@ -845,7 +883,7 @@ fn acq_search_results(
         total_timeout_ms: policy.total_timeout_ms,
         test_allow_loopback: policy.test_allow_loopback,
     }
-    DccPolicy.check(results_policy, results_offer, results_sender.clone(), tracker.clone(), Vec.new<str>()) catch { e => fail AcqError.Policy { reason: std.text.show(e) } }
+    DccPolicy.check(results_policy, results_offer, results_sender.clone(), tracker.clone(), Vec.new<str>()) catch { e => fail AcqError.Policy { phase: "search".clone(), reason: std.text.show(e) } }
     let results_dl = acq_dcc_receive(results_offer, results_policy, "results")?
     let unpacked_bytes = acq_unpack_results_bytes(move results_dl.data)
     let results_text = decode_results_text(unpacked_bytes.view_of())
@@ -882,7 +920,7 @@ fn acq_download_selected(
     stream: redspine_egress.TlsStream,
     selected: AcqSelectedView,
 ) -> AcqFileData needs { redspine_egress.TlsNative, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Env, ServerEnv } fails { AcqError } {
-    if selected.raw.len() == 0u64 { fail AcqError.Protocol { reason: "selected result is missing" } }
+    if selected.raw.len() == 0u64 { fail AcqError.Protocol { phase: "request".clone(), reason: "selected result is missing" } }
     let joined = acq_join_channel(cfg.clone(), stream)?
     let lb = joined.0
     let tracker = joined.1
@@ -898,21 +936,24 @@ fn acq_download_selected(
         size: selected.size,
     }
     let echo_opt = format_result_echo(cfg.channel.clone(), chosen)
-    let echo: str = match echo_opt { .Some(v) => v, .None => fail AcqError.Protocol { reason: "could not format result echo" } }
-    acq_tls_send(stream, echo)?
+    let echo: str = match echo_opt { .Some(v) => v, .None => fail AcqError.Protocol { phase: "dcc".clone(), reason: "could not format result echo" } }
+    acq_tls_send(stream, echo, "dcc".clone())?
     let offer_wait = (cfg.timeout_ms.to_u64() + 4_000u64) * 1_000_000u64
     let book_offer = acq_wait_offer(stream, mut lb, mut tracker, offer_wait / 1_000_000u64, false)?
     let book_sender = book_offer.sender ?? ""
-    DccPolicy.check(policy, book_offer, book_sender.clone(), tracker.clone(), Vec.new<str>()) catch { e => fail AcqError.Policy { reason: std.text.show(e) } }
+    DccPolicy.check(policy, book_offer, book_sender.clone(), tracker.clone(), Vec.new<str>()) catch { e => fail AcqError.Policy { phase: "dcc".clone(), reason: std.text.show(e) } }
     let book_dl = acq_dcc_receive(book_offer, policy, "book")?
     let limits = ExtractLimits.default()
     let allowed = acq_allowed_formats()
     let qdir = ServerEnv.quarantine_dir()
     let out_dir = if qdir.len() > 0u64 { qdir } else { "${ServerEnv.blob_dir()}/acquire-tmp/${request_id}" }
-    let outcome = process_download(book_offer.offered_name.clone(), book_dl.data.clone(), out_dir, limits, allowed) catch { _ => fail AcqError.Extract { reason: "download rejected by archive safety or extraction policy" } }
+    let outcome = process_download(book_offer.offered_name.clone(), book_dl.data.clone(), out_dir, limits, allowed) catch {
+        std.sys.IoError { path, kind } => fail AcqError.Extract { reason: "io error (${std.text.show(kind)}) at ${path}" },
+        e => fail AcqError.Extract { reason: std.text.show(e) },
+    }
     match outcome {
         ExtractOutcome.Extracted { path, entry_name, ext, size, sha256 } => {
-            let data: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { _ => fail AcqError.Storage { reason: "could not read extracted book" } }
+            let data: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { _ => fail AcqError.Storage { phase: "extract".clone(), reason: "could not read extracted book" } }
             remove_file_quiet(path.clone())
             let clean = sanitize_offered_name(entry_name.clone())
             let filename: str = if clean.len() > 0u64 && clean != "download" { clean } else { "acquired.${ext}" }
@@ -943,30 +984,67 @@ fn acq_update_results(request_id: str, state: str, results_json: str, now_ms: i6
         )?
         true
     } catch { _ => false }
-    if !ok { fail AcqError.Storage { reason: "could not store acquisition results" } }
+    if !ok { fail AcqError.Storage { phase: "search".clone(), reason: "could not store acquisition results" } }
+}
+
+fn acq_log_failure(request_id: str, mode: str, e: view AcqError) needs { std.sys.Stdio } {
+    acq_log(
+        "fail".clone(),
+        "request_id=${request_id} mode=${mode} phase=${e.phase()} retryable=${e.retryable()} reason=${e.message()}",
+    )
 }
 
 pub fn acquire_run_request(request_id: str, result_index: Option<u64>, now_ms: i64) -> Result<AcquisitionJobResult, AcqError>
-    needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, sql.Db, ServerEnv } {
+    needs { redspine_egress.TlsNative, std.mem.Arena, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, sql.Db, ServerEnv } {
+    let mode: str = match result_index {
+        .Some(_) => "download".clone(),
+        .None => "search".clone(),
+    }
     let run: AcquisitionRow = match acq_load(request_id.clone()) {
         .Some(r) => r,
-        .None => return Result.Err(AcqError.Protocol { reason: "acquisition request not found" }),
+        .None => {
+            let e = AcqError.Protocol { phase: "request".clone(), reason: "acquisition request not found" }
+            acq_log_failure(request_id.clone(), mode.clone(), e)
+            return Result.Err(e)
+        }
     }
+    acq_log("request_start".clone(), "request_id=${run.id} mode=${mode}")
     if run.state == "canceled" {
-        return Result.Err(AcqError.Protocol { reason: "acquisition request canceled" })
+        let e = AcqError.Protocol { phase: "request".clone(), reason: "acquisition request canceled" }
+        acq_log_failure(run.id.clone(), mode, e)
+        return Result.Err(e)
     }
-    let cfg: AcqConfig = try { acq_config()? } catch { e => return Result.Err(e) }
+    let cfg: AcqConfig = try {
+        acq_config()?
+    } catch {
+        e => {
+            acq_log_failure(run.id.clone(), mode.clone(), e)
+            return Result.Err(e)
+        }
+    }
     let policy: DccPolicy = acq_policy_for(cfg.clone())
     match result_index {
         .None => {
             acq_update_state(run.id.clone(), "searching".clone(), "".clone(), now_ms)
+            acq_log("phase".clone(), "request_id=${run.id} phase=search state=searching")
             acq_wait_search_slot()
-            let stream = try { acq_tls_connect(cfg.clone())? } catch { e => return Result.Err(e) }
+            let stream = try {
+                acq_tls_connect(cfg.clone())?
+            } catch {
+                e => {
+                    acq_log_failure(run.id.clone(), "search".clone(), e)
+                    return Result.Err(e)
+                }
+            }
+            acq_log("phase".clone(), "request_id=${run.id} phase=search state=connected")
             let res: Result<Vec<SearchResult>, AcqError> = try { Result.Ok(acq_search_results(run.clone(), cfg.clone(), policy, stream, now_ms)?) } catch { e => Result.Err(e) }
             redspine_egress.close(mut stream)
             let results: Vec<SearchResult> = match res {
                 .Ok(v) => v,
-                .Err(e) => return Result.Err(e),
+                .Err(e) => {
+                    acq_log_failure(run.id.clone(), "search".clone(), e)
+                    return Result.Err(e)
+                }
             }
             let stored: Vec<AcqStoredResult> = Vec.with_capacity<AcqStoredResult>(results.len())
             for i in 0..results.len() {
@@ -982,7 +1060,18 @@ pub fn acquire_run_request(request_id: str, result_index: Option<u64>, now_ms: i
             }
             let count = results.len()
             let results_json: str = std.json.encode(stored)
-            try { acq_update_results(run.id.clone(), "awaiting_selection".clone(), results_json, now_ms)? } catch { e => return Result.Err(e) }
+            try {
+                acq_update_results(run.id.clone(), "awaiting_selection".clone(), results_json, now_ms)?
+            } catch {
+                e => {
+                    acq_log_failure(run.id.clone(), "search".clone(), e)
+                    return Result.Err(e)
+                }
+            }
+            acq_log(
+                "search_done".clone(),
+                "request_id=${run.id} phase=search result_count=${count} state=awaiting_selection",
+            )
             Result.Ok(AcquisitionJobResult {
                 state: "awaiting_selection".clone(),
                 staged_import_id: "".clone(),
@@ -997,19 +1086,40 @@ pub fn acquire_run_request(request_id: str, result_index: Option<u64>, now_ms: i
         .Some(_idx) => {
             let selected: AcqSelectedView = acq_decode_selected(run.selected_json.clone())
             if selected.raw.len() == 0u64 {
-                return Result.Err(AcqError.Protocol { reason: "no result selected" })
+                let e = AcqError.Protocol { phase: "request".clone(), reason: "no result selected" }
+                acq_log_failure(run.id.clone(), mode, e)
+                return Result.Err(e)
             }
             acq_update_progress(run.id.clone(), "downloading".clone(), run.selected_json.clone(), now_ms)
-            let stream = try { acq_tls_connect(cfg.clone())? } catch { e => return Result.Err(e) }
+            acq_log("phase".clone(), "request_id=${run.id} phase=dcc state=downloading")
+            let stream = try {
+                acq_tls_connect(cfg.clone())?
+            } catch {
+                e => {
+                    acq_log_failure(run.id.clone(), "download".clone(), e)
+                    return Result.Err(e)
+                }
+            }
             let dl_res: Result<AcqFileData, AcqError> = try { Result.Ok(acq_download_selected(run.id.clone(), cfg.clone(), policy, stream, selected.clone())?) } catch { e => Result.Err(e) }
             redspine_egress.close(mut stream)
             let fd: AcqFileData = match dl_res {
                 .Ok(v) => v,
-                .Err(e) => return Result.Err(e),
+                .Err(e) => {
+                    acq_log_failure(run.id.clone(), "download".clone(), e)
+                    return Result.Err(e)
+                }
             }
+            acq_log(
+                "download_done".clone(),
+                "request_id=${run.id} phase=extract ext=${fd.ext} size=${fd.size} state=staging",
+            )
             let staged_opt = acq_stage_import(run.user_id.clone(), fd.data.clone(), fd.filename.clone(), fd.ext.clone(), now_ms)
             match staged_opt {
-                .Err(msg) => Result.Err(AcqError.Storage { reason: msg }),
+                .Err(msg) => {
+                    let e = AcqError.Storage { phase: "stage".clone(), reason: msg.clone() }
+                    acq_log_failure(run.id.clone(), "download".clone(), e)
+                    Result.Err(e)
+                }
                 .Ok(pair) => {
                     let staged_id = pair.0
                     let ingest_job_id = pair.1
@@ -1024,6 +1134,10 @@ pub fn acquire_run_request(request_id: str, result_index: Option<u64>, now_ms: i
                     }
                     let result_json: str = std.json.encode(result_view)
                     acq_update_done(run.id.clone(), "import_queued".clone(), result_json, staged_id.clone(), now_ms)
+                    acq_log(
+                        "stage_done".clone(),
+                        "request_id=${run.id} phase=stage staged_import_id=${staged_id} ingest_job_id=${ingest_job_id} state=import_queued",
+                    )
                     Result.Ok(AcquisitionJobResult {
                         state: "import_queued".clone(),
                         staged_import_id: staged_id,
