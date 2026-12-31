@@ -50,7 +50,7 @@ From [research note 16](../research/16-blood-ecosystem-2026-12-28.md) and GitHub
 
 - `[x]` Typed server-first Source API (`manifest`, `search`, `popular`, `latest`, `chapters`, `pages`, `add-to-library`, `refresh-chapters`, cached `GET /api/v1/sources/{id}/image` with 1000-file eviction).
 - `[x]` Declarative JSON & HTML descriptors (`sources.blood`, `sources_html.blood`), opt-in `asura-scans` **v1.4.0** (JSON API, `{offset}`, `is_premium` skipped) and `novgo-net` **v1.3.0** (`div.con` covers).
-- `[x]` Mihon-style `SourceBrowse` cover grid, Library origin badges, cover persistence + HTML stripping on add-to-library, external-source Work Detail cleanup, infinite-scroll feed pagination.
+- `[x]` Mihon-style `SourceBrowse` cover grid, Library origin badges, cover persistence + HTML stripping on add-to-library, external-source Work Detail cleanup, infinite-scroll feed pagination with a rolling 54-slot cover window (stable per-index modulo slots, isolated from Library/overview/reader slots) and eager 1200px next-page prefetch after the first page.
 - `[x]` Repo porting skill at [`.agents/skills/port-source-plugin/SKILL.md`](../../.agents/skills/port-source-plugin/SKILL.md).
 - `[x]` Two-step AJAX chapter fetching (`ajax-chapter-option`) for NovGo **v1.3.0** (roadmap 2.2).
 - `[x]` New-chapter unread count badge on Library cover cards (roadmap 2.3).

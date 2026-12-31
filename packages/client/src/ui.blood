@@ -16,19 +16,40 @@ pub const READER_FETCH_BEHIND: u64 = 4u64
 pub const READER_RENDER_BEHIND: u64 = READER_FETCH_BEHIND
 pub const READER_RENDER_AHEAD: u64 = READER_FETCH_AHEAD
 
-/// Maps SourceBrowse result indices 0..58 onto free external texture slots 1..29 and 35..64,
-/// skipping static Explore/logo slots 30..34.
+/// SourceBrowse cover slots: 54 reusable external texture slots (1..29 and 35..59),
+/// skipping static logo/Explore slots 30..34, detail slot 60, home continue 61..64 and
+/// reader pages 40..59 (reader is closed while browsing). Result indices map onto these
+/// slots modulo the window size, so a card keeps its slot while the host rolls the
+/// rendered cover window across the visible range.
+pub const SOURCE_COVER_SLOTS: u64 = 54u64
+
+/// Maps a SourceBrowse result index onto one of the 54 reusable cover slots.
+pub fn source_browse_cover_slot(index: u64) -> u64 {
+    let k = index % SOURCE_COVER_SLOTS
+    if k < 29u64 { k + 1u64 } else { k + 6u64 }
+}
+
+fn source_browse_scroll_id(view_rev: u64) -> ui.Id {
+    let scroll_key = "source-browse-scroll-${view_rev}"
+    ui.key("app-root").child("root").child("shell").child("shell-body").child("main").child(scroll_key)
+}
+
+fn source_browse_result_id(view_rev: u64, index: u64) -> ui.Id {
+    let card_key = "source-browse-result-${index}"
+    source_browse_scroll_id(view_rev).child("source-browse-grid").child(card_key)
+}
+
 /// Node id of the SourceBrowse infinite-scroll sentinel. Mirrors the container path
 /// `app-root > root > shell > shell-body > main > source-browse-scroll-<view_rev>`.
 pub fn source_browse_sentinel_id(view_rev: u64) -> ui.Id {
-    let scroll_key = "source-browse-scroll-${view_rev}"
-    ui.key("app-root").child("root").child("shell").child("shell-body").child("main").child(scroll_key).child("source-browse-sentinel")
+    source_browse_scroll_id(view_rev).child("source-browse-sentinel")
 }
 
 /// Prefetch band below the SourceBrowse viewport. The first page uses no extra band so
-/// covers are not starved by a follow-up page on short phone feeds; later pages load ahead.
+/// covers are not starved by a follow-up page on short phone feeds; later pages load a
+/// ~4-row look-ahead so fast scrolling stays ahead of the next feed request.
 pub fn source_browse_prefetch_margin(result_count: u64) -> f32 {
-    if result_count >= 12u64 { 480.0 } else { 0.0 }
+    if result_count >= 12u64 { 1200.0 } else { 0.0 }
 }
 
 /// True when the SourceBrowse sentinel is within the prefetch band below the viewport.
@@ -41,14 +62,90 @@ pub fn source_browse_sentinel_reached<Msg>(win: ui.Scene<Msg>, view_rev: u64, ma
     }
 }
 
-pub fn source_browse_cover_slot(index: u64) -> u64 {
-    if index < 29u64 {
-        index + 1u64
-    } else if index < 59u64 {
-        index + 6u64
-    } else {
-        0u64
+fn source_browse_first_visible<Msg>(win: ui.Scene<Msg>, view_rev: u64, total: u64, view_top: f32) -> Option<u64> {
+    let lo = 0u64
+    let hi = total
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match ui.Scene.rect_of(win, source_browse_result_id(view_rev, mid)) {
+            .Some(r) => {
+                if r.y + r.h <= view_top { lo = mid + 1u64 } else { hi = mid }
+            }
+            .None => return Option.None,
+        }
     }
+    Option.Some(lo)
+}
+
+fn source_browse_last_exclusive<Msg>(win: ui.Scene<Msg>, view_rev: u64, total: u64, view_bottom: f32) -> Option<u64> {
+    let lo = 0u64
+    let hi = total
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match ui.Scene.rect_of(win, source_browse_result_id(view_rev, mid)) {
+            .Some(r) => {
+                if r.y < view_bottom { lo = mid + 1u64 } else { hi = mid }
+            }
+            .None => return Option.None,
+        }
+    }
+    Option.Some(lo)
+}
+
+/// Host hook: rolls the SourceBrowse cover window to cover the visible result cards plus
+/// a small margin ahead/behind. Returns true when the window start moved (hosts mark
+/// covers dirty). Slot identities are stable per index so visible images never reload.
+pub fn sync_source_browse_covers<Msg>(mut m: redspine_client.model.Model, win: ui.Scene<Msg>) -> bool {
+    if m.screen != redspine_client.model.Screen.SourceBrowse || m.reader_open { return false }
+    if m.source_selected_remote_id.len() > 0u64 { return false }
+    let total = m.source_results.len()
+    if total == 0u64 {
+        let changed = m.source_cover_start != 0u64 || m.source_cover_total != 0u64
+        m.source_cover_start = 0u64
+        m.source_cover_scroll_y = -1.0
+        m.source_cover_view_w = -1.0
+        m.source_cover_view_h = -1.0
+        m.source_cover_total = 0u64
+        return changed
+    }
+    let vp = ui.Scene.vp(win)
+    let scroll_id = source_browse_scroll_id(m.view_rev)
+    let scroll_y = ui.Scene.scroll_of(win, scroll_id)
+    if !std.f32.is_finite(scroll_y) { return false }
+    if total == m.source_cover_total && scroll_y == m.source_cover_scroll_y && vp.w == m.source_cover_view_w && vp.h == m.source_cover_view_h {
+        return false
+    }
+    let scroll_rect = match ui.Scene.rect_of(win, scroll_id) {
+        .Some(r) => r,
+        .None => return false,
+    }
+    let first = match source_browse_first_visible(win, m.view_rev, total, scroll_rect.y) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let last_excl = match source_browse_last_exclusive(win, m.view_rev, total, scroll_rect.y + scroll_rect.h) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let max_start = if total > SOURCE_COVER_SLOTS { total - SOURCE_COVER_SLOTS } else { 0u64 }
+    let current = if m.source_cover_start > max_start { max_start } else { m.source_cover_start }
+    let window_end = current + SOURCE_COVER_SLOTS
+    let desired = current
+    if first < current || last_excl > window_end {
+        desired = if first > 6u64 { first - 6u64 } else { 0u64 }
+    } else if window_end < total && last_excl + 12u64 > window_end {
+        desired = if first > 6u64 { first - 6u64 } else { 0u64 }
+    } else if current > 0u64 && first < current + 4u64 {
+        desired = if first > 6u64 { first - 6u64 } else { 0u64 }
+    }
+    if desired > max_start { desired = max_start }
+    m.source_cover_scroll_y = scroll_y
+    m.source_cover_view_w = vp.w
+    m.source_cover_view_h = vp.h
+    m.source_cover_total = total
+    let changed = desired != m.source_cover_start
+    m.source_cover_start = desired
+    changed
 }
 
 /// Node id of the Library infinite-scroll sentinel. Mirrors the container path
@@ -3498,8 +3595,10 @@ pub fn covers_payload(m: redspine_client.model.Model) -> str {
     out.push("30|/admin/redspine-logo.svg;31|/admin/explore-books.jpg;32|/admin/explore-light-novels.jpg;33|/admin/explore-manga.jpg;34|/admin/explore-webtoons.jpg;")
     if m.screen == .SourceBrowse {
         let sorted_results = redspine_client.model.sort_source_results(m.source_results.clone(), m.source_result_sort.clone())
-        let rmax = if sorted_results.len() > 59u64 { 59u64 } else { sorted_results.len() }
-        for i in 0..rmax {
+        let total = sorted_results.len()
+        let start = if m.source_cover_start < total { m.source_cover_start } else { 0u64 }
+        let end = if start + SOURCE_COVER_SLOTS < total { start + SOURCE_COVER_SLOTS } else { total }
+        for i in start..end {
             let r = sorted_results[i]
             let proxy_url = redspine_client.model.source_image_proxy_url(m.source_active_id.clone(), r.cover_url.clone())
             if proxy_url.len() == 0u64 { continue }
@@ -3524,7 +3623,7 @@ pub fn covers_payload(m: redspine_client.model.Model) -> str {
             out.push(card_url)
             out.push(";")
         }
-    } else {
+    } else if m.screen == .Dashboard {
         let n = m.works.len()
         let maxn = if n < 12u64 { n } else { 12u64 }
         for i in 0..maxn {
@@ -3537,50 +3636,56 @@ pub fn covers_payload(m: redspine_client.model.Model) -> str {
             out.push(";")
         }
     }
-    match m.overview.clone() {
-        .Some(ov) => {
-            let active = redspine_client.model.overview_continue_entries(ov)
-            let emax = active.len()
-            for ei in 0..emax {
-                let e = active[ei].clone()
-                let wn = m.works.len()
-                for wi in 0..wn {
-                    let w = m.works[wi]
-                    if w.id == e.work_id && w.cover_url.len > 0u64 {
-                        let cu: str = if w.cover_thumb_url.len > 0u64 { w.cover_thumb_url.clone() } else { w.cover_url.clone() }
-                        out.push_u64(61u64 + ei)
-                        out.push("|")
-                        out.push(cu)
-                        out.push(";")
+    if m.screen == .Dashboard {
+        match m.overview.clone() {
+            .Some(ov) => {
+                let active = redspine_client.model.overview_continue_entries(ov)
+                let emax = active.len()
+                for ei in 0..emax {
+                    let e = active[ei].clone()
+                    let wn = m.works.len()
+                    for wi in 0..wn {
+                        let w = m.works[wi]
+                        if w.id == e.work_id && w.cover_url.len > 0u64 {
+                            let cu: str = if w.cover_thumb_url.len > 0u64 { w.cover_thumb_url.clone() } else { w.cover_url.clone() }
+                            out.push_u64(61u64 + ei)
+                            out.push("|")
+                            out.push(cu)
+                            out.push(";")
+                        }
                     }
                 }
             }
+            .None => {}
         }
-        .None => {}
     }
-    match m.work_detail {
-        .Some(wd) => {
-            if wd.cover_url.len > 0u64 {
-                let detail_url: str = if wd.cover_large_url.len > 0u64 { wd.cover_large_url.clone() } else { wd.cover_url.clone() }
-                out.push("64|")
-                out.push(detail_url.clone())
-                out.push(";")
-                out.push("60|")
-                out.push(detail_url)
+    if m.screen == .WorkDetail {
+        match m.work_detail {
+            .Some(wd) => {
+                if wd.cover_url.len > 0u64 {
+                    let detail_url: str = if wd.cover_large_url.len > 0u64 { wd.cover_large_url.clone() } else { wd.cover_url.clone() }
+                    out.push("64|")
+                    out.push(detail_url.clone())
+                    out.push(";")
+                    out.push("60|")
+                    out.push(detail_url)
+                    out.push(";")
+                }
+            }
+            .None => {}
+        }
+    }
+    if m.screen == .Catalog {
+        let cn = m.lookup_candidates.len()
+        let cmax = if cn > 14u64 { 14u64 } else { cn }
+        for ci in 0..cmax {
+            let c = m.lookup_candidates[ci]
+            if c.cover_url.len > 0u64 {
+                out.push_u64(candidate_cover_slot(ci).to_u64())
+                out.push("|")
+                out.push(c.cover_url.clone())
                 out.push(";")
             }
-        }
-        .None => {}
-    }
-    let cn = m.lookup_candidates.len()
-    let cmax = if cn > 14u64 { 14u64 } else { cn }
-    for ci in 0..cmax {
-        let c = m.lookup_candidates[ci]
-        if c.cover_url.len > 0u64 {
-            out.push_u64(candidate_cover_slot(ci).to_u64())
-            out.push("|")
-            out.push(c.cover_url.clone())
-            out.push(";")
         }
     }
     out
