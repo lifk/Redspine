@@ -21,6 +21,9 @@ Dark-only shell designed to be **mostly dark, not pure black**. Warm obsidian ch
 | `BG_CARD` / `BG_SURFACE` / `--bg-3` | `#202028` | Primary content cards and sheets |
 | `BG_RAISED` / `BG_ELEVATED` / `--bg-4` | `#292933` | Elevated controls, popovers, dialogs |
 | `BG_HOVER` / `--bg-hover` | `#333340` | Hover state for raised surfaces |
+| `BG_WASH` / `--bg-wash` | `#28141a` | Opaque crimson wash for selected/active surfaces |
+| `BG_WASH_STRONG` / `--bg-wash-strong` | `#3b1721` | Stronger crimson wash for active chips, segments, switch tracks |
+| `BG_WASH_HOVER` / `--bg-wash-hover` | `#4c1d2a` | Hover state for strong crimson wash surfaces |
 | `LINE_FAINT` / `--line-faint` | `rgba(255,255,255,0.04)` | Ultra-subtle internal separators |
 | `LINE` / `--line` | `rgba(255,255,255,0.07)` | Standard `1px` hairline borders and dividers |
 | `LINE_STRONG` / `--line-strong` | `rgba(255,255,255,0.13)` | Focus/input/active borders |
@@ -37,6 +40,7 @@ Dark-only shell designed to be **mostly dark, not pure black**. Warm obsidian ch
 | `INK_FAINT` / `--ink-faint` | `#9c9693` | Captions, overlines, subtle placeholders |
 | `ACCENT` / `--accent` | `#b82334` | Primary action fill (hover `#ca2b3d`, pressed `#9a1b2a`) |
 | `ACCENT_MARK` / `--accent-mark` | `#ea4454` | Active nav/tab markers, spine marks, neutral progress |
+| `ACCENT_TEXT` / `--accent-text` | `#f26b7a` | Crimson text on dark/wash surfaces (`5.38:1` on `BG_WASH_STRONG`, WCAG AA) |
 | `FOCUS` / `--focus` | `#f26b7a` | Keyboard `focus-visible` ring (`2px` outline) |
 | `SUCCESS` / `--success` | `#54cb92` | Completed/approved/connected states & success toast bar |
 | `WARN` / `--warn` | `#eab056` | Queued/pending/review states & in-progress toast bar |
