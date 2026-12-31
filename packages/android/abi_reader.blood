@@ -1,0 +1,1756 @@
+/// PDFium/EPUB async reader loading, AndroidImgQ cover/page pipeline, and reader helpers.
+namespace redspine_android
+
+priv fn open_start_reading_stage(mut h: AppHost) -> bool needs { AndroidHttps } {
+    let path = "/api/v1/works/${h.open_work_id}/reading"
+    let id = native_https_start(mut h, "GET", path, "")
+    if id == 0u64 { return false }
+    h.open_req_id = id
+    h.open_stage = 3u8
+    true
+}
+
+fn open_fail(mut h: AppHost, msg: str) needs { AndroidPlatform } {
+    telemetry_log("RedspineReader", "open failed work=${h.open_work_id} asset=${h.open_asset_id} error=${msg}")
+    h.open_stage = 0u8
+    h.open_req_id = 0u64
+    h.epub_parser = Option.None
+    h.epub_build = Option.None
+    h.open_reading_body = Vec.new<u8>()
+    h.open_reading_status = 0u16
+    redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderFailed(msg.clone()))
+}
+
+priv fn open_loaded_reader(mut h: AppHost, move reader_book: redspine_android_core.reader.ReaderBook) -> bool needs { AndroidPlatform } {
+    if reader_book.pages.len() == 0u64 {
+        open_fail(mut h, "Book produced no readable pages".clone())
+        return true
+    }
+    let resume = redspine_android_core.ResumeInfo {}
+    let annotations: Vec<redspine_android_core.ReadingAnnotation> = []
+    let status = h.open_reading_status
+    if status == 401u16 {
+        let body = h.open_reading_body.view_of()
+        let msg = redspine_android_core.auth_lost_message(status, body)
+        h.open_stage = 0u8
+        h.epub_parser = Option.None
+        h.epub_build = Option.None
+        h.open_reading_body = Vec.new<u8>()
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.AuthLost(move msg))
+        return true
+    }
+    if status == 200u16 {
+        match redspine_android_core.parse_reading(h.open_reading_body.view_of()) {
+            .Some(view) => {
+                annotations = view.annotations.clone()
+                resume = redspine_android_core.resolve_resume(reader_book.clone(), view)
+            }
+            .None => {}
+        }
+    }
+    let page = resume.page
+    let resumed = resume.resumed
+    let covered = resume.covered_units
+    let kind = if h.open_is_pdf { "pdf" } else { "epub" }
+    let resumed_s = if resumed { "1" } else { "0" }
+    telemetry_log("RedspineReader", "open complete work=${h.open_work_id} asset=${h.open_asset_id} kind=${kind} pages=${reader_book.pages.len()} page=${page} resumed=${resumed_s}")
+    redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderLoaded(reader_book, page, resumed, covered))
+    redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReadingAnnotationsLoaded(annotations, covered))
+    h.open_stage = 0u8
+    h.open_req_id = 0u64
+    h.epub_parser = Option.None
+    h.epub_build = Option.None
+    h.open_reading_body = Vec.new<u8>()
+    h.open_reading_status = 0u16
+    true
+}
+
+fn open_poll_stage(mut h: AppHost) -> bool needs { std.sys.Fs, AndroidHttps, AndroidPlatform } {
+    if h.open_stage == 4u8 {
+        let parser_taken = std.mem.replace(mut h.epub_parser, Option.None)
+        match parser_taken {
+            .Some(parser) => {
+                let step_ok: Option<bool> = try {
+                    Option.Some(redspine_android_core.epub.step_epub_parse(mut parser, 2u64)?)
+                } catch { _ => Option.None }
+                let parse_done = match step_ok {
+                    .Some(v) => v
+                    .None => {
+                        open_fail(mut h, "EPUB parse failed: not a supported reflowable EPUB".clone())
+                        return true
+                    }
+                }
+                if !parse_done {
+                    h.epub_parser = Option.Some(move parser)
+                    return true
+                }
+                telemetry_log("RedspineReader", "open phase=layout work=${h.open_work_id} asset=${h.open_asset_id}")
+                let mut_epub = redspine_android_core.epub.finish_epub_parse(mut parser)
+                let work_id = h.open_work_id.clone()
+                let asset_id = h.open_asset_id.clone()
+                let title = h.open_title.clone()
+                let authors = h.open_authors.clone()
+                let vw: u64 = if h.state.viewport_w >= 220u64 { h.state.viewport_w } else { 360u64 }
+                let vh: u64 = if h.state.viewport_h > 34u64 { h.state.viewport_h - 34u64 } else { 520u64 }
+                let builder = redspine_android_core.reader.start_reader_book_build(work_id, asset_id, title, authors, move mut_epub, h.state.reader_prefs, vw, vh)
+                h.epub_build = Option.Some(move builder)
+                return true
+            }
+            .None => {}
+        }
+        let taken = std.mem.replace(mut h.epub_build, Option.None)
+        let builder = match taken {
+            .Some(b) => b
+            .None => {
+                open_fail(mut h, "EPUB layout state was lost".clone())
+                return true
+            }
+        }
+        let done = redspine_android_core.reader.step_reader_book_build(mut builder, 2u64)
+        if !done {
+            h.epub_build = Option.Some(move builder)
+            return true
+        }
+        let built = redspine_android_core.reader.finish_reader_book_build(mut builder)
+        built.source_path = h.open_path.clone()
+        return open_loaded_reader(mut h, move built)
+    }
+    if h.open_stage == 0u8 || h.open_req_id == 0u64 { return false }
+    let handle = match AndroidHttps.poll(h.open_req_id) {
+        .Some(v) => v
+        .None => return false,
+    }
+    h.open_req_id = 0u64
+    let reply = native_https_finish(handle)
+    if !reply.connected {
+        let msg = if h.open_stage == 1u8 { "Open book failed: ${reply.error}" } else { "Download failed: ${reply.error}" }
+        open_fail(mut h, msg)
+        return true
+    }
+    if reply.status == 401u16 {
+        let msg = redspine_android_core.auth_lost_message(reply.status, reply.body.view_of())
+        h.open_stage = 0u8
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.AuthLost(move msg))
+        return true
+    }
+    if h.open_stage == 1u8 {
+        if reply.status != 200u16 {
+            let msg = redspine_android_core.http_error_message("Open book", reply.status, reply.body.view_of())
+            open_fail(mut h, msg)
+            return true
+        }
+        let detail = match redspine_android_core.parse_work_detail(reply.body.view_of()) {
+            .Some(d) => d
+            .None => {
+                open_fail(mut h, "Open book failed: invalid work detail from server".clone())
+                return true
+            },
+        }
+        let title = detail.title.clone()
+        let authors_join = ""
+        for i in 0..detail.authors.len() {
+            if i > 0u64 { authors_join.push(", ") }
+            authors_join.push(detail.authors[i].clone())
+        }
+        let has_other = redspine_android_core.has_ready_non_epub(detail.clone())
+        let preferred_asset_id = ""
+        for i in 0..h.state.overview.entries.len() {
+            if h.state.overview.entries[i].work_id == h.open_work_id {
+                preferred_asset_id = h.state.overview.entries[i].asset_id.clone()
+            }
+        }
+        let preferred = redspine_android_core.find_ready_asset_by_id(detail.clone(), preferred_asset_id)
+        let chosen_epub = redspine_android_core.find_ready_epub(detail.clone())
+        let chosen_pdf = redspine_android_core.find_ready_pdf(detail)
+        let chosen = match preferred {
+            .Some(a) => Option.Some(a)
+            .None => match chosen_epub {
+                .Some(a) => Option.Some(a)
+                .None => chosen_pdf,
+            },
+        }
+        let asset = match chosen {
+            .Some(a) => a
+            .None => {
+                let msg = if has_other {
+                    "No readable EPUB or PDF asset for \"${title}\". Only unsupported assets exist.".clone()
+                } else {
+                    "No readable EPUB or PDF asset for \"${title}\". Import an EPUB or PDF to read it here.".clone()
+                }
+                open_fail(mut h, msg)
+                return true
+            },
+        }
+        let is_pdf = asset.format == "pdf" || asset.media_type == "application/pdf"
+        let asset_id = asset.id.clone()
+        let ext = if is_pdf { "pdf" } else { "epub" }
+        let path = "${books_dir()}/${asset_id}.${ext}"
+        h.open_asset_id = asset_id.clone()
+        h.open_title = title
+        h.open_authors = authors_join
+        h.open_path = path.clone()
+        h.open_is_pdf = is_pdf
+        h.open_server_pages = match asset.coord_total { .Some(n) => n, .None => 0u64 }
+        h.open_coord_version = match asset.coord_version { .Some(v) => v, .None => "fixed_pages".clone() }
+        let cached = try { std.sys.Fs.stat(path.clone())?.len > 0u64 } catch { _ => false }
+        if cached {
+            telemetry_log("RedspineReader", "open phase=reading work=${h.open_work_id} asset=${h.open_asset_id} cached=1")
+            if !open_start_reading_stage(mut h) { open_fail(mut h, "Open book failed: could not start request".clone()); return true }
+            return true
+        }
+        let get_path = "/api/v1/assets/${asset_id}/file"
+        let rid = native_https_start(mut h, "GET", get_path, "")
+        if rid == 0u64 { open_fail(mut h, "Open book failed: could not start download".clone()); return true }
+        h.open_req_id = rid
+        h.open_stage = 2u8
+        telemetry_log("RedspineReader", "open phase=download work=${h.open_work_id} asset=${h.open_asset_id}")
+        return true
+    }
+    if h.open_stage == 2u8 {
+        if reply.status != 200u16 {
+            let msg = redspine_android_core.http_error_message("Download", reply.status, reply.body.view_of())
+            open_fail(mut h, msg)
+            return true
+        }
+        let saved: bool = try {
+            let _: bool = try { std.sys.Fs.make_dir_all(books_dir())?; true } catch { _ => false }
+            let _: bool = try { std.sys.Fs.create_dir(books_dir())?; true } catch { _ => false }
+            std.sys.Fs.write_atomic(h.open_path.clone(), reply.body.view_of())?
+            true
+        } catch { _ => false }
+        if !saved { open_fail(mut h, "Download failed: could not save book file".clone()); return true }
+        telemetry_log("RedspineReader", "open phase=reading work=${h.open_work_id} asset=${h.open_asset_id} cached=0")
+        if !open_start_reading_stage(mut h) { open_fail(mut h, "Open book failed: could not start reading request".clone()); return true }
+        return true
+    }
+    // Stage 3: reading response -> parse cached file. EPUB page layout then continues
+    // incrementally in stage 4 so a large book does not block the UI/event thread.
+    h.open_reading_body = reply.body.clone()
+    h.open_reading_status = reply.status
+    let bytes: Vec<u8> = try { std.sys.Fs.read(h.open_path.clone())? } catch { _ => {
+        open_fail(mut h, "Open book failed: could not read cached book file".clone())
+        return true
+    } }
+    let work_id = h.open_work_id.clone()
+    let asset_id = h.open_asset_id.clone()
+    let title = h.open_title.clone()
+    let authors = h.open_authors.clone()
+    let path = h.open_path.clone()
+    let is_pdf = h.open_is_pdf
+    let server_pages = h.open_server_pages
+    let coord_version = h.open_coord_version.clone()
+    if is_pdf {
+        if server_pages == 0u64 {
+            open_fail(mut h, "PDF asset has no page count from the server".clone())
+            return true
+        }
+        let reader_book = redspine_android_core.reader.build_pdf_reader_book(work_id, asset_id, title, authors, path.clone(), server_pages, coord_version)
+        return open_loaded_reader(mut h, move reader_book)
+    }
+    telemetry_log("RedspineReader", "open phase=epub-parse work=${h.open_work_id} asset=${h.open_asset_id} bytes=${bytes.len()}")
+    let parser = redspine_android_core.epub.start_epub_parse(bytes.view_of())
+    h.epub_parser = Option.Some(move parser)
+    h.open_stage = 4u8
+    true
+}
+
+// ---------------------------------------------------------------------------
+// PDF fixed-page rasterization/images
+// ---------------------------------------------------------------------------
+
+priv fn pdf_close_doc(mut h: AppHost) needs { Pdfium } {
+    if h.pdf_render_job != 0u64 {
+        Pdfium.async_render_cancel_wait(h.pdf_render_job)
+        Pdfium.async_render_release(h.pdf_render_job)
+        h.pdf_render_job = 0u64
+    }
+    if h.pdf_content_job != 0u64 {
+        Pdfium.async_content_cancel_wait(h.pdf_content_job)
+        h.pdf_content_job = 0u64
+    }
+    if h.pdf_open_job != 0u64 {
+        Pdfium.async_open_cancel_wait(h.pdf_open_job)
+        h.pdf_open_job = 0u64
+    }
+    match h.pdf_doc {
+        .Some(doc) => {
+            Pdfium.close(doc)
+            h.pdf_doc = Option.None
+        }
+        .None => {}
+    }
+    h.pdf_doc_path = ""
+    h.pdf_content_path = ""
+}
+
+priv fn pdf_release_image(mut h: AppHost, handle: u64) needs { ui.WindowHost } {
+    if ui.ImageId.is_none(h.pdf_image) { return }
+    let win = ui.Window.adopt(handle, ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    if ui.Window.is_open(win) {
+        ui.Window.release_image(mut win, h.pdf_image)
+    }
+    let _ = ui.Window.detach(move win)
+    h.pdf_image = ui.ImageId.none()
+}
+
+priv fn pdf_upload_image(handle: u64, old_id: ui.ImageId, rgba: [u8], w: u64, h: u64) -> ui.ImageId needs { ui.WindowHost } {
+    let win = ui.Window.adopt(handle, ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    let out: ui.ImageId = if ui.Window.is_open(win) {
+        ui.Window.replace_image(mut win, old_id, rgba, w, h)
+    } else {
+        ui.ImageId.none()
+    }
+    let _ = ui.Window.detach(move win)
+    out
+}
+
+priv fn pdf_rd_u32(data: [u8], off: u64) -> u32 {
+    if off + 4u64 > data.len { return 0u32 }
+    data[off].to_u32() | (data[off + 1u64].to_u32() << 8u32) | (data[off + 2u64].to_u32() << 16u32) | (data[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn pdf_finish_content(mut h: AppHost, pages: u64) needs { Pdfium, AndroidPlatform } {
+    let job = h.pdf_content_job
+    h.pdf_content_job = 0u64
+    if job == 0u64 { return }
+    let status = Pdfium.async_content_poll(job)
+    if status <= 0i32 {
+        telemetry_log("RedspinePdf", "content fail job=${job} status=${status} path=${h.pdf_content_path}")
+        Pdfium.async_content_release(job)
+        return
+    }
+    let total = Pdfium.async_content_len(job)
+    if total == 0u64 || total > 134217728u64 {
+        telemetry_log("RedspinePdf", "content fail job=${job} reason=bad-size total=${total} path=${h.pdf_content_path}")
+        Pdfium.async_content_release(job)
+        return
+    }
+    let buf = std.bytes.Bytes.zeroed(total)
+    let copied = Pdfium.async_content_copy(job, mut buf.slice_mut(0u64, total), total)
+    Pdfium.async_content_release(job)
+    if copied != total {
+        telemetry_log("RedspinePdf", "content fail job=${job} reason=copy-mismatch copied=${copied} total=${total}")
+        return
+    }
+    let data = buf.view_of()
+    let off: u64 = 0u64
+    let toc_len = pdf_rd_u32(data, off).to_u64()
+    off = off + 4u64
+    let toc_entries: Vec<redspine_android_core.reader.ReaderTocEntry> = []
+    if toc_len > 0u64 && off + toc_len <= data.len {
+        toc_entries = redspine_android_core.reader.decode_pdf_toc(data[off..off + toc_len], pages)
+        off = off + toc_len
+    }
+    let page_lines: Vec<redspine_android_core.reader.PdfPageLines> = []
+    for p in 0..pages {
+        if off + 4u64 > data.len { break }
+        let tlen = pdf_rd_u32(data, off).to_u64()
+        off = off + 4u64
+        let lines: Vec<str> = []
+        if tlen > 0u64 && off + tlen <= data.len {
+            let text: str = try { std.text.from_utf8_slice(data[off..off + tlen])? } catch { _ => "".clone() }
+            lines = redspine_android_core.reader.pdf_page_lines(text)
+            off = off + tlen
+        }
+        page_lines.push(redspine_android_core.reader.PdfPageLines { lines: lines })
+    }
+    telemetry_log("RedspinePdf", "content complete job=${job} pages=${pages} toc=${toc_entries.len()}")
+    redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfContentLoaded(toc_entries, page_lines))
+}
+
+fn pdf_sync(mut h: AppHost, handle: u64) -> bool needs { ui.WindowHost, std.sys.Fs, Pdfium, AndroidPlatform } {
+    let state_pdf = h.state.reader_kind == "pdf" && h.state.reader_loaded && h.state.pdf_path.len > 0u64
+    if !state_pdf {
+        let had = h.pdf_doc is .Some || h.pdf_doc_path.len > 0u64 || !ui.ImageId.is_none(h.pdf_image)
+        pdf_close_doc(mut h)
+        pdf_release_image(mut h, handle)
+        return had
+    }
+    let path = h.state.pdf_path.clone()
+    let changed = false
+    // Keep pdf_doc_path set while the open job is in flight (and after a failure) so
+    // frame ticks do not cancel and restart the same open job before it can finish.
+    if h.pdf_doc_path != path {
+        pdf_close_doc(mut h)
+        h.pdf_doc_path = path.clone()
+        let path_bytes: [u8] = path
+        let job = Pdfium.async_open_path(path_bytes)
+        if job == 0u64 {
+            telemetry_log("RedspinePdf", "open fail path=${path} error=start-failed")
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("Could not start PDF open".clone()))
+            return true
+        }
+        h.pdf_open_job = job
+        telemetry_log("RedspinePdf", "open start job=${job} path=${path}")
+        return true
+    }
+    if h.pdf_open_job != 0u64 {
+        let open_job = h.pdf_open_job
+        let status: i32 = 0i32
+        let opened = Pdfium.async_open_poll(h.pdf_open_job, mut status)
+        if status == 0i32 { return true }
+        h.pdf_open_job = 0u64
+        let doc = match opened {
+            .Some(d) => d
+            .None => {
+                telemetry_log("RedspinePdf", "open fail job=${open_job} status=${status} path=${path}")
+                redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF could not be opened by PDFium".clone()))
+                return true
+            }
+        }
+        h.pdf_doc = Option.Some(doc)
+        changed = true
+        let raster_pages = Pdfium.page_count(doc)
+        telemetry_log("RedspinePdf", "open complete job=${open_job} pages=${raster_pages} path=${path}")
+        let server_pages = h.state.reader_total
+        if !redspine_android_core.reader.pdf_page_count_matches(raster_pages, server_pages) {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfPageCountMismatch(raster_pages, server_pages))
+        } else {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfDocumentReady)
+        }
+        let cjob = Pdfium.async_content_start(doc, raster_pages.to_u32())
+        if cjob != 0u64 {
+            h.pdf_content_job = cjob
+            h.pdf_content_path = path.clone()
+            telemetry_log("RedspinePdf", "content start job=${cjob} pages=${raster_pages} path=${path}")
+        } else {
+            telemetry_log("RedspinePdf", "content fail path=${path} error=start-failed")
+        }
+    }
+    if h.pdf_doc is .None { return changed }
+    if h.pdf_content_job != 0u64 {
+        let cstatus = Pdfium.async_content_poll(h.pdf_content_job)
+        if cstatus == 0i32 { return true }
+        let pages = match h.pdf_doc { .Some(d) => Pdfium.page_count(d), .None => 0u64 }
+        pdf_finish_content(mut h, pages)
+        changed = true
+    }
+    if h.pdf_render_job != 0u64 {
+        let render_job = h.pdf_render_job
+        let status = Pdfium.async_render_poll(h.pdf_render_job)
+        if status == 0i32 { return true }
+        let page = h.pdf_render_page
+        let out_w = h.pdf_render_w
+        let out_h = h.pdf_render_h
+        if status > 0i32 && page == h.state.reader_page && h.state.pdf_needs_image {
+            let byte_len = out_w.to_u64() * out_h.to_u64() * 4u64
+            let rgba = std.bytes.Bytes.zeroed(byte_len)
+            let copied = Pdfium.async_render_copy(h.pdf_render_job, mut rgba.slice_mut(0u64, byte_len), byte_len)
+            if copied == byte_len {
+                let img = pdf_upload_image(handle, h.pdf_image, rgba.view_of(), out_w.to_u64(), out_h.to_u64())
+                if !ui.ImageId.is_none(img) {
+                    h.pdf_image = img
+                    redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfPageReady(img, page, out_w.to_u64(), out_h.to_u64()))
+                    changed = true
+                } else {
+                    telemetry_log("RedspinePdf", "render fail job=${render_job} page=${page} reason=upload-failed")
+                    redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("Could not upload PDF page image".clone()))
+                }
+            } else {
+                telemetry_log("RedspinePdf", "render fail job=${render_job} page=${page} reason=copy-mismatch copied=${copied} bytes=${byte_len}")
+            }
+        }
+        Pdfium.async_render_release(h.pdf_render_job)
+        h.pdf_render_job = 0u64
+        if status < 0i32 {
+            telemetry_log("RedspinePdf", "render fail job=${render_job} page=${page} status=${status} path=${path}")
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF page rasterization failed".clone()))
+            return true
+        }
+        return true
+    }
+    if h.state.pdf_needs_image {
+        let doc = match h.pdf_doc {
+            .Some(d) => d
+            .None => return changed
+        }
+        let page = h.state.reader_page
+        let pages = Pdfium.page_count(doc)
+        if page >= pages {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF page is outside the rasterized page range".clone()))
+            return true
+        }
+        let zoom = h.state.pdf_zoom_percent
+        let pan_x = h.state.pdf_pan_x
+        let pan_y = h.state.pdf_pan_y
+        let max_dim: u32 = if zoom > 100u64 { 2048u32 } else { 1024u32 }
+        let out_w: u32 = 0u32
+        let out_h: u32 = 0u32
+        let sized = Pdfium.render_size(doc, page.to_u32(), max_dim, mut out_w, mut out_h)
+        if sized == 0u64 || out_w == 0u32 || out_h == 0u32 {
+            telemetry_log("RedspinePdf", "render fail page=${page} reason=size-failed path=${path}")
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("Could not size PDF page raster".clone()))
+            return true
+        }
+        let pixels = out_w.to_u64() * out_h.to_u64()
+        if pixels == 0u64 || pixels > 8388608u64 {
+            telemetry_log("RedspinePdf", "render fail page=${page} reason=too-large pixels=${pixels}")
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF page raster is too large".clone()))
+            return true
+        }
+        let zoom_permille: u32 = (zoom * 10u64).to_u32()
+        let job = Pdfium.async_render_start(doc, page.to_u32(), zoom_permille, pan_x.to_u32(), pan_y.to_u32(), out_w, out_h)
+        if job == 0u64 {
+            telemetry_log("RedspinePdf", "render fail page=${page} reason=start-failed path=${path}")
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.PdfRenderFailed("PDF page rasterization failed to start".clone()))
+            return true
+        }
+        telemetry_log("RedspinePdf", "render start job=${job} page=${page} w=${out_w} h=${out_h} zoom=${zoom} path=${path}")
+        h.pdf_render_job = job
+        h.pdf_render_page = page
+        h.pdf_render_w = out_w
+        h.pdf_render_h = out_h
+        changed = true
+    }
+    changed
+}
+
+fn reader_image_known(s: redspine_android_core.AppState, src: str) -> bool {
+    for i in 0..s.reader_images.len() {
+        if s.reader_images[i].src == src { return true }
+    }
+    false
+}
+
+fn sync_reader_images(mut h: AppHost, handle: u64, budget: u64) -> bool needs { ui.WindowHost, AndroidImageDecode } {
+    if !h.state.reader_loaded || h.state.reader_resources.len() == 0u64 { return false }
+    let changed = false
+    let done: u64 = 0u64
+    let rn = h.state.reader_resources.len()
+    for i in 0..rn {
+        if done >= budget { break }
+        let src = h.state.reader_resources[i].path.clone()
+        if reader_image_known(h.state, src.clone()) { continue }
+        let body = h.state.reader_resources[i].data.clone()
+        done += 1u64
+        changed = true
+        if body.len() == 0u64 {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderImageLoaded(src, ui.ImageId.none(), 0u64, 0u64))
+            continue
+        }
+        let max_dim: u32 = 360u32
+        let max_bytes: u64 = 360u64 * 360u64 * 4u64
+        let rgba = std.bytes.Bytes.zeroed(max_bytes)
+        let packed = AndroidImageDecode.decode(body.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim)
+        if packed == 0u64 {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderImageLoaded(src, ui.ImageId.none(), 0u64, 0u64))
+            continue
+        }
+        let w: u64 = (packed >> 32u64) & 0xFFFFFFFFu64
+        let hh: u64 = packed & 0xFFFFFFFFu64
+        if w == 0u64 || hh == 0u64 || w * hh * 4u64 > max_bytes {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderImageLoaded(src, ui.ImageId.none(), 0u64, 0u64))
+            continue
+        }
+        let img = pdf_upload_image(handle, ui.ImageId.none(), rgba.view_of()[0..w * hh * 4u64], w, hh)
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderImageLoaded(src, img, w, hh))
+    }
+    if h.state.illustration_open && h.state.illustration_src.len > 0u64 &&
+        !h.state.illustration_hi_pending && h.state.illustration_hi_src != h.state.illustration_src {
+        let isrc = h.state.illustration_src.clone()
+        h.state.illustration_hi_pending = true
+        let found = false
+        for i in 0..rn {
+            if h.state.reader_resources[i].path == isrc {
+                found = true
+                let body = h.state.reader_resources[i].data.clone()
+                if body.len() == 0u64 {
+                    redspine_android_core.update(mut h.state, redspine_android_core.Msg.IllustrationHiReady(isrc.clone(), ui.ImageId.none(), 0u64, 0u64))
+                } else {
+                    let max_dim: u32 = 1024u32
+                    let max_bytes: u64 = 1024u64 * 1024u64 * 4u64
+                    let rgba = std.bytes.Bytes.zeroed(max_bytes)
+                    let packed = AndroidImageDecode.decode(body.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim)
+                    let w: u64 = (packed >> 32u64) & 0xFFFFFFFFu64
+                    let hh: u64 = packed & 0xFFFFFFFFu64
+                    if packed == 0u64 || w == 0u64 || hh == 0u64 || w * hh * 4u64 > max_bytes {
+                        redspine_android_core.update(mut h.state, redspine_android_core.Msg.IllustrationHiReady(isrc.clone(), ui.ImageId.none(), 0u64, 0u64))
+                    } else {
+                        let img = pdf_upload_image(handle, h.state.illustration_hi_image, rgba.view_of()[0..w * hh * 4u64], w, hh)
+                        redspine_android_core.update(mut h.state, redspine_android_core.Msg.IllustrationHiReady(isrc.clone(), img, w, hh))
+                    }
+                }
+                break
+            }
+        }
+        if !found {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.IllustrationHiReady(isrc.clone(), ui.ImageId.none(), 0u64, 0u64))
+        }
+        changed = true
+    }
+    changed
+}
+
+fn relayout_reader(mut h: AppHost) -> bool needs { std.sys.Fs } {
+    if !h.state.want_relayout { return false }
+    h.state.want_relayout = false
+    if !h.state.reader_loaded || h.state.reader_kind != "epub" { return false }
+    let path = h.state.pdf_path.clone()
+    if path.len == 0u64 { return false }
+    let bytes_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path.clone())?) } catch { _ => Option.None }
+    let bytes: Vec<u8> = match bytes_opt {
+        .Some(b) => b
+        .None => return false
+    }
+    let epub_opt: Option<redspine_android_core.epub.EpubBook> = try { Option.Some(redspine_android_core.epub.open_epub(bytes.view_of())?) } catch { _ => Option.None }
+    let epub = match epub_opt {
+        .Some(e) => e
+        .None => return false
+    }
+    let vw: u64 = if h.state.viewport_w >= 220u64 { h.state.viewport_w } else { 360u64 }
+    let vh: u64 = if h.state.viewport_h > 34u64 { h.state.viewport_h - 34u64 } else { 520u64 }
+    let new_book = redspine_android_core.reader.build_reader_book_viewport(
+        h.state.reader_work_id.clone(), h.state.reader_asset_id.clone(),
+        h.state.reader_title.clone(), h.state.reader_authors.clone(),
+        epub, h.state.reader_prefs, vw, vh)
+    new_book.source_path = path.clone()
+    let old_page = h.state.reader_page
+    let offset: u64 = if old_page < h.state.reader_pages.len() { h.state.reader_pages[old_page].global_start } else { 0u64 }
+    let new_page = redspine_android_core.reader.page_for_offset(new_book.clone(), offset)
+    let covered = h.state.reader_covered_units
+    let frac = redspine_android_core.reader_scroll_fraction(h.state)
+    redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderRelayouted(new_book, new_page, covered))
+    redspine_android_core.update(mut h.state, redspine_android_core.Msg.ReaderScrollFraction(frac))
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Shared client screens (redspine_client) host adapter
+// ---------------------------------------------------------------------------
+
+priv fn parse_slot_u32(raw: str) -> u32 {
+    if raw.len == 0u64 { return 0u32 }
+    let n = 0u64
+    for i in 0..raw.len {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return 0u32 }
+        n = n * 10u64 + (b - '0').to_u64()
+        if n > 4294967295u64 { return 0u32 }
+    }
+    n.to_u32()
+}
+
+priv fn parse_u32_opt(raw: str) -> Option<u32> {
+    if raw.len == 0u64 { return .None }
+    let n = 0u64
+    for i in 0..raw.len {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10u64 + (b - '0').to_u64()
+        if n > 4294967295u64 { return .None }
+    }
+    .Some(n.to_u32())
+}
+
+priv fn parse_crop_params(url: str) -> (u32, u32, str) {
+    let crop_y = 0u32
+    let crop_h = 0u32
+    let fetch_url = url.clone()
+    let yp = url.find("&y=") ?? 0u64
+    let hp = url.find("&h=") ?? 0u64
+    if yp > 0u64 && hp > yp + 3u64 && url.len > hp + 3u64 {
+        let yv = parse_u32_opt(url[yp + 3u64..hp])
+        let hv = parse_u32_opt(url[hp + 3u64..url.len])
+        if yv is .Some(y) {
+            if hv is .Some(hh) {
+                if hh > 0u32 {
+                    crop_y = y
+                    crop_h = hh
+                    fetch_url = url[0u64..yp].clone()
+                }
+            }
+        }
+    }
+    (crop_y, crop_h, fetch_url)
+}
+
+priv fn str_list_contains(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+priv fn remove_list_prefix(items: Vec<str>, prefix: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..items.len() {
+        let it = items[i].clone()
+        if !it.starts_with(prefix.clone()) { out.push(it) }
+    }
+    out
+}
+
+priv fn cover_slot_key(slot: u32, url: str) -> str {
+    let out = ""
+    out.push_u64(slot.to_u64())
+    out.push("|")
+    out.push(url)
+    out
+}
+
+priv fn cover_slot_url(h: AppHost, slot: u32) -> str {
+    let prefix = ""
+    prefix.push_u64(slot.to_u64())
+    prefix.push("|")
+    for i in 0..h.client_cover_slots.len() {
+        let e = h.client_cover_slots[i]
+        if e.starts_with(prefix.clone()) { return e.clone() }
+    }
+    "".clone()
+}
+
+priv fn cover_slot_set(mut h: AppHost, slot: u32, url: str) {
+    let prefix = ""
+    prefix.push_u64(slot.to_u64())
+    prefix.push("|")
+    let out = Vec.new<str>()
+    for i in 0..h.client_cover_slots.len() {
+        let e = h.client_cover_slots[i].clone()
+        if !e.starts_with(prefix.clone()) { out.push(e) }
+    }
+    if url.len() > 0u64 { out.push(cover_slot_key(slot, url)) }
+    h.client_cover_slots = move out
+}
+
+priv fn upload_client_external(handle: u64, slot_raw: u32, rgba: [u8], w: u64, h: u64) -> bool needs { ui.WindowHost } {
+    match ui.ExternalSlot.new(slot_raw) {
+        .Some(slot) => {
+            if handle == 0u64 || w == 0u64 || h == 0u64 || w > 16384u64 || h > 16384u64 { return false }
+            ui.WindowHost.upload_external(handle, slot.raw.to_u64(), rgba, w, h, w * 4u64, ui.pixel_order_raw(ui.PixelOrder.Rgba8)) == 1u64
+        }
+        .None => false
+    }
+}
+
+priv fn clear_client_external(handle: u64, slot_raw: u32) needs { ui.WindowHost } {
+    match ui.ExternalSlot.new(slot_raw) {
+        .Some(slot) => {
+            if handle != 0u64 {
+                let _ = ui.WindowHost.clear_external(handle, slot.raw.to_u64())
+            }
+        }
+        .None => {}
+    }
+}
+
+// Pixels changed in an already-declared external slot: repaint/re-encode the existing
+// declaration instead of rebuilding the whole UI tree (image-only uploads during scroll).
+priv fn client_mark_paint(mut h: AppHost) {
+    h.client_surface.inner.window.pending =
+        h.client_surface.inner.window.pending.join(ui.engine.FrameKind.Paint)
+}
+
+priv fn desired_cover_key(desired_slots: Vec<u32>, desired_urls: Vec<str>, slot: u32) -> str {
+    for j in 0..desired_slots.len() {
+        if desired_slots[j] == slot { return cover_slot_key(slot, desired_urls[j].clone()) }
+    }
+    "".clone()
+}
+
+priv fn reader_window_slot_key(h: AppHost, slot: u32) -> str {
+    if !h.client.reader_open { return "".clone() }
+    let np = h.client.reader_pages.len()
+    if np == 0u64 { return "".clone() }
+    let win = redspine_client.ui.READER_SLOT_WINDOW
+    let start = h.client.reader_window_start
+    if start >= np { return "".clone() }
+    let endp = if start + win < np { start + win } else { np }
+    let base = redspine_client.ui.READER_SLOT_BASE
+    for pi in start..endp {
+        let s = base + (pi % win)
+        if s.to_u32() == slot {
+            let pg = h.client.reader_pages[pi].clone()
+            if h.client.reader_asset_id.len() > 0u64 {
+                let u = redspine_client.model.cbz_page_url(h.client.reader_asset_id.clone(), pg.index)
+                return cover_slot_key(slot, u)
+            }
+            if h.client.reader_source_id.len() > 0u64 {
+                let u = redspine_client.model.source_page_proxy_url(h.client.reader_source_id.clone(), pg)
+                if u.len > 0u64 { return cover_slot_key(slot, u) }
+            }
+            return "".clone()
+        }
+    }
+    "".clone()
+}
+
+priv fn join_server_url(server_url: str, path: str) -> str {
+    let base = server_url.trim().clone()
+    while base.len > 0u64 && base.byte(base.len - 1u64) == '/' {
+        base = base[0u64..base.len - 1u64].clone()
+    }
+    if path.starts_with("/") {
+        base.push(path)
+    } else {
+        base.push("/")
+        base.push(path)
+    }
+    base
+}
+
+priv fn reader_page_for_slot(s: redspine_client.model.Model, slot: u32) -> Option<u64> {
+    if slot < 40u32 || slot > 64u32 { return Option.None }
+    let target = slot.to_u64() - 40u64
+    let np = s.reader_pages.len()
+    let start = s.reader_window_start
+    let i = start
+    while i < np && i < start + 25u64 {
+        if i % 25u64 == target { return Option.Some(i) }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+priv fn poll_async_imgq(mut h: AppHost, handle: u64, max_uploads: u64, payload: str) -> bool needs { ui.WindowHost, AndroidImgQ, AndroidGpu } {
+    let uploaded = false
+    let count = 0u64
+    while count < max_uploads {
+        let res_opt = AndroidImgQ.poll()
+        let res_ptr = match res_opt {
+            .Some(p) => p
+            .None => break
+        }
+        count = count + 1u64
+        let slot = AndroidImgQ.res_slot(res_ptr)
+        let ok = AndroidImgQ.res_ok(res_ptr)
+        let key_buf = std.bytes.Bytes.zeroed(1024u64)
+        let key_len = AndroidImgQ.res_key(res_ptr, mut key_buf.slice_mut(0u64, 1024u64))
+        let key = bytes_to_text(key_buf.view_of()[0..key_len])
+        let bar = key.find("|") ?? 0u64
+        let url = if bar + 1u64 < key.len { key[bar + 1u64..key.len].clone() } else { "".clone() }
+        let needle = key.clone()
+        needle.push(";")
+        let still_wanted = key.len > 0u64 && url.len > 0u64 && payload.contains(needle) && slot > 0u32 && slot <= 64u32
+        let mut_loaded = false
+        if ok != 0u64 && still_wanted {
+            let w = AndroidImgQ.res_w(res_ptr).to_u64()
+            let hh = AndroidImgQ.res_h(res_ptr).to_u64()
+            let rgba_len = AndroidImgQ.res_rgba_len(res_ptr)
+            if w > 0u64 && hh > 0u64 && w <= 16384u64 && hh <= 16384u64 &&
+                rgba_len == w * hh * 4u64 && rgba_len <= 16_777_216u64 {
+                match AndroidImgQ.res_rgba_detach(res_ptr) {
+                    .Some(pixels) => {
+                        if AndroidGpu.upload_external_owned(handle, slot, pixels, rgba_len, w, hh, 0u64) != 0u64 {
+                            cover_slot_set(mut h, slot, url)
+                            uploaded = true
+                            mut_loaded = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        if still_wanted {
+            match reader_page_for_slot(h.client, slot) {
+                .Some(pi) => {
+                    if mut_loaded {
+                        h.client.reader_page_loaded_mark(pi)
+                    } else {
+                        h.client.reader_page_failed_mark(pi)
+                        let prefix = ""
+                        prefix.push_u64(slot.to_u64())
+                        prefix.push("|")
+                        h.client_cover_tried = remove_list_prefix(h.client_cover_tried.clone(), prefix)
+                    }
+                }
+                .None => {}
+            }
+        } else if ok == 0u64 && slot >= 40u32 && slot <= 64u32 {
+            // Drop the attempted key so leaving and returning to the page retries it.
+            let prefix = ""
+            prefix.push_u64(slot.to_u64())
+            prefix.push("|")
+            h.client_cover_tried = remove_list_prefix(h.client_cover_tried.clone(), prefix)
+        }
+        AndroidImgQ.res_free(res_ptr)
+    }
+    uploaded
+}
+
+// Returns (slot content changed, work remains, needs full sync). The host schedules another
+// frame while either flag is set.
+priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64, poll_max: u64) -> (bool, bool, bool) needs { ui.WindowHost, std.sys.Net, std.sys.Clock, AndroidHttps, AndroidImageDecode, AndroidImgQ, AndroidGpu } {
+    if !h.client_started { return (false, false, false) }
+    if !h.client.reader_open {
+        if h.last_src_fetch_url.len() > 0u64 {
+            AndroidImgQ.clear()
+        }
+        h.last_src_fetch_url = "".clone()
+        h.last_src_fetch_bytes.clear()
+    }
+    let decode_tier: u64 = if h.client.reader_open && h.client.reader_zoom_pct >= 150u64 { 1u64 } else { 0u64 }
+    let mut_cur_slot: u32 = 0u32
+    if h.client.reader_open && h.client.reader_pages.len() > 0u64 {
+        let cur = h.client.reader_current_page
+        if cur >= h.client.reader_window_start && cur < h.client.reader_window_start + 25u64 {
+            mut_cur_slot = (40u64 + (cur % 25u64)).to_u32()
+        }
+    }
+    if decode_tier != h.reader_decode_tier {
+        h.reader_decode_tier = decode_tier
+        if mut_cur_slot > 0u32 {
+            let prefix = ""
+            prefix.push_u64(mut_cur_slot.to_u64())
+            prefix.push("|")
+            let kept_slots = Vec.new<str>()
+            for i in 0..h.client_cover_slots.len() {
+                let e = h.client_cover_slots[i].clone()
+                if !e.starts_with(prefix.clone()) { kept_slots.push(e) }
+            }
+            h.client_cover_slots = move kept_slots
+            let kept_tried = Vec.new<str>()
+            for i in 0..h.client_cover_tried.len() {
+                let e = h.client_cover_tried[i].clone()
+                if !e.starts_with(prefix.clone()) { kept_tried.push(e) }
+            }
+            h.client_cover_tried = move kept_tried
+            clear_client_external(handle, mut_cur_slot)
+            h.covers_dirty = true
+        }
+    }
+    let retry_requested = h.last_reader_retry_nonce != h.client.reader_retry_nonce
+    if retry_requested {
+        h.last_reader_retry_nonce = h.client.reader_retry_nonce
+        let kept = Vec.new<str>()
+        for i in 0..h.client_cover_tried.len() {
+            let e = h.client_cover_tried[i].clone()
+            let bar = e.find("|") ?? 0u64
+            let sl = parse_slot_u32(e[0..bar])
+            if sl >= 40u32 && sl <= 64u32 && h.client.reader_open {
+                // Drop attempted reader page keys so failed pages are re-queued now.
+            } else {
+                kept.push(e)
+            }
+        }
+        if h.client.reader_open {
+            h.client_cover_tried = move kept
+            h.client_covers_retry = false
+            h.covers_dirty = true
+        }
+    }
+    let payload = redspine_client.ui.covers_payload(h.client)
+    let server_trim = h.state.server_url.trim().clone()
+    let use_async = server_trim.starts_with("https://") || server_trim.starts_with("http://")
+    let payload_changed = payload != h.client_covers_payload
+    if use_async && !payload_changed && !h.client_covers_retry && !retry_requested {
+        let changed_fast = poll_async_imgq(mut h, handle, poll_max, payload.clone())
+        return (changed_fast, AndroidImgQ.busy() > 0u64, false)
+    }
+    let payload_b: [u8] = payload
+    AndroidImgQ.retain(payload_b)
+    h.client_covers_payload = payload.clone()
+    h.client_covers_retry = false
+    let desired_slots = Vec.new<u32>()
+    let desired_urls = Vec.new<str>()
+    let i = 0u64
+    while i < payload.len {
+        let end = i
+        while end < payload.len && payload.byte(end) != ';' { end = end + 1u64 }
+        if end > i {
+            let entry = payload[i..end]
+            let k = 0u64
+            while k < entry.len && entry.byte(k) != '|' { k = k + 1u64 }
+            if k > 0u64 && k + 1u64 < entry.len {
+                let slot = parse_slot_u32(entry[0..k])
+                let url = entry[k + 1u64..entry.len].trim().clone()
+                if slot > 0u32 && slot <= 64u32 && url.len > 0u64 && !std.text.ends_with(url.clone(), ".svg") {
+                    desired_slots.push(slot)
+                    desired_urls.push(url)
+                }
+            }
+        }
+        i = if end < payload.len { end + 1u64 } else { payload.len }
+    }
+    let changed = poll_async_imgq(mut h, handle, poll_max, payload.clone())
+    // Drop slots that left the screen or point at a different URL, clearing their GPU texture
+    // and retry state so returning to a screen fetches and paints the right cover again.
+    let kept = Vec.new<str>()
+    for i in 0..h.client_cover_slots.len() {
+        let entry = h.client_cover_slots[i].clone()
+        let bar = entry.find("|") ?? 0u64
+        let slot = parse_slot_u32(entry[0..bar])
+        let want_key = desired_cover_key(desired_slots.clone(), desired_urls.clone(), slot)
+        let keep_loaded = want_key.len() == 0u64 && reader_window_slot_key(h, slot) == entry
+        if (want_key.len() > 0u64 && entry == want_key) || keep_loaded {
+            kept.push(entry)
+        } else {
+            clear_client_external(handle, slot)
+            let prefix = ""
+            prefix.push_u64(slot.to_u64())
+            prefix.push("|")
+            h.client_cover_tried = remove_list_prefix(h.client_cover_tried.clone(), prefix)
+            changed = true
+        }
+    }
+    h.client_cover_slots = move kept
+    // Forget requests/pages outside the current payload so a page scrolling back into the
+    // prefetch window is queued again (Mihon resets and re-requests its rolling chunk window).
+    let kept_tried = Vec.new<str>()
+    for i in 0..h.client_cover_tried.len() {
+        let entry = h.client_cover_tried[i].clone()
+        let bar = entry.find("|") ?? entry.len
+        let slot = parse_slot_u32(entry[0..bar])
+        let want_key = desired_cover_key(desired_slots.clone(), desired_urls.clone(), slot)
+        if want_key.len() > 0u64 && want_key == entry {
+            kept_tried.push(entry)
+        }
+    }
+    h.client_cover_tried = move kept_tried
+    if use_async {
+        let queued_any = false
+        for j in 0..desired_slots.len() {
+            let slot = desired_slots[j]
+            let url = desired_urls[j].clone()
+            let key = cover_slot_key(slot, url.clone())
+            if cover_slot_url(h, slot) == key { continue }
+            if str_list_contains(h.client_cover_tried.clone(), key.clone()) { continue }
+            let (crop_y, crop_h, fetch_url) = parse_crop_params(url.clone())
+            let is_reader_page = (slot >= 40u32 && slot <= 64u32) || (fetch_url.starts_with("/api/v1/assets/") && fetch_url.contains("/pages/")) || fetch_url.starts_with("/api/v1/sources/")
+            // Reader pages stay inside the 160 MiB budget; the active page upgrades to 2048px
+            // when zoomed past the 1536px base decode so 250%+ text stays sharp.
+            let max_dim: u32 = if is_reader_page {
+                if h.reader_decode_tier > 0u64 && slot == mut_cur_slot { 2048u32 } else { 1536u32 }
+            } else { 256u32 }
+            let full_url = if fetch_url.starts_with("file://") { fetch_url.clone() } else { join_server_url(h.state.server_url.clone(), fetch_url) }
+            let key_b: [u8] = key
+            let url_b: [u8] = full_url
+            let bearer_b: [u8] = h.state.token
+            let ca_b: [u8] = h.state.ca_file
+            if AndroidImgQ.enqueue(slot, key_b, url_b, bearer_b, ca_b, max_dim, crop_y, crop_h) != 0u64 {
+                h.client_cover_tried.push(key)
+                queued_any = true
+                match reader_page_for_slot(h.client, slot) {
+                    .Some(pi) => { h.client.reader_page_loading_mark(pi) }
+                    .None => {}
+                }
+            } else {
+                queued_any = true
+                h.client_covers_retry = true
+                break
+            }
+        }
+        let busy = queued_any || AndroidImgQ.busy() > 0u64 || h.client_covers_retry
+        return (changed, busy, h.client_covers_retry)
+    }
+    let http_budget = budget_in
+    let decode_budget = 4u64
+    let pending = false
+    for j in 0..desired_slots.len() {
+        let slot = desired_slots[j]
+        let url = desired_urls[j].clone()
+        let key = cover_slot_key(slot, url.clone())
+        if cover_slot_url(h, slot) == key { continue }
+        if str_list_contains(h.client_cover_tried.clone(), key.clone()) { continue }
+        let (crop_y, crop_h, fetch_url) = parse_crop_params(url.clone())
+        let is_reader_page = (slot >= 40u32 && slot <= 64u32) || (fetch_url.starts_with("/api/v1/assets/") && fetch_url.contains("/pages/")) || fetch_url.starts_with("/api/v1/sources/")
+        let max_dim: u32 = if is_reader_page {
+            if h.reader_decode_tier > 0u64 && slot == mut_cur_slot { 2048u32 } else { 1536u32 }
+        } else { 256u32 }
+        let max_bytes: u64 = max_dim.to_u64() * max_dim.to_u64() * 4u64
+        let have_cached = crop_h > 0u32 && fetch_url == h.last_src_fetch_url && h.last_src_fetch_bytes.len() > 0u64
+        if have_cached {
+            if decode_budget == 0u64 {
+                pending = true
+                break
+            }
+            decode_budget = decode_budget - 1u64
+            h.client_cover_tried.push(key.clone())
+            match reader_page_for_slot(h.client, slot) {
+                .Some(pi) => { h.client.reader_page_loading_mark(pi) }
+                .None => {}
+            }
+            let rgba = std.bytes.Bytes.zeroed(max_bytes)
+            let packed = AndroidImageDecode.decode_region(h.last_src_fetch_bytes.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim, crop_y, crop_h)
+            if packed == 0u64 && crop_y == 0u32 {
+                packed = AndroidImageDecode.decode(h.last_src_fetch_bytes.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim)
+            }
+            if packed != 0u64 {
+                let w: u64 = (packed >> 32u64) & 0xFFFFFFFFu64
+                let hh: u64 = packed & 0xFFFFFFFFu64
+                if w > 0u64 && hh > 0u64 && w * hh * 4u64 <= max_bytes {
+                    if upload_client_external(handle, slot, rgba.view_of()[0..w * hh * 4u64], w, hh) {
+                        cover_slot_set(mut h, slot, url)
+                        changed = true
+                        match reader_page_for_slot(h.client, slot) {
+                            .Some(pi) => { h.client.reader_page_loaded_mark(pi) }
+                            .None => {}
+                        }
+                    } else {
+                        match reader_page_for_slot(h.client, slot) {
+                            .Some(pi) => { h.client.reader_page_failed_mark(pi) }
+                            .None => {}
+                        }
+                        h.client_cover_tried = remove_list_prefix(h.client_cover_tried.clone(), cover_slot_key(slot, url.clone()).clone())
+                    }
+                } else {
+                    match reader_page_for_slot(h.client, slot) {
+                        .Some(pi) => { h.client.reader_page_failed_mark(pi) }
+                        .None => {}
+                    }
+                    h.client_cover_tried = remove_list_prefix(h.client_cover_tried.clone(), cover_slot_key(slot, url.clone()).clone())
+                }
+            } else {
+                match reader_page_for_slot(h.client, slot) {
+                    .Some(pi) => { h.client.reader_page_failed_mark(pi) }
+                    .None => {}
+                }
+                h.client_cover_tried = remove_list_prefix(h.client_cover_tried.clone(), cover_slot_key(slot, url.clone()).clone())
+            }
+        } else {
+            if http_budget == 0u64 {
+                pending = true
+                break
+            }
+            http_budget = http_budget - 1u64
+            h.client_cover_tried.push(key.clone())
+            match reader_page_for_slot(h.client, slot) {
+                .Some(pi) => { h.client.reader_page_loading_mark(pi) }
+                .None => {}
+            }
+            let reply = http_request("GET", h.state.server_url.clone(), fetch_url.clone(), h.state.token.clone(), "", h.state.ca_file.clone())
+            if reply.connected && reply.status == 200u16 && reply.body.len() > 0u64 {
+                if crop_h > 0u32 {
+                    h.last_src_fetch_url = fetch_url.clone()
+                    h.last_src_fetch_bytes = reply.body.clone()
+                }
+                let rgba = std.bytes.Bytes.zeroed(max_bytes)
+                let packed = if crop_h > 0u32 {
+                    let rp = AndroidImageDecode.decode_region(h.last_src_fetch_bytes.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim, crop_y, crop_h)
+                    if rp == 0u64 && crop_y == 0u32 {
+                        AndroidImageDecode.decode(h.last_src_fetch_bytes.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim)
+                    } else { rp }
+                } else {
+                    AndroidImageDecode.decode(reply.body.view_of(), mut rgba.slice_mut(0u64, max_bytes), max_dim)
+                }
+                if packed != 0u64 {
+                    let w: u64 = (packed >> 32u64) & 0xFFFFFFFFu64
+                    let hh: u64 = packed & 0xFFFFFFFFu64
+                    if w > 0u64 && hh > 0u64 && w * hh * 4u64 <= max_bytes {
+                        if upload_client_external(handle, slot, rgba.view_of()[0..w * hh * 4u64], w, hh) {
+                            cover_slot_set(mut h, slot, url)
+                            changed = true
+                            match reader_page_for_slot(h.client, slot) {
+                                .Some(pi) => { h.client.reader_page_loaded_mark(pi) }
+                                .None => {}
+                            }
+                        } else {
+                            match reader_page_for_slot(h.client, slot) {
+                                .Some(pi) => { h.client.reader_page_failed_mark(pi) }
+                                .None => {}
+                            }
+                            h.client_cover_tried = remove_list_prefix(h.client_cover_tried.clone(), cover_slot_key(slot, url.clone()).clone())
+                        }
+                    } else {
+                        match reader_page_for_slot(h.client, slot) {
+                            .Some(pi) => { h.client.reader_page_failed_mark(pi) }
+                            .None => {}
+                        }
+                        h.client_cover_tried = remove_list_prefix(h.client_cover_tried.clone(), cover_slot_key(slot, url.clone()).clone())
+                    }
+                } else {
+                    match reader_page_for_slot(h.client, slot) {
+                        .Some(pi) => { h.client.reader_page_failed_mark(pi) }
+                        .None => {}
+                    }
+                    h.client_cover_tried = remove_list_prefix(h.client_cover_tried.clone(), cover_slot_key(slot, url.clone()).clone())
+                }
+            } else {
+                match reader_page_for_slot(h.client, slot) {
+                    .Some(pi) => { h.client.reader_page_failed_mark(pi) }
+                    .None => {}
+                }
+                h.client_cover_tried = remove_list_prefix(h.client_cover_tried.clone(), cover_slot_key(slot, url.clone()).clone())
+            }
+        }
+    }
+    (changed, pending, pending)
+}
+
+priv fn sync_client_viewport(mut h: AppHost, handle: u64) needs { ui.WindowHost, AndroidPlatform } {
+    let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+    if ui.WindowHost.window_display(handle, mut slot) != 1u64 { return }
+    let fr = slot[0u64].frame_rect()
+    let insets_changed = sync_client_insets(mut h)
+    if insets_changed { h.client_surface.inner.window.invalidate() }
+    let wf = ui.Rect.right(fr)
+    let hf = ui.Rect.bottom(fr)
+    if !std.f32.is_finite(wf) || !std.f32.is_finite(hf) || wf <= 0.0 || hf <= 0.0 { return }
+    if wf == h.client_view_w && hf == h.client_view_h { return }
+    let old_w = h.client_view_w
+    if h.client.reader_open && old_w > 0.0 && !redspine_client.model.reader_mode_is_paged(h.client.reader_mode.clone()) {
+        let ratio = wf / old_w
+        if ratio > 0.0 {
+            // keep visual position anchored when width/fold changes
+            let old_y = h.reader_scroll_y
+            let old_total = h.reader_metrics_total
+            h.reader_scroll_y = old_y * ratio
+            if old_total > 0.0 {
+                let frac = old_y / old_total
+                let target = (frac * h.client.reader_pages.len().to_f32()).to_u64()
+                h.client.reader_current_page = if target < h.client.reader_pages.len() { target } else if h.client.reader_pages.len() > 0u64 { h.client.reader_pages.len() - 1u64 } else { 0u64 }
+            }
+        }
+    }
+    h.client_view_w = wf
+    h.client_view_h = hf
+    h.client.reader_viewport_w = wf
+    h.client.reader_viewport_h = hf
+    h.client.reader_clamp_pan_bounds()
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: (wf * 16.0).to_i32(), b: (hf * 16.0).to_i32(), t_ns: 0u64 }
+    ui.android.route(mut h.client_surface.inner.window, mut h.client, ev)
+}
+
+priv fn reader_scroll_chapter_key(m: redspine_client.model.Model) -> str {
+    let key = ""
+    if m.reader_chapter_id.len() > 0u64 {
+        key.push(m.reader_chapter_id.clone())
+    } else if m.reader_preview_chapter_id.len() > 0u64 {
+        key.push("p:")
+        key.push(m.reader_preview_chapter_id.clone())
+    }
+    key.push("#")
+    key.push_u64(m.view_rev)
+    key
+}
+
+fn sync_reader_scroll_state(mut h: AppHost, dy_dp: f32) {
+    if !h.client.reader_open {
+        h.reader_scroll_y = 0.0
+        h.reader_scroll_key = "".clone()
+        h.reader_scroll_zoom = 100u64
+        return
+    }
+    if redspine_client.model.reader_mode_is_paged(h.client.reader_mode.clone()) {
+        h.reader_scroll_y = 0.0
+        h.reader_scroll_key = "".clone()
+        h.reader_scroll_zoom = 100u64
+        return
+    }
+    // Compare the key inputs first so a scroll frame does not allocate a chapter key string.
+    let rekey = h.reader_scroll_key.len() == 0u64 ||
+        h.reader_scroll_track_rev != h.client.view_rev ||
+        h.reader_scroll_track_chapter != h.client.reader_chapter_id ||
+        h.reader_scroll_track_preview != h.client.reader_preview_chapter_id
+    let zoom_pct: u64 = if h.client.reader_zoom_pct < 50u64 { 50u64 } else if h.client.reader_zoom_pct > 300u64 { 300u64 } else { h.client.reader_zoom_pct }
+    if rekey {
+        h.reader_scroll_track_chapter = h.client.reader_chapter_id.clone()
+        h.reader_scroll_track_preview = h.client.reader_preview_chapter_id.clone()
+        h.reader_scroll_track_rev = h.client.view_rev
+        h.reader_scroll_key = reader_scroll_chapter_key(h.client)
+        h.reader_scroll_y = 0.0
+        h.reader_scroll_zoom = zoom_pct
+    } else if zoom_pct != h.reader_scroll_zoom && h.reader_scroll_zoom > 0u64 {
+        h.reader_scroll_y = h.reader_scroll_y * (zoom_pct.to_f32() / h.reader_scroll_zoom.to_f32())
+        h.reader_scroll_zoom = zoom_pct
+    }
+    let np = h.client.reader_pages.len()
+    if np == 0u64 || (h.client.reader_asset_id.len() == 0u64 && h.client.reader_source_id.len() == 0u64) { return }
+    let vw: f32 = if h.client_view_w > 0.0 { h.client_view_w } else { 400.0 }
+    let vh: f32 = if h.client_view_h > 0.0 { h.client_view_h } else { 800.0 }
+    let base_page_w: f32 = if vw < 640.0 || vw < 840.0 { vw } else { 840.0 }
+    let page_w: f32 = base_page_w * (zoom_pct.to_f32() / 100.0)
+    if h.reader_metrics_key != h.reader_scroll_key || h.reader_metrics_zoom != zoom_pct ||
+        h.reader_metrics_w != vw || h.reader_metrics_n != np ||
+        h.reader_page_tops.len() != np {
+        h.reader_metrics_key = h.reader_scroll_key.clone()
+        h.reader_metrics_zoom = zoom_pct
+        h.reader_metrics_w = vw
+        h.reader_metrics_n = np
+        h.reader_page_tops.clear()
+        let total_h: f32 = 0.0
+        for pi in 0..np {
+            h.reader_page_tops.push(total_h)
+            let p = h.client.reader_pages[pi]
+            let ph = redspine_client.model.cbz_page_display_height(p.width, p.height, page_w)
+            total_h = total_h + (if ph > 16.0 { ph } else { page_w * 1.414 })
+        }
+        h.reader_metrics_total = total_h
+    }
+    let total_h = h.reader_metrics_total
+    let next_y = h.reader_scroll_y - dy_dp
+    let max_y: f32 = if total_h > vh { total_h - vh } else { 0.0 }
+    h.reader_scroll_y = if next_y < 0.0 { 0.0 } else if next_y > max_y { max_y } else { next_y }
+    let probe_y = h.reader_scroll_y + vh * 0.4
+    let lo = 0u64
+    let hi = np
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if h.reader_page_tops[mid] <= probe_y { lo = mid + 1u64 } else { hi = mid }
+    }
+    let cur_pi = if lo == 0u64 { 0u64 } else { lo - 1u64 }
+    let old_page = h.client.reader_current_page
+    let reader_scene_changed = cur_pi != old_page
+    h.client.reader_current_page = cur_pi
+    if cur_pi != old_page { h.covers_dirty = true }
+    let win = redspine_client.ui.READER_SLOT_WINDOW
+    let cur_start = h.client.reader_window_start
+    let max_start = if np > win { np - win } else { 0u64 }
+    let behind: u64 = redspine_client.ui.READER_FETCH_BEHIND
+    let ahead: u64 = redspine_client.ui.READER_FETCH_AHEAD
+    let need_slide = cur_pi < cur_start + behind || cur_pi + ahead >= cur_start + win
+    if need_slide {
+        let back = behind
+        let next_start = if cur_pi > back { cur_pi - back } else { 0u64 }
+        let clamped_start = if next_start > max_start { max_start } else { next_start }
+        if clamped_start != cur_start {
+            h.client.reader_window_start = clamped_start
+            h.covers_dirty = true
+            reader_scene_changed = true
+        }
+    }
+    // The virtualized page band and live page counter are derived from the model in draw, so
+    // page/window changes need a rebuild even when no image finishes uploading this frame.
+    if reader_scene_changed { h.client_surface.inner.window.invalidate() }
+    if np > 0u64 {
+        let span_idx = redspine_client.model.reader_active_span_index(h.client)
+        let local_page = redspine_client.model.reader_active_local_page(h.client)
+        let local_total = redspine_client.model.reader_active_page_total(h.client)
+        let span_first = redspine_client.model.reader_active_span_first_page(h.client)
+        let span_top: f32 = if span_first < h.reader_page_tops.len() { h.reader_page_tops[span_first] } else { 0.0 }
+        let local_scroll = h.reader_scroll_y - span_top
+        h.client.reader_note_progress(h.state.now_ns, span_idx, local_page, local_total, local_scroll)
+        h.client.reader_maybe_load_next()
+    }
+}
+
+priv fn maybe_restore_reader_scroll(mut h: AppHost) -> bool {
+    if !h.client.reader_open || h.client.reader_pages.len() == 0u64 { return false }
+    if redspine_client.model.reader_mode_is_paged(h.client.reader_mode.clone()) { return false }
+    let tok = h.client.reader_restore_token
+    if tok == 0u64 || tok == h.reader_restore_seen { return false }
+    h.reader_restore_seen = tok
+    let target = if std.f32.is_finite(h.client.reader_restore_scroll_y) && h.client.reader_restore_scroll_y > 0.0 {
+        h.client.reader_restore_scroll_y
+    } else {
+        0.0
+    }
+    let same_key = reader_scroll_chapter_key(h.client) == h.reader_scroll_key
+    let old_scene_y: f32 = if same_key { h.reader_scroll_y } else { 0.0 }
+    let dy_in: f32 = if same_key { h.reader_scroll_y - target } else { 0.0 - target }
+    sync_reader_scroll_state(mut h, dy_in)
+    let delta = h.reader_scroll_y - old_scene_y
+    if delta != 0.0 && std.f32.is_finite(delta) {
+        let vw = if h.client_view_w > 0.0 { h.client_view_w } else { 400.0 }
+        let vh = if h.client_view_h > 0.0 { h.client_view_h } else { 800.0 }
+        h.client_surface.inner.window.input(mut h.client, ui.Input.Wheel { x: vw * 0.5, y: vh * 0.5, dy: delta })
+        return true
+    }
+    false
+}
+
+priv fn maybe_apply_reader_jump(mut h: AppHost) -> bool {
+    if !h.client.reader_open || h.client.reader_pages.len() == 0u64 { return false }
+    if redspine_client.model.reader_mode_is_paged(h.client.reader_mode.clone()) { return false }
+    let tok = h.client.reader_jump_token
+    if tok == 0u64 || tok == h.reader_jump_seen { return false }
+    h.reader_jump_seen = tok
+    sync_reader_scroll_state(mut h, 0.0)
+    if h.reader_page_tops.len() == 0u64 { return false }
+    let target = if h.client.reader_jump_page < h.reader_page_tops.len() { h.client.reader_jump_page } else { h.reader_page_tops.len() - 1u64 }
+    let top = h.reader_page_tops[target]
+    let prev_y = h.reader_scroll_y
+    let wheel_delta = top - prev_y
+    if wheel_delta == 0.0 || !std.f32.is_finite(wheel_delta) { return false }
+    sync_reader_scroll_state(mut h, 0.0 - wheel_delta)
+    let actual_delta = h.reader_scroll_y - prev_y
+    let vw = if h.client_view_w > 0.0 { h.client_view_w } else { 400.0 }
+    let vh = if h.client_view_h > 0.0 { h.client_view_h } else { 800.0 }
+    if actual_delta != 0.0 {
+        h.client_surface.inner.window.input(mut h.client, ui.Input.Wheel { x: vw * 0.5, y: vh * 0.5, dy: actual_delta })
+        return true
+    }
+    false
+}
+
+fn sync_fullscreen(mut h: AppHost, want: bool) needs { AndroidPlatform } {
+    if h.fullscreen_active != want {
+        h.fullscreen_active = want
+        let _ = AndroidPlatform.set_fullscreen(if want { 1u64 } else { 0u64 })
+    }
+    if want {
+        let q = AndroidPlatform.cutout_top()
+        h.state.reader_top_inset = q.to_f32() / 4.0
+    }
+}
+
+fn sync_illustration_gesture(mut h: AppHost) -> bool needs { AndroidPlatform } {
+    if h.state.illustration_open {
+        if !h.illustration_gesture_active {
+            h.illustration_gesture_active = true
+            let _ = AndroidPlatform.reset_reader_gesture()
+            return false
+        }
+        let changed = false
+        let z = AndroidPlatform.poll_reader_zoom()
+        if z >= 50u64 && z <= 400u64 && z != h.state.illustration_zoom_percent {
+            h.state.illustration_zoom_percent = z
+            changed = true
+        }
+        let px = AndroidPlatform.poll_reader_pan_x()
+        if px >= 1000u64 && px <= 3000u64 {
+            let delta: i64 = if px < 2000u64 { 0i64 - ((2000u64 - px).to_i64()) } else { (px - 2000u64).to_i64() }
+            let new_pan: i64 = 500i64 + delta / 2i64
+            let clamped: u64 = if new_pan < 0i64 { 0u64 } else if new_pan > 1000i64 { 1000u64 } else { new_pan.to_u64() }
+            if clamped != h.state.illustration_pan_x {
+                h.state.illustration_pan_x = clamped
+                changed = true
+            }
+        }
+        if h.state.illustration_zoom_percent <= 100u64 && h.state.illustration_pan_x != 500u64 {
+            h.state.illustration_pan_x = 500u64
+            changed = true
+        }
+        changed
+    } else {
+        if h.illustration_gesture_active {
+            h.illustration_gesture_active = false
+            let _ = AndroidPlatform.reset_reader_gesture()
+        }
+        false
+    }
+}
+
+fn sync_native_viewport(mut h: AppHost, handle: u64) needs { ui.WindowHost } {
+    if handle == 0u64 { return }
+    let slot: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+    if ui.WindowHost.window_display(handle, mut slot) != 1u64 { return }
+    let fr = slot[0u64].frame_rect()
+    let wf = ui.Rect.right(fr)
+    let hf = ui.Rect.bottom(fr)
+    if !std.f32.is_finite(wf) || !std.f32.is_finite(hf) || wf <= 0.0 || hf <= 0.0 { return }
+    if wf >= 200.0 && hf >= 200.0 {
+        let w = std.f32.round(wf).to_u64()
+        let hh = std.f32.round(hf).to_u64()
+        if w != h.state.viewport_w || hh != h.state.viewport_h {
+            redspine_android_core.update(mut h.state, redspine_android_core.Msg.ViewportChanged(w, hh))
+        }
+    }
+    if wf == h.native_view_w && hf == h.native_view_h { return }
+    h.native_view_w = wf
+    h.native_view_h = hf
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0u32, a: (wf * 16.0).to_i32(), b: (hf * 16.0).to_i32(), t_ns: 0u64 }
+    ui.android.route(mut h.surface.inner.window, mut h.state, ev)
+}
+
+fn native_surface_requests(mut h: AppHost) -> u32 needs { ui.WindowHost } {
+    let active = h.surface.inner.window.slab.shown.ime_cursor.active != 0u32
+    let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
+    let req = h.surface.requests(editor_bytes, false)
+    if h.open_stage != 0u8 || h.pdf_open_job != 0u64 || h.pdf_content_job != 0u64 ||
+        h.pdf_render_job != 0u64 || h.images_busy {
+        req | ui.android.REQ_WANTS_FRAME
+    } else {
+        req
+    }
+}
+
+fn client_surface_requests(mut h: AppHost) -> u32 needs { ui.WindowHost } {
+    let active = h.client_surface.inner.window.slab.shown.ime_cursor.active != 0u32
+    let editor_bytes: u32 = if active { 4096u32 } else { 0u32 }
+    h.client_surface.requests(editor_bytes, false)
+}
+
+fn client_auth_lost(mut h: AppHost, handle: u64, message: str) -> u32 needs { ui.WindowHost, std.sys.Fs, AndroidKeystore, AndroidPlatform, AndroidHttps } {
+    remove_outbox_file()
+    redspine_android_core.update(mut h.state, redspine_android_core.Msg.AuthLost(message.clone()))
+    save_config(h.state)
+    reset_client_session(mut h)
+    sync_fullscreen(mut h, false)
+    sync_native_viewport(mut h, handle)
+    h.surface.inner.window.invalidate()
+    h.surface.frame(h.state, handle)
+    native_surface_requests(mut h) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
+}
+
+fn log_reader_transitions(mut h: AppHost) needs { AndroidPlatform } {
+    let native_reader = h.state.screen == redspine_android_core.Screen.Reader
+    if native_reader != h.log_native_screen_reader {
+        h.log_native_screen_reader = native_reader
+        if native_reader {
+            telemetry_log("RedspineReader", "screen enter work=${h.state.reader_work_id} asset=${h.state.reader_asset_id} kind=${h.state.reader_kind}")
+        } else {
+            telemetry_log("RedspineReader", "screen exit work=${h.state.reader_work_id} kind=${h.state.reader_kind} page=${h.state.reader_page}")
+        }
+    }
+    let shared_reader = h.client.reader_open
+    if shared_reader != h.log_shared_reader_open {
+        h.log_shared_reader_open = shared_reader
+        if shared_reader {
+            let work = h.client.reader_work_id.clone()
+            let chapter = h.client.reader_chapter_id.clone()
+            let pages = h.client.reader_pages.len()
+            telemetry_log("RedspineReader", "reader enter work=${work} chapter=${chapter} pages=${pages}")
+            h.log_reader_chapter_id = chapter.clone()
+            if chapter.len > 0u64 {
+                telemetry_log("RedspineReader", "chapter enter id=${chapter} label=${h.client.reader_chapter_label}")
+            }
+        } else {
+            let work = h.client.reader_work_id.clone()
+            let chapter = h.client.reader_chapter_id.clone()
+            telemetry_log("RedspineReader", "reader exit work=${work} chapter=${chapter}")
+            if h.log_reader_chapter_id.len > 0u64 {
+                telemetry_log("RedspineReader", "chapter exit id=${h.log_reader_chapter_id}")
+            }
+            h.log_reader_chapter_id = "".clone()
+        }
+    } else if shared_reader {
+        if h.client.reader_chapter_id != h.log_reader_chapter_id {
+            let old = h.log_reader_chapter_id.clone()
+            if old.len > 0u64 {
+                telemetry_log("RedspineReader", "chapter exit id=${old}")
+            }
+            let chapter = h.client.reader_chapter_id.clone()
+            h.log_reader_chapter_id = chapter.clone()
+            telemetry_log("RedspineReader", "chapter enter id=${chapter} label=${h.client.reader_chapter_label}")
+        }
+    }
+}
+
+fn client_frame_and_requests(mut h: AppHost, handle: u64, allow_covers: bool, quiet_scroll: bool, kind: u32) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, AndroidImgQ, AndroidGpu } {
+    log_reader_transitions(mut h)
+    sync_fullscreen(mut h, h.client.reader_open)
+    let gesture_active = h.client.reader_open && AndroidPlatform.reader_gesture_active() != 0u64
+    let is_tick = kind == ui.engine.EV_TICK
+    let interactive_tick = is_tick && (quiet_scroll || gesture_active)
+    if !interactive_tick { sync_client_viewport(mut h, handle) }
+    android_poll_notifications(mut h)
+    let zoom_changed = false
+    let pan_changed = false
+    if h.client.reader_open {
+        let polled_zoom = AndroidPlatform.poll_reader_zoom()
+        if polled_zoom >= 50u64 && polled_zoom <= 300u64 && polled_zoom != h.client.reader_zoom_pct {
+            h.client.reader_zoom_pct = polled_zoom
+            zoom_changed = true
+        }
+        let polled_pan = AndroidPlatform.poll_reader_pan_x()
+        let polled_pan_y = AndroidPlatform.poll_reader_pan_y()
+        if h.client.reader_zoom_pct > 100u64 {
+            if polled_pan >= 2000u64 && polled_pan <= 6000u64 {
+                let pan_val: f32 = if polled_pan < 4000u64 {
+                    (4000u64 - polled_pan).to_f32() * -1.0
+                } else {
+                    (polled_pan - 4000u64).to_f32()
+                }
+                if pan_val != h.client.reader_pan_x {
+                    h.client.reader_pan_x = pan_val
+                    pan_changed = true
+                }
+            }
+            if polled_pan_y >= 3000u64 && polled_pan_y <= 9000u64 {
+                let pan_val_y: f32 = if polled_pan_y < 6000u64 {
+                    (6000u64 - polled_pan_y).to_f32() * -1.0
+                } else {
+                    (polled_pan_y - 6000u64).to_f32()
+                }
+                if pan_val_y != h.client.reader_pan_y {
+                    h.client.reader_pan_y = pan_val_y
+                    pan_changed = true
+                }
+            }
+        }
+    }
+    if h.client.reader_zoom_pct <= 100u64 && (h.client.reader_pan_x != 0.0 || h.client.reader_pan_y != 0.0) {
+        h.client.reader_pan_x = 0.0
+        h.client.reader_pan_y = 0.0
+        pan_changed = true
+    }
+    if (zoom_changed || pan_changed) && h.client.reader_open {
+        h.client.reader_clamp_pan_bounds()
+        if zoom_changed { h.covers_dirty = true }
+    }
+    // Keep the same reading position when zooming: scale the tracked scroll offset and move the
+    // engine's scroll container by the same delta so virtualization never lands on an empty spacer.
+    if h.client.reader_open && h.reader_scroll_zoom > 0u64 &&
+        h.client.reader_zoom_pct != h.reader_scroll_zoom &&
+        reader_scroll_chapter_key(h.client) == h.reader_scroll_key {
+        let ratio = h.client.reader_zoom_pct.to_f32() / h.reader_scroll_zoom.to_f32()
+        let old_y = h.reader_scroll_y
+        h.reader_scroll_zoom = h.client.reader_zoom_pct
+        h.reader_scroll_y = old_y * ratio
+        sync_reader_scroll_state(mut h, 0.0)
+        let delta = h.reader_scroll_y - old_y
+        if delta != 0.0 && std.f32.is_finite(delta) {
+            let vw = if h.client_view_w > 0.0 { h.client_view_w } else { 400.0 }
+            let vh = if h.client_view_h > 0.0 { h.client_view_h } else { 800.0 }
+            h.client_surface.inner.window.input(mut h.client, ui.Input.Wheel { x: vw * 0.5, y: vh * 0.5, dy: delta })
+        }
+        zoom_changed = true
+    }
+    // Mark the scene dirty before stepping so this same tick paints the new zoom/pan
+    // instead of deferring it to an extra vsync.
+    if zoom_changed || pan_changed { h.client_surface.inner.window.invalidate() }
+    let want_keep_awake = h.client.reader_open && h.client.app_reader_keep_awake
+    if want_keep_awake != h.keep_awake_applied {
+        h.keep_awake_applied = want_keep_awake
+        let _ = AndroidPlatform.set_keep_awake(if want_keep_awake { 1u64 } else { 0u64 })
+    }
+    let auto_scroll_did = false
+    let _ = auto_scroll_did
+    if is_tick && h.client.reader_open && h.client.app_reader_auto_scroll && !gesture_active &&
+        !h.client.reader_settings_open && !h.client.reader_chapter_list_open && !h.client.reader_page_actions_open &&
+        !h.client.reader_tap_hint_open && redspine_client.model.reader_supports_auto_scroll(h.client) {
+        let now_ns = h.state.now_ns
+        let interval_ns = h.client.app_reader_auto_scroll_ms * 1000000u64
+        let touch_recent = h.last_client_scroll_ns > 0u64 && now_ns >= h.last_client_scroll_ns && now_ns - h.last_client_scroll_ns < 600000000u64
+        if !touch_recent && (h.last_auto_scroll_ns == 0u64 || now_ns >= h.last_auto_scroll_ns + interval_ns) {
+            h.last_auto_scroll_ns = now_ns
+            let step_dp: f32 = 28.0
+            sync_reader_scroll_state(mut h, step_dp)
+            let vw = if h.client_view_w > 0.0 { h.client_view_w } else { 400.0 }
+            let vh = if h.client_view_h > 0.0 { h.client_view_h } else { 800.0 }
+            h.client_surface.inner.window.input(mut h.client, ui.Input.Wheel { x: vw * 0.5, y: vh * 0.5, dy: step_dp })
+            h.client_surface.inner.window.invalidate()
+            auto_scroll_did = true
+        }
+    }
+    if interactive_tick {
+        // Active pinch/double-tap-drag and scroll/fling frames render immediately and skip
+        // network, status I/O and gesture-blocking decode/upload bursts. During a scroll
+        // tail, prefetch/upload covers inline only when the reader is not pinching.
+        let cover_changed = false
+        if quiet_scroll && !gesture_active {
+            if h.covers_dirty {
+                // Prefetch/priority work changes only on page/window moves; one GPU upload per
+                // scroll frame keeps image arrivals from stretching the frame budget.
+                let cover_res = sync_client_covers(mut h, handle, 2u64, 1u64)
+                cover_changed = cover_res.0
+                h.covers_dirty = cover_res.2
+                h.covers_pending = cover_res.1
+            } else if h.covers_pending {
+                let payload = h.client_covers_payload.clone()
+                let changed_fast = poll_async_imgq(mut h, handle, 1u64, payload)
+                if changed_fast { cover_changed = true }
+                h.covers_pending = AndroidImgQ.busy() > 0u64 || h.client_covers_retry
+                if h.client_covers_retry { h.covers_dirty = true }
+            }
+        }
+        if cover_changed { client_mark_paint(mut h) }
+        h.client_surface.step(h.client, handle)
+        if maybe_restore_reader_scroll(mut h) {
+            h.client_surface.step(h.client, handle)
+        }
+        if maybe_apply_reader_jump(mut h) {
+            h.client_surface.step(h.client, handle)
+        }
+        h.client_surface.show(handle)
+        let req = client_surface_requests(mut h)
+        if quiet_scroll || h.covers_dirty || h.covers_pending || h.client_req_pending != 0u64 || h.open_stage != 0u8 || h.update_check_req != 0u64 {
+            req = req | ui.android.REQ_WANTS_FRAME
+        }
+        if h.media_stage != MediaStage.None { req = req | ui.android.REQ_WANTS_FRAME }
+        if h.state.update_downloading || h.client.app_update_downloading {
+            req = req | ui.android.REQ_WANTS_FRAME
+        }
+        return req
+    }
+    sync_client_platform_fields(mut h)
+    // Paint this event's own state change first (navigation, press, sheet open/close)
+    // so input feedback never waits behind socket I/O or cover decoding.
+    h.client_surface.step(h.client, handle)
+    if maybe_restore_reader_scroll(mut h) {
+        h.client_surface.step(h.client, handle)
+    }
+    if maybe_apply_reader_jump(mut h) {
+        h.client_surface.step(h.client, handle)
+    }
+    h.client_surface.show(handle)
+    let still_moving = ui.Scene.wants_frame_now(h.client_surface.inner.window)
+    let media_active = h.media_stage != MediaStage.None
+    if is_tick && still_moving && !media_active {
+        // Animation frames only advance motion: skip network, covers, media and status work.
+        let anim_req = client_surface_requests(mut h)
+        if h.client_req_pending != 0u64 || h.update_check_req != 0u64 { return anim_req | ui.android.REQ_WANTS_FRAME }
+        return anim_req
+    }
+    let pre_drawn = zoom_changed || pan_changed
+    let changed = pre_drawn
+    let post_changed = false
+    let cover_changed = false
+    if h.client.reader_open && h.client.reader_pages.len() > 0u64 && !quiet_scroll && !gesture_active {
+        h.client.reader_progress_flush(h.state.now_ns, true)
+    }
+    if media_active {
+        if advance_client_media(mut h) { changed = true; post_changed = true }
+    }
+    let serviced_now = false
+    if !is_tick || !still_moving {
+        let serviced = service_client_requests(mut h)
+        if serviced {
+            changed = true
+            post_changed = true
+            serviced_now = true
+            if h.state.paired && h.state.token.len > 0u64 && h.state.outbox.len() > 0u64 && !h.state.want_sync {
+                // Shared shell activity (for example its Refresh action) is also a natural retry point
+                // for reading progress queued by the native reader while offline.
+                h.state.want_sync = true
+            }
+        }
+        if h.state.want_sync {
+            process_pending_host(mut h)
+            write_status(h.state)
+            changed = true
+            post_changed = true
+        }
+    }
+    if h.client.screen == redspine_client.model.Screen.Login || h.client.screen == redspine_client.model.Screen.Setup {
+        let msg: str = if h.client.login_error.len() > 0u64 { h.client.login_error.clone() } else { "Session expired. Pair this device again.".clone() }
+        return client_auth_lost(mut h, handle, msg)
+    }
+    if serviced_now || (!is_tick && kind != ui.engine.EV_MOVE && kind != ui.engine.EV_SCROLL && kind != ui.engine.EV_DOWN) { h.covers_dirty = true }
+    let cover_pending = false
+    if allow_covers && is_tick && !still_moving {
+        if h.covers_dirty {
+            let cover_res = sync_client_covers(mut h, handle, 1u64, 2u64)
+            if cover_res.0 { cover_changed = true }
+            h.covers_dirty = cover_res.2
+            h.covers_pending = cover_res.1
+        } else if h.covers_pending {
+            let payload = h.client_covers_payload.clone()
+            let changed_fast = poll_async_imgq(mut h, handle, 2u64, payload)
+            if changed_fast { cover_changed = true }
+            h.covers_pending = AndroidImgQ.busy() > 0u64
+        }
+        cover_pending = h.covers_dirty || h.covers_pending
+    } else if allow_covers && (h.covers_dirty || h.covers_pending) {
+        cover_pending = true
+    }
+    let now_ns = h.state.now_ns
+    let do_status = !is_tick || changed || now_ns >= h.last_status_tick_ns + 100_000_000u64
+    if do_status {
+        write_shared_status_if_changed(mut h)
+        if is_tick { h.last_status_tick_ns = now_ns }
+    }
+    if post_changed {
+        h.client_surface.inner.window.invalidate()
+    } else if cover_changed {
+        client_mark_paint(mut h)
+    }
+    let out_req = client_surface_requests(mut h)
+    if post_changed || cover_changed || cover_pending || h.client_req_pending != 0u64 || h.open_stage != 0u8 || h.update_check_req != 0u64 { out_req = out_req | ui.android.REQ_WANTS_FRAME }
+    if h.media_stage != MediaStage.None { out_req = out_req | ui.android.REQ_WANTS_FRAME }
+    if h.state.update_downloading || h.client.app_update_downloading {
+        out_req = out_req | ui.android.REQ_WANTS_FRAME
+    }
+    out_req
+}
+
+fn open_shared_main(mut h: AppHost, handle: u64, allow_covers: bool) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, AndroidImgQ, AndroidGpu } {
+    sync_fullscreen(mut h, false)
+    let was_started = h.client_started
+    start_client_session(mut h)
+    if was_started {
+        h.client.refresh()
+    } else if h.state.want_sync {
+        process_pending_host(mut h)
+    }
+    sync_client_platform_fields(mut h)
+    if h.state.now_ns > 0u64 {
+        let tick_ev = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0, b: 0, t_ns: h.state.now_ns }
+        ui.android.route(mut h.client_surface.inner.window, mut h.client, tick_ev)
+    }
+    h.client_surface.inner.window.invalidate()
+    let bits = client_frame_and_requests(mut h, handle, allow_covers, false, 0u32)
+    log_reader_transitions(mut h)
+    bits
+}
+

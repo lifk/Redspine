@@ -1,0 +1,1810 @@
+/// Android network pump, config/outbox persistence, pairing, updates, uploads and downloads.
+namespace redspine_android
+
+priv fn keystore_encrypt_token(token: str) -> str needs { AndroidKeystore } {
+    if token.len == 0u64 { return "".clone() }
+    let out = std.bytes.Bytes.zeroed(1024u64)
+    let token_bytes: [u8] = token
+    let n = AndroidKeystore.encrypt(token_bytes, mut out.slice_mut(0u64, 1024u64))
+    if n == 0u64 || n > 1024u64 { return "".clone() }
+    let enc = std.bytes.to_str(out.view_of()[0..n]) ?? "".clone()
+    enc
+}
+
+priv fn keystore_decrypt_token(enc: str) -> Option<str> needs { AndroidKeystore } {
+    if enc.len == 0u64 { return Option.None }
+    let out = std.bytes.Bytes.zeroed(512u64)
+    let enc_bytes: [u8] = enc
+    let n = AndroidKeystore.decrypt(enc_bytes, mut out.slice_mut(0u64, 512u64))
+    if n == 0u64 || n > 512u64 { return Option.None }
+    Option.Some(std.bytes.to_str(out.view_of()[0..n]) ?? "".clone())
+}
+
+/// Persists config with the bearer token encrypted by Android Keystore (never plaintext).
+fn save_config(s: redspine_android_core.AppState) needs { std.sys.Fs, AndroidKeystore, AndroidPlatform } {
+    let enc = ""
+    if s.token.len > 0u64 {
+        enc = keystore_encrypt_token(s.token.clone())
+        if enc.len == 0u64 { return }
+    } else {
+        let _ = AndroidKeystore.delete_key()
+    }
+    let cfg = redspine_android_core.AppConfig {
+        server_url: s.server_url.clone()
+        pair_code: s.pair_code.clone()
+        device_name: s.device_name.clone()
+        token: "".clone()
+        device_id: s.device_id.clone()
+        token_enc: enc
+        ca_file: s.ca_file.clone()
+        reader_font_size: s.reader_prefs.font_size
+        reader_line_height_milli: s.reader_prefs.line_height_milli
+        reader_margin: s.reader_prefs.margin
+        reader_paragraph_gap_milli: s.reader_prefs.paragraph_gap_milli
+        reader_theme: s.reader_prefs.theme
+        reader_font_family: s.reader_prefs.font_family
+        reader_two_col: s.reader_prefs.two_column
+        reader_continuous: s.reader_prefs.continuous
+    }
+    let text = redspine_android_core.format_config(cfg)
+    let _ = write_file(config_path(), text)
+}
+
+priv fn remove_config() needs { std.sys.Fs, AndroidKeystore, AndroidPlatform } {
+    let _: bool = try { std.sys.Fs.remove(config_path())?; true } catch { _ => false }
+    let _ = AndroidKeystore.delete_key()
+}
+
+priv fn read_text_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { _ => Option.None }
+    match bytes {
+        .Some(b) => try { Option.Some(std.bytes.to_str(b.view_of())?) } catch { _ => Option.None }
+        .None => Option.None
+    }
+}
+
+priv fn load_outbox(mut s: redspine_android_core.AppState) needs { std.sys.Fs, AndroidPlatform } {
+    match read_text_path(outbox_path()) {
+        .Some(text) => {
+            s.outbox = redspine_android_core.reader.decode_outbox(text)
+            if s.paired && s.outbox.len() > 0u64 { s.want_sync = true }
+        }
+        .None => {}
+    }
+}
+
+fn save_outbox(mut s: redspine_android_core.AppState) needs { std.sys.Fs, AndroidPlatform } {
+    if !s.outbox_dirty { return }
+    let text = redspine_android_core.reader.encode_outbox(s.outbox.view_of())
+    let _ = write_file(outbox_path(), text)
+    s.outbox_dirty = false
+}
+
+fn remove_outbox_file() needs { std.sys.Fs, AndroidPlatform } {
+    let _: bool = try { std.sys.Fs.remove(outbox_path())?; true } catch { _ => false }
+}
+
+fn bootstrap(mut s: redspine_android_core.AppState) needs { std.sys.Fs, AndroidKeystore, AndroidPlatform } {
+    if s.bootstrapped { return }
+    s.bootstrapped = true
+    ensure_files_dir()
+    match read_config_text() {
+        .Some(text) => {
+            let cfg = redspine_android_core.parse_config(text)
+            let had_plaintext = cfg.token.len > 0u64 && cfg.token_enc.len == 0u64
+            if cfg.token.len == 0u64 && cfg.token_enc.len > 0u64 {
+                match keystore_decrypt_token(cfg.token_enc.clone()) {
+                    .Some(t) => { cfg.token = t }
+                    .None => { cfg.token = "".clone() }
+                }
+            }
+            redspine_android_core.apply_config(mut s, cfg)
+            if had_plaintext { save_config(s) }
+        }
+        .None => {}
+    }
+    load_outbox(mut s)
+    write_status(s)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/1.1 client over std.sys.Net TCP (plain HTTP only; no TLS on Android yet)
+// ---------------------------------------------------------------------------
+
+priv fn https_request_bytes(method: str, url: str, path: str, bearer: str, body: [u8], content_type: str, extra_headers: str, ca_file: str) -> HttpReply needs { AndroidHttps } {
+    let full_url = "${url}${path}"
+    let method_b: [u8] = method
+    let url_b: [u8] = full_url
+    let bearer_b: [u8] = bearer
+    let ca_b: [u8] = ca_file
+    let ct_b: [u8] = content_type
+    let ex_b: [u8] = extra_headers
+    let handle = match AndroidHttps.request(method_b, url_b, bearer_b, body, 15000u32, ca_b, ct_b, ex_b) {
+        .Some(h) => h
+        .None => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "HTTPS request failed: TLS unavailable".clone() }
+    }
+    let status_i = AndroidHttps.status(handle)
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let err_n = AndroidHttps.error(handle, mut err_buf.slice_mut(0u64, 512u64))
+    let blen = AndroidHttps.body_len(handle)
+    let body_buf = std.bytes.Bytes.zeroed(if blen > 0u64 { blen } else { 1u64 })
+    if blen > 0u64 {
+        let _ = AndroidHttps.body_copy(handle, mut body_buf.slice_mut(0u64, blen))
+    }
+    AndroidHttps.release(handle)
+    if status_i < 100i64 || status_i > 599i64 {
+        let err_len: u64 = if err_n > 0i64 { err_n.to_u64() } else { 0u64 }
+        let err_view = err_buf.view_of()
+        let detail = if err_len > 0u64 && err_len <= 512u64 {
+            std.bytes.to_str(err_view[0..err_len]) ?? "HTTPS request failed".clone()
+        } else {
+            "HTTPS request failed".clone()
+        }
+        return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: detail }
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(blen)
+    let body_view = body_buf.view_of()
+    for k in 0..blen { out.push(body_view[k]) }
+    HttpReply { connected: true, status: status_i.to_u16(), body: out, error: "".clone() }
+}
+
+priv fn https_request(method: str, url: str, path: str, bearer: str, body: str, ca_file: str) -> HttpReply needs { AndroidHttps } {
+    let body_b: [u8] = body
+    https_request_bytes(method, url, path, bearer, body_b, "", "", ca_file)
+}
+
+priv fn http_request_bytes(method: str, url: str, path: str, bearer: str, body: [u8], content_type: str, extra_headers: str, ca_file: str) -> HttpReply needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    let parsed = match redspine_android_core.parse_server_url(url) {
+        .Some(a) => a
+        .None => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Invalid server URL".clone() }
+    }
+    if parsed.tls {
+        return https_request_bytes(method, url, path, bearer, body, content_type, extra_headers, ca_file)
+    }
+    let host_header = "${parsed.host}:${parsed.port}"
+    let addr: std.sys.SocketAddr = if parsed.host == "localhost" {
+        std.sys.SocketAddr.localhost(parsed.port)
+    } else {
+        let addr_opt: Option<std.sys.SocketAddr> = try { Option.Some(std.sys.SocketAddr.parse_ip(parsed.host, parsed.port)?) } catch { _ => Option.None }
+        match addr_opt {
+            .Some(a) => a
+            .None => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Invalid server host".clone() }
+        }
+    }
+    let deadline = std.os.Timespec { sec: 5, nsec: 0 }
+    let connect_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect(addr, Option.Some(deadline))?)
+    } catch {
+        e => .Err(e)
+    }
+    let fd: std.os.Fd = match connect_res {
+        .Ok(f) => f
+        .Err(e) => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Connection failed: ${e}" }
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let auth = if bearer.len > 0u64 { "Authorization: Bearer ${bearer}\r\n" } else { "" }
+    let head = "${method} ${path} HTTP/1.1\r\nHost: ${host_header}\r\nAccept: application/json\r\n"
+    head.push(auth)
+    if body.len() > 0u64 {
+        let ct = if content_type.len() > 0u64 { content_type.clone() } else { "application/json".clone() }
+        head.push("Content-Type: ${ct}\r\n")
+        head.push("Content-Length: ${body.len()}\r\n")
+    }
+    if extra_headers.len() > 0u64 {
+        head.push(extra_headers)
+        if !std.text.ends_with(extra_headers.clone(), "\n") { head.push("\r\n") }
+    }
+    head.push("Connection: close\r\n\r\n")
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(head)
+    wire.push_bytes(body)
+    let send_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(fd, wire.view_of())?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match send_res {
+        .Ok(_) => {}
+        .Err(e) => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Send failed: ${e}" }
+    }
+    let rx = std.bytes.Bytes.new()
+    let done = false
+    let read_err = ""
+    while !done {
+        let rr: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv(fd, mut rx)?)
+        } catch {
+            e => .Err(e)
+        }
+        match rr {
+            .Ok(n) => { if n == 0u64 { done = true } }
+            .Err(e) => { read_err = "Read failed: ${e}"; done = true }
+        }
+    }
+    if read_err.len() > 0u64 {
+        return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: move read_err }
+    }
+    match redspine_android_core.parse_http_response(rx.view_of()) {
+        .Some(resp) => HttpReply { connected: true, status: resp.status, body: move resp.body, error: "".clone() }
+        .None => HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Malformed HTTP response".clone() }
+    }
+}
+
+fn http_request(method: str, url: str, path: str, bearer: str, body: str, ca_file: str) -> HttpReply needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    let parsed = match redspine_android_core.parse_server_url(url) {
+        .Some(a) => a
+        .None => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Invalid server URL".clone() }
+    }
+    if parsed.tls {
+        return https_request(method, url, path, bearer, body, ca_file)
+    }
+    let host_header = "${parsed.host}:${parsed.port}"
+    let addr: std.sys.SocketAddr = if parsed.host == "localhost" {
+        std.sys.SocketAddr.localhost(parsed.port)
+    } else {
+        let addr_opt: Option<std.sys.SocketAddr> = try { Option.Some(std.sys.SocketAddr.parse_ip(parsed.host, parsed.port)?) } catch { _ => Option.None }
+        match addr_opt {
+            .Some(a) => a
+            .None => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Invalid server host".clone() }
+        }
+    }
+    let deadline = std.os.Timespec { sec: 5, nsec: 0 }
+    let connect_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect(addr, Option.Some(deadline))?)
+    } catch {
+        e => .Err(e)
+    }
+    let fd: std.os.Fd = match connect_res {
+        .Ok(f) => f
+        .Err(e) => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Connection failed: ${e}" }
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let auth = if bearer.len > 0u64 { "Authorization: Bearer ${bearer}\r\n" } else { "" }
+    let req = if body.len > 0u64 {
+        "${method} ${path} HTTP/1.1\r\nHost: ${host_header}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\n${auth}Connection: close\r\n\r\n${body}"
+    } else {
+        "${method} ${path} HTTP/1.1\r\nHost: ${host_header}\r\nAccept: application/json\r\n${auth}Connection: close\r\n\r\n"
+    }
+    let send_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(fd, req)?
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    match send_res {
+        .Ok(_) => {}
+        .Err(e) => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Send failed: ${e}" }
+    }
+    let rx = std.bytes.Bytes.new()
+    let done = false
+    let read_err = ""
+    while !done {
+        let rr: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv(fd, mut rx)?)
+        } catch {
+            e => .Err(e)
+        }
+        match rr {
+            .Ok(n) => { if n == 0u64 { done = true } }
+            .Err(e) => { read_err = "Read failed: ${e}"; done = true }
+        }
+    }
+    if read_err.len > 0u64 {
+        return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: move read_err }
+    }
+    match redspine_android_core.parse_http_response(rx.view_of()) {
+        .Some(resp) => HttpReply { connected: true, status: resp.status, body: move resp.body, error: "".clone() }
+        .None => HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "Malformed HTTP response".clone() }
+    }
+}
+
+
+fn native_https_start(mut h: AppHost, method: str, path: str, body: str) -> u64 needs { AndroidHttps } {
+    let full_url = "${h.state.server_url}${path}"
+    let method_b: [u8] = method
+    let url_b: [u8] = full_url
+    let token_b: [u8] = h.state.token
+    let body_b: [u8] = body
+    let ca_b: [u8] = h.state.ca_file
+    let empty_b: [u8] = ""
+    AndroidHttps.start(method_b, url_b, token_b, body_b, 15000u32, ca_b, empty_b, empty_b)
+}
+
+fn native_https_finish(handle: std.ffi.MutPtr<u8>) -> HttpReply needs { AndroidHttps } {
+    let status_i = AndroidHttps.status(handle)
+    let blen = AndroidHttps.body_len(handle)
+    let body_buf = std.bytes.Bytes.zeroed(if blen > 0u64 { blen } else { 1u64 })
+    if blen > 0u64 {
+        let _ = AndroidHttps.body_copy(handle, mut body_buf.slice_mut(0u64, blen))
+    }
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let err_n = AndroidHttps.error(handle, mut err_buf.slice_mut(0u64, 512u64))
+    AndroidHttps.release(handle)
+    if status_i < 100i64 || status_i > 599i64 {
+        let err_len: u64 = if err_n > 0i64 { err_n.to_u64() } else { 0u64 }
+        let detail = if err_len > 0u64 && err_len <= 512u64 {
+            try { std.bytes.to_str(err_buf.view_of()[0..err_len])? } catch { _ => "HTTPS request failed".clone() }
+        } else { "HTTPS request failed".clone() }
+        return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: detail }
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(blen)
+    let view = body_buf.view_of()
+    for k in 0..blen { out.push(view[k]) }
+    HttpReply { connected: true, status: status_i.to_u16(), body: out, error: "".clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Network command execution
+// ---------------------------------------------------------------------------
+
+priv fn do_pair(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    let code = redspine_android_core.normalize_pair_code(s.pair_code)
+    let name = if s.device_name.len == 0u64 { redspine_android_core.DEFAULT_DEVICE_NAME.clone() } else { s.device_name.clone() }
+    s.pair_code = code.clone()
+    let body = redspine_android_core.build_pair_request(code, name)
+    let reply = http_request("POST", s.server_url, "/api/v1/auth/pair", "", body, s.ca_file.clone())
+    if !reply.connected {
+        redspine_android_core.update(mut s, redspine_android_core.Msg.PairFailed("Pairing failed: ${reply.error}"))
+        return
+    }
+    if reply.status != 200u16 {
+        let msg = redspine_android_core.http_error_message("Pairing", reply.status, reply.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.PairFailed(move msg))
+        return
+    }
+    match redspine_android_core.parse_pair_response(reply.body.view_of()) {
+        .Some(resp) => {
+            redspine_android_core.update(mut s, redspine_android_core.Msg.PairSucceeded(resp.token, resp.device_id))
+        }
+        .None => {
+            redspine_android_core.update(mut s, redspine_android_core.Msg.PairFailed("Pairing failed: invalid response from server".clone()))
+        }
+    }
+}
+
+priv fn do_refresh_catalog(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    if s.token.len == 0u64 || !s.paired { return }
+    let reply = http_request("GET", s.server_url, "/api/v1/works?q=&limit=200", s.token, "", s.ca_file.clone())
+    if !reply.connected {
+        let msg = "Catalog refresh failed: ${reply.error}"
+        redspine_android_core.update(mut s, redspine_android_core.Msg.CatalogFailed(move msg))
+        return
+    }
+    if reply.status == 401u16 {
+        let msg = redspine_android_core.auth_lost_message(reply.status, reply.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.AuthLost(move msg))
+        return
+    }
+    if reply.status != 201u16 && reply.status != 200u16 {
+        let msg = redspine_android_core.http_error_message("Catalog", reply.status, reply.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.CatalogFailed(move msg))
+        return
+    }
+    match redspine_android_core.parse_catalog(reply.body.view_of()) {
+        .Some(page) => {
+            redspine_android_core.update(mut s, redspine_android_core.Msg.CatalogLoaded(move page))
+        }
+        .None => {
+            redspine_android_core.update(mut s, redspine_android_core.Msg.CatalogFailed("Catalog refresh failed: invalid response from server".clone()))
+        }
+    }
+}
+
+priv fn do_fetch_status(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    if s.token.len == 0u64 || !s.paired { return }
+    let reply = http_request("GET", s.server_url, "/api/v1/sync/status", s.token, "", s.ca_file.clone())
+    if !reply.connected {
+        let msg = "Sync status failed: ${reply.error}"
+        redspine_android_core.update(mut s, redspine_android_core.Msg.StatusFailed(move msg))
+        return
+    }
+    if reply.status == 401u16 {
+        let msg = redspine_android_core.auth_lost_message(reply.status, reply.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.AuthLost(move msg))
+        return
+    }
+    if reply.status != 200u16 {
+        let msg = redspine_android_core.http_error_message("Sync status", reply.status, reply.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.StatusFailed(move msg))
+        return
+    }
+    match redspine_android_core.parse_sync_status(reply.body.view_of()) {
+        .Some(status) => {
+            redspine_android_core.update(mut s, redspine_android_core.Msg.StatusLoaded(move status))
+            do_fetch_health(mut s)
+        }
+        .None => {
+            redspine_android_core.update(mut s, redspine_android_core.Msg.StatusFailed("Sync status failed: invalid response from server".clone()))
+        }
+    }
+}
+
+priv fn do_fetch_health(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    let reply = http_request("GET", s.server_url, "/api/v1/healthz", "", "", s.ca_file.clone())
+    if reply.connected && reply.status == 200u16 {
+        match redspine_android_core.parse_health_version(reply.body.view_of()) {
+            .Some(v) => { redspine_android_core.update(mut s, redspine_android_core.Msg.ServerVersionLoaded(move v)) }
+            .None => {}
+        }
+    }
+}
+
+priv fn do_fetch_overview(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    if s.token.len == 0u64 || !s.paired {
+        redspine_android_core.update(mut s, redspine_android_core.Msg.OverviewFailed("Not paired".clone()))
+        return
+    }
+    let reply = http_request("GET", s.server_url, "/api/v1/reading/overview", s.token, "", s.ca_file.clone())
+    if !reply.connected {
+        let msg = "Reading overview failed: ${reply.error}"
+        redspine_android_core.update(mut s, redspine_android_core.Msg.OverviewFailed(move msg))
+        return
+    }
+    if reply.status == 401u16 {
+        let msg = redspine_android_core.auth_lost_message(reply.status, reply.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.AuthLost(move msg))
+        return
+    }
+    if reply.status != 200u16 {
+        let msg = redspine_android_core.http_error_message("Reading overview", reply.status, reply.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.OverviewFailed(move msg))
+        return
+    }
+    match redspine_android_core.parse_overview(reply.body.view_of()) {
+        .Some(ov) => { redspine_android_core.update(mut s, redspine_android_core.Msg.OverviewLoaded(move ov)) }
+        .None => { redspine_android_core.update(mut s, redspine_android_core.Msg.OverviewFailed("Reading overview failed: invalid response from server".clone())) }
+    }
+}
+
+priv fn fetch_status_for_sync(mut s: redspine_android_core.AppState) -> bool needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    if s.token.len == 0u64 || !s.paired { return false }
+    let reply = http_request("GET", s.server_url, "/api/v1/sync/status", s.token, "", s.ca_file.clone())
+    if !reply.connected {
+        let msg = "Sync offline: ${reply.error}"
+        redspine_android_core.update(mut s, redspine_android_core.Msg.SyncFailed(move msg))
+        return false
+    }
+    if reply.status == 401u16 {
+        let msg = redspine_android_core.auth_lost_message(reply.status, reply.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.AuthLost(move msg))
+        return false
+    }
+    if reply.status != 200u16 {
+        let msg = redspine_android_core.http_error_message("Sync status", reply.status, reply.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.SyncFailed(move msg))
+        return false
+    }
+    match redspine_android_core.parse_sync_status(reply.body.view_of()) {
+        .Some(status) => {
+            redspine_android_core.update(mut s, redspine_android_core.Msg.StatusLoaded(move status))
+            s.sync_error = ""
+            s.sync_offline = false
+            true
+        }
+        .None => {
+            redspine_android_core.update(mut s, redspine_android_core.Msg.SyncFailed("Sync status failed: invalid response from server".clone()))
+            false
+        }
+    }
+}
+
+priv fn do_sync_ops(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    if s.token.len == 0u64 || !s.paired { s.want_sync = false; return }
+    if s.outbox.len() == 0u64 { s.want_sync = false; return }
+    if !fetch_status_for_sync(mut s) {
+        s.want_sync = false
+        return
+    }
+    let n: u64 = if s.outbox.len() > 200u64 { 200u64 } else { s.outbox.len() }
+    let batch: Vec<redspine_android_core.reader.OutboxOp> = []
+    for i in 0..n {
+        let op = s.outbox[i]
+        batch.push(redspine_android_core.reader.OutboxOp { op_id: op.op_id.clone(), json: op.json.clone() })
+    }
+    let body = redspine_android_core.reader.push_body(s.device_id.clone(), s.log_epoch.clone(), batch.view_of())
+    let reply = http_request("POST", s.server_url, "/api/v1/sync/ops", s.token, body, s.ca_file.clone())
+    if reply.connected && reply.status == 409u16 {
+        // Epoch mismatch: refetch /sync/status and retry once with the fresh epoch.
+        if fetch_status_for_sync(mut s) && s.paired {
+            let body2 = redspine_android_core.reader.push_body(s.device_id.clone(), s.log_epoch.clone(), batch.view_of())
+            let retry = http_request("POST", s.server_url, "/api/v1/sync/ops", s.token, body2, s.ca_file.clone())
+            if !retry.connected {
+                let msg = "Sync offline: ${retry.error}"
+                redspine_android_core.update(mut s, redspine_android_core.Msg.SyncFailed(move msg))
+                return
+            }
+            if retry.status == 200u16 {
+                match redspine_android_core.parse_push_response(retry.body.view_of()) {
+                    .Some(resp) => { redspine_android_core.update(mut s, redspine_android_core.Msg.SyncPushed(move resp)) }
+                    .None => { redspine_android_core.update(mut s, redspine_android_core.Msg.SyncFailed("Sync failed: invalid response from server".clone())) }
+                }
+                return
+            }
+            if retry.status == 401u16 {
+                let msg = redspine_android_core.auth_lost_message(retry.status, retry.body.view_of())
+                redspine_android_core.update(mut s, redspine_android_core.Msg.AuthLost(move msg))
+                s.want_sync = false
+                return
+            }
+            let msg = redspine_android_core.http_error_message("Sync", retry.status, retry.body.view_of())
+            redspine_android_core.update(mut s, redspine_android_core.Msg.SyncFailed(move msg))
+            return
+        }
+        s.want_sync = false
+        return
+    }
+    if !reply.connected {
+        let msg = "Sync offline: ${reply.error}"
+        redspine_android_core.update(mut s, redspine_android_core.Msg.SyncFailed(move msg))
+        return
+    }
+    if reply.status == 401u16 {
+        let msg = redspine_android_core.auth_lost_message(reply.status, reply.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.AuthLost(move msg))
+        s.want_sync = false
+        return
+    }
+    if reply.status != 200u16 {
+        let msg = redspine_android_core.http_error_message("Sync", reply.status, reply.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.SyncFailed(move msg))
+        return
+    }
+    match redspine_android_core.parse_push_response(reply.body.view_of()) {
+        .Some(resp) => { redspine_android_core.update(mut s, redspine_android_core.Msg.SyncPushed(move resp)) }
+        .None => { redspine_android_core.update(mut s, redspine_android_core.Msg.SyncFailed("Sync failed: invalid response from server".clone())) }
+    }
+}
+
+priv fn do_open_book(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidPlatform } {
+    let work_id = s.open_work_id.clone()
+    if work_id.len == 0u64 { return }
+    telemetry_log("RedspineReader", "open start work=${work_id}")
+    telemetry_log("RedspineReader", "open phase=detail work=${work_id}")
+    let detail_path = "/api/v1/works/${work_id}"
+    let reply = http_request("GET", s.server_url, detail_path, s.token, "", s.ca_file.clone())
+    if !reply.connected {
+        let msg = "Open book failed: ${reply.error}"
+        telemetry_log("RedspineReader", "open failed work=${work_id} error=${msg}")
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
+        return
+    }
+    if reply.status == 401u16 {
+        let msg = redspine_android_core.auth_lost_message(reply.status, reply.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.AuthLost(move msg))
+        return
+    }
+    if reply.status != 200u16 {
+        let msg = redspine_android_core.http_error_message("Open book", reply.status, reply.body.view_of())
+        telemetry_log("RedspineReader", "open failed work=${work_id} error=${msg}")
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
+        return
+    }
+    let detail = match redspine_android_core.parse_work_detail(reply.body.view_of()) {
+        .Some(d) => d
+        .None => {
+            telemetry_log("RedspineReader", "open failed work=${work_id} error=invalid-work-detail")
+            redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed("Open book failed: invalid work detail from server".clone()))
+            return
+        }
+    }
+    let title = detail.title.clone()
+    let authors_join = ""
+    for i in 0..detail.authors.len() {
+        if i > 0u64 { authors_join.push(", ") }
+        authors_join.push(detail.authors[i])
+    }
+    let has_other = redspine_android_core.has_ready_non_epub(detail.clone())
+    // Prefer the asset that owns the overview's resume position (multi-asset works).
+    let preferred_asset_id = ""
+    for i in 0..s.overview.entries.len() {
+        if s.overview.entries[i].work_id == work_id {
+            preferred_asset_id = s.overview.entries[i].asset_id.clone()
+        }
+    }
+    let preferred = redspine_android_core.find_ready_asset_by_id(detail.clone(), preferred_asset_id)
+    let chosen_epub = redspine_android_core.find_ready_epub(detail.clone())
+    let chosen_pdf = redspine_android_core.find_ready_pdf(detail)
+    let chosen = match preferred {
+        .Some(a) => Option.Some(a)
+        .None => match chosen_epub {
+            .Some(a) => Option.Some(a)
+            .None => chosen_pdf
+        }
+    }
+    let asset = match chosen {
+        .Some(a) => a
+        .None => {
+            let msg = if has_other {
+                "No readable EPUB or PDF asset for \"${title}\". Only unsupported assets exist.".clone()
+            } else {
+                "No readable EPUB or PDF asset for \"${title}\". Import an EPUB or PDF to read it here.".clone()
+            }
+            telemetry_log("RedspineReader", "open failed work=${work_id} error=${msg}")
+            redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
+            return
+        }
+    }
+    let is_pdf = asset.format == "pdf" || asset.media_type == "application/pdf"
+    let asset_id = asset.id.clone()
+    let book_ext = if is_pdf { "pdf" } else { "epub" }
+    let book_path = "${books_dir()}/${asset_id}.${book_ext}"
+    let cached: Option<Vec<u8>> = try {
+        let b = std.sys.Fs.read(book_path.clone())?
+        if b.len() > 0u64 { Option.Some(b) } else { Option.None }
+    } catch { _ => Option.None }
+    let bytes: Vec<u8> = Vec.new<u8>()
+    let have_bytes = false
+    match cached {
+        .Some(b) => { bytes = b; have_bytes = true }
+        .None => {}
+    }
+    if !have_bytes {
+        telemetry_log("RedspineReader", "open phase=download work=${work_id} asset=${asset_id}")
+        let get_path = "/api/v1/assets/${asset_id}/file"
+        let dl = http_request("GET", s.server_url, get_path, s.token, "", s.ca_file.clone())
+        if !dl.connected {
+            let msg = "Download failed: ${dl.error}"
+            telemetry_log("RedspineReader", "open failed work=${work_id} asset=${asset_id} error=${msg}")
+            redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
+            return
+        }
+        if dl.status == 401u16 {
+            let msg = redspine_android_core.auth_lost_message(dl.status, dl.body.view_of())
+            redspine_android_core.update(mut s, redspine_android_core.Msg.AuthLost(move msg))
+            return
+        }
+        if dl.status != 200u16 {
+            let msg = redspine_android_core.http_error_message("Download", dl.status, dl.body.view_of())
+            telemetry_log("RedspineReader", "open failed work=${work_id} asset=${asset_id} error=${msg}")
+            redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
+            return
+        }
+        let body_copy = dl.body.clone()
+        let _saved: bool = try {
+            let _: bool = try { std.sys.Fs.make_dir_all(books_dir())?; true } catch { _ => false }
+            let _: bool = try { std.sys.Fs.create_dir(books_dir())?; true } catch { _ => false }
+            std.sys.Fs.write(book_path.clone(), body_copy)?
+            true
+        } catch { _ => false }
+        bytes = dl.body
+    }
+    let reader_book: redspine_android_core.reader.ReaderBook = if is_pdf {
+        let server_pages = match asset.coord_total {
+            .Some(n) => n
+            .None => 0u64
+        }
+        if server_pages == 0u64 {
+            redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed("PDF asset has no page count from the server".clone()))
+            return
+        }
+        let coord_version = match asset.coord_version {
+            .Some(v) => v
+            .None => "fixed_pages".clone()
+        }
+        redspine_android_core.reader.build_pdf_reader_book(
+            work_id.clone(), asset_id.clone(), title.clone(), authors_join.clone(),
+            book_path.clone(), server_pages, coord_version)
+    } else {
+        telemetry_log("RedspineReader", "open phase=epub-parse work=${work_id} asset=${asset_id} bytes=${bytes.len()}")
+        let parsed: Option<redspine_android_core.epub.EpubBook> = try {
+            Option.Some(redspine_android_core.epub.open_epub(bytes.view_of())?)
+        } catch { _ => Option.None }
+        let mut_epub = match parsed {
+            .Some(e) => e
+            .None => {
+                let msg = "EPUB parse failed for \"${title}\": not a supported reflowable EPUB".clone()
+                telemetry_log("RedspineReader", "open failed work=${work_id} asset=${asset_id} error=${msg}")
+                redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed(move msg))
+                return
+            }
+        }
+        let vw: u64 = if s.viewport_w >= 220u64 { s.viewport_w } else { 360u64 }
+        let vh: u64 = if s.viewport_h > 34u64 { s.viewport_h - 34u64 } else { 520u64 }
+        let built = redspine_android_core.reader.build_reader_book_viewport(work_id.clone(), asset_id.clone(), title.clone(), authors_join.clone(), mut_epub, s.reader_prefs, vw, vh)
+        built.source_path = book_path.clone()
+        built
+    }
+    if reader_book.pages.len() == 0u64 {
+        telemetry_log("RedspineReader", "open failed work=${work_id} asset=${asset_id} error=no-readable-pages")
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderFailed("Book produced no readable pages".clone()))
+        return
+    }
+    // Resume from GET /works/{id}/reading (highest seq for this asset) and load annotations.
+    // Non-fatal if unavailable.
+    let resume = redspine_android_core.ResumeInfo {}
+    let annotations: Vec<redspine_android_core.ReadingAnnotation> = []
+    let reading_path = "/api/v1/works/${work_id}/reading"
+    let rd = http_request("GET", s.server_url, reading_path, s.token, "", s.ca_file.clone())
+    if rd.connected && rd.status == 200u16 {
+        match redspine_android_core.parse_reading(rd.body.view_of()) {
+            .Some(view) => {
+                annotations = view.annotations.clone()
+                resume = redspine_android_core.resolve_resume(reader_book.clone(), view)
+            }
+            .None => {}
+        }
+    } else if rd.connected && rd.status == 401u16 {
+        let msg = redspine_android_core.auth_lost_message(rd.status, rd.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.AuthLost(move msg))
+        return
+    }
+    let page = resume.page
+    let resumed = resume.resumed
+    let covered = resume.covered_units
+    let book_kind = if is_pdf { "pdf" } else { "epub" }
+    let resumed_s = if resumed { "1" } else { "0" }
+    telemetry_log("RedspineReader", "open complete work=${work_id} asset=${asset_id} kind=${book_kind} pages=${reader_book.pages.len()} page=${page} resumed=${resumed_s}")
+    redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderLoaded(reader_book, page, resumed, covered))
+    redspine_android_core.update(mut s, redspine_android_core.Msg.ReadingAnnotationsLoaded(annotations, covered))
+}
+
+priv fn do_refresh_reading(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    let work_id = s.reader_work_id.clone()
+    if work_id.len == 0u64 { return }
+    let reading_path = "/api/v1/works/${work_id}/reading"
+    let rd = http_request("GET", s.server_url, reading_path, s.token, "", s.ca_file.clone())
+    if !rd.connected {
+        let msg = "Reading refresh failed: ${rd.error}"
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderRefreshFailed(move msg))
+        return
+    }
+    if rd.status == 401u16 {
+        let msg = redspine_android_core.auth_lost_message(rd.status, rd.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.AuthLost(move msg))
+        return
+    }
+    if rd.status != 200u16 {
+        let msg = redspine_android_core.http_error_message("Reading refresh", rd.status, rd.body.view_of())
+        redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderRefreshFailed(move msg))
+        return
+    }
+    match redspine_android_core.parse_reading(rd.body.view_of()) {
+        .Some(view) => {
+            let covered: u64 = 0u64
+            for i in 0..view.assets.len() {
+                if view.assets[i].asset_id == s.reader_asset_id { covered = view.assets[i].covered_units }
+            }
+            let annotations = view.annotations.clone()
+            redspine_android_core.update(mut s, redspine_android_core.Msg.ReadingAnnotationsLoaded(annotations, covered))
+        }
+        .None => {
+            redspine_android_core.update(mut s, redspine_android_core.Msg.ReaderRefreshFailed("Reading refresh failed: invalid response from server".clone()))
+        }
+    }
+}
+
+priv fn do_check_update(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, AndroidHttps, AndroidPlatform } {
+    let reply = https_request("GET", "https://github.com/lifk/Redspine/releases/download/edge/update.json", "", "", "", "")
+    if !reply.connected {
+        redspine_android_core.update(mut s, redspine_android_core.Msg.UpdateCheckFailed("Update check failed: ${reply.error}"))
+        return
+    }
+    if reply.status != 200u16 {
+        redspine_android_core.update(mut s, redspine_android_core.Msg.UpdateCheckFailed("Update check failed: server returned HTTP ${reply.status}"))
+        return
+    }
+    match redspine_android_core.parse_update_manifest(reply.body.view_of()) {
+        .Some(manifest) => {
+            let current = AndroidPlatform.version_code()
+            let available = redspine_android_core.update_is_available(manifest.clone(), current)
+            redspine_android_core.update(mut s, redspine_android_core.Msg.UpdateChecked(manifest, available))
+        }
+        .None => {
+            redspine_android_core.update(mut s, redspine_android_core.Msg.UpdateCheckFailed("Update check failed: invalid update manifest".clone()))
+        }
+    }
+}
+
+fn start_client_update_check(mut h: AppHost) -> bool needs { AndroidHttps } {
+    let method_b: [u8] = "GET"
+    let url_b: [u8] = "https://github.com/lifk/Redspine/releases/download/edge/update.json"
+    let empty_b: [u8] = ""
+    let rid = AndroidHttps.start(method_b, url_b, empty_b, empty_b, 15000u32, empty_b, empty_b, empty_b)
+    if rid == 0u64 { return false }
+    h.update_check_req = rid
+    true
+}
+
+priv fn platform_update_text(use_error: bool) -> str needs { AndroidPlatform } {
+    let buf = std.bytes.Bytes.zeroed(512u64)
+    let n = if use_error {
+        AndroidPlatform.update_download_error(mut buf.slice_mut(0u64, 512u64))
+    } else {
+        AndroidPlatform.update_download_message(mut buf.slice_mut(0u64, 512u64))
+    }
+    if n == 0u64 { return "".clone() }
+    let len = if n > 512u64 { 512u64 } else { n }
+    try { std.bytes.to_str(buf.view_of()[0..len])? } catch { _ => "".clone() }
+}
+
+priv fn do_download_update(mut s: redspine_android_core.AppState) needs { AndroidPlatform } {
+    if !s.update_available || s.update_download_url.len == 0u64 {
+        redspine_android_core.update(mut s, redspine_android_core.Msg.UpdateDownloadFailed("No update download is available".clone()))
+        return
+    }
+    let name = if s.update_latest_name.len > 0u64 {
+        "Redspine-${s.update_latest_name}.apk".clone()
+    } else {
+        "Redspine-update.apk".clone()
+    }
+    let url_b: [u8] = s.update_download_url.clone()
+    let sha_b: [u8] = s.update_sha256.clone()
+    let name_b: [u8] = name.clone()
+    if AndroidPlatform.download_update_apk(url_b, sha_b, name_b) == 0u64 {
+        let err = platform_update_text(true)
+        let msg = if err.len > 0u64 { err } else { "Could not start the update download".clone() }
+        redspine_android_core.update(mut s, redspine_android_core.Msg.UpdateDownloadFailed(msg))
+        return
+    }
+    s.update_downloading = true
+    s.update_download_note = "Downloading update…".clone()
+    s.update_download_error = ""
+}
+
+fn poll_update_download(mut h: AppHost) -> bool needs { AndroidPlatform } {
+    if !h.state.update_downloading { return false }
+    let status = AndroidPlatform.update_download_status()
+    if status == 1u64 { return false }
+    if status == 2u64 || status == 4u64 {
+        let note = platform_update_text(false)
+        let msg = if note.len > 0u64 {
+            note
+        } else if status == 4u64 {
+            "Update saved to Downloads. Enable \"Install unknown apps\" for Redspine.".clone()
+        } else {
+            "Update downloaded. Follow the system installer to finish.".clone()
+        }
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateDownloadCompleted(msg))
+        return true
+    }
+    if status == 3u64 {
+        let err = platform_update_text(true)
+        let msg = if err.len > 0u64 { err } else { "Update download failed".clone() }
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateDownloadFailed(msg))
+        return true
+    }
+    redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateDownloadFailed("Update download did not start".clone()))
+    true
+}
+
+fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform } {
+    let guard: u64 = 0u64
+    while (s.want_pair || s.want_refresh || s.want_status || s.want_overview || s.want_forget || s.want_open_book || s.want_reader_refresh || s.want_sync || s.want_check_update || s.want_download_update) && guard < 16u64 {
+        guard += 1u64
+        if s.want_forget {
+            s.want_forget = false
+            remove_config()
+            remove_outbox_file()
+            redspine_android_core.update(mut s, redspine_android_core.Msg.Idle)
+            continue
+        }
+        let had_token_before = s.token.len > 0u64
+        if s.want_check_update {
+            s.want_check_update = false
+            do_check_update(mut s)
+            continue
+        }
+        if s.want_download_update {
+            s.want_download_update = false
+            do_download_update(mut s)
+            continue
+        }
+        if s.want_pair {
+            s.want_pair = false
+            do_pair(mut s)
+            if s.paired && s.token.len > 0u64 { save_config(s) }
+        }
+        if s.want_refresh {
+            s.want_refresh = false
+            do_refresh_catalog(mut s)
+        }
+        if s.want_status {
+            s.want_status = false
+            do_fetch_status(mut s)
+        }
+        if s.want_overview {
+            s.want_overview = false
+            do_fetch_overview(mut s)
+        }
+        // Push any pending outbox ops (for example the last reading position/evidence)
+        // before opening a book so resume does not read stale server state.
+        if s.want_sync {
+            s.want_sync = false
+            do_sync_ops(mut s)
+        }
+        if s.want_open_book {
+            s.want_open_book = false
+            do_open_book(mut s)
+            if s.outbox.len() > 0u64 { s.want_sync = true }
+        }
+        if s.want_reader_refresh {
+            s.want_reader_refresh = false
+            do_refresh_reading(mut s)
+        }
+        if had_token_before && (s.token.len == 0u64 || !s.paired) {
+            // 401/auth loss: persist the cleared token/code so relaunch does not retry it.
+            save_config(s)
+        }
+        redspine_android_core.update(mut s, redspine_android_core.Msg.Idle)
+    }
+    redspine_android_core.update(mut s, redspine_android_core.Msg.Idle)
+    save_outbox(mut s)
+    write_status(s)
+}
+fn bytes_to_text(body: [u8]) -> str {
+    if body.len() == 0u64 { return "".clone() }
+    try { std.bytes.to_str(body)? } catch { _ => "".clone() }
+}
+
+priv fn media_problem_body(code: str, detail: str) -> str {
+    std.json.encode(MediaProblem { code: code.clone(), detail: detail.clone() })
+}
+
+priv fn clear_media_task(mut h: AppHost) {
+    h.media_stage = MediaStage.None
+    h.upload_name = ""
+    h.upload_mime = ""
+    h.upload_data.clear()
+    h.upload_total = 0u64
+    h.upload_offset = 0u64
+    h.upload_id = ""
+    h.upload_chunk_size = 0u64
+    h.upload_complete_body = ""
+    h.upload_complete_text = ""
+    h.upload_stage_id = ""
+    h.upload_analyze_attempts = 0u64
+    h.upload_analyze_next_ns = 0u64
+    h.cover_path = ""
+    h.cover_data.clear()
+    h.cover_name = ""
+    h.cover_mime = ""
+}
+
+priv fn media_finish(mut h: AppHost, status: u32, body: str) {
+    let stage = h.media_stage
+    let was_upload = stage == .PickingBook || stage == .UploadingBook || stage == .CompletingBook || stage == .AnalyzingBook
+    clear_media_task(mut h)
+    if was_upload {
+        h.client.upload_progress = 0u64
+        h.client.upload_phase = ""
+        h.client.upload_filename = ""
+        h.client.want_cancel_upload = false
+    } else {
+        h.client.cover_phase = ""
+    }
+    h.client.on_response(status, body)
+}
+
+fn cancel_remote_upload(h: AppHost, upload_id: str) needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    if upload_id.len() == 0u64 { return }
+    let path = "/api/v1/uploads/${upload_id}"
+    let _ = http_request("DELETE", h.state.server_url.clone(), path, h.state.token.clone(), "", h.state.ca_file.clone())
+}
+
+priv fn start_upload_pick(mut h: AppHost, complete_body: str) needs { AndroidPlatform } {
+    clear_media_task(mut h)
+    h.upload_complete_body = complete_body.clone()
+    h.client.upload_progress = 0u64
+    h.client.upload_phase = "Choosing file…".clone()
+    h.client.upload_filename = ""
+    h.client.want_cancel_upload = false
+    let kind_text = "book"
+    let kind_b: [u8] = kind_text
+    if AndroidPlatform.pick_document(kind_b) == 0u64 {
+        media_finish(mut h, 422u32, media_problem_body("picker_unavailable".clone(), "No file picker is available".clone()))
+        return
+    }
+    h.media_stage = MediaStage.PickingBook
+}
+
+priv fn start_shared_upload(mut h: AppHost, complete_body: str) needs { std.sys.Fs, AndroidPlatform } {
+    clear_media_task(mut h)
+    h.upload_complete_body = complete_body.clone()
+    h.client.upload_progress = 0u64
+    h.client.upload_phase = "Uploading…".clone()
+    h.client.upload_filename = ""
+    h.client.want_cancel_upload = false
+    let meta_path = "${app_files_dir()}/bridge_share.txt"
+    let bin_path = "${app_files_dir()}/bridge_share.bin"
+    let meta = match read_text_path(meta_path) {
+        .Some(text) => text
+        .None => "".clone()
+    }
+    let status = "".clone()
+    let name = "".clone()
+    let mime = "".clone()
+    let detail = "".clone()
+    let lines = std.text.split(meta, "\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim().clone()
+        if line.len() == 0u64 { continue }
+        let eq_opt: Option<u64> = try { Option.Some(line.find("=")?) } catch { _ => Option.None }
+        let eq = match eq_opt {
+            .Some(pos) => pos
+            .None => continue
+        }
+        let key = line[0..eq].trim()
+        let value = line[eq + 1u64..line.len].trim().clone()
+        if key == "status" { status = value }
+        else if key == "name" { name = value }
+        else if key == "mime" { mime = value }
+        else if key == "detail" { detail = value }
+    }
+    let data = if status == "ok" {
+        let bytes_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(bin_path.clone())?) } catch { _ => Option.None }
+        match bytes_opt {
+            .Some(bytes) => bytes
+            .None => Vec.new<u8>()
+        }
+    } else {
+        Vec.new<u8>()
+    }
+    let _ = AndroidPlatform.share_clear()
+    if status != "ok" {
+        let message = if detail.len() > 0u64 { detail.clone() } else if status == "too_large" { "Shared file is larger than 32 MiB".clone() } else if status == "empty" { "Shared file is empty".clone() } else { "Could not read shared file".clone() }
+        media_finish(mut h, 422u32, media_problem_body(if status.len() > 0u64 { status.clone() } else { "error".clone() }, message))
+        return
+    }
+    if data.len() == 0u64 {
+        media_finish(mut h, 422u32, media_problem_body("empty_file".clone(), "The shared file is empty".clone()))
+        return
+    }
+    if data.len() > 33554432u64 {
+        media_finish(mut h, 422u32, media_problem_body("too_large".clone(), "File is larger than 32 MiB".clone()))
+        return
+    }
+    h.upload_name = if name.len() > 0u64 { name } else { "shared-file".clone() }
+    h.upload_mime = if mime.len() > 0u64 { mime } else { "application/octet-stream".clone() }
+    h.upload_data = move data
+    h.upload_total = h.upload_data.len()
+    h.upload_offset = 0u64
+    h.upload_id = ""
+    h.upload_chunk_size = 0u64
+    h.client.upload_filename = h.upload_name.clone()
+    h.client.upload_progress = 0u64
+    h.client.upload_phase = "Uploading…".clone()
+    h.media_stage = MediaStage.UploadingBook
+}
+
+priv fn start_cover_pick(mut h: AppHost, path: str) needs { AndroidPlatform } {
+    clear_media_task(mut h)
+    h.cover_path = path.clone()
+    h.client.cover_phase = "Choosing cover image…".clone()
+    let kind_text = "cover"
+    let kind_b: [u8] = kind_text
+    if AndroidPlatform.pick_document(kind_b) == 0u64 {
+        media_finish(mut h, 422u32, media_problem_body("picker_unavailable".clone(), "No file picker is available".clone()))
+        return
+    }
+    h.media_stage = MediaStage.PickingCover
+}
+
+priv fn poll_pick_result(mut h: AppHost) -> bool needs { std.sys.Fs, AndroidPlatform } {
+    if AndroidPlatform.pick_poll() == 0u64 { return false }
+    let meta_path = "${app_files_dir()}/bridge_pick.txt"
+    let bin_path = "${app_files_dir()}/bridge_pick.bin"
+    let meta = match read_text_path(meta_path) {
+        .Some(text) => text
+        .None => "".clone()
+    }
+    let status = "".clone()
+    let name = "".clone()
+    let mime = "".clone()
+    let detail = "".clone()
+    let lines = std.text.split(meta, "\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim().clone()
+        if line.len() == 0u64 { continue }
+        let eq_opt: Option<u64> = try { Option.Some(line.find("=")?) } catch { _ => Option.None }
+        let eq = match eq_opt {
+            .Some(pos) => pos
+            .None => continue
+        }
+        let key = line[0..eq].trim()
+        let value = line[eq + 1u64..line.len].trim().clone()
+        if key == "status" { status = value }
+        else if key == "name" { name = value }
+        else if key == "mime" { mime = value }
+        else if key == "detail" { detail = value }
+    }
+    let data = if status == "ok" {
+        let bytes_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(bin_path.clone())?) } catch { _ => Option.None }
+        match bytes_opt {
+            .Some(bytes) => bytes
+            .None => Vec.new<u8>()
+        }
+    } else {
+        Vec.new<u8>()
+    }
+    let _ = AndroidPlatform.pick_clear()
+    if status != "ok" {
+        let message = if detail.len() > 0u64 {
+            detail.clone()
+        } else if status == "canceled" {
+            "File selection canceled".clone()
+        } else {
+            "Could not read selected file".clone()
+        }
+        media_finish(mut h, 422u32, media_problem_body(status.clone(), message))
+        return true
+    }
+    if data.len() == 0u64 {
+        media_finish(mut h, 422u32, media_problem_body("empty_file".clone(), "The selected file is empty".clone()))
+        return true
+    }
+    if h.media_stage == MediaStage.PickingBook {
+        if data.len() > 33554432u64 {
+            media_finish(mut h, 422u32, media_problem_body("too_large".clone(), "File is larger than 32 MiB".clone()))
+            return true
+        }
+        h.upload_name = name
+        h.upload_mime = mime
+        h.upload_data = move data
+        h.upload_total = h.upload_data.len()
+        h.upload_offset = 0u64
+        h.upload_id = ""
+        h.upload_chunk_size = 0u64
+        h.client.upload_filename = h.upload_name.clone()
+        h.client.upload_progress = 0u64
+        h.client.upload_phase = "Uploading…".clone()
+        h.media_stage = MediaStage.UploadingBook
+        return true
+    }
+    if h.media_stage == MediaStage.PickingCover {
+        if data.len() > 2000000u64 {
+            media_finish(mut h, 422u32, media_problem_body("too_large".clone(), "Cover image is larger than 2 MiB".clone()))
+            return true
+        }
+        h.cover_name = name
+        h.cover_mime = mime
+        h.cover_data = move data
+        h.client.cover_phase = "Uploading cover…".clone()
+        h.media_stage = MediaStage.UploadingCover
+        return true
+    }
+    false
+}
+
+priv fn advance_upload_book(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    if h.client.want_cancel_upload {
+        let uid = h.upload_id.clone()
+        cancel_remote_upload(h, uid)
+        media_finish(mut h, 422u32, media_problem_body("upload_canceled".clone(), "Upload canceled".clone()))
+        return true
+    }
+    if h.upload_id.len() == 0u64 {
+        let create_body = std.json.encode(UploadCreateBody { filename: h.upload_name.clone(), byte_size: h.upload_total })
+        let reply = http_request("POST", h.state.server_url.clone(), "/api/v1/uploads", h.state.token.clone(), create_body, h.state.ca_file.clone())
+        let text = bytes_to_text(reply.body.view_of())
+        if !reply.connected {
+            media_finish(mut h, 0u32, media_problem_body("network_error".clone(), "Upload failed: ${reply.error}".clone()))
+            return true
+        }
+        if reply.status != 201u16 {
+            media_finish(mut h, reply.status.to_u32(), text)
+            return true
+        }
+        let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(text.clone())?) } catch { _ => Option.None }
+        let parsed = match parsed_opt {
+            .Some(v) => v
+            .None => {
+                media_finish(mut h, 500u32, media_problem_body("bad_response".clone(), "Upload create response was invalid".clone()))
+                return true
+            }
+        }
+        let uid = redspine_client.model.field_str(parsed.clone(), "upload_id")
+        if uid.len() == 0u64 {
+            media_finish(mut h, 500u32, media_problem_body("bad_response".clone(), "Upload create response had no upload_id".clone()))
+            return true
+        }
+        let chunk = redspine_client.model.field_u64(parsed.clone(), "chunk_size")
+        if chunk == 0u64 || chunk > 524288u64 { chunk = 524288u64 }
+        h.upload_id = uid
+        h.upload_chunk_size = chunk
+        h.upload_offset = 0u64
+        h.client.upload_progress = 0u64
+        h.client.upload_phase = "Uploading 0%".clone()
+        return true
+    }
+    let chunk_size = if h.upload_chunk_size == 0u64 { 524288u64 } else { h.upload_chunk_size }
+    let start = h.upload_offset
+    let end = std.num.min<u64>(start + chunk_size, h.upload_total)
+    let range = "Content-Range: bytes ${start}-${end - 1u64}/${h.upload_total}\r\n"
+    let path = "/api/v1/uploads/${h.upload_id}"
+    let reply = http_request_bytes("PUT", h.state.server_url.clone(), path, h.state.token.clone(), h.upload_data.view_of()[start..end], "", range, h.state.ca_file.clone())
+    let text = bytes_to_text(reply.body.view_of())
+    if !reply.connected {
+        let uid = h.upload_id.clone()
+        cancel_remote_upload(h, uid)
+        media_finish(mut h, 0u32, media_problem_body("network_error".clone(), "Upload failed: ${reply.error}".clone()))
+        return true
+    }
+    if reply.status != 200u16 {
+        let uid = h.upload_id.clone()
+        cancel_remote_upload(h, uid)
+        media_finish(mut h, reply.status.to_u32(), text)
+        return true
+    }
+    let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(text.clone())?) } catch { _ => Option.None }
+    let next_opt: Option<u64> = match parsed_opt {
+        .Some(v) => {
+            let next = redspine_client.model.field_u64(v.clone(), "next_offset")
+            if next > start && next <= h.upload_total { Option.Some(next) } else { Option.None }
+        }
+        .None => Option.None
+    }
+    let next = match next_opt {
+        .Some(n) => n
+        .None => {
+            let uid = h.upload_id.clone()
+            cancel_remote_upload(h, uid)
+            media_finish(mut h, 0u32, media_problem_body("upload_stalled".clone(), "Upload did not advance past offset ${start}".clone()))
+            return true
+        }
+    }
+    h.upload_offset = next
+    let pct = next * 100u64 / h.upload_total
+    if pct > 100u64 { pct = 100u64 }
+    h.client.upload_progress = pct
+    if next >= h.upload_total {
+        h.client.upload_phase = "Finalizing…".clone()
+        h.media_stage = MediaStage.CompletingBook
+    } else {
+        h.client.upload_phase = "Uploading ${pct}%".clone()
+    }
+    true
+}
+
+priv fn advance_complete_book(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    if h.client.want_cancel_upload {
+        let uid = h.upload_id.clone()
+        cancel_remote_upload(h, uid)
+        media_finish(mut h, 422u32, media_problem_body("upload_canceled".clone(), "Upload canceled".clone()))
+        return true
+    }
+    let path = "/api/v1/uploads/${h.upload_id}/complete"
+    let reply = http_request("POST", h.state.server_url.clone(), path, h.state.token.clone(), h.upload_complete_body.clone(), h.state.ca_file.clone())
+    let text = bytes_to_text(reply.body.view_of())
+    if !reply.connected {
+        media_finish(mut h, 0u32, media_problem_body("network_error".clone(), "Upload failed: ${reply.error}".clone()))
+        return true
+    }
+    if reply.status != 201u16 {
+        media_finish(mut h, reply.status.to_u32(), text)
+        return true
+    }
+    let res_opt = redspine_client.model.parse_complete(text.clone())
+    match res_opt {
+        .Some(res) => {
+            if res.state == "awaiting_analysis" && res.staged_import_id.len() > 0u64 {
+                h.upload_stage_id = res.staged_import_id.clone()
+                h.upload_complete_text = text
+                h.upload_analyze_attempts = 0u64
+                h.upload_analyze_next_ns = h.state.now_ns + 250_000_000u64
+                h.client.upload_progress = 100u64
+                h.client.upload_phase = "Analyzing…".clone()
+                h.media_stage = MediaStage.AnalyzingBook
+                return true
+            }
+            media_finish(mut h, 201u32, text)
+            return true
+        }
+        .None => {
+            media_finish(mut h, 201u32, text)
+            return true
+        }
+    }
+}
+
+priv fn advance_analyze_book(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    if h.client.want_cancel_upload {
+        h.client.want_cancel_upload = false
+        h.client.upload_phase = "Analyzing…".clone()
+    }
+    if h.state.now_ns < h.upload_analyze_next_ns { return false }
+    if h.upload_analyze_attempts >= 80u64 {
+        let text = h.upload_complete_text.clone()
+        media_finish(mut h, 201u32, text)
+        return true
+    }
+    h.upload_analyze_attempts = h.upload_analyze_attempts + 1u64
+    h.upload_analyze_next_ns = h.state.now_ns + 250_000_000u64
+    let path = "/api/v1/imports/${h.upload_stage_id}"
+    let reply = http_request("GET", h.state.server_url.clone(), path, h.state.token.clone(), "", h.state.ca_file.clone())
+    if reply.connected && reply.status == 200u16 {
+        let text = bytes_to_text(reply.body.view_of())
+        let detail_opt = redspine_client.model.parse_single_import(text)
+        match detail_opt {
+            .Some(detail) => {
+                if detail.state.len() > 0u64 && detail.state != "awaiting_analysis" {
+                    let body = std.json.encode(CompletePollBody {
+                        staged_import_id: h.upload_stage_id.clone()
+                        state: detail.state.clone()
+                        error_code: detail.error_code.clone()
+                        job_id: detail.job_id.clone()
+                    })
+                    media_finish(mut h, 201u32, body)
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn advance_cover_upload(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
+    let path = h.cover_path.clone()
+    let reply = http_request_bytes("POST", h.state.server_url.clone(), path, h.state.token.clone(), h.cover_data.view_of(), h.cover_mime.clone(), "", h.state.ca_file.clone())
+    let text = bytes_to_text(reply.body.view_of())
+    if !reply.connected {
+        media_finish(mut h, 0u32, media_problem_body("network_error".clone(), "Cover upload failed: ${reply.error}".clone()))
+        return true
+    }
+    media_finish(mut h, reply.status.to_u32(), text)
+    true
+}
+
+fn advance_client_media(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidPlatform } {
+    match h.media_stage {
+        .None => false,
+        .PickingBook => poll_pick_result(mut h),
+        .PickingCover => poll_pick_result(mut h),
+        .UploadingBook => advance_upload_book(mut h),
+        .CompletingBook => advance_complete_book(mut h),
+        .AnalyzingBook => advance_analyze_book(mut h),
+        .UploadingCover => advance_cover_upload(mut h)
+    }
+}
+
+priv fn handle_offline_page_request(mut h: AppHost, path: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidPlatform } {
+    let cid = h.client.offline_active_id.clone()
+    let pi = h.client.offline_active_page
+    if cid.len() == 0u64 {
+        h.client.on_response(0u32, "No active download".clone())
+        return
+    }
+    let dir = offline_root_dir()
+    dir.push("/")
+    dir.push(offline_chapter_slug(cid))
+    let root = offline_root_dir()
+    let _: bool = try { std.sys.Fs.make_dir_all(root.clone())?; true } catch { _ => false }
+    let _: bool = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+    let file = dir.clone()
+    file.push("/page_")
+    file.push_u64(pi)
+    file.push(".img")
+    let reply = http_request("GET", h.state.server_url.clone(), path.clone(), h.state.token.clone(), "", h.state.ca_file.clone())
+    if !reply.connected {
+        let err_body = std.json.encode(MediaProblem { code: "network_error".clone(), detail: "Download failed: ${reply.error}".clone() })
+        h.client.on_response(0u32, err_body)
+        return
+    }
+    if reply.status != 200u16 || reply.body.len() == 0u64 {
+        let status = if reply.status >= 100u16 { reply.status.to_u32() } else { 500u32 }
+        h.client.on_response(status, "Could not download page".clone())
+        return
+    }
+    let wrote = try { std.sys.Fs.write_atomic(file.clone(), reply.body.view_of())?; true } catch { _ => false }
+    if !wrote {
+        h.client.on_response(500u32, "Could not save downloaded page".clone())
+        return
+    }
+    let local = "file://"
+    local.push(file.clone())
+    let body = ""
+    body.push("{\"local_path\":\"")
+    body.push(local.clone())
+    body.push("\",\"local_dir\":\"")
+    body.push(dir.clone())
+    body.push("\",\"bytes\":")
+    body.push_u64(reply.body.len())
+    body.push("}")
+    h.client.on_response(200u32, body)
+}
+
+priv fn handle_download_request(mut h: AppHost, path: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidPlatform } {
+    let name = if h.client.download_asset_name.len() > 0u64 { h.client.download_asset_name.clone() } else { "redspine-download.bin".clone() }
+    let mime = if h.client.download_asset_mime.len() > 0u64 { h.client.download_asset_mime.clone() } else { "application/octet-stream".clone() }
+    let reply = http_request("GET", h.state.server_url.clone(), path, h.state.token.clone(), "", h.state.ca_file.clone())
+    if !reply.connected {
+        h.client.on_response(0u32, media_problem_body("network_error".clone(), "Download failed: ${reply.error}".clone()))
+        return
+    }
+    if reply.status != 200u16 {
+        h.client.on_response(reply.status.to_u32(), bytes_to_text(reply.body.view_of()))
+        return
+    }
+    if reply.body.len() == 0u64 {
+        h.client.on_response(500u32, media_problem_body("download_failed".clone(), "Server returned an empty download".clone()))
+        return
+    }
+    ensure_files_dir()
+    let local = "${app_files_dir()}/bridge_download.bin"
+    let _ = try {
+        std.sys.Fs.write(local.clone(), reply.body.clone())?
+        true
+    } catch { _ => false }
+    let cached_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(local.clone())?) } catch { _ => Option.None }
+    let cached_ok = match cached_opt {
+        .Some(bytes) => bytes.len() == reply.body.len()
+        .None => false
+    }
+    if !cached_ok {
+        h.client.on_response(500u32, media_problem_body("download_failed".clone(), "Could not cache the download".clone()))
+        return
+    }
+    let name_b: [u8] = name.clone()
+    let mime_b: [u8] = mime.clone()
+    let local_b: [u8] = local.clone()
+    let uri_buf = std.bytes.Bytes.zeroed(1024u64)
+    let n = AndroidPlatform.save_download(name_b, mime_b, local_b, mut uri_buf.slice_mut(0u64, 1024u64))
+    let _ = try { std.sys.Fs.remove(local.clone())?; true } catch { _ => false }
+    if n == 0u64 || n > 1024u64 {
+        h.client.on_response(500u32, media_problem_body("save_failed".clone(), "Could not save the download".clone()))
+        return
+    }
+    let uri = try { std.bytes.to_str(uri_buf.view_of()[0..n])? } catch { _ => "".clone() }
+    if uri.len() == 0u64 {
+        h.client.on_response(500u32, media_problem_body("save_failed".clone(), "Could not save the download".clone()))
+        return
+    }
+    let body = std.json.encode(DownloadSavedBody { name: name.clone(), uri: uri.clone() })
+    h.client.on_response(200u32, body)
+}
+
+fn sync_client_insets(mut h: AppHost) -> bool needs { AndroidPlatform } {
+    let packed = AndroidPlatform.window_insets()
+    let top_q = (packed >> 48u64) & 65535u64
+    let bottom_q = (packed >> 32u64) & 65535u64
+    let left_q = (packed >> 16u64) & 65535u64
+    let right_q = packed & 65535u64
+    let top = top_q.to_f32() / 4.0
+    let bottom = bottom_q.to_f32() / 4.0
+    let left = left_q.to_f32() / 4.0
+    let right = right_q.to_f32() / 4.0
+    let changed = top != h.client.inset_top || bottom != h.client.inset_bottom ||
+        left != h.client.inset_left || right != h.client.inset_right
+    h.client.inset_top = top
+    h.client.inset_bottom = bottom
+    h.client.inset_left = left
+    h.client.inset_right = right
+    changed
+}
+
+fn sync_client_platform_fields(mut h: AppHost) needs { AndroidPlatform } {
+    if !h.platform_loaded {
+        h.app_version = app_version_name()
+        h.app_version_code = AndroidPlatform.version_code()
+        let lbuf = std.bytes.Bytes.zeroed(32u64)
+        let ln = AndroidPlatform.system_locale(mut lbuf.slice_mut(0u64, 32u64))
+        if ln > 0u64 {
+            let loc = bytes_to_text(lbuf.view_of()[0..ln]).trim().clone()
+            if loc.len() > 0u64 { h.system_locale = loc }
+        }
+        h.platform_loaded = true
+    }
+    h.client.system_locale = h.system_locale.clone()
+    h.client.platform = redspine_client.model.Platform.AndroidApp
+    h.client.network_metered = AndroidPlatform.network_metered() != 0u64
+    h.client.system_font_scale_milli = AndroidPlatform.font_scale_milli()
+    h.client.storage_free_bytes = AndroidPlatform.free_bytes()
+    h.client.app_version = h.app_version.clone()
+    h.client.app_version_code = h.app_version_code
+    h.client.app_server_url = h.state.server_url.clone()
+    h.client.app_device_name = h.state.device_name.clone()
+    h.client.app_update_checking = h.state.update_checking
+    h.client.app_update_checked = h.state.update_checked
+    h.client.app_update_available = h.state.update_available
+    h.client.app_update_name = h.state.update_latest_name.clone()
+    h.client.app_update_code = h.state.update_latest_code
+    h.client.app_update_url = h.state.update_download_url.clone()
+    h.client.app_update_error = h.state.update_error.clone()
+    h.client.app_update_downloading = h.state.update_downloading
+    h.client.app_update_download_note = h.state.update_download_note.clone()
+    h.client.app_update_download_error = h.state.update_download_error.clone()
+}
+
+fn offline_prune_orphans(mut h: AppHost) needs { std.sys.Fs, AndroidPlatform } {
+    let root = offline_root_dir()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(root.clone())? } catch { _ => return }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if name.len() == 0u64 || name == "." || name == ".." { continue }
+        let path = "${root}/${name}"
+        let keep = false
+        for j in 0..h.client.offline_downloads.len() {
+            if offline_chapter_slug(h.client.offline_downloads[j].chapter_id.clone()) == name { keep = true }
+        }
+        if !keep {
+            let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { _ => false }
+        } else {
+            let inner: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(path.clone())? } catch { _ => Vec.new<std.sys.DirEntry>() }
+            for k in 0..inner.len() {
+                let iname = inner[k].name.clone()
+                if iname.starts_with("page_") && iname.ends_with(".img") { continue }
+                let ipath = "${path}/${iname}"
+                let _ = try { std.sys.Fs.remove_tree(ipath)?; true } catch { _ => false }
+            }
+        }
+    }
+}
+
+fn start_client_session(mut h: AppHost) needs { AndroidPlatform, std.sys.Fs, AndroidImgQ } {
+    if h.client_started { return }
+    h.client_started = true
+    h.client = redspine_client.model.Model {}
+    let uname: str = if h.state.device_name.trim().len() > 0u64 { h.state.device_name.trim().clone() } else { "Android Reader".clone() }
+    redspine_client.model.Model.begin_device_session(mut h.client, uname)
+    h.client.app_reader_theme = h.state.reader_prefs.theme
+    h.client.app_reader_font_family = h.state.reader_prefs.font_family
+    h.client.app_reader_two_col = h.state.reader_prefs.two_column
+    h.client.app_reader_font = h.state.reader_prefs.font_size
+    h.client.app_reader_line_milli = h.state.reader_prefs.line_height_milli
+    h.client.app_reader_margin = h.state.reader_prefs.margin
+    h.client.app_reader_para_milli = h.state.reader_prefs.paragraph_gap_milli
+    h.client.app_reader_continuous = h.state.reader_prefs.continuous
+    match read_text_path(shared_prefs_path()) {
+        .Some(t) => { h.client.apply_shared_reader_prefs_text(t) }
+        .None => {}
+    }
+    h.client.app_reader_prefs_dirty = false
+    match read_text_path(offline_manifest_path()) {
+        .Some(t) => { h.client.offline_apply_downloads(t) }
+        .None => {}
+    }
+    offline_prune_orphans(mut h)
+    let cache_dir = app_files_dir()
+    cache_dir.push("/image_cache")
+    let cache_dir_b: [u8] = cache_dir
+    AndroidImgQ.set_cache_dir(cache_dir_b)
+    h.client.inset_top = 24.0
+    h.client.inset_bottom = 0.0
+    h.client.inset_left = 0.0
+    h.client.inset_right = 0.0
+    h.client_cover_tried.clear()
+    h.client_cover_slots.clear()
+    h.client_covers_payload = "".clone()
+    h.client_covers_retry = false
+    h.last_src_fetch_url = ""
+    h.last_src_fetch_bytes.clear()
+    h.last_status = ""
+    h.covers_dirty = true
+    h.covers_pending = false
+    h.last_status_tick_ns = 0u64
+    h.client_req_pending = 0u64
+    h.state.want_refresh = false
+    h.state.want_status = false
+    h.state.want_overview = false
+    sync_client_platform_fields(mut h)
+    let _ = AndroidPlatform.set_secure_screen(if h.client.app_secure_screen { 1u64 } else { 0u64 })
+    let _ = AndroidPlatform.set_app_lock_delay(h.client.app_lock_delay_s)
+}
+
+fn reset_client_session(mut h: AppHost) needs { AndroidHttps } {
+    clear_media_task(mut h)
+    if h.client_req_pending != 0u64 {
+        AndroidHttps.cancel(h.client_req_pending)
+        h.client_req_pending = 0u64
+    }
+    if h.update_check_req != 0u64 {
+        AndroidHttps.cancel(h.update_check_req)
+        h.update_check_req = 0u64
+    }
+    if h.open_stage != 0u8 && h.open_req_id != 0u64 {
+        AndroidHttps.cancel(h.open_req_id)
+    }
+    h.open_stage = 0u8
+    h.open_req_id = 0u64
+    h.client = redspine_client.model.Model {}
+    h.client_started = false
+    h.client_cover_tried.clear()
+    h.client_cover_slots.clear()
+    h.client_covers_payload = "".clone()
+    h.client_covers_retry = false
+    h.last_src_fetch_url = ""
+    h.last_src_fetch_bytes.clear()
+    h.client_view_w = 0.0
+    h.client_view_h = 0.0
+    h.last_status = ""
+    h.covers_dirty = true
+    h.covers_pending = false
+    h.last_status_tick_ns = 0u64
+}
+
+fn apply_client_reader_prefs(mut h: AppHost) needs { std.sys.Fs, AndroidKeystore, AndroidPlatform } {
+    if !h.client.app_reader_prefs_dirty { return }
+    h.client.app_reader_prefs_dirty = false
+    let theme = h.client.app_reader_theme
+    if theme > 4u64 { theme = 0u64 }
+    let font_family = h.client.app_reader_font_family
+    if font_family > 2u64 { font_family = 0u64 }
+    let font = h.client.app_reader_font
+    if font < 12u64 { font = 12u64 }
+    if font > 30u64 { font = 30u64 }
+    let line = h.client.app_reader_line_milli
+    if line < 1000u64 { line = 1000u64 }
+    if line > 2200u64 { line = 2200u64 }
+    let margin = h.client.app_reader_margin
+    if margin < 8u64 { margin = 8u64 }
+    if margin > 40u64 { margin = 40u64 }
+    let para = h.client.app_reader_para_milli
+    if para > 1500u64 { para = 1500u64 }
+    let prefs = redspine_android_core.reader.ReaderPrefs {
+        font_size: font,
+        line_height_milli: line,
+        margin: margin,
+        paragraph_gap_milli: para,
+        theme: theme,
+        continuous: h.client.app_reader_continuous,
+        font_family: font_family,
+        two_column: h.client.app_reader_two_col
+    }
+    if prefs != h.state.reader_prefs {
+        h.state.reader_prefs = prefs
+        h.state.prefs_dirty = false
+        save_config(h.state)
+        write_status(h.state)
+    }
+    let _ = write_file(shared_prefs_path(), redspine_client.model.shared_reader_prefs_text(h.client))
+}
+
+priv fn complete_client_request(mut h: AppHost, handle: std.ffi.MutPtr<u8>) needs { AndroidHttps, std.sys.Fs, AndroidPlatform } {
+    let status_i = AndroidHttps.status(handle)
+    let blen = AndroidHttps.body_len(handle)
+    let body_buf = std.bytes.Bytes.zeroed(if blen > 0u64 { blen } else { 1u64 })
+    if blen > 0u64 {
+        let _ = AndroidHttps.body_copy(handle, mut body_buf.slice_mut(0u64, blen))
+    }
+    AndroidHttps.release(handle)
+    let mut_mirror_ok = h.client_req_mirror_ok
+    let mut_req_path = h.client_req_path.clone()
+    h.client_req_path = ""
+    h.client_req_mirror_ok = false
+    let status: u32 = if status_i >= 100i64 && status_i <= 599i64 { status_i.to_u64().to_u32() } else { 0u32 }
+    let body_text: str = if status_i >= 100i64 && blen > 0u64 {
+        try { std.bytes.to_str(body_buf.view_of()[0..blen])? } catch { _ => "".clone() }
+    } else {
+        "".clone()
+    }
+    if mut_mirror_ok && mut_req_path.len() > 0u64 {
+        if status == 200u32 {
+            let _ = write_file(mirror_path(mut_req_path.clone()), body_text.clone())
+            h.client.offline_mirror_used = false
+        } else {
+            match read_text_path(mirror_path(mut_req_path.clone())) {
+                .Some(cached) => {
+                    status = 200u32
+                    body_text = cached
+                    h.client.offline_mirror_used = true
+                }
+                .None => { h.client.offline_mirror_used = false }
+            }
+        }
+    }
+    h.client.on_response(status, body_text)
+}
+
+fn service_client_requests(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidPlatform } {
+    if !h.client_started { return false }
+    if h.media_stage != MediaStage.None { return false }
+    if h.client_req_pending != 0u64 {
+        match AndroidHttps.poll(h.client_req_pending) {
+            .Some(handle) => {
+                h.client_req_pending = 0u64
+                complete_client_request(mut h, handle)
+                return true
+            }
+            .None => return false,
+        }
+    }
+    let changed = false
+    if h.state.paired && h.state.token.len > 0u64 && AndroidPlatform.share_pending() != 0u64 &&
+        !h.client.upload_busy && h.client.screen != redspine_client.model.Screen.Login &&
+        h.client.screen != redspine_client.model.Screen.Setup && h.client.screen != redspine_client.model.Screen.Boot {
+        h.client.enter_imports()
+        h.client.submit_upload()
+        changed = true
+    }
+    let guard = 0u64
+    while guard < 16u64 {
+        guard = guard + 1u64
+        if !h.client.outbox.has_pending() {
+            h.client.maybe_prefetch_options()
+        }
+        let req_opt = h.client.outbox.take()
+        let req = match req_opt {
+            .Some(r) => r
+            .None => break
+        }
+        let method = req.method.clone()
+        let path = req.path.clone()
+        if method == "UPLOAD" {
+            if AndroidPlatform.share_pending() != 0u64 {
+                start_shared_upload(mut h, req.body.clone())
+            } else {
+                start_upload_pick(mut h, req.body.clone())
+            }
+            changed = true
+            break
+        }
+        if method == "COVER_UPLOAD" {
+            start_cover_pick(mut h, path.clone())
+            changed = true
+            break
+        }
+        if method == "DOWNLOAD" {
+            handle_download_request(mut h, path.clone())
+            changed = true
+            continue
+        }
+        if method == "OFFLINE_PAGE" {
+            handle_offline_page_request(mut h, path.clone())
+            changed = true
+            continue
+        }
+        if path == "/api/v1/auth/web-logout" {
+            h.client.on_response(204u32, "".clone())
+            changed = true
+        } else {
+            let tls: bool = match redspine_android_core.parse_server_url(h.state.server_url.clone()) {
+                .Some(a) => a.tls
+                .None => false,
+            }
+            let mirror_ok = method == "GET" && mirrorable_get_path(path.clone())
+            if tls {
+                let full_url = "${h.state.server_url}${path}"
+                let method_b: [u8] = method
+                let url_b: [u8] = full_url
+                let token_b: [u8] = h.state.token
+                let body_b: [u8] = req.body
+                let ca_b: [u8] = h.state.ca_file
+                let empty_b: [u8] = ""
+                let rid = AndroidHttps.start(method_b, url_b, token_b, body_b, 15000u32, ca_b, empty_b, empty_b)
+                if rid == 0u64 {
+                    let mut_status = 0u32
+                    let mut_body = "".clone()
+                    if mirror_ok {
+                        match read_text_path(mirror_path(path.clone())) {
+                            .Some(cached) => { mut_status = 200u32; mut_body = cached; h.client.offline_mirror_used = true }
+                            .None => {}
+                        }
+                    }
+                    h.client.on_response(mut_status, mut_body)
+                    changed = true
+                } else {
+                    h.client_req_pending = rid
+                    h.client_req_path = path.clone()
+                    h.client_req_mirror_ok = mirror_ok
+                    return true
+                }
+            } else {
+                let reply = http_request(method.clone(), h.state.server_url.clone(), path.clone(), h.state.token.clone(), req.body.clone(), h.state.ca_file.clone())
+                if reply.connected {
+                    let body_text = try { std.bytes.to_str(reply.body.view_of())? } catch { _ => "".clone() }
+                    if mirror_ok {
+                        if reply.status == 200u16 {
+                            let _ = write_file(mirror_path(path.clone()), body_text.clone())
+                            h.client.offline_mirror_used = false
+                        }
+                    }
+                    h.client.on_response(reply.status.to_u32(), body_text)
+                } else if mirror_ok {
+                    match read_text_path(mirror_path(path.clone())) {
+                        .Some(cached) => { h.client.offline_mirror_used = true; h.client.on_response(200u32, cached) }
+                        .None => { h.client.offline_mirror_used = false; h.client.on_response(0u32, "".clone()) }
+                    }
+                } else {
+                    h.client.on_response(0u32, "".clone())
+                }
+                changed = true
+            }
+        }
+        if h.client.screen == redspine_client.model.Screen.Login || h.client.screen == redspine_client.model.Screen.Setup {
+            break
+        }
+    }
+    changed
+}
+
