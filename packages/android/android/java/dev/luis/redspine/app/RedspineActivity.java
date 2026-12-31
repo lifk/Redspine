@@ -2075,7 +2075,8 @@ public class RedspineActivity extends NativeActivity {
         final String expectedSha = sha256Hex == null ? "" : sha256Hex.trim();
         synchronized (rpUpdateLock) {
             if (rpUpdateState == RP_UPDATE_DOWNLOADING) {
-                return 0;
+                // Idempotent start: an active download is already running.
+                return 1;
             }
             rpUpdateState = RP_UPDATE_DOWNLOADING;
             rpUpdateNote = "Downloading update…";

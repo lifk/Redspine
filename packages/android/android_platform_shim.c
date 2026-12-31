@@ -2183,11 +2183,13 @@ uint64_t redspine_android_download_update_apk(
 }
 
 uint64_t redspine_android_update_download_status(void) {
-    uint64_t status = 0u;
+    // UINT64_MAX distinguishes an unavailable JNI/activity status bridge from Java's
+    // RP_UPDATE_IDLE (0), so callers do not mistake a transient failure for "not started".
+    uint64_t status = UINT64_MAX;
     bool attached = false;
     JNIEnv *env = NULL;
-    if (!rp_attach_env(&env, &attached)) return 0u;
-    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return 0u; }
+    if (!rp_attach_env(&env, &attached)) return UINT64_MAX;
+    if ((*env)->PushLocalFrame(env, 32) != 0) { rp_detach_env(attached); return UINT64_MAX; }
     jobject activity = rp_activity_for(env);
     if (activity != NULL) {
         jclass cls = (*env)->GetObjectClass(env, activity);
@@ -2195,7 +2197,9 @@ uint64_t redspine_android_update_download_status(void) {
             jmethodID mid = rp_mid(env, cls, "rpUpdateStatus", "()I");
             if (mid != NULL) {
                 jint value = (*env)->CallIntMethod(env, activity, mid);
-                if (!rp_exc_text(env, NULL, 0u, NULL) && value > 0) status = (uint64_t)value;
+                if (!rp_exc_text(env, NULL, 0u, NULL) && value >= 0 && value <= 4) {
+                    status = (uint64_t)value;
+                }
             }
             (*env)->DeleteLocalRef(env, cls);
         }

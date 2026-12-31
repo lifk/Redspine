@@ -846,6 +846,17 @@ fn poll_update_download(mut h: AppHost) -> bool needs { AndroidPlatform } {
     if !h.state.update_downloading { return false }
     let status = AndroidPlatform.update_download_status()
     if status == 1u64 { return false }
+    // UINT64_MAX means the platform status bridge was temporarily unavailable (for
+    // example a JNI/activity race); keep waiting instead of failing the download.
+    if status > 4u64 { return false }
+    if status == 0u64 {
+        // Blood already marked the download active but the Java worker is still idle:
+        // either the pending start was skipped earlier or the activity was recreated.
+        // Retry the start once; do_download_update reports genuine rejections itself.
+        h.state.want_download_update = false
+        do_download_update(mut h.state)
+        return true
+    }
     if status == 2u64 || status == 4u64 {
         let note = platform_update_text(false)
         let msg = if note.len > 0u64 {
@@ -864,8 +875,7 @@ fn poll_update_download(mut h: AppHost) -> bool needs { AndroidPlatform } {
         redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateDownloadFailed(msg))
         return true
     }
-    redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateDownloadFailed("Update download did not start".clone()))
-    true
+    false
 }
 
 fn process_pending(mut s: redspine_android_core.AppState) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform } {
