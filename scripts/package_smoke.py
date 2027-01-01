@@ -66,16 +66,23 @@ PACKAGES = [
         "name": "redspine_web",
         "path": "packages/web",
         "extra": ["--allow-ffi"] + [x for cb in WEB_CALLBACKS for x in ("--allow-callback", cb)],
-        "grants": UI_GRANTS,
+        "grants": UI_GRANTS + [
+            'Grant { via: ["{root}", "redspine_client"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/client" }, allow_ffi: true }',
+            'Grant { via: ["{root}", "ui.web"], source: .Blood, allow_ffi: true }',
+        ],
     },
     {
         "name": "redspine_android",
         "path": "packages/android",
         "extra": ["--allow-ffi"] + [x for cb in [
-            "ANativeActivity_onCreate", "blood_android_close", "blood_android_event",
-            "blood_android_open", "blood_android_snapshot",
+            "ANativeActivity_onCreate", "JNI_OnLoad", "blood_android_close", "blood_android_event",
+            "blood_android_job_offline", "blood_android_job_offline_has_queued",
+            "blood_android_job_refresh", "blood_android_open", "blood_android_snapshot",
         ] for x in ("--allow-callback", cb)],
-        "grants": UI_GRANTS,
+        "grants": UI_GRANTS + [
+            'Grant { via: ["{root}", "redspine_android_core"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/android/core" }, allow_ffi: true }',
+            'Grant { via: ["{root}", "redspine_client"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/client" }, allow_ffi: true }',
+        ],
         # Application cdylib: its platform service providers (Pdfium/WindowHost/JNI) are only
         # valid when built as the root app, so external `blood check` intentionally refuses
         # them; `pkg add` resolving the workspace sibling is the installability check here.
