@@ -4,7 +4,7 @@ Historical idea parking lot: original notes, constraints and still-unscheduled i
 
 ## Manga / light-novel source plugins (Mihon / LNReader successor)
 
-**Status updated 2026-12-29:** This idea was promoted to active work and is largely implemented; see [design 14 — Manga, Webtoons & Light Novels](design/14-manga-and-light-novels.md) for architecture and [design 15 — unified roadmap](design/15-unified-roadmap.md) for the single current Done/TODO list. The original phased framing below is retained as history:
+**Status updated 2027-01-01:** This idea was promoted to active work and is implemented through M68; see [design 14 — Manga, Webtoons & Light Novels](design/14-manga-and-light-novels.md) for architecture and [design 15 — unified roadmap](design/15-unified-roadmap.md) for the single current Done/TODO list. Both declarative descriptors and the confined tier-2 PsychoScript JS plugin runner (validated with Hitomi.la, plugin **v1.3.0**) shipped. The original phased framing below is retained as history:
 1. **Phase 1:** Real `media_kind` + **one `Work` with ordered chapters inside** (for **both** Manga/Webtoons **and** Light Novels).
 2. **Phase 2:** Server CBZ ingest (`ComicInfo.xml`, natural page sort, safe zip limits) + **infinite-scrolling** reader (priority) + LN illustration tap-to-zoom lightbox.
 3. **Phase 3:** Redspine-native Source Plugin API below, **declarative-first** using `dallas-ng/bsoup` (pure Blood 0.0.25 CSS selector port); PsychoScript only as a later escape hatch after verifying compatibility with Blood v0.0.25+.

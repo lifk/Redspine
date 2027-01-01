@@ -1,6 +1,6 @@
 # 13 — Screen, view and interaction catalog
 
-**Status:** Current implementation reference (2026-12-30, M62 Home cleanup + Explore links + simplified Library)  
+**Status:** Current implementation reference (2027-01-01, M68 + Blood v0.0.29, migrations 24)
 **Source of truth:** shared `redspine_client` code in `packages/client/src/` + thin Web/Android hosts. Where this catalog differs from earlier design docs, this document and the code win: [design 10](10-dark-phone-ui-system.md) and [design 11](11-visual-revamp-obsidian-crimson.md) are historical system specifications, and [design 12](12-professional-polish-plan.md) is the plan/progress record for this pass.  
 **Related:** [design 09 — shared client parity](09-shared-client-parity.md), [design 12 — professional polish plan](12-professional-polish-plan.md), [design 11 — Obsidian & Crimson](11-visual-revamp-obsidian-crimson.md), [design 10 — dark phone UI](10-dark-phone-ui-system.md), [design 05 — Android app](05-android-app.md)
 
@@ -15,9 +15,9 @@ The shared shell is chosen from viewport width (`v.width()`) and host platform (
 | Range | Shell | Main navigation | Content / padding |
 |---|---|---|---|
 | `vw < 640` (phone; includes 344×882 cover screen, 360×740, 390×844) | Phone | Branded top bar (except Book Detail) + **four-tab bottom bar**: Home · Library · Explore · More | Single column; 12pt side padding below 380, otherwise 16pt; compact titles (`compact = vw < 820`, `narrow = vw < 460`) |
-| `640 <= vw < 980` (foldable open / tablet, e.g. 712×840) | Fold rail | 72pt left rail: logo; Home, Library, Explore; divider; Imports, Activity; spacer; More | 20pt padding; Home becomes two columns at `vw >= 680`; Library grid gains split inspector; Book Detail uses a 248pt left identity pane + right tab pane |
-| `vw >= 980` (desktop Web, e.g. 1280×800, 1440×900) | Desktop Web sidebar | 240pt sidebar: brand; `Jump or search… ⌘K`; BROWSE (Home, Library, Explore); MEDIA (Books, Light Novels, Manga, Webtoons); MANAGE (Imports, Activity, Devices, Options); Libraries & shelves browse; account row + Sign out | 32pt padding; Home two columns plus Server & curation actions; Library supports Grid / List / Table; desktop Inspector on Web at `vw >= 1240` |
-| Android app (`Platform.AndroidApp`) | Shared shell with app adaptations | Same responsive rules; Options includes native app options; Library split inspector applies at `vw >= 640` including wide app-shell widths | Native pairing (when unpaired) and the EPUB/PDF reader stay Android-native; shared shell management is online-only |
+| `640 <= vw < 980` (foldable open / tablet, e.g. 712×840) | Fold rail | 72pt left rail: logo; Home, Library, Explore; divider; Imports, Activity, Stats, History, Updates; spacer; More | 20pt padding; Home becomes two columns at `vw >= 680`; Library grid gains split inspector; Book Detail uses a 248pt left identity pane + right tab pane |
+| `vw >= 980` (desktop Web, e.g. 1280×800, 1440×900) | Desktop Web sidebar | 240pt sidebar: brand; `Jump or search… ⌘K`; BROWSE (Home, Library, Explore); MANAGE (Imports, Activity, Reading stats, History, Updates, Devices, Options); Libraries & shelves browse; account row + Sign out | 32pt padding; Home two columns plus Server & curation actions; Library supports Grid / List / Table; desktop Inspector on Web at `vw >= 1240` |
+| Android app (`Platform.AndroidApp`) | Shared shell with app adaptations | Same responsive rules; Options includes native app options; Library split inspector applies at `vw >= 640` including wide app-shell widths | Native pairing (when unpaired) and the native EPUB/PDF reader stay Android-native; the shared chapter reader (CBZ/source manga, webtoon, LN) uses native image/zoom/letterbox bridges; shared management screens work online with host GET mirror fallback |
 
 Additional thresholds:
 
@@ -58,7 +58,7 @@ Additional thresholds:
 ### Keyboard and Back
 
 - **`Cmd/Ctrl+K`** opens the command palette on authenticated screens (desktop sidebar also has a visible trigger; phone has no visible trigger but a hardware keyboard shortcut still works). **`Escape`** closes overlays through `Msg.CloseOverlays`.
-- **Android/Web Back** calls `Model.handle_back()` in this order: command palette → bulk-delete confirm → request-book sheet → quick-actions sheet → More sheet → revoke-device confirm → delete-book confirm → filter/organize sheet → Book Detail work-shelves sheet → Book Detail actions sheet → leave active work edit → Book Detail → Library → add panel → organize panel → Options edit mode → Explore/Imports/Activity/Devices/Options/Library → Home. If nothing handled it, the host may leave the app (Home Back exits).
+- **Android/Web Back** calls `Model.handle_back()` in this order: reader overlays (chapters/settings/page actions/tap hint) → close chapter reader → command palette → bulk-delete confirm → request-book sheet → library manage sheet → quick-actions sheet → More sheet → revoke-device confirm → delete-book confirm → organize panel → History clear confirm → Work Detail info (personal/tracker) sheet → chapter options sheet → shelves sheet → Book actions sheet → leave active work edit → Book Detail → add panel → organize panel → Options edit mode → Options section → SourceBrowse result detail → SourceBrowse → Explore/Imports/Activity/Stats/Devices/Options/Library/History/Updates → Home. If nothing handled it, the host may leave the app (Home Back exits).
 - Forms submit on `Enter` where specified (Setup, Login, search add flows) and Back never loses in-progress scroll state during fold/unfold because routes are model state.
 
 
@@ -79,7 +79,7 @@ Purpose: reading-first personal library hub using only real model/API data.
 
 - **Header/greeting**: serif greeting `Welcome back, <account name>` (on Android app shell, when the account name matches the device/reader label or is a generic Android label, it says `Your library`); library name as subtitle. Desktop Web gets `Jump ⌘K`; non-phone widths get Refresh in the hero row. Phone topbar carries logo/Refresh/Add.
 - **Continue reading**: first section directly below the greeting (M62 removed the M61 Quick access tiles per UX feedback; there is no quick-kind strip on Home); loading/error lines; when no active progress, a calm card `No books in progress yet` with `Browse library` (and explanatory subcopy on non-compact); otherwise a list/card of real `overview_continue_entries` with real cover or gradient cloth fallback, title/authors, format/physical chip, progress meta (plus `Page N` when real), progress bar, `Resume reading` primary and outline `Details` action (`OpenWork`).
-- **Collection overview**: on two-column layouts it is a right-rail card with a 2×2 grid of real counts — Books (`s.works.len()`), Reading (`ov.counts.reading`, accent when > 0), Finished, Shelves (`facets.collections.len()`) — tiles navigate to Library/Explore; Shelves is the total shelf count, not a fifth tab. Below 680 the compact **Collection Overview** summary strip repeats the header/chevron + Books / Reading / Finished / Shelves counts.
+- **Collection overview**: on two-column layouts it is a right-rail card with a 2×2 grid of real counts — Books (`s.works.len()`), Reading (`ov.counts.reading`, accent when > 0), Finished, Updates (unread updates, accent when > 0) — Books/Reading/Finished navigate to Library and Updates opens Updates; shelves/libraries are the separate card below. Below 680 the compact **Collection Overview** summary strip repeats the header/chevron + Books / Reading / Finished / Updates counts.
 - **Shelves & libraries card**: on two-column layouts it is a right-rail card; on phone it appears below Collection Overview when real libraries/shelves exist. `SHELVES & LIBRARIES` + `See all` → Explore; up to four real libraries/shelves with icon, name and `work_count`, opening Library/Shelf; empty copy when none.
 - **Recently added**: `Recently added` heading + `View all books`; loading skeleton, errors, empty state with shelf illustration and `Add a book` / `Upload a file`, or a responsive cap of recent works (4 columns on phone; 3/4/5/6/7 as width grows) rendered with the shared carded book grid (surface + hairline border, footer format/done pill, ⋯ quick actions). Cards open Book Detail and show real format badge/progress.
 - **Reading activity**: existing activity bars/readout from overview data, hidden/friendly when empty; no invented streak or review data.
@@ -104,7 +104,7 @@ Purpose: browse, search, filter, select and manage all catalog works.
 - **Search**: field + Search button; Enter/submit refreshes works filtered by `q`; empty search result offers Clear search and, when acquisition is on, `Request "<query>"`.
 - **Filters & shelves panel/sheet**: real libraries, shelves/collections, authors, series, genres, minimum rating, physical-only and files-only; checkbox/chip selection with active count. Each library/shelf row has a `Manage` button that opens the manage sheet (open, default, pin, per-library refresh override, delete); tapping a selected chip again clears it, and phone has no top tab strip. On phone it opens as a bottom sheet with `Select` (bulk select), Clear all / `Show N books`; on desktop it expands inline under the toolbar. Active filter chips remove individual filters; Clear all resets.
 - **Sort**: cycles Recent → Title → Author → Rating; compact label shortens on narrow widths.
-- **Physical / E-books / Files only**: separate ownership/format filters. `Physical` filters `works` by `is_physical` in the view; `Files only` filters server query via `has_file`. (Media-type selection currently sets the media-kind filter/grouping state; it does not partition returned works by media kind yet.)
+- **Physical / E-books / Files only**: separate ownership/format filters. `Physical` filters `works` by `is_physical` in the view; `Files only` filters server query via `has_file`. Media-kind selection is a real server-side partition (`GET /api/v1/works?media_kind=book|light_novel|manga|webtoon`, with a local model guard) and selecting Manga/Webtoons/Light Novels enables series grouping.
 - **View modes**: Grid (default), List, and Table on desktop Web; the toggle uses stroke icons with visible aria labels Grid/List/Table. Grid cards are 2:3 cover-first with subtle surface + hairline border, real cover or procedural cloth cover, title/author, footer metadata pill (`EPUB`, `EPUB + Physical`, `Done`) and subdued ⋯ quick actions; checked/inspected states use an accent ring + wash without reflow. List rows are compact title/author/metadata rows. Table adds Title/Author/Series/Format/Status/Rating/Copies/Added columns, ⋯ row actions, selection checkboxes, and an Inspect action at `>= 1240`.
 - **Selection**: desktop bulk-select mode shows a bulk actions bar; selected works can be added/removed from libraries/shelves or deleted via a two-step confirm sheet. Selection ring is reserved only for split/desktop inspection.
 - **Infinite scroll**: 24 per batch; a `catalog-sentinel` row appends the next batch when the sentinel enters the viewport/prefetch band, with a "Loading more…" range hint until the last batch and an "End of library" footer afterwards. Bulk Select all / Invert apply to the loaded works.
@@ -123,7 +123,7 @@ Purpose: browse, search, filter, select and manage all catalog works.
 Purpose: the single authoritative work page with four tabs, redesigned hero and Physical/Digital summary within About.
 
 - **Phone** (`< 640`): pushed topbar `← Back to library | short title | ⋯ More`; no bottom nav. The scroll contains a cover-derived gradient hero wash with centered cover (136×204, 8px frame padding, shadow), centered serif title/subtitle/authors, optional series line, centered chip row (rating, first genre, pages when present), then 4 tabs. Sticky bottom action bar (when needed on Android app shell or when edit/request active): Read/Continue on app shell, Request ebook when no readable asset and acquisition enabled, or Cancel + Save work metadata while editing; on Web phone without these actions no sticky bar is drawn.
-- **Fold split** (`640–979`): left 248pt identity pane with `Back to library`, cover, title/authors, truthful reading-status badge, spacer, and app-shell Read/Continue, Request ebook, Edit book, Refresh; right side contains tabs and content. Hero card is omitted in this pane layout.
+- **Fold split** (`640–979`): left 248pt identity pane with `Back to library`, cover, title/authors, truthful reading-status badge, spacer, and Read/Continue (app shell or source next-chapter CTA), Request ebook, Book actions, Edit book, Refresh; right side contains tabs and content. Hero card is omitted in this pane layout.
 - **Desktop/tablet**: topbar with Back to library, app-shell Read/Continue, Request ebook (when applicable), spacer, Edit book/Done editing (short labels on narrow) and Refresh; hero card (3pt spine strip, cover preview 144×216, serif title, subtitle, authors, chips; compact hero centers cover/info). Loading/error states inline.
 - **Tabs** (fixed order, no reflow when switching): **About** (index 0), **Reading** (1), **Copies** (2), **Metadata** (3). Active tab underline/indicator animates; `Msg.WorkTab` does not bump `view_rev`. Entering Edit book switches to Metadata; leaving edit returns to About.
 - **About tab**:
@@ -133,8 +133,9 @@ Purpose: the single authoritative work page with four tabs, redesigned hero and 
 - **Reading tab**: `Reading progress & highlights`; physical-book tracking card for works with no ebook asset (Finished/Unread badge; Mark as read/unread in edit mode); per-asset friendly progress bar, reading state/rating/notes, latest reading position; annotations list (kind/chapter/quote/note, deleted marker); loading/error/empty states.
 - **Copies tab**: acquisition `Request ebook` CTA when no readable asset and acquisition enabled; editions and copies with binding/page/publisher/identifier details; physical copy ownership/condition/location/lending/edit controls; digital assets with format, state, size/hash/actions; `Add physical copy` in edit mode; app-shell asset Read/Download/Share (Share after Save); inline errors/busy states.
 - **Metadata tab**: read-only card explaining that metadata fields, provider suggestions and cover management open with Edit book, plus `Edit book` button; in edit mode shows `Edit book details` (title/subtitle/authors/description, Save work metadata, errors), `Import & update metadata` provider search/claims/accept/lock flows, `Cover image` panel (URL, upload, fetch from providers, remove, preview/error), and the Delete book danger zone. These panels only open during edit mode.
-- **More/actions overlay** (phone topbar ⋯): Request ebook when enabled, Edit book/Done editing, Refresh, Delete book; delete uses a two-step confirm sheet with consequence copy and inline error. The separate Work shelves sheet toggles libraries/shelves from the About shelves summary.
+- **Book actions overlay** (phone topbar ⋯ / fold pane / desktop Book actions): Reading status & tags, External tracking (only when enabled in Options), Request ebook (regular works with acquisition enabled), Edit book/Done editing (regular works), Add/remove favorites, Refresh, and Delete book (media-kind-aware label; two-step confirm with consequence copy and inline error). The separate Add to shelves sheet toggles libraries/shelves from the About shelves summary and can create a shelf.
 - **Shelves/library membership**: quick toggles appear in About summary and the shelves sheet; all mutate via collection actions and update facets/works.
+- **External-source works** (from a source plugin): compact cover header, no About/Reading/Copies/Metadata tabs, single page with collapsible synopsis/source facts, source pill, last-checked/error line, shelves summary, lean chapter rows with icon download/read actions, Chapter options sheet, and a sticky next-chapter CTA; no Request ebook or Copies tab. Reading status & tags and optional External tracking remain in the Book actions sheet.
 
 ### 3.5 Explore
 
@@ -146,6 +147,11 @@ Purpose: discovery home for formats, requests, libraries/shelves, series and aut
 - **Libraries & shelves**: heading + real combined count; rows for each library (accent library icon, name, `work_count`, chevron, opens Library filter) and each shelf/collection (shelf icon, name, `work_count`, chevron, opens shelf); friendly empty copy when none. This is the canonical full shelf inventory in the four-tab model. At `vw >= 680` it sits beside Book requests in a 2-column row; on phone it stacks below requests.
 - **Series** (when facets exist): crimson-mark heading and 1/2/3-column mini cards (phone/fold/desktop) with a real matching cover thumb when available or gradient series icon, name, and real `N book(s)` count; tapping a series calls `OpenSeriesInLibrary` → clears other search/filters/sort/grouping state and opens Library filtered by `series` with the matching works loaded. No invented "x of y" progress bars.
 - **Authors & Genres** (when facets exist): labeled 2-column grids of buttons `Name (count)`; tapping calls `OpenAuthorInLibrary` / `OpenGenreInLibrary` → clears other search/filters/sort/grouping state and opens Library filtered by `author` / `genre` with matching works loaded. Limit is 8 each; full inventories remain available in Library filters/sidebar facets.
+- **Browse sources** (when any source plugin is installed): card with active-source count, `Manage` → Options Sources & Plugins, optional kind filter chips (All/Manga/Light Novels/Webtoons) and source sort, plus per-enabled-source rows with kind/language meta and `Popular` / `Latest` actions opening SourceBrowse.
+
+### 3.5.1 SourceBrowse and source series detail
+
+Reached from Explore source rows or Options → Sources & Plugins → Browse. `SourceBrowse` is a full pushed screen (phone topbar Back/Refresh, same on wider layouts) with `Popular` / `Latest` / `Search` tabs; optional declarative `Filters` panel (Genre/Status/Order chips from the descriptor, Clear/Apply/Done, active summary) and result order cycling Default/Title/Author. Search mode adds a query field + Search button; loading shows `Contacting source…` with Cancel, errors show inline Retry, and a responsive 2/3/4/5-column cover grid uses the 54-slot cover window, sentinel infinite scroll (`Loading more…` / `Keep scrolling for more` / `End of feed`), and eager next-page prefetch. Selecting a cover pushes the source series detail: cover, title/author, source pill, `Add to library` / `In library` state, collapsible `About` synopsis, and chapters with Oldest/Newest order toggle, loading/error/Retry/empty states, and chapter rows that open the shared reader preview. Source filters live in an inline panel, not a modal overlay.
 
 ### 3.6 Imports (upload + acquisition review)
 
@@ -154,15 +160,15 @@ Reached from More sheet, fold rail, desktop MANAGE, palette, and related CTAs.
 - **Upload a book file** panel: `Upload file` (native Android document picker/chunked upload progress + Cancel; Web file input), format note EPUB/PDF, Auto-approve toggle (`Auto-approve: on/off`), progress phase/percent bar when uploading, inline upload error, help copy.
 - **Staged imports** list: rows show title/summary, format/state badge (Needs review, Analyzing, Approved, Rejected, Duplicate, Failed with warning/danger tone), error text, analysis job state/progress/error, linked-to-catalog note, and View import / View; empty state with Upload file CTA.
 - **Import review** panel (after selecting): metadata title/authors/file format/size/language/publisher/ISBN/analysis job; for `needs_review`, inline metadata edit fields (title, authors, language, publisher) with Save import, then approval box: `Approve as new work` (primary), approve into existing catalog work list, Reject import / reject reason and error/busy states. Approved/rejected/duplicate states show status and appropriate actions.
-- **Book requests (acquisition) panel**: always present on Imports, linking to Options when acquisition is off; when enabled it provides the query/author request form, Refresh, and request cards with status badge, selected result/file/staged import note, inline error, actions Cancel request, Retry request, Open staged import, and result-selection buttons when `awaiting_selection`; refresh/list loading and empty states. The Request a book sheet is an overlay (see §4).
+- **Book requests (acquisition) panel**: always present on Imports, linking to Options when acquisition is off; when enabled it provides the query/author request form, Refresh, and request cards with status badge, selected result/file/staged import note, inline error, actions Cancel request, Retry request, Open staged import, and result-selection buttons when `awaiting_selection`; refresh/list loading and empty states. Files dropped into the server's watched `REDSPINE_INBOX_DIR` appear here as staged imports (handled files move to `.processed/` / rejected files to `.rejected/`). The Request a book sheet is an overlay (see §4).
 
-### 3.7 Activity (Jobs)
+### 3.7 Activity (Jobs, Duplicate Center, Genres & tags)
 
-Reached from More / fold rail / desktop MANAGE / palette / dashboard links.
+Reached from More / fold rail / desktop MANAGE / palette / dashboard links. Three stacked panels share the Activity scroll:
 
-- Heading `Background jobs` + help line; `Run queued jobs` accent button (or running label) and `Refresh jobs`.
-- Job cards: kind label, state badge (queued/running/waiting_retry/failed/canceled/completed etc., warning/danger where appropriate), attempts `n/max` plus progress for running, cancel-requested flag, target/error/updated time line; Cancel job for queued/waiting_retry/running, Retry job for failed/canceled; busy labels.
-- Loading/error/empty states (`No activity yet` → View library).
+- **Background jobs**: heading + help line, `Run queued jobs` accent button (or running label) and `Refresh jobs`; job cards show kind label, state badge (queued/running/waiting_retry/failed/canceled/completed etc., warning/danger where appropriate), attempts `n/max` plus progress for running, cancel-requested flag, target/error/updated time line; Cancel job for queued/waiting_retry/running, Retry job for failed/canceled; busy labels; loading/error/empty states (`No activity yet` → View library).
+- **Duplicate Center**: `Refresh duplicates` action, help copy, inline loading/error/notice/empty state, and groups by `Same ISBN` or `Same title and author`; the first work is marked `Keep` and each other work has `Merge into kept` (busy label while merging), moving editions/copies/assets/chapters/shelves/reading state to the kept work.
+- **Genres & tags**: `Refresh`, create fields for New genre/tag (`Create genre` / `Create tag`), list rows with work counts, `Set target` / `Target` badge, `Merge into target`, and empty-only Delete; inline error/notice/busy states.
 
 ### 3.8 Devices (Pair a reader + sync)
 
@@ -177,23 +183,49 @@ Reached from More / fold rail / desktop MANAGE / palette.
 
 Reached from More / fold rail / desktop MANAGE / palette.
 
-- **Android app options panel** (app shell only): shared native-backed app options/settings (reader/app preferences, update status/check and download/install status from `ui_app_options_panel`) rendered above server panels.
-- **Server version panel**: `Server version` with `Running Redspine server <version>` line and update hint.
-- **Book requests (IRC acquisition) panel**: status/source copy (environment/options/off), edit toggle (`Edit settings`/`Done`), server/credentials fields and TLS verify/timeout controls in edit mode, Save/Cancel, inline validation/errors/busy; non-edit mode shows summary and enabled/disabled state. Request action here launches sheet separately.
-- **Metadata providers panel**: fixture/built-in provider, Google Books, Hardcover, Amazon, Goodreads cards with enable/disable toggles and capability notes; narrow layout stacks provider toggles to their own row; save/busy/error states.
-- **Account** section: signed-in user/role and Sign out (also in More sheet/sidebar).
-- **Settings edit mode**: entering Edit opens editable fields and persists via save; Back exits edit mode before leaving Options.
+Options is a searchable hub (`options-search` with matching-section results) grouped into **READING & LIBRARY** (Reader & library, Downloads & storage, Privacy & security), **SOURCES & SYNC** (Sources & Plugins, Metadata & Requests, Updates & Notifications, External tracking) and **APP & SYSTEM** (Account, server & updates; Backup, export & diagnostics; Accessibility & language). Selecting a row pushes its subpage with `← Options` back; phone layouts stack rows/actions.
 
-### 3.10 Android native surfaces (Pairing and Reader)
+- **Account, server & updates** (`general`): Android app options/update panel on app shell (update status/check, download & install, app version) and `Server version` badge/line.
+- **Reader & library**: live shared-reader preferences (theme, typeface, default manga mode vertical/RTL/LTR/spread, double-tap zoom, Wi-Fi-only ahead prefetch, font size/line spacing/margins, reset defaults); notes say changes apply live to the shared manga/LN reader and native book reader and per-series overrides stay on each work.
+- **Downloads & storage**: server status line, platform storage path, downloaded chapters/cache/tracked downloads/free space, numbered download rows, per-device clear cache, bulk delete and numbered delete-by-range with confirmations, low-space notes.
+- **Privacy & security**: incognito reading, Android FLAG_SECURE secure screen, PIN app lock + lock delay/device credential fallback, and privacy explainers.
+- **Sources & Plugins**: opt-in built-in template quick-add rows (available 8 built-ins), custom JSON descriptor install (disabled by default until toggled), per-source enabled switch, update badge/Update, allowed-host list, Browse, Remove, kind/language/sort filtering, Refresh chapters, busy/error states; see §3.5.1 for browsing.
+- **Metadata & Requests**: IRC acquisition status/source copy (environment/options/off) with edit toggle and server/channel/credentials/TLS verify/timeout fields, validation/save/busy states, plus metadata provider cards (Open Library, Google Books, Hardcover, Amazon, Goodreads) with capability/status badges, edit-mode enable toggles and optional API keys, and an `Add a book from metadata` action.
+- **Updates & Notifications**: scheduled refresh enable/interval, smart skip, Wi-Fi-only refresh, new-chapter/download-finish/error notification toggles, quiet hours, estimated upcoming releases, save/busy/error/notice states.
+- **Backup, export & diagnostics**: `Export JSON` / `Export progress CSV` with busy/notice/error and Android share action; server backup status (DB/blob sizes, commands, restore guidance); expandable redacted diagnostics report with Android Copy/Share actions.
+- **External tracking**: AniList enable toggle (`Show external tracking on book pages`, persisted opt-in; legacy connected accounts auto-enable), OAuth connect/disconnect, sync status/pending operations, unlink/update actions, fixture/configured status notes; tracker entry UI lives in the Work Detail Book actions sheet.
+- **Accessibility & language**: locale (English/Spanish/Arabic/system), system font scale toggle, haptics, reduced motion, incognito and accessibility notes.
+- **Metadata & Requests edit mode** and other editable subpages persist via Save; Back exits an Options subpage before leaving Options.
 
-The shared client is the Android main shell, but pairing when unpaired and the reading canvas remain native Blood screens in `packages/android`:
+### 3.10 Android native surfaces (Pairing and EPUB/PDF Reader)
+
+The shared client is the Android main shell, but pairing when unpaired and the native EPUB/PDF reading canvas remain native Blood screens in `packages/android` (the shared chapter reader in §3.13 is shared canvas UI with native image/zoom bridges):
 
 - **Pairing**: shown when the device is unpaired or auth is lost (instead of shared Boot/Login/Setup). Vector emblem + `Redspine Reader`, tagline `Your library, wherever you read`, `CONNECT A SERVER`; fields Server URL, 8-character Pair code, Device name (default `Android Reader`); `Pair device` primary; inline pairing errors; short pairing steps and app version footer. On success the app enters the shared shell.
 - **Reader**: native EPUB/PDF immersive canvas, launched from shared `Read`/`Continue` actions (`Msg.ReadWork`), shown as a pushed view with `Opening book…` loading and friendly error + Back to Library fallback. Center tap toggles the floating HUD.
   - **EPUB HUD**: Back to Library, title/authors, `Marks N` toggle, `Aa` display sheet; progress text + 11-segment scrubber (10% jump steps); quick A-/pt/A+/Aa controls; tools `Contents / Search / Highlight / Bookmark` (2×2 grid below 380pt, single row otherwise); `Prev / Next` only in Pages mode. Display sheet: five reading themes, Serif/Sans/Mono, font size/line spacing/margin/paragraph-gap steppers, Scroll/Pages flow, and 1/2 columns when `vw >= 640 && !continuous`. Two-column spread uses a center hinge gutter (44pt).
   - **PDF HUD**: Back, title, Dim/Bright toggle, progress + scrubber, tools `Contents / Search / Options`, zoom `- / % / +` and pan controls above 100%, `Prev / Next`. Display sheet: Dim on/off, zoom controls, Reset zoom.
-  - **Sheets**: shared overlay scrim + display/TOC/search/marks sheets; TOC jumps to entries; search finds with prev/next hit and jump; marks lists bookmarks/highlights with jump/delete; scrim/center tap or Back dismisses. **Highlight mode** shows selection controls, optional note, Save highlight/Cancel.
+  - **Sheets**: shared overlay scrim + display/TOC/search/marks sheets; TOC jumps to entries; search finds with prev/next hit and jump; marks lists bookmarks/highlights with jump/delete; scrim/center tap or Back dismisses. **Highlight mode** shows selection controls, optional note, Save highlight/Cancel. Embedded EPUB/LN images are tappable and open a full-screen 50–400% zoom/pan illustration lightbox (Back/Escape closes; pinch/double-tap-drag bridge; on-demand 1024 px hi-res decode).
   - **Native Back order**: highlight mode → display sheet → marks sheet → search sheet → TOC → HUD chrome → shared shell (refresh overview on return). In the shared shell the same physical Back key calls `Model.handle_back` as listed in §2.
+
+### 3.11 History and Updates
+
+Both are top-level shared screens reachable from More, fold rail, desktop MANAGE, command palette and Home/sidebar entries; phone keeps them under More rather than adding tabs.
+
+- **History**: `History` panel with Refresh, `Clear` (confirm overlay), search query + Search, loading/error/notice states, and an empty state (`No reading history yet` → Browse library). Entries are grouped by day label with work title, chapter label or `Whole book`, page progress, timestamp, media-kind badge, and `Continue`/`Open` plus `Remove` actions; `Load older history` appears when a cursor exists.
+- **Updates**: `Chapter updates` panel with `Refresh sources`, `Mark all read`, Unread/Downloaded filters, media-kind chips (All/Book/LN/Manga/Webtoon), source filter chips, loading/error/notice states, entry rows with work/chapter/source/date and downloaded badge, read/open actions, `Load more updates`; unread count feeds sidebar/More/palette/Home badges. Empty state offers Refresh sources.
+
+### 3.12 Reading stats
+
+A dedicated shared `Stats` screen (`Reading statistics`) reached from sidebar/fold rail/More/palette. It loads `GET /api/v1/reading/stats` (device reading sessions and daily activity synced to the server) with Refresh stats, loading/error states, summary cards for **Time read**, **Current streak** and **Sessions**, a totals line (units read, books reading/finished, annotations), monthly reading bars and recent daily rows; empty state when no sessions exist.
+
+### 3.13 Shared chapter reader (manga, webtoon, light novel)
+
+`ui_reader.blood` renders CBZ/manga/webtoon chapters and online source chapters on the shared canvas (online LN text uses the same reflowable text mode, `max_w: 680`). It handles per-chapter local progress restore/debounce/flush and offline outbox writes, on-demand next-chapter loading near the end with a labelled boundary/transition card, and end-card actions (`Mark finished & Next chapter` / `Mark finished & Back`, `Previous chapter`). Offline chapters read local `file://` pages; online pages go through the cached source image proxy/Android `AndroidImgQ` fetch/decode queue with tall-strip tiling and zoom/pan.
+
+- **Modes/input**: mode toggle cycles `Vertical` / `RTL paged` / `LTR paged` / `2-page spread`; paged mode supports swipe/drag snap, edge resistance, tap zones, keyboard/volume keys, RTL/LTR order, spread pairing only on wide/landscape/foldable viewports and logical-page preservation across rotation/mode changes. Text chapters reject paged/spread modes.
+- **HUD**: center tap toggles chrome. Topbar: `Back to book`, chapter label (plus `Incognito · progress not saved` when active), mode toggle, zoom percent/reset (phone) or −/%/+ controls (wider). Bottombar: Prev/Next chapter, page counter + scrubbable progress bar, mobile-data prefetch notice, and `Chapters` / `Page actions` / `Settings` buttons. A compact live progress pill appears when HUD is hidden.
+- **Overlays**: `Chapters` sheet (current marker, bookmarks/status, jump), `Reader settings` (theme, mode, brightness, tap zones, volume-key invert, auto-scroll for text, keep awake, incognito, progress indicator), `Page actions` (download page image, share saved page, bookmark chapter, download/remove chapter, inline error/notice), and one-time tap hint.
 
 ---
 
@@ -203,16 +235,21 @@ All use the shared overlay/sheet framework: scrim blocks input, sheet/dialog sli
 
 | Overlay | Open triggers | Contents / actions | Close / Back |
 |---|---|---|---|
-| **More sheet** | Phone More tab; fold rail More | Account card; Request a book (if enabled); Imports; Activity; Devices; Options; Sign out (Unpair device on Android app shell) | Close button, scrim, Back |
-| **Command palette** | `Cmd/Ctrl+K` (authenticated shell) or desktop sidebar trigger; mobile shows bottom-style sheet, desktop top-anchored dialog | Query field; real matching BOOKS (opens work detail); GO TO & ACTIONS: Go to Home/Library/Explore, Add a book, Go to Imports/Activity/Devices/Options; desktop-only Grid/Table switch; Esc/Close | Esc key, Close, scrim, Back |
-| **Book actions (Library)** | Card ⋯ / quick actions | Open details; Inspect in side pane (Web >=1240); library toggles; shelf toggles; empty copy if none | Close/scrim/Back |
+| **More sheet** | Phone More tab; fold rail More | Account card; READING: Updates (with unread count), History, Reading stats; LIBRARY: Request a book (if enabled), Imports, Activity; SYSTEM: Devices, Options, Sign out (Unpair device on Android app shell) | Close button, scrim, Back |
+| **Command palette** | `Cmd/Ctrl+K` (authenticated shell) or desktop sidebar trigger; mobile shows bottom-style sheet, desktop top-anchored dialog | Query field; real matching BOOKS (opens work detail); GO TO & ACTIONS: Home/Library/Explore, Add a book, Imports/Activity/Devices/Reading stats/History/Updates/Options; desktop-only Grid/Table switch; Esc/Close | Esc key, Close, scrim, Back |
+| **Book actions (Library)** | Card ⋯ / quick actions | Open details; library toggles; shelf toggles; New shelf name + Create; empty copy if none | Close/scrim/Back |
 | **Filters sheet (phone)** | Phone Filters button; active filter button | Scrollable Libraries/Shelves/Authors/Series/Genres/Rating/Physical/Files only controls; Clear all; Show N books | Show closes; Close/scrim/Back; Back clears via close action |
 | **Request a book** | Request CTA in Explore/Library/Book Detail/More/empty search (acq enabled) | Search query, optional author, Request book, Refresh; recent requests with states/progress/errors and result download buttons; Open Imports | Close/scrim/Back |
-| **Work actions (Book Detail)** | Phone topbar ⋯ | Request ebook (when enabled), Edit book / Done editing, Refresh, Delete book (opens two-step delete confirm) | Close/scrim/Back |
-| **Work shelves** | Libraries & shelves summary/controls in Book Detail About | Library/shelf toggles for the work | Close/scrim/Back |
+| **Book actions (Book Detail)** | Phone topbar ⋯ / fold pane / desktop Book actions | Reading status & tags; External tracking (only when enabled); Request ebook (regular works with acquisition enabled); Edit book / Done editing (regular works); Add/remove favorites; Refresh; Delete book/novel/manga/webtoon (opens two-step delete confirm) | Close/scrim/Back |
+| **Reading status & tags sheet** | Book actions → Reading status & tags | Personal status/rating/notes/tags panel with save/error states | Close/scrim/Back |
+| **External tracking sheet** | Book actions → External tracking (when enabled) | AniList search/link, status/progress/score/dates/private, save/unlink, settings shortcut | Close/scrim/Back |
+| **Chapter options sheet** | Chapters panel → options button | Search; filter All/Unread/Read/Reading/Downloaded/Bookmarked; sort Oldest/Newest/Chapters ↓↑/Published ↓↑/Title; select chapters, download unread, reset filters; per-work refresh override seconds + Save; Done | Close/scrim/Back |
+| **Add to shelves** | Libraries & shelves summary/controls in Book Detail About | Library/shelf toggles, create shelf field | Close/scrim/Back |
 | **Delete book confirm** | Book Detail delete | Consequence copy, Cancel delete / Confirm delete, inline error | Cancel/scrim/Back |
 | **Bulk delete confirm** | Library bulk bar delete | Count/consequence copy, Cancel/Confirm | Cancel/scrim/Back |
 | **Revoke device confirm** | Device Revoke | Device name consequence copy, Cancel/Confirm revoke, inline error | Cancel/scrim/Back |
+| **History clear confirm** | History → Clear | Consequence copy (progress not deleted), Keep history / Clear history, inline error | Cancel/scrim/Back |
+| **Reader Chapters / Settings / Page actions / Tap hint** | Reader HUD buttons or first open | See §3.13: chapter jump, reader prefs, page download/share/bookmark/chapter download, one-time tap hint | Close/scrim/Back |
 | **Notice rail** | Transient operation results / queue | Coloured status icon, message, `+N more`, timed progress line, Undo action for reversible actions, dismiss ×; sits above bottom nav on phone and offset from sidebar width | Timed auto-dismiss, Undo/dismiss, not a blocking overlay |
 
 Sheet error/loading/busy states stay inline inside the sheet; destructive confirmations use danger styling and explicit consequence wording. Behind an open overlay, global Escape/Back closes the overlay first.
@@ -236,18 +273,18 @@ Sheet error/loading/busy states stay inline inside the sheet; destructive confir
 
 ## 6. Deliberate deferrals and current limits
 
-These are product decisions from the mockup review, not accidental omissions:
+These are product decisions from the mockup review, not accidental omissions. Previously listed items that have since shipped — watched inbox/share-target intake, Duplicate Center/work merge, genre/tag admin, Reading stats, offline chapter downloads, paged reader modes, SourceBrowse/source settings, share targets, PIN/FLAG_SECURE — are implemented and covered in §3–4. Remaining deferrals as of 2027-01-01:
 
 1. **Four phone tabs, no fifth `Shelves` tab.** Shelves/libraries live canonically in Explore (full list with counts), Library filters/sidebar facets, and quick toggles in sheets/inspector/BookDetail.
 2. **`Up Next` is deferred** until real chapter/series progress data exists in the model/API. It is not rendered with placeholder/guessed entries.
-3. **No streak, review counts or rating totals** unless real data is returned; no fake collection counts, no invented mockup numbers.
+3. **No streak, review counts or rating totals on Home** unless real data is returned; the Reading stats screen shows real synced session/streak data; no fake collection counts, no invented mockup numbers.
 4. **No stock photography** in format tiles or auth/editorial art; vector icons/theme gradient art and real covers only.
-5. **Book Detail keeps its four tabs** (`About / Reading / Copies / Metadata`); the mockup's single long page is not adopted. The Library inspector is a compact summary, not a duplicate detail page.
-6. **Media-kind filtering is not yet a server-side catalog partition.** Media kinds are modeled/filter state (Books/Light Novels/Manga/Webtoons) and selecting Manga/Webtoons/Light Novels enables series grouping; returned works are still the all-works catalog query rather than separately partitioned kinds.
+5. **Book Detail keeps its four tabs** (`About / Reading / Copies / Metadata`) for local/library works; external-source works use a single compact page (§3.4). The mockup's single long page is not adopted. The Library inspector is a compact summary, not a duplicate detail page.
+6. **Media-kind filtering is a server-side catalog partition.** `GET /api/v1/works` accepts `media_kind` (validated to `book`/`light_novel`/`manga`/`webtoon`), the client sends the active media-kind filter and also guards locally, and selecting Manga/Webtoons/Light Novels enables series grouping.
 7. **Typography/formatting identity remains** warm serif for brand/titles/editorial and sans for controls/body/metadata; no wholesale all-sans rewrite.
-8. **Offline/native boundary**: shared management screens require a live authenticated session; native Android pairing, reader and reading-progress outbox remain platform-native. Shared shell Android media actions go through the host bridge.
-9. **Legacy/mockup extras not built**: notification bell/avatar menu, full series/chapter detail screens, drag-and-drop anywhere on Web, and a review/ratings UI.
-10. **Original product items not yet built in this slice:** camera/ISBN barcode scanner + offline scan queue, a full local bsqlite catalog mirror/offline management browsing, watched server inbox/share-intent intake, Duplicate Center/work merge, normalized genre-tree/tag admin, a dedicated Stats/sessions screen, PDF rotation/pinch zoom and PDF highlights/notes, and multi-format CBZ/CBR/Manga/Webtoon readers. See designs 01/05/06/08 and [DEVELOPMENT](../DEVELOPMENT.md) for their planned status.
+8. **Offline/native boundary**: shared management screens require a live authenticated session (with host GET mirror fallback for works/overview/collections/libraries when offline); Android pairing and the native EPUB/PDF reader remain platform-native, while the shared chapter reader/offline chapter downloads use shared canvas UI plus native image/download/zoom bridges and reading-progress outbox.
+9. **Legacy/mockup extras not built**: notification bell/avatar menu, full standalone series/chapter detail screens (beyond the Work Detail Chapters panel and source series detail), drag-and-drop anywhere on Web, and a review/ratings UI.
+10. **Original product items not yet built in this slice:** camera/ISBN barcode scanner + offline scan queue, a full local bsqlite catalog mirror/offline management browsing, PDF rotation/pinch zoom and PDF highlights/notes, CBR and fixed-layout EPUB readers, and optional auto-download-ahead/remove-after-read chapter preferences. See designs 01/05/06/08 and [DEVELOPMENT](../DEVELOPMENT.md) for their planned status.
 
 ---
 
@@ -257,10 +294,10 @@ These are product decisions from the mockup review, not accidental omissions:
 |---|---|---|
 | Navigation | Desktop sidebar includes command palette trigger and table/selection workbench; same shared mobile/fold shell at narrow widths | Same shared shell responsive rules; native reader/pairing take over where applicable; Options includes app settings panel |
 | Library | Grid/List/Table at desktop; inspector at >=1240 Web; split inspector in fold widths | Grid/List; split inspector at >=640 including wide app-shell; table/bulk mode are Web-only |
-| Book Detail | Read/Continue/Manage copies/Reading details (Web has no native reader handoff, so Read/Download flows differ) | Sticky bottom action bar with Read/Continue native handoff; asset Read/Download/Share through Android bridges; edit bar Cancel/Save |
+| Book Detail | Read/Continue/Book actions/Manage copies/Reading details (Web has no native EPUB/PDF handoff, so Read/Download flows differ) | Sticky bottom action bar with Read/Continue native handoff; shared chapter reader for CBZ/source chapters; asset Read/Download/Share through Android bridges; edit bar Cancel/Save |
 | Uploads/covers | Web file input, chunked upload progress | Native document/cover picker, chunked upload progress/Cancel, MediaStore Downloads save, share chooser |
 | Pairing | Shared Devices screen pairing code/URL | Native pairing when unpaired, then shared Devices screen |
-| Options | Shared server/IRC/metadata options | Adds shared native-backed app options panel |
+| Options | Shared Options hub (server/account, reader, storage, privacy, sources/plugins, metadata/requests, updates, backup/export/diagnostics, tracking, accessibility) | Adds shared native-backed app options/update panel |
 | Back | Browser/back navigation uses model back handler | System Back handled by Android host + JNI fallback; Home Back exits |
 
 ---
@@ -277,8 +314,8 @@ These are product decisions from the mockup review, not accidental omissions:
 ## 9. Verification pointers
 
 - Root check: `$HOME/.blood/bin/blood check`.
-- Shared client model tests: `cd packages/client && blood test src/model_tests.blood --engine vm`.
-- Server tests: `blood test packages/server`.
+- Shared client model tests: `cd packages/client && $HOME/.blood/bin/blood test src/model_tests.blood src/model_jobs_tests.blood --engine native` (also supports `--engine vm`).
+- Server tests: `blood test packages/server` (current 94/94) and full offline gate `PASS=26 FAIL=0`.
 - Android core tests: `BLOOD_BIN=$HOME/.blood/bin/blood bash packages/android/run-tests.sh`.
 - Web wasm: `cd packages/web && blood build redspine_web.web --target wasm32-unknown-unknown --emit cdylib -o web/surface.wasm`.
 - Visual phone/fold/desktop evidence: `python3 packages/web/scripts/web_phone_shots.py` (outputs `packages/web/evidence/phone-*.png` and `web-phone-shots.txt`).

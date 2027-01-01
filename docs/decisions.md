@@ -6,17 +6,17 @@ Architecture decision records for Redspine (working title). New decisions are ap
 |---|---|---|
 | [001](#adr-001--work--edition--copy--asset) | Work → Edition → Copy → Asset domain model | Accepted for design |
 | [002](#adr-002--reading-progress-is-evidence-not-position) | Reading progress is visibility evidence, not furthest position | Accepted for design |
-| [003](#adr-003--bsqlite--content-addressed-blobs--in-process-jobs) | bsqlite (pure-Blood SQLite) + content-addressed blobs + in-process durable jobs | Accepted for design |
+| [003](#adr-003--bsqlite--content-addressed-blobs--in-process-jobs) | bsqlite (pure-Blood SQLite) + content-addressed blobs + in-process durable jobs | Accepted for design — blob store/backup CLI and confined worker jobs shipped (note 2027-01-01) |
 | [004](#adr-004--per-user-ops-log--snapshot-compaction-and-log-epoch) | Per-user ops log, snapshot + compaction, HLC merge, log epoch | Accepted for design |
 | [005](#adr-005--blood-first-reference-implementation-rustrune-are-donorfallback-only) | Blood-first reference implementation for server, web and app; Rust/Rune are donor/fallback only | **Accepted — owner-directed 2026-12-22** |
 | [006](#adr-006--android-blood--pkgui-android-with-a-blood-native-reader) | Android: Blood + `pkg/ui` Android with a Blood-native reader; Rune only as gated fallback | Accepted for design — S4/S1 completed (note 2026-12-29) |
-| [007](#adr-007--openbooks-style-irc-acquisition-is-an-optional-blood-helper-process) | OpenBooks-style IRC acquisition is an optional separate Blood helper process, staged imports | Accepted for design — shipped in-process (note 2026-12-29) |
+| [007](#adr-007--openbooks-style-irc-acquisition-is-an-optional-blood-helper-process) | OpenBooks-style IRC acquisition is an optional separate Blood helper process, staged imports | Accepted for design — shipped as detached Landlock-confined `acquire.irc` worker jobs (notes 2026-12-29, 2027-01-01) |
 | [008](#adr-008--uuidv7-ids-revisions-and-hybrid-logical-clocks) | UUIDv7 IDs, revisions and HLC ordering | Accepted for design |
 | [009](#adr-009--blood-web-admin-on-pkgui-web-with-a-server-rendered-fallback) | Blood WebView on `pkg/ui` web, with a Blood server-rendered HTML fallback | Accepted for design — S5 completed; `/view` shipped (note 2026-12-29) |
 | [010](#adr-010--contract-first-api-and-sql-schema) | Contract-first API and SQL schema, golden fixtures, Blood-native test harness | Accepted for design |
 | [011](#adr-011--physical-copy-lifecycle) | Physical copy lifecycle (owned/lent/borrowed/sold/lost) | Accepted for design |
 | [012](#adr-012--epub-read-evidence-uses-a-render-independent-text-model) | EPUB read evidence uses a render-independent text model mapped from Blood-native layout | Accepted for design |
-| [013](#adr-013--one-blood-workspace-with-a-pinned-compiler) | One Blood workspace; compiler pinned (v0.0.19 first); package.lock; no Rust/Rune baseline | Accepted — currently pinned v0.0.26 |
+| [013](#adr-013--one-blood-workspace-with-a-pinned-compiler) | One Blood workspace; compiler pinned (v0.0.19 first); package.lock; no Rust/Rune baseline | Accepted — currently pinned v0.0.29 |
 | [014](#adr-014--gap-policy-build-in-blood--port--audited-ffi) | Gap policy: build in Blood → port from Rust/others → audited FFI only when necessary | Accepted for design |
 | [015](#adr-015--security-boundary-reverse-proxy-tls--native-audited-kdftls-egress) | Reverse-proxy TLS + audited native KDF/TLS egress via FFI; no Blood TLS in production | Accepted — implemented with backup-secret note (2026-12-29) |
 | [016](#adr-016--blood-pkgui-first-for-web-and-android-ui-rune-only-as-gated-fallback) | Blood `pkg/ui` first for web + Android UI; Rune only as an explicit owner-approved fallback | Accepted — owner-directed 2026-12-22 |
@@ -39,7 +39,8 @@ Architecture decision records for Redspine (working title). New decisions are ap
 
 ## ADR-003 — bsqlite + content-addressed blobs + in-process jobs
 
-**Status:** Accepted for design · 2026-12-22 (supersedes the Rust/rusqlite SQLite driver choice; the data design is unchanged)  
+**Status:** Accepted for design · 2026-12-22 (supersedes the Rust/rusqlite SQLite driver choice; the data design is unchanged) · **Update 2027-01-01:** schema/migrations live in `packages/store`; backup/verify/restore/GC is the native `redspine-backup` CLI; background and explicit jobs run in detached Landlock-confined worker subprocesses with per-job quarantine and retention cleanup.
+
 **Context:** Personal library scale (target D1: 5k works, 10k assets, 2M read-set intervals). The project exists to test Blood, and Blood v0.0.19 ships `bsqlite`/`sql`/`sql.sqlite`: a pure-Blood SQLite 3 reader/writer with WAL, transactions, savepoints, triggers, views, typed SQL, reader pool, prepared-statement cache and external-content FTS5.  
 **Decision:** Use `bsqlite` + `sql.sqlite` as the database engine (file DB, WAL, single writer + small reader pool, `synchronous=FULL`, FK ON, explicit wall clock), external-content FTS5 with `unicode61` for search and Blood-side ranking, content-addressed blob files on disk, and a durable job table with Blood tasks/channels/schedule. No Rust/CGO SQLite in the baseline. Native SQLite wrapping is only a documented gap escape hatch.  
 **Consequences:** We stay within bsqlite's SQL subset (no recursive CTE, RIGHT/FULL/NATURAL joins, GLOB/REGEXP/MATCH, custom collations, non-FTS5 virtual tables, UTF-16, general correlated subqueries, virtual columns); our schema/queries are tested on the ACID oracle and WAL reader pool. FTS5 ranking (BM25) is built in Blood (gap G-FTS-RANK). Backups checkpoint/copy DB + blobs with manifest, restore tested. See doc 03 §4 and research 07.
@@ -67,7 +68,8 @@ Architecture decision records for Redspine (working title). New decisions are ap
 
 ## ADR-007 — OpenBooks-style IRC acquisition is an optional Blood helper process
 
-**Status:** Accepted for design · 2026-12-22 · **Update 2026-12-29:** shipped as the in-process durable `acquire.irc` job inside `redspine_server` rather than a separate helper process; separate-worker isolation and retention TTL remain future hardening.  
+**Status:** Accepted for design · 2026-12-22 · **Update 2026-12-29:** shipped as the durable `acquire.irc` job inside `redspine_server` rather than a separate helper binary · **Update 2027-01-01:** background/explicit jobs now execute in detached Landlock-confined worker subprocesses with per-job quarantine and acquisition retention TTL cleanup (design 16).
+
 **Context:** The owner wants OpenBooks' search-and-download workflow. OpenBooks (MIT, Go; v4.5.0, 2023-01-08) is a client for IRC Highway's `#ebooks`: search bot query, DCC-delivered result list, selected result echoed to request a file, DCC file receive, single-file archive extraction. It disables TLS verification, trusts arbitrary DCC addresses, has no timeouts/retries/queue/auth, and the channel distributes copyrighted books; the network is volunteer-run and rate-limits abusive clients.  
 **Decision:** Disabled-by-default module in a separate Blood helper process (`redspine acquire-worker`) with no DB/API-token access. Explicit user config for network/channel/search bot/nick/limits — no hardcoded upstream. IRC TLS via audited OpenSSL FFI (not Blood `pkg/tls`), honest client version, ≥10 s search spacing, one search/download at a time, DCC nick/IP/port/size/deadline policy, `pkg/zip`/`std.compress` safe extraction in `quarantine/`. Results go through staged import; auto-approve opt-in per format. Android talks only to the server API. Redspine hosts/bundles no content and doesn't impersonate OpenBooks.  
 **Consequences:** Acquisition outages never affect reading/cataloging; helper can be omitted/restarted. Legal responsibility/upstream etiquette rest on the operator; upstream acceptance of a non-OpenBooks client must be established before shipping. See doc 06 and research 03.
@@ -109,7 +111,8 @@ Architecture decision records for Redspine (working title). New decisions are ap
 
 ## ADR-013 — One Blood workspace with a pinned compiler
 
-**Status:** Accepted for design · 2026-12-22 (supersedes the Rust Cargo workspace ADR) · **Update 2026-12-29:** pin has progressed from v0.0.19 to v0.0.26 (M41 → M42).
+**Status:** Accepted for design · 2026-12-22 (supersedes the Rust Cargo workspace ADR) · **Update 2027-01-01:** pin has progressed from v0.0.19 through v0.0.26 (M41–M42) to **v0.0.29** (M63); root workspace layout is summarized in design 03/codebase-map.
+
 **Context:** Server, shared logic, reader, Android app and WebView must not drift, and Blood has no backward compatibility before 1.0.  
 **Decision:** A single Blood workspace (`workspace.blood` + `package.lock`) holds `core`, `text`, `xhtml`, `api`, `store`, `metadata`, `ingest`, `acquire`, `reader`, `ui`, `web`, `android`, `server`, `cli`, `ffi`. Pin Blood **v0.0.19** initially (later tagged releases via deliberate upgrade commits); all first-party packages come from the matching Blood repo tag via `package.lock`; no floating refs. Pure packages (`core`, `text`, `xhtml`, `api`) have `caps: []` and no FFI. UI packages are the only target-specific entries (wasm/android). Upgrades run `blood check`, `blood test`, `blood lint`, server/web/Android builds, golden vectors, benchmarks and smoke tests.  
 **Consequences:** Shared types/validation/text/layout/UI in one language, maximal Blood testing surface. Costs: pre-alpha compiler changes every release, manual Android/web host work, and gap investments (ADR-014). Rust/Rune are not in the baseline. See doc 03 §2.

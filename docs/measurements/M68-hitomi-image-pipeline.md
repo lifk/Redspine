@@ -41,4 +41,5 @@ The 24-page batch includes one upstream 503 recovered by the new retry path (ind
 
 - `blood check` OK; client **173/173**; server **94/94** (including new ticket round-trip test); egress **9/9**; Android core **57/57**.
 - Full offline + Android gate: `REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 bash scripts/verify-m2.sh` **PASS=26 FAIL=0** in **116 s** (live contract 78, sync 86, ingest 120, acquire 33, TLS 21, backup 33, Calibre 3, Web real smoke OK, Android APK build OK, agent docs OK).
-- Rebuilt artifact: `packages/android/artifacts/redspine-android-debug.apk` **0.2.224** (versionCode **1224**) SHA-256 `7947c2032a284ad36a255748867c13da36d16b052d32e8e8cc1db17ef69d1634`; `surface.wasm` unchanged (4,646,049 bytes).
+- Tracked local artifact (built before the commit): `packages/android/artifacts/redspine-android-debug.apk` **0.2.224** (versionCode **1224**) SHA-256 `7947c2032a284ad36a255748867c13da36d16b052d32e8e8cc1db17ef69d1634`; `surface.wasm` unchanged (4,646,049 bytes).
+- Committed and pushed as `096d9de`; the `edge` release published **0.2.225** (versionCode **1225**) APK SHA-256 `fd896c54efbabc8d76ddd49624283482c671b8a8a017a74467dc2f0fbf0d8960` (`update.json` confirmed, CI/preview/package smoke passed).
