@@ -231,15 +231,53 @@ priv fn http_method(m: str) -> http.Method {
     http.Method.Get
 }
 
+/// Offloaded worker handler for slow source network routes (image proxy).
+pub layer RedspineWorker: http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, ServerEnv, redspine_egress_tls.TlsNative } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.match_status == 405u16 {
+            return http.Outcome.Reply(error_405(req.allow))
+        }
+        if meta.route_id == http.NO_ROUTE || meta.match_status == 404u16 {
+            return http.Outcome.Reply(error_404())
+        }
+        if meta.route_id == redspine_protocol.ROUTE_SOURCE_IMAGE {
+            match ServerEnv.source_image_ticket_take(meta.request_id) {
+                .Some(ticket) => {
+                    let response: http.Response = provide { std.mem.Arena } { handle_source_image_ticket(ticket) }
+                    return http.Outcome.Reply(response)
+                },
+                .None => return http.Outcome.Reply(error_500()),
+            }
+        }
+        http.Outcome.Reply(error_404())
+    }
+}
+
 /// The Redspine API + admin static hosting exchange.
 pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, ServerEnv, SodiumSys, TrackerSodium, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
     let asset_streams: std.sync.Mutex<AssetStreamState> = std.sync.Mutex.new<AssetStreamState>(AssetStreamState { streams: Map.new<str, AssetStream>() })
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for i in 0..redspine_protocol.ROUTES.len() {
             let route = redspine_protocol.ROUTES[i]
-            let plan: http.BodyPlan = if route.body { http.BodyPlan.Buffer {} } else { http.BodyPlan.Discard }
+            let plan: http.BodyPlan = if route.id == redspine_protocol.ROUTE_SOURCE_IMAGE {
+                http.BodyPlan.Worker {}
+            } else if route.body {
+                http.BodyPlan.Buffer {}
+            } else {
+                http.BodyPlan.Discard
+            }
             b.add_with_plan(http_method(route.method), route.path.clone(), route.id, plan)?
         }
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if meta.route_id == redspine_protocol.ROUTE_SOURCE_IMAGE && meta.match_status != 404u16 && meta.match_status != 405u16 {
+            match source_image_prepare(req, meta.request_id) {
+                .Ok(ticket) => ServerEnv.source_image_ticket_put(ticket),
+                .Err(resp) => return http.ExchangeHeadVerdict.Reply(resp),
+            }
+        }
+        http.ExchangeHeadVerdict.Proceed
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -418,7 +456,10 @@ pub layer RedspineRoutes(): http.Exchange needs { sql.Db, std.sys.Clock, std.sys
             return http.Outcome.Reply(handle_source_pages(req))
         }
         if rid == redspine_protocol.ROUTE_SOURCE_IMAGE {
-            return http.Outcome.Reply(handle_source_image(req))
+            match ServerEnv.source_image_ticket_take(meta.request_id) {
+                .Some(ticket) => return http.Outcome.Reply(handle_source_image_ticket(ticket)),
+                .None => return http.Outcome.Reply(handle_source_image(req)),
+            }
         }
         if rid == redspine_protocol.ROUTE_SOURCE_ADD_TO_LIBRARY {
             return http.Outcome.Reply(handle_source_add_to_library(req))

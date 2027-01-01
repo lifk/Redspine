@@ -1464,6 +1464,7 @@ fn fetch_source_bytes_reply(
     allowed_hosts: Vec<str>,
     max_bytes: u64,
     headers: Vec<redspine_egress.HttpHeader>,
+    pooled: bool,
 ) -> Result<SourceFetchReply, SourceFetchError>
     needs { redspine_egress_tls.TlsNative, std.mem.Arena } {
     let current_url: str = url.trim().clone()
@@ -1487,7 +1488,11 @@ fn fetch_source_bytes_reply(
             block_private: true,
         }
         let resp: redspine_egress.HttpsResponse = try {
-            redspine_egress_tls.https_request("GET", parts.host.clone(), parts.port, parts.path.clone(), current_headers.view_of(), empty.view_of(), opts)?
+            if pooled {
+                redspine_egress_tls.https_request_pooled("GET", parts.host.clone(), parts.port, parts.path.clone(), current_headers.view_of(), empty.view_of(), opts)?
+            } else {
+                redspine_egress_tls.https_request("GET", parts.host.clone(), parts.port, parts.path.clone(), current_headers.view_of(), empty.view_of(), opts)?
+            }
         } catch {
             e => return Result.Err(source_egress_error(e)),
         }
@@ -1553,6 +1558,20 @@ fn fetch_source_bytes_reply(
     }
 }
 
+priv fn fetch_source_bytes_mode(
+    url: str,
+    allowed_hosts: Vec<str>,
+    max_bytes: u64,
+    headers: Vec<redspine_egress.HttpHeader>,
+    pooled: bool,
+) -> Result<Vec<u8>, SourceFetchError>
+    needs { redspine_egress_tls.TlsNative, std.mem.Arena } {
+    match fetch_source_bytes_reply(url, allowed_hosts, max_bytes, headers, pooled) {
+        .Ok(reply) => Result.Ok(reply.body),
+        .Err(e) => Result.Err(e),
+    }
+}
+
 pub fn fetch_source_bytes(
     url: str,
     allowed_hosts: Vec<str>,
@@ -1560,10 +1579,7 @@ pub fn fetch_source_bytes(
     headers: Vec<redspine_egress.HttpHeader>,
 ) -> Result<Vec<u8>, SourceFetchError>
     needs { redspine_egress_tls.TlsNative, std.mem.Arena } {
-    match fetch_source_bytes_reply(url, allowed_hosts, max_bytes, headers) {
-        .Ok(reply) => Result.Ok(reply.body),
-        .Err(e) => Result.Err(e),
-    }
+    fetch_source_bytes_mode(url, allowed_hosts, max_bytes, headers, false)
 }
 
 fn source_fetch_error_detail(e: SourceFetchError) -> str {
@@ -1621,7 +1637,7 @@ pub fn fetch_source_text_for(source: StoredSource, urls: Vec<str>, is_html: bool
         if cookie_header.len() > 0u64 {
             headers.push(redspine_egress.HttpHeader { name: "Cookie".clone(), value: cookie_header })
         }
-        match fetch_source_bytes_reply(url.clone(), source.allowed_hosts.clone(), SOURCE_FETCH_MAX_BYTES, headers) {
+        match fetch_source_bytes_reply(url.clone(), source.allowed_hosts.clone(), SOURCE_FETCH_MAX_BYTES, headers, true) {
             .Ok(reply) => {
                 source_cookie_store_events(source.id.clone(), reply.set_cookies)
                 let text: str = try {
@@ -1714,7 +1730,7 @@ pub fn source_image_cache_key(source_id: str, url: str) -> str {
 /// Fetches an allowlisted HTTPS image using an explicit User-Agent and Referer override and validates magic bytes.
 pub fn fetch_source_image_with_headers(url: str, allowed_hosts: Vec<str>, ua_override: Option<str>, referer_override: Option<str>) -> Result<(Vec<u8>, str), SourceFetchError>
     needs { redspine_egress_tls.TlsNative, std.mem.Arena } {
-    let bytes: Vec<u8> = match fetch_source_bytes(url, allowed_hosts, SOURCE_FETCH_MAX_BYTES, fetch_headers_for_image_agent_ref(ua_override, referer_override)) {
+    let bytes: Vec<u8> = match fetch_source_bytes_mode(url, allowed_hosts, SOURCE_FETCH_MAX_BYTES, fetch_headers_for_image_agent_ref(ua_override, referer_override), true) {
         .Ok(b) => b,
         .Err(e) => return Result.Err(e),
     }
@@ -1722,6 +1738,40 @@ pub fn fetch_source_image_with_headers(url: str, allowed_hosts: Vec<str>, ua_ove
         .Some(mime) => Result.Ok((bytes, mime)),
         .None => Result.Err(SourceFetchError.Request { detail: "upstream response is not a supported image".clone() }),
     }
+}
+
+fn source_image_fetch_transient(e: SourceFetchError) -> bool {
+    match e {
+        .HttpStatus { status, .. } => status == 429u16 || status == 502u16 || status == 503u16 || status == 504u16,
+        .Network { .. } => true,
+        _ => false,
+    }
+}
+
+fn source_image_fetch_with_retry(
+    url: str,
+    allowed_hosts: Vec<str>,
+    ua_override: Option<str>,
+    referer_override: Option<str>,
+) -> Result<(Vec<u8>, str), SourceFetchError>
+    needs { std.sys.Clock, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let attempt: u64 = 0u64
+    while attempt < 3u64 {
+        let res: Result<(Vec<u8>, str), SourceFetchError> = fetch_source_image_with_headers(
+            url.clone(), allowed_hosts.clone(), ua_override.clone(), referer_override.clone(),
+        )
+        match res {
+            .Ok(v) => return Result.Ok(v),
+            .Err(e) => {
+                attempt += 1u64
+                if attempt >= 3u64 || !source_image_fetch_transient(e) {
+                    return Result.Err(e)
+                }
+                std.sys.Clock.sleep(std.time.millis((150u64 * attempt).to_i64()))
+            },
+        }
+    }
+    Result.Err(SourceFetchError.Request { detail: "image fetch attempts exhausted".clone() })
 }
 
 /// Fetches an allowlisted HTTPS image using an explicit User-Agent override and validates magic bytes.

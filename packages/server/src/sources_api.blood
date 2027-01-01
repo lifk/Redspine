@@ -296,35 +296,49 @@ fn handle_sources_get(req: http.Request) -> http.Response needs { sql.Db, std.sy
     http.Response.json(200u16, SourceListResponse { items: list_source_views() })
 }
 
-/// GET /api/v1/sources/{id}/image?url=... — allowlisted source image proxy with disk cache.
-fn handle_source_image(req: http.Request) -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Fs, ServerEnv, redspine_egress_tls.TlsNative, std.mem.Arena } {
+/// Validates the image proxy request and builds the immutable ticket used by the worker lane.
+fn source_image_prepare(req: http.Request, request_id: u64) -> Result<SourceImageTicket, http.Response>
+    needs { sql.Db, std.sys.Clock, ServerEnv } {
     match authenticate_any(req) {
         .Web(_) => (),
         .Device(_) => (),
-        .None => return error_401(),
+        .None => return Result.Err(error_401()),
     }
     let source_id: str = match req.param(0) {
         .Some(v) => v,
-        .None => return error_404_detail("source not found"),
+        .None => return Result.Err(error_404_detail("source not found")),
     }
     let url: str = match source_image_query_url(req) {
         .Ok(u) => u,
-        .Err(r) => return r,
+        .Err(r) => return Result.Err(r),
     }
     let source: StoredSource = match get_source(source_id.clone()) {
         .Some(s) => s,
-        .None => return error_404_detail("source not found"),
+        .None => return Result.Err(error_404_detail("source not found")),
     }
     if !source.enabled {
-        return error_400("source_disabled", "source plugin is disabled")
+        return Result.Err(error_400("source_disabled", "source plugin is disabled"))
     }
     match url_allowed_for_source(url.clone(), source.allowed_hosts.clone()) {
         .Ok(()) => (),
-        .Err(detail) => return problem_response(403u16, "Forbidden", "source_url_blocked", detail),
+        .Err(detail) => return Result.Err(problem_response(403u16, "Forbidden", "source_url_blocked", detail)),
     }
     let key: str = source_image_cache_key(source.id.clone(), url.clone())
     let cache_path: str = source_image_cache_path(key)
+    Result.Ok(SourceImageTicket {
+        request_id: request_id,
+        cache_path: cache_path,
+        url: url,
+        allowed_hosts: source.allowed_hosts.clone(),
+        ua_override: stored_source_user_agent(source.clone()),
+        referer_override: stored_source_referer(source.clone()),
+    })
+}
+
+/// Serves a previously validated image ticket from disk cache or upstream (worker-lane safe).
+fn handle_source_image_ticket(move ticket: SourceImageTicket) -> http.Response
+    needs { std.sys.Clock, std.sys.Fs, ServerEnv, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let cache_path: str = ticket.cache_path.clone()
     let cached: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(cache_path.clone())?) } catch { _ => Option.None }
     match cached {
         .Some(bytes) => {
@@ -335,12 +349,27 @@ fn handle_source_image(req: http.Request) -> http.Response
         },
         .None => {},
     }
-    let (bytes, mime): (Vec<u8>, str) = match fetch_source_image_for(source.clone(), url) {
+    let (bytes, mime): (Vec<u8>, str) = match source_image_fetch_with_retry(
+        ticket.url.clone(),
+        ticket.allowed_hosts.clone(),
+        ticket.ua_override.clone(),
+        ticket.referer_override.clone(),
+    ) {
         .Ok(v) => v,
         .Err(e) => return source_image_fetch_problem(e),
     }
     let _ = source_image_cache_store(cache_path, bytes.view_of())
     source_image_response(bytes, mime, "MISS".clone())
+}
+
+/// GET /api/v1/sources/{id}/image?url=... — allowlisted source image proxy with disk cache.
+fn handle_source_image(req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, ServerEnv, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let ticket: SourceImageTicket = match source_image_prepare(req, 0u64) {
+        .Ok(t) => t,
+        .Err(r) => return r,
+    }
+    handle_source_image_ticket(ticket)
 }
 
 /// POST /api/v1/sources — validate and install/register a declarative plugin (disabled by default).

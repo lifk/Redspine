@@ -279,9 +279,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 provide { ServerEnvLive(port, secure_cookie, web_dir, blob_dir, true) } {
                     provide {
                         RedspineRoutes(),
+                        RedspineWorker(),
                         BackgroundJobsTicker(),
                         http.SseHub.None,
-                        http.WorkerLane.None,
                         http.PipeLane.None,
                     } {
                         if run_one_id.len() > 0u64 {
@@ -289,10 +289,41 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         } else if worker_flag {
                             job_worker_run()
                         } else {
-                            run_server(port, bind_addr) catch {
-                                e => {
-                                    std.sys.Stdio.eprintln("redspine_server: ${e.message}")
+                            let cap: u64 = http.WorkerPool.max_workers()
+                            let workers: u64 = if cap < 8u64 { cap } else { 8u64 }
+                            let cfg: http.WorkerConfig = http.WorkerConfig {
+                                offload: http.OffloadOptions { max_in_flight: 64u64, retry_after_secs: Option.Some(1u64) },
+                                workers: workers,
+                                max_response_bytes: 0u64,
+                            }
+                            let pool_res: Result<http.WorkerPool, http.WorkerLimitExceeded> = try {
+                                Result.Ok(http.WorkerPool.new(cfg)?)
+                            } catch {
+                                e => Result.Err(e),
+                            }
+                            match pool_res {
+                                .Err(_) => {
+                                    std.sys.Stdio.eprintln("redspine_server: worker pool unavailable")
                                     2u8
+                                },
+                                .Ok(pool) => {
+                                    defer pool.release()
+                                    scope {
+                                        let t_pool = fork { pool.run() }
+                                        let code: u8 = try {
+                                            provide { http.WorkerLane.FromPool(pool) } {
+                                                run_server(port, bind_addr)?
+                                            }
+                                        } catch {
+                                            e => {
+                                                std.sys.Stdio.eprintln("redspine_server: ${e.message}")
+                                                2u8
+                                            },
+                                        }
+                                        pool.close()
+                                        let _ = std.tasks.Task.join_ok<()>(move t_pool)
+                                        code
+                                    }
                                 },
                             }
                         }

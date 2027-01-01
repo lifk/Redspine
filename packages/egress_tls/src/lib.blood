@@ -22,6 +22,7 @@ fn connect_error(code: i32, detail: str) -> redspine_egress.EgressError {
 pub struct TlsStream {
     priv handle: Option<std.ffi.MutPtr<u8>>,
     pub peer: str,
+    priv pooled: bool,
 }
 
 /// Opens a TCP connection and completes a TLS 1.2+ handshake with peer verification.
@@ -57,7 +58,7 @@ pub fn connect(host: str, port: u32, timeout_ms: u32, ca_file: str) -> TlsStream
     } else {
         "TLS".clone()
     }
-    TlsStream { handle: .Some(h), peer: peer }
+    TlsStream { handle: .Some(h), peer: peer, pooled: false }
 }
 
 /// Same as `connect` but rejects hosts whose resolved addresses are all non-public
@@ -93,7 +94,42 @@ pub fn connect_public(host: str, port: u32, timeout_ms: u32, ca_file: str) -> Tl
     } else {
         "TLS".clone()
     }
-    TlsStream { handle: .Some(h), peer: peer }
+    TlsStream { handle: .Some(h), peer: peer, pooled: false }
+}
+
+/// Opens a pooled verified TLS connection (reuses idle connections to the same host/port/CA).
+pub fn connect_pooled(host: str, port: u32, timeout_ms: u32, ca_file: str, block_private: bool) -> TlsStream needs { TlsNative, std.mem.Arena } fails { redspine_egress.EgressError } {
+    if host.len == 0u64 || host.len > 253u64 || port == 0u32 || port > 65535u32 || timeout_ms == 0u32 {
+        fail redspine_egress.EgressError.InvalidRequest { detail: "invalid TLS connect arguments" }
+    }
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let err_len = std.ffi.CSize.from_u64(0u64)
+    let err_code: i32 = 0i32
+    let host_bytes: [u8] = host
+    let ca_bytes: [u8] = ca_file
+    let public_flag: i32 = if block_private { 1i32 } else { 0i32 }
+    let handle = TlsNative.connect_pooled(
+        host_bytes,
+        port,
+        timeout_ms,
+        ca_bytes,
+        public_flag,
+        mut err_code,
+        mut err_buf.slice_mut(0u64, 512u64),
+        mut err_len,
+    )
+    let .Some(h) = handle else {
+        let detail = err_bytes_to_str(err_buf.view_of(), err_len.to_u64(), "TLS connect failed")
+        fail connect_error(err_code, detail)
+    }
+    let summary_buf = std.bytes.Bytes.zeroed(200u64)
+    let n = TlsNative.peer_summary(h, mut summary_buf.slice_mut(0u64, 200u64))
+    let peer = if n > 0i64 {
+        err_bytes_to_str(summary_buf.view_of(), n.to_u64(), "TLS")
+    } else {
+        "TLS".clone()
+    }
+    TlsStream { handle: .Some(h), peer: peer, pooled: true }
 }
 
 /// Opens a TLS 1.2+ connection with SNI while skipping certificate-chain and hostname checks.
@@ -126,7 +162,7 @@ pub fn connect_unverified(host: str, port: u32, timeout_ms: u32) -> TlsStream ne
     } else {
         "TLS".clone()
     }
-    TlsStream { handle: .Some(h), peer: peer }
+    TlsStream { handle: .Some(h), peer: peer, pooled: false }
 }
 
 /// Writes all bytes; fails on IO error or timeout.
@@ -158,7 +194,15 @@ pub fn read_some(stream: TlsStream, mut buf: [u8]) -> i64 needs { TlsNative } fa
 /// Shuts down TLS and closes the socket; safe to call on an already-closed stream.
 pub fn close(mut stream: TlsStream) needs { TlsNative } {
     if stream.handle is .Some(h) {
-        TlsNative.close(h)
+        if stream.pooled { TlsNative.close_pooled(h, 0i32) } else { TlsNative.close(h) }
+    }
+    stream.handle = .None
+}
+
+/// Closes a stream, returning a pooled connection to the idle pool when reusable.
+pub fn close_reusable(mut stream: TlsStream) needs { TlsNative } {
+    if stream.handle is .Some(h) {
+        if stream.pooled { TlsNative.close_pooled(h, 1i32) } else { TlsNative.close(h) }
     }
     stream.handle = .None
 }

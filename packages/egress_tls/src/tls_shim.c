@@ -23,6 +23,7 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
@@ -46,7 +47,23 @@ typedef struct {
     SSL *ssl;
     int timed_out;
     uint32_t timeout_ms;
+    char pool_host[256];
+    uint32_t pool_port;
+    char pool_ca[1024];
+    int pool_public;
 } redspine_tls_conn;
+
+#define TLSPOOL_MAX 64u
+#define TLSPOOL_IDLE_MS 20000u
+
+typedef struct {
+    redspine_tls_conn *conn;
+    uint64_t idle_since_ms;
+} TlsPoolSlot;
+
+static TlsPoolSlot g_tls_pool[TLSPOOL_MAX];
+static size_t g_tls_pool_count = 0u;
+static pthread_mutex_t g_tls_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void set_err(char *buf, size_t cap, size_t *len, const char *msg) {
     if (!buf || cap == 0) return;
@@ -317,6 +334,7 @@ static void *redspine_tls_connect_impl(
     }
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
     SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
+    SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
 #ifdef SSL_OP_IGNORE_UNEXPECTED_EOF
     /* Many HTTP/1.1 close-delimited servers end with TCP FIN instead of close_notify;
      * treat that as EOF. Content-Length/chunked truncation is still rejected by the
@@ -405,6 +423,16 @@ static void *redspine_tls_connect_impl(
     conn->ssl = ssl;
     conn->timed_out = 0;
     conn->timeout_ms = timeout_ms;
+    memset(conn->pool_host, 0, sizeof(conn->pool_host));
+    memset(conn->pool_ca, 0, sizeof(conn->pool_ca));
+    memcpy(conn->pool_host, host, host_len);
+    if (ca_file[0] != '\0') {
+        size_t cal = strlen(ca_file);
+        if (cal >= sizeof(conn->pool_ca)) cal = sizeof(conn->pool_ca) - 1u;
+        memcpy(conn->pool_ca, ca_file, cal);
+    }
+    conn->pool_port = port;
+    conn->pool_public = require_public;
     return (void *)conn;
 }
 
@@ -510,6 +538,131 @@ void redspine_tls_close(void *handle) {
     if (c->fd >= 0) close(c->fd);
     free(c);
 }
+
+static int tls_conn_idle_alive(const redspine_tls_conn *c) {
+    if (c == NULL || c->ssl == NULL || c->fd < 0) return 0;
+    if (SSL_pending(c->ssl) > 0) return 0;
+    char ch;
+    ssize_t r = recv(c->fd, &ch, 1u, MSG_PEEK | MSG_DONTWAIT);
+    if (r == 0) return 0;
+    if (r > 0) return 0;
+    return (errno == EAGAIN || errno == EWOULDBLOCK) ? 1 : 0;
+}
+
+/* Connects through a small process-local TLS connection pool keyed by host/port/CA/mode.
+ * Idle connections are checked before reuse and retired after TLSPOOL_IDLE_MS. */
+void *redspine_tls_connect_pooled(
+    const uint8_t *host_ptr,
+    size_t host_len,
+    uint32_t port,
+    uint32_t timeout_ms,
+    const uint8_t *ca_file_ptr,
+    size_t ca_file_len,
+    int require_public,
+    int32_t *out_err_code,
+    uint8_t *err_buf,
+    size_t err_cap,
+    size_t *err_len
+) {
+    if (out_err_code) *out_err_code = 0;
+    if (err_len) *err_len = 0;
+    if (!host_ptr || host_len == 0 || host_len > 253 || !port_valid(port) || timeout_ms == 0 || !out_err_code) {
+        if (out_err_code) *out_err_code = TLSE_INVALID_ARG;
+        set_err(err_buf, err_cap, err_len, "invalid TLS pooled connect arguments");
+        return NULL;
+    }
+    char host[256];
+    memcpy(host, host_ptr, host_len);
+    host[host_len] = '\0';
+    if (memchr(host, '\0', host_len) != NULL) {
+        *out_err_code = TLSE_INVALID_ARG;
+        set_err(err_buf, err_cap, err_len, "host contains NUL");
+        return NULL;
+    }
+    for (size_t i = 0; i < host_len; i++) {
+        unsigned char ch = (unsigned char)host[i];
+        if (ch <= 0x20 || ch == '/' || ch == '\\' || ch == ':' || ch == '@' || ch == '?' || ch == '#') {
+            *out_err_code = TLSE_INVALID_ARG;
+            set_err(err_buf, err_cap, err_len, "invalid host character");
+            return NULL;
+        }
+    }
+    char ca_file[1024];
+    ca_file[0] = '\0';
+    if (ca_file_ptr && ca_file_len > 0) {
+        if (ca_file_len >= sizeof(ca_file)) {
+            *out_err_code = TLSE_INVALID_ARG;
+            set_err(err_buf, err_cap, err_len, "CA file path too long");
+            return NULL;
+        }
+        memcpy(ca_file, ca_file_ptr, ca_file_len);
+        ca_file[ca_file_len] = '\0';
+        if (memchr(ca_file, '\0', ca_file_len) != NULL) {
+            *out_err_code = TLSE_INVALID_ARG;
+            set_err(err_buf, err_cap, err_len, "CA file path contains NUL");
+            return NULL;
+        }
+    }
+    uint64_t now = now_ms();
+    redspine_tls_conn *reuse = NULL;
+    redspine_tls_conn *stale[TLSPOOL_MAX];
+    size_t nstale = 0u;
+    pthread_mutex_lock(&g_tls_pool_mu);
+    size_t i = 0u;
+    while (i < g_tls_pool_count) {
+        TlsPoolSlot *slot = &g_tls_pool[i];
+        redspine_tls_conn *c = slot->conn;
+        int expired = c == NULL || (now >= slot->idle_since_ms && (now - slot->idle_since_ms) > TLSPOOL_IDLE_MS);
+        if (!expired && !tls_conn_idle_alive(c)) expired = 1;
+        if (expired) {
+            if (c != NULL && nstale < TLSPOOL_MAX) stale[nstale++] = c;
+            g_tls_pool_count--;
+            if (i != g_tls_pool_count) g_tls_pool[i] = g_tls_pool[g_tls_pool_count];
+            g_tls_pool[g_tls_pool_count].conn = NULL;
+            continue;
+        }
+        if (reuse == NULL && c->pool_port == port && c->pool_public == require_public &&
+            strcmp(c->pool_host, host) == 0 && strcmp(c->pool_ca, ca_file) == 0) {
+            reuse = c;
+            g_tls_pool_count--;
+            if (i != g_tls_pool_count) g_tls_pool[i] = g_tls_pool[g_tls_pool_count];
+            g_tls_pool[g_tls_pool_count].conn = NULL;
+            continue;
+        }
+        i++;
+    }
+    pthread_mutex_unlock(&g_tls_pool_mu);
+    for (size_t s = 0u; s < nstale; s++) redspine_tls_close(stale[s]);
+    if (reuse != NULL) {
+        reuse->timeout_ms = timeout_ms;
+        reuse->timed_out = 0;
+        return (void *)reuse;
+    }
+    return redspine_tls_connect_impl(
+        host_ptr, host_len, port, timeout_ms, ca_file_ptr, ca_file_len, 1, require_public,
+        out_err_code, err_buf, err_cap, err_len
+    );
+}
+
+/* Returns a pooled connection to the idle pool when reusable, otherwise closes it. */
+void redspine_tls_close_pooled(void *handle, int reusable) {
+    redspine_tls_conn *c = (redspine_tls_conn *)handle;
+    if (c == NULL) return;
+    if (reusable && c->pool_host[0] != '\0' && tls_conn_idle_alive(c)) {
+        int stored = 0;
+        pthread_mutex_lock(&g_tls_pool_mu);
+        if (g_tls_pool_count < TLSPOOL_MAX) {
+            g_tls_pool[g_tls_pool_count].conn = c;
+            g_tls_pool[g_tls_pool_count].idle_since_ms = now_ms();
+            g_tls_pool_count++;
+            stored = 1;
+        }
+        pthread_mutex_unlock(&g_tls_pool_mu);
+        if (stored) return;
+    }
+    redspine_tls_close(handle);
+}
+
 
 /* Copies a summary like "TLSv1.3 TLS_AES_256_GCM_SHA384 verify=0" into out_buf; returns length. */
 int64_t redspine_tls_peer_summary(void *handle, uint8_t *out_buf, size_t cap) {

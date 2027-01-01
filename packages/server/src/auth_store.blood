@@ -39,6 +39,15 @@ struct JsHttpCacheState {
     total_bytes: u64 = 0u64,
 }
 
+pub struct SourceImageTicket {
+    pub request_id: u64,
+    pub cache_path: str,
+    pub url: str,
+    pub allowed_hosts: Vec<str>,
+    pub ua_override: Option<str>,
+    pub referer_override: Option<str>,
+}
+
 pub shareable service ServerEnv {
     fn port() -> u16;
     fn secure_cookie() -> bool;
@@ -54,6 +63,8 @@ pub shareable service ServerEnv {
     fn store_corpus_stats(now_ms: i64, doc_count: u64, stats: redspine_store.CorpusStats);
     fn js_cache_get(key: str, now_ms: u64) -> Option<(u16, Vec<u8>)>;
     fn js_cache_put(key: str, status: u16, body: Vec<u8>, now_ms: u64, ttl_ms: u64);
+    fn source_image_ticket_put(ticket: SourceImageTicket);
+    fn source_image_ticket_take(request_id: u64) -> Option<SourceImageTicket>;
 }
 
 pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: str, jobs_subprocess: bool): ServerEnv {
@@ -69,6 +80,7 @@ pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: 
         },
     })
     let js_cache: std.sync.Mutex<JsHttpCacheState> = std.sync.Mutex.new<JsHttpCacheState>(JsHttpCacheState { entries: [] })
+    let image_tickets: std.sync.Mutex<Vec<SourceImageTicket>> = std.sync.Mutex.new<Vec<SourceImageTicket>>(Vec.new<SourceImageTicket>())
 
     fn port() -> u16 {
         port
@@ -237,6 +249,60 @@ pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: 
             }
             c.entries.push(JsHttpCacheEntry { key: key.clone(), status: status, body: body.clone(), expires_ms: exp })
             c.total_bytes = total + body_len
+        })
+    }
+
+    fn source_image_ticket_put(ticket: SourceImageTicket) {
+        std.sync.Mutex.with<Vec<SourceImageTicket>, ()>(image_tickets, |mut list: Vec<SourceImageTicket>| {
+            let i: u64 = 0u64
+            while i < list.len() {
+                if list[i].request_id == ticket.request_id {
+                    let removed: Option<SourceImageTicket> = try {
+                        Option.Some(list.remove(i)?)
+                    } catch {
+                        _ => Option.None
+                    }
+                    match removed {
+                        .Some(_) => {},
+                        .None => { i += 1u64 },
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            while list.len() >= 256u64 {
+                let dropped: Option<SourceImageTicket> = try {
+                    Option.Some(list.remove(0u64)?)
+                } catch {
+                    _ => Option.None
+                }
+                match dropped {
+                    .Some(_) => {},
+                    .None => break,
+                }
+            }
+            list.push(ticket.clone())
+        })
+    }
+
+    fn source_image_ticket_take(request_id: u64) -> Option<SourceImageTicket> {
+        std.sync.Mutex.with<Vec<SourceImageTicket>, Option<SourceImageTicket>>(image_tickets, |mut list: Vec<SourceImageTicket>| -> Option<SourceImageTicket> {
+            let i: u64 = 0u64
+            while i < list.len() {
+                if list[i].request_id == request_id {
+                    let removed: Option<SourceImageTicket> = try {
+                        Option.Some(list.remove(i)?)
+                    } catch {
+                        _ => Option.None
+                    }
+                    match removed {
+                        .Some(t) => return Option.Some(t),
+                        .None => return Option.None,
+                    }
+                }
+                i += 1u64
+            }
+            Option.None
         })
     }
 }

@@ -1,6 +1,6 @@
 # Redspine Codebase Map (Agent Onboarding Guide)
 
-Last updated: **2027-01-01** (Blood **v0.0.29**, migration **24**, M63–M67: upgrade + adoption/parity + upstream Web host + testing/CI + Hitomi parity/reader crops).
+Last updated: **2027-01-01** (Blood **v0.0.29**, migration **24**, M63–M68: upgrade + adoption/parity + upstream Web host + testing/CI + Hitomi parity/reader crops + image pipeline).
 
 Use this guide alongside [`blood-reference.md`](blood-reference.md) and [`AGENTS.md`](../../AGENTS.md) to navigate the repository quickly without scanning multi-thousand-line files.
 

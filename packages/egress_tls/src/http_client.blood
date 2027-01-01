@@ -12,11 +12,43 @@ pub fn https_request(
     body: [u8],
     opts: redspine_egress.HttpsOptions,
 ) -> redspine_egress.HttpsResponse needs { TlsNative, std.mem.Arena } fails { redspine_egress.EgressError } {
+    https_request_mode(method, host, port, path, headers, body, opts, false)?
+}
+
+/// Like `https_request`, but reuses a pooled verified keep-alive connection when possible.
+pub fn https_request_pooled(
+    method: str,
+    host: str,
+    port: u32,
+    path: str,
+    headers: [redspine_egress.HttpHeader],
+    body: [u8],
+    opts: redspine_egress.HttpsOptions,
+) -> redspine_egress.HttpsResponse needs { TlsNative, std.mem.Arena } fails { redspine_egress.EgressError } {
+    https_request_mode(method, host, port, path, headers, body, opts, true)?
+}
+
+priv fn https_request_mode(
+    method: str,
+    host: str,
+    port: u32,
+    path: str,
+    headers: [redspine_egress.HttpHeader],
+    body: [u8],
+    opts: redspine_egress.HttpsOptions,
+    pooled: bool,
+) -> redspine_egress.HttpsResponse needs { TlsNative, std.mem.Arena } fails { redspine_egress.EgressError } {
     let use_body = redspine_egress.has_body_len(method, body.len())
     let send_len: u64 = if use_body { body.len() } else { 0u64 }
-    let head = redspine_egress.build_request_head(method, host, port, path, headers, send_len)?
+    let head = if pooled {
+        redspine_egress.build_request_head_conn(method, host, port, path, headers, send_len, true)?
+    } else {
+        redspine_egress.build_request_head(method, host, port, path, headers, send_len)?
+    }
     let head_bytes: [u8] = head
-    let stream = if opts.block_private {
+    let stream = if pooled {
+        connect_pooled(host, port, opts.timeout_ms, opts.ca_file.clone(), opts.block_private)?
+    } else if opts.block_private {
         connect_public(host, port, opts.timeout_ms, opts.ca_file.clone())?
     } else {
         connect(host, port, opts.timeout_ms, opts.ca_file.clone())?
@@ -30,6 +62,8 @@ pub fn https_request(
     let chunked: bool = false
     let complete: bool = false
     let eof: bool = false
+    let chunk_complete_end: i64 = -1i64
+    let reusable: bool = false
     let hard_cap: u64 = opts.max_response_bytes + redspine_egress.MAX_HEADER_BYTES + 65_536u64
     let rbuf: Vec<u8> = Vec.filled(redspine_egress.READ_CHUNK, 0u8)
     let out: redspine_egress.HttpsResponse = try {
@@ -71,7 +105,11 @@ pub fn https_request(
                 if method == "HEAD" || redspine_egress.status_has_no_body(status) {
                     complete = true
                 } else if chunked {
-                    if redspine_egress.chunked_complete(raw.view_of(), hdr_end, opts.max_response_bytes)? >= 0i64 { complete = true }
+                    let ce = redspine_egress.chunked_complete(raw.view_of(), hdr_end, opts.max_response_bytes)?
+                    if ce >= 0i64 {
+                        complete = true
+                        chunk_complete_end = ce
+                    }
                 } else if content_len >= 0i64 {
                     if raw.len() >= hdr_end + content_len.to_u64() { complete = true }
                 }
@@ -95,6 +133,17 @@ pub fn https_request(
             out_body = Vec.with_capacity_u8(rem)
             out_body.push_bytes(raw_view[hdr_end..raw.len()])
         }
+        let frame_ok: bool = if method == "HEAD" || redspine_egress.status_has_no_body(status) {
+            raw_view.len() == hdr_end
+        } else if chunked {
+            raw_view.len().to_i64() == chunk_complete_end
+        } else if content_len >= 0i64 {
+            raw_view.len() == hdr_end + content_len.to_u64()
+        } else {
+            false
+        }
+        let conn_close: bool = redspine_egress.header_contains(resp_headers.view_of(), "connection", "close")
+        reusable = frame_ok && !eof && !conn_close && status < 500u16
         redspine_egress.HttpsResponse { status: status, headers: resp_headers, body: out_body, peer: stream.peer.clone() }
     } catch {
         e => {
@@ -102,7 +151,11 @@ pub fn https_request(
             fail e
         }
     }
-    close(mut stream)
+    if pooled && reusable {
+        close_reusable(mut stream)
+    } else {
+        close(mut stream)
+    }
     out
 }
 

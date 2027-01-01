@@ -2961,6 +2961,7 @@ typedef struct RpImgInflight {
     uint64_t gen;
     uint32_t slot;
     uint32_t rank;
+    uint32_t max_dim;
     volatile int cancel;
     char key[RP_IMGQ_KEY_MAX];
 } RpImgInflight;
@@ -3348,12 +3349,12 @@ static void *rp_imgq_worker_main(void *arg) {
             bool pending_rank0 = false;
             bool inflight_rank0 = false;
             for (size_t i = 0u; i < g_imgq_count; i++) {
-                if (g_imgq_pending[i].rank == 0u) { pending_rank0 = true; break; }
+                if (g_imgq_pending[i].rank == 0u && g_imgq_pending[i].max_dim > 256u) { pending_rank0 = true; break; }
             }
             for (uint32_t wi = 0u; wi < RP_IMGQ_WORKERS; wi++) {
                 if (!g_imgq_inflight[wi].active) continue;
                 active++;
-                if (g_imgq_inflight[wi].rank == 0u) inflight_rank0 = true;
+                if (g_imgq_inflight[wi].rank == 0u && g_imgq_inflight[wi].max_dim > 256u) inflight_rank0 = true;
             }
             // The page being read downloads alone first (as Mihon's first rolling chunk does);
             // lower-priority pending work waits until it finishes.
@@ -3387,6 +3388,7 @@ static void *rp_imgq_worker_main(void *arg) {
         g_imgq_inflight[wid].gen = job.gen;
         g_imgq_inflight[wid].slot = job.slot;
         g_imgq_inflight[wid].rank = job.rank;
+        g_imgq_inflight[wid].max_dim = job.max_dim;
         __atomic_store_n(&g_imgq_inflight[wid].cancel, 0, __ATOMIC_RELEASE);
         snprintf(g_imgq_inflight[wid].key, sizeof(g_imgq_inflight[wid].key), "%s", job.key);
         pthread_mutex_unlock(&g_imgq_mu);
@@ -3544,6 +3546,7 @@ static void *rp_imgq_worker_main(void *arg) {
         g_imgq_inflight[wid].gen = 0u;
         g_imgq_inflight[wid].slot = 0u;
         g_imgq_inflight[wid].rank = UINT32_MAX;
+        g_imgq_inflight[wid].max_dim = 0u;
         g_imgq_inflight[wid].key[0] = '\0';
         __atomic_store_n(&g_imgq_inflight[wid].cancel, 0, __ATOMIC_RELEASE);
         if (res != NULL && res->ok != 0u && res->gen == g_imgq_gen &&
