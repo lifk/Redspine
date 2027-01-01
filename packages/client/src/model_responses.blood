@@ -1630,6 +1630,13 @@ fn Model.on_reader_progress(mut m: Model, status: u32, body: str) {
             if x.len() > 0u64 { x } else { sending.clone() }
         } else { sending.clone() }
         let has_status = has_progress && wire_str(progress.status.clone()).len() > 0u64
+        let raw_sid = wire_str(progress.source_id.clone())
+        let raw_ser = wire_str(progress.series_id.clone())
+        let sending_sid = m.reader_progress_sending_source_id.clone()
+        let sending_ser = m.reader_progress_sending_series_id.clone()
+        let resp_sid = if raw_sid.len() > 0u64 { raw_sid } else { sending_sid }
+        let resp_ser = if raw_ser.len() > 0u64 { raw_ser } else { sending_ser }
+        let current_source_matches = resp_sid.len() > 0u64 && resp_ser.len() > 0u64 && resp_sid == m.source_active_id && resp_ser == m.source_selected_remote_id
         let next: Vec<ChapterItem> = Vec.with_capacity<ChapterItem>(m.work_chapters.len())
         for i in 0..m.work_chapters.len() {
             let ch = m.work_chapters[i].clone()
@@ -1656,7 +1663,7 @@ fn Model.on_reader_progress(mut m: Model, status: u32, body: str) {
         }
         m.work_chapters = move next
         m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
-        if has_progress && m.source_chapters.len() > 0u64 {
+        if has_progress && current_source_matches && m.source_chapters.len() > 0u64 {
             let snext: Vec<SourceChapterResult> = Vec.with_capacity<SourceChapterResult>(m.source_chapters.len())
             for i in 0..m.source_chapters.len() {
                 let ch = m.source_chapters[i].clone()
@@ -1686,6 +1693,8 @@ fn Model.on_reader_progress(mut m: Model, status: u32, body: str) {
         }
         m.reader_progress_inflight_gen = 0u64
         m.reader_progress_sending_chapter_id = ""
+        m.reader_progress_sending_source_id = ""
+        m.reader_progress_sending_series_id = ""
         m.reader_progress_retry_after_ns = 0u64
         m.reader_progress_error = ""
         if m.reader_pending_valid || (m.reader_latest_valid && m.reader_latest_dirty && m.reader_latest_due_ns <= 0u64) {
@@ -1695,6 +1704,8 @@ fn Model.on_reader_progress(mut m: Model, status: u32, body: str) {
     }
     m.reader_progress_inflight_gen = 0u64
     m.reader_progress_sending_chapter_id = ""
+    m.reader_progress_sending_source_id = ""
+    m.reader_progress_sending_series_id = ""
     m.reader_progress_retry_after_ns = m.reader_progress_last_flush_ns + 2000000000u64
     if status == 401u32 {
         m.clear_session("Session expired. Please sign in again.")
@@ -1785,9 +1796,19 @@ fn Model.on_reader_manifest(mut m: Model, status: u32, body: str) {
 }
 
 fn Model.on_source_reader_pages(mut m: Model, status: u32, body: str) {
-    m.reader_loading = false
     let appending = m.reader_next_busy && m.reader_spans.len() > 0u64
     if status == 200u32 {
+        let (resp_sid, resp_cid) = source_pages_context(body)
+        if appending {
+            let expected_next = reader_expected_source_chapter_id(m, m.reader_next_chapter_id.clone())
+            if resp_cid.len() > 0u64 && resp_cid != expected_next { return }
+        } else {
+            let expected_sid = m.reader_source_id.clone()
+            let local_cid = if m.reader_preview_chapter_id.len() > 0u64 { m.reader_preview_chapter_id.clone() } else { m.reader_chapter_id.clone() }
+            let expected_cid = reader_expected_source_chapter_id(m, local_cid)
+            if resp_sid.len() > 0u64 && resp_sid != expected_sid { return }
+            if resp_cid.len() > 0u64 && resp_cid != expected_cid { return }
+        }
         let mut_pages = parse_source_pages(body)
         let np = mut_pages.len()
         if appending {
@@ -1813,6 +1834,7 @@ fn Model.on_source_reader_pages(mut m: Model, status: u32, body: str) {
             m.reader_next_error = ""
             return
         }
+        m.reader_loading = false
         m.reader_pages = move mut_pages
         m.reader_page_count = np
         m.reader_error = ""
@@ -1840,6 +1862,7 @@ fn Model.on_source_reader_pages(mut m: Model, status: u32, body: str) {
         return
     }
     if status == 401u32 {
+        m.reader_loading = false
         m.clear_session("Session expired. Please sign in again.")
         return
     }
@@ -1848,6 +1871,7 @@ fn Model.on_source_reader_pages(mut m: Model, status: u32, body: str) {
         m.reader_next_error = problem_message(status, body, "Could not load next chapter")
         return
     }
+    m.reader_loading = false
     m.reader_pages.clear()
     m.reader_page_count = 0u64
     m.reader_error = problem_message(status, body, "Could not load chapter pages")

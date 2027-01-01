@@ -4168,6 +4168,51 @@ test "selecting source result auto-loads chapters without clearing preview selec
     assert req2.path == "/api/v1/sources/manga-a/chapters" && req2.kind == redspine_client.model.Await.SourceChapters
 }
 
+test "source preview unread chapters start at page one and stale progress stays on its series" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse, csrf: "csrf-iso".clone(), source_active_id: "asura-scans".clone(), source_selected_remote_id: "series-a".clone(), source_chapters_remote_id: "series-a".clone() }
+    model.source_chapters = [
+        redspine_client.model.SourceChapterResult { source_id: "asura-scans".clone(), remote_id: "chap-1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), title: "A".clone(), status: "".clone() },
+    ]
+    model.open_source_preview_chapter("chap-1".clone())
+    let pages_req_a = unwrap_req(move model.outbox.take())
+    assert pages_req_a.path == "/api/v1/sources/asura-scans/pages"
+    let pages_a = "{\"source_id\":\"asura-scans\",\"chapter_id\":\"chap-1\",\"items\":[{\"index\":0,\"url\":\"https://cdn.example/a1.jpg\"},{\"index\":1,\"url\":\"https://cdn.example/a2.jpg\"},{\"index\":2,\"url\":\"https://cdn.example/a3.jpg\"},{\"index\":3,\"url\":\"https://cdn.example/a4.jpg\"},{\"index\":4,\"url\":\"https://cdn.example/a5.jpg\"},{\"index\":5,\"url\":\"https://cdn.example/a6.jpg\"}]}"
+    model.on_response(200u32, pages_a)
+    let prog_a0 = unwrap_req(move model.outbox.take())
+    assert prog_a0.kind == redspine_client.model.Await.ReaderProgress
+    // Read a few pages while the initial progress PUT is still in flight.
+    model.reader_current_page = 2u64
+    model.reader_note_current_page(0u64)
+    model.close_chapter_reader()
+    // Switch to an unread series whose plugin reuses the same chapter id.
+    model.source_selected_remote_id = "series-b".clone()
+    model.source_chapters_remote_id = "series-b".clone()
+    model.source_chapters = [
+        redspine_client.model.SourceChapterResult { source_id: "asura-scans".clone(), remote_id: "chap-1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), title: "B".clone(), status: "unread".clone(), page_index: 5u64 },
+    ]
+    model.open_source_preview_chapter("chap-1".clone())
+    assert model.reader_resume_page == 0u64 && model.reader_resume_scroll_y == 0.0
+    // Completing the old series-A progress request queues its pending page 2 with series A, not series B.
+    model.on_response(200u32, "{\"source_id\":\"asura-scans\",\"series_id\":\"series-a\",\"chapter_id\":\"chap-1\",\"page_index\":0,\"page_total\":6,\"scroll_y\":0.0,\"status\":\"reading\"}")
+    let pages_req_b = unwrap_req(move model.outbox.take())
+    assert pages_req_b.kind == redspine_client.model.Await.SourceReaderPages
+    let pages_b = "{\"source_id\":\"asura-scans\",\"chapter_id\":\"chap-1\",\"items\":[{\"index\":0,\"url\":\"https://cdn.example/b1.jpg\"},{\"index\":1,\"url\":\"https://cdn.example/b2.jpg\"},{\"index\":2,\"url\":\"https://cdn.example/b3.jpg\"}]}"
+    model.on_response(200u32, pages_b)
+    assert model.reader_current_page == 0u64
+    let pending_req = unwrap_req(move model.outbox.take())
+    assert pending_req.kind == redspine_client.model.Await.ReaderProgress
+    let pv = parse_val(pending_req.body)
+    assert redspine_client.model.field_str(pv, "series_id") == "series-a"
+    assert redspine_client.model.field_str(pv, "chapter_id") == "chap-1"
+    assert redspine_client.model.field_u64(pv, "page_index") == 2u64
+    // Its response must not overwrite the current unread series-B chapter progress.
+    model.on_response(200u32, "{\"source_id\":\"asura-scans\",\"series_id\":\"series-a\",\"chapter_id\":\"chap-1\",\"page_index\":2,\"page_total\":6,\"scroll_y\":0.0,\"status\":\"reading\"}")
+    assert model.source_chapters[0u64].page_index == 0u64 && model.source_chapters[0u64].page_total == 3u64
+    model.close_chapter_reader()
+    model.open_source_preview_chapter("chap-1".clone())
+    assert model.reader_resume_page == 0u64
+}
+
 test "source preview chapter tracks progress without touching library chapters" {
     let model = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse, work_detail_id: "w-stale".clone(), csrf: "csrf-prev".clone(), source_active_id: "asura-scans".clone(), source_selected_remote_id: "series-9".clone() }
     model.source_chapters = [
