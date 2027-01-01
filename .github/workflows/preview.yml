@@ -6,16 +6,25 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: preview-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
   preview:
     name: Build runnable server + web preview bundle
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
+    timeout-minutes: 20
+    env:
+      BLOOD_TOOLCHAIN_AUTO: "0"
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install system dependencies
         run: |
@@ -24,21 +33,8 @@ jobs:
             build-essential clang libsodium-dev libssl-dev pkg-config openssl \
             ca-certificates curl git xz-utils unzip zip python3
 
-      - name: Cache Blood package store
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/blood
-          key: blood-preview-${{ runner.os }}-${{ hashFiles('package.lock', '**/package.lock') }}
-          restore-keys: blood-preview-${{ runner.os }}-
-
-      - name: Install pinned Blood toolchain
-        run: |
-          BLOOD_VERSION="$(cat .blood-version)"
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
-          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION" --root "$RUNNER_TEMP/blood"
-          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/blood/bin/blood" --version
-          "$RUNNER_TEMP/blood/bin/blood" pkg fetch
+      - name: Setup Blood toolchain and package cache
+        uses: ./.github/actions/setup-blood
 
       - name: Build preview bundle (server + web + demo fixtures)
         run: bash scripts/make-preview-bundle.sh
@@ -48,6 +44,8 @@ jobs:
           rm -rf "$RUNNER_TEMP/preview-smoke"
           mkdir -p "$RUNNER_TEMP/preview-smoke"
           tar xzf dist/redspine-preview.tar.gz -C "$RUNNER_TEMP/preview-smoke"
+          REDSPINE_PREVIEW_PORT="$(python3 scripts/free_ports.py)"
+          export REDSPINE_PREVIEW_PORT
           bash "$RUNNER_TEMP/preview-smoke/redspine-preview/scripts/preview.sh" --smoke
 
       - name: Upload preview bundle
@@ -58,6 +56,7 @@ jobs:
             dist/redspine-preview.tar.gz
             dist/redspine-preview.tar.gz.sha256
           retention-days: 14
+          if-no-files-found: error
 
       - name: Write usage summary
         if: always()

@@ -24,7 +24,8 @@ Canonical commands live in `AGENTS.md` §Build and verify. Typical loop:
 
 - docs, migrations, env vars, toolchain pin or artifacts changed: `python3 scripts/check_agent_docs.py`
 - workspace compile: `$HOME/.blood/bin/blood check`
-- client model: `cd packages/client && $HOME/.blood/bin/blood test src/model_tests.blood --engine vm`
+- fast gate (static checks + all Blood unit tests + Android core): `bash scripts/verify-m2.sh --fast`
+- client model: `$HOME/.blood/bin/blood test packages/client/src/model_tests.blood packages/client/src/model_jobs_tests.blood --engine native`
 - server: `$HOME/.blood/bin/blood test packages/server`
 - Android core: `BLOOD_BIN=$HOME/.blood/bin/blood bash packages/android/run-tests.sh`
 - full offline gate: `REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 bash scripts/verify-m2.sh` (auto-detects the Android SDK)

@@ -81,7 +81,7 @@ Prefer `descriptor_type: "json"` whenever a clean public JSON API exists; fall b
    Add or update a test in `packages/server/src/sources_html_tests.blood` (or `sources_tests.blood`) that decodes the descriptor into `SourceInstallRequest` and asserts `validate_source_descriptor(...).is_ok()`.
 3. **Run checks**:
    - `blood check`
-   - `cd packages/client && blood test src/model_tests.blood --engine vm`
+   - `blood test packages/client/src/model_tests.blood packages/client/src/model_jobs_tests.blood --engine native`
    - `cd packages/server && blood test src/sources_html_tests.blood` (native — 5 tests use host effects)
    - Rebuild `packages/web/web/surface.wasm` if client code changed.
 4. **Update docs/caveats**:

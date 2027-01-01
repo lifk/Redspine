@@ -1,6 +1,6 @@
 # Redspine Codebase Map (Agent Onboarding Guide)
 
-Last updated: **2027-01-01** (Blood **v0.0.29**, migration **24**, M63 upgrade + M64 adoption/parity + M65 upstream Web host).
+Last updated: **2027-01-01** (Blood **v0.0.29**, migration **24**, M63–M66: upgrade + adoption/parity + upstream Web host + testing/CI).
 
 Use this guide alongside [`blood-reference.md`](blood-reference.md) and [`AGENTS.md`](../../AGENTS.md) to navigate the repository quickly without scanning multi-thousand-line files.
 
@@ -71,7 +71,7 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 | `theme.blood` | Obsidian & Crimson color/spacing/radius tokens (source of truth for `DESIGN.md`) |
 | `icons.blood` | Shared vector stroke icon definitions |
 | `i18n.blood` | English/Spanish/Arabic localization (`tr()`) and RTL locale detection |
-| `model_tests.blood` | VM unit tests (`blood test src/model_tests.blood --engine vm`) |
+| `model_tests.blood` | Client model unit tests (run native in the gate; `M2_CLIENT_ENGINE=vm` available) |
 
 ### `packages/server/src/` (`redspine_server` — `namespace redspine_server`)
 
@@ -119,7 +119,7 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 - `packages/metadata/`: ISBN validation + Open Library, Google Books, Hardcover, and Goodreads/Amazon scraper adapters.
 - `packages/cli/`: Root-package CLI wrappers (`egress.blood`, `metadata.blood`, `pdf.blood`) and the native Blood `redspine-backup` CLI (`src/backup.blood`, `src/backup_tests.blood`, namespace `redspine_cli.backup`: online `bsqlite` snapshot, streaming SHA-256, `redspine-backup-v1` manifest backup/verify/restore/gc, staged restore with rollback and sync log epoch rotation), with a direct `bsqlite` dependency (root workspace grant reconciled in `workspace.blood`).
 - `plugins/`: Opt-in declarative JSON/HTML source descriptors + `README.md`.
-- `scripts/`: `verify-m2.sh` (full gate, builds `redspine-backup` and runs cross-compat backup tests), `backup.py` (legacy format-compatible Python backup/verify/restore/GC tool), `calibre_import.py`, `preview.sh`, `make-release.sh` (bundles the native `redspine-backup` binary + launcher), `docker-up.sh`.
+- `scripts/`: `verify-m2.sh` (full gate with per-step timeouts/durations, dynamic ports and `--fast` static+unit mode; builds `redspine-backup` and runs cross-compat backup tests), `check_scripts.py` (Python AST + `bash -n`), `check_test_inventory.py` (all Blood test files covered by the gate), `free_ports.py`, `backup.py` (legacy format-compatible Python backup/verify/restore/GC tool), `calibre_import.py`, `preview.sh`, `make-release.sh` (bundles the native `redspine-backup` binary + launcher), `docker-up.sh`. Shared CI setup: `.github/actions/setup-blood/action.yml` (cached pinned toolchain + locked package cache); `ci.yml`, `preview.yml`, `release.yml` add job timeouts, least-privilege permissions, concurrency and CI-gated main edge releases.
 
 ---
 
@@ -194,4 +194,4 @@ These files are a locally patched copy of Blood's `pkg/ui/android` host (refresh
 - **Landlock (`sandbox_shim.c` / `sandbox.blood`):** `ruleset_attr.handled_access_fs` must include `LANDLOCK_ACCESS_FS_EXECUTE` so the kernel enforces no-exec on RW paths (where `add_path_rule` strips `LANDLOCK_ACCESS_FS_EXECUTE`) while allowing library mapping on RO paths.
 - **Android custom CA & foreground sync:** Both `android_platform_shim.c` and the Java `JobService` classes (`RefreshJobService`, `OfflineDownloadJobService`) read `ca_file` from `redspine.conf`. Any background service writing `offline_downloads.json` must re-check `RedspineActivity.rpInForeground`.
 - **Architecture fitness gates (`scripts/check_architecture.py` + `blood-lint.json` + `blood lint`):** pure packages (`redspine_protocol`, `redspine_egress`, `redspine_sync_engine`, `redspine_epub`, `redspine_client`) may not declare caps/FFI; forbidden package edges (client/server/Android/epub/egress layering) fail; Android core must depend on `redspine_epub` with no duplicated reader files; required packages declare production/test `batches` with a `.Leaf` test batch; production files stay <= 4,000 lines. Run `python3 scripts/check_architecture.py` and `blood lint` with `blood check`.
-- **Verification commands:** See [`AGENTS.md`](../../AGENTS.md#build-and-verify) and [`docs/DEVELOPMENT.md`](../DEVELOPMENT.md#local-build-and-verification-requires-blood-v0028). Always run `REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 bash scripts/verify-m2.sh` before claiming done.
+- **Verification commands:** See [`AGENTS.md`](../../AGENTS.md#build-and-verify) and [`docs/DEVELOPMENT.md`](../DEVELOPMENT.md#local-build-and-verification-requires-blood-v0028). Use `bash scripts/verify-m2.sh --fast` for quick static+unit iteration and always run `REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 bash scripts/verify-m2.sh` before claiming done.

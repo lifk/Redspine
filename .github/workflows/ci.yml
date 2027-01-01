@@ -12,20 +12,21 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  BLOOD_VERSION_FILE: .blood-version
-
 jobs:
   core:
     name: Workspace check, tests, web build, server live tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     env:
       BLOOD_CC: clang-22
       BLOOD_WASM_LD: /usr/local/bin/redspine-wasm-ld
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      BLOOD_TEST_TIMEOUT_MS: "120000"
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -50,21 +51,8 @@ jobs:
           EOF
           sudo chmod +x /usr/local/bin/redspine-wasm-ld
 
-      - name: Cache Blood package store
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/blood
-          key: blood-store-${{ runner.os }}-${{ hashFiles('package.lock', '**/package.lock') }}
-          restore-keys: blood-store-${{ runner.os }}-
-
-      - name: Install pinned Blood toolchain
-        run: |
-          BLOOD_VERSION="$(cat "$BLOOD_VERSION_FILE")"
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
-          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION" --root "$RUNNER_TEMP/blood"
-          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/blood/bin/blood" --version
-          "$RUNNER_TEMP/blood/bin/blood" pkg fetch
+      - name: Setup Blood toolchain and package cache
+        uses: ./.github/actions/setup-blood
 
       - name: Package install smoke (Blood Bank mirror)
         if: github.event_name == 'push'
@@ -88,19 +76,24 @@ jobs:
         with:
           name: core-verification-logs
           path: ${{ runner.temp }}/redspine-m2-logs
+          retention-days: 14
           if-no-files-found: ignore
 
   android:
     name: Android core tests and APK build
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       ANDROID_API: "35"
       ANDROID_BUILD_TOOLS: "35.0.0"
       ANDROID_NDK_VERSION: "29.0.14206865"
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      BLOOD_TEST_TIMEOUT_MS: "120000"
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-java@v4
         with:
@@ -123,21 +116,8 @@ jobs:
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager --install "platform-tools" "platforms;android-${ANDROID_API}" "build-tools;${ANDROID_BUILD_TOOLS}" "ndk;${ANDROID_NDK_VERSION}"
 
-      - name: Cache Blood package store
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/blood
-          key: blood-android-${{ runner.os }}-${{ hashFiles('package.lock') }}
-          restore-keys: blood-android-${{ runner.os }}-
-
-      - name: Install pinned Blood toolchain
-        run: |
-          BLOOD_VERSION="$(cat .blood-version)"
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
-          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION" --root "$RUNNER_TEMP/blood"
-          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/blood/bin/blood" --version
-          "$RUNNER_TEMP/blood/bin/blood" pkg fetch
+      - name: Setup Blood toolchain and package cache
+        uses: ./.github/actions/setup-blood
 
       - name: Android core tests
         run: |
@@ -168,14 +148,18 @@ jobs:
             packages/android/artifacts/SHA256SUMS
             packages/android/artifacts/apk-verify.txt
             packages/android/artifacts/apk-badging.txt
+          retention-days: 14
+          if-no-files-found: error
 
   docker:
     name: Docker Compose build and smoke
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Build and start with Docker Compose
         run: |
@@ -202,11 +186,15 @@ jobs:
   public-smoke:
     name: Public-network smoke (non-blocking)
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     continue-on-error: true
+    env:
+      BLOOD_TOOLCHAIN_AUTO: "0"
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
@@ -219,21 +207,8 @@ jobs:
             build-essential clang libsodium-dev libssl-dev pkg-config openssl \
             ca-certificates curl git xz-utils unzip zip
 
-      - name: Cache Blood package store
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/blood
-          key: blood-public-${{ runner.os }}-${{ hashFiles('package.lock', '**/package.lock') }}
-          restore-keys: blood-public-${{ runner.os }}-
-
-      - name: Install pinned Blood toolchain
-        run: |
-          BLOOD_VERSION="$(cat .blood-version)"
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
-          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION" --root "$RUNNER_TEMP/blood"
-          echo "$RUNNER_TEMP/blood/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/blood/bin/blood" --version
-          "$RUNNER_TEMP/blood/bin/blood" pkg fetch
+      - name: Setup Blood toolchain and package cache
+        uses: ./.github/actions/setup-blood
 
       - uses: browser-actions/setup-firefox@v1
         with:
@@ -253,7 +228,9 @@ jobs:
           python3 scripts/tls_live_test.py
 
       - name: OpenLibrary metadata live lookup
-        run: python3 packages/server/live_metadata_test.py --binary "$RUNNER_TEMP/bin/redspine-server" --port 18084
+        run: |
+          PORT="$(python3 scripts/free_ports.py)"
+          python3 packages/server/live_metadata_test.py --binary "$RUNNER_TEMP/bin/redspine-server" --port "$PORT"
 
       - name: Real-server browser smoke with metadata lookup
         env:
