@@ -2996,10 +2996,12 @@ test "source search and chapter responses parse floats and optional fields" {
     assert sr[1u64].remote_id == "r2" && sr[1u64].title == "No Url" && sr[1u64].url == ""
     assert redspine_client.model.parse_source_search("{}").len() == 0u64
     assert redspine_client.model.parse_source_search("not json").len() == 0u64
-    let chapters = "{\"source_id\":\"manga-a\",\"remote_id\":\"r1\",\"chapters\":[{\"source_id\":\"manga-a\",\"remote_id\":\"c1\",\"chapter_number\":12.5,\"chapter_label\":\"Ch. 12.5\",\"title\":\"Interlude\",\"volume_number\":2,\"published_at\":null},{\"source_id\":\"manga-a\",\"remote_id\":\"c2\",\"chapter_number\":3,\"title\":\"\"},{\"source_id\":\"manga-a\",\"chapter_number\":1.0}]}"
+    let chapters = "{\"source_id\":\"manga-a\",\"remote_id\":\"r1\",\"chapters\":[{\"source_id\":\"manga-a\",\"remote_id\":\"c1\",\"chapter_number\":12.5,\"chapter_label\":\"Ch. 12.5\",\"title\":\"Interlude\",\"volume_number\":2,\"published_at\":null,\"status\":\"reading\",\"page_index\":4,\"page_total\":15,\"scroll_y\":320.5},{\"source_id\":\"manga-a\",\"remote_id\":\"c2\",\"chapter_number\":3,\"title\":\"\"},{\"source_id\":\"manga-a\",\"chapter_number\":1.0}]}"
     let ch = redspine_client.model.parse_source_chapters(chapters)
     assert ch.len() == 2u64
     assert ch[0u64].source_id == "manga-a" && ch[0u64].remote_id == "c1" && ch[0u64].chapter_number == 12.5
+    assert ch[0u64].status == "reading" && ch[0u64].page_index == 4u64 && ch[0u64].page_total == 15u64 && ch[0u64].scroll_y == 320.5
+    assert redspine_client.model.source_chapter_page_label(ch[0u64].clone()) == "Page: 5"
     assert ch[0u64].chapter_label == "Ch. 12.5" && ch[0u64].title == "Interlude"
     assert ch[1u64].remote_id == "c2" && ch[1u64].chapter_number == 3.0 && ch[1u64].chapter_label == "" && ch[1u64].title == ""
     assert redspine_client.model.parse_source_chapters("{}").len() == 0u64
@@ -4060,7 +4062,7 @@ test "selecting source result auto-loads chapters without clearing preview selec
     assert req2.path == "/api/v1/sources/manga-a/chapters" && req2.kind == redspine_client.model.Await.SourceChapters
 }
 
-test "source preview chapter opens fullscreen reader without library progress" {
+test "source preview chapter tracks progress without touching library chapters" {
     let model = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse, work_detail_id: "w-stale".clone(), csrf: "csrf-prev".clone(), source_active_id: "asura-scans".clone(), source_selected_remote_id: "series-9".clone() }
     model.source_chapters = [
         redspine_client.model.SourceChapterResult { source_id: "asura-scans".clone(), remote_id: "chap-1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), title: "Start".clone() },
@@ -4071,7 +4073,9 @@ test "source preview chapter opens fullscreen reader without library progress" {
     assert model.reader_open && model.reader_loading && model.reader_error == ""
     assert model.reader_chapter_id == "" && model.reader_preview_chapter_id == "chap-1"
     assert model.reader_source_id == "asura-scans" && model.reader_work_id == ""
+    assert model.reader_source_series_id == "series-9" && model.reader_source_media_kind == "manga"
     assert model.reader_chapter_label == "Ch. 1" && model.reader_status_synced
+    assert model.source_chapters[0u64].status == "reading"
     assert model.reader_pages.len() == 0u64 && model.reader_current_page == 0u64 && model.reader_window_start == 0u64
     let req = unwrap_req(move model.outbox.take())
     assert req.method == "POST" && req.path == "/api/v1/sources/asura-scans/pages" && req.kind == redspine_client.model.Await.SourceReaderPages
@@ -4080,7 +4084,14 @@ test "source preview chapter opens fullscreen reader without library progress" {
     assert redspine_client.model.field_str(bv, "chapter_id") == "chap-1"
     model.on_response(200u32, "{\"source_id\":\"asura-scans\",\"chapter_id\":\"chap-1\",\"items\":[{\"index\":0,\"url\":\"https://cdn.example/p1.jpg\"}]}")
     assert !model.reader_loading && model.reader_pages.len() == 1u64 && model.reader_page_count == 1u64
-    assert model.outbox.take() is .None
+    let prog = unwrap_req(move model.outbox.take())
+    assert prog.method == "PUT" && prog.path == "/api/v1/sources/asura-scans/progress" && prog.kind == redspine_client.model.Await.ReaderProgress
+    let pj = parse_val(prog.body)
+    assert redspine_client.model.field_str(pj, "series_id") == "series-9" && redspine_client.model.field_str(pj, "chapter_id") == "chap-1"
+    assert redspine_client.model.field_str(pj, "chapter_label") == "Ch. 1" && redspine_client.model.field_str(pj, "media_kind") == "manga"
+    assert redspine_client.model.field_str(pj, "status") == "finished" && redspine_client.model.field_u64(pj, "page_total") == 1u64
+    model.on_response(200u32, "{\"source_id\":\"asura-scans\",\"series_id\":\"series-9\",\"chapter_id\":\"chap-1\",\"page_index\":0,\"page_total\":1,\"scroll_y\":0.0,\"status\":\"finished\"}")
+    assert model.source_chapters[0u64].status == "finished"
     model.work_chapters = [
         redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w-stale".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "unread".clone() },
     ]
@@ -4088,7 +4099,38 @@ test "source preview chapter opens fullscreen reader without library progress" {
     assert !model.reader_open && model.reader_chapter_id == "" && model.reader_preview_chapter_id == ""
     assert model.source_selected_remote_id == "series-9"
     assert model.work_chapters[0u64].status == "unread"
-    assert model.outbox.take() is .None
+    let fin = unwrap_req(move model.outbox.take())
+    assert fin.method == "PUT" && fin.path == "/api/v1/sources/asura-scans/progress"
+    assert redspine_client.model.field_str(parse_val(fin.body), "status") == "finished"
+}
+
+test "history parses source entries and resumes external source chapters" {
+    let page = redspine_client.model.parse_history_page("{\"items\":[{\"id\":\"src:asura-scans:ser-9\",\"entry_kind\":\"source\",\"work_id\":\"\",\"title\":\"Solo Leveling\",\"chapter_id\":\"remote-2\",\"chapter_label\":\"Ch. 2\",\"page_index\":4,\"page_total\":12,\"status\":\"reading\",\"updated_at\":1700000000000,\"media_kind\":\"manga\",\"source_id\":\"asura-scans\",\"source_name\":\"Asura Scans\",\"series_id\":\"ser-9\",\"cover_url\":\"https://img.example/solo.jpg\"}],\"next_before\":null,\"now_ms\":1700000100000}")
+    match page {
+        .Some(p) => {
+            assert p.items.len() == 1u64 && p.items[0u64].entry_kind == "source" && p.items[0u64].series_id == "ser-9"
+            assert p.items[0u64].cover_url == "https://img.example/solo.jpg" && p.now_ms == 1700000100000i64
+            assert redspine_client.model.history_cover_url(p.items[0u64].clone()) == "/api/v1/sources/asura-scans/image?url=https%3A%2F%2Fimg.example%2Fsolo.jpg"
+        }
+        .None => assert false
+    }
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.History, csrf: "csrf-hs".clone() }
+    model.history_items = [redspine_client.model.HistoryEntry { id: "src:asura-scans:ser-9".clone(), entry_kind: "source".clone(), work_id: "".clone(), title: "Solo Leveling".clone(), chapter_id: "remote-2".clone(), chapter_label: "Ch. 2".clone(), series_id: "ser-9".clone(), source_id: "asura-scans".clone(), source_name: "Asura Scans".clone(), media_kind: "manga".clone(), status: "reading".clone(), page_index: 4u64, page_total: 12u64, cover_url: "https://img.example/solo.jpg".clone(), updated_at: 1700000000000i64 }]
+    model.resume_source_history_entry("src:asura-scans:ser-9".clone())
+    assert redspine_client.model.reader_is_source_preview(model)
+    assert model.reader_open && model.reader_source_id == "asura-scans" && model.reader_source_series_id == "ser-9"
+    assert model.reader_preview_chapter_id == "remote-2" && model.reader_chapter_label == "Ch. 2"
+    assert model.reader_resume_page == 4u64 && model.reader_source_series_title == "Solo Leveling"
+    let preq = unwrap_req(move model.outbox.take())
+    assert preq.method == "POST" && preq.path == "/api/v1/sources/asura-scans/pages"
+    assert redspine_client.model.field_str(parse_val(preq.body), "series_id") == "ser-9"
+    model.on_response(200u32, "{\"source_id\":\"asura-scans\",\"chapter_id\":\"remote-2\",\"items\":[{\"index\":0,\"url\":\"https://cdn.example/p1.jpg\"},{\"index\":1,\"url\":\"https://cdn.example/p2.jpg\"},{\"index\":2,\"url\":\"https://cdn.example/p3.jpg\"},{\"index\":3,\"url\":\"https://cdn.example/p4.jpg\"},{\"index\":4,\"url\":\"https://cdn.example/p5.jpg\"},{\"index\":5,\"url\":\"https://cdn.example/p6.jpg\"},{\"index\":6,\"url\":\"https://cdn.example/p7.jpg\"},{\"index\":7,\"url\":\"https://cdn.example/p8.jpg\"},{\"index\":8,\"url\":\"https://cdn.example/p9.jpg\"},{\"index\":9,\"url\":\"https://cdn.example/p10.jpg\"},{\"index\":10,\"url\":\"https://cdn.example/p11.jpg\"},{\"index\":11,\"url\":\"https://cdn.example/p12.jpg\"}]}")
+    assert model.reader_current_page == 4u64
+    let pres = unwrap_req(move model.outbox.take())
+    assert pres.method == "PUT" && pres.path == "/api/v1/sources/asura-scans/progress"
+    let pj2 = parse_val(pres.body)
+    assert redspine_client.model.field_str(pj2, "series_title") == "Solo Leveling" && redspine_client.model.field_u64(pj2, "page_index") == 4u64
+    assert redspine_client.model.field_str(pj2, "status") == "reading"
 }
 
 test "catalog follows next_cursor pages and re-runs pending refresh" {

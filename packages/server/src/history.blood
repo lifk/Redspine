@@ -1,4 +1,4 @@
-/// Reading history API backed by chapter/work progress timestamps.
+/// Reading history API backed by chapter/work progress timestamps and source-preview progress.
 namespace redspine_server
 
 @derive(std.Json)
@@ -15,17 +15,22 @@ pub struct HistoryItem {
     pub media_kind: str,
     pub source_id: str,
     pub source_name: str,
+    pub entry_kind: str = "work",
+    pub series_id: str = "",
+    pub cover_url: str = "",
 }
 
 @derive(std.Json)
 pub struct HistoryResponse {
     pub items: Vec<HistoryItem>,
     pub next_before: Option<i64>,
+    pub now_ms: i64 = 0i64,
 }
 
 @derive(sql.Row)
 struct HistoryRow {
     id: str,
+    entry_kind: str,
     work_id: str,
     title: str,
     chapter_id: str,
@@ -37,6 +42,27 @@ struct HistoryRow {
     media_kind: str,
     source_id: str,
     source_name: str,
+    series_id: str,
+    cover_image_id: str,
+    cover_url: str,
+}
+
+/// One chapter progress record from source preview history.
+pub struct SourceChapterProgress {
+    pub chapter_id: str,
+    pub page_index: u64,
+    pub page_total: u64,
+    pub scroll_y: f64,
+    pub status: str,
+}
+
+@derive(sql.Row)
+struct SourceProgressRow {
+    chapter_id: str,
+    page_index: i64,
+    page_total: i64,
+    scroll_y: f64,
+    status: str,
 }
 
 /// Upsert one history row for chapter or work-level progress.
@@ -47,7 +73,7 @@ pub fn record_reading_history(
     page_index: u64,
     page_total: u64,
     status: str,
-    now_ms: u64,
+    now_ms_val: u64,
 ) needs { sql.Db } {
     let id: str = if chapter_id.len() > 0u64 { chapter_id.clone() } else { work_id.clone() }
     let _ = try {
@@ -61,11 +87,79 @@ pub fn record_reading_history(
                 sql.int(page_index.to_i64()),
                 sql.int(page_total.to_i64()),
                 sql.text(status),
-                sql.int(now_ms.to_i64()),
+                sql.int(now_ms_val.to_i64()),
             ],
         )?
         true
     } catch { _ => false }
+}
+
+/// Upsert one chapter row for an external source preview (no library work required).
+pub fn record_source_reading_history(
+    user_id: str,
+    source_id: str,
+    series_id: str,
+    chapter_id: str,
+    series_title: str,
+    chapter_label: str,
+    cover_url: str,
+    media_kind: str,
+    page_index: u64,
+    page_total: u64,
+    scroll_y: f64,
+    status: str,
+    now_ms_val: u64,
+) -> bool needs { sql.Db } {
+    let id: str = "src:${source_id}:${series_id}"
+    let safe_scroll: f64 = if scroll_y > 0.0 { scroll_y } else { 0.0 }
+    try {
+        sql.exec(
+            "INSERT INTO source_reading_history (id, user_id, source_id, series_id, chapter_id, series_title, chapter_label, cover_url, media_kind, page_index, page_total, scroll_y, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, source_id, series_id, chapter_id) DO UPDATE SET series_title = CASE WHEN excluded.series_title != '' THEN excluded.series_title ELSE source_reading_history.series_title END, chapter_label = CASE WHEN excluded.chapter_label != '' THEN excluded.chapter_label ELSE source_reading_history.chapter_label END, cover_url = CASE WHEN excluded.cover_url != '' THEN excluded.cover_url ELSE source_reading_history.cover_url END, media_kind = CASE WHEN excluded.media_kind != '' THEN excluded.media_kind ELSE source_reading_history.media_kind END, page_index = excluded.page_index, page_total = excluded.page_total, scroll_y = excluded.scroll_y, status = excluded.status, updated_at = excluded.updated_at",
+            [
+                sql.text(id),
+                sql.text(user_id),
+                sql.text(source_id),
+                sql.text(series_id),
+                sql.text(chapter_id),
+                sql.text(series_title),
+                sql.text(chapter_label),
+                sql.text(cover_url),
+                sql.text(media_kind),
+                sql.int(page_index.to_i64()),
+                sql.int(page_total.to_i64()),
+                sql.real(safe_scroll),
+                sql.text(status),
+                sql.int(now_ms_val.to_i64()),
+            ],
+        )?
+        true
+    } catch { _ => false }
+}
+
+/// Per-chapter progress for one source series, used to enrich chapter listings.
+pub fn source_reading_progress_for_series(
+    user_id: str,
+    source_id: str,
+    series_id: str,
+) -> Vec<SourceChapterProgress> needs { sql.Db } {
+    let rows: Vec<SourceProgressRow> = try {
+        sql.query_as<SourceProgressRow>(
+            "SELECT chapter_id AS chapter_id, page_index AS page_index, page_total AS page_total, scroll_y AS scroll_y, status AS status FROM source_reading_history WHERE user_id = ? AND source_id = ? AND series_id = ?",
+            [sql.text(user_id), sql.text(source_id), sql.text(series_id)],
+        )?
+    } catch { _ => Vec.new<SourceProgressRow>() }
+    let out: Vec<SourceChapterProgress> = Vec.with_capacity<SourceChapterProgress>(rows.len())
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        out.push(SourceChapterProgress {
+            chapter_id: r.chapter_id,
+            page_index: if r.page_index > 0i64 { r.page_index.to_u64() } else { 0u64 },
+            page_total: if r.page_total > 0i64 { r.page_total.to_u64() } else { 0u64 },
+            scroll_y: if r.scroll_y > 0.0 { r.scroll_y } else { 0.0 },
+            status: r.status,
+        })
+    }
+    out
 }
 
 fn history_query_pairs(req: http.Request) -> Result<Vec<(str, str)>, http.Response> {
@@ -80,7 +174,35 @@ fn history_query_pairs(req: http.Request) -> Result<Vec<(str, str)>, http.Respon
     Result.Ok(pairs)
 }
 
-/// GET /api/v1/reading/history?limit=&before=&q= — dated reading history entries.
+fn history_item_from_row(move r: HistoryRow) -> HistoryItem {
+    let is_source = r.entry_kind == "source"
+    let cover: str = if is_source {
+        r.cover_url
+    } else if r.cover_image_id.len() > 0u64 {
+        cover_thumb_url_for_id(r.cover_image_id)
+    } else {
+        "".clone()
+    }
+    HistoryItem {
+        id: r.id,
+        work_id: r.work_id,
+        title: r.title,
+        chapter_id: r.chapter_id,
+        chapter_label: r.chapter_label,
+        page_index: if r.page_index > 0i64 { r.page_index.to_u64() } else { 0u64 },
+        page_total: if r.page_total > 0i64 { r.page_total.to_u64() } else { 0u64 },
+        status: r.status,
+        updated_at: r.updated_at,
+        media_kind: if r.media_kind.len() > 0u64 { r.media_kind } else { if is_source { "manga".clone() } else { "book".clone() } },
+        source_id: r.source_id,
+        source_name: r.source_name,
+        entry_kind: if is_source { "source".clone() } else { "work".clone() },
+        series_id: r.series_id,
+        cover_url: cover,
+    }
+}
+
+/// GET /api/v1/reading/history?limit=&before=&q= — latest entry per work or source series.
 pub fn handle_reading_history_get(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
     let user: UserView = match authenticate_any(req) {
         .Web(s) => s.user,
@@ -107,74 +229,87 @@ pub fn handle_reading_history_get(req: http.Request) -> http.Response needs { sq
             mut_q = std.text.ascii_lower_str(v)
         }
     }
-    let like: str = "%"
-    like.push(mut_q.clone())
-    like.push("%")
-    let rows: Vec<HistoryRow> = if mut_before is .Some(before) && mut_q.len() > 0u64 {
-        try {
-            sql.query_as<HistoryRow>(
-                "SELECT h.id AS id, h.work_id AS work_id, w.title AS title, h.chapter_id AS chapter_id, COALESCE(c.chapter_label, c.title, '') AS chapter_label, h.page_index AS page_index, h.page_total AS page_total, h.status AS status, h.updated_at AS updated_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = h.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = h.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = h.work_id LIMIT 1), '') AS source_name FROM reading_history h JOIN works w ON w.id = h.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = h.chapter_id WHERE h.user_id = ? AND h.updated_at < ? AND (lower(w.title) LIKE ? OR lower(COALESCE(c.chapter_label, '')) LIKE ?) ORDER BY h.updated_at DESC, h.id DESC LIMIT ?",
-                [sql.text(user.id.clone()), sql.int(before), sql.text(like.clone()), sql.text(like.clone()), sql.int(mut_limit.to_i64())],
-            )?
-        } catch { _ => return error_500() }
-    } else if mut_before is .Some(before) {
-        try {
-            sql.query_as<HistoryRow>(
-                "SELECT h.id AS id, h.work_id AS work_id, w.title AS title, h.chapter_id AS chapter_id, COALESCE(c.chapter_label, c.title, '') AS chapter_label, h.page_index AS page_index, h.page_total AS page_total, h.status AS status, h.updated_at AS updated_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = h.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = h.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = h.work_id LIMIT 1), '') AS source_name FROM reading_history h JOIN works w ON w.id = h.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = h.chapter_id WHERE h.user_id = ? AND h.updated_at < ? ORDER BY h.updated_at DESC, h.id DESC LIMIT ?",
-                [sql.text(user.id.clone()), sql.int(before), sql.int(mut_limit.to_i64())],
-            )?
-        } catch { _ => return error_500() }
-    } else if mut_q.len() > 0u64 {
-        try {
-            sql.query_as<HistoryRow>(
-                "SELECT h.id AS id, h.work_id AS work_id, w.title AS title, h.chapter_id AS chapter_id, COALESCE(c.chapter_label, c.title, '') AS chapter_label, h.page_index AS page_index, h.page_total AS page_total, h.status AS status, h.updated_at AS updated_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = h.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = h.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = h.work_id LIMIT 1), '') AS source_name FROM reading_history h JOIN works w ON w.id = h.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = h.chapter_id WHERE h.user_id = ? AND (lower(w.title) LIKE ? OR lower(COALESCE(c.chapter_label, '')) LIKE ?) ORDER BY h.updated_at DESC, h.id DESC LIMIT ?",
-                [sql.text(user.id.clone()), sql.text(like.clone()), sql.text(like.clone()), sql.int(mut_limit.to_i64())],
-            )?
-        } catch { _ => return error_500() }
-    } else {
-        try {
-            sql.query_as<HistoryRow>(
-                "SELECT h.id AS id, h.work_id AS work_id, w.title AS title, h.chapter_id AS chapter_id, COALESCE(c.chapter_label, c.title, '') AS chapter_label, h.page_index AS page_index, h.page_total AS page_total, h.status AS status, h.updated_at AS updated_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = h.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = h.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = h.work_id LIMIT 1), '') AS source_name FROM reading_history h JOIN works w ON w.id = h.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = h.chapter_id WHERE h.user_id = ? ORDER BY h.updated_at DESC, h.id DESC LIMIT ?",
-                [sql.text(user.id.clone()), sql.int(mut_limit.to_i64())],
-            )?
-        } catch { _ => return error_500() }
+    let work_rows: Vec<HistoryRow> = try {
+        sql.query_as<HistoryRow>(
+            "SELECT h.id AS id, 'work' AS entry_kind, h.work_id AS work_id, w.title AS title, h.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), c.title, '') AS chapter_label, h.page_index AS page_index, h.page_total AS page_total, h.status AS status, h.updated_at AS updated_at, COALESCE(NULLIF((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = h.work_id LIMIT 1), ''), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = h.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = h.work_id LIMIT 1), '') AS source_name, '' AS series_id, COALESCE(w.cover_image_id, '') AS cover_image_id, '' AS cover_url FROM reading_history h JOIN works w ON w.id = h.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = h.chapter_id WHERE h.user_id = ? ORDER BY h.updated_at DESC, h.id DESC, h.chapter_id DESC",
+            [sql.text(user.id.clone())],
+        )?
+    } catch { _ => return error_500() }
+    let source_rows: Vec<HistoryRow> = try {
+        sql.query_as<HistoryRow>(
+            "SELECT sh.id AS id, 'source' AS entry_kind, '' AS work_id, sh.series_title AS title, sh.chapter_id AS chapter_id, sh.chapter_label AS chapter_label, sh.page_index AS page_index, sh.page_total AS page_total, sh.status AS status, sh.updated_at AS updated_at, CASE WHEN sh.media_kind = '' THEN 'manga' ELSE sh.media_kind END AS media_kind, sh.source_id AS source_id, COALESCE((SELECT sp.name FROM source_plugin sp WHERE sp.id = sh.source_id LIMIT 1), sh.source_id) AS source_name, sh.series_id AS series_id, '' AS cover_image_id, sh.cover_url AS cover_url FROM source_reading_history sh WHERE sh.user_id = ? ORDER BY sh.updated_at DESC, sh.id DESC, sh.chapter_id DESC",
+            [sql.text(user.id.clone())],
+        )?
+    } catch { _ => return error_500() }
+    let all_items: Vec<HistoryItem> = Vec.with_capacity<HistoryItem>(work_rows.len() + source_rows.len())
+    let seen_work: Vec<str> = Vec.new<str>()
+    for i in 0..work_rows.len() {
+        let wid = work_rows[i].work_id.clone()
+        let seen = false
+        for j in 0..seen_work.len() { if seen_work[j] == wid { seen = true; break } }
+        if seen { continue }
+        seen_work.push(wid)
+        all_items.push(history_item_from_row(work_rows[i].clone()))
     }
-    let items: Vec<HistoryItem> = Vec.with_capacity<HistoryItem>(rows.len())
+    let seen_series: Vec<str> = Vec.new<str>()
+    for i in 0..source_rows.len() {
+        let key = "${source_rows[i].source_id}:${source_rows[i].series_id}"
+        let seen = false
+        for j in 0..seen_series.len() { if seen_series[j] == key { seen = true; break } }
+        if seen { continue }
+        seen_series.push(key)
+        all_items.push(history_item_from_row(source_rows[i].clone()))
+    }
+    all_items.sort_by(|a: HistoryItem, b: HistoryItem| -> std.Ordering {
+        if a.updated_at != b.updated_at {
+            if a.updated_at > b.updated_at { .Less } else { .Greater }
+        } else if a.id != b.id {
+            if a.id > b.id { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    })
+    let items: Vec<HistoryItem> = Vec.with_capacity<HistoryItem>(mut_limit)
     let last_ts = 0i64
-    for i in 0..rows.len() {
-        let r = rows[i].clone()
-        last_ts = r.updated_at
-        items.push(HistoryItem {
-            id: r.id,
-            work_id: r.work_id,
-            title: r.title,
-            chapter_id: r.chapter_id,
-            chapter_label: r.chapter_label,
-            page_index: if r.page_index > 0i64 { r.page_index.to_u64() } else { 0u64 },
-            page_total: if r.page_total > 0i64 { r.page_total.to_u64() } else { 0u64 },
-            status: r.status,
-            updated_at: r.updated_at,
-            media_kind: if r.media_kind.len() > 0u64 { r.media_kind } else { "book".clone() },
-            source_id: r.source_id,
-            source_name: r.source_name,
-        })
+    for i in 0..all_items.len() {
+        if items.len() >= mut_limit { break }
+        let e = all_items[i].clone()
+        if mut_before is .Some(b) { if e.updated_at >= b { continue } }
+        if mut_q.len() > 0u64 {
+            let t = std.text.ascii_lower_str(e.title.clone())
+            let c = std.text.ascii_lower_str(e.chapter_label.clone())
+            if !std.text.contains(t, mut_q.clone()) && !std.text.contains(c, mut_q.clone()) { continue }
+        }
+        last_ts = e.updated_at
+        items.push(e)
     }
-    let next_before: Option<i64> = if rows.len() >= mut_limit && last_ts > 0i64 { Option.Some(last_ts) } else { Option.None }
-    http.Response.json(200u16, HistoryResponse { items: items, next_before: next_before })
+    let next_before: Option<i64> = if items.len() >= mut_limit && last_ts > 0i64 { Option.Some(last_ts) } else { Option.None }
+    http.Response.json(200u16, HistoryResponse { items: items, next_before: next_before, now_ms: now_ms() })
 }
 
-/// DELETE /api/v1/reading/history/{id} — remove one history entry for the caller.
+/// DELETE /api/v1/reading/history/{id} — remove one work or source series from collapsed history.
 pub fn handle_reading_history_delete(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
     let user: UserView = match require_write_auth(req) {
         .Allowed(u) => u,
         .Denied(r) => return r,
     }
     let id: str = match req.param(0) { .Some(v) => v, .None => return error_404_detail("history entry not found") }
-    let removed: bool = try {
-        let n: i64 = sql.exec("DELETE FROM reading_history WHERE id = ? AND user_id = ?", [sql.text(id), sql.text(user.id)])?
+    let work_id: str = try {
+        sql.scalar<str>("SELECT work_id AS work_id FROM reading_history WHERE id = ? AND user_id = ? LIMIT 1", [sql.text(id.clone()), sql.text(user.id.clone())])?
+    } catch { _ => "".clone() }
+    if work_id.len() > 0u64 {
+        let removed: bool = try {
+            let n: i64 = sql.exec("DELETE FROM reading_history WHERE user_id = ? AND work_id = ?", [sql.text(user.id), sql.text(work_id)])?
+            n > 0i64
+        } catch { _ => return error_500() }
+        if !removed { return error_404_detail("history entry not found") }
+        return http.Response.no_content()
+    }
+    let source_removed: bool = try {
+        let n: i64 = sql.exec("DELETE FROM source_reading_history WHERE id = ? AND user_id = ?", [sql.text(id), sql.text(user.id)])?
         n > 0i64
     } catch { _ => return error_500() }
-    if !removed { return error_404_detail("history entry not found") }
+    if !source_removed { return error_404_detail("history entry not found") }
     http.Response.no_content()
 }
 
@@ -184,6 +319,10 @@ pub fn handle_reading_history_clear(req: http.Request) -> http.Response needs { 
         .Allowed(u) => u,
         .Denied(r) => return r,
     }
-    let _ = try { sql.exec("DELETE FROM reading_history WHERE user_id = ?", [sql.text(user.id)])?; true } catch { _ => return error_500() }
+    let _ = try {
+        sql.exec("DELETE FROM reading_history WHERE user_id = ?", [sql.text(user.id.clone())])?
+        sql.exec("DELETE FROM source_reading_history WHERE user_id = ?", [sql.text(user.id)])?
+        true
+    } catch { _ => return error_500() }
     http.Response.no_content()
 }

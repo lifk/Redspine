@@ -1,6 +1,6 @@
 # Redspine Codebase Map (Agent Onboarding Guide)
 
-Last updated: **2027-01-01** (Blood **v0.0.30**, migration **25**, M63–M71: upgrade + adoption/parity + upstream Web host + testing/CI + Hitomi parity/reader crops + image pipeline + first-party HTML/cache simplification).
+Last updated: **2027-01-01** (Blood **v0.0.30**, migration **26**, M63–M77: upgrade + adoption/parity + upstream Web host + testing/CI + Hitomi parity/reader crops + image pipeline + first-party HTML/cache simplification).
 
 Use this guide alongside [`blood-reference.md`](blood-reference.md) and [`AGENTS.md`](../../AGENTS.md) to navigate the repository quickly without scanning multi-thousand-line files.
 
@@ -34,7 +34,7 @@ All Blood packages live in one root workspace ([`workspace.blood`](../../workspa
                        │            │            │            │
                        ▼            ▼            ▼            ▼
              packages/store     sync-store     egress     metadata + epub
-             (migrations 1–25) (+ sync-engine) (OpenSSL)  (OL/GB/HC + EPUB; shared with Android)
+             (migrations 1–26) (+ sync-engine) (OpenSSL)  (OL/GB/HC + EPUB; shared with Android)
 ```
 
 > **Note on `spikes/`:** All four former spike libraries (`spike_store`, `spike_sync`, `spike_reader`, `spike_pdf`) have been promoted into first-class packages (`packages/store`, `packages/sync-engine`, `packages/epub`, `packages/pdf-probe`). Production code under `packages/` has **zero** compile dependencies on `spikes/`; `spikes/` is kept solely as historical M1 evidence.
@@ -113,7 +113,7 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 ### Other packages & operational directories
 
 - `packages/protocol/`: Pure (`caps: []`) shared route registry (`RouteSpec`: id/method/path/auth class/body plan/response surface), lookup/path builders and policy tests (`redspine_protocol`); drives server route registration, default-deny credential guard, CSP/cache classification, and all client production URL path builders (zero literal `/api/v1` paths remain in client production sources).
-- `packages/store/`: SQLite schema and single migration owner (migrations 1–25: base 1–6 in `schema.blood`, product 7–24 in `product_migrations.blood`, combined `migrations()`), FTS5 search, and store helpers (`redspine_store`).
+- `packages/store/`: SQLite schema and single migration owner (migrations 1–26: base 1–6 in `schema.blood`, product 7–26 in `product_migrations.blood`, combined `migrations()`), FTS5 search, and store helpers (`redspine_store`).
 - `packages/sync-engine/`: Pure-Blood reading sync state machine, canonical HLC/op replay, and conflict resolution (`redspine_sync_engine`).
 - `packages/sync-store/`: Pure-Blood sync op codec, persistence, replay, snapshot JSON, full-fidelity `state_snapshot` hydration (replays only the tail after `snapshot_seq`), and archive/compaction (`redspine_sync_store`); property tests use `verify` to roundtrip arbitrary LWW/evidence/mask/history state.
 - `packages/epub/`: Pure-Blood EPUB parser (incremental + whole-book, TOC/resources, cover extraction, first-party `pkg/html.parse` XHTML DOM adapter), text flow, word-aware layout, and reading coordinate tracker (`redspine_epub`), shared by the server and Android core/host; `verify` property tests cover range normalization and layout determinism/pagination invariants.

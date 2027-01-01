@@ -27,10 +27,53 @@ pub struct SourceFeedResponse {
 }
 
 @derive(std.Json)
+pub struct SourceChapterView {
+    pub source_id: str,
+    pub remote_id: str,
+    pub chapter_number: f64,
+    pub chapter_label: str,
+    pub title: str,
+    pub volume_number: Option<f64>,
+    pub published_at: Option<str>,
+    pub scanlator: str = "",
+    pub status: str = "",
+    pub page_index: u64 = 0u64,
+    pub page_total: u64 = 0u64,
+    pub scroll_y: f64 = 0.0,
+}
+
+@derive(std.Json)
 pub struct SourceChaptersResponse {
     pub source_id: str,
     pub remote_id: str,
-    pub chapters: Vec<SourceChapterItem>,
+    pub chapters: Vec<SourceChapterView>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct SourceProgressRequest {
+    pub series_id: str,
+    pub chapter_id: str,
+    pub series_title: Option<str> = Option.None,
+    pub chapter_label: Option<str> = Option.None,
+    pub cover_url: Option<str> = Option.None,
+    pub media_kind: Option<str> = Option.None,
+    pub page_index: Option<u64> = Option.None,
+    pub page_total: Option<u64> = Option.None,
+    pub scroll_y: Option<f64> = Option.None,
+    pub status: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+pub struct SourceProgressView {
+    pub source_id: str,
+    pub series_id: str,
+    pub chapter_id: str,
+    pub page_index: u64,
+    pub page_total: u64,
+    pub scroll_y: f64,
+    pub status: str,
+    pub updated_at: i64,
 }
 
 @derive(std.Json)
@@ -132,6 +175,46 @@ struct SourcePagesRequest {
     pub series_id: Option<str> = Option.None,
     pub remote_id: Option<str> = Option.None,
     pub id: Option<str> = Option.None,
+}
+
+fn build_source_chapters_response(
+    user_id: str,
+    source_id: str,
+    remote_id: str,
+    chapters: Vec<SourceChapterItem>,
+) -> SourceChaptersResponse needs { sql.Db } {
+    let progress: Vec<SourceChapterProgress> = source_reading_progress_for_series(user_id, source_id.clone(), remote_id.clone())
+    let out: Vec<SourceChapterView> = Vec.with_capacity<SourceChapterView>(chapters.len())
+    for i in 0..chapters.len() {
+        let ch = chapters[i].clone()
+        let st = "".clone()
+        let mut_pi = 0u64
+        let mut_pt = 0u64
+        let mut_sy = 0.0f64
+        for j in 0..progress.len() {
+            if progress[j].chapter_id == ch.remote_id {
+                st = progress[j].status.clone()
+                mut_pi = progress[j].page_index
+                mut_pt = progress[j].page_total
+                mut_sy = progress[j].scroll_y
+            }
+        }
+        out.push(SourceChapterView {
+            source_id: ch.source_id,
+            remote_id: ch.remote_id,
+            chapter_number: ch.chapter_number,
+            chapter_label: ch.chapter_label,
+            title: ch.title,
+            volume_number: ch.volume_number,
+            published_at: ch.published_at,
+            scanlator: ch.scanlator,
+            status: st,
+            page_index: mut_pi,
+            page_total: mut_pt,
+            scroll_y: mut_sy,
+        })
+    }
+    SourceChaptersResponse { source_id: source_id.clone(), remote_id: remote_id.clone(), chapters: out }
 }
 
 fn source_image_fetch_problem(e: SourceFetchError) -> http.Response {
@@ -983,7 +1066,7 @@ fn handle_source_filters_put(req: http.Request) -> http.Response needs { sql.Db,
 /// POST /api/v1/sources/{id}/chapters — execute chapter listing through validated HTTPS egress.
 fn handle_source_chapters(req: http.Request) -> http.Response
     needs { sql.Db, ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
-    let _user: UserView = match require_write_auth(req) {
+    let user: UserView = match require_write_auth(req) {
         .Allowed(u) => u,
         .Denied(r) => return r,
     }
@@ -1020,11 +1103,7 @@ fn handle_source_chapters(req: http.Request) -> http.Response
             .Ok(v) => v,
             .Err(e) => return source_js_problem(e),
         }
-        return http.Response.json(200u16, SourceChaptersResponse {
-            source_id: source.id.clone(),
-            remote_id: remote_id,
-            chapters: chapters,
-        })
+        return http.Response.json(200u16, build_source_chapters_response(user.id.clone(), source.id.clone(), remote_id, chapters))
     }
     let html_spec: Option<HtmlEndpointSpec> = desc.html_chapters.clone()
     let is_html_chapters: bool = html_spec is .Some(_)
@@ -1064,11 +1143,7 @@ fn handle_source_chapters(req: http.Request) -> http.Response
             .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
         }
     }
-    http.Response.json(200u16, SourceChaptersResponse {
-        source_id: source.id.clone(),
-        remote_id: remote_id,
-        chapters: chapters,
-    })
+    http.Response.json(200u16, build_source_chapters_response(user.id.clone(), source.id.clone(), remote_id, chapters))
 }
 
 /// POST /api/v1/sources/{id}/pages — execute page listing through validated HTTPS egress.
@@ -1168,6 +1243,89 @@ fn handle_source_pages(req: http.Request) -> http.Response
         source_id: source.id.clone(),
         chapter_id: chapter_id,
         pages: pages,
+    })
+}
+
+/// PUT /api/v1/sources/{id}/progress — record reading progress for an external source preview.
+fn handle_source_progress(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v.trim().clone(),
+        .None => return error_404_detail("source not found"),
+    }
+    if source_id.len() == 0u64 || source_id.len() > 128u64 { return error_422("source id is invalid") }
+    let text: str = match read_json_limited(req, WORK_BODY_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 32 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: SourceProgressRequest = try {
+        std.json.decode<SourceProgressRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown source progress field"),
+    }
+    let series_id: str = input.series_id.trim().clone()
+    let chapter_id: str = input.chapter_id.trim().clone()
+    if series_id.len() == 0u64 || series_id.len() > 200u64 { return error_422("series_id is required") }
+    if chapter_id.len() == 0u64 || chapter_id.len() > 300u64 { return error_422("chapter_id is required") }
+    let series_title: str = trim_optional_text(input.series_title.clone()) ?? "".clone()
+    let chapter_label: str = trim_optional_text(input.chapter_label.clone()) ?? "".clone()
+    let cover_url: str = trim_optional_text(input.cover_url.clone()) ?? "".clone()
+    if series_title.len() > 300u64 { return error_422("series_title is too long") }
+    if chapter_label.len() > 200u64 { return error_422("chapter_label is too long") }
+    if cover_url.len() > 2000u64 { return error_422("cover_url is too long") }
+    let mut_kind: str = trim_optional_text(input.media_kind.clone()) ?? "manga".clone()
+    if mut_kind != "book" && mut_kind != "light_novel" && mut_kind != "manga" && mut_kind != "webtoon" {
+        mut_kind = "manga".clone()
+    }
+    let mut_status: str = match input.status.clone() {
+        .Some(v) => v.trim().clone(),
+        .None => "reading".clone(),
+    }
+    if !valid_chapter_status(mut_status.clone()) {
+        return error_422("status must be unread, reading or finished")
+    }
+    let mut_page_index: u64 = match input.page_index { .Some(v) => v, .None => 0u64 }
+    let mut_page_total: u64 = match input.page_total { .Some(v) => v, .None => 0u64 }
+    if mut_page_total > 1_000_000u64 || mut_page_index > 1_000_000u64 { return error_422("page progress is too large") }
+    if mut_page_total > 0u64 && mut_page_index >= mut_page_total { mut_page_index = mut_page_total - 1u64 }
+    let mut_scroll: f64 = match input.scroll_y { .Some(v) => v, .None => 0.0 }
+    if mut_scroll <= 0.0 { mut_scroll = 0.0 }
+    if mut_status == "reading" && mut_page_total > 0u64 && mut_page_index >= mut_page_total - 1u64 {
+        mut_status = "finished".clone()
+    }
+    let now: i64 = now_ms()
+    let now_u: u64 = if now > 0i64 { now.to_u64() } else { 0u64 }
+    let ok: bool = record_source_reading_history(
+        user.id.clone(),
+        source_id.clone(),
+        series_id.clone(),
+        chapter_id.clone(),
+        series_title,
+        chapter_label,
+        cover_url,
+        mut_kind,
+        mut_page_index,
+        mut_page_total,
+        mut_scroll,
+        mut_status.clone(),
+        now_u,
+    )
+    if !ok { return error_500() }
+    http.Response.json(200u16, SourceProgressView {
+        source_id: source_id,
+        series_id: series_id,
+        chapter_id: chapter_id,
+        page_index: mut_page_index,
+        page_total: mut_page_total,
+        scroll_y: mut_scroll,
+        status: mut_status,
+        updated_at: now,
     })
 }
 

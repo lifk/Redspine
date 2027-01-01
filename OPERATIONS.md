@@ -21,7 +21,7 @@ Backups contain the SQLite database (including app_setting provider/IRC secrets)
 
 ## Upgrade and migrations
 
-- Migrations are embedded in packages/store/src/product_migrations.blood (delegated by packages/server/src/db.blood), applied transactionally at startup, and are currently at migration 25.
+- Migrations are embedded in packages/store/src/product_migrations.blood (delegated by packages/server/src/db.blood), applied transactionally at startup, and are currently at migration 26.
 - Take and verify a backup before upgrading.
 - .blood-version and workspace.blood pin the compiler; do not float the toolchain. Follow the Blood upgrade notes and rerun blood check, all package tests, the Web wasm build, the Android core tests/CDylib build, and the offline verification gate.
 - No automatic server self-update exists.

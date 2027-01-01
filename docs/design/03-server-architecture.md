@@ -50,7 +50,7 @@ redspine/
 ├── .blood-version / workspace.blood   pinned Blood v0.0.30 (members + native grants)
 ├── package.lock                       single root lockfile
 ├── packages/
-│   ├── store/                         bsqlite schema + migrations 1–25 owner (product_migrations.blood),
+│   ├── store/                         bsqlite schema + migrations 1–26 owner (product_migrations.blood),
 │   │                                  FTS5 search and store helpers
 │   ├── sync-engine/                   pure sync state/replay engine (server-shared)
 │   ├── epub/                          shared pure EPUB parser/flow/layout, tracking, cover extraction
@@ -161,10 +161,10 @@ Paths in `blobs/` are derived only from hex SHA-256; original filenames are meta
 
 ### 4.2 Schema groups (within bsqlite's SQL subset)
 
-Current server tables are defined by numbered migrations 1–25 owned by `packages/store/src/product_migrations.blood` (`migrations()` + schema version; delegated from `packages/server/src/db.blood` and catalog/sync code); exact names supersede the original sketch. They include:
+Current server tables are defined by numbered migrations 1–26 owned by `packages/store/src/product_migrations.blood` (`migrations()` + schema version; delegated from `packages/server/src/db.blood` and catalog/sync code); exact names supersede the original sketch. They include:
 - `user_credentials`, `web_session`, `pairing_code`, `server_meta`, `catalog_log`; `app_setting` for persisted Options (provider keys, IRC settings, source cookies, refresh settings).
 - Core catalog tables (works, editions, copies, assets, identifiers, claims, personal libraries/shelves) plus `personal_collection`, `personal_collection_item`, `work_metadata_score`, `work_read_status` (migration 15 adds libraries/shelves/facets/ratings; migration 16 adds manual read status).
-- Migration 17 adds `work_media_kind` (`book|light_novel|manga|webtoon`), `work_chapter` (ordered chapters with optional asset/source identity) and `user_chapter_progress`; migration 18 adds `source_plugin` (opt-in declarative JSON/HTML/JS source plugins, disabled by default); migration 19 adds `work_source_link` (source series-to-work linkage for add-to-library and chapter refresh); migration 20 adds personal history/updates; migration 21 adds external trackers; migration 22 adds chapter scanlators; migration 23 adds source plugin `book` media kind; migration 24 adds performance hot-path composite indexes; migration 25 adds source-native `works.item_type` and grouped `works.source_tags` JSON separate from personal tags.
+- Migration 17 adds `work_media_kind` (`book|light_novel|manga|webtoon`), `work_chapter` (ordered chapters with optional asset/source identity) and `user_chapter_progress`; migration 18 adds `source_plugin` (opt-in declarative JSON/HTML/JS source plugins, disabled by default); migration 19 adds `work_source_link` (source series-to-work linkage for add-to-library and chapter refresh); migration 20 adds personal history/updates; migration 21 adds external trackers; migration 22 adds chapter scanlators; migration 23 adds source plugin `book` media kind; migration 24 adds performance hot-path composite indexes; migration 25 adds source-native `works.item_type` and grouped `works.source_tags` JSON separate from personal tags; migration 26 adds `source_reading_history` for external source-preview chapter progress and History entries.
 - `upload_session`, `ingest_stage` (staged imports), `staged_import` (compatibility/legacy shape), `image`, `metadata_cache`, `metadata_claim`, `metadata_lock`, `job`, `acquisition_request` + `acquisition_request_v2`, `sync_archive`.
 - Sync personal state/materialized read sets, snapshots, op log and processed ops are managed by `packages/sync-store`/`packages/sync-engine` + `packages/server/src/sync_api.blood` (`sync_op`, snapshot state, archive; reading/annotation tables in server).
 - FTS5 external-content search over works is implemented in Blood (`spike_store`/server search + Blood ranking; G-FTS-RANK closed).
@@ -238,7 +238,7 @@ Schema rules: use only bsqlite-supported SQL (no recursive CTE, RIGHT/FULL/NATUR
 - **Health:** `/healthz` and `/api/v1/healthz` return `{status:"ok",service:"redspine",version}`. `GET /api/v1/backup/status` reports DB/blob sizes and safe `redspine-backup` command hints (no download). A `/api/v1/view/status` readiness endpoint is not implemented; use `redspine-backup verify` and server logs. `update.json` is a release asset consumed by Android (not a server route).
 - **Logs:** structured JSON via `std.Log`/`pkg/log` to stdout, level configurable; job failures include id/kind/attempt with secrets redacted; rotation to systemd/journald/Docker.
 - **Metrics:** not v1; `pkg/metrics` (Prometheus) optional later.
-- **Deployment:** Docker image/compose (Caddy/nginx reverse proxy with TLS + security headers + compression) and release bundles; data volume defaults to `./data/redspine.db` + sibling `blobs/` (including `source-images/` cache and worker quarantine dirs); migrations 1–25 run at startup in a transaction; backup with `redspine-backup` (or legacy `scripts/backup.py` for DB images over 128 MiB) before major upgrades (database backups include `app_setting` provider/IRC secrets and source cookies — store them securely); no auto-update.
+- **Deployment:** Docker image/compose (Caddy/nginx reverse proxy with TLS + security headers + compression) and release bundles; data volume defaults to `./data/redspine.db` + sibling `blobs/` (including `source-images/` cache and worker quarantine dirs); migrations 1–26 run at startup in a transaction; backup with `redspine-backup` (or legacy `scripts/backup.py` for DB images over 128 MiB) before major upgrades (database backups include `app_setting` provider/IRC secrets and source cookies — store them securely); no auto-update.
 - **Resource targets:** idle RSS ≤ 64 MB, ready ≤ 500 ms, D1 budgets (doc 01 §6.2); measure on the Blood server — research 07 only measured a hello build, not server throughput.
 - **Runbook/security docs:** see [OPERATIONS.md](../../OPERATIONS.md) and [SECURITY.md](../../SECURITY.md).
 
