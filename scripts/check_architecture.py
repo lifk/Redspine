@@ -66,8 +66,11 @@ def main() -> int:
     core_manifest = read("packages/android/core/package.blood")
     if "redspine_epub" not in deps_of(core_manifest):
         errors.append("packages/android/core/package.blood: must depend on redspine_epub")
-    if "blood_html" not in deps_of(read("packages/epub/package.blood")):
-        errors.append("packages/epub/package.blood: must depend on blood_html for shared XHTML parsing")
+    epub_deps = deps_of(read("packages/epub/package.blood"))
+    if "html" not in epub_deps:
+        errors.append("packages/epub/package.blood: must depend on first-party html for shared XHTML parsing")
+    if "blood_html" in epub_deps:
+        errors.append("packages/epub/package.blood: must not depend on the removed vendored blood_html package")
     for rel in BATCH_PACKAGES:
         manifest = read(rel)
         if "batches:" not in manifest:

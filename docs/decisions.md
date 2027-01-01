@@ -16,7 +16,7 @@ Architecture decision records for Redspine (working title). New decisions are ap
 | [010](#adr-010--contract-first-api-and-sql-schema) | Contract-first API and SQL schema, golden fixtures, Blood-native test harness | Accepted for design |
 | [011](#adr-011--physical-copy-lifecycle) | Physical copy lifecycle (owned/lent/borrowed/sold/lost) | Accepted for design |
 | [012](#adr-012--epub-read-evidence-uses-a-render-independent-text-model) | EPUB read evidence uses a render-independent text model mapped from Blood-native layout | Accepted for design |
-| [013](#adr-013--one-blood-workspace-with-a-pinned-compiler) | One Blood workspace; compiler pinned (v0.0.19 first); package.lock; no Rust/Rune baseline | Accepted — currently pinned v0.0.29 |
+| [013](#adr-013--one-blood-workspace-with-a-pinned-compiler) | One Blood workspace; compiler pinned (v0.0.19 first); package.lock; no Rust/Rune baseline | Accepted — currently pinned v0.0.30 |
 | [014](#adr-014--gap-policy-build-in-blood--port--audited-ffi) | Gap policy: build in Blood → port from Rust/others → audited FFI only when necessary | Accepted for design |
 | [015](#adr-015--security-boundary-reverse-proxy-tls--native-audited-kdftls-egress) | Reverse-proxy TLS + audited native KDF/TLS egress via FFI; no Blood TLS in production | Accepted — implemented with backup-secret note (2026-12-29) |
 | [016](#adr-016--blood-pkgui-first-for-web-and-android-ui-rune-only-as-gated-fallback) | Blood `pkg/ui` first for web + Android UI; Rune only as an explicit owner-approved fallback | Accepted — owner-directed 2026-12-22 |
@@ -111,7 +111,7 @@ Architecture decision records for Redspine (working title). New decisions are ap
 
 ## ADR-013 — One Blood workspace with a pinned compiler
 
-**Status:** Accepted for design · 2026-12-22 (supersedes the Rust Cargo workspace ADR) · **Update 2027-01-01:** pin has progressed from v0.0.19 through v0.0.26 (M41–M42) to **v0.0.29** (M63); root workspace layout is summarized in design 03/codebase-map.
+**Status:** Accepted for design · 2026-12-22 (supersedes the Rust Cargo workspace ADR) · **Update 2027-01-01:** pin has progressed from v0.0.19 through v0.0.26 (M41–M42) to **v0.0.30** (M63 → M69); root workspace layout is summarized in design 03/codebase-map.
 
 **Context:** Server, shared logic, reader, Android app and WebView must not drift, and Blood has no backward compatibility before 1.0.  
 **Decision:** A single Blood workspace (`workspace.blood` + `package.lock`) holds `core`, `text`, `xhtml`, `api`, `store`, `metadata`, `ingest`, `acquire`, `reader`, `ui`, `web`, `android`, `server`, `cli`, `ffi`. Pin Blood **v0.0.19** initially (later tagged releases via deliberate upgrade commits); all first-party packages come from the matching Blood repo tag via `package.lock`; no floating refs. Pure packages (`core`, `text`, `xhtml`, `api`) have `caps: []` and no FFI. UI packages are the only target-specific entries (wasm/android). Upgrades run `blood check`, `blood test`, `blood lint`, server/web/Android builds, golden vectors, benchmarks and smoke tests.  

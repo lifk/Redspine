@@ -1,6 +1,6 @@
 # 07 — API contract (as built)
 
-**Status:** living API contract · updated 2027-01-01 to match the Blood v0.0.29 reference server (originally drafted 2026-12-22)
+**Status:** living API contract · updated 2027-01-01 to match the Blood v0.0.30 reference server (originally drafted 2026-12-22)
 **Depends on:** [02-domain-model](02-domain-model.md), [04-reading-sync](04-reading-sync.md), [06-cataloging-and-acquisition](06-cataloging-and-acquisition.md).  
 **Purpose:** language-neutral boundary between server and clients. The authoritative route table is the pure `ROUTES` registry in `packages/protocol/src/routes.blood` (133 `RouteSpec` entries: id/method/path/auth/surface/body) consumed by `packages/server/src/api.blood`'s `routes()` builder and auth/CSP classification; handlers live in the server modules. When this document and the server differ, the server + conformance tests decide and this document must be corrected. Items still labelled **planned/not implemented** are future contract, not live routes.
 

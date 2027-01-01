@@ -23,20 +23,24 @@ struct CorpusCacheState {
     stats: redspine_store.CorpusStats,
 }
 
-struct JsHttpCacheEntry {
-    key: str,
+struct JsHttpCachedResponse {
     status: u16,
     body: Vec<u8>,
-    expires_ms: u64,
 }
 
 pub const JS_CACHE_MAX_ENTRIES: u64 = 256u64;
 pub const JS_CACHE_MAX_BODY_BYTES: u64 = 2_097_152u64;
 pub const JS_CACHE_MAX_TOTAL_BYTES: u64 = 67_108_864u64;
 
-struct JsHttpCacheState {
-    entries: Vec<JsHttpCacheEntry>,
-    total_bytes: u64 = 0u64,
+fn js_cache_new() -> Option<cache.Cache<str, JsHttpCachedResponse>> {
+    match (try cache.Cache.new<str, JsHttpCachedResponse>(cache.Config {
+        max_entries: JS_CACHE_MAX_ENTRIES,
+        max_weight: JS_CACHE_MAX_TOTAL_BYTES,
+        policy: .Lru,
+    })) {
+        .Ok(c) => Option.Some(c),
+        .Err(_) => Option.None,
+    }
 }
 
 pub struct SourceImageTicket {
@@ -65,6 +69,7 @@ pub shareable service ServerEnv {
     fn js_cache_put(key: str, status: u16, body: Vec<u8>, now_ms: u64, ttl_ms: u64);
     fn source_image_ticket_put(ticket: SourceImageTicket);
     fn source_image_ticket_take(request_id: u64) -> Option<SourceImageTicket>;
+    fn source_image_note_store() -> u64;
 }
 
 pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: str, jobs_subprocess: bool): ServerEnv {
@@ -79,8 +84,9 @@ pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: 
             avg_contributors: 1.0, avg_series: 1.0, avg_genres: 1.0, avg_tags: 1.0, avg_description: 1.0,
         },
     })
-    let js_cache: std.sync.Mutex<JsHttpCacheState> = std.sync.Mutex.new<JsHttpCacheState>(JsHttpCacheState { entries: [] })
+    let js_cache: std.sync.Mutex<Option<cache.Cache<str, JsHttpCachedResponse>>> = std.sync.Mutex.new<Option<cache.Cache<str, JsHttpCachedResponse>>>(Option.None)
     let image_tickets: std.sync.Mutex<Vec<SourceImageTicket>> = std.sync.Mutex.new<Vec<SourceImageTicket>>(Vec.new<SourceImageTicket>())
+    let source_image_writes: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64)
 
     fn port() -> u16 {
         port
@@ -195,60 +201,41 @@ pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: 
     }
 
     fn js_cache_get(key: str, now_ms: u64) -> Option<(u16, Vec<u8>)> {
-        std.sync.Mutex.with<JsHttpCacheState, Option<(u16, Vec<u8>)>>(js_cache, |mut c: JsHttpCacheState| -> Option<(u16, Vec<u8>)> {
-            for i in 0..c.entries.len() {
-                if c.entries[i].key == key {
-                    if now_ms < c.entries[i].expires_ms {
-                        return Option.Some((c.entries[i].status, c.entries[i].body.clone()))
-                    }
-                    return Option.None
-                }
+        std.sync.Mutex.with<Option<cache.Cache<str, JsHttpCachedResponse>>, Option<(u16, Vec<u8>)>>(js_cache, |mut state| -> Option<(u16, Vec<u8>)> {
+            let current: Option<cache.Cache<str, JsHttpCachedResponse>> = state.take()
+            if current is .None {
+                current = js_cache_new()
             }
-            Option.None
+            let now_ns: u64 = now_ms * 1_000_000u64
+            match current {
+                .Some(c) => {
+                    let result: Option<JsHttpCachedResponse> = c.get_at(key, now_ns)
+                    state = Option.Some(c)
+                    match result {
+                        .Some(v) => Option.Some((v.status, v.body)),
+                        .None => Option.None,
+                    }
+                },
+                .None => Option.None,
+            }
         })
     }
 
     fn js_cache_put(key: str, status: u16, body: Vec<u8>, now_ms: u64, ttl_ms: u64) {
         let body_len: u64 = body.len()
         if body_len > JS_CACHE_MAX_BODY_BYTES || ttl_ms == 0u64 { return }
-        std.sync.Mutex.with<JsHttpCacheState, ()>(js_cache, |mut c: JsHttpCacheState| {
-            let exp: u64 = now_ms + ttl_ms
-            let total: u64 = c.total_bytes
-            let i: u64 = 0u64
-            while i < c.entries.len() {
-                if c.entries[i].key == key || now_ms >= c.entries[i].expires_ms {
-                    let removed_opt: Option<JsHttpCacheEntry> = try {
-                        Option.Some(c.entries.remove(i)?)
-                    } catch {
-                        _ => Option.None
-                    }
-                    match removed_opt {
-                        .Some(removed) => {
-                            let rl: u64 = removed.body.len()
-                            if total >= rl { total = total - rl } else { total = 0u64 }
-                        },
-                        .None => { i += 1u64 },
-                    }
-                } else {
-                    i += 1u64
-                }
+        std.sync.Mutex.with<Option<cache.Cache<str, JsHttpCachedResponse>>, ()>(js_cache, |mut state| {
+            let current: Option<cache.Cache<str, JsHttpCachedResponse>> = state.take()
+            if current is .None {
+                current = js_cache_new()
             }
-            while c.entries.len() >= JS_CACHE_MAX_ENTRIES || (c.entries.len() > 0u64 && total + body_len > JS_CACHE_MAX_TOTAL_BYTES) {
-                let dropped_opt: Option<JsHttpCacheEntry> = try {
-                    Option.Some(c.entries.remove(0u64)?)
-                } catch {
-                    _ => Option.None
-                }
-                match dropped_opt {
-                    .Some(dropped) => {
-                        let dl: u64 = dropped.body.len()
-                        if total >= dl { total = total - dl } else { total = 0u64 }
-                    },
-                    .None => break,
-                }
+            match current {
+                .Some(c) => {
+                    let _ = c.put_weighted_with_ttl(key.clone(), JsHttpCachedResponse { status: status, body: body.clone() }, body_len + 4u64, ttl_ms * 1_000_000u64, now_ms * 1_000_000u64)
+                    state = Option.Some(c)
+                },
+                .None => (),
             }
-            c.entries.push(JsHttpCacheEntry { key: key.clone(), status: status, body: body.clone(), expires_ms: exp })
-            c.total_bytes = total + body_len
         })
     }
 
@@ -282,6 +269,13 @@ pub layer ServerEnvLive(port: u16, secure_cookie: bool, web_dir: str, blob_dir: 
                 }
             }
             list.push(ticket.clone())
+        })
+    }
+
+    fn source_image_note_store() -> u64 {
+        std.sync.Mutex.with<u64, u64>(source_image_writes, |mut n: u64| -> u64 {
+            n += 1u64
+            n
         })
     }
 

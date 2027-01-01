@@ -1,6 +1,6 @@
 # 13 — Screen, view and interaction catalog
 
-**Status:** Current implementation reference (2027-01-01, M68 + Blood v0.0.29, migrations 24)
+**Status:** Current implementation reference (2027-01-01, M70 + Blood v0.0.30, migrations 24)
 **Source of truth:** shared `redspine_client` code in `packages/client/src/` + thin Web/Android hosts. Where this catalog differs from earlier design docs, this document and the code win: [design 10](10-dark-phone-ui-system.md) and [design 11](11-visual-revamp-obsidian-crimson.md) are historical system specifications, and [design 12](12-professional-polish-plan.md) is the plan/progress record for this pass.  
 **Related:** [design 09 — shared client parity](09-shared-client-parity.md), [design 12 — professional polish plan](12-professional-polish-plan.md), [design 11 — Obsidian & Crimson](11-visual-revamp-obsidian-crimson.md), [design 10 — dark phone UI](10-dark-phone-ui-system.md), [design 05 — Android app](05-android-app.md)
 

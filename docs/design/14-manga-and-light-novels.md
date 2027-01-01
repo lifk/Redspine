@@ -1,6 +1,6 @@
 # 14 — Manga, Webtoons & Light Novels Architecture
 
-**Status:** Phases 1–3 **implemented** (Phase 2 done; Phase 3 mostly done; updated 2027-01-01, M68, Blood v0.0.29) — see [15-unified-roadmap.md](15-unified-roadmap.md) for remaining TODOs.
+**Status:** Phases 1–3 **implemented** (Phase 2 done; Phase 3 mostly done; updated 2027-01-01, M70, Blood v0.0.30) — see [15-unified-roadmap.md](15-unified-roadmap.md) for remaining TODOs.
 **Related:** [ideas.md](../ideas.md), [08-roadmap.md](08-roadmap.md), [15-unified-roadmap.md](15-unified-roadmap.md), [02-domain-model.md](02-domain-model.md), [16-blood-ecosystem-2026-12-28.md](../research/16-blood-ecosystem-2026-12-28.md)
 
 ## Locked Product Decisions (2026-12-28)

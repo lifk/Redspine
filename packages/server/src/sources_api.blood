@@ -166,12 +166,21 @@ fn source_image_cache_prune(dir: str, max_files: u64) needs { std.sys.Fs } {
     }
 }
 
+fn source_image_cache_after_store(dir: str) needs { std.sys.Fs, ServerEnv } {
+    let writes: u64 = ServerEnv.source_image_note_store()
+    // Prune on the first write after startup and then periodically; listing/statting the
+    // whole cache directory on every new image miss costs more than the eviction check saves.
+    if writes == 1u64 || writes % 32u64 == 0u64 {
+        source_image_cache_prune(dir, SOURCE_IMAGE_CACHE_MAX_FILES)
+    }
+}
+
 fn source_image_cache_store(path: str, bytes: [u8]) -> bool needs { std.sys.Fs, ServerEnv } {
     let dir: str = source_image_cache_dir()
     if !ensure_dir(dir.clone()) { return false }
     try {
         std.sys.Fs.write_atomic(path.clone(), bytes)?
-        source_image_cache_prune(dir.clone(), SOURCE_IMAGE_CACHE_MAX_FILES)
+        source_image_cache_after_store(dir.clone())
         return true
     } catch {
         _ => {}
@@ -182,7 +191,7 @@ fn source_image_cache_store(path: str, bytes: [u8]) -> bool needs { std.sys.Fs, 
     }
     try {
         std.sys.Fs.write(path, copy)?
-        source_image_cache_prune(dir.clone(), SOURCE_IMAGE_CACHE_MAX_FILES)
+        source_image_cache_after_store(dir.clone())
         true
     } catch {
         _ => false,
@@ -236,10 +245,11 @@ fn source_decode_descriptor(source: StoredSource) -> Option<SourceDescriptor> {
 
 fn source_items_with_library(items: Vec<SourceSearchItem>, source_id: str) -> Vec<SourceSearchItem> needs { sql.Db } {
     let out: Vec<SourceSearchItem> = Vec.with_capacity<SourceSearchItem>(items.len())
+    let linked: Map<str, bool> = source_linked_remote_ids(source_id.clone())
     let n: u64 = items.len()
     for i in 0..n {
         let it = items[i].clone()
-        let in_lib: bool = find_work_by_source(source_id.clone(), it.remote_id.clone()).is_some()
+        let in_lib: bool = linked.get_view(it.remote_id.clone()) is .Some(_)
         out.push(SourceSearchItem {
             source_id: it.source_id.clone(),
             remote_id: it.remote_id.clone(),

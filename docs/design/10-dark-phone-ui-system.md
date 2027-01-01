@@ -627,7 +627,7 @@ suites updated and green.
 
 ## 9. Risks, constraints and open questions
 
-- **Toolkit support:** `pkg/ui` (current pin Blood v0.0.29; v0.0.23 when this plan was written) exposes springs, transitions, overlays and canvas, but the
+- **Toolkit support:** `pkg/ui` (current pin Blood v0.0.30; v0.0.23 when this plan was written) exposes springs, transitions, overlays and canvas, but the
   Web renderer currently paints only quads and text; Android Vulkan paints strokes/tris/icons.
   Verify every new overlay/motion/icon path on both hosts early in Phase B; if the Web painter
   slips, use shared image icons first.
