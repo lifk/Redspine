@@ -41,4 +41,4 @@ Verified live: gallery `3438512` first page is `2203×2880` and remains unsliced
 
 - `blood check` OK; client model + jobs tests **173/173**; server **93/93** (including new `decodeU32Ids`/B-tree block validation test); egress **9/9**; Android core tests and APK build OK.
 - Full offline + Android gate: `REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 bash scripts/verify-m2.sh` **PASS=26 FAIL=0** in **100 s** (root check, architecture/lint, live contract **78**, sync **86**, ingest **120**, acquire **33**, TLS **21**, backup **33**, Calibre **3**, Web real smoke OK, Android build OK, agent docs OK).
-- Rebuilt artifacts: `packages/web/web/surface.wasm` **4,646,049 bytes**; `packages/android/artifacts/redspine-android-debug.apk` **0.2.218** (versionCode **1218**) SHA-256 `b1513287a366cc7f2cbb7e53b6bd6808ff6bb3fed762f02a87d761f574b641bd`.
+- Rebuilt artifacts: `packages/web/web/surface.wasm` **4,646,049 bytes**; `packages/android/artifacts/redspine-android-debug.apk` **0.2.222** (versionCode **1222**) SHA-256 `3e8de1b21f28239927fba6b5e455fdf289525ab4b58bab59da47fcbb2b286c4a`.
