@@ -137,3 +137,12 @@ Proposed shape (legacy `genres/statuses/orders` accepted and compiled to it):
 3. **Tag interactions + library provenance** (medium): clickable source tags -> filter/search/exclude, library tag/genre facets and imported-vs-personal tags, metadata refresh with user-edit locks, plugin fixtures/tests per source.
 
 See [design 14](../design/14-manga-and-light-novels.md), [design 15](../design/15-unified-roadmap.md), [plugins/README.md](../../plugins/README.md) and the source tests `packages/server/src/{sources_tests,sources_html_tests,sources_js_tests}.blood`, `packages/client/src/model_tests.blood`.
+
+## 6. Implementation status (M71, 2027-01-01)
+
+Phases 1–3 landed in M71 (`docs/measurements/M71-source-metadata-tags-filters.md`):
+
+- **Metadata/detail:** `SourceSearchItem`/`SourceSeriesDetail` carry grouped `tags`, `language`, `item_type`, `published_at`, `alt_titles`, `content_rating`, `external_links`, `rating`; JSON `[]` path projection + tag object fields, HTML repeated-node tag selectors/detail hook, JS detail/tags contract; `POST /api/v1/sources/{id}/details` caches per source version+remote id (600 s); source detail UI renders artist/status/type/language/date/ratings and clickable grouped tags; Work Detail shows source metadata + source tags separately from personal tags.
+- **Filters v2:** `filters.fields` supports `select`, `multi`, `tristate`, `text`, `multi_text`, `switch`, `sort`, `header`, defaults, static options, `param`/`exclude_param`/`repeat`, `{filter.<key>}` placeholders and JS `ctx.filters`; server validates/normalizes selections; `PUT /api/v1/sources/{id}/filters` persists per-source state; shared filter sheet renders v2 fields with include/exclude chips and text editors; Hitomi/MangaDex/Asura/Gutendex migrated.
+- **Tags/library:** tapping source tags runs matching source filters or falls back to a namespaced source search query; `GET /api/v1/works?tag=` matches imported source tags; migration 25 stores `works.item_type` + grouped `works.source_tags`, imported/refreshed from detail metadata with metadata-lock respect for descriptions.
+- **Remaining follow-up:** dynamic runtime option catalogs (e.g. full Asura genre/creator list or MangaDex tag catalog fetched/cached from source) and authenticated source login/WebView.

@@ -31,6 +31,13 @@ fn Model.clear_source_browse(mut m: Model) {
     m.source_filter_genre = ""
     m.source_filter_status = ""
     m.source_filter_order = ""
+    m.source_filter_values = []
+    m.source_filter_text_key = ""
+    m.source_filter_text_draft = ""
+    m.source_detail = Option.None
+    m.source_detail_remote_id = ""
+    m.source_detail_busy = false
+    m.source_detail_error = ""
 }
 
 fn Model.apply_source_item(mut m: Model, item: SourcePluginItem) {
@@ -1120,9 +1127,11 @@ pub fn Model.open_source_feed(mut m: Model, id: str, feed: str) {
         m.source_chapters.clear()
         m.source_chapters_remote_id = ""
         m.source_add_error = ""
-        m.source_filter_genre = ""
-        m.source_filter_status = ""
-        m.source_filter_order = ""
+        load_source_filter_state(mut m, sid.clone())
+        m.source_detail = Option.None
+        m.source_detail_remote_id = ""
+        m.source_detail_busy = false
+        m.source_detail_error = ""
     }
     m.source_filter_sheet_open = false
     m.screen = .SourceBrowse
@@ -1165,6 +1174,9 @@ pub fn Model.clear_source_filters(mut m: Model) {
     m.source_filter_genre = ""
     m.source_filter_status = ""
     m.source_filter_order = ""
+    m.source_filter_values = []
+    m.source_filter_text_key = ""
+    m.source_filter_text_draft = ""
 }
 
 pub fn Model.apply_source_filters(mut m: Model) {
@@ -1172,10 +1184,12 @@ pub fn Model.apply_source_filters(mut m: Model) {
     if m.source_feed_busy { return }
     if m.source_browse_tab == "search" {
         if m.source_search_query.trim().len() > 0u64 { m.search_source() }
+        m.persist_source_filters()
         return
     }
     let feed = if m.source_browse_tab == "latest" { "latest".clone() } else { "popular".clone() }
     m.load_source_feed(feed, 1u64)
+    m.persist_source_filters()
 }
 
 pub fn Model.close_source_search(mut m: Model) {
@@ -1196,9 +1210,18 @@ pub fn Model.select_source_result(mut m: Model, remote_id: str) {
     m.source_selected_remote_id = rid.clone()
     m.source_add_error = ""
     m.source_chapters_error = ""
+    m.source_detail_error = ""
+    m.source_detail_busy = false
+    if m.source_detail_remote_id != rid {
+        m.source_detail = Option.None
+        m.source_detail_remote_id = ""
+    }
     let loaded = rid.len() > 0u64 && m.source_chapters_remote_id == rid && m.source_chapters.len() > 0u64
     if rid.len() > 0u64 && !loaded {
-        m.fetch_source_chapters(rid)
+        m.fetch_source_chapters(rid.clone())
+    }
+    if rid.len() > 0u64 {
+        m.request_source_detail()
     }
 }
 
@@ -1206,6 +1229,8 @@ pub fn Model.close_source_result(mut m: Model) {
     m.source_selected_remote_id = ""
     m.source_add_error = ""
     m.source_chapters_error = ""
+    m.source_detail_error = ""
+    m.source_detail_busy = false
 }
 
 /// Reloads the current feed or search from page 1.
@@ -1280,7 +1305,8 @@ pub fn Model.load_source_feed(mut m: Model, feed: str, page: u64) {
         m.source_chapters_remote_id = ""
         m.source_chapters_error = ""
     }
-    let body = source_feed_body_filtered(p, m.source_filter_genre.clone(), m.source_filter_status.clone(), m.source_filter_order.clone())
+    let filter_vals = active_source_filter_values(m.clone())
+    let body = source_feed_body_with_filters(p, m.source_filter_genre.clone(), m.source_filter_status.clone(), m.source_filter_order.clone(), filter_vals)
     let path = if is_latest { source_latest_path(sid) } else { source_popular_path(sid) }
     let kind: Await = if is_latest { .SourceLatest } else { .SourcePopular }
     let req_id = m.outbox.enqueue("POST", path, body, m.csrf.clone(), kind)
@@ -1356,7 +1382,8 @@ pub fn Model.search_source(mut m: Model) {
     m.reset_source_cover_window()
     m.source_chapters.clear()
     m.source_chapters_remote_id = ""
-    let body = source_search_body_filtered(query, m.source_filter_genre.clone(), m.source_filter_status.clone(), m.source_filter_order.clone())
+    let filter_vals = active_source_filter_values(m.clone())
+    let body = source_search_body_with_filters(query, 1u64, m.source_filter_genre.clone(), m.source_filter_status.clone(), m.source_filter_order.clone(), filter_vals)
     let path = source_search_path(sid)
     let req_id = m.outbox.enqueue("POST", path, body, m.csrf.clone(), .SourceSearch)
     if req_id == 0u64 {
@@ -1422,7 +1449,8 @@ pub fn Model.add_source_result_to_library(mut m: Model, remote_id: str) {
     m.source_add_error = ""
     m.source_add_busy = true
     m.source_add_remote_id = rid.clone()
-    let body = source_add_to_library_body_library(item.clone(), [], false, m.default_library_id.clone())
+    let effective_item = source_effective_item(m.clone(), item.clone())
+    let body = source_add_to_library_body_library(effective_item, [], false, m.default_library_id.clone())
     let path = source_add_to_library_path(sid)
     let req_id = m.outbox.enqueue("POST", path, body, m.csrf.clone(), .SourceAddToLibrary)
     if req_id == 0u64 {

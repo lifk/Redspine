@@ -38,6 +38,30 @@ pub struct SourceManifestSpec {
 pub struct SourceFilterChoice {
     pub label: str,
     pub value: str = "",
+    pub group: str = "",
+}
+
+@derive(std.Json)
+pub struct SourceFilterDef {
+    pub key: str,
+    pub label: str = "",
+    pub kind: str = "select",
+    pub options: Vec<SourceFilterChoice> = [],
+    @std.Json(rename: "default") pub default_value: str = "",
+    pub placeholder: str = "",
+    pub group: str = "",
+    pub param: str = "",
+    pub exclude_param: str = "",
+    pub repeat: bool = false,
+    pub allow_custom: bool = false,
+}
+
+@derive(std.Json)
+pub struct SourceFilterValue {
+    pub key: str,
+    pub values: Vec<str> = [],
+    pub exclude: Vec<str> = [],
+    pub enabled: bool = false,
 }
 
 @derive(std.Json)
@@ -45,6 +69,14 @@ pub struct SourceFilterSpec {
     pub genres: Vec<SourceFilterChoice> = [],
     pub statuses: Vec<SourceFilterChoice> = [],
     pub orders: Vec<SourceFilterChoice> = [],
+    pub fields: Vec<SourceFilterDef> = [],
+}
+
+@derive(std.Json)
+pub struct SourceTag {
+    pub name: str,
+    pub value: str = "",
+    pub group: str = "",
 }
 
 @derive(std.Json)
@@ -60,6 +92,61 @@ pub struct SourceSearchItem {
     pub artist: str = "",
     pub status: str = "",
     pub genres: Vec<str> = [],
+    pub tags: Vec<SourceTag> = [],
+    pub language: str = "",
+    pub item_type: str = "",
+    pub published_at: str = "",
+}
+
+pub fn source_tags_decode_json(raw: str) -> Vec<SourceTag> {
+    let out: Option<Vec<SourceTag>> = try { Option.Some(std.json.decode<Vec<SourceTag>>(raw.clone())?) } catch { _ => Option.None }
+    match out {
+        .Some(v) => v,
+        .None => Vec.new<SourceTag>(),
+    }
+}
+
+pub fn source_tags_clean(raw: Vec<SourceTag>) -> Vec<SourceTag> {
+    let out: Vec<SourceTag> = Vec.new<SourceTag>()
+    for i in 0..raw.len() {
+        if out.len() >= 120u64 { break }
+        let t: SourceTag = raw[i].clone()
+        let nm: str = t.name.trim().clone()
+        if nm.len() == 0u64 || nm.len() > 120u64 { continue }
+        let val_raw: str = t.value.trim().clone()
+        let val: str = if val_raw.len() > 0u64 { val_raw } else { nm.clone() }
+        if val.len() > 200u64 { continue }
+        let grp: str = t.group.trim().clone()
+        if grp.len() > 80u64 { continue }
+        let mut_dup: bool = false
+        for j in 0..out.len() {
+            if out[j].name == nm && out[j].group == grp { mut_dup = true }
+        }
+        if !mut_dup { out.push(SourceTag { name: nm, value: val, group: grp }) }
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct SourceSeriesDetail {
+    pub source_id: str,
+    pub remote_id: str,
+    pub title: str,
+    pub author: str = "",
+    pub artist: str = "",
+    pub status: str = "",
+    pub item_type: str = "",
+    pub language: str = "",
+    pub summary: str = "",
+    pub cover_url: str = "",
+    pub url: str = "",
+    pub genres: Vec<str> = [],
+    pub tags: Vec<SourceTag> = [],
+    pub published_at: str = "",
+    pub alt_titles: str = "",
+    pub content_rating: str = "",
+    pub external_links: str = "",
+    pub rating: f64 = 0.0,
 }
 
 @derive(std.Json)
@@ -86,7 +173,7 @@ pub struct SourcePageItem {
 @derive(std.Json)
 pub struct JsonEndpointSpec {
     pub url: str,
-    pub items_path: str,
+    pub items_path: str = "",
     pub id_path: Option<str> = Option.None,
     pub title_path: Option<str> = Option.None,
     pub author_path: Option<str> = Option.None,
@@ -95,6 +182,16 @@ pub struct JsonEndpointSpec {
     pub artist_path: Option<str> = Option.None,
     pub status_path: Option<str> = Option.None,
     pub genres_path: Option<str> = Option.None,
+    pub tags_path: Option<str> = Option.None,
+    pub tag_name_path: Option<str> = Option.None,
+    pub tag_value_path: Option<str> = Option.None,
+    pub tag_group_path: Option<str> = Option.None,
+    pub language_path: Option<str> = Option.None,
+    pub item_type_path: Option<str> = Option.None,
+    pub alt_titles_path: Option<str> = Option.None,
+    pub content_rating_path: Option<str> = Option.None,
+    pub external_links_path: Option<str> = Option.None,
+    pub rating_path: Option<str> = Option.None,
     pub number_path: Option<str> = Option.None,
     pub label_path: Option<str> = Option.None,
     pub volume_path: Option<str> = Option.None,
@@ -121,6 +218,8 @@ pub struct SourceDescriptor {
     pub html_latest: Option<HtmlEndpointSpec> = Option.None,
     pub html_chapters: Option<HtmlEndpointSpec> = Option.None,
     pub html_pages: Option<HtmlEndpointSpec> = Option.None,
+    pub detail: Option<JsonEndpointSpec> = Option.None,
+    pub html_detail: Option<HtmlEndpointSpec> = Option.None,
     pub filters: Option<SourceFilterSpec> = Option.None,
     pub script: Option<str> = Option.None,
 }
@@ -505,6 +604,74 @@ pub fn json_get_path(v: std.json.Value, path: str) -> Option<std.json.Value> {
     Option.Some(cur)
 }
 
+fn json_get_path_all_parts(v: std.json.Value, parts: Vec<str>, start: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    if start >= parts.len() {
+        out.push(v.clone())
+        return out
+    }
+    let seg_raw: str = parts[start].trim().clone()
+    if seg_raw.len() == 0u64 { return out }
+    if std.text.ends_with(seg_raw.clone(), "[]") {
+        let base: str = seg_raw[0u64..seg_raw.len() - 2u64].trim().clone()
+        let child: std.json.Value = if base.len() == 0u64 {
+            v
+        } else {
+            match v {
+                .Object { .. } => {
+                    let child_opt: Option<std.json.Value> = try { Option.Some(v.get(base.clone())?) } catch { _ => Option.None }
+                    match child_opt {
+                        .Some(c) => c,
+                        .None => return out,
+                    }
+                },
+                _ => return out,
+            }
+        }
+        if !child.is_array() { return out }
+        let n: u64 = child.len()
+        for i in 0..n {
+            let item: std.json.Value = child.at(i) ?? std.json.Value.Null
+            let sub: Vec<std.json.Value> = json_get_path_all_parts(item, parts.clone(), start + 1u64)
+            for j in 0..sub.len() { out.push(sub[j].clone()) }
+        }
+        return out
+    }
+    if v.is_object() {
+        let seg_opt: Option<std.json.Value> = try { Option.Some(v.get(seg_raw.clone())?) } catch { _ => Option.None }
+        match seg_opt {
+            .Some(next) => {
+                let sub: Vec<std.json.Value> = json_get_path_all_parts(next, parts, start + 1u64)
+                for j in 0..sub.len() { out.push(sub[j].clone()) }
+            },
+            .None => (),
+        }
+    } else if v.is_array() {
+        let idx_opt: Option<u64> = try { Option.Some(std.num.parse_u64(seg_raw.clone())?) } catch { _ => Option.None }
+        match idx_opt {
+            .Some(idx) => {
+                let item_opt: Option<std.json.Value> = try { Option.Some(v.at(idx)?) } catch { _ => Option.None }
+                match item_opt {
+                    .Some(next) => {
+                        let sub: Vec<std.json.Value> = json_get_path_all_parts(next, parts, start + 1u64)
+                        for j in 0..sub.len() { out.push(sub[j].clone()) }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Path lookup supporting [] projection over arrays (e.g. attributes.tags[].attributes.name.en).
+pub fn json_get_path_all(v: std.json.Value, path: str) -> Vec<std.json.Value> {
+    if path.len() == 0u64 { return [v.clone()].to_vec() }
+    let parts: Vec<str> = path.split(".")
+    json_get_path_all_parts(v, parts, 0u64)
+}
+
 fn json_scalar_string(v: std.json.Value) -> Option<str> {
     match v {
         .Str { value } => Option.Some(value.clone()),
@@ -572,12 +739,18 @@ fn optional_path_genres(v: std.json.Value, path: Option<str>) -> Vec<str> {
                 let n = x.len()
                 for i in 0..n {
                     let item = x.at(i) ?? std.json.Value.Null
-                    match json_scalar_string(item) {
+                    match json_scalar_string(item.clone()) {
                         .Some(raw) => {
                             let t = raw.trim().clone()
                             if t.len() > 0u64 { out.push(t) }
                         }
-                        .None => ()
+                        .None => {
+                            let mut_nm: str = optional_path_string(item.clone(), Option.Some("name".clone())) ?? "".clone()
+                            if mut_nm.len() == 0u64 { mut_nm = optional_path_string(item.clone(), Option.Some("title".clone())) ?? "".clone() }
+                            if mut_nm.len() == 0u64 { mut_nm = optional_path_string(item.clone(), Option.Some("tag".clone())) ?? "".clone() }
+                            let nt: str = mut_nm.trim().clone()
+                            if nt.len() > 0u64 { out.push(nt) }
+                        },
                     }
                 }
             } else {
@@ -594,6 +767,116 @@ fn optional_path_genres(v: std.json.Value, path: Option<str>) -> Vec<str> {
             }
         }
         .None => ()
+    }
+    out
+}
+
+fn optional_path_tags(v: std.json.Value, spec: JsonEndpointSpec) -> Vec<SourceTag> {
+    let out: Vec<SourceTag> = Vec.new<SourceTag>()
+    let p: str = match spec.tags_path.clone() {
+        .Some(x) => {
+            let t: str = x.trim().clone()
+            if t.len() == 0u64 { return out }
+            t
+        },
+        .None => return out,
+    }
+    let found: Option<std.json.Value> = json_get_path(v, p)
+    let raw: std.json.Value = match found {
+        .Some(x) => x,
+        .None => return out,
+    }
+    if raw.is_array() {
+        let n: u64 = raw.len()
+        for i in 0..n {
+            let entry: std.json.Value = raw.at(i) ?? std.json.Value.Null
+            let mut_name: str = ""
+            let mut_value: str = ""
+            let mut_group: str = ""
+            match spec.tag_name_path.clone() {
+                .Some(np) => {
+                    mut_name = optional_path_string(entry.clone(), Option.Some(np)) ?? "".clone()
+                    mut_value = optional_path_string(entry.clone(), spec.tag_value_path.clone()) ?? "".clone()
+                    mut_group = optional_path_string(entry.clone(), spec.tag_group_path.clone()) ?? "".clone()
+                },
+                .None => match json_scalar_string(entry.clone()) {
+                    .Some(s) => mut_name = s.trim().clone(),
+                    .None => {
+                        mut_name = optional_path_string(entry.clone(), Option.Some("name".clone())) ?? "".clone()
+                        if mut_name.len() == 0u64 { mut_name = optional_path_string(entry.clone(), Option.Some("value".clone())) ?? "".clone() }
+                        if mut_name.len() == 0u64 { mut_name = optional_path_string(entry.clone(), Option.Some("tag".clone())) ?? "".clone() }
+                        mut_value = optional_path_string(entry.clone(), Option.Some("value".clone())) ?? "".clone()
+                        mut_group = optional_path_string(entry.clone(), Option.Some("group".clone())) ?? "".clone()
+                    },
+                },
+            }
+            let name_t: str = mut_name.trim().clone()
+            if name_t.len() == 0u64 || name_t.len() > 120u64 { continue }
+            let val_t: str = if mut_value.trim().len() > 0u64 { mut_value.trim().clone() } else { name_t.clone() }
+            let grp_t: str = mut_group.trim().clone()
+            let mut_dup: bool = false
+            for j in 0..out.len() {
+                if out[j].name == name_t && out[j].group == grp_t { mut_dup = true }
+            }
+            if !mut_dup && out.len() < 120u64 {
+                out.push(SourceTag { name: name_t, value: val_t, group: grp_t })
+            }
+        }
+    } else {
+        match json_scalar_string(raw) {
+            .Some(s) => {
+                let parts: Vec<str> = s.split(",")
+                for i in 0..parts.len() {
+                    let name_t: str = parts[i].trim().clone()
+                    if name_t.len() > 0u64 && name_t.len() <= 120u64 && out.len() < 120u64 {
+                        out.push(SourceTag { name: name_t.clone(), value: name_t, group: "".clone() })
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+fn optional_path_string_list(v: std.json.Value, path: Option<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let p: str = match path {
+        .Some(x) => {
+            let t: str = x.trim().clone()
+            if t.len() == 0u64 { return out }
+            t
+        },
+        .None => return out,
+    }
+    match json_get_path(v, p) {
+        .Some(x) => {
+            if x.is_array() {
+                let n: u64 = x.len()
+                for i in 0..n {
+                    let item = x.at(i) ?? std.json.Value.Null
+                    match json_scalar_string(item) {
+                        .Some(raw) => {
+                            let t: str = raw.trim().clone()
+                            if t.len() > 0u64 && out.len() < 50u64 { out.push(t) }
+                        },
+                        .None => (),
+                    }
+                }
+            } else {
+                match json_scalar_string(x) {
+                    .Some(raw) => {
+                        let parts: Vec<str> = raw.split(",")
+                        for i in 0..parts.len() {
+                            let t: str = parts[i].trim().clone()
+                            if t.len() > 0u64 && out.len() < 50u64 { out.push(t) }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
     }
     out
 }
@@ -704,9 +987,19 @@ pub fn exec_search_json(source_id: str, body: str, spec: JsonEndpointSpec) -> Re
         let artist: str = optional_path_string(item, spec.artist_path.clone()) ?? "".clone()
         let status: str = optional_path_string(item, spec.status_path.clone()) ?? "".clone()
         let genres: Vec<str> = optional_path_genres(item, spec.genres_path.clone())
-        let url: str = match optional_path_string(item, spec.url_path.clone()) {
+        let tags: Vec<SourceTag> = optional_path_tags(item.clone(), spec.clone())
+        let language: str = optional_path_string(item.clone(), spec.language_path.clone()) ?? "".clone()
+        let item_type: str = optional_path_string(item.clone(), spec.item_type_path.clone()) ?? "".clone()
+        let published_at: str = optional_path_string(item.clone(), spec.published_at_path.clone()) ?? "".clone()
+        let url: str = match optional_path_string(item.clone(), spec.url_path.clone()) {
             .Some(v) => v,
-            .None => spec.url.clone(),
+            .None => match spec.url_template.clone() {
+                .Some(t) => match render_json_url_template(t, item.clone(), remote_id.clone()) {
+                    .Ok(v) => v,
+                    .Err(_) => "".clone(),
+                },
+                .None => "".clone(),
+            },
         }
         out.push(SourceSearchItem {
             source_id: source_id.clone(),
@@ -719,9 +1012,92 @@ pub fn exec_search_json(source_id: str, body: str, spec: JsonEndpointSpec) -> Re
             artist: artist,
             status: status,
             genres: genres,
+            tags: tags,
+            language: language,
+            item_type: item_type,
+            published_at: published_at,
         })
     }
     Result.Ok(out)
+}
+
+/// Executes a JSON detail descriptor against a recorded series response body.
+pub fn exec_detail_json(source_id: str, remote_id: str, body: str, spec: JsonEndpointSpec) -> Result<SourceSeriesDetail, str> {
+    let root: std.json.Value = match parse_json_body(body.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let mut_item: std.json.Value = root.clone()
+    if spec.items_path.trim().len() > 0u64 {
+        match json_get_path(root.clone(), spec.items_path.clone()) {
+            .Some(v) => {
+                if v.is_array() {
+                    if v.len() == 0u64 { return Result.Err("detail items_path is empty".clone()) }
+                    mut_item = v.at(0u64) ?? std.json.Value.Null
+                } else {
+                    mut_item = v
+                }
+            },
+            .None => (),
+        }
+    }
+    let item: std.json.Value = mut_item
+    let title: str = match optional_path_string(item.clone(), spec.title_path.clone()) {
+        .Some(t) => t,
+        .None => {
+            let found: str = "".clone()
+            for fi in 0..spec.title_fallback_paths.len() {
+                match optional_path_string(item.clone(), Option.Some(spec.title_fallback_paths[fi].clone())) {
+                    .Some(s) => { found = s; break },
+                    .None => (),
+                }
+            }
+            if found.len() == 0u64 { title_from_remote(remote_id.clone()) } else { found }
+        },
+    }
+    let cover_value: str = optional_path_string(item.clone(), spec.cover_path.clone()) ?? "".clone()
+    let cover_url: str = match spec.cover_url_template.clone() {
+        .Some(t) => if cover_value.len() > 0u64 { render_cover_url_template(t, remote_id.clone(), cover_value.clone()) } else { "".clone() },
+        .None => cover_value,
+    }
+    let url: str = match optional_path_string(item.clone(), spec.url_path.clone()) {
+        .Some(v) => v,
+        .None => match spec.url_template.clone() {
+            .Some(t) => match render_json_url_template(t, item.clone(), remote_id.clone()) {
+                .Ok(v) => v,
+                .Err(_) => "".clone(),
+            },
+            .None => "".clone(),
+        },
+    }
+    let alt_titles: str = source_filter_join_values(optional_path_string_list(item.clone(), spec.alt_titles_path.clone()), ", ".clone())
+    let external_links: str = source_filter_join_values(optional_path_string_list(item.clone(), spec.external_links_path.clone()), "\n".clone())
+    let content_rating: str = optional_path_string(item.clone(), spec.content_rating_path.clone()) ?? "".clone()
+    let rating: f64 = optional_path_f64(item.clone(), spec.rating_path.clone()) ?? 0.0
+    Result.Ok(SourceSeriesDetail {
+        source_id: source_id.clone(),
+        remote_id: remote_id.clone(),
+        title: title,
+        author: optional_path_string(item.clone(), spec.author_path.clone()) ?? "".clone(),
+        artist: optional_path_string(item.clone(), spec.artist_path.clone()) ?? "".clone(),
+        status: optional_path_string(item.clone(), spec.status_path.clone()) ?? "".clone(),
+        item_type: optional_path_string(item.clone(), spec.item_type_path.clone()) ?? "".clone(),
+        language: optional_path_string(item.clone(), spec.language_path.clone()) ?? "".clone(),
+        summary: optional_path_string(item.clone(), spec.summary_path.clone()) ?? "".clone(),
+        cover_url: cover_url,
+        url: url,
+        genres: optional_path_genres(item.clone(), spec.genres_path.clone()),
+        tags: optional_path_tags(item.clone(), spec.clone()),
+        published_at: optional_path_string(item.clone(), spec.published_at_path.clone()) ?? "".clone(),
+        alt_titles: alt_titles,
+        content_rating: content_rating,
+        external_links: external_links,
+        rating: rating,
+    })
+}
+
+fn title_from_remote(remote_id: str) -> str {
+    if remote_id.trim().len() > 0u64 { remote_id.trim().clone() } else { "(untitled)".clone() }
 }
 
 /// Executes a chapters JSON descriptor against a recorded response body.
@@ -962,7 +1338,7 @@ fn validate_template_url(label: str, raw: str, allowed_hosts: Vec<str>, cover_on
         }
         sub
     } else {
-        replace_template_tokens_for_validation(tpl, "test-value")
+        replace_template_tokens_for_validation(tpl, "")
     }
     match url_allowed_for_source(rendered, allowed_hosts) {
         .Ok(()) => Result.Ok(()),
@@ -1009,6 +1385,14 @@ fn validate_html_feed_spec(label: str, spec: HtmlEndpointSpec, allowed_hosts: Ve
     match validate_optional_selector(spec.artist_selector.clone(), "${label}.artist_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_selector(spec.status_selector.clone(), "${label}.status_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_selector(spec.genres_selector.clone(), "${label}.genres_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.tags_selector.clone(), "${label}.tags_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.language_selector.clone(), "${label}.language_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.item_type_selector.clone(), "${label}.item_type_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.published_at_selector.clone(), "${label}.published_at_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.alt_titles_selector.clone(), "${label}.alt_titles_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.content_rating_selector.clone(), "${label}.content_rating_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.external_links_selector.clone(), "${label}.external_links_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.rating_selector.clone(), "${label}.rating_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_selector(spec.url_selector.clone(), "${label}.url_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_attr(spec.id_attr.clone(), "${label}.id_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_attr(spec.title_attr.clone(), "${label}.title_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
@@ -1018,8 +1402,58 @@ fn validate_html_feed_spec(label: str, spec: HtmlEndpointSpec, allowed_hosts: Ve
     match validate_optional_attr(spec.artist_attr.clone(), "${label}.artist_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_attr(spec.status_attr.clone(), "${label}.status_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_attr(spec.genres_attr.clone(), "${label}.genres_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.tags_attr.clone(), "${label}.tags_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.language_attr.clone(), "${label}.language_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.item_type_attr.clone(), "${label}.item_type_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.published_at_attr.clone(), "${label}.published_at_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.alt_titles_attr.clone(), "${label}.alt_titles_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.content_rating_attr.clone(), "${label}.content_rating_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.external_links_attr.clone(), "${label}.external_links_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.rating_attr.clone(), "${label}.rating_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_attr(spec.url_attr.clone(), "${label}.url_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_html_id_transform(spec.id_transform.clone(), "${label}.id_transform") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    Result.Ok(())
+}
+
+fn validate_html_detail_spec(spec: HtmlEndpointSpec, allowed_hosts: Vec<str>) -> Result<(), str> {
+    match validate_html_endpoint_common("html_detail", spec.clone(), allowed_hosts) {
+        .Ok(()) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    match validate_optional_selector(spec.id_selector.clone(), "html_detail.id_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.title_selector.clone(), "html_detail.title_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.author_selector.clone(), "html_detail.author_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.cover_selector.clone(), "html_detail.cover_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.summary_selector.clone(), "html_detail.summary_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.artist_selector.clone(), "html_detail.artist_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.status_selector.clone(), "html_detail.status_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.genres_selector.clone(), "html_detail.genres_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.tags_selector.clone(), "html_detail.tags_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.language_selector.clone(), "html_detail.language_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.item_type_selector.clone(), "html_detail.item_type_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.published_at_selector.clone(), "html_detail.published_at_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.alt_titles_selector.clone(), "html_detail.alt_titles_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.content_rating_selector.clone(), "html_detail.content_rating_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.external_links_selector.clone(), "html_detail.external_links_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.rating_selector.clone(), "html_detail.rating_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.url_selector.clone(), "html_detail.url_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.id_attr.clone(), "html_detail.id_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.title_attr.clone(), "html_detail.title_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.author_attr.clone(), "html_detail.author_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.cover_attr.clone(), "html_detail.cover_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.summary_attr.clone(), "html_detail.summary_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.artist_attr.clone(), "html_detail.artist_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.status_attr.clone(), "html_detail.status_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.genres_attr.clone(), "html_detail.genres_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.tags_attr.clone(), "html_detail.tags_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.language_attr.clone(), "html_detail.language_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.item_type_attr.clone(), "html_detail.item_type_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.published_at_attr.clone(), "html_detail.published_at_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.alt_titles_attr.clone(), "html_detail.alt_titles_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.content_rating_attr.clone(), "html_detail.content_rating_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.external_links_attr.clone(), "html_detail.external_links_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.rating_attr.clone(), "html_detail.rating_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.url_attr.clone(), "html_detail.url_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     Result.Ok(())
 }
 
@@ -1041,6 +1475,22 @@ fn validate_json_search_spec(label: str, spec: JsonEndpointSpec, allowed_hosts: 
     match validate_optional_path(spec.artist_path.clone(), "${label}.artist_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_path(spec.status_path.clone(), "${label}.status_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_optional_path(spec.genres_path.clone(), "${label}.genres_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tags_path.clone(), "${label}.tags_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tag_name_path.clone(), "${label}.tag_name_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tag_value_path.clone(), "${label}.tag_value_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tag_group_path.clone(), "${label}.tag_group_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.language_path.clone(), "${label}.language_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.item_type_path.clone(), "${label}.item_type_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.alt_titles_path.clone(), "${label}.alt_titles_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.content_rating_path.clone(), "${label}.content_rating_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.external_links_path.clone(), "${label}.external_links_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.rating_path.clone(), "${label}.rating_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.url_path.clone(), "${label}.url_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.published_at_path.clone(), "${label}.published_at_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match spec.url_template {
+        .Some(raw) => match validate_template_url("${label}.url_template", raw, allowed_hosts.clone(), false) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
     for fi in 0..spec.title_fallback_paths.len() {
         let fp: str = spec.title_fallback_paths[fi].trim().clone()
         if fp.len() == 0u64 { return Result.Err("${label}.title_fallback_paths[${fi}] must not be empty".clone()) }
@@ -1127,6 +1577,44 @@ fn validate_source_filters(spec: SourceFilterSpec) -> Result<(), str> {
     match validate_filter_choices(spec.genres, "filters.genres") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_filter_choices(spec.statuses, "filters.statuses") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     match validate_filter_choices(spec.orders, "filters.orders") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_source_filter_fields(spec.fields) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    Result.Ok(())
+}
+
+fn validate_json_detail_spec(label: str, spec: JsonEndpointSpec, allowed_hosts: Vec<str>) -> Result<(), str> {
+    if spec.url.trim().len() == 0u64 { return Result.Err("${label}.url is required".clone()) }
+        if spec.items_path.trim().len() > 0u64 {
+        match validate_optional_path(Option.Some(spec.items_path.trim().clone()), "${label}.items_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    }
+    match validate_optional_path(spec.id_path.clone(), "${label}.id_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.title_path.clone(), "${label}.title_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.author_path.clone(), "${label}.author_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.cover_path.clone(), "${label}.cover_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.summary_path.clone(), "${label}.summary_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.artist_path.clone(), "${label}.artist_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.status_path.clone(), "${label}.status_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.genres_path.clone(), "${label}.genres_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tags_path.clone(), "${label}.tags_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tag_name_path.clone(), "${label}.tag_name_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tag_value_path.clone(), "${label}.tag_value_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tag_group_path.clone(), "${label}.tag_group_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.language_path.clone(), "${label}.language_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.item_type_path.clone(), "${label}.item_type_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.alt_titles_path.clone(), "${label}.alt_titles_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.content_rating_path.clone(), "${label}.content_rating_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.external_links_path.clone(), "${label}.external_links_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.rating_path.clone(), "${label}.rating_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.url_path.clone(), "${label}.url_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.published_at_path.clone(), "${label}.published_at_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match spec.cover_url_template {
+        .Some(raw) => match validate_template_url("${label}.cover_url_template", raw, allowed_hosts.clone(), true) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    match spec.url_template {
+        .Some(raw) => match validate_template_url("${label}.url_template", raw, allowed_hosts.clone(), false) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    match validate_endpoint_urls(label, spec.url.clone(), spec.fallback_urls, allowed_hosts) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
     Result.Ok(())
 }
 
@@ -1256,6 +1744,14 @@ pub fn validate_source_descriptor(desc: SourceDescriptor) -> Result<(), str> {
     }
     match desc.latest.clone() {
         .Some(spec) => match validate_json_search_spec("latest", spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    match desc.detail.clone() {
+        .Some(spec) => match validate_json_detail_spec("detail", spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    match desc.html_detail.clone() {
+        .Some(spec) => match validate_html_detail_spec(spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
         .None => (),
     }
 
@@ -1835,6 +2331,8 @@ pub struct SourcePluginView {
     pub allowed_hosts: Vec<str>,
     pub manifest: SourceManifest,
     pub filters: SourceFilterSpec,
+    pub saved_filters: Vec<SourceFilterValue> = [],
+    pub has_detail: bool = false,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1845,7 +2343,29 @@ fn normalize_filter_choices(choices: Vec<SourceFilterChoice>) -> Vec<SourceFilte
         let label: str = choices[i].label.trim().clone()
         let raw_value: str = choices[i].value.trim().clone()
         let value: str = if raw_value.len() == 0u64 { label.clone() } else { raw_value }
-        out.push(SourceFilterChoice { label: label, value: value })
+        out.push(SourceFilterChoice { label: label, value: value, group: choices[i].group.trim().clone() })
+    }
+    out
+}
+
+fn normalize_filter_defs(fields: Vec<SourceFilterDef>) -> Vec<SourceFilterDef> {
+    let out: Vec<SourceFilterDef> = Vec.with_capacity<SourceFilterDef>(fields.len())
+    for i in 0..fields.len() {
+        let d: SourceFilterDef = fields[i].clone()
+        let l: str = d.label.trim().clone()
+        out.push(SourceFilterDef {
+            key: d.key.trim().clone(),
+            label: if l.len() > 0u64 { l } else { d.key.trim().clone() },
+            kind: if d.kind.trim().len() > 0u64 { d.kind.trim().clone() } else { "select".clone() },
+            options: normalize_filter_choices(d.options),
+            default_value: d.default_value.trim().clone(),
+            placeholder: d.placeholder.trim().clone(),
+            group: d.group.trim().clone(),
+            param: d.param.trim().clone(),
+            exclude_param: d.exclude_param.trim().clone(),
+            repeat: d.repeat,
+            allow_custom: d.allow_custom,
+        })
     }
     out
 }
@@ -1855,14 +2375,28 @@ fn normalize_source_filters(spec: SourceFilterSpec) -> SourceFilterSpec {
         genres: normalize_filter_choices(spec.genres),
         statuses: normalize_filter_choices(spec.statuses),
         orders: normalize_filter_choices(spec.orders),
+        fields: normalize_filter_defs(spec.fields),
     }
 }
 
 pub fn source_view(s: StoredSource) -> SourcePluginView {
     let desc: Option<SourceDescriptor> = try { Option.Some(std.json.decode<SourceDescriptor>(s.descriptor_json.clone())?) } catch { _ => Option.None }
-    let filters: SourceFilterSpec = match desc {
-        .Some(d) => match d.filters { .Some(f) => normalize_source_filters(f), .None => SourceFilterSpec {} },
-        .None => SourceFilterSpec {},
+    let mut_filters: SourceFilterSpec = SourceFilterSpec {}
+    let mut_has_detail: bool = false
+    match desc {
+        .Some(d) => {
+            match d.filters.clone() { .Some(f) => mut_filters = normalize_source_filters(f), .None => () }
+            let dtype: str = source_descriptor_type(d.clone())
+            if d.detail is .Some(_) || d.html_detail is .Some(_) {
+                mut_has_detail = true
+            } else if dtype == "js" {
+                match d.script {
+                    .Some(code) => if code.contains("detail") { mut_has_detail = true },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
     }
     SourcePluginView {
         id: s.id.clone(),
@@ -1873,7 +2407,9 @@ pub fn source_view(s: StoredSource) -> SourcePluginView {
         enabled: s.enabled,
         allowed_hosts: s.allowed_hosts.clone(),
         manifest: s.manifest.clone(),
-        filters: filters,
+        filters: mut_filters,
+        saved_filters: Vec.new<SourceFilterValue>(),
+        has_detail: mut_has_detail,
         created_at: s.created_at,
         updated_at: s.updated_at,
     }

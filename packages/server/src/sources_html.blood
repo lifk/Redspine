@@ -1079,6 +1079,20 @@ pub struct HtmlEndpointSpec {
     pub status_attr: Option<str> = Option.None,
     pub genres_selector: Option<str> = Option.None,
     pub genres_attr: Option<str> = Option.None,
+    pub tags_selector: Option<str> = Option.None,
+    pub tags_attr: Option<str> = Option.None,
+    pub language_selector: Option<str> = Option.None,
+    pub language_attr: Option<str> = Option.None,
+    pub item_type_selector: Option<str> = Option.None,
+    pub item_type_attr: Option<str> = Option.None,
+    pub alt_titles_selector: Option<str> = Option.None,
+    pub alt_titles_attr: Option<str> = Option.None,
+    pub content_rating_selector: Option<str> = Option.None,
+    pub content_rating_attr: Option<str> = Option.None,
+    pub external_links_selector: Option<str> = Option.None,
+    pub external_links_attr: Option<str> = Option.None,
+    pub rating_selector: Option<str> = Option.None,
+    pub rating_attr: Option<str> = Option.None,
     pub number_selector: Option<str> = Option.None,
     pub number_attr: Option<str> = Option.None,
     pub label_selector: Option<str> = Option.None,
@@ -1180,6 +1194,49 @@ fn extract_root_or_selected_value(
         },
         .None => extract_node_value(nodes[root], attr_opt, default_attrs, text_fallback),
     }
+}
+
+fn extract_selected_values(
+    nodes: Vec<HtmlNode>,
+    root: u64,
+    selector_opt: Option<str>,
+    attr_opt: Option<str>,
+    max_items: u64,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match selector_opt {
+        .Some(raw) => {
+            let sel: str = raw.trim().clone()
+            if sel.len() == 0u64 { return out }
+            let matches: Vec<u64> = select_within(nodes.clone(), Option.Some(root), sel)
+            for mi in 0..matches.len() {
+                let val: str = extract_node_value(nodes[matches[mi]], attr_opt.clone(), Vec.new<str>(), true)
+                let parts: Vec<str> = val.split(",")
+                for pi in 0..parts.len() {
+                    let t: str = parts[pi].trim().clone()
+                    if t.len() == 0u64 || t.len() > 120u64 { continue }
+                    if out.len() >= max_items { return out }
+                    if !out.contains(t.clone()) { out.push(t) }
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+fn extract_selected_tags(
+    nodes: Vec<HtmlNode>,
+    root: u64,
+    selector_opt: Option<str>,
+    attr_opt: Option<str>,
+) -> Vec<SourceTag> {
+    let names: Vec<str> = extract_selected_values(nodes, root, selector_opt, attr_opt, 100u64)
+    let out: Vec<SourceTag> = Vec.with_capacity<SourceTag>(names.len())
+    for i in 0..names.len() {
+        out.push(SourceTag { name: names[i].clone(), value: names[i].clone(), group: "".clone() })
+    }
+    out
 }
 
 fn parse_f64_exact(raw: str) -> Option<f64> {
@@ -1346,13 +1403,11 @@ pub fn exec_search_html(source_id: str, html: str, spec: HtmlEndpointSpec) -> Re
         let summary: str = extract_selected_value(nodes, idx, spec.summary_selector.clone(), spec.summary_attr.clone(), Vec.new<str>(), true)
         let artist: str = extract_selected_value(nodes, idx, spec.artist_selector.clone(), spec.artist_attr.clone(), Vec.new<str>(), true)
         let status: str = extract_selected_value(nodes, idx, spec.status_selector.clone(), spec.status_attr.clone(), Vec.new<str>(), true)
-        let genres_raw: str = extract_selected_value(nodes, idx, spec.genres_selector.clone(), spec.genres_attr.clone(), Vec.new<str>(), true)
-        let genres: Vec<str> = Vec.new<str>()
-        let gparts = genres_raw.split(",")
-        for gi in 0..gparts.len() {
-            let gt = gparts[gi].trim().clone()
-            if gt.len() > 0u64 { genres.push(gt) }
-        }
+        let genres: Vec<str> = extract_selected_values(nodes.clone(), idx, spec.genres_selector.clone(), spec.genres_attr.clone(), 40u64)
+        let tags: Vec<SourceTag> = extract_selected_tags(nodes.clone(), idx, spec.tags_selector.clone(), spec.tags_attr.clone())
+        let language: str = extract_selected_value(nodes.clone(), idx, spec.language_selector.clone(), spec.language_attr.clone(), Vec.new<str>(), true)
+        let item_type: str = extract_selected_value(nodes.clone(), idx, spec.item_type_selector.clone(), spec.item_type_attr.clone(), Vec.new<str>(), true)
+        let published_at: str = extract_selected_value(nodes.clone(), idx, spec.published_at_selector.clone(), spec.published_at_attr.clone(), Vec.new<str>(), true)
         let url_raw: str = extract_root_or_selected_value(
             nodes,
             idx,
@@ -1361,7 +1416,7 @@ pub fn exec_search_html(source_id: str, html: str, spec: HtmlEndpointSpec) -> Re
             ["href".clone(), "src".clone()],
             true,
         )
-        let url: str = if url_raw.len() > 0u64 { resolve_url(base.clone(), url_raw) } else { spec.url.clone() }
+        let url: str = if url_raw.len() > 0u64 { resolve_url(base.clone(), url_raw) } else { "".clone() }
         let id_raw: str = extract_root_or_selected_value(
             nodes,
             idx,
@@ -1390,9 +1445,57 @@ pub fn exec_search_html(source_id: str, html: str, spec: HtmlEndpointSpec) -> Re
             artist: artist,
             status: status,
             genres: genres,
+            tags: tags,
+            language: language,
+            item_type: item_type,
+            published_at: published_at,
         })
     }
     Result.Ok(out)
+}
+
+/// Executes an HTML detail descriptor against a fetched series page body.
+pub fn exec_detail_html(source_id: str, remote_id: str, html: str, spec: HtmlEndpointSpec) -> Result<SourceSeriesDetail, str> {
+    let items_sel: str = match valid_items_selector(spec.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let nodes: Vec<HtmlNode> = parse_html(html)
+    let item_indices: Vec<u64> = select_nodes(nodes.clone(), items_sel)
+    if item_indices.len() == 0u64 { return Result.Err("html_detail items_selector matched no elements".clone()) }
+    let idx: u64 = item_indices[0]
+    let base: str = endpoint_base_url(spec.clone())
+    let title: str = extract_selected_value(nodes.clone(), idx, spec.title_selector.clone(), spec.title_attr.clone(), Vec.new<str>(), true)
+    let cover_raw: str = extract_selected_value(nodes.clone(), idx, spec.cover_selector.clone(), spec.cover_attr.clone(), ["data-src".clone(), "src".clone(), "href".clone()].to_vec(), true)
+    let cover_url: str = if cover_raw.len() > 0u64 { resolve_url(base.clone(), cover_raw) } else { "".clone() }
+    let url_raw: str = extract_selected_value(nodes.clone(), idx, spec.url_selector.clone(), spec.url_attr.clone(), ["href".clone()].to_vec(), true)
+    let url: str = if url_raw.len() > 0u64 { resolve_url(base.clone(), url_raw) } else { "".clone() }
+    let rating_raw: str = extract_selected_value(nodes.clone(), idx, spec.rating_selector.clone(), spec.rating_attr.clone(), Vec.new<str>(), true)
+    let rating: f64 = match parse_f64_exact(rating_raw.trim().clone()) {
+        .Some(v) => v,
+        .None => 0.0,
+    }
+    let resolved_title: str = if title.trim().len() > 0u64 { title } else { remote_id.trim().clone() }
+    Result.Ok(SourceSeriesDetail {
+        source_id: source_id.clone(),
+        remote_id: remote_id.clone(),
+        title: resolved_title,
+        author: extract_selected_value(nodes.clone(), idx, spec.author_selector.clone(), spec.author_attr.clone(), Vec.new<str>(), true),
+        artist: extract_selected_value(nodes.clone(), idx, spec.artist_selector.clone(), spec.artist_attr.clone(), Vec.new<str>(), true),
+        status: extract_selected_value(nodes.clone(), idx, spec.status_selector.clone(), spec.status_attr.clone(), Vec.new<str>(), true),
+        item_type: extract_selected_value(nodes.clone(), idx, spec.item_type_selector.clone(), spec.item_type_attr.clone(), Vec.new<str>(), true),
+        language: extract_selected_value(nodes.clone(), idx, spec.language_selector.clone(), spec.language_attr.clone(), Vec.new<str>(), true),
+        summary: extract_selected_value(nodes.clone(), idx, spec.summary_selector.clone(), spec.summary_attr.clone(), Vec.new<str>(), true),
+        cover_url: cover_url,
+        url: url,
+        genres: extract_selected_values(nodes.clone(), idx, spec.genres_selector.clone(), spec.genres_attr.clone(), 40u64),
+        tags: extract_selected_tags(nodes.clone(), idx, spec.tags_selector.clone(), spec.tags_attr.clone()),
+        published_at: extract_selected_value(nodes.clone(), idx, spec.published_at_selector.clone(), spec.published_at_attr.clone(), Vec.new<str>(), true),
+        alt_titles: extract_selected_value(nodes.clone(), idx, spec.alt_titles_selector.clone(), spec.alt_titles_attr.clone(), Vec.new<str>(), true),
+        content_rating: extract_selected_value(nodes.clone(), idx, spec.content_rating_selector.clone(), spec.content_rating_attr.clone(), Vec.new<str>(), true),
+        external_links: extract_selected_value(nodes.clone(), idx, spec.external_links_selector.clone(), spec.external_links_attr.clone(), Vec.new<str>(), true),
+        rating: rating,
+    })
 }
 
 /// Executes an HTML chapters descriptor against a fetched HTML response body.

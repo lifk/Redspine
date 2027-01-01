@@ -1,0 +1,630 @@
+/// Source metadata/tags, generic filter schema v2 parsing and client-side filter/detail helpers.
+namespace redspine_client.model
+
+pub fn source_tags_from_value(parent: std.json.Value, key: str) -> Vec<SourceTag> {
+    let out: Vec<SourceTag> = []
+    let arr = match parent.get_view(key) {
+        .Some(x) => x.clone(),
+        .None => return out,
+    }
+    if !(arr is .List) { return out }
+    let n = arr.len()
+    for i in 0..n {
+        let raw = arr.at(i) ?? std.json.Value.Null
+        let nm = field_str(raw, "name").trim().clone()
+        if nm.len() == 0u64 { continue }
+        let vraw = field_str(raw, "value").trim().clone()
+        let val = if vraw.len() > 0u64 { vraw } else { nm.clone() }
+        out.push(SourceTag { name: nm, value: val, group: field_str(raw, "group") })
+    }
+    out
+}
+
+pub fn source_filter_fields_from_value(parent: std.json.Value) -> Vec<SourceFilterDef> {
+    let out: Vec<SourceFilterDef> = []
+    let arr = match parent.get_view("fields") {
+        .Some(x) => x.clone(),
+        .None => return out,
+    }
+    if !(arr is .List) { return out }
+    let n = arr.len()
+    for i in 0..n {
+        let raw = arr.at(i) ?? std.json.Value.Null
+        let key = field_str(raw, "key").trim().clone()
+        if key.len() == 0u64 { continue }
+        let lraw = field_str(raw, "label").trim().clone()
+        let label = if lraw.len() > 0u64 { lraw } else { key.clone() }
+        let kraw = field_str(raw, "kind").trim().clone()
+        let kind = if kraw.len() > 0u64 { kraw } else { "select".clone() }
+        let options: Vec<SourceFilterChoice> = []
+        match raw.get_view("options") {
+            .Some(ov) => {
+                let opts = ov.clone()
+                if opts is .List {
+                    let on = opts.len()
+                    for oi in 0..on {
+                        let oraw = opts.at(oi) ?? std.json.Value.Null
+                        let ol = field_str(oraw, "label").trim().clone()
+                        if ol.len() == 0u64 { continue }
+                        let ovr = field_str(oraw, "value").trim().clone()
+                        let oval = if ovr.len() > 0u64 { ovr } else { ol.clone() }
+                        options.push(SourceFilterChoice { label: ol, value: oval, group: field_str(oraw, "group") })
+                    }
+                }
+            },
+            .None => (),
+        }
+        out.push(SourceFilterDef {
+            key: key,
+            label: label,
+            kind: kind,
+            options: options,
+            default_value: field_str(raw, "default"),
+            placeholder: field_str(raw, "placeholder"),
+            group: field_str(raw, "group"),
+            param: field_str(raw, "param"),
+            exclude_param: field_str(raw, "exclude_param"),
+            repeat: field_bool(raw, "repeat"),
+            allow_custom: field_bool(raw, "allow_custom"),
+        })
+    }
+    out
+}
+
+pub fn source_filter_values_from_value(parent: std.json.Value, key: str) -> Vec<SourceFilterValue> {
+    let out: Vec<SourceFilterValue> = []
+    let arr = match parent.get_view(key) {
+        .Some(x) => x.clone(),
+        .None => return out,
+    }
+    if !(arr is .List) { return out }
+    let n = arr.len()
+    for i in 0..n {
+        let raw = arr.at(i) ?? std.json.Value.Null
+        let fk = field_str(raw, "key").trim().clone()
+        if fk.len() == 0u64 { continue }
+        out.push(SourceFilterValue {
+            key: fk,
+            values: field_list(raw, "values"),
+            exclude: field_list(raw, "exclude"),
+            enabled: field_bool(raw, "enabled"),
+        })
+    }
+    out
+}
+
+fn parsed_series_detail_from_value(v: std.json.Value) -> Option<SourceSeriesDetail> {
+    let title = field_str(v, "title")
+    if title.len() == 0u64 { return Option.None }
+    Option.Some(SourceSeriesDetail {
+        source_id: field_str(v, "source_id"),
+        remote_id: field_str(v, "remote_id"),
+        title: title,
+        author: field_str(v, "author"),
+        artist: field_str(v, "artist"),
+        status: field_str(v, "status"),
+        item_type: field_str(v, "item_type"),
+        language: field_str(v, "language"),
+        summary: field_str(v, "summary"),
+        cover_url: field_str(v, "cover_url"),
+        url: field_str(v, "url"),
+        genres: field_list(v, "genres"),
+        tags: source_tags_from_value(v, "tags"),
+        published_at: field_str(v, "published_at"),
+        alt_titles: field_str(v, "alt_titles"),
+        content_rating: field_str(v, "content_rating"),
+        external_links: field_str(v, "external_links"),
+        rating: field_f64(v, "rating"),
+    })
+}
+
+pub fn parse_source_detail_body(body: str) -> Option<SourceSeriesDetail> {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return Option.None }
+    if v.get_view("detail") is .Some(dv) {
+        return parsed_series_detail_from_value(dv.clone())
+    }
+    parsed_series_detail_from_value(v)
+}
+
+/// Effective filter fields, synthesizing legacy genre/status/order selects for older descriptors.
+pub fn source_filter_fields_for(spec: SourceFilterSpec) -> Vec<SourceFilterDef> {
+    if spec.fields.len() > 0u64 { return spec.fields.clone() }
+    let out: Vec<SourceFilterDef> = []
+    if spec.genres.len() > 0u64 {
+        out.push(SourceFilterDef { key: "genre".clone(), label: "Genre".clone(), kind: "select".clone(), options: spec.genres.clone() })
+    }
+    if spec.statuses.len() > 0u64 {
+        out.push(SourceFilterDef { key: "status".clone(), label: "Status".clone(), kind: "select".clone(), options: spec.statuses.clone() })
+    }
+    if spec.orders.len() > 0u64 {
+        out.push(SourceFilterDef { key: "order".clone(), label: "Order".clone(), kind: "select".clone(), options: spec.orders.clone() })
+    }
+    out
+}
+
+pub fn source_active_filter_fields(m: Model) -> Vec<SourceFilterDef> {
+    let spec = active_source_filters(m)
+    source_filter_fields_for(spec)
+}
+
+pub fn source_filter_def_find_client(fields: Vec<SourceFilterDef>, key: str) -> Option<SourceFilterDef> {
+    for i in 0..fields.len() {
+        if fields[i].key == key { return Option.Some(fields[i].clone()) }
+    }
+    Option.None
+}
+
+pub fn source_filter_value_find(values: Vec<SourceFilterValue>, key: str) -> Option<SourceFilterValue> {
+    for i in 0..values.len() {
+        if values[i].key == key { return Option.Some(values[i].clone()) }
+    }
+    Option.None
+}
+
+pub fn source_filter_defaults(fields: Vec<SourceFilterDef>) -> Vec<SourceFilterValue> {
+    let out: Vec<SourceFilterValue> = []
+    for i in 0..fields.len() {
+        let d = fields[i].clone()
+        if d.default_value.trim().len() == 0u64 { continue }
+        if d.kind == "switch" {
+            let low = std.text.ascii_lower_str(d.default_value.trim().clone())
+            if low == "true" || low == "1" || low == "on" {
+                out.push(SourceFilterValue { key: d.key.clone(), values: ["true".clone()], enabled: true })
+            }
+        } else {
+            out.push(SourceFilterValue { key: d.key.clone(), values: [d.default_value.trim().clone()] })
+        }
+    }
+    out
+}
+
+/// Current schema-v2 selections (source_filter_values), with defaults for declared fields.
+pub fn active_source_filter_values(m: Model) -> Vec<SourceFilterValue> {
+    let fields = source_active_filter_fields(m)
+    let out: Vec<SourceFilterValue> = Vec.with_capacity<SourceFilterValue>(fields.len())
+    for i in 0..fields.len() {
+        let def = fields[i].clone()
+        match source_filter_value_find(m.source_filter_values.clone(), def.key.clone()) {
+            .Some(v) => out.push(v),
+            .None => {
+                if def.default_value.trim().len() > 0u64 {
+                    if def.kind == "switch" {
+                        let low = std.text.ascii_lower_str(def.default_value.trim().clone())
+                        if low == "true" || low == "1" || low == "on" {
+                            out.push(SourceFilterValue { key: def.key.clone(), values: ["true".clone()], enabled: true })
+                        }
+                    } else {
+                        out.push(SourceFilterValue { key: def.key.clone(), values: [def.default_value.trim().clone()] })
+                    }
+                }
+            },
+        }
+    }
+    out
+}
+
+pub fn source_filter_has_declared_fields(m: Model) -> bool {
+    active_source_filters(m).fields.len() > 0u64
+}
+
+pub fn active_source_filter_value_count(m: Model) -> u64 {
+    let fields = source_active_filter_fields(m)
+    let mut_n = 0u64
+    if !source_filter_has_declared_fields(m) {
+        if m.source_filter_genre.trim().len() > 0u64 { mut_n += 1u64 }
+        if m.source_filter_status.trim().len() > 0u64 { mut_n += 1u64 }
+        if m.source_filter_order.trim().len() > 0u64 { mut_n += 1u64 }
+        return mut_n
+    }
+    let vals = active_source_filter_values(m)
+    for i in 0..vals.len() {
+        let v = vals[i].clone()
+        if v.values.len() > 0u64 || v.exclude.len() > 0u64 || v.enabled { mut_n += 1u64 }
+    }
+    mut_n
+}
+
+pub fn source_filter_value_label(def: SourceFilterDef, value: str) -> str {
+    for i in 0..def.options.len() {
+        let o = def.options[i].clone()
+        let oval = if o.value.trim().len() > 0u64 { o.value.trim().clone() } else { o.label.trim().clone() }
+        if oval == value || o.label.trim() == value { return o.label.trim().clone() }
+    }
+    value.clone()
+}
+
+pub fn active_source_filters_summary_v2(m: Model) -> str {
+    if !source_filter_has_declared_fields(m) {
+        return active_source_filters_summary(m)
+    }
+    let fields = source_active_filter_fields(m)
+    let vals = active_source_filter_values(m)
+    let out = ""
+    for i in 0..vals.len() {
+        let v = vals[i].clone()
+        let def_opt = source_filter_def_find_client(fields.clone(), v.key.clone())
+        if def_opt is .None { continue }
+        let def = match def_opt {
+            .Some(d) => d,
+            .None => continue,
+        }
+        if v.values.len() == 0u64 && v.exclude.len() == 0u64 && !v.enabled { continue }
+        if out.len() > 0u64 { out.push(" · ") }
+        out.push(def.label.clone())
+        out.push(": ")
+        for vi in 0..v.values.len() {
+            if vi > 0u64 { out.push(", ") }
+            out.push(source_filter_value_label(def.clone(), v.values[vi].clone()))
+        }
+        if v.exclude.len() > 0u64 {
+            if v.values.len() > 0u64 { out.push("; ") }
+            out.push("exclude ")
+            for vi in 0..v.exclude.len() {
+                if vi > 0u64 { out.push(", ") }
+                out.push(source_filter_value_label(def.clone(), v.exclude[vi].clone()))
+            }
+        }
+        if v.enabled && v.values.len() == 0u64 { out.push("on") }
+    }
+    out
+}
+
+fn ensure_filter_value(mut m: Model, key: str) -> u64 {
+    for i in 0..m.source_filter_values.len() {
+        if m.source_filter_values[i].key == key { return i }
+    }
+    m.source_filter_values.push(SourceFilterValue { key: key.clone() })
+    m.source_filter_values.len() - 1u64
+}
+
+pub fn set_source_filter_select(mut m: Model, key: str, value: str) {
+    let idx = ensure_filter_value(mut m, key.clone())
+    let v = value.trim().clone()
+    if v.len() == 0u64 {
+        m.source_filter_values[idx].values = []
+    } else {
+        m.source_filter_values[idx].values = [v]
+    }
+}
+
+pub fn toggle_source_filter_multi(mut m: Model, key: str, value: str) {
+    let idx = ensure_filter_value(mut m, key.clone())
+    let v = value.trim().clone()
+    if v.len() == 0u64 { return }
+    let mut_found = false
+    let next: Vec<str> = []
+    for i in 0..m.source_filter_values[idx].values.len() {
+        let cur = m.source_filter_values[idx].values[i].clone()
+        if cur == v {
+            mut_found = true
+        } else {
+            next.push(cur)
+        }
+    }
+    if !mut_found { next.push(v) }
+    m.source_filter_values[idx].values = next
+}
+
+/// Toggle include -> exclude -> off for tristate option chips.
+pub fn cycle_source_filter_tristate(mut m: Model, key: str, value: str) {
+    let idx = ensure_filter_value(mut m, key.clone())
+    let v = value.trim().clone()
+    if v.len() == 0u64 { return }
+    let in_vals = false
+    let in_ex = false
+    for i in 0..m.source_filter_values[idx].values.len() {
+        if m.source_filter_values[idx].values[i] == v { in_vals = true }
+    }
+    for i in 0..m.source_filter_values[idx].exclude.len() {
+        if m.source_filter_values[idx].exclude[i] == v { in_ex = true }
+    }
+    let next_inc: Vec<str> = []
+    let next_ex: Vec<str> = []
+    for i in 0..m.source_filter_values[idx].values.len() {
+        if m.source_filter_values[idx].values[i] != v { next_inc.push(m.source_filter_values[idx].values[i].clone()) }
+    }
+    for i in 0..m.source_filter_values[idx].exclude.len() {
+        if m.source_filter_values[idx].exclude[i] != v { next_ex.push(m.source_filter_values[idx].exclude[i].clone()) }
+    }
+    if !in_vals && !in_ex {
+        next_inc.push(v)
+    } else if in_vals {
+        next_ex.push(v)
+    }
+    m.source_filter_values[idx].values = next_inc
+    m.source_filter_values[idx].exclude = next_ex
+}
+
+pub fn toggle_source_filter_switch(mut m: Model, key: str) {
+    let idx = ensure_filter_value(mut m, key.clone())
+    let on = !m.source_filter_values[idx].enabled
+    m.source_filter_values[idx].enabled = on
+    if on { m.source_filter_values[idx].values = ["true".clone()] } else { m.source_filter_values[idx].values = [] }
+}
+
+pub fn source_filter_text_edit(mut m: Model, key: str) {
+    let fields = source_active_filter_fields(m)
+    let k = key.trim().clone()
+    if source_filter_def_find_client(fields, k.clone()) is .None { return }
+    m.source_filter_text_key = k.clone()
+    let cur = match source_filter_value_find(m.source_filter_values.clone(), k.clone()) {
+        .Some(v) => if v.values.len() > 0u64 { v.values[0].clone() } else { "".clone() },
+        .None => "".clone()
+    }
+    m.source_filter_text_draft = cur
+}
+
+pub fn source_filter_text_draft(mut m: Model, value: str) {
+    m.source_filter_text_draft = value.clone()
+}
+
+pub fn source_filter_text_commit(mut m: Model) {
+    let key = m.source_filter_text_key.trim().clone()
+    if key.len() == 0u64 { return }
+    let fields = source_active_filter_fields(m)
+    let def_opt = source_filter_def_find_client(fields, key.clone())
+    if def_opt is .None { return }
+    let def = def_opt ?? SourceFilterDef {}
+    let raw = m.source_filter_text_draft.trim().clone()
+    let idx = ensure_filter_value(mut m, key.clone())
+    if def.kind == "multi_text" {
+        if raw.len() == 0u64 { return }
+        let next: Vec<str> = m.source_filter_values[idx].values.clone()
+        let parts = raw.split(",")
+        for pi in 0..parts.len() {
+            let tok = parts[pi].trim().clone()
+            if tok.len() == 0u64 { continue }
+            let mut_dup = false
+            for j in 0..next.len() { if next[j] == tok { mut_dup = true } }
+            if !mut_dup && next.len() < 20u64 { next.push(tok) }
+        }
+        m.source_filter_values[idx].values = next
+        m.source_filter_text_draft = "".clone()
+    } else {
+        if raw.len() == 0u64 { m.source_filter_values[idx].values = [] } else { m.source_filter_values[idx].values = [raw] }
+        m.source_filter_text_key = "".clone()
+        m.source_filter_text_draft = "".clone()
+    }
+}
+
+pub fn source_filter_text_clear(mut m: Model, key: str) {
+    let idx = ensure_filter_value(mut m, key.clone())
+    m.source_filter_values[idx].values = []
+    m.source_filter_values[idx].exclude = []
+    m.source_filter_text_key = "".clone()
+    m.source_filter_text_draft = "".clone()
+}
+
+pub fn load_source_filter_state(mut m: Model, sid: str) {
+    m.source_filter_genre = ""
+    m.source_filter_status = ""
+    m.source_filter_order = ""
+    m.source_filter_values = []
+    m.source_filter_text_key = ""
+    m.source_filter_text_draft = ""
+    let n = m.sources.len()
+    let found = false
+    let saved: Vec<SourceFilterValue> = []
+    for i in 0..n {
+        if m.sources[i].id == sid {
+            saved = m.sources[i].saved_filters.clone()
+            found = true
+        }
+    }
+    if !found { return }
+    if source_filter_has_declared_fields(m.clone()) {
+        // Copy saved values, then defaults are resolved dynamically by active_source_filter_values.
+        m.source_filter_values = saved
+    } else {
+        for i in 0..saved.len() {
+            if saved[i].values.len() == 0u64 { continue }
+            if saved[i].key == "genre" { m.source_filter_genre = saved[i].values[0].clone() }
+            if saved[i].key == "status" { m.source_filter_status = saved[i].values[0].clone() }
+            if saved[i].key == "order" { m.source_filter_order = saved[i].values[0].clone() }
+        }
+    }
+}
+
+pub fn source_filter_values_value(filters: Vec<SourceFilterValue>) -> std.json.Value {
+    let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..filters.len() {
+        let f = filters[i].clone()
+        let o = std.json.object()
+        o.push("key", json_str(f.key))
+        let vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for vi in 0..f.values.len() { std.buf.push(mut vals, json_str(f.values[vi].clone())) }
+        o.push("values", std.json.Value.List { items: move vals })
+        let ex: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for vi in 0..f.exclude.len() { std.buf.push(mut ex, json_str(f.exclude[vi].clone())) }
+        o.push("exclude", std.json.Value.List { items: move ex })
+        o.push("enabled", std.json.Value.Bool { value: f.enabled })
+        std.buf.push(mut arr, o.finish())
+    }
+    std.json.Value.List { items: move arr }
+}
+
+pub fn source_filter_values_json(filters: Vec<SourceFilterValue>) -> str {
+    source_filter_values_value(filters).encode()
+}
+
+pub fn source_effective_item(m: Model, chosen: SourceSearchResult) -> SourceSearchResult {
+    let mut_out = chosen.clone()
+    match m.source_detail.clone() {
+        .Some(d) => {
+            if d.remote_id == chosen.remote_id || (d.remote_id.len() == 0u64 && m.source_detail_remote_id == chosen.remote_id) {
+                if d.source_id.len() > 0u64 { mut_out.source_id = d.source_id.clone() }
+                if d.title.len() > 0u64 { mut_out.title = d.title.clone() }
+                if d.author.len() > 0u64 { mut_out.author = d.author.clone() }
+                if d.artist.len() > 0u64 { mut_out.artist = d.artist.clone() }
+                if d.status.len() > 0u64 { mut_out.status = d.status.clone() }
+                if d.language.len() > 0u64 { mut_out.language = d.language.clone() }
+                if d.item_type.len() > 0u64 { mut_out.item_type = d.item_type.clone() }
+                if d.summary.len() > 0u64 { mut_out.summary = d.summary.clone() }
+                if d.cover_url.len() > 0u64 { mut_out.cover_url = d.cover_url.clone() }
+                if d.url.len() > 0u64 { mut_out.url = d.url.clone() }
+                if d.genres.len() > 0u64 { mut_out.genres = d.genres.clone() }
+                if d.tags.len() > 0u64 { mut_out.tags = d.tags.clone() }
+                if d.published_at.len() > 0u64 { mut_out.published_at = d.published_at.clone() }
+                if d.alt_titles.len() > 0u64 { mut_out.alt_titles = d.alt_titles.clone() }
+                if d.content_rating.len() > 0u64 { mut_out.content_rating = d.content_rating.clone() }
+                if d.external_links.len() > 0u64 { mut_out.external_links = d.external_links.clone() }
+                if d.rating > 0.0 { mut_out.rating = d.rating }
+            }
+        },
+        .None => (),
+    }
+    mut_out
+}
+
+pub fn Model.apply_source_filter_select(mut m: Model, key: str, value: str) {
+    set_source_filter_select(mut m, key, value)
+}
+
+pub fn Model.toggle_source_filter_option(mut m: Model, key: str, value: str) {
+    toggle_source_filter_multi(mut m, key, value)
+}
+
+pub fn Model.cycle_source_filter_exclusion(mut m: Model, key: str, value: str) {
+    cycle_source_filter_tristate(mut m, key, value)
+}
+
+pub fn Model.toggle_source_filter_bool(mut m: Model, key: str) {
+    toggle_source_filter_switch(mut m, key)
+}
+
+pub fn Model.begin_source_filter_text(mut m: Model, key: str) {
+    source_filter_text_edit(mut m, key)
+}
+
+pub fn Model.update_source_filter_text_draft(mut m: Model, value: str) {
+    source_filter_text_draft(mut m, value)
+}
+
+pub fn Model.commit_source_filter_text(mut m: Model) {
+    source_filter_text_commit(mut m)
+}
+
+pub fn Model.clear_source_filter_text(mut m: Model, key: str) {
+    source_filter_text_clear(mut m, key)
+}
+
+pub fn Model.activate_source_tag(mut m: Model, name: str, value: str) {
+    click_source_tag(mut m, name, value)
+}
+
+pub fn Model.persist_source_filters(mut m: Model) {
+    if !source_filter_has_declared_fields(m) { return }
+    let sid = m.source_active_id.trim().clone()
+    if sid.len() == 0u64 { return }
+    let vals = active_source_filter_values(m.clone())
+    let body = source_filters_body(vals)
+    let _ = m.outbox.enqueue("PUT", source_filters_path(sid), body, m.csrf.clone(), .SourceFiltersSave)
+}
+
+pub fn Model.on_source_filters_save(mut m: Model, status: u32, body: str) {
+    let _ = status
+    let _ = body
+}
+
+pub fn Model.request_source_detail(mut m: Model) {
+    if m.source_detail_busy { return }
+    let sid = m.source_active_id.trim().clone()
+    let rid = m.source_selected_remote_id.trim().clone()
+    if sid.len() == 0u64 || rid.len() == 0u64 { return }
+    let has_detail = false
+    let n = m.sources.len()
+    for i in 0..n {
+        if m.sources[i].id == sid && m.sources[i].has_detail { has_detail = true }
+    }
+    if !has_detail {
+        m.source_detail = Option.None
+        m.source_detail_remote_id = rid
+        return
+    }
+    let mut_url = "".clone()
+    for i in 0..m.source_results.len() {
+        if m.source_results[i].remote_id == rid { mut_url = m.source_results[i].url.clone() }
+    }
+    m.source_detail_busy = true
+    m.source_detail_error = ""
+    let body = source_details_body(rid.clone(), mut_url)
+    let req_id = m.outbox.enqueue("POST", source_details_path(sid), body, m.csrf.clone(), .SourceDetail)
+    if req_id == 0u64 {
+        m.source_detail_busy = false
+        m.source_detail_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.on_source_detail(mut m: Model, status: u32, body: str) {
+    m.source_detail_busy = false
+    if status == 200u32 {
+        match parse_source_detail_body(body) {
+            .Some(d) => {
+                let mut_d = d
+                if mut_d.remote_id.len() == 0u64 { mut_d.remote_id = m.source_selected_remote_id.clone() }
+                if mut_d.source_id.len() == 0u64 { mut_d.source_id = m.source_active_id.clone() }
+                m.source_detail_remote_id = mut_d.remote_id.clone()
+                m.source_detail = Option.Some(mut_d)
+                m.source_detail_error = ""
+            },
+            .None => {
+                m.source_detail_error = "Could not read source details"
+            },
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    if status == 404u32 {
+        // Source has no detail hook; the search/feed item is still shown.
+        m.source_detail_error = ""
+        return
+    }
+    m.source_detail_error = problem_message(status, body, "Could not load source details")
+}
+
+/// Applies a tag click: matching source filter options toggle; otherwise runs a source search term.
+pub fn click_source_tag(mut m: Model, name: str, value: str) {
+    let term = if value.trim().len() > 0u64 { value.trim().clone() } else { name.trim().clone() }
+    if term.len() == 0u64 { return }
+    let fields = source_active_filter_fields(m)
+    let low = std.text.ascii_lower_str(term.clone())
+    for i in 0..fields.len() {
+        let def = fields[i].clone()
+        if def.kind != "multi" && def.kind != "tristate" && def.kind != "select" { continue }
+        for oi in 0..def.options.len() {
+            let opt = def.options[oi].clone()
+            let oval = if opt.value.trim().len() > 0u64 { opt.value.trim().clone() } else { opt.label.trim().clone() }
+            if oval == term || std.text.ascii_lower_str(oval.clone()) == low || std.text.ascii_lower_str(opt.label.trim().clone()) == low {
+                if def.kind == "select" {
+                    set_source_filter_select(mut m, def.key.clone(), oval)
+                } else if def.kind == "multi" {
+                    toggle_source_filter_multi(mut m, def.key.clone(), oval)
+                } else {
+                    cycle_source_filter_tristate(mut m, def.key.clone(), oval)
+                }
+                m.source_selected_remote_id = ""
+                m.source_detail = Option.None
+                m.source_detail_remote_id = ""
+                m.source_filter_sheet_open = false
+                if m.source_browse_tab == "search" && m.source_search_query.trim().len() > 0u64 {
+                    m.search_source()
+                } else {
+                    let feed = if m.source_browse_tab == "latest" { "latest".clone() } else { "popular".clone() }
+                    m.load_source_feed(feed, 1u64)
+                }
+                return
+            }
+        }
+    }
+    // No filter option matches: source-native query term (namespaced Hitomi terms work as-is).
+    m.source_search_query = term
+    m.source_browse_tab = "search".clone()
+    m.source_selected_remote_id = ""
+    m.source_detail = Option.None
+    m.source_detail_remote_id = ""
+    m.source_filter_sheet_open = false
+    m.search_source()
+}

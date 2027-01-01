@@ -26,6 +26,8 @@ pub struct SourceJsContext {
     pub remote_id: str = "",
     pub chapter_id: str = "",
     pub series_id: str = "",
+    pub url: str = "",
+    @std.Json(rename: "filters") pub filters_json: str = "{}",
 }
 
 pub enum SourceJsError {
@@ -799,10 +801,11 @@ pub layer RedspineJsHost: ps.Host needs { JsFetchCtrl, ServerEnv, std.sys.Clock,
 /// Wraps a plugin script with the standard Redspine JS plugin entry-point harness.
 pub fn wrap_source_js_script(script: str, ctx: SourceJsContext) -> str {
     let ctx_json: str = std.json.encode<SourceJsContext>(ctx)
-    let b: std.text.Builder = std.text.Builder.with_capacity(script.len() + ctx_json.len() + 512u64)
-    b.push_str("const __rs_ctx = Object.freeze(")
+    let b: std.text.Builder = std.text.Builder.with_capacity(script.len() + ctx_json.len() + 640u64)
+    b.push_str("const __rs_ctx_raw = Object.freeze(")
     b.push_str(ctx_json)
     b.push_str(");\n")
+    b.push_str("const __rs_ctx = Object.freeze(Object.assign({}, __rs_ctx_raw, { filters: JSON.parse(__rs_ctx_raw.filters || '{}') }));\n")
     b.push_str(script)
     b.push_str("\nconst __rs_op = __rs_ctx.op;\n")
     b.push_str("const __rs_p = (typeof plugin === \"object\" && plugin !== null) ? plugin : null;\n")
@@ -931,6 +934,76 @@ fn js_val_str_list(obj: std.json.Value, key: str) -> Vec<str> {
     out
 }
 
+fn js_val_tags(obj: std.json.Value, key: str, default_group: str) -> Vec<SourceTag> {
+    let out: Vec<SourceTag> = Vec.new<SourceTag>()
+    let v: std.json.Value = obj.get(key) ?? std.json.Value.Null
+    if !v.is_array() { return out }
+    let n: u64 = v.len()
+    for i in 0..n {
+        let item: std.json.Value = v.at(i) ?? std.json.Value.Null
+        let mut_name: str = ""
+        let mut_value: str = ""
+        let mut_group: str = default_group.clone()
+        match json_scalar_string(item.clone()) {
+            .Some(s) => {
+                mut_name = s.trim().clone()
+                mut_value = mut_name.clone()
+            },
+            .None => {
+                mut_name = js_val_str(item.clone(), "name")
+                if mut_name.len() == 0u64 { mut_name = js_val_str(item.clone(), "tag") }
+                mut_value = js_val_str(item.clone(), "value")
+                let g: str = js_val_str(item.clone(), "group")
+                if g.len() > 0u64 { mut_group = g }
+            },
+        }
+        let nm: str = mut_name.trim().clone()
+        if nm.len() == 0u64 || nm.len() > 120u64 || out.len() >= 120u64 { continue }
+        let val: str = if mut_value.trim().len() > 0u64 { mut_value.trim().clone() } else { nm.clone() }
+        let mut_dup: bool = false
+        for j in 0..out.len() {
+            if out[j].name == nm && out[j].group == mut_group { mut_dup = true }
+        }
+        if !mut_dup { out.push(SourceTag { name: nm, value: val, group: mut_group }) }
+    }
+    out
+}
+
+fn parse_js_search_item_value(source_id: str, item: std.json.Value) -> Option<SourceSearchItem> {
+    let remote_id_raw: str = js_val_str(item.clone(), "id")
+    let remote_id: str = if remote_id_raw.len() > 0u64 { remote_id_raw } else { js_val_str(item.clone(), "remote_id") }
+    let title: str = js_val_str(item.clone(), "title")
+    if remote_id.len() == 0u64 || title.len() == 0u64 { return Option.None }
+    let author: str = js_val_str(item.clone(), "author")
+    let artist: str = js_val_str(item.clone(), "artist")
+    let mut_author: str = author
+    if mut_author.len() == 0u64 && artist.len() > 0u64 { mut_author = artist.clone() }
+    let cover_url_raw: str = js_val_str(item.clone(), "cover_url")
+    let cover_url: str = if cover_url_raw.len() > 0u64 { cover_url_raw } else { js_val_str(item.clone(), "cover") }
+    let summary: str = js_val_str(item.clone(), "summary")
+    let url: str = js_val_str(item.clone(), "url")
+    let status: str = js_val_str(item.clone(), "status")
+    let mut_type: str = js_val_str(item.clone(), "item_type")
+    if mut_type.len() == 0u64 { mut_type = js_val_str(item.clone(), "type") }
+    Option.Some(SourceSearchItem {
+        source_id: source_id.clone(),
+        remote_id: remote_id,
+        title: title,
+        author: mut_author,
+        cover_url: cover_url,
+        summary: summary,
+        url: url,
+        in_library: false,
+        artist: artist,
+        status: status,
+        genres: js_val_str_list(item.clone(), "genres"),
+        tags: js_val_tags(item.clone(), "tags", "Tags".clone()),
+        language: js_val_str(item.clone(), "language"),
+        item_type: mut_type,
+        published_at: js_val_str(item, "published_at"),
+    })
+}
+
 /// Parses normalized JSON array output from a JS plugin's `search`/`popular`/`latest`.
 pub fn parse_js_search_items(source_id: str, json_text: str) -> Result<Vec<SourceSearchItem>, str> {
     let root: std.json.Value = try { std.json.decode<std.json.Value>(json_text.clone())? } catch { _ => return Result.Err("JS search result is not valid JSON".clone()) }
@@ -942,36 +1015,68 @@ pub fn parse_js_search_items(source_id: str, json_text: str) -> Result<Vec<Sourc
     let seen: Vec<str> = Vec.with_capacity<str>(n)
     for i in 0..n {
         let item: std.json.Value = root.at(i) ?? std.json.Value.Null
-        let remote_id: str = js_val_str(item, "id")
-        if remote_id.len() == 0u64 { remote_id = js_val_str(item, "remote_id") }
-        let title: str = js_val_str(item, "title")
-        if remote_id.len() == 0u64 || title.len() == 0u64 { continue }
-        if seen.contains(remote_id.clone()) { continue }
-        seen.push(remote_id.clone())
-        let author: str = js_val_str(item, "author")
-        let artist: str = js_val_str(item, "artist")
-        if author.len() == 0u64 && artist.len() > 0u64 { author = artist.clone() }
-        let cover_url: str = js_val_str(item, "cover_url")
-        if cover_url.len() == 0u64 { cover_url = js_val_str(item, "cover") }
-        let summary: str = js_val_str(item, "summary")
-        let url: str = js_val_str(item, "url")
-        let status: str = js_val_str(item, "status")
-        let genres: Vec<str> = js_val_str_list(item, "genres")
-        out.push(SourceSearchItem {
-            source_id: source_id.clone(),
-            remote_id: remote_id,
-            title: title,
-            author: author,
-            cover_url: cover_url,
-            summary: summary,
-            url: url,
-            in_library: false,
-            artist: artist,
-            status: status,
-            genres: genres,
-        })
+        match parse_js_search_item_value(source_id.clone(), item) {
+            .Some(parsed) => {
+                if seen.contains(parsed.remote_id.clone()) { continue }
+                seen.push(parsed.remote_id.clone())
+                out.push(parsed)
+            },
+            .None => continue,
+        }
     }
     Result.Ok(out)
+}
+
+/// Parses a JS plugin's `detail` object (or single-element array) into a series detail.
+pub fn parse_js_detail(source_id: str, remote_id: str, json_text: str) -> Result<SourceSeriesDetail, str> {
+    let root: std.json.Value = try { std.json.decode<std.json.Value>(json_text.clone())? } catch { _ => return Result.Err("JS detail result is not valid JSON".clone()) }
+    let mut_item: std.json.Value = root.clone()
+    if root.is_array() {
+        if root.len() == 0u64 { return Result.Err("JS detail result is empty".clone()) }
+        mut_item = root.at(0u64) ?? std.json.Value.Null
+    }
+    let mut_parsed: Option<SourceSearchItem> = parse_js_search_item_value(source_id.clone(), mut_item.clone())
+    let base: SourceSearchItem = match mut_parsed {
+        .Some(v) => {
+            let p = v
+            if p.remote_id.len() == 0u64 { p.remote_id = remote_id.clone() }
+            if p.title.len() == 0u64 { p.title = remote_id.clone() }
+            p
+        },
+        .None => SourceSearchItem {
+            source_id: source_id.clone(),
+            remote_id: remote_id.clone(),
+            title: remote_id.clone(),
+            author: "".clone(),
+            cover_url: "".clone(),
+            summary: "".clone(),
+            url: "".clone(),
+        },
+    }
+    let alt_titles: str = js_val_str(mut_item.clone(), "alt_titles")
+    let content_rating: str = js_val_str(mut_item.clone(), "content_rating")
+    let external_links: str = js_val_str(mut_item.clone(), "external_links")
+    let rating: f64 = js_val_opt_f64(mut_item.clone(), "rating") ?? 0.0
+    Result.Ok(SourceSeriesDetail {
+        source_id: base.source_id,
+        remote_id: base.remote_id,
+        title: base.title,
+        author: base.author,
+        artist: base.artist,
+        status: base.status,
+        item_type: base.item_type,
+        language: base.language,
+        summary: base.summary,
+        cover_url: base.cover_url,
+        url: base.url,
+        genres: base.genres,
+        tags: base.tags,
+        published_at: base.published_at,
+        alt_titles: alt_titles,
+        content_rating: content_rating,
+        external_links: external_links,
+        rating: rating,
+    })
 }
 
 /// Parses normalized JSON array output from a JS plugin's `chapters`.
@@ -1035,17 +1140,20 @@ pub fn exec_js_search(
     source: StoredSource,
     desc: SourceDescriptor,
     query: str,
+    page: u64,
     genre: str,
     status: str,
     order: str,
+    filters_json: str,
 ) -> Result<Vec<SourceSearchItem>, SourceJsError> needs { ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
     let ctx: SourceJsContext = SourceJsContext {
         op: "search".clone(),
         query: query.clone(),
-        page: 1u64,
+        page: if page == 0u64 { 1u64 } else { page },
         genre: genre.clone(),
         status: status.clone(),
         order: order.clone(),
+        filters_json: filters_json.clone(),
     }
     let raw: str = match run_source_js_live(source.clone(), desc, ctx) {
         .Ok(s) => s,
@@ -1065,6 +1173,7 @@ pub fn exec_js_feed(
     genre: str,
     status: str,
     order: str,
+    filters_json: str,
 ) -> Result<Vec<SourceSearchItem>, SourceJsError> needs { ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
     let ctx: SourceJsContext = SourceJsContext {
         op: feed.clone(),
@@ -1072,6 +1181,7 @@ pub fn exec_js_feed(
         genre: genre.clone(),
         status: status.clone(),
         order: order.clone(),
+        filters_json: filters_json.clone(),
     }
     let raw: str = match run_source_js_live(source.clone(), desc, ctx) {
         .Ok(s) => s,
@@ -1080,6 +1190,27 @@ pub fn exec_js_feed(
     match parse_js_search_items(source.id.clone(), raw) {
         .Ok(items) => Result.Ok(items),
         .Err(d) => Result.Err(SourceJsError.Parse { detail: d }),
+    }
+}
+
+pub fn exec_js_detail(
+    source: StoredSource,
+    desc: SourceDescriptor,
+    remote_id: str,
+    url: str,
+) -> Result<SourceSeriesDetail, SourceJsError> needs { ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let ctx: SourceJsContext = SourceJsContext {
+        op: "detail".clone(),
+        remote_id: remote_id.clone(),
+        url: url.clone(),
+    }
+    let raw: str = match run_source_js_live(source.clone(), desc, ctx) {
+        .Ok(s) => s,
+        .Err(e) => return Result.Err(e),
+    }
+    match parse_js_detail(source.id.clone(), remote_id, raw) {
+        .Ok(d) => Result.Ok(d),
+        .Err(detail) => Result.Err(SourceJsError.Parse { detail: detail }),
     }
 }
 

@@ -41,6 +41,19 @@ pub struct SourcePagesResponse {
 }
 
 @derive(std.Json)
+pub struct SourceDetailsResponse {
+    pub source_id: str,
+    pub detail: SourceSeriesDetail,
+    pub cached: bool = false,
+}
+
+@derive(std.Json)
+pub struct SourceFilterStateResponse {
+    pub source_id: str,
+    pub filters: Vec<SourceFilterValue>,
+}
+
+@derive(std.Json)
 struct SourceInstallRequest {
     pub manifest: SourceManifestSpec,
     pub search: Option<JsonEndpointSpec> = Option.None,
@@ -53,6 +66,8 @@ struct SourceInstallRequest {
     pub html_latest: Option<HtmlEndpointSpec> = Option.None,
     pub html_chapters: Option<HtmlEndpointSpec> = Option.None,
     pub html_pages: Option<HtmlEndpointSpec> = Option.None,
+    pub detail: Option<JsonEndpointSpec> = Option.None,
+    pub html_detail: Option<HtmlEndpointSpec> = Option.None,
     pub filters: Option<SourceFilterSpec> = Option.None,
     pub script: Option<str> = Option.None,
     pub enabled: Option<bool> = Option.None,
@@ -67,9 +82,11 @@ struct SourceToggleRequest {
 @derive(std.Json)
 struct SourceSearchRequest {
     pub query: Option<str> = Option.None,
+    pub page: Option<u64> = Option.None,
     pub genre: Option<str> = Option.None,
     pub status: Option<str> = Option.None,
     pub order: Option<str> = Option.None,
+    pub filters: Option<Vec<SourceFilterValue>> = Option.None,
 }
 
 @derive(std.Json)
@@ -78,6 +95,19 @@ struct SourceFeedRequest {
     pub genre: Option<str> = Option.None,
     pub status: Option<str> = Option.None,
     pub order: Option<str> = Option.None,
+    pub filters: Option<Vec<SourceFilterValue>> = Option.None,
+}
+
+@derive(std.Json)
+struct SourceDetailsRequest {
+    pub remote_id: Option<str> = Option.None,
+    pub id: Option<str> = Option.None,
+    pub url: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct SourceFilterSaveRequest {
+    pub filters: Option<Vec<SourceFilterValue>> = Option.None,
 }
 
 fn source_filter_request_value(raw: Option<str>, label: str) -> Result<str, http.Response> {
@@ -262,9 +292,95 @@ fn source_items_with_library(items: Vec<SourceSearchItem>, source_id: str) -> Ve
             artist: it.artist.clone(),
             status: it.status.clone(),
             genres: it.genres.clone(),
+            tags: it.tags.clone(),
+            language: it.language.clone(),
+            item_type: it.item_type.clone(),
+            published_at: it.published_at.clone(),
         })
     }
     out
+}
+
+@derive(sql.Row)
+struct SourceSettingRow {
+    value: str,
+    updated_at: i64,
+}
+
+fn source_filter_setting_key(source_id: str) -> str {
+    let key: str = "source_filters:"
+    key.push(source_id.trim().clone())
+    key
+}
+
+fn source_saved_filters_load(source_id: str) -> Vec<SourceFilterValue> needs { sql.Db } {
+    let key: str = source_filter_setting_key(source_id)
+    let row: Option<SourceSettingRow> = try {
+        sql.query_opt<SourceSettingRow>(
+            "SELECT value AS value, updated_at AS updated_at FROM app_setting WHERE key = ? LIMIT 1",
+            [sql.text(key)],
+        )?
+    } catch { _ => Option.None }
+    match row {
+        .Some(r) => source_filters_decode(r.value),
+        .None => Vec.new<SourceFilterValue>(),
+    }
+}
+
+fn source_saved_filters_store(source_id: str, filters: Vec<SourceFilterValue>) -> bool needs { sql.Db, std.sys.Clock } {
+    let now: i64 = now_ms()
+    let key: str = source_filter_setting_key(source_id)
+    let encoded: str = source_filters_encode(filters)
+    try {
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO app_setting (key, value, updated_at) VALUES (?, ?, ?)",
+            [sql.text(key), sql.text(encoded), sql.int(now)],
+        )?
+        true
+    } catch { _ => false }
+}
+
+fn source_view_with_saved(stored: StoredSource) -> SourcePluginView needs { sql.Db } {
+    let mut_view: SourcePluginView = source_view(stored.clone())
+    mut_view.saved_filters = source_saved_filters_load(stored.id.clone())
+    mut_view
+}
+
+fn source_detail_cache_key(source_id: str, remote_id: str) -> str {
+    source_image_cache_key("detail:${source_id}", remote_id)
+}
+
+fn source_detail_cache_get(source_id: str, remote_id: str, ttl_ms: u64) -> Option<SourceSeriesDetail> needs { sql.Db, std.sys.Clock } {
+    let key: str = "source_detail:${source_detail_cache_key(source_id, remote_id)}"
+    let now: i64 = now_ms()
+    let row: Option<SourceSettingRow> = try {
+        sql.query_opt<SourceSettingRow>(
+            "SELECT value AS value, updated_at AS updated_at FROM app_setting WHERE key = ? LIMIT 1",
+            [sql.text(key)],
+        )?
+    } catch { _ => Option.None }
+    match row {
+        .Some(r) => {
+            if now > 0i64 && r.updated_at > 0i64 && now - r.updated_at > ttl_ms.to_i64() {
+                return Option.None
+            }
+            try { Option.Some(std.json.decode<SourceSeriesDetail>(r.value)?) } catch { _ => Option.None }
+        },
+        .None => Option.None,
+    }
+}
+
+fn source_detail_cache_put(source_id: str, remote_id: str, detail: SourceSeriesDetail) needs { sql.Db, std.sys.Clock } {
+    let key: str = "source_detail:${source_detail_cache_key(source_id, remote_id)}"
+    let now: i64 = now_ms()
+    let encoded: str = std.json.encode<SourceSeriesDetail>(detail)
+    let _ = try {
+        sql.exec(
+            "INSERT OR REPLACE INTO app_setting (key, value, updated_at) VALUES (?, ?, ?)",
+            [sql.text(key), sql.text(encoded), sql.int(now)],
+        )?
+        true
+    } catch { _ => false }
 }
 
 fn source_read_body_limited(req: http.Request, max_bytes: u64, cap_label: str) -> Result<str, http.Response> {
@@ -303,7 +419,14 @@ fn handle_sources_get(req: http.Request) -> http.Response needs { sql.Db, std.sy
         .Device(_) => (),
         .None => return error_401(),
     }
-    http.Response.json(200u16, SourceListResponse { items: list_source_views() })
+    let views: Vec<SourcePluginView> = list_source_views()
+    let out: Vec<SourcePluginView> = Vec.with_capacity<SourcePluginView>(views.len())
+    for i in 0..views.len() {
+        let mut_v: SourcePluginView = views[i].clone()
+        mut_v.saved_filters = source_saved_filters_load(mut_v.id.clone())
+        out.push(mut_v)
+    }
+    http.Response.json(200u16, SourceListResponse { items: out })
 }
 
 /// Validates the image proxy request and builds the immutable ticket used by the worker lane.
@@ -411,6 +534,8 @@ fn handle_sources_post(req: http.Request) -> http.Response needs { sql.Db, std.s
         html_latest: input.html_latest,
         html_chapters: input.html_chapters,
         html_pages: input.html_pages,
+        detail: input.detail,
+        html_detail: input.html_detail,
         filters: input.filters,
         script: input.script,
     }
@@ -428,7 +553,7 @@ fn handle_sources_post(req: http.Request) -> http.Response needs { sql.Db, std.s
         .Some(s) => s,
         .None => return error_500(),
     }
-    let resp: http.Response = http.Response.json(201u16, source_view(stored))
+    let resp: http.Response = http.Response.json(201u16, source_view_with_saved(stored))
     resp.with_header("Location", "/api/v1/sources/${source_id}")
 }
 
@@ -466,7 +591,7 @@ fn handle_source_patch(req: http.Request) -> http.Response needs { sql.Db, std.s
         .Some(s) => s,
         .None => return error_404_detail("source not found"),
     }
-    http.Response.json(200u16, source_view(stored))
+    http.Response.json(200u16, source_view_with_saved(stored))
 }
 
 /// DELETE /api/v1/sources/{id} — remove an installed plugin.
@@ -509,6 +634,8 @@ fn handle_source_search(req: http.Request) -> http.Response
         _ => return decode_failure(text, "invalid search request"),
     }
     let query: str = trim_optional_text(input.query.clone()) ?? "".clone()
+    let requested_page: u64 = match input.page { .Some(v) => v, .None => 1u64 }
+    let page: u64 = if requested_page == 0u64 { 1u64 } else { requested_page }
     let genre: str = match source_filter_request_value(input.genre.clone(), "genre") { .Ok(v) => v, .Err(r) => return r }
     let status: str = match source_filter_request_value(input.status.clone(), "status") { .Ok(v) => v, .Err(r) => return r }
     let order: str = match source_filter_request_value(input.order.clone(), "order") { .Ok(v) => v, .Err(r) => return r }
@@ -516,8 +643,15 @@ fn handle_source_search(req: http.Request) -> http.Response
         .Some(d) => d,
         .None => return error_500(),
     }
+    let filter_spec: SourceFilterSpec = match desc.filters.clone() { .Some(f) => f, .None => SourceFilterSpec {} }
+    let selected_filters: Vec<SourceFilterValue> = match resolve_source_filters(filter_spec.clone(), genre.clone(), status.clone(), order.clone(), input.filters.clone() ?? Vec.new<SourceFilterValue>()) {
+        .Ok(v) => v,
+        .Err(detail) => return error_422(detail),
+    }
+    let filter_fields: Vec<SourceFilterDef> = source_effective_filter_fields(filter_spec)
     if source_descriptor_type(desc.clone()) == "js" {
-        let items: Vec<SourceSearchItem> = match exec_js_search(source.clone(), desc, query, genre, status, order) {
+        let filters_json: str = source_filter_js_json(selected_filters.clone())
+        let items: Vec<SourceSearchItem> = match exec_js_search(source.clone(), desc, query, page, genre, status, order, filters_json) {
             .Ok(v) => v,
             .Err(e) => return source_js_problem(e),
         }
@@ -534,7 +668,11 @@ fn handle_source_search(req: http.Request) -> http.Response
         .Some(s) => s.fallback_urls.clone(),
         .None => desc.search.fallback_urls.clone(),
     }
-    let rendered_urls: Vec<str> = render_url_candidates(endpoint_url, fallback_urls, query.clone(), "".clone(), "".clone(), genre.clone(), status.clone(), order.clone(), 0u64)
+    let rendered_urls: Vec<str> = render_source_url_candidates(
+        endpoint_url, fallback_urls, query.clone(), "".clone(), "".clone(),
+        genre.clone(), status.clone(), order.clone(), page,
+        filter_fields.clone(), selected_filters.clone(),
+    )
     let body: str = match fetch_source_text_for(source.clone(), rendered_urls, is_html_search) {
         .Ok(b) => b,
         .Err(e) => return source_fetch_problem(e),
@@ -602,8 +740,15 @@ fn handle_source_feed(req: http.Request, feed: str) -> http.Response
         .Some(d) => d,
         .None => return error_500(),
     }
+    let filter_spec: SourceFilterSpec = match desc.filters.clone() { .Some(f) => f, .None => SourceFilterSpec {} }
+    let selected_filters: Vec<SourceFilterValue> = match resolve_source_filters(filter_spec.clone(), genre.clone(), status.clone(), order.clone(), input.filters.clone() ?? Vec.new<SourceFilterValue>()) {
+        .Ok(v) => v,
+        .Err(detail) => return error_422(detail),
+    }
+    let filter_fields: Vec<SourceFilterDef> = source_effective_filter_fields(filter_spec)
     if source_descriptor_type(desc.clone()) == "js" {
-        let items: Vec<SourceSearchItem> = match exec_js_feed(source.clone(), desc, feed.clone(), page, genre, status, order) {
+        let filters_json: str = source_filter_js_json(selected_filters.clone())
+        let items: Vec<SourceSearchItem> = match exec_js_feed(source.clone(), desc, feed.clone(), page, genre, status, order, filters_json) {
             .Ok(v) => v,
             .Err(e) => return source_js_problem(e),
         }
@@ -630,9 +775,10 @@ fn handle_source_feed(req: http.Request, feed: str) -> http.Response
             .Some(s) => s,
             .None => return problem_response(404u16, "Not Found", "source_feed_unavailable", "source does not define a ${feed} feed"),
         }
-        let rendered_urls: Vec<str> = render_url_candidates(
+        let rendered_urls: Vec<str> = render_source_url_candidates(
             spec.url.clone(), spec.fallback_urls.clone(), "".clone(), "".clone(), "".clone(),
             genre.clone(), status.clone(), order.clone(), page,
+            filter_fields.clone(), selected_filters.clone(),
         )
         let body: str = match fetch_source_text_for(source.clone(), rendered_urls, true) {
             .Ok(b) => b,
@@ -664,9 +810,10 @@ fn handle_source_feed(req: http.Request, feed: str) -> http.Response
             desc.search.clone()
         },
     }
-    let rendered_json_urls: Vec<str> = render_url_candidates(
+    let rendered_json_urls: Vec<str> = render_source_url_candidates(
         spec_json.url.clone(), spec_json.fallback_urls.clone(), "".clone(), "".clone(), "".clone(),
         genre.clone(), status.clone(), order.clone(), page,
+        filter_fields.clone(), selected_filters.clone(),
     )
     let body_json: str = match fetch_source_text_for(source.clone(), rendered_json_urls, false) {
         .Ok(b) => b,
@@ -683,6 +830,154 @@ fn handle_source_feed(req: http.Request, feed: str) -> http.Response
         page: page,
         items: items_lib_json,
     })
+}
+
+fn render_source_detail_url(tpl: str, remote_id: str, url: str) -> str {
+    let rendered: str = render_url_template(tpl, "".clone(), remote_id.clone(), "".clone())
+    let u: str = url.trim().clone()
+    if u.len() > 0u64 {
+        return rendered.replace("{url}", url_encode_value(u))
+    }
+    rendered.replace("{url}", "")
+}
+
+fn source_fetch_detail_live(source: StoredSource, desc: SourceDescriptor, remote_id: str, url: str) -> Result<SourceSeriesDetail, http.Response>
+    needs { sql.Db, ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let dtype: str = source_descriptor_type(desc.clone())
+    if dtype == "js" {
+        match exec_js_detail(source.clone(), desc, remote_id.clone(), url.clone()) {
+            .Ok(d) => return Result.Ok(d),
+            .Err(e) => return Result.Err(source_js_problem(e)),
+        }
+    }
+    match desc.detail.clone() {
+        .Some(spec) => {
+            let tpl: str = render_source_detail_url(spec.url.clone(), remote_id.clone(), url.clone())
+            let mut_urls: Vec<str> = [tpl].to_vec()
+            for i in 0..spec.fallback_urls.len() {
+                mut_urls.push(render_source_detail_url(spec.fallback_urls[i].clone(), remote_id.clone(), url.clone()))
+            }
+            let body: str = match fetch_source_text_for(source.clone(), mut_urls, false) {
+                .Ok(b) => b,
+                .Err(e) => return Result.Err(source_fetch_problem(e)),
+            }
+            match exec_detail_json(source.id.clone(), remote_id, body, spec) {
+                .Ok(d) => return Result.Ok(d),
+                .Err(detail) => return Result.Err(problem_response(502u16, "Bad Gateway", "source_parse_failed", detail)),
+            }
+        },
+        .None => (),
+    }
+    match desc.html_detail.clone() {
+        .Some(spec) => {
+            let tpl: str = render_source_detail_url(spec.url.clone(), remote_id.clone(), url.clone())
+            let mut_urls: Vec<str> = [tpl].to_vec()
+            for i in 0..spec.fallback_urls.len() {
+                mut_urls.push(render_source_detail_url(spec.fallback_urls[i].clone(), remote_id.clone(), url.clone()))
+            }
+            let body: str = match fetch_source_text_for(source.clone(), mut_urls, true) {
+                .Ok(b) => b,
+                .Err(e) => return Result.Err(source_fetch_problem(e)),
+            }
+            match exec_detail_html(source.id.clone(), remote_id, body, spec) {
+                .Ok(d) => return Result.Ok(d),
+                .Err(detail) => return Result.Err(problem_response(502u16, "Bad Gateway", "source_parse_failed", detail)),
+            }
+        },
+        .None => (),
+    }
+    Result.Err(problem_response(404u16, "Not Found", "source_detail_unavailable", "source does not define a detail hook"))
+}
+
+/// POST /api/v1/sources/{id}/details — fetch and cache richer series metadata.
+fn handle_source_details(req: http.Request) -> http.Response
+    needs { sql.Db, ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    let source: StoredSource = match load_enabled_source(source_id.clone()) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let text: str = match source_read_body(req) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let input: SourceDetailsRequest = try { std.json.decode<SourceDetailsRequest>(text.clone())? } catch { _ => return decode_failure(text, "invalid details request") }
+    let remote_id: str = match trim_optional_text(input.remote_id.clone()) {
+        .Some(v) => v,
+        .None => match trim_optional_text(input.id.clone()) {
+            .Some(v) => v,
+            .None => return error_422("remote_id is required"),
+        },
+    }
+    if remote_id.len() > 200u64 { return error_422("remote_id is too long") }
+    let url: str = trim_optional_text(input.url.clone()) ?? "".clone()
+    if url.len() > 0u64 {
+        match url_allowed_for_source(url.clone(), source.allowed_hosts.clone()) {
+            .Ok(()) => (),
+            .Err(_) => return error_422("url is not allowed for this source"),
+        }
+    }
+    let desc: SourceDescriptor = match source_decode_descriptor(source.clone()) {
+        .Some(d) => d,
+        .None => return error_500(),
+    }
+    let cache_sid: str = "${source.id}:${source.version}"
+    let ttl_ms: u64 = 600_000u64
+    match source_detail_cache_get(cache_sid.clone(), remote_id.clone(), ttl_ms) {
+        .Some(detail) => return http.Response.json(200u16, SourceDetailsResponse { source_id: source.id.clone(), detail: detail, cached: true }),
+        .None => (),
+    }
+    match source_fetch_detail_live(source.clone(), desc, remote_id.clone(), url) {
+        .Ok(detail) => {
+            let mut_d: SourceSeriesDetail = detail
+            if mut_d.source_id.len() == 0u64 { mut_d.source_id = source.id.clone() }
+            if mut_d.remote_id.len() == 0u64 { mut_d.remote_id = remote_id.clone() }
+            source_detail_cache_put(cache_sid, remote_id, mut_d.clone())
+            http.Response.json(200u16, SourceDetailsResponse { source_id: source.id.clone(), detail: mut_d, cached: false })
+        },
+        .Err(resp) => resp,
+    }
+}
+
+/// PUT /api/v1/sources/{id}/filters — persist validated per-source filter selections.
+fn handle_source_filters_put(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    let source: StoredSource = match get_source(source_id.clone()) {
+        .Some(s) => s,
+        .None => return error_404_detail("source not found"),
+    }
+    let text: str = match source_read_body(req) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let input: SourceFilterSaveRequest = try { std.json.decode<SourceFilterSaveRequest>(text.clone())? } catch { _ => return decode_failure(text, "invalid filters request") }
+    let desc: SourceDescriptor = match source_decode_descriptor(source.clone()) {
+        .Some(d) => d,
+        .None => return error_500(),
+    }
+    let spec: SourceFilterSpec = match desc.filters { .Some(f) => f, .None => SourceFilterSpec {} }
+    let selected: Vec<SourceFilterValue> = match resolve_source_filters(spec, "".clone(), "".clone(), "".clone(), input.filters ?? Vec.new<SourceFilterValue>()) {
+        .Ok(v) => v,
+        .Err(detail) => return error_422(detail),
+    }
+    if !source_saved_filters_store(source.id.clone(), selected.clone()) {
+        return error_500()
+    }
+    http.Response.json(200u16, SourceFilterStateResponse { source_id: source.id.clone(), filters: selected })
 }
 
 /// POST /api/v1/sources/{id}/chapters — execute chapter listing through validated HTTPS egress.
@@ -889,6 +1184,13 @@ struct AddToLibraryRequest {
     url: Option<str> = Option.None,
     chapters: Option<Vec<SourceChapterItem>> = Option.None,
     library_id: Option<str> = Option.None,
+    tags: Option<Vec<SourceTag>> = Option.None,
+    language: Option<str> = Option.None,
+    item_type: Option<str> = Option.None,
+    published_at: Option<str> = Option.None,
+    alt_titles: Option<str> = Option.None,
+    content_rating: Option<str> = Option.None,
+    external_links: Option<str> = Option.None,
 }
 
 @derive(std.Json)
@@ -1142,6 +1444,158 @@ fn source_attach_cover(work_id: str, source_id: str, allowed_hosts: Vec<str>, ua
     }
 }
 
+fn source_norm_status(raw: str) -> str {
+    let low: str = std.text.ascii_lower_str(raw.trim().clone())
+    if low == "ongoing" { return "ongoing".clone() }
+    if low == "completed" || low == "publishing_finished" || low == "published_final" || low == "finished" { return "completed".clone() }
+    if low == "hiatus" || low == "on_hiatus" { return "hiatus".clone() }
+    if low == "cancelled" || low == "canceled" { return "cancelled".clone() }
+    if low == "unknown" || low == "upcoming" { return "unknown".clone() }
+    "".clone()
+}
+
+fn source_metadata_clean(raw: Option<str>, max_len: u64) -> str {
+    match raw {
+        .Some(v) => {
+            let t: str = v.trim().clone()
+            if t.len() > max_len { "".clone() } else { t }
+        },
+        .None => "".clone(),
+    }
+}
+
+fn source_metadata_field_locked(work_id: str, field: str) -> bool needs { sql.Db } {
+    let n: i64 = try {
+        sql.scalar<i64>(
+            "SELECT count(*) FROM metadata_lock WHERE entity_type = 'work' AND entity_id = ? AND field = ?",
+            [sql.text(work_id.clone()), sql.text(field.clone())],
+        )?
+    } catch { _ => 0i64 }
+    n > 0i64
+}
+
+fn source_join_tag_names(tags: Vec<SourceTag>, genres: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..genres.len() {
+        if out.len() > 0u64 { out.push(", ") }
+        out.push(genres[i].clone())
+    }
+    for i in 0..tags.len() {
+        if tags[i].name.len() == 0u64 { continue }
+        if out.len() > 0u64 { out.push(", ") }
+        out.push(tags[i].name.clone())
+    }
+    out
+}
+
+fn source_apply_work_metadata(work_id: str, input: AddToLibraryRequest, source: StoredSource, now: i64, update_existing: bool) -> bool needs { sql.Db } {
+    let raw_tags: Vec<SourceTag> = input.tags.clone() ?? Vec.new<SourceTag>()
+    let clean_tags: Vec<SourceTag> = source_tags_clean(raw_tags)
+    let tags_json: str = std.json.encode<Vec<SourceTag>>(clean_tags.clone())
+    let artist: str = source_metadata_clean(input.artist.clone(), 300u64)
+    let status: str = source_norm_status(input.status.clone() ?? "".clone())
+    let input_lang: str = source_metadata_clean(input.language.clone(), 40u64)
+    let language: str = if input_lang.len() > 0u64 { input_lang } else { source.language.trim().clone() }
+    let item_type: str = source_metadata_clean(input.item_type.clone(), 80u64)
+    let published_at: str = source_metadata_clean(input.published_at.clone(), 80u64)
+    let alt_titles: str = source_metadata_clean(input.alt_titles.clone(), 2000u64)
+    let content_rating: str = source_metadata_clean(input.content_rating.clone(), 40u64)
+    let external_links: str = source_metadata_clean(input.external_links.clone(), 4000u64)
+    let description: str = match trim_optional_text(input.summary.clone()) {
+        .Some(s) => trim_optional_text(Option.Some(strip_html(s))) ?? "".clone(),
+        .None => "".clone(),
+    }
+    if !update_existing {
+        let desc_val: sql.Val = if description.len() > 0u64 { sql.text(description.clone()) } else { sql.null() }
+        let pub_val: sql.Val = if published_at.len() > 0u64 { sql.text(published_at.clone()) } else { sql.null() }
+        let ok: bool = try {
+            let _ = sql.exec(
+                "UPDATE works SET artist = ?, publication_status = ?, language = ?, item_type = ?, source_tags = ?, description = COALESCE(description, ?), first_published = COALESCE(first_published, ?), alt_titles = ?, content_rating = ?, external_links = ? WHERE id = ?",
+                [
+                    sql.text(artist.clone()), sql.text(status.clone()), sql.text(language.clone()),
+                    sql.text(item_type.clone()), sql.text(tags_json.clone()),
+                    desc_val, pub_val, sql.text(alt_titles.clone()),
+                    sql.text(content_rating.clone()), sql.text(external_links.clone()), sql.text(work_id.clone()),
+                ],
+            )?
+            true
+        } catch { _ => false }
+        if !ok { return false }
+        let tag_names: str = source_join_tag_names(clean_tags, input.genres.clone() ?? Vec.new<str>())
+        let _ = try {
+            sql.exec("UPDATE work_search SET tags = ?, updated_at = ? WHERE work_id = ?", [sql.text(tag_names), sql.int(now), sql.text(work_id.clone())])?
+            true
+        } catch { _ => false }
+        return true
+    }
+    // Existing linked work: refresh source-native metadata, fill missing unlocked descriptive fields.
+    let desc_locked: bool = source_metadata_field_locked(work_id.clone(), "description".clone())
+    let desc_apply: str = if !desc_locked { description.clone() } else { "".clone() }
+    let current_tags: str = try {
+        sql.scalar<str>("SELECT COALESCE(source_tags, '[]') FROM works WHERE id = ? AND deleted_at IS NULL LIMIT 1", [sql.text(work_id.clone())])?
+    } catch { _ => "[]".clone() }
+    let tags_final_json: str = if clean_tags.len() > 0u64 { tags_json.clone() } else { current_tags.clone() }
+    let tags_final: Vec<SourceTag> = if clean_tags.len() > 0u64 { clean_tags.clone() } else { source_tags_decode_json(current_tags) }
+    let ok: bool = try {
+        let _ = sql.exec(
+            "UPDATE works SET artist = CASE WHEN ? != '' THEN ? ELSE artist END, publication_status = CASE WHEN ? != '' THEN ? ELSE publication_status END, language = CASE WHEN ? != '' THEN ? ELSE language END, item_type = CASE WHEN ? != '' THEN ? ELSE item_type END, source_tags = ?, description = CASE WHEN COALESCE(description, '') = '' AND ? != '' THEN ? ELSE description END, first_published = CASE WHEN COALESCE(first_published, '') = '' AND ? != '' THEN ? ELSE first_published END, alt_titles = CASE WHEN COALESCE(alt_titles, '') = '' AND ? != '' THEN ? ELSE alt_titles END, content_rating = CASE WHEN COALESCE(content_rating, '') = '' AND ? != '' THEN ? ELSE content_rating END, external_links = CASE WHEN COALESCE(external_links, '') = '' AND ? != '' THEN ? ELSE external_links END WHERE id = ? AND deleted_at IS NULL",
+            [
+                sql.text(artist.clone()), sql.text(artist.clone()),
+                sql.text(status.clone()), sql.text(status.clone()),
+                sql.text(language.clone()), sql.text(language.clone()),
+                sql.text(item_type.clone()), sql.text(item_type.clone()),
+                sql.text(tags_final_json.clone()),
+                sql.text(desc_apply.clone()), sql.text(desc_apply.clone()),
+                sql.text(published_at.clone()), sql.text(published_at.clone()),
+                sql.text(alt_titles.clone()), sql.text(alt_titles.clone()),
+                sql.text(content_rating.clone()), sql.text(content_rating.clone()),
+                sql.text(external_links.clone()), sql.text(external_links.clone()),
+                sql.text(work_id.clone()),
+            ],
+        )?
+        true
+    } catch { _ => false }
+    if !ok { return false }
+    let tag_names: str = source_join_tag_names(tags_final, Vec.new<str>())
+    let _ = try {
+        sql.exec("UPDATE work_search SET tags = ?, updated_at = ? WHERE work_id = ?", [sql.text(tag_names), sql.int(now), sql.text(work_id.clone())])?
+        true
+    } catch { _ => false }
+    return true
+}
+
+/// Best-effort metadata refresh from a source detail hook after explicit work chapter sync.
+fn source_refresh_linked_metadata(work_id: str, source: StoredSource, remote_id: str, now: u64)
+    needs { sql.Db, ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let desc: SourceDescriptor = match source_decode_descriptor(source.clone()) {
+        .Some(d) => d,
+        .None => return (),
+    }
+    let detail: SourceSeriesDetail = match source_fetch_detail_live(source.clone(), desc, remote_id.clone(), "".clone()) {
+        .Ok(d) => d,
+        .Err(_) => return (),
+    }
+    let input: AddToLibraryRequest = AddToLibraryRequest {
+        remote_id: remote_id.clone(),
+        title: detail.title,
+        author: Option.Some(detail.author),
+        artist: Option.Some(detail.artist),
+        status: Option.Some(detail.status),
+        genres: Option.Some(detail.genres),
+        summary: Option.Some(detail.summary),
+        cover_url: Option.Some(detail.cover_url),
+        url: Option.Some(detail.url),
+        tags: Option.Some(detail.tags),
+        language: Option.Some(detail.language),
+        item_type: Option.Some(detail.item_type),
+        published_at: Option.Some(detail.published_at),
+        alt_titles: Option.Some(detail.alt_titles),
+        content_rating: Option.Some(detail.content_rating),
+        external_links: Option.Some(detail.external_links),
+    }
+    let _ = source_apply_work_metadata(work_id, input, source, now.to_i64(), true)
+}
+
 /// POST /api/v1/sources/{id}/add-to-library — create or reuse a work linked to a source series.
 fn handle_source_add_to_library(req: http.Request) -> http.Response
     needs { sql.Db, std.sys.Random, std.sys.Clock, std.sys.Fs, ServerEnv, redspine_egress_tls.TlsNative, std.mem.Arena } {
@@ -1186,12 +1640,16 @@ fn handle_source_add_to_library(req: http.Request) -> http.Response
                     .None => "".clone(),
                 },
             }
+            let link_chapters: Option<Vec<SourceChapterItem>> = input.chapters.clone()
+            let link_library_id: Option<str> = input.library_id.clone()
+            let metadata_ok: bool = source_apply_work_metadata(work_id.clone(), input, source.clone(), now, true)
+            let _ = metadata_ok
             let _ = upsert_work_source_link(work_id.clone(), source_id.clone(), remote_id.clone(), remote_url, now_u)
-            let added: u64 = match input.chapters.clone() {
+            let added: u64 = match link_chapters {
                 .Some(items) => import_source_chapters(work_id.clone(), source_id.clone(), items, now_u),
                 .None => 0u64,
             }
-            match input.library_id.clone() {
+            match link_library_id {
                 .Some(lid) => {
                     let attached: bool = try { add_work_to_library(user.id.clone(), lid, work_id.clone())? } catch { _ => false }
                     let _ = attached
@@ -1218,6 +1676,7 @@ fn handle_source_add_to_library(req: http.Request) -> http.Response
     // Add the work immediately; clients trigger /chapters/sync after the library item exists
     // so large series do not block or inflate the add-to-library request.
     let fetched_items: Option<Vec<SourceChapterItem>> = input.chapters.clone()
+    let create_library_id: Option<str> = input.library_id.clone()
     let work_id: str = match new_uuid() {
         .Some(v) => v,
         .None => return error_500(),
@@ -1243,29 +1702,15 @@ fn handle_source_add_to_library(req: http.Request) -> http.Response
     } catch {
         _ => return error_500(),
     }
-    match input.library_id.clone() {
+    match create_library_id {
         .Some(lid) => {
             let attached: bool = try { add_work_to_library(user.id.clone(), lid, work_id.clone())? } catch { _ => false }
             let _ = attached
         }
         .None => ()
     }
-    let raw_artist: str = match input.artist.clone() {
-        .Some(v) => v.trim().clone(),
-        .None => "".clone()
-    }
-    let raw_status: str = match input.status.clone() {
-        .Some(v) => std.text.ascii_lower_str(v.trim().clone()),
-        .None => "".clone()
-    }
-    let norm_status: str = if raw_status == "ongoing" || raw_status == "completed" || raw_status == "hiatus" || raw_status == "cancelled" || raw_status == "unknown" { raw_status.clone() } else { "".clone() }
-    let _ = try {
-        sql.exec(
-            "UPDATE works SET artist = ?, publication_status = ?, language = ? WHERE id = ?",
-            [sql.text(if raw_artist.len() > 300u64 { "".clone() } else { raw_artist.clone() }), sql.text(norm_status.clone()), sql.text(source.language.clone()), sql.text(work_id.clone())],
-        )?
-        true
-    } catch { _ => false }
+    let metadata_ok: bool = source_apply_work_metadata(work_id.clone(), input, source.clone(), now, false)
+    let _ = metadata_ok
     if !set_media_kind(work_id.clone(), source.media_kind.clone(), now_u) {
         return error_500()
     }
@@ -1430,6 +1875,7 @@ fn handle_work_chapters_sync(req: http.Request) -> http.Response
     let cover_source: StoredSource = source.clone()
     match sync_work_link_with_source(link, source, now_u) {
         .Ok(res) => {
+            source_refresh_linked_metadata(cover_work_id.clone(), cover_source.clone(), cover_remote_id.clone(), now_u)
             source_backfill_missing_cover(cover_work_id, cover_remote_id, cover_source, now)
             http.Response.json(200u16, res)
         }

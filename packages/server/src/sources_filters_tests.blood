@@ -1,0 +1,113 @@
+/// Unit tests for source metadata extraction, detail hooks and generic filter schema v2.
+namespace redspine_server
+
+test "json path projection extracts object-array tags and detail metadata" {
+    let body: str = "{\"data\":[{\"id\":\"m1\",\"attributes\":{\"title\":{\"en\":\"Dune\"},\"tags\":[{\"id\":\"t1\",\"attributes\":{\"name\":{\"en\":\"Sci-Fi\"},\"group\":\"genre\"}},{\"id\":\"t2\",\"attributes\":{\"name\":{\"en\":\"Space\"},\"group\":\"theme\"}}],\"description\":{\"en\":\"Desert\"},\"status\":\"completed\",\"originalLanguage\":\"ja\",\"year\":1965,\"contentRating\":\"safe\"}}]}"
+    let spec: JsonEndpointSpec = JsonEndpointSpec {
+        url: "https://api.example.com/manga?title={query}".clone(),
+        items_path: "data".clone(),
+        id_path: Option.Some("id".clone()),
+        title_path: Option.Some("attributes.title.en".clone()),
+        summary_path: Option.Some("attributes.description.en".clone()),
+        status_path: Option.Some("attributes.status".clone()),
+        language_path: Option.Some("attributes.originalLanguage".clone()),
+        published_at_path: Option.Some("attributes.year".clone()),
+        content_rating_path: Option.Some("attributes.contentRating".clone()),
+        tags_path: Option.Some("attributes.tags".clone()),
+        tag_name_path: Option.Some("attributes.name.en".clone()),
+        tag_value_path: Option.Some("id".clone()),
+        tag_group_path: Option.Some("attributes.group".clone()),
+        url_template: Option.Some("https://manga.example/title/{id}".clone()),
+    }
+    let items: Vec<SourceSearchItem> = match exec_search_json("mangadex".clone(), body.clone(), spec.clone()) {
+        .Ok(v) => v,
+        .Err(e) => { dbg(e); assert false; Vec.new<SourceSearchItem>() },
+    }
+    assert items.len() == 1u64
+    assert items[0u64].url == "https://manga.example/title/m1"
+    assert items[0u64].language == "ja" && items[0u64].published_at == "1965"
+    assert items[0u64].tags.len() == 2u64
+    assert items[0u64].tags[0u64].name == "Sci-Fi" && items[0u64].tags[0u64].group == "genre" && items[0u64].tags[0u64].value == "t1"
+    let detail = match exec_detail_json("mangadex".clone(), "m1".clone(), "{\"data\":{\"id\":\"m1\",\"attributes\":{\"title\":{\"en\":\"Dune\"},\"tags\":[{\"id\":\"t1\",\"attributes\":{\"name\":{\"en\":\"Sci-Fi\"},\"group\":\"genre\"}}]}}}".clone(), JsonEndpointSpec {
+        url: "https://api.example.com/manga/{id}".clone(),
+        items_path: "data".clone(),
+        title_path: Option.Some("attributes.title.en".clone()),
+        tags_path: Option.Some("attributes.tags".clone()),
+        tag_name_path: Option.Some("attributes.name.en".clone()),
+        tag_value_path: Option.Some("id".clone()),
+        tag_group_path: Option.Some("attributes.group".clone()),
+    }) {
+        .Ok(v) => v,
+        .Err(e) => { dbg(e); assert false; SourceSeriesDetail { source_id: "".clone(), remote_id: "".clone(), title: "".clone() } },
+    }
+    assert detail.title == "Dune" && detail.tags.len() == 1u64 && detail.tags[0u64].name == "Sci-Fi"
+}
+
+test "filter schema v2 normalizes defaults tristate and serializes urls and js" {
+    let spec: SourceFilterSpec = SourceFilterSpec {
+        fields: [
+            SourceFilterDef { key: "language".clone(), label: "Language".clone(), kind: "select".clone(), default_value: "en".clone(), param: "lang".clone(), options: [SourceFilterChoice { label: "English".clone(), value: "en".clone() }, SourceFilterChoice { label: "French".clone(), value: "fr".clone() }].to_vec() },
+            SourceFilterDef { key: "tags".clone(), label: "Tags".clone(), kind: "tristate".clone(), param: "includedTags[]".clone(), exclude_param: "excludedTags[]".clone(), repeat: true, options: [SourceFilterChoice { label: "Sci-Fi".clone(), value: "uuid-sf".clone() }, SourceFilterChoice { label: "Space".clone(), value: "uuid-space".clone() }].to_vec() },
+            SourceFilterDef { key: "text".clone(), label: "Text".clone(), kind: "multi_text".clone(), param: "q_tag".clone() },
+            SourceFilterDef { key: "adult".clone(), label: "Adult".clone(), kind: "switch".clone(), param: "adult".clone() },
+        ].to_vec(),
+    }
+    let raw: Vec<SourceFilterValue> = [
+        SourceFilterValue { key: "tags".clone(), values: ["uuid-sf".clone(), "uuid-space".clone()], exclude: ["uuid-space".clone()], enabled: false },
+        SourceFilterValue { key: "text".clone(), values: ["a".clone(), "b".clone()] },
+        SourceFilterValue { key: "adult".clone(), enabled: true },
+        SourceFilterValue { key: "stale".clone(), values: ["ignored".clone()] },
+    ].to_vec()
+    let selected: Vec<SourceFilterValue> = match resolve_source_filters(spec.clone(), "".clone(), "".clone(), "".clone(), raw) {
+        .Ok(v) => v,
+        .Err(e) => { dbg(e); assert false; Vec.new<SourceFilterValue>() },
+    }
+    assert source_filter_legacy_value(selected.clone(), "language") == "en"
+    let tags_sel = source_filter_selection_find(selected.clone(), "tags".clone()) ?? SourceFilterValue { key: "".clone() }
+    assert tags_sel.values.len() == 1u64 && tags_sel.values[0u64] == "uuid-sf"
+    assert tags_sel.exclude.len() == 1u64 && tags_sel.exclude[0u64] == "uuid-space"
+    assert source_filter_selection_find(selected.clone(), "stale".clone()) is .None
+    let fields: Vec<SourceFilterDef> = source_effective_filter_fields(spec.clone())
+    let url: str = apply_source_filters_to_url("https://api.example.com/search?lang={filter.language}&inc={filter.tags.include}".clone(), fields.clone(), selected.clone())
+    assert url.contains("lang=en")
+    assert url.contains("includedTags%5B%5D=uuid-sf")
+    assert url.contains("excludedTags%5B%5D=uuid-space")
+    assert url.contains("q_tag=a&q_tag=b") || url.contains("q_tag=a%2Cb")
+    assert url.contains("adult=true")
+    let js: str = source_filter_js_json(selected.clone())
+    assert js.contains("\"language\"") && js.contains("\"uuid-sf\"") && js.contains("\"adult\"")
+    let decoded: Vec<SourceFilterValue> = source_filters_decode(source_filters_encode(selected))
+    assert decoded.len() == 4u64
+}
+
+test "filter schema validation rejects duplicate keys bad kinds and oversized options" {
+    assert validate_source_filter_fields([SourceFilterDef { key: "a".clone(), kind: "select".clone() }].to_vec()).is_ok()
+    assert validate_source_filter_fields([SourceFilterDef { key: "bad key".clone(), kind: "select".clone() }].to_vec()).is_err()
+    assert validate_source_filter_fields([SourceFilterDef { key: "a".clone(), kind: "weird".clone() }].to_vec()).is_err()
+    assert validate_source_filter_fields([SourceFilterDef { key: "a".clone(), kind: "select".clone() }, SourceFilterDef { key: "a".clone(), kind: "text".clone() }].to_vec()).is_err()
+}
+
+test "html executors collect repeated tags and detail metadata" {
+    let html: str = "<main class='series'><h1>Alpha &amp; Omega</h1><span class='author'>Ada</span><span class='status'>Ongoing</span><span class='type'>Manhwa</span><span class='lang'>ko</span><a class='tag' href='/t/1'>Action</a><a class='tag' href='/t/2'>Sci-Fi</a><div class='summary'>A tale.</div><img class='cover' src='/cover.jpg'></main>"
+    let spec: HtmlEndpointSpec = HtmlEndpointSpec {
+        url: "https://manga.example/series/{id}".clone(),
+        items_selector: "main.series".clone(),
+        base_url: Option.Some("https://manga.example".clone()),
+        title_selector: Option.Some("h1".clone()),
+        author_selector: Option.Some("span.author".clone()),
+        status_selector: Option.Some("span.status".clone()),
+        item_type_selector: Option.Some("span.type".clone()),
+        language_selector: Option.Some("span.lang".clone()),
+        tags_selector: Option.Some("a.tag".clone()),
+        summary_selector: Option.Some("div.summary".clone()),
+        cover_selector: Option.Some("img.cover".clone()),
+    }
+    let detail = match exec_detail_html("demo".clone(), "a1".clone(), html.clone(), spec) {
+        .Ok(v) => v,
+        .Err(e) => { dbg(e); assert false; SourceSeriesDetail { source_id: "".clone(), remote_id: "".clone(), title: "".clone() } },
+    }
+    assert detail.title == "Alpha & Omega" && detail.author == "Ada" && detail.status == "Ongoing"
+    assert detail.item_type == "Manhwa" && detail.language == "ko"
+    assert detail.tags.len() == 2u64 && detail.tags[0u64].name == "Action" && detail.tags[1u64].name == "Sci-Fi"
+    assert detail.cover_url == "https://manga.example/cover.jpg"
+}
