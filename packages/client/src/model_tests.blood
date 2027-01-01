@@ -3316,7 +3316,52 @@ test "source browse popular latest pagination and search tabs" {
     let sreq = unwrap_req(move model.outbox.take())
     assert sreq.method == "POST" && sreq.path == "/api/v1/sources/manga-a/search" && sreq.kind == redspine_client.model.Await.SourceSearch
     model.on_response(200u32, "{\"source_id\":\"manga-a\",\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r9\",\"title\":\"Orion\"}]}")
-    assert model.source_results.len() == 1u64 && !model.source_browse_has_more
+    assert model.source_results.len() == 1u64 && model.source_browse_has_more && model.source_browse_page == 1u64
+    assert model.maybe_load_more_source_feed()
+    let s2 = unwrap_req(move model.outbox.take())
+    assert s2.kind == redspine_client.model.Await.SourceSearch && redspine_client.model.field_str(parse_val(s2.body), "query") == "orion"
+    assert redspine_client.model.field_u64(parse_val(s2.body), "page") == 2u64
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r9\",\"title\":\"Orion\"},{\"source_id\":\"manga-a\",\"remote_id\":\"r10\",\"title\":\"Orion 2\"}]}")
+    assert model.source_results.len() == 2u64 && model.source_results[1u64].remote_id == "r10" && model.source_browse_page == 2u64 && model.source_browse_has_more
+    assert model.maybe_load_more_source_feed()
+    let s3 = unwrap_req(move model.outbox.take())
+    assert redspine_client.model.field_u64(parse_val(s3.body), "page") == 3u64
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r10\",\"title\":\"Orion 2\"}]}")
+    assert model.source_results.len() == 2u64 && model.source_browse_page == 3u64 && !model.source_browse_has_more
+    assert !model.maybe_load_more_source_feed()
+}
+
+test "search result infinite scroll resumes after reading and returning" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "csrf-srd".clone() }
+    model.sources = [redspine_client.model.SourcePluginItem { id: "manga-a".clone(), name: "Manga A".clone(), enabled: true, allowed_hosts: ["api.example.com".clone()] }]
+    model.open_source_search("manga-a")
+    let _ = unwrap_req(move model.outbox.take())
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"feed\":\"popular\",\"page\":1,\"items\":[]}")
+    model.source_search_query = "orion".clone()
+    model.search_source()
+    let s1 = unwrap_req(move model.outbox.take())
+    assert s1.kind == redspine_client.model.Await.SourceSearch
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r1\",\"title\":\"Orion One\"}]}")
+    assert model.source_browse_tab == "search" && model.source_results.len() == 1u64 && model.source_browse_has_more
+    model.select_source_result("r1")
+    let creq = unwrap_req(move model.outbox.take())
+    assert creq.kind == redspine_client.model.Await.SourceChapters
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"remote_id\":\"r1\",\"chapters\":[{\"source_id\":\"manga-a\",\"remote_id\":\"c1\",\"chapter_number\":1.0,\"chapter_label\":\"Ch. 1\"}]}")
+    model.open_source_preview_chapter("c1".clone())
+    let preq = unwrap_req(move model.outbox.take())
+    assert preq.kind == redspine_client.model.Await.SourceReaderPages
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"chapter_id\":\"c1\",\"items\":[{\"index\":0,\"url\":\"https://cdn.example/p1.jpg\"}]}")
+    let _ = model.outbox.take()
+    model.close_chapter_reader()
+    model.close_source_result()
+    assert model.source_browse_tab == "search" && model.source_results.len() == 1u64
+    assert model.maybe_load_more_source_feed()
+    let s2 = unwrap_req(move model.outbox.take())
+    assert s2.kind == redspine_client.model.Await.SourceSearch
+    assert redspine_client.model.field_str(parse_val(s2.body), "query") == "orion"
+    assert redspine_client.model.field_u64(parse_val(s2.body), "page") == 2u64
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r2\",\"title\":\"Orion Two\"}]}")
+    assert model.source_results.len() == 2u64 && model.source_browse_page == 2u64 && model.source_browse_has_more
 }
 
 test "source browse infinite scroll auto-loads next page, queues chapters, and retries failed pages" {
