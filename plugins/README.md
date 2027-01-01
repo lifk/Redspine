@@ -11,7 +11,7 @@ These declarative source descriptors are **not** pre-installed or enabled on the
 | `mangakakalot.json` | `mangagoku.com` (MangaKakalot) | `manga` | mixed `html` + `json` | Keiyoushi `mangakakalot` / MangaBox; HTML search/feeds/pages + JSON chapter API |
 | `mangadex.json` | `api.mangadex.org` | `manga` | `json` | Keiyoushi `src/all/mangadex`; MangaDex JSON API + uploads CDN |
 | `hentai2read.json` | `hentai2read.com` | `manga` | `html` + embedded JSON pages | Live Inertia/React site (upstream Keiyoushi Hentai2Read selectors predate the redesign); NSFW |
-| `hitomi-la.json` | `hitomi.la` | `manga` | `js` (PsychoScript) | Tier-2 confined JS plugin: 6-item feed pages, binary `nozomi` Range feeds, SHA-256 B-tree search, `galleries/<id>.js`, `gg.js` subdomain/hash routing, WebP covers + AVIF pages; NSFW |
+| `hitomi-la.json` | `hitomi.la` | `manga` | `js` (PsychoScript) | Tier-2 confined JS plugin: 25-item feed pages, binary `nozomi` Range feeds, full validated concurrent SHA-256 B-tree search with namespaced/negative terms, per-URL-header parallel `fetchBatch`, `galleries/<id>.js`, `gg.js` subdomain/hash routing, WebP covers + AVIF pages/WebP animated+tall strips; NSFW |
 
 All 8 opt-in descriptors above are validated in `api_tests.blood` and included in `builtin_source_templates()` (disabled by default).
 
@@ -35,7 +35,7 @@ All newly installed plugins default to `enabled: false`. Toggle them on in **Opt
 - **JSON URL templates:** MangaDex covers use `cover_url_template` with `{id}` and `{cover}`; chapter pages use `url_template` with root paths plus `{value}` (`https://uploads.mangadex.org/data/{chapter.hash}/{value}`).
 - **JSON array filters and title fallbacks:** MangaDex cover relationships use `relationships[type=cover_art].attributes.fileName`; manga titles use `title_fallback_paths` because most MangaDex entries expose `ja-ro`/`ko-ro` rather than an `en` title.
 - **Per-source User-Agent & Referer:** `mangadex.json` sets `manifest.user_agent: "Redspine/0.2"`; `mangakakalot.json` and `hitomi-la.json` set `manifest.referer` for hotlink-protected CDNs. Overrides apply to source text/JS fetch and image/cover proxy fetches.
-- **Tier-2 PsychoScript JS plugins (`descriptor_type: "js"`):** `hitomi-la.json` runs inside the vendored pure-Blood PsychoScript VM (`caps: []`, `ps.run_pure` with `ps.NoOs`, 25s / 10M-step / 64 MB heap limits, 32-request / 16 MiB fetch budget). Every `fetch()` routes through Redspine's HTTPS-only, exact or scoped-wildcard (`*.domain.tld`) `allowed_hosts`, DNS-pinned `block_private: true` egress bridge. The image proxy also sniffs ISO BMFF `image/avif` alongside WebP/PNG/JPEG/GIF.
+- **Tier-2 PsychoScript JS plugins (`descriptor_type: "js"`):** `hitomi-la.json` runs inside the vendored pure-Blood PsychoScript VM (`caps: []`, `ps.run_pure` with `ps.NoOs`, 25s / 10M-step / 64 MB heap limits, 128-request / 16 MiB fetch budget, 32 URLs per batch; per-URL headers and base64 binary batches via `fetchBatchBytes` plus native `decodeU32Ids`/`decodeBTreeIds` helpers for B-tree JSON/ID pages). Every `fetch()`/`fetchBatch` request routes through Redspine's HTTPS-only, exact or scoped-wildcard (`*.domain.tld`) `allowed_hosts`, DNS-pinned `block_private: true` egress bridge. The image proxy also sniffs ISO BMFF `image/avif` alongside WebP/PNG/JPEG/GIF.
 
 ## Notes & Limits
 - **HTTPS-only + strict allowlist:** Every request enforces `https://`, blocks loopback/RFC1918/link-local/private IPv6 hosts, and checks the source's `allowed_hosts`.

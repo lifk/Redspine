@@ -1507,6 +1507,159 @@ done:
     return packed;
 }
 
+/* Full-decode + crop fallback for formats BitmapRegionDecoder cannot decode (for example
+ * AVIF regions). Decodes a sampled full bitmap, crops the requested vertical band, and
+ * downscales to fit max_dim/out_len. Runs in its own local-reference frame. */
+static uint64_t rp_decode_image_region_fallback(
+    JNIEnv *env, const uint8_t *data, size_t data_len, uint8_t *out, uint64_t out_len,
+    uint32_t max_dim, uint32_t crop_y, uint32_t crop_h) {
+    if (data == NULL || data_len == 0u || data_len > (size_t)INT_MAX || out == NULL ||
+        out_len == 0u || max_dim == 0u || max_dim > 2048u || crop_h == 0u) {
+        return 0u;
+    }
+    if ((*env)->PushLocalFrame(env, 64) != 0) return 0u;
+    uint64_t packed = 0u;
+    jclass factory = rp_class(env, "android/graphics/BitmapFactory");
+    jclass bitmap_cls = rp_class(env, "android/graphics/Bitmap");
+    jobject full = NULL;
+    jobject crop = NULL;
+    jobject scaled = NULL;
+    if (factory == NULL || bitmap_cls == NULL) goto done;
+    jmethodID decode_opts = rp_smid(env, factory, "decodeByteArray", "([BIILandroid/graphics/BitmapFactory$Options;)Landroid/graphics/Bitmap;");
+    jmethodID get_w = rp_mid(env, bitmap_cls, "getWidth", "()I");
+    jmethodID get_h = rp_mid(env, bitmap_cls, "getHeight", "()I");
+    jmethodID create_bitmap = rp_smid(env, bitmap_cls, "createBitmap", "(Landroid/graphics/Bitmap;IIII)Landroid/graphics/Bitmap;");
+    jmethodID scale_bmp = rp_smid(env, bitmap_cls, "createScaledBitmap", "(Landroid/graphics/Bitmap;IIZ)Landroid/graphics/Bitmap;");
+    jclass opts_cls = rp_class(env, "android/graphics/BitmapFactory$Options");
+    if (decode_opts == NULL || get_w == NULL || get_h == NULL || create_bitmap == NULL ||
+        scale_bmp == NULL || opts_cls == NULL) goto done;
+    jmethodID opts_ctor = rp_mid(env, opts_cls, "<init>", "()V");
+    jfieldID f_just = (*env)->GetFieldID(env, opts_cls, "inJustDecodeBounds", "Z");
+    if ((*env)->ExceptionCheck(env)) rp_exc_text(env, NULL, 0u, NULL);
+    jfieldID f_sample = (*env)->GetFieldID(env, opts_cls, "inSampleSize", "I");
+    if ((*env)->ExceptionCheck(env)) rp_exc_text(env, NULL, 0u, NULL);
+    jfieldID f_out_w = (*env)->GetFieldID(env, opts_cls, "outWidth", "I");
+    if ((*env)->ExceptionCheck(env)) rp_exc_text(env, NULL, 0u, NULL);
+    jfieldID f_out_h = (*env)->GetFieldID(env, opts_cls, "outHeight", "I");
+    if ((*env)->ExceptionCheck(env)) rp_exc_text(env, NULL, 0u, NULL);
+    jfieldID f_pref = (*env)->GetFieldID(env, opts_cls, "inPreferredConfig", "Landroid/graphics/Bitmap$Config;");
+    if ((*env)->ExceptionCheck(env)) rp_exc_text(env, NULL, 0u, NULL);
+    if (opts_ctor == NULL || f_just == NULL || f_sample == NULL || f_out_w == NULL || f_out_h == NULL) goto done;
+    jbyteArray arr = rp_new_jbytes(env, data, data_len);
+    if (arr == NULL) goto done;
+    jobject opts = (*env)->NewObject(env, opts_cls, opts_ctor);
+    if (rp_exc_text(env, NULL, 0u, NULL) || opts == NULL) goto done;
+    (*env)->SetBooleanField(env, opts, f_just, JNI_TRUE);
+    (*env)->SetIntField(env, opts, f_sample, (jint)1);
+    jobject probe = (*env)->CallStaticObjectMethod(env, factory, decode_opts, arr, (jint)0, (jint)data_len, opts);
+    if (rp_exc_text(env, NULL, 0u, NULL)) goto done;
+    if (probe != NULL) (*env)->DeleteLocalRef(env, probe);
+    jint full_w = (*env)->GetIntField(env, opts, f_out_w);
+    jint full_h = (*env)->GetIntField(env, opts, f_out_h);
+    if (rp_exc_text(env, NULL, 0u, NULL) || full_w <= 0 || full_h <= 0) goto done;
+    if ((uint64_t)crop_y >= (uint64_t)full_h) goto done;
+    uint64_t bottom = (uint64_t)crop_y + (uint64_t)crop_h;
+    if (bottom > (uint64_t)full_h) bottom = (uint64_t)full_h;
+    if (bottom <= (uint64_t)crop_y) goto done;
+    uint32_t sample = 1u;
+    while (sample < 16u) {
+        uint64_t sw = (uint64_t)full_w / (uint64_t)sample;
+        uint64_t sh = (uint64_t)full_h / (uint64_t)sample;
+        if (sw == 0u) sw = 1u;
+        if (sh == 0u) sh = 1u;
+        if (sw <= (uint64_t)max_dim && sh <= 8192u && sw * sh <= 8000000u) break;
+        sample *= 2u;
+    }
+    (*env)->SetBooleanField(env, opts, f_just, JNI_FALSE);
+    (*env)->SetIntField(env, opts, f_sample, (jint)sample);
+    if (f_pref != NULL) {
+        jclass cfg_cls = rp_class(env, "android/graphics/Bitmap$Config");
+        if (cfg_cls != NULL) {
+            jfieldID f_argb = (*env)->GetStaticFieldID(env, cfg_cls, "ARGB_8888", "Landroid/graphics/Bitmap$Config;");
+            if ((*env)->ExceptionCheck(env)) rp_exc_text(env, NULL, 0u, NULL);
+            if (f_argb != NULL) {
+                jobject cfg = (*env)->GetStaticObjectField(env, cfg_cls, f_argb);
+                if (rp_exc_text(env, NULL, 0u, NULL)) cfg = NULL;
+                if (cfg != NULL) {
+                    (*env)->SetObjectField(env, opts, f_pref, cfg);
+                    (void)rp_exc_text(env, NULL, 0u, NULL);
+                }
+            }
+        }
+    }
+    full = (*env)->CallStaticObjectMethod(env, factory, decode_opts, arr, (jint)0, (jint)data_len, opts);
+    if (rp_exc_text(env, NULL, 0u, NULL) || full == NULL) goto done;
+    jint dw = (*env)->CallIntMethod(env, full, get_w);
+    jint dh = (*env)->CallIntMethod(env, full, get_h);
+    if (rp_exc_text(env, NULL, 0u, NULL) || dw <= 0 || dh <= 0) goto done;
+    uint64_t y0 = ((uint64_t)crop_y * (uint64_t)dh) / (uint64_t)full_h;
+    uint64_t y1 = (bottom * (uint64_t)dh + (uint64_t)full_h - 1u) / (uint64_t)full_h;
+    if (y1 > (uint64_t)dh) y1 = (uint64_t)dh;
+    if (y1 <= y0) {
+        if (y0 >= (uint64_t)dh) y0 = (uint64_t)dh - 1u;
+        y1 = y0 + 1u;
+    }
+    crop = (*env)->CallStaticObjectMethod(env, bitmap_cls, create_bitmap, full, (jint)0, (jint)y0, (jint)dw, (jint)(y1 - y0));
+    if (rp_exc_text(env, NULL, 0u, "Bitmap crop failed") || crop == NULL) goto done;
+    uint32_t w = (uint32_t)dw;
+    uint32_t h = (uint32_t)(y1 - y0);
+    uint32_t nw = w;
+    uint32_t nh = h;
+    if (nw > max_dim) {
+        nh = (uint32_t)(((uint64_t)nh * (uint64_t)max_dim) / (uint64_t)nw);
+        nw = max_dim;
+    }
+    if (nh > max_dim) {
+        nw = (uint32_t)(((uint64_t)nw * (uint64_t)max_dim) / (uint64_t)nh);
+        nh = max_dim;
+    }
+    if (nw == 0u) nw = 1u;
+    if (nh == 0u) nh = 1u;
+    while ((uint64_t)nw * (uint64_t)nh * 4u > out_len && (nw > 1u || nh > 1u)) {
+        if (nw >= nh && nw > 1u) {
+            nw = nw * 3u / 4u;
+            nh = (uint32_t)(((uint64_t)h * (uint64_t)nw) / (uint64_t)w);
+        } else if (nh > 1u) {
+            nh = nh * 3u / 4u;
+            nw = (uint32_t)(((uint64_t)w * (uint64_t)nh) / (uint64_t)h);
+        }
+        if (nw == 0u) nw = 1u;
+        if (nh == 0u) nh = 1u;
+    }
+    jobject final_bmp = crop;
+    if (nw != w || nh != h) {
+        scaled = (*env)->CallStaticObjectMethod(env, bitmap_cls, scale_bmp, crop, (jint)nw, (jint)nh, (jboolean)1);
+        if (rp_exc_text(env, NULL, 0u, "Bitmap scale failed") || scaled == NULL) goto done;
+        final_bmp = scaled;
+    }
+    AndroidBitmapInfo info;
+    memset(&info, 0, sizeof(info));
+    if (AndroidBitmap_getInfo(env, final_bmp, &info) != 0) goto done;
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || info.width == 0u || info.height == 0u) goto done;
+    uint64_t need = (uint64_t)info.width * (uint64_t)info.height * 4u;
+    if (need > out_len) goto done;
+    void *pixels = NULL;
+    if (AndroidBitmap_lockPixels(env, final_bmp, &pixels) != 0 || pixels == NULL) goto done;
+    for (uint32_t yy = 0u; yy < info.height; yy++) {
+        memcpy(out + (size_t)yy * (size_t)info.width * 4u,
+               (const uint8_t *)pixels + (size_t)yy * (size_t)info.stride,
+               (size_t)info.width * 4u);
+    }
+    (void)AndroidBitmap_unlockPixels(env, final_bmp);
+    packed = ((uint64_t)info.width << 32) | (uint64_t)info.height;
+done:
+    if (bitmap_cls != NULL) {
+        jmethodID recycle = rp_mid(env, bitmap_cls, "recycle", "()V");
+        if (recycle != NULL) {
+            if (scaled != NULL) { (*env)->CallVoidMethod(env, scaled, recycle); (void)rp_exc_text(env, NULL, 0u, NULL); }
+            if (crop != NULL && crop != scaled) { (*env)->CallVoidMethod(env, crop, recycle); (void)rp_exc_text(env, NULL, 0u, NULL); }
+            if (full != NULL && full != crop && full != scaled) { (*env)->CallVoidMethod(env, full, recycle); (void)rp_exc_text(env, NULL, 0u, NULL); }
+        }
+    }
+    (void)(*env)->PopLocalFrame(env, NULL);
+    return packed;
+}
+
 /* Decodes a vertical crop region of an image using Android BitmapRegionDecoder.
  * Returns ((width << 32) | height) for the decoded (and optionally downscaled)
  * region, or 0 on any error (safe no-crash fallback). */
@@ -1657,6 +1810,9 @@ uint64_t redspine_android_decode_image_region(
     packed = ((uint64_t)info.width << 32) | (uint64_t)info.height;
 
 done:
+    if (packed == 0u) {
+        packed = rp_decode_image_region_fallback(env, data, data_len, out, out_len, max_dim, crop_y, crop_h);
+    }
     if (dec != NULL && dec_recycle != NULL) {
         (*env)->CallVoidMethod(env, dec, dec_recycle);
         (void)rp_exc_text(env, NULL, 0u, NULL);

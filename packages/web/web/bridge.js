@@ -117,6 +117,38 @@ function ensureCoverLayer() {
   state.coverLayer = layer
 }
 
+function coverSliceCrop(url) {
+  const m = /[?&]y=(\d+)&h=(\d+)/.exec(url || '')
+  if (!m) return null
+  const y = Number(m[1])
+  const h = Number(m[2])
+  if (!(y >= 0 && h > 0)) return null
+  return { y, h }
+}
+
+function updateCoverSliceCrop(img) {
+  const crop = img._rpCrop
+  if (!crop || !(img.naturalWidth > 0) || !(img.naturalHeight > 0)) {
+    if (img._rpCropPos) { img._rpCropPos = ''; img.style.objectPosition = '' }
+    return
+  }
+  const w = img._rpW || 0
+  const h = img._rpH || 0
+  if (!(w > 0 && h > 0)) return
+  const nw = img.naturalWidth
+  const nh = img.naturalHeight
+  const scale = Math.max(w / nw, h / nh)
+  const renderedH = nh * scale
+  const excess = renderedH - h
+  let frac = 0
+  if (excess > 0) frac = Math.min(1, Math.max(0, (crop.y * scale) / excess))
+  const value = '50% ' + (frac * 100).toFixed(3) + '%'
+  if (img._rpCropPos !== value) {
+    img._rpCropPos = value
+    img.style.objectPosition = value
+  }
+}
+
 function syncCovers(frame) {
   const layer = state.coverLayer
   if (!layer) return
@@ -151,7 +183,10 @@ function syncCovers(frame) {
       img.className = slot === 30 ? 'redspine-cover redspine-logo is-loading' : 'redspine-cover is-loading'
       img.dataset.coverSlot = String(slot)
       img.dataset.coverState = 'loading'
-      img.addEventListener('load', () => { if (img.dataset.coverState === 'loading') setCoverState(img, 'loaded') })
+      img.addEventListener('load', () => {
+        if (img.dataset.coverState === 'loading') setCoverState(img, 'loaded')
+        updateCoverSliceCrop(img)
+      })
       img.addEventListener('error', () => {
         if (img.dataset.coverState !== 'loading') return
         setCoverState(img, 'error')
@@ -163,6 +198,9 @@ function syncCovers(frame) {
     }
     if (img.dataset.coverUrl !== url) {
       img.dataset.coverUrl = url
+      img._rpCrop = coverSliceCrop(url)
+      img._rpCropPos = ''
+      img.style.objectPosition = ''
       if (img.classList) img.classList.remove('cover-fallback')
       setCoverState(img, 'loading')
       img.setAttribute('src', url)
@@ -176,6 +214,7 @@ function syncCovers(frame) {
     }
     if (img._rpW !== w) { img._rpW = w; img.style.width = w + 'px' }
     if (img._rpH !== h) { img._rpH = h; img.style.height = h + 'px' }
+    if (img._rpCrop) updateCoverSliceCrop(img)
     if (img._rpClip !== clipPath) { img._rpClip = clipPath; img.style.clipPath = clipPath }
     live.add(key)
   }

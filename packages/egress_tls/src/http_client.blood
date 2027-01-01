@@ -106,6 +106,209 @@ pub fn https_request(
     out
 }
 
+/// Reusable HTTP/1.1 keep-alive connection with leftover-buffer state for sequential requests.
+pub struct KeepAliveConn {
+    priv stream_opt: Option<TlsStream>,
+    priv leftover: Vec<u8>,
+    priv host: str,
+    priv port: u32,
+    priv opts: redspine_egress.HttpsOptions,
+}
+
+pub fn keep_alive_new(host: str, port: u32, opts: redspine_egress.HttpsOptions) -> KeepAliveConn {
+    KeepAliveConn {
+        stream_opt: Option.None,
+        leftover: Vec.with_capacity_u8(0u64),
+        host: host.clone(),
+        port: port,
+        opts: redspine_egress.HttpsOptions {
+            timeout_ms: opts.timeout_ms,
+            ca_file: opts.ca_file.clone(),
+            max_response_bytes: opts.max_response_bytes,
+            block_private: opts.block_private,
+        },
+    }
+}
+
+pub fn keep_alive_is_open(conn: KeepAliveConn) -> bool {
+    conn.stream_opt is .Some(_)
+}
+
+pub fn keep_alive_close(mut conn: KeepAliveConn) needs { TlsNative } {
+    match std.mem.take(mut conn.stream_opt) {
+        .Some(s) => {
+            let ms: TlsStream = s
+            close(mut ms)
+        },
+        .None => (),
+    }
+    conn.leftover = Vec.with_capacity_u8(0u64)
+}
+
+/// Performs one GET on a pooled connection, reconnecting once if an idle keep-alive
+/// connection was closed by the peer. On success the connection stays pooled unless the
+/// response closed it or used close-delimited framing.
+pub fn keep_alive_get(
+    mut conn: KeepAliveConn,
+    path: str,
+    headers: [redspine_egress.HttpHeader],
+) -> redspine_egress.HttpsResponse needs { TlsNative, std.mem.Arena } fails { redspine_egress.EgressError } {
+    let head: str = redspine_egress.build_request_head_conn("GET", conn.host.clone(), conn.port, path.clone(), headers, 0u64, true)?
+    let hard_cap: u64 = conn.opts.max_response_bytes + redspine_egress.MAX_HEADER_BYTES + 65_536u64
+    let attempt: u64 = 0u64
+    let done: bool = false
+    let response: redspine_egress.HttpsResponse = redspine_egress.HttpsResponse { status: 0u16, headers: Vec.new<redspine_egress.HttpHeader>(), body: Vec.with_capacity_u8(0u64), peer: "TLS".clone() }
+    while !done && attempt < 2u64 {
+        let had_existing: bool = conn.stream_opt is .Some(_)
+        if conn.stream_opt is .None {
+            conn.leftover = Vec.with_capacity_u8(0u64)
+            let opened: TlsStream = if conn.opts.block_private {
+                connect_public(conn.host.clone(), conn.port, conn.opts.timeout_ms, conn.opts.ca_file.clone())?
+            } else {
+                connect(conn.host.clone(), conn.port, conn.opts.timeout_ms, conn.opts.ca_file.clone())?
+            }
+            conn.stream_opt = Option.Some(opened)
+        }
+        let stream: TlsStream = match std.mem.take(mut conn.stream_opt) {
+            .Some(s) => s,
+            .None => fail redspine_egress.EgressError.Connect { detail: "missing tls stream".clone() },
+        }
+        let head_bytes: [u8] = head
+        let raw: Vec<u8> = conn.leftover.clone()
+        conn.leftover = Vec.with_capacity_u8(0u64)
+        let hdr_end: u64 = 0u64
+        let parsed_hdr: bool = false
+        let status: u16 = 0u16
+        let resp_headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
+        let content_len: i64 = -1i64
+        let chunked: bool = false
+        let complete: bool = false
+        let eof: bool = false
+        let consumed: u64 = 0u64
+        let rbuf: Vec<u8> = Vec.filled(redspine_egress.READ_CHUNK, 0u8)
+        let item_res: Result<(redspine_egress.HttpsResponse, bool, Vec<u8>), redspine_egress.EgressError> = try {
+            write_all(stream, head_bytes)?
+            while !complete && !eof {
+                if raw.len() > 0u64 {
+                    if !parsed_hdr {
+                        let he = redspine_egress.find_crlfcrlf(raw.view_of(), 0u64)
+                        if he > 0u64 {
+                            if he > redspine_egress.MAX_HEADER_BYTES { fail redspine_egress.EgressError.HttpProto { detail: "response headers too large".clone() } }
+                            let parsed = redspine_egress.parse_head_bytes(raw.view_of()[0..he - 2u64])?
+                            status = parsed.0
+                            resp_headers = parsed.1
+                            hdr_end = he
+                            parsed_hdr = true
+                            if !redspine_egress.status_has_no_body(status) {
+                                chunked = redspine_egress.header_contains(resp_headers.view_of(), "transfer-encoding", "chunked")
+                                if redspine_egress.has_header(resp_headers.view_of(), "transfer-encoding") && !chunked {
+                                    fail redspine_egress.EgressError.HttpProto { detail: "unsupported Transfer-Encoding".clone() }
+                                }
+                                if chunked {
+                                    content_len = -1i64
+                                } else {
+                                    content_len = redspine_egress.check_content_length(resp_headers.view_of(), conn.opts.max_response_bytes)?
+                                }
+                            }
+                        }
+                    }
+                    if parsed_hdr {
+                        if redspine_egress.status_has_no_body(status) {
+                            complete = true
+                            consumed = hdr_end
+                        } else if chunked {
+                            let ce = redspine_egress.chunked_complete(raw.view_of(), hdr_end, conn.opts.max_response_bytes)?
+                            if ce >= 0i64 {
+                                complete = true
+                                consumed = ce.to_u64()
+                            }
+                        } else if content_len >= 0i64 {
+                            let need = hdr_end + content_len.to_u64()
+                            if raw.len() >= need {
+                                complete = true
+                                consumed = need
+                            }
+                        }
+                    }
+                    if complete { break }
+                }
+                let n = read_some(stream, mut rbuf.slice_mut(0u64, redspine_egress.READ_CHUNK))?
+                if n == 0i64 {
+                    eof = true
+                    break
+                }
+                raw.push_bytes(rbuf.view_of()[0..n.to_u64()])
+                if raw.len() > hard_cap {
+                    fail redspine_egress.EgressError.ResponseTooLarge { limit: conn.opts.max_response_bytes }
+                }
+            }
+            if !parsed_hdr { fail redspine_egress.EgressError.HttpProto { detail: "incomplete response headers".clone() } }
+            let raw_view: [u8] = raw.view_of()
+            let out_body: Vec<u8> = Vec.with_capacity_u8(0u64)
+            let can_reuse: bool = !eof && !redspine_egress.header_contains(resp_headers.view_of(), "connection", "close")
+            if redspine_egress.status_has_no_body(status) {
+                consumed = hdr_end
+            } else if chunked {
+                out_body = redspine_egress.decode_chunked(raw_view, hdr_end, conn.opts.max_response_bytes)?
+            } else if content_len >= 0i64 {
+                let want = content_len.to_u64()
+                if raw.len() < hdr_end + want { fail redspine_egress.EgressError.HttpProto { detail: "truncated Content-Length body".clone() } }
+                out_body = Vec.with_capacity_u8(want)
+                out_body.push_bytes(raw_view[hdr_end..hdr_end + want])
+                consumed = hdr_end + want
+            } else {
+                can_reuse = false
+                let rem = raw.len() - hdr_end
+                if rem > conn.opts.max_response_bytes { fail redspine_egress.EgressError.ResponseTooLarge { limit: conn.opts.max_response_bytes } }
+                out_body = Vec.with_capacity_u8(rem)
+                out_body.push_bytes(raw_view[hdr_end..raw.len()])
+                consumed = raw.len()
+            }
+            let tail: Vec<u8> = Vec.with_capacity_u8(0u64)
+            if can_reuse && consumed < raw.len() {
+                let tail_len = raw.len() - consumed
+                let copy: Vec<u8> = Vec.with_capacity_u8(tail_len)
+                copy.push_bytes(raw_view[consumed..raw.len()])
+                tail = copy
+            }
+            .Ok((redspine_egress.HttpsResponse { status: status, headers: resp_headers, body: out_body, peer: stream.peer.clone() }, can_reuse, tail))
+        } catch {
+            e => .Err(e),
+        }
+        match item_res {
+            .Ok(triple) => {
+                let resp = triple.0
+                let reuse = triple.1
+                let tail = triple.2
+                if reuse {
+                    conn.stream_opt = Option.Some(stream)
+                    conn.leftover = tail
+                } else {
+                    let ms = stream
+                    close(mut ms)
+                    conn.leftover = Vec.with_capacity_u8(0u64)
+                }
+                response = resp
+                done = true
+            },
+            .Err(e) => {
+                let ms = stream
+                close(mut ms)
+                conn.leftover = Vec.with_capacity_u8(0u64)
+                if had_existing && attempt == 0u64 {
+                    attempt += 1u64
+                    continue
+                }
+                fail e
+            },
+        }
+    }
+    if !done {
+        fail redspine_egress.EgressError.HttpProto { detail: "keep-alive request failed".clone() }
+    }
+    response
+}
+
 /// Fetches a batch of GET paths on the same HTTPS host reusing one verified TLS keep-alive connection.
 /// Transparently reconnects if the server closes the connection early.
 pub fn https_get_batch_keepalive(
@@ -290,6 +493,206 @@ pub fn https_get_batch_keepalive(
             close(mut ms)
         },
         .None => (),
+    }
+    results
+}
+
+
+struct BatchInput {
+    host: str,
+    paths: Vec<str>,
+    headers: Vec<redspine_egress.HttpHeader>,
+    timeout_ms: u32,
+    ca_file: str,
+    max_bytes: u64,
+    block_private: bool,
+}
+
+priv fn batch_worker_get(job: BatchInput, port: u32) -> Vec<Result<redspine_egress.HttpsResponse, redspine_egress.EgressError>> needs { TlsNative } {
+    provide { std.mem.Arena } {
+        let per_opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
+            timeout_ms: job.timeout_ms,
+            ca_file: job.ca_file.clone(),
+            max_response_bytes: job.max_bytes,
+            block_private: job.block_private,
+        }
+        https_get_batch_keepalive(job.host.clone(), port, job.paths.view_of(), job.headers.view_of(), per_opts)
+    }
+}
+
+/// Fetches a batch of GET paths concurrently over a bounded number of verified keep-alive
+/// connections. Results preserve input order.
+pub fn https_get_batch_parallel(
+    host: str,
+    port: u32,
+    paths: [str],
+    headers: [redspine_egress.HttpHeader],
+    opts: redspine_egress.HttpsOptions,
+    max_workers: u64,
+) -> Vec<Result<redspine_egress.HttpsResponse, redspine_egress.EgressError>>
+needs { std.tasks.Tasks, TlsNative, std.mem.Arena } {
+    let results: Vec<Result<redspine_egress.HttpsResponse, redspine_egress.EgressError>> = Vec.with_capacity<Result<redspine_egress.HttpsResponse, redspine_egress.EgressError>>(paths.len())
+    if paths.len() == 0u64 { return results }
+    let requested = if max_workers < 1u64 { 1u64 } else { max_workers }
+    let workers: u64 = if paths.len() < requested { paths.len() } else { requested }
+    let opt_timeout: u32 = opts.timeout_ms
+    let opt_ca: str = opts.ca_file.clone()
+    let opt_max: u64 = opts.max_response_bytes
+    let opt_block: bool = opts.block_private
+    if workers <= 1u64 {
+        let cloned: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
+            timeout_ms: opt_timeout,
+            ca_file: opt_ca,
+            max_response_bytes: opt_max,
+            block_private: opt_block,
+        }
+        return https_get_batch_keepalive(host, port, paths, headers, cloned)
+    }
+    let paths_copy: Vec<str> = Vec.with_capacity<str>(paths.len())
+    for pi in 0..paths.len() { paths_copy.push(paths[pi].clone()) }
+    let headers_copy: Vec<redspine_egress.HttpHeader> = Vec.with_capacity<redspine_egress.HttpHeader>(headers.len())
+    for hi in 0..headers.len() {
+        headers_copy.push(redspine_egress.HttpHeader { name: headers[hi].name.clone(), value: headers[hi].value.clone() })
+    }
+    let shared = std.sync.Shared.new<BatchInput>(BatchInput {
+        host: host.clone(),
+        paths: paths_copy,
+        headers: headers_copy,
+        timeout_ms: opt_timeout,
+        ca_file: opt_ca,
+        max_bytes: opt_max,
+        block_private: opt_block,
+    })
+    let groups: Vec<Vec<Result<redspine_egress.HttpsResponse, redspine_egress.EgressError>>> = std.tasks.run_workers(workers, |wid: u64| -> Vec<Result<redspine_egress.HttpsResponse, redspine_egress.EgressError>> {
+        let n: u64 = shared.with(|d: BatchInput| -> u64 { d.paths.len() })
+        let lo: u64 = wid * n / workers
+        let hi: u64 = (wid + 1u64) * n / workers
+        let job: BatchInput = shared.with(|d: BatchInput| -> BatchInput {
+            let sub: Vec<str> = Vec.with_capacity<str>(hi - lo)
+            for i in lo..hi { sub.push(d.paths[i].clone()) }
+            let hdrs: Vec<redspine_egress.HttpHeader> = Vec.with_capacity<redspine_egress.HttpHeader>(d.headers.len())
+            for i in 0..d.headers.len() {
+                hdrs.push(redspine_egress.HttpHeader { name: d.headers[i].name.clone(), value: d.headers[i].value.clone() })
+            }
+            BatchInput {
+                host: d.host.clone(),
+                paths: sub,
+                headers: hdrs,
+                timeout_ms: d.timeout_ms,
+                ca_file: d.ca_file.clone(),
+                max_bytes: d.max_bytes,
+                block_private: d.block_private,
+            }
+        })
+        batch_worker_get(job, port)
+    })
+    std.sync.Shared.release(move shared)
+    for group in move groups {
+        for item in move group {
+            results.push(item)
+        }
+    }
+    results
+}
+
+
+/// One GET request (path + headers) for a concurrent keep-alive batch.
+pub struct EgressGetRequest {
+    pub path: str,
+    pub headers: Vec<redspine_egress.HttpHeader>,
+}
+
+struct ReqBatchInput {
+    host: str,
+    reqs: Vec<EgressGetRequest>,
+    timeout_ms: u32,
+    ca_file: str,
+    max_bytes: u64,
+    block_private: bool,
+}
+
+priv fn req_batch_worker(job: ReqBatchInput, port: u32) -> Vec<Result<redspine_egress.HttpsResponse, redspine_egress.EgressError>> needs { TlsNative } {
+    provide { std.mem.Arena } {
+        let opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
+            timeout_ms: job.timeout_ms,
+            ca_file: job.ca_file.clone(),
+            max_response_bytes: job.max_bytes,
+            block_private: job.block_private,
+        }
+        let conn = keep_alive_new(job.host.clone(), port, opts)
+        let out: Vec<Result<redspine_egress.HttpsResponse, redspine_egress.EgressError>> = Vec.with_capacity<Result<redspine_egress.HttpsResponse, redspine_egress.EgressError>>(job.reqs.len())
+        for ri in 0..job.reqs.len() {
+            let req = job.reqs[ri]
+            let res: Result<redspine_egress.HttpsResponse, redspine_egress.EgressError> = try {
+                .Ok(keep_alive_get(mut conn, req.path.clone(), req.headers.view_of())?)
+            } catch {
+                e => .Err(e),
+            }
+            out.push(res)
+        }
+        keep_alive_close(mut conn)
+        out
+    }
+}
+
+/// Fetches GET requests with per-request headers concurrently over bounded keep-alive connections.
+pub fn https_get_batch_parallel_requests(
+    host: str,
+    port: u32,
+    reqs: [EgressGetRequest],
+    opts: redspine_egress.HttpsOptions,
+    max_workers: u64,
+) -> Vec<Result<redspine_egress.HttpsResponse, redspine_egress.EgressError>>
+needs { std.tasks.Tasks, TlsNative, std.mem.Arena } {
+    let results: Vec<Result<redspine_egress.HttpsResponse, redspine_egress.EgressError>> = Vec.with_capacity<Result<redspine_egress.HttpsResponse, redspine_egress.EgressError>>(reqs.len())
+    if reqs.len() == 0u64 { return results }
+    let requested = if max_workers < 1u64 { 1u64 } else { max_workers }
+    let workers: u64 = if reqs.len() < requested { reqs.len() } else { requested }
+    let reqs_copy: Vec<EgressGetRequest> = Vec.with_capacity<EgressGetRequest>(reqs.len())
+    for ri in 0..reqs.len() {
+        let hdrs: Vec<redspine_egress.HttpHeader> = Vec.with_capacity<redspine_egress.HttpHeader>(reqs[ri].headers.len())
+        for hi in 0..reqs[ri].headers.len() {
+            hdrs.push(redspine_egress.HttpHeader { name: reqs[ri].headers[hi].name.clone(), value: reqs[ri].headers[hi].value.clone() })
+        }
+        reqs_copy.push(EgressGetRequest { path: reqs[ri].path.clone(), headers: hdrs })
+    }
+    let shared = std.sync.Shared.new<ReqBatchInput>(ReqBatchInput {
+        host: host.clone(),
+        reqs: reqs_copy,
+        timeout_ms: opts.timeout_ms,
+        ca_file: opts.ca_file.clone(),
+        max_bytes: opts.max_response_bytes,
+        block_private: opts.block_private,
+    })
+    let groups: Vec<Vec<Result<redspine_egress.HttpsResponse, redspine_egress.EgressError>>> = std.tasks.run_workers(workers, |wid: u64| -> Vec<Result<redspine_egress.HttpsResponse, redspine_egress.EgressError>> {
+        let n: u64 = shared.with(|d: ReqBatchInput| -> u64 { d.reqs.len() })
+        let lo: u64 = wid * n / workers
+        let hi: u64 = (wid + 1u64) * n / workers
+        let job: ReqBatchInput = shared.with(|d: ReqBatchInput| -> ReqBatchInput {
+            let sub: Vec<EgressGetRequest> = Vec.with_capacity<EgressGetRequest>(hi - lo)
+            for i in lo..hi {
+                let hdrs: Vec<redspine_egress.HttpHeader> = Vec.with_capacity<redspine_egress.HttpHeader>(d.reqs[i].headers.len())
+                for j in 0..d.reqs[i].headers.len() {
+                    hdrs.push(redspine_egress.HttpHeader { name: d.reqs[i].headers[j].name.clone(), value: d.reqs[i].headers[j].value.clone() })
+                }
+                sub.push(EgressGetRequest { path: d.reqs[i].path.clone(), headers: hdrs })
+            }
+            ReqBatchInput {
+                host: d.host.clone(),
+                reqs: sub,
+                timeout_ms: d.timeout_ms,
+                ca_file: d.ca_file.clone(),
+                max_bytes: d.max_bytes,
+                block_private: d.block_private,
+            }
+        })
+        req_batch_worker(job, port)
+    })
+    std.sync.Shared.release(move shared)
+    for group in move groups {
+        for item in move group {
+            results.push(item)
+        }
     }
     results
 }

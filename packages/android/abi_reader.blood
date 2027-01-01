@@ -751,11 +751,11 @@ priv fn reader_window_slot_key(h: AppHost, slot: u32) -> str {
     if !h.client.reader_open { return "".clone() }
     let np = h.client.reader_pages.len()
     if np == 0u64 { return "".clone() }
-    let win = redspine_client.ui.READER_SLOT_WINDOW
+    let win = redspine_client.model.READER_SLOT_WINDOW
     let start = h.client.reader_window_start
     if start >= np { return "".clone() }
     let endp = if start + win < np { start + win } else { np }
-    let base = redspine_client.ui.READER_SLOT_BASE
+    let base = redspine_client.model.READER_SLOT_BASE
     for pi in start..endp {
         let s = base + (pi % win)
         if s.to_u32() == slot {
@@ -788,14 +788,25 @@ priv fn join_server_url(server_url: str, path: str) -> str {
     base
 }
 
+priv fn reader_slot_is_page(slot: u32) -> bool {
+    let base: u64 = redspine_client.model.READER_SLOT_BASE
+    let win: u64 = redspine_client.model.READER_SLOT_WINDOW
+    let s = slot.to_u64()
+    s >= base && s < base + win
+}
+
 priv fn reader_page_for_slot(s: redspine_client.model.Model, slot: u32) -> Option<u64> {
-    if slot < 40u32 || slot > 64u32 { return Option.None }
-    let target = slot.to_u64() - 40u64
+    let base: u64 = redspine_client.model.READER_SLOT_BASE
+    let win: u64 = redspine_client.model.READER_SLOT_WINDOW
+    let slot64 = slot.to_u64()
+    if slot64 < base || slot64 >= base + win { return Option.None }
+    let target = slot64 - base
     let np = s.reader_pages.len()
     let start = s.reader_window_start
+    let endp = if start + win < np { start + win } else { np }
     let i = start
-    while i < np && i < start + 25u64 {
-        if i % 25u64 == target { return Option.Some(i) }
+    while i < endp {
+        if i % win == target { return Option.Some(i) }
         i = i + 1u64
     }
     Option.None
@@ -855,7 +866,7 @@ priv fn poll_async_imgq(mut h: AppHost, handle: u64, max_uploads: u64, payload: 
                 }
                 .None => {}
             }
-        } else if ok == 0u64 && slot >= 40u32 && slot <= 64u32 {
+        } else if ok == 0u64 && reader_slot_is_page(slot) {
             // Drop the attempted key so leaving and returning to the page retries it.
             let prefix = ""
             prefix.push_u64(slot.to_u64())
@@ -882,8 +893,10 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64, poll_max
     let mut_cur_slot: u32 = 0u32
     if h.client.reader_open && h.client.reader_pages.len() > 0u64 {
         let cur = h.client.reader_current_page
-        if cur >= h.client.reader_window_start && cur < h.client.reader_window_start + 25u64 {
-            mut_cur_slot = (40u64 + (cur % 25u64)).to_u32()
+        let base: u64 = redspine_client.model.READER_SLOT_BASE
+        let win: u64 = redspine_client.model.READER_SLOT_WINDOW
+        if cur >= h.client.reader_window_start && cur < h.client.reader_window_start + win {
+            mut_cur_slot = (base + (cur % win)).to_u32()
         }
     }
     if decode_tier != h.reader_decode_tier {
@@ -916,7 +929,9 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64, poll_max
             let e = h.client_cover_tried[i].clone()
             let bar = e.find("|") ?? 0u64
             let sl = parse_slot_u32(e[0..bar])
-            if sl >= 40u32 && sl <= 64u32 && h.client.reader_open {
+            let reader_lo: u64 = redspine_client.model.READER_SLOT_BASE
+            let reader_hi: u64 = reader_lo + redspine_client.model.READER_SLOT_WINDOW
+            if sl.to_u64() >= reader_lo && sl.to_u64() < reader_hi && h.client.reader_open {
                 // Drop attempted reader page keys so failed pages are re-queued now.
             } else {
                 kept.push(e)
@@ -1005,7 +1020,7 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64, poll_max
             if cover_slot_url(h, slot) == key { continue }
             if str_list_contains(h.client_cover_tried.clone(), key.clone()) { continue }
             let (crop_y, crop_h, fetch_url) = parse_crop_params(url.clone())
-            let is_reader_page = (slot >= 40u32 && slot <= 64u32) || (fetch_url.starts_with("/api/v1/assets/") && fetch_url.contains("/pages/")) || fetch_url.starts_with("/api/v1/sources/")
+            let is_reader_page = reader_slot_is_page(slot) || (fetch_url.starts_with("/api/v1/assets/") && fetch_url.contains("/pages/")) || fetch_url.starts_with("/api/v1/sources/")
             // Reader pages stay inside the 160 MiB budget; the active page upgrades to 2048px
             // when zoomed past the 1536px base decode so 250%+ text stays sharp.
             let max_dim: u32 = if is_reader_page {
@@ -1042,7 +1057,7 @@ priv fn sync_client_covers(mut h: AppHost, handle: u64, budget_in: u64, poll_max
         if cover_slot_url(h, slot) == key { continue }
         if str_list_contains(h.client_cover_tried.clone(), key.clone()) { continue }
         let (crop_y, crop_h, fetch_url) = parse_crop_params(url.clone())
-        let is_reader_page = (slot >= 40u32 && slot <= 64u32) || (fetch_url.starts_with("/api/v1/assets/") && fetch_url.contains("/pages/")) || fetch_url.starts_with("/api/v1/sources/")
+        let is_reader_page = reader_slot_is_page(slot) || (fetch_url.starts_with("/api/v1/assets/") && fetch_url.contains("/pages/")) || fetch_url.starts_with("/api/v1/sources/")
         let max_dim: u32 = if is_reader_page {
             if h.reader_decode_tier > 0u64 && slot == mut_cur_slot { 2048u32 } else { 1536u32 }
         } else { 256u32 }
@@ -1282,11 +1297,11 @@ fn sync_reader_scroll_state(mut h: AppHost, dy_dp: f32) {
     let reader_scene_changed = cur_pi != old_page
     h.client.reader_current_page = cur_pi
     if cur_pi != old_page { h.covers_dirty = true }
-    let win = redspine_client.ui.READER_SLOT_WINDOW
+    let win = redspine_client.model.READER_SLOT_WINDOW
     let cur_start = h.client.reader_window_start
     let max_start = if np > win { np - win } else { 0u64 }
-    let behind: u64 = redspine_client.ui.READER_FETCH_BEHIND
-    let ahead: u64 = redspine_client.ui.READER_FETCH_AHEAD
+    let behind: u64 = redspine_client.model.READER_FETCH_BEHIND
+    let ahead: u64 = redspine_client.model.READER_FETCH_AHEAD
     let need_slide = cur_pi < cur_start + behind || cur_pi + ahead >= cur_start + win
     if need_slide {
         let back = behind
