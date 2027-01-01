@@ -239,6 +239,11 @@ pub fn catalog_cover_slot(index: u64) -> u64 {
     }
 }
 
+/// Maps Updates feed rows onto the same reusable cover slots as the Library grid.
+pub fn updates_cover_slot(index: u64) -> u64 {
+    catalog_cover_slot(index)
+}
+
 /// Maps metadata lookup candidates into free external slots 21..29, 35..39 and 100+
 /// (keeping reader 40..59, detail 60 and home continue 61..64 clear of collisions).
 pub fn candidate_cover_slot(index: u64) -> u32 {
@@ -460,10 +465,13 @@ enum Msg {
     CancelClearHistory
     ConfirmClearHistory
     ResumeHistoryEntry(str, str)
+    ToggleUpdatesFilters
+    ToggleUpdatesUpcoming
     UpdatesUnreadOnly
     UpdatesFilterKind(str)
     UpdatesFilterSource(str)
     UpdatesToggleDownloaded
+    UpdatesClearFilters
     LoadMoreUpdates
     RefreshUpdatesSources
     UpdateMarkRead(str, bool)
@@ -519,6 +527,7 @@ enum Msg {
     ReaderToggleBookmark
     ReaderProgressScrub(f32)
     OfflineDownloadChapter(str)
+    OfflineDownloadUpdate(str)
     OfflineDownloadUnread
     OfflinePauseChapter(str)
     OfflineRetryChapter(str)
@@ -993,7 +1002,7 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                     v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, Msg.TogglePalette)
                     v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, Msg.TogglePalette)
                     v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseOverlays)
-                    if is_phone && s.screen != .WorkDetail && s.screen != .SourceBrowse {
+                    if is_phone && s.screen != .WorkDetail && s.screen != .SourceBrowse && s.screen != .Updates {
                         let topbar_stamp = ui_topbar_stamp(s.screen, app_shell)
                         if v.begin_memo("mobile-topbar", topbar_stamp) is .Some(m) {
                             let topbar_st = v.style(ui.Style {
@@ -1161,7 +1170,7 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                         else if s.screen == .Jobs { stitle = redspine_client.i18n.tr(ui_locale(s.app_locale.clone(), s.system_locale.clone()), "nav.activity".clone()); ssub = "Background jobs and library activity" }
                         else if s.screen == .Stats { stitle = redspine_client.i18n.tr(ui_locale(s.app_locale.clone(), s.system_locale.clone()), "screen.stats".clone()); ssub = redspine_client.i18n.tr(ui_locale(s.app_locale.clone(), s.system_locale.clone()), "screen.stats.sub".clone()) }
                         else if s.screen == .History { stitle = redspine_client.i18n.tr(ui_locale(s.app_locale.clone(), s.system_locale.clone()), "screen.history".clone()); ssub = redspine_client.i18n.tr(ui_locale(s.app_locale.clone(), s.system_locale.clone()), "screen.history.sub".clone()) }
-                        else if s.screen == .Updates { stitle = redspine_client.i18n.tr(ui_locale(s.app_locale.clone(), s.system_locale.clone()), "screen.updates".clone()); ssub = redspine_client.i18n.tr(ui_locale(s.app_locale.clone(), s.system_locale.clone()), "screen.updates.sub".clone()) }
+                        else if s.screen == .Updates { stitle = redspine_client.i18n.tr(ui_locale(s.app_locale.clone(), s.system_locale.clone()), "screen.updates".clone()); ssub = "".clone() }
                         else if s.screen == .Devices { stitle = redspine_client.i18n.tr(ui_locale(s.app_locale.clone(), s.system_locale.clone()), "nav.devices".clone()); ssub = "Pair your reader and keep reading in sync" }
                         else if s.screen == .Options {
                             stitle = redspine_client.i18n.tr(ui_locale(s.app_locale.clone(), s.system_locale.clone()), "screen.options".clone())
@@ -1189,9 +1198,22 @@ pub fn draw(s: redspine_client.model.Model, mut v: ui.View<Msg>) {
                                     } else {
                                         v.text("screen-title", stitle, title_st)
                                     }
-                                    v.text("screen-label", ssub, muted_st)
+                                    if ssub.len() > 0u64 {
+                                        v.text("screen-label", ssub, muted_st)
+                                    }
                                 })
-                                if !is_phone {
+                                if s.screen == .Updates {
+                                    let updates_icon_st = ui_ghost_icon_style(mut v)
+                                    let active_filters = s.updates_filter_unread || s.updates_filter_kind.len() > 0u64 || s.updates_filter_source.len() > 0u64 || s.updates_filter_downloaded
+                                    let filter_col = if s.updates_filters_open || active_filters { redspine_client.theme.accent_mark() } else { redspine_client.theme.ink_muted() }
+                                    let cal_col = if s.updates_upcoming_open { redspine_client.theme.accent_mark() } else { redspine_client.theme.ink_muted() }
+                                    let refresh_col = if s.updates_refreshing { redspine_client.theme.accent_mark() } else { redspine_client.theme.ink_muted() }
+                                    let icon_btn: f32 = if is_phone { 44.0 } else { 38.0 }
+                                    ui_icon_button(mut v, "updates-top-filters", "Filter updates", "filter", filter_col, icon_btn, 19.0, updates_icon_st, Msg.ToggleUpdatesFilters)
+                                    ui_icon_button(mut v, "updates-top-upcoming", "Upcoming releases", "calendar", cal_col, icon_btn, 19.0, updates_icon_st, Msg.ToggleUpdatesUpcoming)
+                                    ui_icon_button(mut v, "updates-top-refresh", "Refresh library sources", "refresh", refresh_col, icon_btn, 19.0, updates_icon_st, Msg.RefreshUpdatesSources)
+                                }
+                                if !is_phone && s.screen != .Updates {
                                     v.button_box("refresh", "Refresh", .Hug, .Hug, secondary_icon_st, Msg.Refresh)
                                 } else if s.screen == .Catalog {
                                     ui_view_toggle(mut v, s.clone())
@@ -3224,6 +3246,8 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
         Msg.CancelClearHistory => s.cancel_clear_history()
         Msg.ConfirmClearHistory => s.confirm_clear_history()
         Msg.ResumeHistoryEntry(work_id, chapter_id) => s.resume_history_entry(work_id, chapter_id)
+        Msg.ToggleUpdatesFilters => s.toggle_updates_filters()
+        Msg.ToggleUpdatesUpcoming => s.toggle_updates_upcoming()
         Msg.UpdatesUnreadOnly => s.updates_filter_unread = !s.updates_filter_unread
         Msg.UpdatesFilterKind(kind) => {
             if s.updates_filter_kind == kind { s.updates_filter_kind = "" } else { s.updates_filter_kind = move kind }
@@ -3232,6 +3256,7 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
             if s.updates_filter_source == source { s.updates_filter_source = "" } else { s.updates_filter_source = move source }
         }
         Msg.UpdatesToggleDownloaded => s.updates_filter_downloaded = !s.updates_filter_downloaded
+        Msg.UpdatesClearFilters => s.clear_updates_filters()
         Msg.LoadMoreUpdates => s.load_more_updates()
         Msg.RefreshUpdatesSources => s.refresh_updates_sources()
         Msg.UpdateMarkRead(id, read) => s.mark_update_read(id, read)
@@ -3331,6 +3356,7 @@ pub fn on(mut s: redspine_client.model.Model, move msg: Msg, move cmds: ui.Cmds<
             }
         }
         Msg.OfflineDownloadChapter(id) => s.offline_queue_chapter(id)
+        Msg.OfflineDownloadUpdate(id) => s.offline_queue_update_entry(id)
         Msg.OfflineDownloadUnread => {
             s.offline_queue_unread()
             s.work_chapters_sheet_open = false
@@ -3725,6 +3751,19 @@ pub fn covers_payload(m: redspine_client.model.Model) -> str {
             out.push_u64(slot_id)
             out.push("|")
             out.push(card_url)
+            out.push(";")
+        }
+    } else if m.screen == .Updates {
+        let entries = m.filtered_updates()
+        let maxn = if entries.len() < 54u64 { entries.len() } else { 54u64 }
+        for i in 0..maxn {
+            let e = entries[i]
+            if e.cover_url.len() == 0u64 { continue }
+            let slot_id = updates_cover_slot(i)
+            if slot_id == 0u64 { continue }
+            out.push_u64(slot_id)
+            out.push("|")
+            out.push(e.cover_url.clone())
             out.push(";")
         }
     } else if m.screen == .Dashboard {

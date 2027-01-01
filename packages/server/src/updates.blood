@@ -17,6 +17,12 @@ pub struct UpdateItemView {
     pub source_name: str,
     pub page_count: u64,
     pub has_asset: bool,
+    pub cover_url: str = "",
+    pub chapter_title: str = "",
+    pub asset_id: str = "",
+    pub chapter_source_id: str = "",
+    pub source_chapter_id: str = "",
+    pub series_id: str = "",
 }
 
 @derive(std.Json)
@@ -25,6 +31,8 @@ pub struct UpdatesResponse {
     pub unread: u64,
     pub next_before: Option<i64>,
     pub upcoming: Vec<UpcomingItemView> = [],
+    pub last_updated_at: i64 = 0i64,
+    pub now_ms: i64 = 0i64,
 }
 
 @derive(sql.Row)
@@ -42,6 +50,12 @@ struct UpdateRow {
     source_name: str,
     page_count: i64,
     has_asset: i64,
+    cover_image_id: str,
+    chapter_title: str,
+    asset_id: str,
+    chapter_source_id: str,
+    source_chapter_id: str,
+    series_id: str,
 }
 
 @derive(std.Json)
@@ -67,6 +81,28 @@ pub fn record_work_update(work_id: str, chapter_id: str, chapter_label: str, cha
         )?
         true
     } catch { _ => false }
+}
+
+fn updates_setting_i64(key: str) -> i64 needs { sql.Db } {
+    let raw: str = try {
+        sql.scalar<str>("SELECT value AS value FROM app_setting WHERE key = ? LIMIT 1", [sql.text(key)])?
+    } catch { _ => "".clone() }
+    if raw.trim().len() == 0u64 { return 0i64 }
+    try { std.num.parse_i64(raw.trim().clone())? } catch { _ => 0i64 }
+}
+
+/// Best-effort library/source refresh timestamp for the Updates header.
+fn updates_last_updated_at() -> i64 needs { sql.Db } {
+    let last_refresh: i64 = updates_setting_i64("sources_last_refresh_ms".clone())
+    let last_checked: i64 = try {
+        sql.scalar<i64>("SELECT COALESCE(MAX(last_checked_at), 0) FROM work_source_link", [])?
+    } catch { _ => 0i64 }
+    let last_update: i64 = try {
+        sql.scalar<i64>("SELECT COALESCE(MAX(created_at), 0) FROM work_update", [])?
+    } catch { _ => 0i64 }
+    if last_refresh > last_checked { if last_refresh > last_update { return last_refresh } else { return last_update } }
+    if last_checked > last_update { return last_checked }
+    last_update
 }
 
 /// GET /api/v1/updates?limit=&before=&unread=1&work_id= — dated feed of newly added chapters.
@@ -107,56 +143,56 @@ pub fn handle_updates_get(req: http.Request) -> http.Response needs { sql.Db, st
     let rows: Vec<UpdateRow> = if mut_before is .Some(before) && mut_only_unread && mut_work_id.len() > 0u64 {
         try {
             sql.query_as<UpdateRow>(
-                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.read_at = 0 AND u.created_at < ? AND u.work_id = ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset, COALESCE(w.cover_image_id, '') AS cover_image_id, COALESCE(c.title, '') AS chapter_title, COALESCE(c.asset_id, '') AS asset_id, COALESCE(c.source_id, '') AS chapter_source_id, COALESCE(c.source_chapter_id, '') AS source_chapter_id, COALESCE((SELECT l.remote_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS series_id FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.read_at = 0 AND u.created_at < ? AND u.work_id = ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
                 [sql.int(before), sql.text(mut_work_id.clone()), sql.int(mut_limit.to_i64())],
             )?
         } catch { _ => return error_500() }
     } else if mut_before is .Some(before) && mut_only_unread {
         try {
             sql.query_as<UpdateRow>(
-                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.read_at = 0 AND u.created_at < ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset, COALESCE(w.cover_image_id, '') AS cover_image_id, COALESCE(c.title, '') AS chapter_title, COALESCE(c.asset_id, '') AS asset_id, COALESCE(c.source_id, '') AS chapter_source_id, COALESCE(c.source_chapter_id, '') AS source_chapter_id, COALESCE((SELECT l.remote_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS series_id FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.read_at = 0 AND u.created_at < ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
                 [sql.int(before), sql.int(mut_limit.to_i64())],
             )?
         } catch { _ => return error_500() }
     } else if mut_before is .Some(before) && mut_work_id.len() > 0u64 {
         try {
             sql.query_as<UpdateRow>(
-                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.created_at < ? AND u.work_id = ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset, COALESCE(w.cover_image_id, '') AS cover_image_id, COALESCE(c.title, '') AS chapter_title, COALESCE(c.asset_id, '') AS asset_id, COALESCE(c.source_id, '') AS chapter_source_id, COALESCE(c.source_chapter_id, '') AS source_chapter_id, COALESCE((SELECT l.remote_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS series_id FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.created_at < ? AND u.work_id = ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
                 [sql.int(before), sql.text(mut_work_id.clone()), sql.int(mut_limit.to_i64())],
             )?
         } catch { _ => return error_500() }
     } else if mut_before is .Some(before) {
         try {
             sql.query_as<UpdateRow>(
-                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.created_at < ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset, COALESCE(w.cover_image_id, '') AS cover_image_id, COALESCE(c.title, '') AS chapter_title, COALESCE(c.asset_id, '') AS asset_id, COALESCE(c.source_id, '') AS chapter_source_id, COALESCE(c.source_chapter_id, '') AS source_chapter_id, COALESCE((SELECT l.remote_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS series_id FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.created_at < ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
                 [sql.int(before), sql.int(mut_limit.to_i64())],
             )?
         } catch { _ => return error_500() }
     } else if mut_only_unread && mut_work_id.len() > 0u64 {
         try {
             sql.query_as<UpdateRow>(
-                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.read_at = 0 AND u.work_id = ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset, COALESCE(w.cover_image_id, '') AS cover_image_id, COALESCE(c.title, '') AS chapter_title, COALESCE(c.asset_id, '') AS asset_id, COALESCE(c.source_id, '') AS chapter_source_id, COALESCE(c.source_chapter_id, '') AS source_chapter_id, COALESCE((SELECT l.remote_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS series_id FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.read_at = 0 AND u.work_id = ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
                 [sql.text(mut_work_id.clone()), sql.int(mut_limit.to_i64())],
             )?
         } catch { _ => return error_500() }
     } else if mut_only_unread {
         try {
             sql.query_as<UpdateRow>(
-                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.read_at = 0 ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset, COALESCE(w.cover_image_id, '') AS cover_image_id, COALESCE(c.title, '') AS chapter_title, COALESCE(c.asset_id, '') AS asset_id, COALESCE(c.source_id, '') AS chapter_source_id, COALESCE(c.source_chapter_id, '') AS source_chapter_id, COALESCE((SELECT l.remote_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS series_id FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.read_at = 0 ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
                 [sql.int(mut_limit.to_i64())],
             )?
         } catch { _ => return error_500() }
     } else if mut_work_id.len() > 0u64 {
         try {
             sql.query_as<UpdateRow>(
-                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.work_id = ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset, COALESCE(w.cover_image_id, '') AS cover_image_id, COALESCE(c.title, '') AS chapter_title, COALESCE(c.asset_id, '') AS asset_id, COALESCE(c.source_id, '') AS chapter_source_id, COALESCE(c.source_chapter_id, '') AS source_chapter_id, COALESCE((SELECT l.remote_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS series_id FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id WHERE u.work_id = ? ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
                 [sql.text(mut_work_id.clone()), sql.int(mut_limit.to_i64())],
             )?
         } catch { _ => return error_500() }
     } else {
         try {
             sql.query_as<UpdateRow>(
-                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
+                "SELECT u.id AS id, u.work_id AS work_id, w.title AS work_title, u.chapter_id AS chapter_id, COALESCE(NULLIF(c.chapter_label, ''), u.chapter_label) AS chapter_label, u.chapter_number AS chapter_number, u.created_at AS created_at, u.read_at AS read_at, COALESCE((SELECT mk.media_kind FROM work_media_kind mk WHERE mk.work_id = u.work_id LIMIT 1), 'book') AS media_kind, COALESCE((SELECT l.source_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS source_id, COALESCE((SELECT sp.name FROM work_source_link l JOIN source_plugin sp ON sp.id = l.source_id WHERE l.work_id = u.work_id LIMIT 1), '') AS source_name, COALESCE(c.page_count, 0) AS page_count, CASE WHEN c.asset_id IS NOT NULL THEN 1 ELSE 0 END AS has_asset, COALESCE(w.cover_image_id, '') AS cover_image_id, COALESCE(c.title, '') AS chapter_title, COALESCE(c.asset_id, '') AS asset_id, COALESCE(c.source_id, '') AS chapter_source_id, COALESCE(c.source_chapter_id, '') AS source_chapter_id, COALESCE((SELECT l.remote_id FROM work_source_link l WHERE l.work_id = u.work_id LIMIT 1), '') AS series_id FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL LEFT JOIN work_chapter c ON c.id = u.chapter_id ORDER BY u.created_at DESC, u.id DESC LIMIT ?",
                 [sql.int(mut_limit.to_i64())],
             )?
         } catch { _ => return error_500() }
@@ -181,18 +217,28 @@ pub fn handle_updates_get(req: http.Request) -> http.Response needs { sql.Db, st
             source_name: r.source_name,
             page_count: if r.page_count > 0i64 { r.page_count.to_u64() } else { 0u64 },
             has_asset: r.has_asset > 0i64,
+            cover_url: if r.cover_image_id.len() > 0u64 { cover_thumb_url_for_id(r.cover_image_id) } else { "".clone() },
+            chapter_title: r.chapter_title,
+            asset_id: r.asset_id,
+            chapter_source_id: r.chapter_source_id,
+            source_chapter_id: r.source_chapter_id,
+            series_id: r.series_id,
         })
     }
     let unread_count: i64 = try {
         sql.scalar<i64>("SELECT count(*) FROM work_update u JOIN works w ON w.id = u.work_id AND w.deleted_at IS NULL WHERE u.read_at = 0", [])?
     } catch { _ => 0i64 }
     let next_before: Option<i64> = if rows.len() >= mut_limit && last_ts > 0i64 { Option.Some(last_ts) } else { Option.None }
-    let upcoming_items: Vec<UpcomingItemView> = if upcoming_enabled() { compute_upcoming(now_ms(), 30u64) } else { Vec.new<UpcomingItemView>() }
+    let current_ms: i64 = now_ms()
+    let upcoming_items: Vec<UpcomingItemView> = if upcoming_enabled() { compute_upcoming(current_ms, 30u64) } else { Vec.new<UpcomingItemView>() }
+    let last_updated_at: i64 = updates_last_updated_at()
     http.Response.json(200u16, UpdatesResponse {
         items: items,
         unread: if unread_count > 0i64 { unread_count.to_u64() } else { 0u64 },
         next_before: next_before,
         upcoming: upcoming_items,
+        last_updated_at: last_updated_at,
+        now_ms: current_ms,
     })
 }
 

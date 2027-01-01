@@ -68,7 +68,8 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 | `ui_work_catalog.blood` | Work chapters/metadata/tabs/action-bar/shelves/request panels + catalog toolbar/filters/strips |
 | `ui_sources_options.blood` | `SourceBrowse` screen, source series detail (metadata + grouped clickable tags), generic schema-v2 source filter sheet, and Options panels (reader/storage/privacy/app/sources) |
 | `ui_sheets.blood` | `ui_overlay_sheet`, confirm sheets, filter/manage/quick-actions/More sheets, command palette, notice rail, desktop table/inspector |
-| `ui_screens.blood` | Primary screens: Explore, Home dashboard, Library catalog, History, Updates, and Work Detail (plus personal/tracker panels) |
+| `ui_screens.blood` | Primary screens: Explore, Home dashboard, Library catalog, History, and Work Detail (plus personal/tracker panels) |
+| `ui_updates.blood` | Mihon-style Updates feed: grouped date rows, cover metadata, collapsible filter/upcoming panels and row download actions |
 | `ui_reader.blood` | Shared manga, webtoon, and light-novel chapter reader screen and fullscreen overlay HUD |
 | `theme.blood` | Obsidian & Crimson color/spacing/radius tokens (source of truth for `DESIGN.md`) |
 | `icons.blood` | Shared vector stroke icon definitions |
