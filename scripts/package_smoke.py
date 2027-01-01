@@ -51,10 +51,12 @@ PACKAGES = [
         "path": "packages/cli",
         "extra": ["--caps", "Clock,Env,Fs,Net,Process,Random,Scheduler,Stdio,Tty"],
         "grants": [
-            'Grant { via: ["{root}", "redspine_egress"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/egress" } }',
             'Grant { via: ["{root}", "redspine_egress_tls"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/egress_tls" }, allow_ffi: true, caps: [.Env, .Stdio] }',
             'Grant { via: ["{root}", "redspine_metadata"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/metadata" }, allow_ffi: true, caps: [.Env, .Stdio] }',
             'Grant { via: ["{root}", "redspine_pdf_probe"], source: .Git { url: "https://github.com/lifk/Redspine.git", path: "packages/pdf-probe" }, allow_ffi: true, caps: [.Env, .Fs, .Process, .Stdio] }',
+            'Grant { via: ["{root}", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }',
+            'Grant { via: ["{root}", "sql"], source: .Blood, caps: [.Clock] }',
+            'Grant { via: ["{root}", "sql.sqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }',
         ],
         # Root CLI wrapper: `redspine_pdf_probe.PdfiumLib` FFI provider is only valid when built
         # as the root app; `pkg add` resolving the workspace siblings is the installability check.
