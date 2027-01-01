@@ -2769,6 +2769,69 @@ test "chapter actions create, toggle progress and delete refresh the list" {
     assert model.outbox.first.is_none()
 }
 
+test "long press chapter marks all up to it read and keeps taps working" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, csrf: "csrf-lp", work_detail_id: "w1", work_detail_loaded: true }
+    model.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "unread".clone(), asset_id: "a1".clone() },
+        redspine_client.model.ChapterItem { id: "c2".clone(), work_id: "w1".clone(), chapter_number: 2.0, chapter_label: "Ch. 2".clone(), status: "finished".clone(), asset_id: "a2".clone() },
+        redspine_client.model.ChapterItem { id: "c3".clone(), work_id: "w1".clone(), chapter_number: 3.0, chapter_label: "Ch. 3".clone(), status: "reading".clone(), asset_id: "a3".clone() },
+        redspine_client.model.ChapterItem { id: "c4".clone(), work_id: "w1".clone(), chapter_number: 4.0, chapter_label: "Ch. 4".clone(), status: "unread".clone(), asset_id: "a4".clone() },
+    ]
+    model.work_chapters_loaded = true
+    // A drag cancels the pending long press and does not open or mark anything.
+    model.begin_chapter_press("c3".clone(), 10.0, 10.0)
+    let tok = model.chapter_press_token
+    model.move_chapter_press(30.0, 10.0)
+    model.long_press_chapter(tok)
+    assert !model.chapter_busy && model.work_chapters[2u64].status == "reading"
+    model.release_chapter_press()
+    assert !model.reader_open
+    // Holding c3 marks c1..c3 read inclusive, skips already finished c2, and leaves c4 unread.
+    model.begin_chapter_press("c3".clone(), 10.0, 10.0)
+    let tok2 = model.chapter_press_token
+    model.long_press_chapter(tok2)
+    assert model.chapter_busy
+    assert model.work_chapters[0u64].status == "finished" && model.work_chapters[1u64].status == "finished" && model.work_chapters[2u64].status == "finished" && model.work_chapters[3u64].status == "unread"
+    match model.notices.notice.clone() {
+        .Some(n) => assert n.text == "Marked 2 chapters as read"
+        .None => assert false
+    }
+    // Releasing after a fired long press suppresses the normal click-open.
+    model.release_chapter_press()
+    model.activate_chapter_row("c3".clone())
+    assert !model.reader_open
+    model.clear_chapter_click_suppression()
+    let r1 = unwrap_req(move model.outbox.take())
+    assert r1.method == "PUT" && r1.path == "/api/v1/works/w1/chapters/c1/progress"
+    model.on_response(200u32, "{\"chapter_id\":\"c1\",\"status\":\"finished\"}")
+    let r2 = unwrap_req(move model.outbox.take())
+    assert r2.method == "PUT" && r2.path == "/api/v1/works/w1/chapters/c3/progress"
+    model.on_response(200u32, "{\"chapter_id\":\"c3\",\"status\":\"finished\"}")
+    let refetch = unwrap_req(move model.outbox.take())
+    assert refetch.method == "GET" && refetch.path == "/api/v1/works/w1/chapters"
+    let listed = "{\"work_id\":\"w1\",\"media_kind\":\"manga\",\"next_unread_chapter_id\":\"c4\",\"chapters\":[{\"id\":\"c1\",\"chapter_number\":1.0,\"chapter_label\":\"Ch. 1\",\"status\":\"finished\",\"asset_id\":\"a1\"},{\"id\":\"c2\",\"chapter_number\":2.0,\"chapter_label\":\"Ch. 2\",\"status\":\"finished\",\"asset_id\":\"a2\"},{\"id\":\"c3\",\"chapter_number\":3.0,\"chapter_label\":\"Ch. 3\",\"status\":\"finished\",\"asset_id\":\"a3\"},{\"id\":\"c4\",\"chapter_number\":4.0,\"chapter_label\":\"Ch. 4\",\"status\":\"unread\",\"asset_id\":\"a4\"}]}"
+    model.on_response(200u32, listed)
+    assert model.work_chapters.len() == 4u64 && model.work_next_chapter_id == "c4"
+    // Selection mode toggles on release, and a trailing click message is suppressed once.
+    model.chapter_select_mode = true
+    model.begin_chapter_press("c4".clone(), 10.0, 10.0)
+    model.release_chapter_press()
+    model.activate_chapter_row("c4".clone())
+    assert model.selected_chapter_ids.len() == 1u64 && model.selected_chapter_ids[0u64] == "c4"
+    model.clear_chapter_click_suppression()
+    model.chapter_select_mode = false
+    model.begin_chapter_press("c4".clone(), 10.0, 10.0)
+    model.release_chapter_press()
+    assert model.reader_open && model.reader_chapter_id == "c4"
+    // An accessibility/keyboard click still activates through the click message.
+    model.clear_chapter_click_suppression()
+    model.reader_open = false
+    model.selected_chapter_ids.clear()
+    model.chapter_select_mode = true
+    model.activate_chapter_row("c4".clone())
+    assert model.reader_open == false && model.selected_chapter_ids.len() == 1u64
+}
+
 test "work metadata PATCH includes media_kind only when changed" {
     let work_body = "{\"id\":\"w1\",\"title\":\"Book\",\"authors\":[\"A\"],\"revision\":1,\"media_kind\":\"book\",\"editions\":[]}"
     let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, csrf: "csrf-mk", work_detail_id: "w1" }
