@@ -107,6 +107,6 @@
 - [x] **N3** — **done in M64:** `abi_jobs.blood` + `JNI_OnLoad`/`RedspineJobBridge.java`; RefreshJobService 394→167, OfflineDownloadJobService 512→91; shared `model_jobs.blood`/`model_offline.blood`; APK 0.2.215 built/cold-start JNI smoke passed.
 - [ ] **N4** — move ImgQ queue/cache/desired-set logic into Blood; keep narrow decode/region JNI; preserve cache/tiling tests.
 - [ ] **N5** — move Android PDF TOC/page-text/content to pure `pdf` with fixture parity tests; leave rasterization in PDFium shim.
-- [ ] **N6** — move Web host semantics/overlay/cover planning into Blood wasm; align `render.js` with upstream `pkg/ui`.
+- [~] **N6 (partial, M65)** — Web `host.js` restored to upstream Blood 0.0.29 (1,412 upstream + six-line `__redspineHost` attach/frame/detach seam; 2,680→1,417) and Redspine browser seams moved to `web/bridge.js`; `window.js`/`editor.js` rebased on 0.0.29. Remaining: align `render.js` WebGPU/text behavior with upstream and move more bridge policy into Blood ([M65](../measurements/M65-upstream-web-host.md)).
 - [ ] **N7** — audit `RedspineActivity.java` for pure-state migration.
 - [ ] **N8** — ADR + audit decision for `std.crypto` Argon2/AEAD and `tls.awslc`; do not remove libsodium/OpenSSL before that.

@@ -1,6 +1,6 @@
 # Redspine Codebase Map (Agent Onboarding Guide)
 
-Last updated: **2027-01-01** (Blood **v0.0.29**, migration **24**, M63 upgrade + M64 adoption/parity pass).
+Last updated: **2027-01-01** (Blood **v0.0.29**, migration **24**, M63 upgrade + M64 adoption/parity + M65 upstream Web host).
 
 Use this guide alongside [`blood-reference.md`](blood-reference.md) and [`AGENTS.md`](../../AGENTS.md) to navigate the repository quickly without scanning multi-thousand-line files.
 
@@ -22,7 +22,7 @@ All Blood packages live in one root workspace ([`workspace.blood`](../../workspa
     ┌──────────────────────────┐                 ┌──────────────────────────────┐
     │ packages/web (wasm32)    │                 │ packages/android (arm64-v8a) │
     │ ui.web + web/{host,abi,  │                 │ abi.blood + core/ + C/JNI +  │
-    │ render,window}.js        │                 │ RedspineActivity.java (no UI)│
+    │ bridge,render,window}.js │                 │ RedspineActivity.java (no UI)│
     └──────────────┬───────────┘                 └──────────────┬───────────────┘
                    │ HTTP/JSON + Cookie/CSRF                    │ HTTPS + Bearer token
                    └──────────────────────┬─────────────────────┘
@@ -87,8 +87,9 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 ### `packages/web/` (`redspine_web` — WebView WASM host)
 
 - `src/web.blood`: `ui.web` WASM entrypoint bridging `redspine_client` `Outbox`, external covers, upload progress/cancel, and locale-independent `api_screen()` to JS.
-- `web/host.js`: Browser runtime, API `fetch`/upload/download bridge, screen state derivation (prefers `ui.screen()` from `api_screen()`), accessibility announcements, and history/Back handling.
-- `web/{abi,render,window}.js`: Blood v0.0.26+ WASM plane ABI & canvas renderer.
+- `web/host.js`: Upstream Blood v0.0.29 `pkg/ui/web/js/host.js` browser runtime with a six-line `__redspineHost` attach/frame/detach seam (rendering, accessibility mirror, input, focus, live regions).
+- `web/bridge.js`: The only Redspine-specific browser module — API `fetch` pump, chunked upload/cover upload, drag/drop files, `#covers` DOM image layer, `#screen-text` mirror, shell metadata/history/Back, online/cursor polish.
+- `web/{abi,render,window}.js`: Blood v0.0.29 WASM plane ABI & canvas renderer; `window.js` is upstream 0.0.29 plus Redspine API/cover/screen extensions; `render.js` keeps Redspine font-role/overflow behavior and awaits upstream WebGPU alignment.
 - `web/{index.html,admin.css}`: Shell markup, strict CSP, and responsive chrome styling.
 - `web/surface.wasm`: Tracked compiled WASM artifact (rebuild after editing `packages/client` or `packages/web`).
 
