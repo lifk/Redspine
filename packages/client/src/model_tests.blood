@@ -4592,6 +4592,102 @@ test "closing the reader flushes the latest reading position before clearing sta
     assert model.work_chapters[0u64].page_index == 1u64 && model.work_chapters[0u64].page_total == 3u64
 }
 
+test "reader auto-marks the last page read, shows page progress and resumes unfinished pages" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-pages".clone(), work_detail_loaded: true }
+    model.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "unread".clone(), asset_id: "a1".clone() },
+        redspine_client.model.ChapterItem { id: "c2".clone(), work_id: "w1".clone(), chapter_number: 2.0, chapter_label: "Ch. 2".clone(), status: "unread".clone(), asset_id: "a2".clone() },
+    ]
+    model.open_chapter_reader("c1")
+    let _open = unwrap_req(move model.outbox.take())
+    let manifest = "{\"page_count\":4,\"pages\":[{\"index\":0,\"width\":800,\"height\":1200},{\"index\":1,\"width\":800,\"height\":1200},{\"index\":2,\"width\":800,\"height\":1200},{\"index\":3,\"width\":800,\"height\":1200}]}"
+    model.on_response(200u32, manifest)
+    let initial = unwrap_req(move model.outbox.take())
+    assert initial.kind == redspine_client.model.Await.ReaderProgress
+    let iv = parse_val(initial.body)
+    assert redspine_client.model.field_u64(iv, "page_index") == 0u64 && redspine_client.model.field_u64(iv, "page_total") == 4u64
+    assert redspine_client.model.field_str(iv, "status") == "reading"
+    model.on_response(200u32, "{\"chapter_id\":\"c1\",\"work_id\":\"w1\",\"page_index\":0,\"page_total\":4,\"scroll_y\":0.0,\"status\":\"reading\"}")
+    assert redspine_client.model.chapter_page_label(model.work_chapters[0u64].clone()) == "Page: 1"
+    // Second page updates the chapter row immediately as Page: 2.
+    model.reader_current_page = 1u64
+    model.reader_note_current_page(0u64)
+    assert model.work_chapters[0u64].page_index == 1u64 && model.work_chapters[0u64].page_total == 4u64
+    assert redspine_client.model.chapter_page_label(model.work_chapters[0u64].clone()) == "Page: 2"
+    // Last page marks finished locally before the network response arrives.
+    model.reader_current_page = 3u64
+    model.reader_note_current_page(0u64)
+    assert model.work_chapters[0u64].status == "finished" && model.work_chapters[0u64].page_index == 3u64
+    assert redspine_client.model.chapter_page_label(model.work_chapters[0u64].clone()) == ""
+    assert model.work_next_chapter_id == "c2"
+    model.reader_progress_flush(0u64, true)
+    let finished = unwrap_req(move model.outbox.take())
+    assert finished.kind == redspine_client.model.Await.ReaderProgress
+    let fv = parse_val(finished.body)
+    assert redspine_client.model.field_str(fv, "status") == "finished" && redspine_client.model.field_u64(fv, "page_index") == 3u64
+    model.on_response(200u32, "{\"chapter_id\":\"c1\",\"work_id\":\"w1\",\"page_index\":3,\"page_total\":4,\"scroll_y\":0.0,\"status\":\"finished\"}")
+
+    // A two-page spread showing the final pair of pages also finishes the chapter.
+    let spread = redspine_client.model.Model {
+        reader_open: true, reader_work_id: "w1".clone(), reader_chapter_id: "c1".clone(),
+        reader_mode: "spread".clone(), reader_viewport_w: 1000.0, reader_viewport_h: 800.0,
+        reader_page_count: 4u64, reader_current_page: 2u64
+    }
+    spread.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_label: "Ch. 1".clone(), status: "reading".clone() },
+    ]
+    spread.reader_note_current_page(0u64)
+    assert spread.work_chapters[0u64].status == "finished"
+
+    // An unfinished chapter reopens at the saved page.
+    let resume = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-resume-page".clone(), work_detail_loaded: true }
+    resume.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "reading".clone(), asset_id: "a1".clone(), page_index: 1u64, page_total: 4u64, scroll_y: 120.0 },
+    ]
+    resume.open_chapter_reader("c1")
+    let _resume_open = unwrap_req(move resume.outbox.take())
+    resume.on_response(200u32, manifest)
+    assert resume.reader_current_page == 1u64
+    let resumed = unwrap_req(move resume.outbox.take())
+    assert resumed.kind == redspine_client.model.Await.ReaderProgress
+    let rv = parse_val(resumed.body)
+    assert redspine_client.model.field_u64(rv, "page_index") == 1u64 && redspine_client.model.field_str(rv, "status") == "reading"
+
+    // A finished chapter reopens from the first page while keeping its read status.
+    let reread = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-reread".clone(), work_detail_loaded: true }
+    reread.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "finished".clone(), asset_id: "a1".clone(), page_index: 3u64, page_total: 4u64, scroll_y: 500.0 },
+    ]
+    reread.open_chapter_reader("c1")
+    let _reread_open = unwrap_req(move reread.outbox.take())
+    reread.on_response(200u32, manifest)
+    assert reread.reader_current_page == 0u64 && reread.reader_restore_scroll_y == 0.0
+    assert reread.work_chapters[0u64].status == "finished"
+}
+
+test "crossing forward into an appended chapter finishes the previous chapter" {
+    let model = redspine_client.model.Model { reader_open: true, reader_work_id: "w1".clone(), reader_chapter_id: "c1".clone(), reader_page_count: 6u64, reader_current_page: 0u64 }
+    model.reader_spans = [
+        redspine_client.model.ReaderChapterSpan { chapter_id: "c1".clone(), chapter_label: "Ch. 1".clone(), first_page: 0u64, page_count: 4u64 },
+        redspine_client.model.ReaderChapterSpan { chapter_id: "c2".clone(), chapter_label: "Ch. 2".clone(), first_page: 4u64, page_count: 2u64 },
+    ]
+    model.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_label: "Ch. 1".clone(), status: "reading".clone() },
+        redspine_client.model.ChapterItem { id: "c2".clone(), work_id: "w1".clone(), chapter_label: "Ch. 2".clone(), status: "unread".clone() },
+    ]
+    model.reader_note_progress(1000000000u64, 0u64, 0u64, 4u64, 10.0)
+    assert model.work_chapters[0u64].status == "reading"
+    model.reader_current_page = 4u64
+    model.reader_note_progress(2000000000u64, 1u64, 0u64, 2u64, 5.0)
+    assert model.work_chapters[0u64].status == "finished" && model.work_chapters[0u64].page_index == 3u64
+    assert model.work_chapters[1u64].status == "reading"
+    model.reader_progress_flush(3000000000u64, true)
+    let req = unwrap_req(move model.outbox.take())
+    assert req.kind == redspine_client.model.Await.ReaderProgress && req.path == "/api/v1/works/w1/chapters/c1/progress"
+    let v = parse_val(req.body)
+    assert redspine_client.model.field_u64(v, "page_index") == 3u64 && redspine_client.model.field_str(v, "status") == "finished"
+}
+
 test "HUD next chapter opens the next chapter without marking the current one finished" {
     let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-hudnext".clone(), work_detail_loaded: true }
     model.work_chapters = [

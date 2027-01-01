@@ -90,6 +90,18 @@ pub fn chapter_gaps(chapters: Vec<ChapterItem>) -> Vec<ChapterGap> {
     out
 }
 
+pub fn chapter_reading_page(ch: ChapterItem) -> u64 {
+    if ch.page_total == 0u64 { return 0u64 }
+    if ch.page_index + 1u64 > ch.page_total { ch.page_total } else { ch.page_index + 1u64 }
+}
+
+pub fn chapter_page_label(ch: ChapterItem) -> str {
+    if ch.status != "reading" || ch.page_total == 0u64 { return "".clone() }
+    let out = "Page: "
+    out.push_u64(chapter_reading_page(ch))
+    out
+}
+
 pub fn visible_work_chapters(s: Model) -> Vec<ChapterItem> {
     let out: Vec<ChapterItem> = Vec.new<ChapterItem>()
     let q = std.text.lower(s.chapter_search.trim().clone())
@@ -340,6 +352,57 @@ fn cbz_manifest_path(asset_id: str) -> str {
     redspine_protocol.build_path(redspine_protocol.ROUTE_ASSET_PAGES, [asset_id.clone()])
 }
 
+fn Model.reader_update_local_chapter_progress(mut m: Model, chapter_id: str, page_index: u64, page_total: u64, scroll_y: f64, status: str) {
+    if chapter_id.len() == 0u64 || m.work_chapters.len() == 0u64 { return }
+    let idx_opt: Option<u64> = Option.None
+    for i in 0..m.work_chapters.len() {
+        if m.work_chapters[i].id == chapter_id {
+            idx_opt = Option.Some(i)
+            break
+        }
+    }
+    let idx = match idx_opt { .Some(i) => i, .None => return }
+    let ch = m.work_chapters[idx].clone()
+    let total = if page_total > 0u64 { page_total } else { ch.page_total }
+    let next_status = if ch.status == "finished" && status != "unread" { "finished".clone() } else { status.clone() }
+    if ch.page_index == page_index && ch.page_total == total && ch.status == next_status { return }
+    m.work_chapters[idx] = ChapterItem {
+        id: ch.id.clone(),
+        work_id: ch.work_id.clone(),
+        chapter_number: ch.chapter_number,
+        chapter_label: ch.chapter_label.clone(),
+        title: ch.title.clone(),
+        page_count: ch.page_count,
+        page_index: page_index,
+        page_total: total,
+        scroll_y: scroll_y,
+        status: next_status.clone(),
+        asset_id: ch.asset_id.clone(),
+        source_id: ch.source_id.clone(),
+        source_chapter_id: ch.source_chapter_id.clone(),
+        published_at: ch.published_at.clone(),
+        volume_number: ch.volume_number,
+        scanlator: ch.scanlator.clone(),
+    }
+    m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
+    if next_status == "finished" && ch.status != "finished" {
+        m.maybe_sync_tracker_from_chapters()
+    }
+}
+
+fn Model.reader_progress_status(s: Model, chapter_id: str, page: u64, total: u64) -> str {
+    if total > 0u64 {
+        let at_end = page + 1u64 >= total || (reader_paged_spread_allowed(s) && page + 2u64 >= total)
+        if at_end { return "finished".clone() }
+    }
+    for i in 0..s.work_chapters.len() {
+        if s.work_chapters[i].id == chapter_id && s.work_chapters[i].status == "finished" {
+            return "finished".clone()
+        }
+    }
+    "reading".clone()
+}
+
 fn Model.set_local_chapter_status(mut m: Model, chapter_id: str, status: str) {
     let n = m.work_chapters.len()
     let next: Vec<ChapterItem> = Vec.with_capacity<ChapterItem>(n)
@@ -578,13 +641,35 @@ pub fn Model.reader_note_progress(mut m: Model, now_ns: u64, span: u64, page: u6
     let scroll_v: f64 = if std.f32.is_finite(scroll_y) && scroll_y > 0.0 { scroll_y.to_f64() } else { 0.0 }
     let t = if total > 0u64 { total } else { 1u64 }
     let p = if page >= t { t - 1u64 } else { page }
-    if m.reader_latest_valid && m.reader_latest_span != span && m.reader_latest_dirty {
-        m.reader_queue_current_latest()
+    if m.reader_latest_valid && m.reader_latest_span != span {
+        if span > m.reader_latest_span && m.reader_latest_total > 0u64 && !m.incognito_reading {
+            let prev_cid = reader_span_chapter_id(m, m.reader_latest_span)
+            let prev_total = m.reader_latest_total
+            let prev_last = prev_total - 1u64
+            if prev_cid.len() > 0u64 && m.reader_latest_page + 1u64 < prev_total {
+                let prev_scroll = m.reader_latest_scroll
+                let st = m.reader_progress_status(prev_cid.clone(), prev_last, prev_total)
+                m.reader_update_local_chapter_progress(prev_cid, prev_last, prev_total, prev_scroll, st)
+                m.reader_latest_page = prev_last
+                m.reader_latest_dirty = true
+            }
+        }
+        if m.reader_latest_dirty {
+            m.reader_queue_current_latest()
+        }
     }
     let diff = m.reader_latest_scroll - scroll_v
     let same = m.reader_latest_valid && m.reader_latest_span == span && m.reader_latest_page == p &&
         m.reader_latest_total == t && diff < 0.5 && diff > -0.5
     if same { return }
+    let local_changed = !m.reader_latest_valid || m.reader_latest_span != span || m.reader_latest_page != p || m.reader_latest_total != t
+    if local_changed {
+        let cid = reader_span_chapter_id(m, span)
+        if cid.len() > 0u64 {
+            let st = m.reader_progress_status(cid.clone(), p, t)
+            m.reader_update_local_chapter_progress(cid, p, t, scroll_v, st)
+        }
+    }
     m.reader_latest_span = span
     m.reader_latest_page = p
     m.reader_latest_total = t
@@ -617,7 +702,8 @@ pub fn Model.reader_progress_flush(mut m: Model, now_ns: u64, force: bool) {
         let scroll = m.reader_pending_scroll
         let cid = m.reader_pending_chapter_id.clone()
         if page < total && total > 0u64 && cid.len() > 0u64 && m.reader_work_id.len() > 0u64 {
-            let status = if page + 1u64 >= total { "finished".clone() } else { "reading".clone() }
+            let status = m.reader_progress_status(cid.clone(), page, total)
+            m.reader_update_local_chapter_progress(cid.clone(), page, total, scroll, status.clone())
             let body = chapter_progress_body(page, total, scroll, status)
             let path = work_chapter_progress_path(m.reader_work_id.clone(), cid.clone())
             let rid = m.outbox.enqueue("PUT", path, body, m.csrf, .ReaderProgress)
@@ -650,7 +736,8 @@ pub fn Model.reader_progress_flush(mut m: Model, now_ns: u64, force: bool) {
     }
     let t = if total > 0u64 { total } else { 1u64 }
     let p = if page >= t { t - 1u64 } else { page }
-    let status = if p + 1u64 >= t { "finished".clone() } else { "reading".clone() }
+    let status = m.reader_progress_status(cid.clone(), p, t)
+    m.reader_update_local_chapter_progress(cid.clone(), p, t, scroll, status.clone())
     let body = chapter_progress_body(p, t, scroll, status)
     let path = work_chapter_progress_path(m.reader_work_id.clone(), cid.clone())
     let rid = m.outbox.enqueue("PUT", path, body, m.csrf, .ReaderProgress)
@@ -861,8 +948,13 @@ pub fn Model.open_chapter_reader(mut m: Model, chapter_id: str) {
                 "Chapter".clone()
             }
             m.reader_chapter_label = lbl
-            m.reader_resume_page = ch.page_index
-            m.reader_resume_scroll_y = ch.scroll_y.to_f32()
+            if ch.status == "finished" {
+                m.reader_resume_page = 0u64
+                m.reader_resume_scroll_y = 0.0
+            } else {
+                m.reader_resume_page = ch.page_index
+                m.reader_resume_scroll_y = ch.scroll_y.to_f32()
+            }
             if !m.incognito_reading && ch.status != "reading" && ch.status != "finished" {
                 m.set_local_chapter_status(cid.clone(), "reading")
                 m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
