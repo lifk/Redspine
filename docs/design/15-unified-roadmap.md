@@ -88,5 +88,6 @@ Only genuinely open items are listed; completed work is not rescheduled.
 
 1. **Sprint A (Capture & library hygiene):** Item **3.1** (camera ISBN scanner + Review scans queue).
 2. **Sprint B (Platform & hardening):** Items **3.4** (full offline catalog mirror on Android) + **3.6** (PDF reader polish, deprioritized) + **4.4** (accessibility/TalkBack & hardware QA).
+3. **Sprint C (External sources metadata/tags):** implement the [research 30](../research/30-external-source-tags-search-2027-01-01.md) plan — source detail fetch, grouped source-local tags/author/status display, generic per-source filter schema with dynamic options/include-exclude, and clickable tag search across the 8 opt-in plugins.
 
 *(Also note: [08-roadmap.md](08-roadmap.md) remains a pre-2026-12-28 snapshot; [14-manga-and-light-novels.md](14-manga-and-light-novels.md) tracks the manga/LN phases. Treat this document as the current prioritized gap list.)*

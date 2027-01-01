@@ -49,7 +49,7 @@ From [research note 16](../research/16-blood-ecosystem-2026-12-28.md) and GitHub
 
 ## Phase 3 — Declarative-First Source Plugins — `[MOSTLY DONE]`
 
-Remaining source-ecosystem items (repository/index, global source search/migration, authenticated login/WebView) are tracked in [17-feature-ux-parity-roadmap.md](17-feature-ux-parity-roadmap.md) Phase 5.
+Remaining source-ecosystem items (repository/index, global source search/migration, authenticated login/WebView) are tracked in [17-feature-ux-parity-roadmap.md](17-feature-ux-parity-roadmap.md) Phase 5; the next metadata/tag-search design pass is recorded in [research 30](../research/30-external-source-tags-search-2027-01-01.md).
 
 - `[x]` Typed server-first Source API (`manifest`, `search`, `popular`, `latest`, `chapters`, `pages`, `add-to-library`, `refresh-chapters`, cached `GET /api/v1/sources/{id}/image` with 1000-file eviction).
 - `[x]` Declarative JSON & HTML descriptors (`sources.blood`, `sources_html.blood`), opt-in `asura-scans` **v1.4.0** (JSON API, `{offset}`, `is_premium` skipped) and `novgo-net` **v1.4.0** (`h3.tit a` titles, `div.con` covers, `ajax-chapter-option`, `{id_path}`/`{chapter_path}` placeholders).
