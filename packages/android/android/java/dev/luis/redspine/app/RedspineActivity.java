@@ -109,6 +109,10 @@ import org.json.JSONObject;
  * ACTION_OPEN_DOCUMENT selections and saves/shares downloaded files.
  */
 public class RedspineActivity extends NativeActivity {
+    static {
+        RedspineJobBridge.ensureLoaded();
+    }
+
     private static final int RP_REQ_PICK = 4201;
     private static final int RP_REQ_NOTIFY = 4202;
     private static final int RP_REQ_DEVICE_UNLOCK = 4203;
@@ -1032,6 +1036,7 @@ public class RedspineActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         rpInForeground = true;
+        RedspineJobBridge.nativeSetForeground(true);
         if (rpAppLockEnabled() && !rpUnlocked) {
             long elapsed = rpLastPauseMs > 0L ? System.currentTimeMillis() - rpLastPauseMs : Long.MAX_VALUE;
             if (rpLastPauseMs == 0L || elapsed >= rpAppLockDelayMs()) {
@@ -1046,6 +1051,7 @@ public class RedspineActivity extends NativeActivity {
     protected void onPause() {
         super.onPause();
         rpInForeground = false;
+        RedspineJobBridge.nativeSetForeground(false);
         rpLastPauseMs = System.currentTimeMillis();
         if (rpAppLockEnabled()) rpUnlocked = false;
         try {
@@ -1237,7 +1243,7 @@ public class RedspineActivity extends NativeActivity {
             if (want.startsWith("pbkdf2:")) {
                 String[] parts = want.split(":");
                 if (parts.length == 3) {
-                    byte[] salt = RefreshJobService.rpHexBytes(parts[1]);
+                    byte[] salt = rpHexBytes(parts[1]);
                     if (salt != null && salt.length > 0) {
                         ok = rpConstEq(parts[2], rpPbkdf2Pin(pin, salt));
                     }
@@ -2096,6 +2102,18 @@ public class RedspineActivity extends NativeActivity {
             rpUpdateSet(RP_UPDATE_ERROR, "", "Could not start the update download");
             return 0;
         }
+    }
+
+    private static byte[] rpHexBytes(String hex) {
+        if (hex == null || (hex.length() & 1) != 0) return null;
+        byte[] out = new byte[hex.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            int hi = Character.digit(hex.charAt(i * 2), 16);
+            int lo = Character.digit(hex.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0) return null;
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
     }
 
     private static String rpHex(byte[] bytes) {

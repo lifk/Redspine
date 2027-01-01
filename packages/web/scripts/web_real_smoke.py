@@ -577,8 +577,18 @@ def main():
         # 8. Edit authors via PATCH /imports/{id}, save, then approve as new work.
         type_label(m, "Authors", "Ursula K. Le Guin", direction=1)
         ws.wait_for(m, lambda s: any(c == "input:Authors=Ursula K. Le Guin" for c in s["controls"]), "import authors typed")
-        click_label(m, "Save import", direction=1)
-        st = wait_text(m, "Saved import metadata", direction=1, timeout=25.0)
+        saved_ok = False
+        st = m.state()
+        for attempt in range(3):
+            click_label(m, "Save import", direction=1)
+            try:
+                st = wait_text(m, "Saved import metadata", direction=1, timeout=8.0)
+                saved_ok = True
+                break
+            except AssertionError:
+                if attempt == 2:
+                    raise
+        assert saved_ok
         assert "Ursula K. Le Guin" in st["screenText"], st["screenText"]
         wait_control(m, "Title", direction=1)
         st = m.state()

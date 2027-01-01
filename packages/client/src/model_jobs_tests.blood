@@ -1,0 +1,219 @@
+/// Unit tests for shared background-job settings, plans, result encoding and offline path helpers.
+namespace redspine_client_jobs_tests
+
+test "parse_refresh_job_settings defaults match Android job semantics and tolerate nulls/bad json" {
+    let d = redspine_client.model.parse_refresh_job_settings("")
+    assert d.refresh_enabled && d.refresh_interval_s == 1800u64 && d.refresh_override_min_interval_s == 0u64
+    assert !d.refresh_wifi_only && d.notify_new_chapters && d.notify_downloads && d.notify_errors
+    assert d.notify_quiet_start == 22u64 && d.notify_quiet_end == 7u64
+    let bad = redspine_client.model.parse_refresh_job_settings("not json")
+    assert bad.refresh_enabled && bad.refresh_interval_s == 1800u64 && bad.notify_errors
+    let nulls = redspine_client.model.parse_refresh_job_settings("{\"refresh_enabled\":null,\"refresh_interval_s\":null,\"notify_errors\":null}")
+    assert nulls.refresh_enabled && nulls.refresh_interval_s == 1800u64 && nulls.notify_errors
+    let explicit = redspine_client.model.parse_refresh_job_settings("{\"refresh_enabled\":false,\"refresh_interval_s\":7200,\"refresh_override_min_interval_s\":3600,\"refresh_wifi_only\":true,\"notify_new_chapters\":false,\"notify_downloads\":false,\"notify_errors\":false,\"notify_quiet_start\":23,\"notify_quiet_end\":6}")
+    assert !explicit.refresh_enabled && explicit.refresh_interval_s == 7200u64 && explicit.refresh_override_min_interval_s == 3600u64
+    assert explicit.refresh_wifi_only && !explicit.notify_new_chapters && !explicit.notify_downloads && !explicit.notify_errors
+    assert explicit.notify_quiet_start == 23u64 && explicit.notify_quiet_end == 6u64
+}
+
+test "quiet hours active handles wrapping, daytime and disabled windows" {
+    assert !redspine_client.model.quiet_hours_active(23u64, 0u64, 0u64)
+    assert !redspine_client.model.quiet_hours_active(23u64, 22u64, 22u64)
+    assert redspine_client.model.quiet_hours_active(22u64, 22u64, 7u64)
+    assert redspine_client.model.quiet_hours_active(23u64, 22u64, 7u64)
+    assert redspine_client.model.quiet_hours_active(0u64, 22u64, 7u64)
+    assert redspine_client.model.quiet_hours_active(6u64, 22u64, 7u64)
+    assert !redspine_client.model.quiet_hours_active(7u64, 22u64, 7u64)
+    assert !redspine_client.model.quiet_hours_active(21u64, 22u64, 7u64)
+    assert !redspine_client.model.quiet_hours_active(8u64, 9u64, 17u64)
+    assert redspine_client.model.quiet_hours_active(9u64, 9u64, 17u64)
+    assert redspine_client.model.quiet_hours_active(16u64, 9u64, 17u64)
+    assert !redspine_client.model.quiet_hours_active(17u64, 9u64, 17u64)
+}
+
+test "effective refresh interval applies override before clamping" {
+    let s = redspine_client.model.RefreshJobSettings {}
+    assert redspine_client.model.effective_refresh_interval_s(s) == 1800u64
+    let o = redspine_client.model.RefreshJobSettings { refresh_interval_s: 10000u64, refresh_override_min_interval_s: 1200u64 }
+    assert redspine_client.model.effective_refresh_interval_s(o) == 1200u64
+    let small_override = redspine_client.model.RefreshJobSettings { refresh_interval_s: 5000u64, refresh_override_min_interval_s: 600u64 }
+    assert redspine_client.model.effective_refresh_interval_s(small_override) == 5000u64
+    let large_override = redspine_client.model.RefreshJobSettings { refresh_interval_s: 5000u64, refresh_override_min_interval_s: 9000u64 }
+    assert redspine_client.model.effective_refresh_interval_s(large_override) == 5000u64
+    let low = redspine_client.model.RefreshJobSettings { refresh_interval_s: 100u64 }
+    assert redspine_client.model.effective_refresh_interval_s(low) == 900u64
+    let high = redspine_client.model.RefreshJobSettings { refresh_interval_s: 9999999u64 }
+    assert redspine_client.model.effective_refresh_interval_s(high) == 604800u64
+    let exact = redspine_client.model.RefreshJobSettings { refresh_interval_s: 5000u64, refresh_override_min_interval_s: 900u64 }
+    assert redspine_client.model.effective_refresh_interval_s(exact) == 900u64
+}
+
+test "refresh due and plan skips mirror Java ordering" {
+    assert redspine_client.model.refresh_job_due(0u64, 1000u64, 1800u64)
+    assert redspine_client.model.refresh_job_due(5000u64, 1000u64, 1800u64)
+    assert !redspine_client.model.refresh_job_due(1000u64, 1000u64 + 1800u64 * 1000u64 - 1u64, 1800u64)
+    assert redspine_client.model.refresh_job_due(1000u64, 1000u64 + 1800u64 * 1000u64, 1800u64)
+    let s = redspine_client.model.RefreshJobSettings {}
+    let disabled = redspine_client.model.refresh_job_plan(redspine_client.model.RefreshJobSettings { refresh_enabled: false }, false, 0u64, 1000u64, 23u64)
+    assert !disabled.run && disabled.skip_reason == "disabled"
+    let wifi = redspine_client.model.RefreshJobSettings { refresh_wifi_only: true }
+    let metered = redspine_client.model.refresh_job_plan(wifi, true, 0u64, 1000u64, 23u64)
+    assert !metered.run && metered.skip_reason == "metered"
+    let unmetered = redspine_client.model.refresh_job_plan(wifi, false, 0u64, 1000u64, 23u64)
+    assert unmetered.run && unmetered.quiet
+    let skipped = redspine_client.model.refresh_job_plan(s, false, 1000u64, 2000u64, 23u64)
+    assert !skipped.run && skipped.skip_reason == "interval"
+    let due = redspine_client.model.refresh_job_plan(s, false, 0u64, 2000u64, 12u64)
+    assert due.run && due.interval_s == 1800u64 && !due.quiet
+    let override = redspine_client.model.RefreshJobSettings { refresh_interval_s: 5000u64, refresh_override_min_interval_s: 1200u64 }
+    let late = redspine_client.model.refresh_job_plan(override, false, 1000u64, 1000u64 + 1200u64 * 1000u64, 12u64)
+    assert late.run && late.interval_s == 1200u64
+}
+
+test "updates summary parses root work_id or first item work_id" {
+    let a = redspine_client.model.parse_updates_job_summary("{\"unread\":3,\"work_id\":\"w1\",\"items\":[{\"work_id\":\"w2\"}]}")
+    assert a.unread == 3u64 && a.first_work_id == "w1"
+    let b = redspine_client.model.parse_updates_job_summary("{\"unread\":2,\"items\":[{\"work_id\":\"w-first\"},{\"work_id\":\"w-next\"}]}")
+    assert b.unread == 2u64 && b.first_work_id == "w-first"
+    let c = redspine_client.model.parse_updates_job_summary("{\"items\":[]}")
+    assert c.unread == 0u64 && c.first_work_id == ""
+    let d = redspine_client.model.parse_updates_job_summary("nope")
+    assert d.unread == 0u64 && d.first_work_id == ""
+    let e = redspine_client.model.parse_updates_job_summary("{\"items\":[{\"work_id\":null}]}")
+    assert e.first_work_id == ""
+}
+
+test "refresh success plan notification text plurals watermark and quiet suppression" {
+    let s = redspine_client.model.RefreshJobSettings {}
+    let one = redspine_client.model.refresh_job_success_plan(s, false, 0u64, 1u64, "w1")
+    assert one.notify_title == "New chapters" && one.notify_body == "1 new chapter is available"
+    assert one.notify_tag == "work/w1" && one.unread_update && one.unread_value == 1u64
+    let many = redspine_client.model.refresh_job_success_plan(s, false, 1u64, 4u64, "")
+    assert many.notify_body == "4 new chapters are available" && many.notify_tag == "updates"
+    let quiet = redspine_client.model.refresh_job_success_plan(s, true, 1u64, 4u64, "w1")
+    assert quiet.notify_title == "" && !quiet.unread_update
+    let same = redspine_client.model.refresh_job_success_plan(s, false, 4u64, 4u64, "w1")
+    assert same.notify_title == "" && !same.unread_update
+    let off = redspine_client.model.refresh_job_success_plan(redspine_client.model.RefreshJobSettings { notify_new_chapters: false }, false, 1u64, 4u64, "w1")
+    assert off.notify_title == "" && !off.unread_update
+    let dropped = redspine_client.model.refresh_job_success_plan(s, true, 4u64, 2u64, "w1")
+    assert dropped.notify_title == "" && dropped.unread_update && dropped.unread_value == 2u64
+}
+
+test "refresh error plan notifies distinct errors unless quiet or disabled" {
+    let s = redspine_client.model.RefreshJobSettings {}
+    let p = redspine_client.model.refresh_job_error_plan(s, false, "HTTP 500", "")
+    assert p.notify_title == "Source refresh failed" && p.notify_body == "HTTP 500" && p.notify_tag == "updates" && p.error == "HTTP 500"
+    let same = redspine_client.model.refresh_job_error_plan(s, false, "HTTP 500", "HTTP 500")
+    assert same.notify_title == "" && same.error == "HTTP 500"
+    let quiet = redspine_client.model.refresh_job_error_plan(s, true, "HTTP 500", "")
+    assert quiet.notify_title == "" && quiet.error == "HTTP 500"
+    let off = redspine_client.model.refresh_job_error_plan(redspine_client.model.RefreshJobSettings { notify_errors: false }, false, "HTTP 500", "")
+    assert off.notify_title == "" && off.error == "HTTP 500"
+    let empty = redspine_client.model.refresh_job_error_plan(s, false, "   ", "")
+    assert empty.error == "Background refresh failed" && empty.notify_body == "Background refresh failed"
+}
+
+test "refresh and offline result key=value encoders sanitize and roundtrip" {
+    let txt = redspine_client.model.refresh_job_result_text(true, 1234u64, true, 7u64, "bad\nline", "Title", "Body\rtext", "work/w1")
+    assert redspine_client.model.job_result_value(txt, "persist") == "1"
+    assert redspine_client.model.job_result_value(txt, "last_refresh_ms") == "1234"
+    assert redspine_client.model.job_result_value(txt, "unread_update") == "1"
+    assert redspine_client.model.job_result_value(txt, "unread_value") == "7"
+    assert redspine_client.model.job_result_value(txt, "last_error") == "bad line"
+    assert redspine_client.model.job_result_value(txt, "notify_title") == "Title"
+    assert redspine_client.model.job_result_value(txt, "notify_body") == "Body text"
+    assert redspine_client.model.job_result_value(txt, "notify_tag") == "work/w1"
+    let skip = redspine_client.model.refresh_job_skip_text()
+    assert redspine_client.model.job_result_value(skip, "persist") == "0"
+    assert redspine_client.model.job_result_value(skip, "unread_update") == "0"
+    let n = redspine_client.model.offline_job_result_text(2u64, true, false, redspine_client.model.JobNotification { title: "t", body: "b", tag: "storage" })
+    assert redspine_client.model.job_result_value(n, "completed") == "2"
+    assert redspine_client.model.job_result_value(n, "outstanding") == "1"
+    assert redspine_client.model.job_result_value(n, "aborted") == "0"
+    assert redspine_client.model.job_result_value(n, "notify_title") == "t"
+    assert redspine_client.model.job_result_value(n, "notify_body") == "b"
+    assert redspine_client.model.job_result_value(n, "notify_tag") == "storage"
+}
+
+test "offline completion notification plurals and settings gates" {
+    let (t1, b1) = redspine_client.model.offline_completion_text(1u64)
+    assert t1 == "Chapter download complete" && b1 == "1 downloaded chapter ready offline"
+    let (t2, b2) = redspine_client.model.offline_completion_text(3u64)
+    assert t2 == "Chapter download complete" && b2 == "3 downloaded chapters ready offline"
+    let s = redspine_client.model.RefreshJobSettings {}
+    let n1 = redspine_client.model.offline_completion_notification(1u64, s, false)
+    assert n1.title == "Chapter download complete" && n1.body == "1 downloaded chapter ready offline" && n1.tag == "storage"
+    let n2 = redspine_client.model.offline_completion_notification(2u64, s, false)
+    assert n2.body == "2 downloaded chapters ready offline"
+    assert redspine_client.model.offline_completion_notification(0u64, s, false).title == ""
+    assert redspine_client.model.offline_completion_notification(2u64, s, true).title == ""
+    assert redspine_client.model.offline_completion_notification(2u64, redspine_client.model.RefreshJobSettings { notify_downloads: false }, false).title == ""
+}
+
+test "offline has pending and list json roundtrip" {
+    let list = [
+        redspine_client.model.OfflineDownload { chapter_id: "c1", state: "queued", work_id: "w1", label: "Ch. 1", asset_id: "a1", pages: [redspine_client.model.CbzPageItem { index: 0u64, name: "p0", url: "/api/v1/assets/a1/pages/0", asset_id: "a1" }] },
+        redspine_client.model.OfflineDownload { chapter_id: "c2", state: "complete", total: 1u64, done: 1u64, bytes: 12u64, local_dir: "/x" },
+    ]
+    let list_vec = list.to_vec()
+    assert redspine_client.model.offline_has_pending(list_vec)
+    assert !redspine_client.model.offline_has_pending([redspine_client.model.OfflineDownload { chapter_id: "c3", state: "complete" }].to_vec())
+    assert !redspine_client.model.offline_has_pending([redspine_client.model.OfflineDownload { chapter_id: "c4", state: "error" }].to_vec())
+    assert !redspine_client.model.offline_has_pending([redspine_client.model.OfflineDownload { chapter_id: "c5", state: "paused" }].to_vec())
+    assert redspine_client.model.offline_has_pending([redspine_client.model.OfflineDownload { chapter_id: "c6", state: "downloading" }].to_vec())
+    let json = redspine_client.model.offline_downloads_list_json(list_vec)
+    assert json.contains("\"version\":1") && json.contains("\"chapter_id\":\"c1\"")
+    let restored = redspine_client.model.parse_offline_downloads(json)
+    assert restored.len() == 2u64 && restored[0u64].chapter_id == "c1" && restored[0u64].pages.len() == 1u64
+    assert restored[0u64].pages[0u64].url == "/api/v1/assets/a1/pages/0" && restored[0u64].pages[0u64].asset_id == "a1"
+    assert restored[1u64].state == "complete" && restored[1u64].bytes == 12u64
+    let rt = redspine_client.model.offline_downloads_roundtrip_json(json)
+    assert rt == json
+    let model = redspine_client.model.Model {}
+    model.offline.downloads = list_vec
+    assert redspine_client.model.offline_downloads_json(model) == json
+}
+
+test "offline manifest pages normalize asset and source responses" {
+    let asset_dl = redspine_client.model.OfflineDownload { chapter_id: "c1", asset_id: "asset-9" }
+    let asset_pages = redspine_client.model.offline_manifest_pages(asset_dl, "{\"page_count\":2,\"pages\":[{\"index\":0,\"name\":\"p0\",\"width\":800,\"height\":1200},{\"index\":1,\"name\":\"p1\"}]}")
+    assert asset_pages.len() == 2u64
+    assert asset_pages[0u64].url == "/api/v1/assets/asset-9/pages/0" && asset_pages[0u64].asset_id == "asset-9"
+    assert asset_pages[1u64].url == "/api/v1/assets/asset-9/pages/1"
+    let source_dl = redspine_client.model.OfflineDownload { chapter_id: "c2", source_id: "src" }
+    let src = "{\"pages\":[{\"url\":\"https://cdn.example/a.jpg\",\"width\":800,\"height\":3300},{\"url\":\"https://cdn.example/b.jpg\",\"width\":800,\"height\":1200}]}"
+    let source_pages = redspine_client.model.offline_manifest_pages(source_dl, src)
+    assert source_pages.len() == 4u64
+    assert source_pages[0u64].crop_y == 0u64 && source_pages[0u64].crop_h == 1500u64 && source_pages[0u64].height == 1500u64
+    assert source_pages[1u64].crop_y == 1500u64 && source_pages[1u64].crop_h == 1500u64
+    assert source_pages[2u64].crop_y == 3000u64 && source_pages[2u64].crop_h == 300u64
+    assert source_pages[3u64].url == "https://cdn.example/b.jpg" && source_pages[3u64].crop_h == 0u64
+    assert redspine_client.model.offline_manifest_pages(asset_dl, "{}").len() == 0u64
+}
+
+test "offline page request preserves source asset crop and file semantics" {
+    let source_dl = redspine_client.model.OfflineDownload { chapter_id: "c1", source_id: "asura scans" }
+    let pg = redspine_client.model.CbzPageItem { url: "http://cdn.example/a b.jpg?x=1&y=2", width: 800u64, height: 1500u64, crop_y: 300u64, crop_h: 900u64 }
+    let path = redspine_client.model.offline_page_fetch_path(source_dl, pg, 0u64)
+    assert path == "/api/v1/sources/asura%20scans/image?url=http%3A%2F%2Fcdn.example%2Fa%20b.jpg%3Fx%3D1%26y%3D2&y=300&h=900"
+    let https_pg = redspine_client.model.CbzPageItem { url: "https://cdn.example/p.jpg", crop_y: 0u64, crop_h: 0u64 }
+    assert redspine_client.model.offline_page_fetch_path(source_dl, https_pg, 0u64) == "/api/v1/sources/asura%20scans/image?url=https%3A%2F%2Fcdn.example%2Fp.jpg"
+    let no_source = redspine_client.model.offline_page_request(redspine_client.model.OfflineDownload { chapter_id: "c2" }, https_pg, 0u64)
+    assert no_source.error == "Source page has no source plugin" && no_source.fetch_path == ""
+    let asset_dl = redspine_client.model.OfflineDownload { chapter_id: "c3", asset_id: "a7" }
+    let empty_url = redspine_client.model.CbzPageItem { index: 0u64 }
+    assert redspine_client.model.offline_page_fetch_path(asset_dl, empty_url, 1u64) == "/api/v1/assets/a7/pages/1"
+    let indexed = redspine_client.model.CbzPageItem { index: 4u64 }
+    assert redspine_client.model.offline_page_fetch_path(asset_dl, indexed, 9u64) == "/api/v1/assets/a7/pages/4"
+    let rel_slash = redspine_client.model.CbzPageItem { url: "/api/v1/assets/a7/pages/3" }
+    assert redspine_client.model.offline_page_fetch_path(asset_dl, rel_slash, 3u64) == "/api/v1/assets/a7/pages/3"
+    let no_url = redspine_client.model.offline_page_request(redspine_client.model.OfflineDownload { chapter_id: "c4" }, empty_url, 0u64)
+    assert no_url.error == "Page has no source URL"
+    let file_pg = redspine_client.model.CbzPageItem { url: "file:///data/files/downloads/c/page_0.img" }
+    let file_req = redspine_client.model.offline_page_request(asset_dl, file_pg, 0u64)
+    assert file_req.has_local && file_req.local_path == "/data/files/downloads/c/page_0.img"
+    assert file_req.fetch_path == "/api/v1/assets/a7/pages/0"
+    let file_missing_asset = redspine_client.model.offline_page_request(redspine_client.model.OfflineDownload { chapter_id: "c5" }, file_pg, 0u64)
+    assert file_missing_asset.has_local && file_missing_asset.error == "Page has no source URL"
+}

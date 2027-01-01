@@ -34,13 +34,13 @@ Prebuilt Linux and Android artifacts are published on the **[Releases page](http
 | Asset | What it is | Start here |
 |---|---|---|
 | `redspine-preview-linux-x86_64.tar.gz` | Self-contained demo: real server + WebView + EPUB/PDF fixtures, seeded automatically | **Best first test** |
-| `redspine-server-linux-x86_64.tar.gz` | Real server + WebView + backup helper for your own empty library | For actual use |
+| `redspine-server-linux-x86_64.tar.gz` | Real server + WebView + native backup helper for your own empty library | For actual use |
 | `redspine-android-arm64-debug.apk` | Debug-signed Android reader (arm64) | Pair from WebView → Devices |
 | `*.sha256` | Checksums for each asset | `sha256sum -c file.sha256` |
 
 The **`edge`** release is updated from `main` on every push; tagged releases (`v*`) are snapshots. Each asset also appears under the run's Actions artifacts.
 
-**Requirements for the Linux bundles:** Linux x86-64 with glibc 2.39+ (Ubuntu 24.04 or newer) and Python 3 (only for the backup helper). Runtime libraries (libsodium, OpenSSL and their non-glibc dependencies) are bundled in `lib/`. No compiler, Blood toolchain, Node or Docker is required.
+**Requirements for the Linux bundles:** Linux x86-64 with glibc 2.39+ (Ubuntu 24.04 or newer). Python 3 is only needed for the optional Calibre import helper; backup/verify/restore/gc is the native `redspine-backup` binary. Runtime libraries (libsodium, OpenSSL and their non-glibc dependencies) are bundled in `lib/`. No compiler, Blood toolchain, Node or Docker is required.
 
 ### Try the seeded preview bundle
 
@@ -72,9 +72,9 @@ docker compose down -v            # stop and delete data/backups volumes
 Useful container commands:
 
 ```bash
-# Back up the library while the container is running (read-only snapshot under /backups)
-docker compose exec redspine python3 /app/scripts/backup.py backup --data-dir /data --out /backups/latest
-docker compose exec redspine python3 /app/scripts/backup.py verify --backup /backups/latest
+# Back up the library while the container is running (online snapshot under /backups)
+docker compose exec redspine redspine-backup backup --data-dir /data --out /backups/latest
+docker compose exec redspine redspine-backup verify --backup /backups/latest
 docker compose cp redspine:/backups/latest ./redspine-backup-latest
 ```
 
@@ -132,7 +132,7 @@ Open <http://127.0.0.1:8080/view/>. The first visit creates the owner account an
 
 **Backup helper**
 
-- `scripts/backup.py` makes online-consistent SQLite + blob backups, verifies checksums, detects tampering, and restores into a fresh data directory. See [Backup and restore](#backup-and-restore).
+- `redspine-backup` (native Blood CLI in `packages/cli/src/backup.blood`) makes online-consistent SQLite + blob backups, verifies checksums, detects tampering, restores into a fresh data directory, and reclaims orphaned blobs. `scripts/backup.py` remains as a compatible legacy Python implementation. See [Backup and restore](#backup-and-restore).
 
 ---
 
@@ -191,18 +191,21 @@ Data layout: one SQLite database (`redspine.db`) plus content-addressed blobs fo
 
 ## Backup and restore
 
-The backup helper uses only the Python 3 standard library:
+`redspine-backup` is a native Blood binary with no Python runtime dependency (the legacy `scripts/backup.py` still reads/writes the same `redspine-backup-v1` format):
 
 ```bash
+# build the CLI once from the repository root
+blood build --release redspine_cli.backup.main -o ./redspine-backup
+
 # consistent online snapshot (server can stay running)
-python3 scripts/backup.py backup --data-dir ./data --out ./backups/latest
-python3 scripts/backup.py verify --backup ./backups/latest
+./redspine-backup backup --data-dir ./data --out ./backups/latest
+./redspine-backup verify --backup ./backups/latest
 
 # stop the server before restoring; restore into an empty directory by default
-python3 scripts/backup.py restore --backup ./backups/latest --data-dir ./data-restored
+./redspine-backup restore --backup ./backups/latest --data-dir ./data-restored
 ```
 
-A backup contains `redspine.db`, `blobs/`, and a `manifest.json` with SHA-256 checksums and blob count. `verify` checks every checksum, SQLite integrity, expected tables and unlisted files; `restore` refuses non-empty targets without `--force`, clears stale SQLite WAL/SHM files, and rotates the sync log epoch so paired clients resnapshot safely. Reclaim unreferenced blobs offline with `python3 scripts/backup.py gc --data-dir ./data [--dry-run]`. Inside the `redspine-server` release bundle, use `./scripts/backup.py` with `--data-dir ./data`.
+A backup contains `redspine.db`, `blobs/`, and a `manifest.json` with SHA-256 checksums and blob count. `verify` checks every checksum, SQLite integrity, expected tables and unlisted files; `restore` refuses non-empty targets without `--force`, clears stale SQLite WAL/SHM files, and rotates the sync log epoch so paired clients resnapshot safely. Reclaim unreferenced blobs offline with `./redspine-backup gc --data-dir ./data [--dry-run]`. Inside the `redspine-server` release bundle, use `./scripts/redspine-backup` (the launcher loads bundled libraries) with `--data-dir ./data`; in Docker use `redspine-backup`.
 
 ---
 

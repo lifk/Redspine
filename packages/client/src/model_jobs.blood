@@ -1,0 +1,311 @@
+/// Pure background-job settings, notification decisions and key=value result helpers shared by Android jobs.
+namespace redspine_client.model
+
+/// Android job defaults mirror the historical Java RefreshJobService/OfflineDownloadJobService
+/// behavior (refresh interval 1800s and quiet hours 22..7) and differ from the interactive
+/// options-screen defaults (21600s / quiet disabled).
+pub struct RefreshJobSettings {
+    pub refresh_enabled: bool = true
+    pub refresh_interval_s: u64 = 1800u64
+    pub refresh_override_min_interval_s: u64 = 0u64
+    pub refresh_wifi_only: bool = false
+    pub notify_new_chapters: bool = true
+    pub notify_downloads: bool = true
+    pub notify_errors: bool = true
+    pub notify_quiet_start: u64 = 22u64
+    pub notify_quiet_end: u64 = 7u64
+}
+
+fn job_json_u64_or(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    if v is .Object {
+        if v.get_view(key) is .Some(x) {
+            return x.as_u64() ?? fallback
+        }
+    }
+    fallback
+}
+
+fn job_json_bool_or(v: std.json.Value, key: str, fallback: bool) -> bool {
+    if v is .Object {
+        if v.get_view(key) is .Some(x) {
+            return x.as_bool() ?? fallback
+        }
+    }
+    fallback
+}
+
+/// Parses the raw /api/v1/options JSON body with Java-job defaults for missing or
+/// malformed fields. Invalid/non-object bodies yield all defaults.
+pub fn parse_refresh_job_settings(body: str) -> RefreshJobSettings {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return RefreshJobSettings {} }
+    if !(v is .Object) { return RefreshJobSettings {} }
+    RefreshJobSettings {
+        refresh_enabled: job_json_bool_or(v, "refresh_enabled", true),
+        refresh_interval_s: job_json_u64_or(v, "refresh_interval_s", 1800u64),
+        refresh_override_min_interval_s: job_json_u64_or(v, "refresh_override_min_interval_s", 0u64),
+        refresh_wifi_only: job_json_bool_or(v, "refresh_wifi_only", false),
+        notify_new_chapters: job_json_bool_or(v, "notify_new_chapters", true),
+        notify_downloads: job_json_bool_or(v, "notify_downloads", true),
+        notify_errors: job_json_bool_or(v, "notify_errors", true),
+        notify_quiet_start: job_json_u64_or(v, "notify_quiet_start", 22u64),
+        notify_quiet_end: job_json_u64_or(v, "notify_quiet_end", 7u64),
+    }
+}
+
+/// Local-hour quiet window: same-day when start <= end, otherwise midnight-wrapping.
+/// An empty/equal window (including 0..0) is never quiet.
+pub fn quiet_hours_active(local_hour: u64, start: u64, end: u64) -> bool {
+    if start == end || (start == 0u64 && end == 0u64) { return false }
+    if start < end { return local_hour >= start && local_hour < end }
+    local_hour >= start || local_hour < end
+}
+
+/// Effective refresh interval: a >=900 override below the configured interval wins,
+/// then the result is clamped to [900, 604800] seconds.
+pub fn effective_refresh_interval_s(settings: RefreshJobSettings) -> u64 {
+    let interval = settings.refresh_interval_s
+    let override_interval = settings.refresh_override_min_interval_s
+    if override_interval >= 900u64 && override_interval < interval { interval = override_interval }
+    if interval < 900u64 { interval = 900u64 }
+    if interval > 604800u64 { interval = 604800u64 }
+    interval
+}
+
+/// True when the refresh interval has elapsed or the watermark is absent/clock-skewed.
+pub fn refresh_job_due(last_refresh_ms: u64, now_ms: u64, interval_s: u64) -> bool {
+    if last_refresh_ms == 0u64 { return true }
+    if now_ms < last_refresh_ms { return true }
+    let elapsed = now_ms - last_refresh_ms
+    let window = interval_s * 1000u64
+    !(elapsed < window)
+}
+
+pub struct RefreshJobPlan {
+    pub run: bool = false
+    pub skip_reason: str = ""
+    pub interval_s: u64 = 1800u64
+    pub quiet: bool = false
+}
+
+/// Preflight gates in Java ordering: enabled, interval/override, wifi-only metered,
+/// interval watermark, then quiet-hours state for notification decisions.
+pub fn refresh_job_plan(settings: RefreshJobSettings, metered: bool, last_refresh_ms: u64, now_ms: u64, local_hour: u64) -> RefreshJobPlan {
+    let interval = effective_refresh_interval_s(settings)
+    if !settings.refresh_enabled {
+        return RefreshJobPlan { run: false, skip_reason: "disabled".clone(), interval_s: interval, quiet: false }
+    }
+    if settings.refresh_wifi_only && metered {
+        return RefreshJobPlan { run: false, skip_reason: "metered".clone(), interval_s: interval, quiet: false }
+    }
+    if !refresh_job_due(last_refresh_ms, now_ms, interval) {
+        return RefreshJobPlan { run: false, skip_reason: "interval".clone(), interval_s: interval, quiet: false }
+    }
+    let quiet = quiet_hours_active(local_hour, settings.notify_quiet_start, settings.notify_quiet_end)
+    RefreshJobPlan { run: true, skip_reason: "", interval_s: interval, quiet: quiet }
+}
+
+pub struct UpdatesJobSummary {
+    pub unread: u64 = 0u64
+    pub first_work_id: str = ""
+}
+
+/// Parses root unread count plus root work_id (falling back to items[0].work_id).
+pub fn parse_updates_job_summary(body: str) -> UpdatesJobSummary {
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return UpdatesJobSummary {} }
+    if !(v is .Object) { return UpdatesJobSummary {} }
+    let unread = job_json_u64_or(v, "unread", 0u64)
+    let first_work = ""
+    if v.get_view("work_id") is .Some(x) {
+        if x.as_str() is .Some(s) { first_work = s.clone() }
+    }
+    if first_work.len() == 0u64 {
+        if v.get_view("items") is .Some(items) {
+            if items is .List && items.len() > 0u64 {
+                let first = items.at(0u64) ?? std.json.Value.Null
+                if first is .Object {
+                    if first.get_view("work_id") is .Some(w) {
+                        if w.as_str() is .Some(s) { first_work = s.clone() }
+                    }
+                }
+            }
+        }
+    }
+    UpdatesJobSummary { unread: unread, first_work_id: first_work }
+}
+
+pub struct JobNotification {
+    pub title: str = ""
+    pub body: str = ""
+    pub tag: str = ""
+}
+
+pub struct RefreshJobSuccessPlan {
+    pub notify_title: str = ""
+    pub notify_body: str = ""
+    pub notify_tag: str = ""
+    pub unread_update: bool = false
+    pub unread_value: u64 = 0u64
+}
+
+/// Success-path watermark/notification rules. Only advances last_unread after a
+/// successful new-chapter notification, or when unread dropped below the watermark.
+pub fn refresh_job_success_plan(settings: RefreshJobSettings, quiet: bool, last_unread: u64, unread: u64, first_work_id: str) -> RefreshJobSuccessPlan {
+    if settings.notify_new_chapters && unread > last_unread && !quiet {
+        let body = ""
+        body.push_u64(unread)
+        if unread == 1u64 {
+            body.push(" new chapter is available")
+        } else {
+            body.push(" new chapters are available")
+        }
+        let target = ""
+        if first_work_id.len() > 0u64 {
+            target.push("work/")
+            target.push(first_work_id.clone())
+        } else {
+            target.push("updates")
+        }
+        return RefreshJobSuccessPlan {
+            notify_title: "New chapters".clone(),
+            notify_body: body,
+            notify_tag: target,
+            unread_update: true,
+            unread_value: unread,
+        }
+    }
+    if unread < last_unread {
+        return RefreshJobSuccessPlan {
+            notify_title: "",
+            notify_body: "",
+            notify_tag: "",
+            unread_update: true,
+            unread_value: unread,
+        }
+    }
+    RefreshJobSuccessPlan {}
+}
+
+pub struct RefreshJobErrorPlan {
+    pub notify_title: str = ""
+    pub notify_body: str = ""
+    pub notify_tag: str = ""
+    pub error: str = ""
+}
+
+/// Error-path notification rules: notify once per distinct error when enabled and not quiet.
+pub fn refresh_job_error_plan(settings: RefreshJobSettings, quiet: bool, raw_error: str, last_error: str) -> RefreshJobErrorPlan {
+    let msg = raw_error.clone()
+    if msg.trim().len() == 0u64 { msg = "Background refresh failed".clone() }
+    if settings.notify_errors && !quiet && msg != last_error {
+        return RefreshJobErrorPlan {
+            notify_title: "Source refresh failed".clone(),
+            notify_body: msg.clone(),
+            notify_tag: "updates".clone(),
+            error: msg,
+        }
+    }
+    RefreshJobErrorPlan {
+        notify_title: "",
+        notify_body: "",
+        notify_tag: "",
+        error: msg,
+    }
+}
+
+fn job_one_line(value: str) -> str {
+    let out = std.text.replace(value.clone(), "\r", " ")
+    out = std.text.replace(out, "\n", " ")
+    out
+}
+
+/// Encodes a refresh job result as key=value lines for the thin Java shell.
+pub fn refresh_job_result_text(
+    persist: bool,
+    last_refresh_ms: u64,
+    unread_update: bool,
+    unread_value: u64,
+    last_error: str,
+    notify_title: str,
+    notify_body: str,
+    notify_tag: str,
+) -> str {
+    let out = ""
+    if persist {
+        out.push("persist=1\n")
+    } else {
+        out.push("persist=0\n")
+    }
+    out.push("last_refresh_ms=")
+    out.push_u64(last_refresh_ms)
+    out.push("\nunread_update=")
+    if unread_update { out.push("1\n") } else { out.push("0\n") }
+    out.push("unread_value=")
+    out.push_u64(unread_value)
+    out.push("\nlast_error=")
+    out.push(job_one_line(last_error))
+    out.push("\nnotify_title=")
+    out.push(job_one_line(notify_title))
+    out.push("\nnotify_body=")
+    out.push(job_one_line(notify_body))
+    out.push("\nnotify_tag=")
+    out.push(job_one_line(notify_tag))
+    out.push("\n")
+    out
+}
+
+pub fn refresh_job_skip_text() -> str {
+    refresh_job_result_text(false, 0u64, false, 0u64, "", "", "", "")
+}
+
+pub fn offline_completion_text(count: u64) -> (str, str) {
+    let body = ""
+    if count == 1u64 {
+        body.push("1 downloaded chapter ready offline")
+    } else {
+        body.push_u64(count)
+        body.push(" downloaded chapters ready offline")
+    }
+    ("Chapter download complete".clone(), body)
+}
+
+pub fn offline_completion_notification(count: u64, settings: RefreshJobSettings, quiet: bool) -> JobNotification {
+    if count == 0u64 || !settings.notify_downloads || quiet { return JobNotification {} }
+    let (title, body) = offline_completion_text(count)
+    JobNotification { title: title, body: body, tag: "storage".clone() }
+}
+
+/// Encodes an offline-download job result as key=value lines for the thin Java shell.
+pub fn offline_job_result_text(completed: u64, outstanding: bool, aborted: bool, notification: JobNotification) -> str {
+    let out = ""
+    out.push("completed=")
+    out.push_u64(completed)
+    out.push("\noutstanding=")
+    if outstanding { out.push("1\n") } else { out.push("0\n") }
+    out.push("aborted=")
+    if aborted { out.push("1\n") } else { out.push("0\n") }
+    out.push("notify_title=")
+    out.push(job_one_line(notification.title))
+    out.push("\nnotify_body=")
+    out.push(job_one_line(notification.body))
+    out.push("\nnotify_tag=")
+    out.push(job_one_line(notification.tag))
+    out.push("\n")
+    out
+}
+
+/// Reads one key=value line emitted by the job result helpers (empty when absent).
+pub fn job_result_value(text: str, key: str) -> str {
+    let lines = std.text.split(text.clone(), "\n")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let eq: i64 = -1i64
+        for j in 0..line.len {
+            if line.byte(j) == 61u8 { eq = j.to_i64(); break }
+        }
+        if eq > 0i64 {
+            let at = eq.to_u64()
+            if line[0..at].trim() == key { return line[at + 1u64..line.len].clone() }
+        }
+    }
+    "".clone()
+}

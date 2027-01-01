@@ -91,10 +91,10 @@ pub fn offline_page_json(p: CbzPageItem) -> std.json.Value {
     o.finish()
 }
 
-pub fn offline_downloads_json(s: Model) -> str {
+pub fn offline_downloads_list_json(downloads: Vec<OfflineDownload>) -> str {
     let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
-    for i in 0..s.offline.downloads.len() {
-        let d = s.offline.downloads[i]
+    for i in 0..downloads.len() {
+        let d = downloads[i]
         let o = std.json.object()
         o.push("chapter_id", json_str(d.chapter_id))
         o.push("work_id", json_str(d.work_id))
@@ -118,6 +118,23 @@ pub fn offline_downloads_json(s: Model) -> str {
     root.push("version", std.json.Value.from_u64(1u64))
     root.push("downloads", std.json.Value.List { items: move list })
     root.finish().encode()
+}
+
+pub fn offline_downloads_json(s: Model) -> str {
+    offline_downloads_list_json(s.offline.downloads)
+}
+
+pub fn offline_downloads_roundtrip_json(body: str) -> str {
+    let parsed = parse_offline_downloads(body)
+    offline_downloads_list_json(parsed)
+}
+
+pub fn offline_has_pending(downloads: Vec<OfflineDownload>) -> bool {
+    for i in 0..downloads.len() {
+        let st = downloads[i].state
+        if st == "queued" || st == "downloading" { return true }
+    }
+    false
 }
 
 pub fn parse_offline_page(v: std.json.Value) -> CbzPageItem {
@@ -175,6 +192,104 @@ pub fn parse_offline_downloads(body: str) -> Vec<OfflineDownload> {
         }
     }
     out
+}
+
+/// Normalizes a CBZ asset manifest or source-pages response into download pages.
+pub fn offline_manifest_pages(download: OfflineDownload, body: str) -> Vec<CbzPageItem> {
+    let aid = download.asset_id.clone()
+    let mut_pages: Vec<CbzPageItem> = []
+    if aid.len() > 0u64 {
+        let (_page_count, ps) = parse_cbz_manifest(body)
+        mut_pages = ps
+    } else {
+        mut_pages = parse_source_pages(body)
+    }
+    for pi in 0..mut_pages.len() {
+        if mut_pages[pi].asset_id.len() == 0u64 { mut_pages[pi].asset_id = aid.clone() }
+        if mut_pages[pi].url.len() == 0u64 && aid.len() > 0u64 {
+            mut_pages[pi].url = cbz_page_url(aid.clone(), mut_pages[pi].index)
+        }
+    }
+    mut_pages
+}
+
+pub struct OfflinePageRequest {
+    pub fetch_path: str = ""
+    pub local_path: str = ""
+    pub error: str = ""
+    pub has_local: bool = false
+}
+
+/// Resolves one download page to a server-relative fetch path, preserving the
+/// Java background-job behavior: http/https source pages go through the source image
+/// proxy with optional y/h crop params, asset pages fall back to the asset page endpoint,
+/// and file:// pages carry their local path for existing-file checks.
+pub fn offline_page_request(download: OfflineDownload, page: CbzPageItem, page_index: u64) -> OfflinePageRequest {
+    let rel = page.url.clone()
+    let local_path = ""
+    let has_local = false
+    if rel.starts_with("file://") {
+        has_local = true
+        local_path = rel[7u64..rel.len].clone()
+        rel = "".clone()
+    }
+    if rel.starts_with("https://") || rel.starts_with("http://") {
+        if download.source_id.trim().len() == 0u64 {
+            return OfflinePageRequest {
+                fetch_path: "",
+                local_path: local_path,
+                error: "Source page has no source plugin".clone(),
+                has_local: has_local,
+            }
+        }
+        let path = redspine_protocol.build_path(redspine_protocol.ROUTE_SOURCE_IMAGE, [encode_query(download.source_id.trim())])
+        path.push("?url=")
+        path.push(encode_query(rel))
+        if page.crop_h > 0u64 {
+            path.push("&y=")
+            path.push_u64(page.crop_y)
+            path.push("&h=")
+            path.push_u64(page.crop_h)
+        }
+        return OfflinePageRequest {
+            fetch_path: path,
+            local_path: local_path,
+            error: "",
+            has_local: has_local,
+        }
+    }
+    if !rel.starts_with("/") {
+        if download.asset_id.trim().len() == 0u64 {
+            return OfflinePageRequest {
+                fetch_path: "",
+                local_path: local_path,
+                error: "Page has no source URL".clone(),
+                has_local: has_local,
+            }
+        }
+        let idx = if page.index == 0u64 { page_index } else { page.index }
+        let path = cbz_page_url(download.asset_id.trim().clone(), idx)
+        return OfflinePageRequest {
+            fetch_path: path,
+            local_path: local_path,
+            error: "",
+            has_local: has_local,
+        }
+    }
+    OfflinePageRequest {
+        fetch_path: rel.clone(),
+        local_path: local_path,
+        error: "",
+        has_local: has_local,
+    }
+}
+
+pub fn offline_page_fetch_path(download: OfflineDownload, page: CbzPageItem, page_index: u64) -> str {
+    offline_page_request(download, page, page_index).fetch_path
+}
+
+pub fn offline_asset_manifest_path(asset_id: str) -> str {
+    redspine_protocol.build_path(redspine_protocol.ROUTE_ASSET_PAGES, [asset_id.clone()])
 }
 
 pub fn Model.offline_apply_downloads(mut m: Model, body: str) {
@@ -618,18 +733,15 @@ pub fn Model.offline_pump(mut m: Model) {
                 return
             }
             let pg = mut_d.pages[pi].clone()
-            if pg.url.len() == 0u64 {
+            let page_req = offline_page_request(mut_d.clone(), pg.clone(), pi)
+            if page_req.error.len() > 0u64 {
                 mut_d.state = "error".clone()
-                mut_d.error = "Page has no source URL".clone()
+                mut_d.error = page_req.error.clone()
                 m.offline.downloads[i] = mut_d
                 m.offline_touch()
                 return
             }
-            let fetch_path = if mut_d.source_id.len() > 0u64 && (pg.url.starts_with("https://") || pg.url.starts_with("http://")) {
-                source_page_proxy_url(mut_d.source_id.clone(), pg.clone())
-            } else {
-                pg.url.clone()
-            }
+            let fetch_path = page_req.fetch_path.clone()
             if fetch_path.len() == 0u64 {
                 mut_d.state = "error".clone()
                 mut_d.error = "Page has no source URL".clone()
@@ -665,12 +777,7 @@ fn Model.on_offline_manifest(mut m: Model, status: u32, body: str) {
         .Some(i) => {
             let mut_d = m.offline.downloads[i].clone()
             if status == 200u32 || status == 201u32 {
-                let (cnt, mut_pages) = if mut_d.asset_id.len() > 0u64 {
-                    parse_cbz_manifest(body)
-                } else {
-                    let ps = parse_source_pages(body)
-                    (ps.len(), ps)
-                }
+                let mut_pages = offline_manifest_pages(mut_d.clone(), body)
                 if mut_pages.len() == 0u64 {
                     mut_d.state = "error".clone()
                     mut_d.error = "No pages found in this chapter".clone()
@@ -679,19 +786,11 @@ fn Model.on_offline_manifest(mut m: Model, status: u32, body: str) {
                     m.offline_pump()
                     return
                 }
-                for pi in 0..mut_pages.len() {
-                    if mut_pages[pi].asset_id.len() == 0u64 { mut_pages[pi].asset_id = mut_d.asset_id.clone() }
-                    if mut_pages[pi].url.len() == 0u64 && mut_d.asset_id.len() > 0u64 {
-                        mut_pages[pi].url = cbz_page_url(mut_d.asset_id.clone(), mut_pages[pi].index)
-                    }
-                }
-                let total = if cnt > 0u64 && cnt >= mut_pages.len() { cnt } else { mut_pages.len() }
                 mut_d.pages = move mut_pages
                 mut_d.total = mut_d.pages.len()
                 mut_d.done = 0u64
                 mut_d.state = "queued".clone()
                 mut_d.error = "".clone()
-                let _ = total
                 m.offline.downloads[i] = mut_d
                 m.offline_touch()
                 m.offline_pump()

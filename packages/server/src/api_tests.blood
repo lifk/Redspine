@@ -1196,16 +1196,17 @@ test "cover resize variants thumbnail and large are generated, cached and served
 
             let thumb: http.TestRes = srv.call(http.TestReq.get(detail.cover_thumb_url.clone()).header("Cookie", cookie.clone()))
             assert thumb.status == 200u16
-            assert header_clone(thumb, "Content-Type") == "image/jpeg"
+            assert header_clone(thumb, "Content-Type") == "image/webp"
             assert header_clone(thumb, "X-Redspine-Image-Variant") == "thumb"
             assert thumb.body.len() > 100u64
-            assert thumb.body[0] == 255u8 && thumb.body[1] == 216u8 && thumb.body[2] == 255u8
+            assert thumb.body[0] == 82u8 && thumb.body[1] == 73u8 && thumb.body[2] == 70u8 && thumb.body[3] == 70u8
+            assert thumb.body[8] == 87u8 && thumb.body[9] == 69u8 && thumb.body[10] == 66u8 && thumb.body[11] == 80u8
             let thdr_opt: Option<image.Header> = try { Option.Some(image.inspect(thumb.body.view_of(), image.Caps.default())?) } catch { _ => Option.None }
             let thdr: image.Header = match thdr_opt { .Some(v) => v, .None => { assert false; return } }
-            assert thdr.format is image.Format.Jpeg
+            assert thdr.format is image.Format.Webp
             assert thdr.w == 180u32 && thdr.h == 270u32
             let thumb_etag: str = header_clone(thumb, "ETag")
-            assert thumb_etag == "\"sha256:${cover_id}-thumb\"" || thumb_etag.len() > 10u64
+            assert std.text.starts_with(thumb_etag, "\"sha256:") && std.text.ends_with(thumb_etag, "-thumb-webp\"")
             let thumb_304: http.TestRes = srv.call(http.TestReq.get(detail.cover_thumb_url.clone()).header("Cookie", cookie.clone()).header("If-None-Match", thumb_etag.clone()))
             assert thumb_304.status == 304u16 && thumb_304.body.len() == 0u64
             let thumb_again: http.TestRes = srv.call(http.TestReq.get(detail.cover_thumb_url.clone()).header("Cookie", cookie.clone()))
@@ -1215,12 +1216,12 @@ test "cover resize variants thumbnail and large are generated, cached and served
 
             let large: http.TestRes = srv.call(http.TestReq.get(detail.cover_large_url.clone()).header("Cookie", cookie.clone()))
             assert large.status == 200u16
-            assert header_clone(large, "Content-Type") == "image/jpeg"
+            assert header_clone(large, "Content-Type") == "image/webp"
             assert header_clone(large, "X-Redspine-Image-Variant") == "large"
-            assert large.body[0] == 255u8 && large.body[1] == 216u8 && large.body[2] == 255u8
+            assert large.body[0] == 82u8 && large.body[1] == 73u8 && large.body[2] == 70u8 && large.body[3] == 70u8
             let lhdr_opt: Option<image.Header> = try { Option.Some(image.inspect(large.body.view_of(), image.Caps.default())?) } catch { _ => Option.None }
             let lhdr: image.Header = match lhdr_opt { .Some(v) => v, .None => { assert false; return } }
-            assert lhdr.format is image.Format.Jpeg
+            assert lhdr.format is image.Format.Webp
             assert lhdr.w == 720u32 && lhdr.h == 1080u32
             let large_unauth: http.TestRes = srv.get(detail.cover_large_url.clone())
             assert large_unauth.status == 401u16
@@ -1231,6 +1232,40 @@ test "cover resize variants thumbnail and large are generated, cached and served
 
             let base: http.TestRes = srv.call(http.TestReq.get(detail.cover_url.clone()).header("Cookie", cookie.clone()))
             assert base.status == 200u16 && header_clone(base, "Content-Type") == "image/png" && base.body.len() == big_png.len()
+
+            // Community exif package: rotated JPEG cover variants are stored upright (orientation 6 swaps axes).
+            let small_pixels: Vec<u8> = Vec.filled(80u64 * 40u64 * 4u64, 180u8)
+            let small_img: image.Image = image.Image { w: 80u32, h: 40u32, pixels: small_pixels }
+            let small_jpeg: Vec<u8> = image.jpeg_encode(small_img, 85u32) catch { _ => { assert false; return } }
+            let rotated_jpeg: Vec<u8> = Vec.with_capacity(small_jpeg.len() + 34u64)
+            rotated_jpeg.push_byte(255u8)
+            rotated_jpeg.push_byte(216u8)
+            rotated_jpeg.push_byte(255u8)
+            rotated_jpeg.push_byte(225u8)
+            rotated_jpeg.push_byte(0u8)
+            rotated_jpeg.push_byte(34u8)
+            rotated_jpeg.push_byte(69u8)
+            rotated_jpeg.push_byte(120u8)
+            rotated_jpeg.push_byte(105u8)
+            rotated_jpeg.push_byte(102u8)
+            rotated_jpeg.push_byte(0u8)
+            rotated_jpeg.push_byte(0u8)
+            for b in [73u8, 73u8, 42u8, 0u8, 8u8, 0u8, 0u8, 0u8, 1u8, 0u8, 18u8, 1u8, 3u8, 0u8, 1u8, 0u8, 0u8, 0u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] {
+                rotated_jpeg.push_byte(b)
+            }
+            for i in 2..small_jpeg.len() {
+                rotated_jpeg.push_byte(small_jpeg[i])
+            }
+            assert exif.orientation(rotated_jpeg.view_of()) == 6u8
+            let rotated_cover: str = match cover_store_bytes(work_id.clone(), rotated_jpeg.view_of(), "test".clone(), "".clone(), now_ms(), true) {
+                .Some(v) => v
+                .None => { assert false; return }
+            }
+            let rotated_thumb: http.TestRes = srv.call(http.TestReq.get("/api/v1/images/${rotated_cover}/cover?variant=thumb").header("Cookie", cookie.clone()))
+            assert rotated_thumb.status == 200u16 && header_clone(rotated_thumb, "Content-Type") == "image/webp"
+            let rhdr_opt: Option<image.Header> = try { Option.Some(image.inspect(rotated_thumb.body.view_of(), image.Caps.default())?) } catch { _ => Option.None }
+            let rhdr: image.Header = match rhdr_opt { .Some(v) => v, .None => { assert false; return } }
+            assert rhdr.format is image.Format.Webp && rhdr.w == 40u32 && rhdr.h == 80u32
         }
     }
 }
@@ -1787,9 +1822,9 @@ test "personal work state tags reading history and chapter updates feed" {
             let backup_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/backup/status").header("Cookie", cookie.clone()))
             assert backup_res.status == 200u16
             let bstatus: BackupStatusView = backup_res.json<BackupStatusView>()?
-            assert bstatus.backup_command.contains("scripts/backup.py backup")
-            assert bstatus.verify_command.contains("scripts/backup.py verify")
-            assert bstatus.restore_command.contains("scripts/backup.py restore")
+            assert bstatus.backup_command.contains("redspine-backup backup")
+            assert bstatus.verify_command.contains("redspine-backup verify")
+            assert bstatus.restore_command.contains("redspine-backup restore")
             assert bstatus.notes.contains("does not encrypt backup archives")
             let upcoming_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/updates/upcoming?days=30").header("Cookie", cookie.clone()))
             assert upcoming_res.status == 200u16

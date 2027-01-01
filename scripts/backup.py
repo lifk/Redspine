@@ -333,7 +333,9 @@ def cmd_gc(args):
     variants_removed = 0
     vroot = blobs / "cover_variants"
     if vroot.is_dir():
-        for p in vroot.rglob("*.jpg"):
+        for p in vroot.rglob("*"):
+            if not p.is_file() or p.suffix not in (".jpg", ".webp"):
+                continue
             if p.stem not in refs:
                 variants_removed += 1
                 if not args.dry_run:

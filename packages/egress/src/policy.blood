@@ -119,87 +119,58 @@ pub struct HttpsUrlParts {
     pub path: str,
 }
 
-/// Requires https://, rejects userinfo/control chars, validates port and splits host/path.
+/// Requires https://, rejects userinfo/control chars, canonicalizes host via WHATWG URL
+/// parsing (blocking IPv4 shorthand/IDNA tricks) and splits host/port/path.
 pub fn parse_https_url(url: str) -> Result<HttpsUrlParts, str> {
     let raw: str = url.trim().clone()
-    if raw.len() < 8u64 { return Result.Err("url must use https://".clone()) }
     for i in 0..raw.len() {
         let c: u8 = raw.byte(i)
         if c < 32u8 || c == 127u8 { return Result.Err("url contains control characters".clone()) }
     }
-    let scheme: view str = raw[0..8u64]
-    if !scheme.eq_ignore_ascii_case("https://") {
+    let parsed = whatwg_url.Url.parse(raw) catch { _ => return Result.Err("url must use https://".clone()) }
+    if whatwg_url.Url.scheme(parsed) != "https" {
         return Result.Err("url must use https://".clone())
     }
-    let rest: str = raw[8u64..raw.len()].clone()
-    if rest.len() == 0u64 { return Result.Err("url is missing a host".clone()) }
-    let auth_end: u64 = rest.len()
-    for i in 0..rest.len() {
-        let c: u8 = rest.byte(i)
-        if c == 47u8 || c == 63u8 || c == 35u8 {
-            auth_end = i
-            break
-        }
+    if whatwg_url.Url.username(parsed).len > 0u64 || whatwg_url.Url.password(parsed) is .Some(_) {
+        return Result.Err("url userinfo is not allowed".clone())
     }
-    let authority: str = rest[0..auth_end].clone()
-    if authority.len() == 0u64 { return Result.Err("url is missing a host".clone()) }
-    if authority.contains("@") { return Result.Err("url userinfo is not allowed".clone()) }
-    let host_owned: str = ""
+    let host_view = match whatwg_url.Url.host_str(parsed) {
+        .Some(h) => h,
+        .None => return Result.Err("url is missing a host".clone()),
+    }
+    let raw_host: str = host_view.to_owned()
+    let host_owned: str = if raw_host.starts_with("[") && raw_host.ends_with("]") {
+        raw_host[1u64..raw_host.len() - 1u64].clone()
+    } else { raw_host.clone() }
+    let lower_host: str = std.text.ascii_lower_str(host_owned)
+    if lower_host.len == 0u64 || lower_host.len > 253u64 {
+        return Result.Err("invalid host".clone())
+    }
     let port_val: u64 = 443u64
-    if authority.starts_with("[") {
-        if !authority.contains("]") { return Result.Err("invalid IPv6 host".clone()) }
-        let close: u64 = authority.find("]") ?? authority.len()
-        let after: str = authority[close + 1u64..authority.len()].clone()
-        if after.len() > 0u64 {
-            if !after.starts_with(":") { return Result.Err("invalid host suffix".clone()) }
-            let pstr: str = after[1u64..after.len()].clone()
-            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(pstr)?) } catch { _ => Option.None }
-            let pn: u64 = match parsed {
-                .Some(n) => n,
-                .None => return Result.Err("invalid port".clone()),
-            }
-            if pn == 0u64 || pn > 65535u64 { return Result.Err("invalid port".clone()) }
-            port_val = pn
+    match whatwg_url.Url.port(parsed) {
+        .Some(p) => {
+            if p == 0u16 { return Result.Err("invalid port".clone()) }
+            port_val = p.to_u64()
         }
-        host_owned = authority[1u64..close].clone()
-    } else if authority.contains(":") {
-        let colon: u64 = authority.find(":") ?? authority.len()
-        let pstr: str = authority[colon + 1u64..authority.len()].clone()
-        if pstr.len() == 0u64 { return Result.Err("invalid port".clone()) }
-        let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(pstr)?) } catch { _ => Option.None }
-        let pn: u64 = match parsed {
-            .Some(n) => n,
-            .None => return Result.Err("invalid port".clone()),
-        }
-        if pn == 0u64 || pn > 65535u64 { return Result.Err("invalid port".clone()) }
-        port_val = pn
-        host_owned = authority[0..colon].clone()
+        .None => {}
+    }
+    let path_part: str = whatwg_url.Url.path(parsed).to_owned()
+    let query_suffix: str = match whatwg_url.Url.query(parsed) {
+        .Some(q) => {
+            let b: std.text.Builder = std.text.Builder.with_capacity(q.len + 1u64)
+            b.push_str("?")
+            b.push_str(q.to_owned())
+            b.finish()
+        },
+        .None => "".clone(),
+    }
+    let final_path: str = if query_suffix.len == 0u64 {
+        if path_part.len == 0u64 { "/".clone() } else { path_part }
     } else {
-        host_owned = authority.clone()
-    }
-    let lower_host: str = url_lower(host_owned)
-    if lower_host.len() == 0u64 || lower_host.len() > 253u64 { return Result.Err("invalid host".clone()) }
-    for i in 0..lower_host.len() {
-        let c: u8 = lower_host.byte(i)
-        if c <= 32u8 || c == 127u8 || c == 47u8 || c == 92u8 || c == 64u8 || c == 63u8 || c == 35u8 {
-            return Result.Err("invalid host".clone())
-        }
-    }
-    let path_part: str = rest[auth_end..rest.len()].clone()
-    let mut_path: str = path_part
-    if mut_path.contains("#") {
-        let f: u64 = mut_path.find("#") ?? mut_path.len()
-        mut_path = mut_path[0..f].clone()
-    }
-    let final_path: str = if mut_path.len() == 0u64 {
-        "/".clone()
-    } else if mut_path.starts_with("/") {
-        mut_path
-    } else {
-        let joined: std.text.Builder = std.text.Builder.with_capacity(mut_path.len() + 1u64)
-        joined.push_str("/")
-        joined.push_str(mut_path)
-        joined.finish()
+        let b: std.text.Builder = std.text.Builder.with_capacity(path_part.len + query_suffix.len)
+        b.push_str(path_part)
+        b.push_str(query_suffix)
+        b.finish()
     }
     Result.Ok(HttpsUrlParts { host: lower_host, port: port_val.to_u32(), path: final_path })
 }
@@ -336,39 +307,14 @@ fn url_directory_prefix(url: str) -> str {
 
 /// Resolves an HTTP Location value (absolute, protocol-relative, root or relative) against the current URL.
 pub fn resolve_redirect_url(current_url: str, location: str) -> str {
-    let base: str = current_url.trim().clone()
+    let base_raw: str = current_url.trim().clone()
     let loc: str = location.trim().clone()
-    if loc.len() == 0u64 { return "".clone() }
-    if loc.starts_with("//") {
-        let scheme: str = url_scheme_prefix(base)
-        let b: std.text.Builder = std.text.Builder.with_capacity(scheme.len() + loc.len() + 1u64)
-        b.push_str(scheme)
-        b.push_str(":")
-        b.push_str(loc)
-        return b.finish()
+    if loc.len == 0u64 { return "".clone() }
+    let base = whatwg_url.Url.parse(base_raw) catch { _ => return loc }
+    match (try whatwg_url.Url.join(base, loc)) {
+        .Ok(joined) => whatwg_url.Url.as_str(joined).to_owned(),
+        .Err(_) => loc,
     }
-    if has_url_scheme(loc) { return loc }
-    if loc.starts_with("/") {
-        let origin: str = url_origin_prefix(base)
-        if origin.len() == 0u64 { return loc }
-        let b: std.text.Builder = std.text.Builder.with_capacity(origin.len() + loc.len())
-        b.push_str(origin)
-        b.push_str(loc)
-        return b.finish()
-    }
-    if loc.starts_with("?") {
-        let path_only: str = url_without_query_fragment(base)
-        let b: std.text.Builder = std.text.Builder.with_capacity(path_only.len() + loc.len())
-        b.push_str(path_only)
-        b.push_str(loc)
-        return b.finish()
-    }
-    if loc.starts_with("#") { return base }
-    let dir: str = url_directory_prefix(base)
-    let b: std.text.Builder = std.text.Builder.with_capacity(dir.len() + loc.len())
-    b.push_str(dir)
-    b.push_str(loc)
-    b.finish()
 }
 
 /// Drops Cookie/Authorization headers when a redirect crosses host origins.

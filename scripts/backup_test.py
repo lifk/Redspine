@@ -66,7 +66,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=os.path.join(tempfile.gettempdir(), "redspine-server"))
     ap.add_argument("--port", type=int, default=18095)
+    ap.add_argument("--backup-bin", default=os.environ.get("REDSPINE_BACKUP_BIN", ""),
+                    help="native redspine-backup binary (default: test legacy scripts/backup.py)")
     a = ap.parse_args()
+    backup_bin = a.backup_bin.strip()
+    py = sys.executable; script = str(HERE / "backup.py")
+    def run_backup(args, native=False):
+        cmd = [backup_bin, *args] if native else [py, script, *args]
+        return subprocess.run(cmd, capture_output=True, text=True)
+    main_native = bool(backup_bin)
+    def run_main(args):
+        return run_backup(args, native=main_native)
     tmp = Path(tempfile.mkdtemp(prefix="redspine-backup-test-"))
     data = tmp / "data"; data.mkdir()
     db = str(data / "redspine.db"); blobs = str(data / "blobs")
@@ -131,15 +141,30 @@ def main():
         (data / "blobs" / "cbz-cache" / "transient.idx").write_bytes(b"cache")
 
         # Online backup while the server is still running.
-        py = sys.executable; script = str(HERE / "backup.py")
-        r = subprocess.run([py, script, "backup", "--data-dir", str(data), "--out", str(backup)], capture_output=True, text=True)
+        r = run_main(["backup", "--data-dir", str(data), "--out", str(backup)])
         check("online backup succeeds", r.returncode == 0 and (backup / "manifest.json").is_file(), r.stdout + r.stderr)
         manifest = json.loads((backup / "manifest.json").read_text())
         check("backup manifest lists db + blobs", manifest["format"] == "redspine-backup-v1" and manifest["db"]["bytes"] > 0 and manifest["blobs"]["count"] >= 2, str(manifest["blobs"])[:200])
         backed_paths = [f["path"] for f in manifest["blobs"]["files"]]
         check("backup excludes volatile runtime subdirs", not any(p.startswith(("quarantine/", "cbz-cache/")) for p in backed_paths), str(backed_paths))
-        r = subprocess.run([py, script, "verify", "--backup", str(backup)], capture_output=True, text=True)
+        r = run_main(["verify", "--backup", str(backup)])
         check("verify backup succeeds", r.returncode == 0 and "verify_ok" in r.stdout, r.stdout + r.stderr)
+
+        # Cross-compatibility: legacy Python tool and native Blood binary share redspine-backup-v1.
+        backup_legacy = tmp / "legacy-backup"
+        if main_native:
+            r = run_backup(["backup", "--data-dir", str(data), "--out", str(backup_legacy)], native=False)
+            check("legacy python backup succeeds", r.returncode == 0 and (backup_legacy / "manifest.json").is_file(), r.stdout + r.stderr)
+            r = run_backup(["verify", "--backup", str(backup_legacy)], native=True)
+            check("legacy python backup -> native verify", r.returncode == 0 and "verify_ok" in r.stdout, r.stdout + r.stderr)
+            r = run_backup(["verify", "--backup", str(backup)], native=False)
+            check("native backup -> legacy python verify", r.returncode == 0 and "verify_ok" in r.stdout, r.stdout + r.stderr)
+            restore_from_native = tmp / "restored-native-by-python"
+            r = run_backup(["restore", "--backup", str(backup), "--data-dir", str(restore_from_native)], native=False)
+            check("native backup -> legacy python restore", r.returncode == 0 and (restore_from_native / "redspine.db").is_file() and (restore_from_native / "blobs").is_dir(), r.stdout + r.stderr)
+            restore_from_legacy = tmp / "restored-legacy-by-native"
+            r = run_backup(["restore", "--backup", str(backup_legacy), "--data-dir", str(restore_from_legacy)], native=True)
+            check("legacy python backup -> native restore", r.returncode == 0 and (restore_from_legacy / "redspine.db").is_file() and (restore_from_legacy / "blobs").is_dir(), r.stdout + r.stderr)
 
         # Tamper detection: corrupt one blob in a copy of the backup.
         bad = tmp / "bad-backup"
@@ -147,18 +172,21 @@ def main():
         rel = manifest["blobs"]["files"][0]["path"]
         bp = bad / "blobs" / rel
         bp.write_bytes(bp.read_bytes() + b"x")
-        r = subprocess.run([py, script, "verify", "--backup", str(bad)], capture_output=True, text=True)
+        r = run_main(["verify", "--backup", str(bad)])
         check("verify rejects tampered blob", r.returncode != 0 and "checksum" in (r.stdout + r.stderr), r.stdout + r.stderr)
-        r = subprocess.run([py, script, "verify", "--backup", str(tmp / "no-such-backup")], capture_output=True, text=True)
+        if main_native:
+            r = run_backup(["verify", "--backup", str(bad)], native=False)
+            check("legacy python verify rejects tampered native backup", r.returncode != 0 and "checksum" in (r.stdout + r.stderr), r.stdout + r.stderr)
+        r = run_main(["verify", "--backup", str(tmp / "no-such-backup")])
         check("verify rejects missing backup", r.returncode != 0, r.stdout + r.stderr)
 
         stop_server(srv, lf); srv = lf = None
 
         # Restore into a fresh data directory and read the library back from a new server process.
         data2 = tmp / "restored-data"
-        r = subprocess.run([py, script, "restore", "--backup", str(backup), "--data-dir", str(data2)], capture_output=True, text=True)
+        r = run_main(["restore", "--backup", str(backup), "--data-dir", str(data2)])
         check("restore into fresh data dir", r.returncode == 0 and (data2 / "redspine.db").is_file() and (data2 / "blobs").is_dir(), r.stdout + r.stderr)
-        r = subprocess.run([py, script, "restore", "--backup", str(backup), "--data-dir", str(data2)], capture_output=True, text=True)
+        r = run_main(["restore", "--backup", str(backup), "--data-dir", str(data2)])
         check("restore refuses non-empty target without force", r.returncode != 0 and "--force" in (r.stdout + r.stderr), r.stdout + r.stderr)
 
         orphan = data2 / "blobs" / "sha256" / "00" / "00" / ("0" * 64)
@@ -178,9 +206,9 @@ def main():
         )
         con.commit()
         con.close()
-        r = subprocess.run([py, script, "gc", "--data-dir", str(data2), "--dry-run"], capture_output=True, text=True)
+        r = run_main(["gc", "--data-dir", str(data2), "--dry-run"])
         check("blob gc dry-run reports orphan without deleting", r.returncode == 0 and "orphan_blobs=1" in r.stdout and orphan.exists(), r.stdout + r.stderr)
-        r = subprocess.run([py, script, "gc", "--data-dir", str(data2)], capture_output=True, text=True)
+        r = run_main(["gc", "--data-dir", str(data2)])
         check("blob gc removes orphan and preserves staged cover + referenced blobs", r.returncode == 0 and "orphan_blobs=1" in r.stdout and not orphan.exists() and staged_cov.exists() and (data2 / "blobs" / manifest["blobs"]["files"][0]["path"]).exists(), r.stdout + r.stderr)
         con = sqlite3.connect(str(data2 / "redspine.db"))
         con.execute("DELETE FROM ingest_stage WHERE id = 'stage-gc-test'")

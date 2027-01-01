@@ -407,10 +407,34 @@ fn Model.on_login(mut m: Model, status: u32, body: str) {
     }
 }
 
+fn catalog_page_for_response(body: str) -> Option<CatalogPageData> {
+    match parse_catalog_page(body) {
+        .Some(page) => if page.items.is_some() { .Some(page) } else { .None },
+        .None => match parse_works(body.clone()) {
+            .Some(items) => .Some(CatalogPageData {
+                items: .Some(items),
+                facets: parse_facets(body.clone()),
+                next_cursor: parse_next_cursor(body),
+            }),
+            .None => .None,
+        },
+    }
+}
+
 fn Model.on_works(mut m: Model, status: u32, body: str) {
     if status == 200u32 {
-        match parse_works(body) {
-            .Some(items) => {
+        match catalog_page_for_response(body) {
+            .Some(page) => {
+                let items = match page.items {
+                    .Some(list) => list,
+                    .None => {
+                        m.works_loading = false
+                        m.works_pending_cursor = ""
+                        m.works_loaded = true
+                        m.works_error = "Unexpected response from server"
+                        return
+                    }
+                }
                 let is_more: bool = m.works_pending_cursor.len() > 0u64
                 if is_more {
                     for i in 0..items.len() { m.works.push(items[i].clone()) }
@@ -419,7 +443,7 @@ fn Model.on_works(mut m: Model, status: u32, body: str) {
                 }
                 m.works_error = ""
                 if !is_more {
-                    match parse_facets(body) {
+                    match page.facets {
                         .Some(f) => {
                             m.facets = move f
                             m.facets_loaded = true
@@ -428,7 +452,7 @@ fn Model.on_works(mut m: Model, status: u32, body: str) {
                         .None => {}
                     }
                 }
-                match parse_next_cursor(body) {
+                match page.next_cursor {
                     .Some(cur) => {
                         let base = m.works_cache_key.clone()
                         let path = path_with_cursor(base, cur.clone())
@@ -475,8 +499,18 @@ fn Model.on_works(mut m: Model, status: u32, body: str) {
 
 fn Model.on_all_works(mut m: Model, status: u32, body: str) {
     if status == 200u32 {
-        match parse_works(body) {
-            .Some(items) => {
+        match catalog_page_for_response(body) {
+            .Some(page) => {
+                let items = match page.items {
+                    .Some(list) => list,
+                    .None => {
+                        m.all_works_loading = false
+                        m.all_works_pending_cursor = ""
+                        m.all_works_loaded = true
+                        m.all_works_error = "Unexpected response from server"
+                        return
+                    }
+                }
                 let is_more: bool = m.all_works_pending_cursor.len() > 0u64
                 if is_more {
                     for i in 0..items.len() { m.all_works.push(items[i].clone()) }
@@ -484,7 +518,7 @@ fn Model.on_all_works(mut m: Model, status: u32, body: str) {
                     m.all_works = move items
                 }
                 m.all_works_error = ""
-                match parse_next_cursor(body) {
+                match page.next_cursor {
                     .Some(cur) => {
                         let path = path_with_cursor(works_path(""), cur.clone())
                         let id = m.outbox.enqueue("GET", path, "", "", .AllWorks)
@@ -1506,10 +1540,12 @@ fn Model.on_chapter_progress(mut m: Model, status: u32, body: str) {
         m.works_cache_key = ""
         let pid = m.chapter_pending_id.clone()
         let next_status = m.chapter_pending_status.clone()
-        let parsed = try { std.json.Value.parse(body)? } catch { _ => std.json.Value.Null }
+        let decoded = decode_chapter_progress(body)
+        let has_progress = decoded.is_some()
+        let progress = decoded ?? ChapterProgressWire {}
         let mut_st = next_status
-        if parsed is .Object {
-            let rs = field_str(parsed, "status")
+        if has_progress {
+            let rs = wire_str(progress.status.clone())
             if rs.len() > 0u64 { mut_st = rs }
         }
         let next: Vec<ChapterItem> = []
@@ -1524,9 +1560,9 @@ fn Model.on_chapter_progress(mut m: Model, status: u32, body: str) {
                     chapter_label: ch.chapter_label.clone(),
                     title: ch.title.clone(),
                     page_count: ch.page_count,
-                    page_index: if parsed is .Object { field_u64(parsed, "page_index") } else { ch.page_index },
-                    page_total: if parsed is .Object { field_u64(parsed, "page_total") } else { ch.page_total },
-                    scroll_y: if parsed is .Object { field_f64(parsed, "scroll_y") } else { ch.scroll_y },
+                    page_index: if has_progress { wire_u64_or(progress.page_index, ch.page_index) } else { ch.page_index },
+                    page_total: if has_progress { wire_u64_or(progress.page_total, ch.page_total) } else { ch.page_total },
+                    scroll_y: if has_progress { wire_f64_or(progress.scroll_y, ch.scroll_y) } else { ch.scroll_y },
                     status: mut_st.clone(),
                     asset_id: ch.asset_id.clone(),
                     source_id: ch.source_id.clone(),
@@ -1580,16 +1616,18 @@ fn Model.on_reader_progress(mut m: Model, status: u32, body: str) {
     let sending = m.reader_progress_sending_chapter_id.clone()
     if status == 200u32 || status == 201u32 {
         m.works_cache_key = ""
-        let parsed = try { std.json.Value.parse(body)? } catch { _ => std.json.Value.Null }
-        let cid = if parsed is .Object {
-            let x = field_str(parsed, "chapter_id")
+        let decoded = decode_chapter_progress(body)
+        let has_progress = decoded.is_some()
+        let progress = decoded ?? ChapterProgressWire {}
+        let cid = if has_progress {
+            let x = wire_str(progress.chapter_id.clone())
             if x.len() > 0u64 { x } else { sending.clone() }
         } else { sending.clone() }
-        let has_status = parsed is .Object && field_str(parsed, "status").len() > 0u64
+        let has_status = has_progress && wire_str(progress.status.clone()).len() > 0u64
         let next: Vec<ChapterItem> = Vec.with_capacity<ChapterItem>(m.work_chapters.len())
         for i in 0..m.work_chapters.len() {
             let ch = m.work_chapters[i].clone()
-            if ch.id == cid && parsed is .Object {
+            if ch.id == cid && has_progress {
                 next.push(ChapterItem {
                     id: ch.id.clone(),
                     work_id: ch.work_id.clone(),
@@ -1597,10 +1635,10 @@ fn Model.on_reader_progress(mut m: Model, status: u32, body: str) {
                     chapter_label: ch.chapter_label.clone(),
                     title: ch.title.clone(),
                     page_count: ch.page_count,
-                    page_index: field_u64(parsed, "page_index"),
-                    page_total: field_u64(parsed, "page_total"),
-                    scroll_y: field_f64(parsed, "scroll_y"),
-                    status: if has_status { field_str(parsed, "status") } else { ch.status.clone() },
+                    page_index: wire_u64_or(progress.page_index, ch.page_index),
+                    page_total: wire_u64_or(progress.page_total, ch.page_total),
+                    scroll_y: wire_f64_or(progress.scroll_y, ch.scroll_y),
+                    status: if has_status { wire_str_or(progress.status.clone(), ch.status.clone()) } else { ch.status.clone() },
                     asset_id: ch.asset_id.clone(),
                     source_id: ch.source_id.clone(),
                     source_chapter_id: ch.source_chapter_id.clone(),

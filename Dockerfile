@@ -18,7 +18,8 @@ RUN BLOOD_VERSION="$(cat .blood-version)" \
     && sh /tmp/install-blood.sh --version "$BLOOD_VERSION" --root /opt/blood \
     && /opt/blood/bin/blood --version \
     && /opt/blood/bin/blood pkg fetch \
-    && REDSPINE_VERSION_NAME="${REDSPINE_VERSION_NAME}" REDSPINE_COMMIT_COUNT="${REDSPINE_COMMIT_COUNT}" BLOOD_BIN=/opt/blood/bin/blood bash scripts/build-server.sh --release redspine_server.main -o /out/redspine-server
+    && REDSPINE_VERSION_NAME="${REDSPINE_VERSION_NAME}" REDSPINE_COMMIT_COUNT="${REDSPINE_COMMIT_COUNT}" BLOOD_BIN=/opt/blood/bin/blood bash scripts/build-server.sh --release redspine_server.main -o /out/redspine-server \
+    && /opt/blood/bin/blood build --release redspine_cli.backup.main -o /out/redspine-backup
 
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
@@ -29,8 +30,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 RUN mkdir -p /app/scripts
 COPY --from=build /out/redspine-server /app/redspine-server
+COPY --from=build /out/redspine-backup /usr/local/bin/redspine-backup
 COPY packages/web/web /app/web
-COPY scripts/backup.py /app/scripts/backup.py
 COPY scripts/calibre_import.py /app/scripts/calibre_import.py
 RUN mkdir -p /data /backups && chown -R redspine:redspine /app /data /backups
 USER redspine

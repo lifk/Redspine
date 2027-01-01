@@ -18,6 +18,6 @@ This is a personal project with no guarantee of maintenance. Open a private secu
 
 ## Operational notes
 
-- Back up with scripts/backup.py; restore rotates the sync log epoch so stale clients resnapshot.
+- Back up with the native `redspine-backup` CLI (legacy `scripts/backup.py` is format-compatible); restore rotates the sync log epoch so stale clients resnapshot.
 - Run blood check, the package tests, and scripts/verify-m2.sh after changes.
 - Do not commit .env, API keys, private signing keys, or personal library data.

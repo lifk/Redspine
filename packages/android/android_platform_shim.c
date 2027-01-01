@@ -3743,3 +3743,202 @@ void redspine_android_imgq_clear(void) {
     pthread_mutex_unlock(&g_imgq_mu);
     rp_imgq_desired_set(NULL, 0u);
 }
+
+/* ------------------------------------------------------------------------- */
+/* Background JobService bridge + JNI_OnLoad                                 */
+/* ------------------------------------------------------------------------- */
+
+extern int32_t blood_last_trap_code(void);
+extern const char *blood_last_trap_msg(void);
+extern uint64_t blood_android_job_refresh(
+    const uint8_t *files_ptr, size_t files_len,
+    uint64_t metered, uint64_t now_ms, uint64_t local_hour,
+    uint64_t last_refresh_ms, uint64_t last_unread,
+    const uint8_t *err_ptr, size_t err_len,
+    uint8_t *out, size_t out_cap);
+extern uint64_t blood_android_job_offline(
+    const uint8_t *files_ptr, size_t files_len,
+    uint64_t now_ms, uint64_t deadline_ms, uint64_t local_hour,
+    uint8_t *out, size_t out_cap);
+extern uint64_t blood_android_job_offline_has_queued(const uint8_t *files_ptr, size_t files_len);
+
+static volatile uint32_t g_job_foreground = 0u;
+
+void redspine_android_job_set_foreground(uint32_t active) {
+    __atomic_store_n(&g_job_foreground, active != 0u ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+uint64_t redspine_android_job_foreground_active(void) {
+    return __atomic_load_n(&g_job_foreground, __ATOMIC_ACQUIRE) != 0u ? 1u : 0u;
+}
+
+static uint8_t *rp_job_dup_jstring(JNIEnv *env, jstring s, size_t *out_len) {
+    if (out_len != NULL) *out_len = 0u;
+    if (s == NULL) return NULL;
+    const char *utf = (*env)->GetStringUTFChars(env, s, NULL);
+    if (utf == NULL) {
+        rp_clear_exc(env);
+        return NULL;
+    }
+    size_t len = strlen(utf);
+    uint8_t *copy = (uint8_t *)malloc(len > 0u ? len : 1u);
+    if (copy != NULL && len > 0u) memcpy(copy, utf, len);
+    (*env)->ReleaseStringUTFChars(env, s, utf);
+    if (copy == NULL) return NULL;
+    if (out_len != NULL) *out_len = len;
+    return copy;
+}
+
+static jstring rp_job_empty_string(JNIEnv *env) {
+    return rp_new_jstring(env, (const uint8_t *)"", 0u);
+}
+
+static bool rp_job_check_trap(const char *label) {
+    int32_t code = blood_last_trap_code();
+    if (code == 0) return false;
+    const char *msg = blood_last_trap_msg();
+    __android_log_print(ANDROID_LOG_ERROR, "RedspineJob", "%s trapped (%d): %s",
+        label, (int)code, msg != NULL ? msg : "");
+    return true;
+}
+
+static jstring rp_job_native_refresh(
+    JNIEnv *env, jclass cls,
+    jstring files_dir, jboolean metered, jlong now_ms, jint local_hour,
+    jlong last_refresh_ms, jint last_unread, jstring last_error) {
+    (void)cls;
+    size_t files_len = 0u, err_len = 0u;
+    uint8_t *files = rp_job_dup_jstring(env, files_dir, &files_len);
+    uint8_t *err = rp_job_dup_jstring(env, last_error, &err_len);
+    if ((files == NULL && files_len > 0u) || (err == NULL && err_len > 0u)) {
+        free(files);
+        free(err);
+        return rp_job_empty_string(env);
+    }
+    uint8_t out[16384];
+    uint64_t n = blood_android_job_refresh(
+        files, files_len,
+        metered ? 1u : 0u,
+        now_ms > 0 ? (uint64_t)now_ms : 0u,
+        local_hour > 0 ? (uint64_t)local_hour : 0u,
+        last_refresh_ms > 0 ? (uint64_t)last_refresh_ms : 0u,
+        last_unread > 0 ? (uint64_t)last_unread : 0u,
+        err, err_len,
+        out, sizeof(out));
+    free(files);
+    free(err);
+    if (rp_job_check_trap("refresh")) return rp_job_empty_string(env);
+    size_t len = n > (uint64_t)sizeof(out) ? sizeof(out) : (size_t)n;
+    jstring res = rp_new_jstring(env, out, len);
+    return res != NULL ? res : rp_job_empty_string(env);
+}
+
+static jstring rp_job_native_offline_run(
+    JNIEnv *env, jclass cls,
+    jstring files_dir, jlong now_ms, jlong deadline_ms, jint local_hour) {
+    (void)cls;
+    size_t files_len = 0u;
+    uint8_t *files = rp_job_dup_jstring(env, files_dir, &files_len);
+    if (files == NULL && files_len > 0u) return rp_job_empty_string(env);
+    uint8_t out[16384];
+    uint64_t n = blood_android_job_offline(
+        files, files_len,
+        now_ms > 0 ? (uint64_t)now_ms : 0u,
+        deadline_ms > 0 ? (uint64_t)deadline_ms : 0u,
+        local_hour > 0 ? (uint64_t)local_hour : 0u,
+        out, sizeof(out));
+    free(files);
+    if (rp_job_check_trap("offline")) return rp_job_empty_string(env);
+    size_t len = n > (uint64_t)sizeof(out) ? sizeof(out) : (size_t)n;
+    jstring res = rp_new_jstring(env, out, len);
+    return res != NULL ? res : rp_job_empty_string(env);
+}
+
+static jboolean rp_job_native_offline_has_queued(JNIEnv *env, jclass cls, jstring files_dir) {
+    (void)cls;
+    size_t files_len = 0u;
+    uint8_t *files = rp_job_dup_jstring(env, files_dir, &files_len);
+    if (files == NULL && files_len > 0u) return JNI_FALSE;
+    uint64_t res = blood_android_job_offline_has_queued(files, files_len);
+    free(files);
+    if (rp_job_check_trap("offline_has_queued")) return JNI_FALSE;
+    return res != 0u ? JNI_TRUE : JNI_FALSE;
+}
+
+static void rp_job_native_set_foreground(JNIEnv *env, jclass cls, jboolean active) {
+    (void)env;
+    (void)cls;
+    redspine_android_job_set_foreground(active ? 1u : 0u);
+}
+
+static jclass rp_job_find_bridge(JNIEnv *env) {
+    jclass bridge = (*env)->FindClass(env, "dev/luis/redspine/app/RedspineJobBridge");
+    if (bridge != NULL && !(*env)->ExceptionCheck(env)) return bridge;
+    rp_clear_exc(env);
+    jclass loader_cls = (*env)->FindClass(env, "java/lang/ClassLoader");
+    if (loader_cls == NULL || (*env)->ExceptionCheck(env)) {
+        rp_clear_exc(env);
+        return NULL;
+    }
+    jmethodID get_sys = (*env)->GetStaticMethodID(env, loader_cls, "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
+    jmethodID load_class = (*env)->GetMethodID(env, loader_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+    if (get_sys == NULL || load_class == NULL || (*env)->ExceptionCheck(env)) {
+        rp_clear_exc(env);
+        (*env)->DeleteLocalRef(env, loader_cls);
+        return NULL;
+    }
+    jobject loader = (*env)->CallStaticObjectMethod(env, loader_cls, get_sys);
+    if (loader == NULL || (*env)->ExceptionCheck(env)) {
+        rp_clear_exc(env);
+        (*env)->DeleteLocalRef(env, loader_cls);
+        return NULL;
+    }
+    jstring name = (*env)->NewStringUTF(env, "dev.luis.redspine.app.RedspineJobBridge");
+    jobject loaded = name != NULL ? (*env)->CallObjectMethod(env, loader, load_class, name) : NULL;
+    if ((*env)->ExceptionCheck(env)) rp_clear_exc(env);
+    if (name != NULL) (*env)->DeleteLocalRef(env, name);
+    (*env)->DeleteLocalRef(env, loader);
+    (*env)->DeleteLocalRef(env, loader_cls);
+    if (loaded == NULL) return NULL;
+    return (jclass)loaded;
+}
+
+int32_t redspine_android_jni_on_load(uint64_t vm_ptr) {
+    JavaVM *vm = (JavaVM *)(uintptr_t)vm_ptr;
+    if (vm == NULL) return -1;
+    redspine_android_platform_set_vm(vm);
+    bool attached = false;
+    JNIEnv *env = NULL;
+    if (rp_attach_env(&env, &attached)) {
+        if ((*env)->PushLocalFrame(env, 32) == 0) {
+            jclass bridge = rp_job_find_bridge(env);
+            if (bridge != NULL) {
+                static const JNINativeMethod methods[] = {
+                    { (char *)"nativeRefresh", (char *)"(Ljava/lang/String;ZJIJILjava/lang/String;)Ljava/lang/String;", (void *)rp_job_native_refresh },
+                    { (char *)"nativeOfflineRun", (char *)"(Ljava/lang/String;JJI)Ljava/lang/String;", (void *)rp_job_native_offline_run },
+                    { (char *)"nativeOfflineHasQueued", (char *)"(Ljava/lang/String;)Z", (void *)rp_job_native_offline_has_queued },
+                    { (char *)"nativeSetForeground", (char *)"(Z)V", (void *)rp_job_native_set_foreground },
+                };
+                if ((*env)->RegisterNatives(env, bridge, methods, 4) != JNI_OK) {
+                    rp_clear_exc(env);
+                    __android_log_print(ANDROID_LOG_ERROR, "RedspineJob",
+                        "RegisterNatives failed for RedspineJobBridge");
+                } else {
+                    __android_log_print(ANDROID_LOG_INFO, "RedspineJob",
+                        "Registered RedspineJobBridge natives");
+                }
+            } else {
+                rp_clear_exc(env);
+                __android_log_print(ANDROID_LOG_WARN, "RedspineJob",
+                    "RedspineJobBridge class unavailable during JNI_OnLoad");
+            }
+            (void)(*env)->PopLocalFrame(env, NULL);
+        } else {
+            rp_clear_exc(env);
+        }
+        rp_detach_env(attached);
+    } else {
+        __android_log_print(ANDROID_LOG_ERROR, "RedspineJob", "JNI_OnLoad could not attach JNIEnv");
+    }
+    return JNI_VERSION_1_6;
+}

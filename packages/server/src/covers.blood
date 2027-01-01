@@ -127,7 +127,7 @@ pub const COVER_LARGE_MAX_H: u32 = 1080u32
 pub const COVER_VARIANT_QUALITY: u32 = 82u32
 
 fn cover_variant_path(sha: str, variant: str) -> str needs { ServerEnv } {
-    "${ServerEnv.blob_dir()}/cover_variants/${variant}/${sha}.jpg"
+    "${ServerEnv.blob_dir()}/cover_variants/${variant}/${sha}.webp"
 }
 
 fn cover_fit_dimensions(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -150,8 +150,10 @@ fn cover_fit_dimensions(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
 
 fn cover_generate_variant(data: [u8], variant: str) -> Option<Vec<u8>> {
     let caps: image.Caps = image.Caps.default()
-    let src: image.Image = image.decode(data, caps) catch { _ => return Option.None }
-    if src.w == 0u32 || src.h == 0u32 { return Option.None }
+    let decoded: image.Image = image.decode(data, caps) catch { _ => return Option.None }
+    if decoded.w == 0u32 || decoded.h == 0u32 { return Option.None }
+    let orient: u8 = exif.orientation(data)
+    let src: image.Image = if orient >= 2u8 { exif.upright(decoded, orient) } else { decoded }
     let max_w: u32 = if variant == "thumb" { COVER_THUMB_MAX_W } else { COVER_LARGE_MAX_W }
     let max_h: u32 = if variant == "thumb" { COVER_THUMB_MAX_H } else { COVER_LARGE_MAX_H }
     let dims: (u32, u32) = cover_fit_dimensions(src.w, src.h, max_w, max_h)
@@ -162,9 +164,9 @@ fn cover_generate_variant(data: [u8], variant: str) -> Option<Vec<u8>> {
         image.resize(src, dims.0, dims.1) catch { _ => return Option.None }
     }
     let flat: image.Image = image.flatten_rgba(resized, 0xffffffffu32) catch { _ => return Option.None }
-    let jpg: Vec<u8> = image.jpeg_encode(flat, COVER_VARIANT_QUALITY) catch { _ => return Option.None }
-    if jpg.len() == 0u64 { return Option.None }
-    Option.Some(jpg)
+    let encoded: Vec<u8> = webp.encode(flat.pixels.view_of(), flat.w.to_u64(), flat.h.to_u64(), 4u64, COVER_VARIANT_QUALITY.to_u64(), 4u64) catch { _ => return Option.None }
+    if encoded.len() == 0u64 { return Option.None }
+    Option.Some(encoded)
 }
 
 fn cover_variant_bytes(sha: str, variant: str, original: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs, ServerEnv } {
@@ -807,7 +809,7 @@ pub fn handle_image_cover(req: http.Request) -> http.Response needs { sql.Db, st
     }
     let original_etag: str = "\"sha256:${img.sha256}\""
     let use_variant: bool = variant.len() > 0u64
-    let etag: str = if use_variant { "\"sha256:${img.sha256}-${variant}\"" } else { original_etag.clone() }
+    let etag: str = if use_variant { "\"sha256:${img.sha256}-${variant}-webp\"" } else { original_etag.clone() }
     let cached: bool = match req.header("If-None-Match") {
         .Some(v) => {
             let t: str = v.trim().clone()
@@ -824,7 +826,7 @@ pub fn handle_image_cover(req: http.Request) -> http.Response needs { sql.Db, st
         let cached_var: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(vpath)?) } catch { _ => Option.None }
         if cached_var is .Some(bytes) && bytes.len() > 0u64 {
             let variant_size: u64 = bytes.len()
-            let r: http.Response = http.Response.bytes(200u16, move bytes).with_content_type("image/jpeg".clone())
+            let r: http.Response = http.Response.bytes(200u16, move bytes).with_content_type("image/webp".clone())
             return r.with_header("ETag", etag)
                 .with_header("Cache-Control", "private, max-age=86400")
                 .with_header("X-Redspine-Image-Variant", variant.clone())
@@ -836,7 +838,7 @@ pub fn handle_image_cover(req: http.Request) -> http.Response needs { sql.Db, st
         match cover_variant_bytes(img.sha256.clone(), variant.clone(), original.view_of()) {
             .Some(bytes) => {
                 let variant_size: u64 = bytes.len()
-                let r: http.Response = http.Response.bytes(200u16, move bytes).with_content_type("image/jpeg".clone())
+                let r: http.Response = http.Response.bytes(200u16, move bytes).with_content_type("image/webp".clone())
                 return r.with_header("ETag", etag)
                     .with_header("Cache-Control", "private, max-age=86400")
                     .with_header("X-Redspine-Image-Variant", variant.clone())

@@ -8,14 +8,16 @@
 
 ## Backup and restore
 
+The native Blood CLI is `redspine-backup` (inside a release bundle use `./scripts/redspine-backup`; in Docker use `docker compose exec redspine redspine-backup ...`). The legacy `scripts/backup.py` Python tool remains format-compatible.
+
 ~~~
-python3 scripts/backup.py backup --data-dir ./data --out ./backups/latest
-python3 scripts/backup.py verify --backup ./backups/latest
+./scripts/redspine-backup backup --data-dir ./data --out ./backups/latest
+./scripts/redspine-backup verify --backup ./backups/latest
 # stop the server first
-python3 scripts/backup.py restore --backup ./backups/latest --data-dir ./data-restored
+./scripts/redspine-backup restore --backup ./backups/latest --data-dir ./data-restored
 ~~~
 
-Backups contain the SQLite database (including app_setting provider/IRC secrets) and content-addressed blobs (excluding volatile runtime directories `quarantine/`, `uploads/`, `source-images/`, and `cbz-cache/`). Store them with restrictive permissions; backups are not encrypted by Redspine. Restore creates a fresh data directory (preserving existing blobs on rollback if replacement fails), rotates the sync log epoch, clears stale WAL/SHM files, and refuses a non-empty target without --force. While the server runs the blob store is append-only (rejected imports no longer delete blobs immediately), so online backups stay consistent; reclaim unreferenced blobs with the server stopped via `python3 scripts/backup.py gc --data-dir ./data --dry-run` and then without `--dry-run` (staged import covers are preserved while pending).
+Backups contain the SQLite database (including app_setting provider/IRC secrets) and content-addressed blobs (excluding volatile runtime directories `quarantine/`, `uploads/`, `source-images/`, and `cbz-cache/`). Store them with restrictive permissions; backups are not encrypted by Redspine. Restore creates a fresh data directory (preserving existing blobs on rollback if replacement fails), rotates the sync log epoch, clears stale WAL/SHM files, and refuses a non-empty target without --force. While the server runs the blob store is append-only (rejected imports no longer delete blobs immediately), so online backups stay consistent; reclaim unreferenced blobs with the server stopped via `./scripts/redspine-backup gc --data-dir ./data --dry-run` and then without `--dry-run` (staged import covers are preserved while pending).
 
 ## Upgrade and migrations
 

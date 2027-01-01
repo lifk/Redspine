@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build simple no-Blood release bundles:
-#   redspine-server-linux-x86_64.tar.gz  (real server + WebView + backup/Calibre helpers + launcher)
+#   redspine-server-linux-x86_64.tar.gz  (real server + WebView + native backup/Calibre helpers + launcher)
 #   redspine-preview-linux-x86_64.tar.gz (seeded demo bundle from scripts/make-preview-bundle.sh)
 # Both are written to dist/release/ with .sha256 files.
 set -euo pipefail
@@ -20,6 +20,8 @@ SERVER_STAGE="$WORK/redspine-server"
 mkdir -p "$SERVER_STAGE/web" "$SERVER_STAGE/scripts"
 echo "Building redspine-server (release)…" >&2
 ( cd "$ROOT" && BLOOD_BIN="$BLOOD" bash "$ROOT/scripts/build-server.sh" --release redspine_server.main -o "$SERVER_STAGE/redspine-server" ) >&2
+echo "Building redspine-backup (release)…" >&2
+( cd "$ROOT" && "$BLOOD" build --release redspine_cli.backup.main -o "$SERVER_STAGE/redspine-backup" ) >&2
 mkdir -p "$SERVER_STAGE/lib"
 ldd "$SERVER_STAGE/redspine-server" 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i ~ /^\//) print $i}' | while read -r lib; do
   base="$(basename "$lib")"
@@ -29,12 +31,11 @@ ldd "$SERVER_STAGE/redspine-server" 2>/dev/null | awk '{for (i=1; i<=NF; i++) if
   cp -L "$lib" "$SERVER_STAGE/lib/$base"
 done
 cp -a "$ROOT/packages/web/web/." "$SERVER_STAGE/web/"
-cp "$ROOT/scripts/backup.py" "$SERVER_STAGE/scripts/"
 cp "$ROOT/scripts/calibre_import.py" "$SERVER_STAGE/scripts/"
 cat > "$SERVER_STAGE/scripts/run-server.sh" <<'EOF'
 #!/usr/bin/env bash
-# Start Redspine using files relative to this bundle. Nothing needs to be installed except
-# Python 3 (for backup.py) and the libsodium/OpenSSL runtime libraries.
+# Start Redspine using files relative to this bundle. The server and backup binary load
+# their runtime libraries from lib/.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT="${REDSPINE_PORT:-8080}"
@@ -48,16 +49,27 @@ fi
 mkdir -p "$(dirname "$REDSPINE_DB")" "$REDSPINE_BLOB_DIR"
 exec "$HERE/redspine-server" --port "$PORT"
 EOF
-chmod +x "$SERVER_STAGE/redspine-server" "$SERVER_STAGE/scripts/run-server.sh" "$SERVER_STAGE/scripts/backup.py" "$SERVER_STAGE/scripts/calibre_import.py"
+cat > "$SERVER_STAGE/scripts/redspine-backup" <<'EOF'
+#!/usr/bin/env bash
+# Native Blood backup CLI launcher using the runtime libraries bundled in lib/.
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -d "$HERE/lib" ]; then
+  export LD_LIBRARY_PATH="$HERE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+exec "$HERE/redspine-backup" "$@"
+EOF
+chmod +x "$SERVER_STAGE/redspine-server" "$SERVER_STAGE/redspine-backup" "$SERVER_STAGE/scripts/run-server.sh" "$SERVER_STAGE/scripts/redspine-backup" "$SERVER_STAGE/scripts/calibre_import.py"
 cat > "$SERVER_STAGE/README.txt" <<'EOF'
 Redspine server (Linux x86-64)
 ==============================
 This bundle contains the real Redspine self-hosted library server, the WebView assets,
 a launcher plus the backup/restore and read-only Calibre import helpers. No Blood toolchain is needed to run it.
 
-Requirements: Linux x86-64 with glibc 2.39+ (Ubuntu 24.04 or newer) and Python 3
-(only for the backup helper). Runtime libraries (libsodium, OpenSSL and their non-glibc
-dependencies) are bundled in lib/ and loaded by scripts/run-server.sh.
+Requirements: Linux x86-64 with glibc 2.39+ (Ubuntu 24.04 or newer). Python 3 is only
+needed for the optional Calibre import helper; backup/verify/restore/gc is the native
+redspine-backup binary. Runtime libraries (libsodium, OpenSSL and their non-glibc
+dependencies) are bundled in lib/ and loaded by the launchers.
 
 Quick start:
   tar xzf redspine-server-linux-x86_64.tar.gz
@@ -83,10 +95,11 @@ Android reader: sign in to the WebView, choose Manage → Devices, create a pair
 the server URL plus that code in the Redspine Android app (reachable over LAN or HTTPS).
 
 Backup and restore (run from this bundle directory):
-  python3 scripts/backup.py backup  --data-dir ./data --out ./backups/latest
-  python3 scripts/backup.py verify  --backup ./backups/latest
+  ./scripts/redspine-backup backup  --data-dir ./data --out ./backups/latest
+  ./scripts/redspine-backup verify  --backup ./backups/latest
   # stop the server before restoring:
-  python3 scripts/backup.py restore --backup ./backups/latest --data-dir ./data-restored
+  ./scripts/redspine-backup restore --backup ./backups/latest --data-dir ./data-restored
+  ./scripts/redspine-backup gc --data-dir ./data --dry-run
 
 Calibre migration (read-only source; server must be running):
   python3 scripts/calibre_import.py --library "/path/to/Calibre Library" \

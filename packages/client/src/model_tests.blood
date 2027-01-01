@@ -4843,8 +4843,8 @@ test "updates settings upcoming backup export and privacy lock client flows" {
     let ov = parse_val(ob)
     assert redspine_client.model.field_bool(ov, "refresh_smart_skip") && redspine_client.model.field_u64(ov, "refresh_interval_s") == 1800u64
     assert !redspine_client.model.field_bool(ov, "notify_downloads") && redspine_client.model.field_u64(ov, "notify_quiet_start") == 22u64
-    let b = match redspine_client.model.parse_backup_status("{\"database_bytes\":4096,\"blob_bytes\":8192,\"blob_files\":3,\"backup_command\":\"python3 scripts/backup.py backup\",\"verify_command\":\"verify\",\"restore_command\":\"restore\",\"backup_download_supported\":false,\"notes\":\"does not encrypt backup archives\"}") { .Some(v) => v, .None => { assert false; redspine_client.model.BackupStatus {} } }
-    assert b.database_bytes == 4096u64 && b.blob_files == 3u64 && b.backup_command.contains("backup.py backup")
+    let b = match redspine_client.model.parse_backup_status("{\"database_bytes\":4096,\"blob_bytes\":8192,\"blob_files\":3,\"backup_command\":\"redspine-backup backup\",\"verify_command\":\"verify\",\"restore_command\":\"restore\",\"backup_download_supported\":false,\"notes\":\"does not encrypt backup archives\"}") { .Some(v) => v, .None => { assert false; redspine_client.model.BackupStatus {} } }
+    assert b.database_bytes == 4096u64 && b.blob_files == 3u64 && b.backup_command.contains("redspine-backup backup")
     let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, user_name: "luis", csrf: "csrf-b" }
     model.open_options_section("backup".clone())
     assert model.options_section == "backup"
@@ -5522,4 +5522,112 @@ test "outbox queues more than six requests in FIFO order and reader/candidate sl
     assert redspine_client.ui.candidate_cover_slot(0u64) == 21u32
     assert redspine_client.ui.candidate_cover_slot(13u64) == 39u32
     assert redspine_client.ui.candidate_cover_slot(14u64) == 100u32
+}
+
+test "typed catalog page decodes works facets and cursor in one pass" {
+    let body = "{\"items\":[{\"id\":\"w1\",\"title\":\"Dune\",\"authors\":[\"Frank Herbert\",{\"name\":\"Brian Herbert\"}],\"source_id\":null,\"source_name\":null,\"revision\":2},{\"id\":\"w2\",\"title\":\"Piranesi\",\"authors\":[{\"name\":\"Susanna Clarke\"}]}],\"facets\":{\"authors\":[{\"name\":\"Frank Herbert\",\"count\":2},{\"name\":\"\"}],\"series\":[],\"genres\":[{\"name\":\"Sci-Fi\",\"count\":1}],\"libraries\":[{\"id\":\"lib-1\",\"name\":\"Main\",\"work_count\":3}],\"collections\":[{\"id\":\"col-1\",\"name\":\"Favorites\",\"work_ids\":[\"w1\"]}]},\"next_cursor\":\"cursor-2\"}"
+    let page = match redspine_client.model.parse_catalog_page(body) {
+        .Some(p) => p,
+        .None => { assert false; redspine_client.model.CatalogPageData {} }
+    }
+    let items: Vec<redspine_client.model.Work> = match page.items {
+        .Some(v) => v,
+        .None => { assert false; [] }
+    }
+    assert items.len() == 2u64
+    assert items[0u64].title == "Dune" && items[0u64].revision == 2u64
+    assert items[0u64].authors.len() == 2u64 && items[0u64].authors[1u64] == "Brian Herbert"
+    assert items[0u64].source_id == "" && items[0u64].source_name == ""
+    assert items[1u64].authors[0u64] == "Susanna Clarke"
+    let facets = match page.facets {
+        .Some(f) => f,
+        .None => { assert false; redspine_client.model.CatalogFacets {} }
+    }
+    assert facets.authors.len() == 1u64 && facets.authors[0u64].name == "Frank Herbert" && facets.authors[0u64].count == 2u64
+    assert facets.genres.len() == 1u64 && facets.genres[0u64].name == "Sci-Fi"
+    assert facets.libraries.len() == 1u64 && facets.libraries[0u64].work_count == 3u64
+    assert facets.collections.len() == 1u64 && facets.collections[0u64].work_ids[0u64] == "w1"
+    assert page.next_cursor == .Some("cursor-2")
+    let minimal = match redspine_client.model.parse_catalog_page("{\"items\":[]}") {
+        .Some(p) => p,
+        .None => { assert false; redspine_client.model.CatalogPageData {} }
+    }
+    assert minimal.items is .Some
+    assert minimal.facets is .None && minimal.next_cursor is .None
+}
+
+test "typed works parser falls back cleanly on sparse mixed lists and null sources" {
+    let items = unwrap_works(move redspine_client.model.parse_works("{\"items\":[null,3,{},\"x\",{\"id\":\"w1\",\"title\":\"Keep\",\"authors\":[\"A\",4,{\"name\":\"B\"},{\"name\":\"\"}],\"source_id\":null,\"source_name\":null}]}"))
+    assert items.len() == 1u64
+    assert items[0u64].title == "Keep"
+    assert items[0u64].authors.len() == 2u64 && items[0u64].authors[0u64] == "A" && items[0u64].authors[1u64] == "B"
+    assert items[0u64].source_id == "" && items[0u64].source_name == ""
+    assert redspine_client.model.parse_works("{\"items\":null}") is .None
+}
+
+test "typed source feed decodes items and page from one body" {
+    let body = "{\"source_id\":\"manga-a\",\"page\":3,\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r1\",\"title\":\"Dune\",\"genres\":[\"Action\"]},{\"source_id\":\"manga-a\",\"title\":\"Skip\"}]}"
+    let (items, page) = redspine_client.model.parse_source_feed(body)
+    assert items.len() == 1u64 && items[0u64].remote_id == "r1" && items[0u64].genres[0u64] == "Action"
+    assert page == .Some(3u64)
+    let (empty, no_page) = redspine_client.model.parse_source_feed("{\"source_id\":\"x\",\"items\":[]}")
+    assert empty.len() == 0u64 && no_page is .None
+    let (mixed, zero_page) = redspine_client.model.parse_source_feed("{\"items\":[null,3,{}],\"page\":0}")
+    assert mixed.len() == 0u64 && zero_page is .None
+    let (bad, bad_page) = redspine_client.model.parse_source_feed("not json")
+    assert bad.len() == 0u64 && bad_page is .None
+}
+
+test "typed progress responses keep old values when fields are missing or malformed" {
+    let model = redspine_client.model.Model {
+        screen: redspine_client.model.Screen.WorkDetail,
+        work_detail_id: "w1".clone(),
+        csrf: "c".clone(),
+        work_chapters_loaded: true,
+        work_chapters_loading: true,
+        work_chapters: [redspine_client.model.ChapterItem {
+            id: "c1".clone(),
+            work_id: "w1".clone(),
+            status: "reading".clone(),
+            page_index: 4u64,
+            page_total: 20u64,
+            scroll_y: 120.0,
+        }],
+    }
+    model.chapter_pending_id = "c1".clone()
+    model.chapter_pending_status = "finished".clone()
+    model.outbox.active_kind = redspine_client.model.Await.ChapterProgress
+    model.on_response(200u32, "{\"chapter_id\":\"c1\",\"status\":\"finished\"}")
+    assert model.work_chapters[0u64].status == "finished"
+    assert model.work_chapters[0u64].page_index == 4u64 && model.work_chapters[0u64].page_total == 20u64
+    assert model.work_chapters[0u64].scroll_y > 119.99 && model.work_chapters[0u64].scroll_y < 120.01
+    model.chapter_pending_id = "c1".clone()
+    model.chapter_pending_status = "finished".clone()
+    model.outbox.active_kind = redspine_client.model.Await.ChapterProgress
+    model.on_response(200u32, "not json")
+    assert model.work_chapters[0u64].page_index == 4u64 && model.work_chapters[0u64].page_total == 20u64
+
+    let reader = redspine_client.model.Model {
+        screen: redspine_client.model.Screen.WorkDetail,
+        work_detail_id: "w1".clone(),
+        csrf: "c".clone(),
+        work_chapters: [redspine_client.model.ChapterItem {
+            id: "c1".clone(),
+            work_id: "w1".clone(),
+            status: "reading".clone(),
+            page_index: 1u64,
+            page_total: 5u64,
+            scroll_y: 10.0,
+        }],
+    }
+    reader.reader_progress_sending_chapter_id = "c1".clone()
+    reader.outbox.active_kind = redspine_client.model.Await.ReaderProgress
+    reader.on_response(200u32, "{\"chapter_id\":\"c1\",\"status\":\"finished\"}")
+    assert reader.work_chapters[0u64].status == "finished"
+    assert reader.work_chapters[0u64].page_index == 1u64 && reader.work_chapters[0u64].page_total == 5u64
+    reader.reader_progress_sending_chapter_id = "c1".clone()
+    reader.outbox.active_kind = redspine_client.model.Await.ReaderProgress
+    reader.on_response(200u32, "not json")
+    assert reader.work_chapters[0u64].status == "finished"
+    assert reader.work_chapters[0u64].page_index == 1u64 && reader.work_chapters[0u64].page_total == 5u64
 }

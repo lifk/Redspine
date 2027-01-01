@@ -1,6 +1,6 @@
 # Redspine Codebase Map (Agent Onboarding Guide)
 
-Last updated: **2027-01-01** (Blood **v0.0.29**, migration **24**, M63 upgrade).
+Last updated: **2027-01-01** (Blood **v0.0.29**, migration **24**, M63 upgrade + M64 adoption/parity pass).
 
 Use this guide alongside [`blood-reference.md`](blood-reference.md) and [`AGENTS.md`](../../AGENTS.md) to navigate the repository quickly without scanning multi-thousand-line files.
 
@@ -51,7 +51,9 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 |---|---|
 | `model.blood` | Core enums (`Screen`, `Platform`, `Await`), `Outbox` (64-item FIFO queue), DTO structs, and `struct Model` (with nested domain slices for notices, upload and offline/storage state) |
 | `model_state.blood` | Domain state slices (`NoticesState`, `UploadState`, `OfflineState`, `AuthState`, `ReaderPrefsState`, `OptionsState`) extracted from the flat Model |
-| `model_offline.blood` | `OfflineDownload`, download queue/retry/pause/delete/range-delete, and offline manifest JSON |
+| `model_offline.blood` | `OfflineDownload`, download queue/retry/pause/delete/range-delete, offline manifest JSON/list serializer and shared page/manifest helpers |
+| `model_jobs.blood` | Shared background refresh/offline job settings, interval override/clamp, quiet hours, gating, notification and updates parsing (`model_jobs_tests.blood`) |
+| `model_wire.blood` | Typed `@derive(std.Json)` wire DTOs + conversions for catalog/works/detail/chapters/reading/sources with tolerant dynamic fallbacks |
 | `model_parsers.blood` | URL/JSON encoders, query builders, JSON response parsers, `builtin_source_templates()`, and pure display helpers |
 | `model_reader.blood` | Chapter CRUD/filter/sort, shared chapter reader state machine (vertical/paged/spread/zoom/pan/progress), physical read status |
 | `model_actions.blood` | Boot/session/auth, options/tracker/privacy/app-lock, notices, and shortcuts |
@@ -98,8 +100,10 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 - `pdfium_shim.c`: Async cancellable PDFium open, TOC/text extraction, and page rasterization.
 - `android/java/dev/luis/redspine/app/`:
   - `RedspineActivity.java`: Thin `NativeActivity` host (zero Java UI) — gestures/pinch, `AccessibilityNodeProvider`, SAF/MediaStore/share, salted PBKDF2 PIN lock.
-  - `RefreshJobService.java`: Background chapter refresh `JobService` (job 4204) with Keystore token decrypt, custom `ca_file` TLS trust, and private notifications.
-  - `OfflineDownloadJobService.java`: Persisted background chapter download `JobService` (job 4206) with custom `ca_file` trust and foreground re-checks.
+  - `RedspineJobBridge.java`: `System.loadLibrary("redspine_android")` + 4 JNI methods (refresh, offline run, has-queued, foreground flag) registered by Blood `JNI_OnLoad` / `abi_jobs.blood`.
+  - `RefreshJobService.java`: Thin background refresh `JobService` shell (job 4204; prefs/ConnectivityManager/Calendar/notification/JobScheduler only; HTTP/JSON/token/config/state in Blood `abi_jobs.blood`/`model_jobs.blood`).
+  - `OfflineDownloadJobService.java`: Thin persisted background download `JobService` shell (job 4206; lifecycle/notification/scheduling only; manifest/page fetch/atomic writes shared with foreground in Blood).
+  - `abi_jobs.blood`: Blood job drivers + `JNI_OnLoad` C ABI exports (`packages/android/android_platform_shim.c` bridge).
 - `build-apk.sh`: Builds `libredspine_android.so`, compiles `RedspineActivity.java` DEX, links manifest (`REDSPINE_RELEASE=1` strips `debuggable`), packs both `.so` libs `ZIP_STORED` with 16 KiB `zipalign`, and signs with the stable debug keystore.
 
 ### Other packages & operational directories
@@ -112,9 +116,9 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 - `packages/pdf-probe/`: PDF probing and rasterizer backend abstraction (`redspine_pdf_probe`).
 - `packages/egress/`: Pure (`caps: []`) HTTP/1.1 wire framing, URL/SSRF/allowlist/redirect policy, and redirect header sanitization (`redspine_egress`). `packages/egress_tls/`: narrow OpenSSL FFI HTTPS/raw-TLS transport with DNS/IP pinning (`block_private`) and no plaintext fallback (`redspine_egress_tls`).
 - `packages/metadata/`: ISBN validation + Open Library, Google Books, Hardcover, and Goodreads/Amazon scraper adapters.
-- `packages/cli/`: Minimal root-package CLI wrappers (`egress.blood`, `metadata.blood`, `pdf.blood`) satisfying Blood's root capability model.
+- `packages/cli/`: Root-package CLI wrappers (`egress.blood`, `metadata.blood`, `pdf.blood`) and the native Blood `redspine-backup` CLI (`src/backup.blood`, `src/backup_tests.blood`, namespace `redspine_cli.backup`: online `bsqlite` snapshot, streaming SHA-256, `redspine-backup-v1` manifest backup/verify/restore/gc, staged restore with rollback and sync log epoch rotation), with a direct `bsqlite` dependency (root workspace grant reconciled in `workspace.blood`).
 - `plugins/`: Opt-in declarative JSON/HTML source descriptors + `README.md`.
-- `scripts/`: `verify-m2.sh` (full gate), `backup.py` (backup/verify/restore/GC), `calibre_import.py`, `preview.sh`, `make-release.sh`, `docker-up.sh`.
+- `scripts/`: `verify-m2.sh` (full gate, builds `redspine-backup` and runs cross-compat backup tests), `backup.py` (legacy format-compatible Python backup/verify/restore/GC tool), `calibre_import.py`, `preview.sh`, `make-release.sh` (bundles the native `redspine-backup` binary + launcher), `docker-up.sh`.
 
 ---
 

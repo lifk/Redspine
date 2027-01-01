@@ -1,0 +1,546 @@
+/// Android background job drivers (refresh + offline downloads) and JNI_OnLoad.
+/// Java JobServices stay thin platform shells; all HTTP/JSON/path/manifest logic lives
+/// in Blood (shared client helpers + Android HTTP/Keystore FFI).
+namespace redspine_android
+
+fn job_foreground() -> bool needs { AndroidJobHost } {
+    AndroidJobHost.foreground_active() != 0u64
+}
+
+fn job_now_ms(fallback: u64) -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0i64 { return fallback }
+    let ms = ns / 1_000_000i64
+    if ms <= 0i64 { return fallback }
+    ms.to_u64()
+}
+
+fn job_copy_out(mut out: [u8], text: str) -> u64 {
+    let need = text.len
+    if out.len == 0u64 { return need }
+    let n = std.num.min<u64>(out.len, need)
+    for i in 0..n { out[i] = text.byte(i) }
+    n
+}
+
+fn job_file_len(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { _ => 0u64 }
+}
+
+fn job_download_with(
+    d: redspine_client.model.OfflineDownload,
+    pages: Vec<redspine_client.model.CbzPageItem>,
+    total: u64,
+    done: u64,
+    bytes: u64,
+    error: str,
+    state: str,
+    local_dir: str,
+) -> redspine_client.model.OfflineDownload {
+    redspine_client.model.OfflineDownload {
+        chapter_id: d.chapter_id.clone(),
+        work_id: d.work_id.clone(),
+        label: d.label.clone(),
+        asset_id: d.asset_id.clone(),
+        source_id: d.source_id.clone(),
+        source_chapter_id: d.source_chapter_id.clone(),
+        remote_series_id: d.remote_series_id.clone(),
+        state: state.clone(),
+        pages: pages.clone(),
+        total: total,
+        done: done,
+        bytes: bytes,
+        error: error.clone(),
+        local_dir: local_dir.clone(),
+    }
+}
+
+fn job_update_state(mut downloads: Vec<redspine_client.model.OfflineDownload>, idx: u64, state: str, error: str) {
+    let d = downloads[idx].clone()
+    downloads[idx] = job_download_with(
+        d.clone(),
+        d.pages.clone(),
+        d.total,
+        d.done,
+        d.bytes,
+        error,
+        state,
+        d.local_dir.clone(),
+    )
+}
+
+fn job_save_manifest(base: str, downloads: Vec<redspine_client.model.OfflineDownload>) -> bool needs { std.sys.Fs } {
+    let text = redspine_client.model.offline_downloads_list_json(downloads)
+    write_text_at(offline_manifest_path_at(base), text)
+}
+
+struct JobManifestFetch {
+    pages: Vec<redspine_client.model.CbzPageItem> = []
+    error: str = ""
+}
+
+fn job_fetch_manifest_pages(
+    server: str,
+    token: str,
+    ca_file: str,
+    download: redspine_client.model.OfflineDownload,
+) -> JobManifestFetch needs { AndroidHttps } {
+    let asset_id = download.asset_id.clone()
+    if asset_id.len() > 0u64 {
+        let path = redspine_client.model.offline_asset_manifest_path(asset_id.clone())
+        let reply = job_http_request("GET", server, path, token, "", "", 30000u32, ca_file, "application/json")
+        if !reply.connected {
+            let msg = reply.error.clone()
+            if msg.trim().len() == 0u64 { msg = "Could not load chapter manifest".clone() }
+            return JobManifestFetch { pages: [], error: msg }
+        }
+        if reply.status != 200u16 {
+            let msg = "Could not load chapter manifest (HTTP "
+            msg.push_u64(reply.status.to_u64())
+            msg.push(")")
+            return JobManifestFetch { pages: [], error: msg }
+        }
+        let body = bytes_to_text(reply.body.view_of())
+        let pages = redspine_client.model.offline_manifest_pages(download, body)
+        return JobManifestFetch { pages: pages, error: "" }
+    }
+    let source_id = download.source_id.clone()
+    let chapter_id = download.source_chapter_id.clone()
+    if source_id.len() == 0u64 || chapter_id.len() == 0u64 {
+        return JobManifestFetch { pages: [], error: "No readable source is attached to this chapter".clone() }
+    }
+    let path = redspine_client.model.source_pages_path(source_id)
+    let req_body = redspine_client.model.source_pages_body(download.remote_series_id.clone(), chapter_id)
+    let reply = job_http_request("POST", server, path, token, req_body, "application/json", 30000u32, ca_file, "application/json")
+    if !reply.connected {
+        let msg = reply.error.clone()
+        if msg.trim().len() == 0u64 { msg = "Could not load source pages".clone() }
+        return JobManifestFetch { pages: [], error: msg }
+    }
+    if reply.status != 200u16 {
+        let msg = "Could not load source pages (HTTP "
+        msg.push_u64(reply.status.to_u64())
+        msg.push(")")
+        return JobManifestFetch { pages: [], error: msg }
+    }
+    let body = bytes_to_text(reply.body.view_of())
+    let pages = redspine_client.model.offline_manifest_pages(download, body)
+    JobManifestFetch { pages: pages, error: "" }
+}
+
+struct JobDownloadProcessResult {
+    completed: bool = false
+    error: str = ""
+}
+
+fn job_process_download(
+    base: str,
+    server: str,
+    token: str,
+    ca_file: str,
+    mut downloads: Vec<redspine_client.model.OfflineDownload>,
+    idx: u64,
+    deadline_ms: u64,
+    now_fallback: u64,
+) -> JobDownloadProcessResult needs { std.sys.Fs, std.sys.Clock, AndroidHttps, AndroidJobHost } {
+    if job_foreground() { return JobDownloadProcessResult {} }
+    let chapter_id = downloads[idx].chapter_id.clone()
+    if chapter_id.trim().len() == 0u64 {
+        return JobDownloadProcessResult { completed: false, error: "Missing chapter id".clone() }
+    }
+    let mut_pages = downloads[idx].pages.clone()
+    if mut_pages.len() == 0u64 {
+        let fetched = job_fetch_manifest_pages(server.clone(), token.clone(), ca_file.clone(), downloads[idx].clone())
+        if job_foreground() { return JobDownloadProcessResult {} }
+        if fetched.error.len() > 0u64 {
+            return JobDownloadProcessResult { completed: false, error: fetched.error.clone() }
+        }
+        if fetched.pages.len() == 0u64 {
+            return JobDownloadProcessResult { completed: false, error: "No pages found in this chapter".clone() }
+        }
+        mut_pages = fetched.pages.clone()
+        let d = downloads[idx].clone()
+        downloads[idx] = job_download_with(
+            d.clone(),
+            mut_pages.clone(),
+            mut_pages.len(),
+            0u64,
+            0u64,
+            "".clone(),
+            "downloading".clone(),
+            d.local_dir.clone(),
+        )
+        if job_foreground() { return JobDownloadProcessResult {} }
+        let _ = job_save_manifest(base.clone(), downloads)
+    }
+    let slug = offline_chapter_slug(chapter_id.clone())
+    let dir = path_at_base(offline_root_dir_at(base.clone()), slug)
+    let mut_dir = dir.clone()
+    let _: bool = try { std.sys.Fs.make_dir_all(mut_dir)?; true } catch { _ => false }
+    let total = mut_pages.len()
+    let done = 0u64
+    let total_bytes = 0u64
+    let local_dir = dir.clone()
+    let pi = 0u64
+    while pi < total {
+        if job_foreground() { return JobDownloadProcessResult {} }
+        let pg = mut_pages[pi].clone()
+        let u = pg.url.clone()
+        if u.starts_with("file://") {
+            let existing_path = u[7u64..u.len].clone()
+            let existing_len = job_file_len(existing_path)
+            if existing_len > 0u64 {
+                done = done + 1u64
+                total_bytes = total_bytes + existing_len
+                pi = pi + 1u64
+                continue
+            }
+        }
+        if job_now_ms(now_fallback) > deadline_ms {
+            let d = downloads[idx].clone()
+            downloads[idx] = job_download_with(
+                d.clone(),
+                mut_pages.clone(),
+                total,
+                done,
+                total_bytes,
+                d.error.clone(),
+                "downloading".clone(),
+                local_dir.clone(),
+            )
+            if job_foreground() { return JobDownloadProcessResult {} }
+            let _ = job_save_manifest(base.clone(), downloads)
+            return JobDownloadProcessResult { completed: false, error: "" }
+        }
+        let page_req = redspine_client.model.offline_page_request(downloads[idx].clone(), pg.clone(), pi)
+        if page_req.error.len() > 0u64 {
+            return JobDownloadProcessResult { completed: false, error: page_req.error.clone() }
+        }
+        if page_req.fetch_path.len() == 0u64 {
+            return JobDownloadProcessResult { completed: false, error: "Page has no source URL".clone() }
+        }
+        if job_foreground() { return JobDownloadProcessResult {} }
+        let res = fetch_offline_page_at(
+            base.clone(),
+            server.clone(),
+            page_req.fetch_path.clone(),
+            token.clone(),
+            ca_file.clone(),
+            chapter_id.clone(),
+            pi,
+            30000u32,
+        )
+        if job_foreground() { return JobDownloadProcessResult {} }
+        if res.stage != 0u8 {
+            let msg = ""
+            if res.stage == 1u8 {
+                msg = if res.error.len() > 0u64 { res.error.clone() } else { "Could not download page".clone() }
+            } else if res.stage == 2u8 {
+                msg = "Could not download page "
+                msg.push_u64(pi + 1u64)
+            } else {
+                msg = if res.error.len() > 0u64 { res.error.clone() } else { "Could not save downloaded page".clone() }
+            }
+            return JobDownloadProcessResult { completed: false, error: msg }
+        }
+        mut_pages[pi].url = res.local_path.clone()
+        mut_pages[pi].byte_size = res.bytes
+        done = done + 1u64
+        total_bytes = total_bytes + res.bytes
+        let complete = done >= total
+        let next_state = if complete { "complete".clone() } else { "downloading".clone() }
+        let d = downloads[idx].clone()
+        downloads[idx] = job_download_with(
+            d.clone(),
+            mut_pages.clone(),
+            total,
+            done,
+            total_bytes,
+            "".clone(),
+            next_state,
+            local_dir.clone(),
+        )
+        if job_foreground() { return JobDownloadProcessResult {} }
+        let _ = job_save_manifest(base.clone(), downloads)
+        if complete {
+            return JobDownloadProcessResult { completed: true, error: "" }
+        }
+        pi = pi + 1u64
+    }
+    if done >= total {
+        let d = downloads[idx].clone()
+        downloads[idx] = job_download_with(
+            d.clone(),
+            mut_pages.clone(),
+            total,
+            done,
+            total_bytes,
+            "".clone(),
+            "complete".clone(),
+            local_dir.clone(),
+        )
+        if job_foreground() { return JobDownloadProcessResult {} }
+        let _ = job_save_manifest(base.clone(), downloads)
+        return JobDownloadProcessResult { completed: true, error: "" }
+    }
+    JobDownloadProcessResult {}
+}
+
+fn job_refresh_run(
+    base: str,
+    metered: bool,
+    now_ms: u64,
+    local_hour: u64,
+    last_refresh_ms: u64,
+    last_unread: u64,
+    last_error: str,
+) -> str needs { std.sys.Fs, AndroidKeystore, AndroidHttps } {
+    let cfg = match read_text_at(config_path_at(base)) {
+        .Some(t) => redspine_android_core.parse_config(t),
+        .None => return redspine_client.model.refresh_job_skip_text(),
+    }
+    let server = cfg.server_url.trim().clone()
+    let token_enc = cfg.token_enc.trim().clone()
+    let ca_file = cfg.ca_file.trim().clone()
+    if server.len() == 0u64 || token_enc.len() == 0u64 {
+        return redspine_client.model.refresh_job_skip_text()
+    }
+    let token = match decrypt_token_enc(token_enc) {
+        .Some(t) => t,
+        .None => return redspine_client.model.refresh_job_skip_text(),
+    }
+    if token.len() == 0u64 { return redspine_client.model.refresh_job_skip_text() }
+    let opts_reply = job_http_request(
+        "GET",
+        server.clone(),
+        redspine_client.model.options_path(),
+        token.clone(),
+        "",
+        "",
+        15000u32,
+        ca_file.clone(),
+        "application/json",
+    )
+    if !opts_reply.connected { return redspine_client.model.refresh_job_skip_text() }
+    if opts_reply.status < 200u16 || opts_reply.status >= 300u16 {
+        return redspine_client.model.refresh_job_skip_text()
+    }
+    let settings = redspine_client.model.parse_refresh_job_settings(bytes_to_text(opts_reply.body.view_of()))
+    let plan = redspine_client.model.refresh_job_plan(settings, metered, last_refresh_ms, now_ms, local_hour)
+    if !plan.run { return redspine_client.model.refresh_job_skip_text() }
+    let err = ""
+    let refresh_reply = job_http_request(
+        "POST",
+        server.clone(),
+        redspine_client.model.sources_refresh_chapters_path(),
+        token.clone(),
+        "{}",
+        "application/json",
+        30000u32,
+        ca_file.clone(),
+        "application/json",
+    )
+    if !refresh_reply.connected {
+        err = refresh_reply.error.clone()
+    } else if refresh_reply.status < 200u16 || refresh_reply.status >= 300u16 {
+        err = "HTTP "
+        err.push_u64(refresh_reply.status.to_u64())
+    }
+    if err.len() == 0u64 {
+        let upd_path = redspine_client.model.updates_path(50u64, Option.None, true, "")
+        let upd_reply = job_http_request(
+            "GET",
+            server.clone(),
+            upd_path,
+            token.clone(),
+            "",
+            "",
+            15000u32,
+            ca_file.clone(),
+            "application/json",
+        )
+        if !upd_reply.connected {
+            err = upd_reply.error.clone()
+        } else if upd_reply.status < 200u16 || upd_reply.status >= 300u16 {
+            err = "HTTP "
+            err.push_u64(upd_reply.status.to_u64())
+        } else {
+            let summary = redspine_client.model.parse_updates_job_summary(bytes_to_text(upd_reply.body.view_of()))
+            let success = redspine_client.model.refresh_job_success_plan(
+                settings,
+                plan.quiet,
+                last_unread,
+                summary.unread,
+                summary.first_work_id,
+            )
+            return redspine_client.model.refresh_job_result_text(
+                true,
+                now_ms,
+                success.unread_update,
+                success.unread_value,
+                "",
+                success.notify_title,
+                success.notify_body,
+                success.notify_tag,
+            )
+        }
+    }
+    let err_plan = redspine_client.model.refresh_job_error_plan(settings, plan.quiet, err, last_error)
+    redspine_client.model.refresh_job_result_text(
+        true,
+        now_ms,
+        false,
+        last_unread,
+        err_plan.error,
+        err_plan.notify_title,
+        err_plan.notify_body,
+        err_plan.notify_tag,
+    )
+}
+
+fn job_offline_run(base: str, now_ms: u64, deadline_ms: u64, local_hour: u64) -> str needs { std.sys.Fs, std.sys.Clock, AndroidKeystore, AndroidHttps, AndroidJobHost } {
+    if job_foreground() {
+        return redspine_client.model.offline_job_result_text(0u64, false, true, redspine_client.model.JobNotification {})
+    }
+    let raw = match read_text_at(offline_manifest_path_at(base.clone())) {
+        .Some(t) => t,
+        .None => return redspine_client.model.offline_job_result_text(0u64, false, false, redspine_client.model.JobNotification {}),
+    }
+    if raw.trim().len() == 0u64 {
+        return redspine_client.model.offline_job_result_text(0u64, false, false, redspine_client.model.JobNotification {})
+    }
+    let mut_downloads = redspine_client.model.parse_offline_downloads(raw)
+    if mut_downloads.len() == 0u64 {
+        return redspine_client.model.offline_job_result_text(0u64, false, false, redspine_client.model.JobNotification {})
+    }
+    let cfg = match read_text_at(config_path_at(base.clone())) {
+        .Some(t) => redspine_android_core.parse_config(t),
+        .None => return redspine_client.model.offline_job_result_text(0u64, false, false, redspine_client.model.JobNotification {}),
+    }
+    let server = cfg.server_url.trim().clone()
+    let token_enc = cfg.token_enc.trim().clone()
+    let ca_file = cfg.ca_file.trim().clone()
+    if server.len() == 0u64 || token_enc.len() == 0u64 {
+        return redspine_client.model.offline_job_result_text(0u64, false, false, redspine_client.model.JobNotification {})
+    }
+    let token = match decrypt_token_enc(token_enc) {
+        .Some(t) => t,
+        .None => return redspine_client.model.offline_job_result_text(0u64, false, false, redspine_client.model.JobNotification {}),
+    }
+    if token.len() == 0u64 {
+        return redspine_client.model.offline_job_result_text(0u64, false, false, redspine_client.model.JobNotification {})
+    }
+    let completed_now = 0u64
+    let i = 0u64
+    while i < mut_downloads.len() {
+        if job_foreground() {
+            return redspine_client.model.offline_job_result_text(completed_now, false, true, redspine_client.model.JobNotification {})
+        }
+        let state = mut_downloads[i].state.clone()
+        if state != "queued" && state != "downloading" {
+            i = i + 1u64
+            continue
+        }
+        if job_now_ms(now_ms) > deadline_ms { break }
+        let outcome = job_process_download(
+            base.clone(),
+            server.clone(),
+            token.clone(),
+            ca_file.clone(),
+            mut mut_downloads,
+            i,
+            deadline_ms,
+            now_ms,
+        )
+        if job_foreground() {
+            return redspine_client.model.offline_job_result_text(completed_now, false, true, redspine_client.model.JobNotification {})
+        }
+        if outcome.error.len() > 0u64 {
+            let msg = outcome.error.clone()
+            if msg.trim().len() == 0u64 { msg = "Background download failed".clone() }
+            job_update_state(mut mut_downloads, i, "error".clone(), msg)
+            let _ = job_save_manifest(base.clone(), mut_downloads)
+        } else if outcome.completed {
+            completed_now = completed_now + 1u64
+        }
+        i = i + 1u64
+    }
+    if job_foreground() {
+        return redspine_client.model.offline_job_result_text(completed_now, false, true, redspine_client.model.JobNotification {})
+    }
+    let outstanding = redspine_client.model.offline_has_pending(mut_downloads)
+    let note = redspine_client.model.JobNotification {}
+    if completed_now > 0u64 {
+        let opts_reply = job_http_request(
+            "GET",
+            server,
+            redspine_client.model.options_path(),
+            token,
+            "",
+            "",
+            10000u32,
+            ca_file,
+            "application/json",
+        )
+        if opts_reply.connected && opts_reply.status >= 200u16 && opts_reply.status < 300u16 {
+            let settings = redspine_client.model.parse_refresh_job_settings(bytes_to_text(opts_reply.body.view_of()))
+            let quiet = redspine_client.model.quiet_hours_active(local_hour, settings.notify_quiet_start, settings.notify_quiet_end)
+            note = redspine_client.model.offline_completion_notification(completed_now, settings, quiet)
+        }
+    }
+    redspine_client.model.offline_job_result_text(completed_now, outstanding, false, note)
+}
+
+fn job_offline_has_queued_run(base: str) -> u64 needs { std.sys.Fs } {
+    let raw = match read_text_at(offline_manifest_path_at(base)) {
+        .Some(t) => t,
+        .None => return 0u64,
+    }
+    if raw.trim().len() == 0u64 { return 0u64 }
+    let downloads = redspine_client.model.parse_offline_downloads(raw)
+    if redspine_client.model.offline_has_pending(downloads) { 1u64 } else { 0u64 }
+}
+
+@export("blood_android_job_refresh")
+pub fn android_job_refresh(
+    files_dir: [u8],
+    metered: u64,
+    now_ms: u64,
+    local_hour: u64,
+    last_refresh_ms: u64,
+    last_unread: u64,
+    last_error: [u8],
+    mut out: [u8],
+) -> u64 {
+    let base = bytes_to_text(files_dir)
+    let prev_error = bytes_to_text(last_error)
+    let text = provide { AndroidHttps, AndroidKeystore, AndroidJobHost, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } {
+        job_refresh_run(base, metered != 0u64, now_ms, local_hour, last_refresh_ms, last_unread, prev_error)
+    }
+    job_copy_out(mut out, text)
+}
+
+@export("blood_android_job_offline")
+pub fn android_job_offline(files_dir: [u8], now_ms: u64, deadline_ms: u64, local_hour: u64, mut out: [u8]) -> u64 {
+    let base = bytes_to_text(files_dir)
+    let text = provide { AndroidHttps, AndroidKeystore, AndroidJobHost, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } {
+        job_offline_run(base, now_ms, deadline_ms, local_hour)
+    }
+    job_copy_out(mut out, text)
+}
+
+@export("blood_android_job_offline_has_queued")
+pub fn android_job_offline_has_queued(files_dir: [u8]) -> u64 {
+    let base = bytes_to_text(files_dir)
+    provide { AndroidHttps, AndroidKeystore, AndroidJobHost, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } {
+        job_offline_has_queued_run(base)
+    }
+}
+
+@export("JNI_OnLoad")
+pub fn jni_on_load(vm: u64, reserved: u64) -> i32 {
+    let _ = reserved
+    provide { AndroidJni } {
+        AndroidJni.on_load(vm)
+    }
+}

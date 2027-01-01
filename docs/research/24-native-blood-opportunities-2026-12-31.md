@@ -102,9 +102,9 @@
 
 ## 5. Follow-up checklist
 
-- [ ] **N1** — add native `backup/verify/restore` CLI in `packages/cli` (or server binary), port `scripts/backup_test.py` assertions, update README/DEVELOPMENT/Python requirement.
-- [ ] **N2** — migrate client response parsers to typed `@derive(std.Json)` decoders; keep tolerant defaults; run client/Android core tests and web smoke.
-- [ ] **N3** — extract refresh/offline job orchestration from Java JobServices into Blood entry points; keep Java scheduling/notification shell.
+- [x] **N1** — **done in M64:** native `redspine-backup` backup/verify/restore/gc CLI in `packages/cli/src/backup.blood`; 33 cross-compat live checks; release bundle/Docker/docs updated (legacy `scripts/backup.py` kept for fallback).
+- [~] **N2 (partial, M64)** — `model_wire.blood` typed decoders + single-pass catalog page/source feed, work detail/chapters/reading converted; remaining manual handlers (auth/devices/options/metadata/acquisition/tracker/updates/offline) still use tolerant dynamic fallbacks; client **161/161**.
+- [x] **N3** — **done in M64:** `abi_jobs.blood` + `JNI_OnLoad`/`RedspineJobBridge.java`; RefreshJobService 394→167, OfflineDownloadJobService 512→91; shared `model_jobs.blood`/`model_offline.blood`; APK 0.2.215 built/cold-start JNI smoke passed.
 - [ ] **N4** — move ImgQ queue/cache/desired-set logic into Blood; keep narrow decode/region JNI; preserve cache/tiling tests.
 - [ ] **N5** — move Android PDF TOC/page-text/content to pure `pdf` with fixture parity tests; leave rasterization in PDFium shim.
 - [ ] **N6** — move Web host semantics/overlay/cover planning into Blood wasm; align `render.js` with upstream `pkg/ui`.

@@ -87,6 +87,12 @@
 5. **Adopt small pure-Blood utilities where gaps exist:** EXIF orientation on covers, `whatwg-url`/SSRF policy tests, `unicode-text`/`textwrap` in EPUB layout, optional compression (zstd/gzip/brotli) [I].
 6. **Track, do not adopt yet:** Blood 0.0.29 upgrade (first-party `epub`/`html`/`pdf`), `MuhammadSadiyev/heme` (0.0.29), `adonm/blood-web`/vixen and `vein`, `RockITFuel/pdf-blood` (AI-generated warning), `conorbronsdon/awesome-blood`, Blood Bank re-index inclusion of Redspine [I].
 
+## 4b. Adoption status (M64, 2027-01-01)
+
+- **Adopted:** `gamenerds/blood-webp` v0.1.1 (WebP cover variants), `Xxcreepz/blood-exif` v0.1.0 (upright JPEG variants), `Blood-Libs/whatwg-url` v0.2.0 (egress HTTPS/redirect canonicalization + SSRF hardening).
+- **Evaluated/deferred:** `DuoSRX/heme` v0.7.2 (compiles/builds on 0.0.29; deferred for ~51k LOC footprint), `0xLulzSec/blood-security` v0.4.0 + `tunnckoCoreHQ/noble-blood` v0.4.0 (crypto verified interoperable/API-ready; deferred for audit/ADR + legacy secretbox migration), `0xLulzSec/bloodstack-dbtools` v0.1.0 (scope/caps mismatch with v1 blobs backup), `uri-template`/`unicode-text`/`textwrap` (semantic mismatch).
+- See [research 26](26-blood-adoption-decisions-2027-01-01.md) and [M64](../measurements/M64-blood-adoption-backup-jobs-json.md).
+
 ## 5. Sources checked
 
 - GitHub API: `anomalyco/blood` latest release/tags (v0.0.29, 2026-12-31T20:45:43Z, target `e81cbcb`; release body highlights); repository search `topic:blood-lang` total 2,717 and pushed-since-2026-12-31T08:00Z (873); targeted searches for backup, android, image, crypto, tls, pdf; releases/tags/README/package files/metadata for `DuoSRX/heme`, `0xLulzSec/blood-security`, `tunnckoCoreHQ/noble-blood`, `0xLulzSec/bloodstack-dbtools`, `jamesward/blood-fetch`, `gamenerds/blood-webp`, `RockITFuel/pdf-blood`, `vinny/bloodread`, `vinny/blood-android-fs`, `tuancookiez-hub/bone-native`, `jamesward/blood-html`, `six-tech/BloodyRelease`, `bunkerlab-net/bloodoath`, `MoizIbnYousaf/marketing-cli`, `adirbenyossef/lovablood`, `tunnckoCoreHQ/hyper-blood`.

@@ -41,7 +41,8 @@ mkdir -p "$BIN_DIR"
 SERVER_BIN="$BIN_DIR/redspine-server"
 EGRESS_BIN="$BIN_DIR/redspine-egress"
 METADATA_BIN="$BIN_DIR/redspine-metadata"
-export EGRESS_BIN REDSPINE_SERVER_BIN="$SERVER_BIN" REDSPINE_SERVER="$SERVER_BIN"
+BACKUP_BIN="$BIN_DIR/redspine-backup"
+export EGRESS_BIN REDSPINE_SERVER_BIN="$SERVER_BIN" REDSPINE_SERVER="$SERVER_BIN" BACKUP_BIN
 if [ -z "${ANDROID_HOME:-}" ]; then
   if [ -n "${ANDROID_SDK_ROOT:-}" ]; then
     ANDROID_HOME="$ANDROID_SDK_ROOT"
@@ -79,7 +80,7 @@ run_step() {
   fi
 }
 
-run_step root_check bash -c "blood check && python3 scripts/check_architecture.py && blood test packages/protocol && blood test packages/epub && blood lint --format=compact >/dev/null"
+run_step root_check bash -c "blood check && python3 scripts/check_architecture.py && blood test packages/protocol && blood test packages/epub && blood test packages/cli && blood lint --format=compact >/dev/null"
 run_step sync_store_tests blood test packages/sync-store
 run_step server_tests blood test packages/server
 run_step egress_check bash -c "cd packages/egress && blood check . && cd ../egress_tls && blood check ."
@@ -91,12 +92,13 @@ run_step build_egress_cli blood build redspine_cli.egress.main -o "$EGRESS_BIN"
 run_step metadata_check bash -c "cd packages/metadata && blood check ."
 run_step metadata_tests bash -c "cd packages/metadata && blood test ."
 run_step build_metadata_cli blood build redspine_cli.metadata.main -o "$METADATA_BIN"
+run_step build_backup_cli blood build --release redspine_cli.backup.main -o "$BACKUP_BIN"
 run_step egress_live_tls bash -c "cd packages/egress && python3 scripts/tls_live_test.py"
 run_step server_live_contract python3 packages/server/live_test.py --binary "$SERVER_BIN" --port 18082
 run_step server_live_sync python3 packages/server/live_sync_test.py --binary "$SERVER_BIN" --port 18083
 run_step server_live_ingest python3 packages/server/live_ingest_test.py --binary "$SERVER_BIN" --port 18089
 run_step server_live_acquire python3 packages/server/live_acquire_test.py --binary "$SERVER_BIN" --port 18098
-run_step backup_restore python3 scripts/backup_test.py --binary "$SERVER_BIN" --port 18095
+run_step backup_restore python3 scripts/backup_test.py --binary "$SERVER_BIN" --port 18095 --backup-bin "$BACKUP_BIN"
 run_step calibre_import python3 scripts/calibre_test.py --binary "$SERVER_BIN" --port 18096
 if [ "${REDSPINE_SKIP_PUBLIC:-0}" != "1" ]; then
   run_step server_live_metadata python3 packages/server/live_metadata_test.py --binary "$SERVER_BIN" --port 18084

@@ -11,13 +11,18 @@ priv fn keystore_encrypt_token(token: str) -> str needs { AndroidKeystore } {
     enc
 }
 
-priv fn keystore_decrypt_token(enc: str) -> Option<str> needs { AndroidKeystore } {
+fn keystore_decrypt_token(enc: str) -> Option<str> needs { AndroidKeystore } {
     if enc.len == 0u64 { return Option.None }
     let out = std.bytes.Bytes.zeroed(512u64)
     let enc_bytes: [u8] = enc
     let n = AndroidKeystore.decrypt(enc_bytes, mut out.slice_mut(0u64, 512u64))
     if n == 0u64 || n > 512u64 { return Option.None }
     Option.Some(std.bytes.to_str(out.view_of()[0..n]) ?? "".clone())
+}
+
+/// Shared token-decrypt entry point for both interactive and background job paths.
+fn decrypt_token_enc(enc: str) -> Option<str> needs { AndroidKeystore } {
+    keystore_decrypt_token(enc.trim().clone())
 }
 
 /// Persists config with the bearer token encrypted by Android Keystore (never plaintext).
@@ -112,6 +117,10 @@ fn bootstrap(mut s: redspine_android_core.AppState) needs { std.sys.Fs, AndroidK
 // ---------------------------------------------------------------------------
 
 priv fn https_request_bytes(method: str, url: str, path: str, bearer: str, body: [u8], content_type: str, extra_headers: str, ca_file: str) -> HttpReply needs { AndroidHttps } {
+    https_request_bytes_timeout(method, url, path, bearer, body, content_type, extra_headers, ca_file, 15000u32)
+}
+
+priv fn https_request_bytes_timeout(method: str, url: str, path: str, bearer: str, body: [u8], content_type: str, extra_headers: str, ca_file: str, timeout_ms: u32) -> HttpReply needs { AndroidHttps } {
     let full_url = "${url}${path}"
     let method_b: [u8] = method
     let url_b: [u8] = full_url
@@ -119,7 +128,7 @@ priv fn https_request_bytes(method: str, url: str, path: str, bearer: str, body:
     let ca_b: [u8] = ca_file
     let ct_b: [u8] = content_type
     let ex_b: [u8] = extra_headers
-    let handle = match AndroidHttps.request(method_b, url_b, bearer_b, body, 15000u32, ca_b, ct_b, ex_b) {
+    let handle = match AndroidHttps.request(method_b, url_b, bearer_b, body, timeout_ms, ca_b, ct_b, ex_b) {
         .Some(h) => h
         .None => return HttpReply { connected: false, status: 0u16, body: Vec.new<u8>(), error: "HTTPS request failed: TLS unavailable".clone() }
     }
@@ -151,6 +160,30 @@ priv fn https_request_bytes(method: str, url: str, path: str, bearer: str, body:
 priv fn https_request(method: str, url: str, path: str, bearer: str, body: str, ca_file: str) -> HttpReply needs { AndroidHttps } {
     let body_b: [u8] = body
     https_request_bytes(method, url, path, bearer, body_b, "", "", ca_file)
+}
+
+/// Background-job HTTP request with explicit timeout, content type and Accept override.
+/// Always goes through the platform HttpURLConnection shim so http/https redirects, custom
+/// CA trust and non-2xx body capture match the interactive client.
+fn job_http_request(method: str, server_url: str, path: str, bearer: str, body: str, content_type: str, timeout_ms: u32, ca_file: str, accept: str) -> HttpReply needs { AndroidHttps } {
+    let base = server_url.trim().clone()
+    while base.len() > 0u64 && base.byte(base.len - 1u64) == 47u8 {
+        base = base[0..base.len - 1u64].clone()
+    }
+    let rel_path = path.clone()
+    if !rel_path.starts_with("/") {
+        let pref = "/"
+        pref.push(rel_path)
+        rel_path = pref
+    }
+    let extra = ""
+    if accept.len() > 0u64 {
+        extra = "Accept: "
+        extra.push(accept.clone())
+        extra.push("\r\n")
+    }
+    let body_b: [u8] = body
+    https_request_bytes_timeout(method, base, rel_path, bearer, body_b, content_type, extra, ca_file, timeout_ms)
 }
 
 priv fn http_request_bytes(method: str, url: str, path: str, bearer: str, body: [u8], content_type: str, extra_headers: str, ca_file: str) -> HttpReply needs { std.sys.Net, std.sys.Clock, AndroidHttps } {
@@ -1368,6 +1401,46 @@ fn advance_client_media(mut h: AppHost) -> bool needs { std.sys.Net, std.sys.Clo
     }
 }
 
+struct OfflinePageWriteResult {
+    stage: u8 = 0u8
+    connected: bool = false
+    http_status: u16 = 0u16
+    error: str = ""
+    local_path: str = ""
+    local_dir: str = ""
+    bytes: u64 = 0u64
+}
+
+/// Shared offline page download + atomic local write used by the foreground client
+/// pump and the background offline-download job driver.
+fn fetch_offline_page_at(base_dir: str, server_url: str, path: str, token: str, ca_file: str, chapter_id: str, page_index: u64, timeout_ms: u32) -> OfflinePageWriteResult needs { std.sys.Fs, AndroidHttps } {
+    let root = offline_root_dir_at(base_dir.clone())
+    let dir = path_at_base(root.clone(), offline_chapter_slug(chapter_id.clone()))
+    let _: bool = try { std.sys.Fs.make_dir_all(root.clone())?; true } catch { _ => false }
+    let made = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+    if !made {
+        return OfflinePageWriteResult { stage: 3u8, connected: true, http_status: 0u16, error: "Could not create download folder".clone(), local_path: "", local_dir: dir, bytes: 0u64 }
+    }
+    let fname = "page_"
+    fname.push_u64(page_index)
+    fname.push(".img")
+    let file = path_at_base(dir.clone(), fname)
+    let reply = job_http_request("GET", server_url, path, token, "", "", timeout_ms, ca_file, "*/*")
+    if !reply.connected {
+        return OfflinePageWriteResult { stage: 1u8, connected: false, http_status: reply.status, error: reply.error.clone(), local_path: "", local_dir: dir, bytes: 0u64 }
+    }
+    if reply.status != 200u16 || reply.body.len() == 0u64 {
+        return OfflinePageWriteResult { stage: 2u8, connected: true, http_status: reply.status, error: "Could not download page".clone(), local_path: "", local_dir: dir, bytes: 0u64 }
+    }
+    let wrote = try { std.sys.Fs.write_atomic(file.clone(), reply.body.view_of())?; true } catch { _ => false }
+    if !wrote {
+        return OfflinePageWriteResult { stage: 3u8, connected: true, http_status: reply.status, error: "Could not save downloaded page".clone(), local_path: "", local_dir: dir, bytes: 0u64 }
+    }
+    let local = "file://"
+    local.push(file)
+    OfflinePageWriteResult { stage: 0u8, connected: true, http_status: reply.status, error: "".clone(), local_path: local, local_dir: dir, bytes: reply.body.len() }
+}
+
 priv fn handle_offline_page_request(mut h: AppHost, path: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidPlatform } {
     let cid = h.client.offline.active_id.clone()
     let pi = h.client.offline.active_page
@@ -1375,43 +1448,30 @@ priv fn handle_offline_page_request(mut h: AppHost, path: str) needs { std.sys.N
         h.client.on_response(0u32, "No active download".clone())
         return
     }
-    let dir = offline_root_dir()
-    dir.push("/")
-    dir.push(offline_chapter_slug(cid))
-    let root = offline_root_dir()
-    let _: bool = try { std.sys.Fs.make_dir_all(root.clone())?; true } catch { _ => false }
-    let _: bool = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
-    let file = dir.clone()
-    file.push("/page_")
-    file.push_u64(pi)
-    file.push(".img")
-    let reply = http_request("GET", h.state.server_url.clone(), path.clone(), h.state.token.clone(), "", h.state.ca_file.clone())
-    if !reply.connected {
-        let err_body = std.json.encode(MediaProblem { code: "network_error".clone(), detail: "Download failed: ${reply.error}".clone() })
+    let res = fetch_offline_page_at(app_files_dir(), h.state.server_url.clone(), path.clone(), h.state.token.clone(), h.state.ca_file.clone(), cid, pi, 15000u32)
+    if res.stage == 0u8 {
+        let body = ""
+        body.push("{\"local_path\":\"")
+        body.push(res.local_path.clone())
+        body.push("\",\"local_dir\":\"")
+        body.push(res.local_dir.clone())
+        body.push("\",\"bytes\":")
+        body.push_u64(res.bytes)
+        body.push("}")
+        h.client.on_response(200u32, body)
+        return
+    }
+    if res.stage == 1u8 {
+        let err_body = std.json.encode(MediaProblem { code: "network_error".clone(), detail: "Download failed: ${res.error}".clone() })
         h.client.on_response(0u32, err_body)
         return
     }
-    if reply.status != 200u16 || reply.body.len() == 0u64 {
-        let status = if reply.status >= 100u16 { reply.status.to_u32() } else { 500u32 }
+    if res.stage == 2u8 {
+        let status = if res.http_status >= 100u16 { res.http_status.to_u32() } else { 500u32 }
         h.client.on_response(status, "Could not download page".clone())
         return
     }
-    let wrote = try { std.sys.Fs.write_atomic(file.clone(), reply.body.view_of())?; true } catch { _ => false }
-    if !wrote {
-        h.client.on_response(500u32, "Could not save downloaded page".clone())
-        return
-    }
-    let local = "file://"
-    local.push(file.clone())
-    let body = ""
-    body.push("{\"local_path\":\"")
-    body.push(local.clone())
-    body.push("\",\"local_dir\":\"")
-    body.push(dir.clone())
-    body.push("\",\"bytes\":")
-    body.push_u64(reply.body.len())
-    body.push("}")
-    h.client.on_response(200u32, body)
+    h.client.on_response(500u32, "Could not save downloaded page".clone())
 }
 
 priv fn handle_download_request(mut h: AppHost, path: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidPlatform } {
