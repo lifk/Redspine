@@ -635,13 +635,15 @@ def main():
         wait_text(m, "Bookmark at page 2", direction=1, timeout=15.0)
         wait_text(m, "The river ran quietly", direction=1, timeout=15.0)
         st = wait_text(m, "Note · Opening line", direction=1, timeout=15.0)
-        assert ws.control(st, "button:Delete book") is None and ws.control(st, "button:Edit book") is not None, st["controls"]
+        assert ws.control(st, "button:Delete book") is None and ws.control(st, "button:Book actions") is not None, st["controls"]
         m.shot(str(EVIDENCE / "real-work-detail-progress.png"))
         click_label(m, "Copies", direction=1)
         st = wait_text(m, "mini.epub", direction=1, timeout=15.0)
         assert "EPUB" in st["screenText"] and ("3.0 KB" in st["screenText"] or "3.0\u00a0KB" in st["screenText"]), st["screenText"]
         bring_control(m, "Download", direction=1, max_steps=30)
         log.append(f"work detail Copies tab exposes asset Download action for {approved_asset_id}")
+        m.click("button[aria-label='Book actions']")
+        ws.wait_for(m, lambda s: ws.control(s, "button:Edit book") is not None, "work actions sheet", timeout=15.0)
         m.click("button[aria-label='Edit book']")
         st = ws.wait_for(m, lambda s: ws.control(s, "button:Done editing") is not None
                          and ws.control(s, "input:Work title") is not None, "work editor opened", timeout=15.0)
@@ -744,7 +746,7 @@ def main():
             assert up_src, f"uploaded cover preview did not change from {before_upload_src}; covers={cover_images(m)}"
             m.shot(str(EVIDENCE / "real-work-cover-uploaded.png"))
             log.append(f"work detail cover management: remove cleared preview, URL replace, provider fetch large variant ({before_upload_src!r}) and local PNG upload ({up_src!r})")
-            click_label(m, "Activity", direction=-1)
+            click_label(m, "Library tools", direction=-1)
             st = ws.wait_for(m, lambda s: "Background jobs" in s["screenText"]
                              and "Metadata enrichment" in s["screenText"]
                              and "Completed" in s["screenText"]
@@ -878,6 +880,8 @@ def main():
                          and "Piranesi" in s["screenText"], "Piranesi work detail", timeout=25.0)
         log.append(f"opened Piranesi work detail from catalog card {piranesi_card!r}")
         assert ws.control(m.state(), "button:Delete book") is None
+        m.click("button[aria-label='Book actions']")
+        ws.wait_for(m, lambda s: ws.control(s, "button:Edit book") is not None, "Piranesi work actions sheet", timeout=15.0)
         m.click("button[aria-label='Edit book']")
         ws.wait_for(m, lambda s: ws.control(s, "button:Done editing") is not None
                     and ws.control(s, "input:Work title") is not None, "Piranesi work editor opened", timeout=15.0)
@@ -1058,7 +1062,7 @@ return 'installed';""")
         st = wait_text(m, "The Quiet River.epub", direction=1, timeout=20.0)
         st = wait_text(m, "Approve as new work", direction=1, timeout=20.0)
         log.append("IRC acquisition UI: queued request, refreshed to awaiting_selection with 2 result picker entries, selected result, refreshed to import_queued and opened staged import The Quiet River.epub (needs_review)")
-        m.click("button[aria-label='Activity']")
+        m.click("button[aria-label='Library tools']")
         st = ws.wait_for(m, lambda s: "Background jobs" in s["screenText"] and "IRC acquisition" in s["screenText"] and "Completed" in s["screenText"] and "Loading jobs" not in s["screenText"], "jobs screen with acquire.irc", timeout=25.0)
         m.shot(str(EVIDENCE / "real-jobs-acquire.png"))
         log.append("Jobs screen shows succeeded acquire.irc job")
@@ -1116,7 +1120,7 @@ return 'installed';""")
         click_label(m, "Close", direction=1)
         ws.wait_for(m, lambda s: ws.control(s, "button:Open details") is None, "phone quick actions closed", timeout=15.0)
         m.click("button[aria-label='More']")
-        st = ws.wait_for(m, lambda s: ws.control(s, "button:Imports") and ws.control(s, "button:Activity") and ws.control(s, "button:Devices") and ws.control(s, "button:Options") and ws.control(s, "button:Sign out"), "phone More sheet", timeout=15.0)
+        st = ws.wait_for(m, lambda s: ws.control(s, "button:Imports") and ws.control(s, "button:Library tools") and ws.control(s, "button:Devices") and ws.control(s, "button:Options") and any(c.startswith("button:Signed in as luis") for c in s["controls"]), "phone More sheet", timeout=15.0)
         phone_shot("more")
         m.click("button[aria-label='Devices']")
         st = ws.wait_for(m, lambda s: "Pair a reader" in s["screenText"] and "Paired devices" in s["screenText"], "phone devices", timeout=20.0)
@@ -1134,8 +1138,8 @@ return 'installed';""")
         st = ws.wait_for(m, lambda s: "Staged imports" in s["screenText"] and "Upload file" in s["screenText"], "phone imports", timeout=20.0)
         phone_shot("imports")
         m.click("button[aria-label='More']")
-        ws.wait_for(m, lambda s: ws.control(s, "button:Activity"), "phone More activity", timeout=15.0)
-        m.click("button[aria-label='Activity']")
+        ws.wait_for(m, lambda s: ws.control(s, "button:Library tools"), "phone More activity", timeout=15.0)
+        m.click("button[aria-label='Library tools']")
         st = ws.wait_for(m, lambda s: "Background jobs" in s["screenText"], "phone activity", timeout=20.0)
         phone_shot("activity")
         m.click("button[aria-label='Library']")
