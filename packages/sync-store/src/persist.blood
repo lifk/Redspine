@@ -191,39 +191,6 @@ pub fn persist_push_from_server(
     persist_push_impl(user_id, ops_sent, resp, new_ops, srv.seq, now_ms)?
 }
 
-/// Convenience persistence for a push response without server state. Handles op_id pushes
-/// without synthetic conflict copies; if resp.conflict_copies is non-empty it fails
-/// sql.Error.Usage because the synthetic op HLC/body is only available on the Server.
-/// Prefer persist_push_from_server for conflict-copy safety.
-pub fn persist_push(
-    user_id: str,
-    ops_sent: Vec<redspine_sync_engine.Op>,
-    resp: redspine_sync_engine.PushResponse,
-    now_ms: u64,
-) -> () needs { sql.Db } fails { sql.Error } {
-    if resp.status != 200u64 { return }
-    if !resp.conflict_copies.is_empty() {
-        fail sql.Error.Usage
-    }
-    let new_ops: Vec<redspine_sync_engine.StoredOp> = Vec.with_capacity<redspine_sync_engine.StoredOp>(resp.accepted.len())
-    for i in 0..resp.accepted.len() {
-        let acc = resp.accepted[i]
-        let found = find_sent_op(ops_sent, acc.op_id)
-        match found {
-            .None => fail sql.Error.Usage,
-            .Some(op) => {
-                let fp = redspine_sync_engine.op_fingerprint(op)
-                new_ops.push(redspine_sync_engine.StoredOp {
-                    seq: acc.seq,
-                    op: op,
-                    fingerprint: fp,
-                    server_received_at_ms: now_ms,
-                })
-            },
-        }
-    }
-    persist_push_impl(user_id, ops_sent, resp, new_ops, resp.server_seq, now_ms)?
-}
 
 priv fn find_sent_op(ops: Vec<redspine_sync_engine.Op>, op_id: str) -> Option<redspine_sync_engine.Op> {
     for i in 0..ops.len() {
@@ -339,26 +306,6 @@ priv fn persist_push_impl(
     })?
 }
 
-/// Replay the persisted accepted log into a fresh S6 Server: exact seqs, state, conflict
-/// copies, processed-op dedupe results and snapshot min_retained_seq metadata.
-pub fn load_server(
-    user_id: str,
-    epoch: str,
-    devices: [str],
-    assets: [(str, u64, str)],
-) -> redspine_sync_engine.Server needs { sql.Db } fails { sql.Error } {
-    let catalog: Vec<redspine_sync_engine.AssetInfo> = Vec.with_capacity<redspine_sync_engine.AssetInfo>(assets.len())
-    for i in 0..assets.len() {
-        let (asset_id, coord_total, coord_version) = assets[i]
-        catalog.push(redspine_sync_engine.AssetInfo {
-            asset_id: asset_id.clone(),
-            coord_total: coord_total,
-            coord_version: coord_version.clone(),
-            deleted: false,
-        })
-    }
-    load_server_catalog(user_id, epoch, devices, catalog)?
-}
 
 /// Same as load_server but takes AssetInfo values (allows deleted assets in catalog).
 pub fn load_server_catalog(
@@ -733,4 +680,59 @@ pub fn list_archived_ops(user_id: str, after_seq: u64, limit: u64) -> Vec<Archiv
         "SELECT seq AS seq, op_id AS op_id, type AS type, hlc AS hlc, base_seq AS base_seq, payload_json AS payload_json, server_received_at AS server_received_at, archived_at AS archived_at FROM sync_archive WHERE user_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
         [sql.text(user_id), sql.int(after_seq.to_i64()), sql.int(lim)],
     )?
+}
+
+/// Replay the persisted accepted log into a fresh S6 Server: exact seqs, state, conflict
+/// copies, processed-op dedupe results and snapshot min_retained_seq metadata.
+pub fn load_server(
+    user_id: str,
+    epoch: str,
+    devices: [str],
+    assets: [(str, u64, str)],
+) -> redspine_sync_engine.Server needs { sql.Db } fails { sql.Error } {
+    let catalog: Vec<redspine_sync_engine.AssetInfo> = Vec.with_capacity<redspine_sync_engine.AssetInfo>(assets.len())
+    for i in 0..assets.len() {
+        let (asset_id, coord_total, coord_version) = assets[i]
+        catalog.push(redspine_sync_engine.AssetInfo {
+            asset_id: asset_id.clone(),
+            coord_total: coord_total,
+            coord_version: coord_version.clone(),
+            deleted: false,
+        })
+    }
+    load_server_catalog(user_id, epoch, devices, catalog)?
+}
+
+/// Convenience persistence for a push response without server state. Handles op_id pushes
+/// without synthetic conflict copies; if resp.conflict_copies is non-empty it fails
+/// sql.Error.Usage because the synthetic op HLC/body is only available on the Server.
+/// Prefer persist_push_from_server for conflict-copy safety.
+pub fn persist_push(
+    user_id: str,
+    ops_sent: Vec<redspine_sync_engine.Op>,
+    resp: redspine_sync_engine.PushResponse,
+    now_ms: u64,
+) -> () needs { sql.Db } fails { sql.Error } {
+    if resp.status != 200u64 { return }
+    if !resp.conflict_copies.is_empty() {
+        fail sql.Error.Usage
+    }
+    let new_ops: Vec<redspine_sync_engine.StoredOp> = Vec.with_capacity<redspine_sync_engine.StoredOp>(resp.accepted.len())
+    for i in 0..resp.accepted.len() {
+        let acc = resp.accepted[i]
+        let found = find_sent_op(ops_sent, acc.op_id)
+        match found {
+            .None => fail sql.Error.Usage,
+            .Some(op) => {
+                let fp = redspine_sync_engine.op_fingerprint(op)
+                new_ops.push(redspine_sync_engine.StoredOp {
+                    seq: acc.seq,
+                    op: op,
+                    fingerprint: fp,
+                    server_received_at_ms: now_ms,
+                })
+            },
+        }
+    }
+    persist_push_impl(user_id, ops_sent, resp, new_ops, resp.server_seq, now_ms)?
 }
