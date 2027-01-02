@@ -116,7 +116,7 @@ tar -C "$WORK" -czf "$OUT_DIR/redspine-server-linux-x86_64.tar.gz" redspine-serv
 echo "Building preview bundle…" >&2
 PREVIEW_WORK="$WORK/preview"
 mkdir -p "$PREVIEW_WORK"
-bash "$ROOT/scripts/make-preview-bundle.sh" "$PREVIEW_WORK/redspine-preview" >&2
+REDSPINE_SERVER_BIN="$SERVER_STAGE/redspine-server" bash "$ROOT/scripts/make-preview-bundle.sh" "$PREVIEW_WORK/redspine-preview" >&2
 cp "$PREVIEW_WORK/redspine-preview.tar.gz" "$OUT_DIR/redspine-preview-linux-x86_64.tar.gz"
 ( cd "$OUT_DIR" && sha256sum redspine-preview-linux-x86_64.tar.gz > redspine-preview-linux-x86_64.tar.gz.sha256 )
 

@@ -15,8 +15,13 @@ fi
 mkdir -p "$DIST_DIR"
 rm -rf "$OUT"
 mkdir -p "$OUT/web" "$OUT/scripts" "$OUT/fixtures"
-echo "Building redspine-server…" >&2
-( cd "$ROOT" && BLOOD_BIN="$BLOOD" bash "$ROOT/scripts/build-server.sh" --release redspine_server.main -o "$OUT/redspine-server" ) >&2
+if [ -n "${REDSPINE_SERVER_BIN:-}" ] && [ -x "$REDSPINE_SERVER_BIN" ]; then
+  echo "Using prebuilt redspine-server…" >&2
+  cp "$REDSPINE_SERVER_BIN" "$OUT/redspine-server"
+else
+  echo "Building redspine-server…" >&2
+  ( cd "$ROOT" && BLOOD_BIN="$BLOOD" bash "$ROOT/scripts/build-server.sh" --release redspine_server.main -o "$OUT/redspine-server" ) >&2
+fi
 mkdir -p "$OUT/lib"
 ldd "$OUT/redspine-server" 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i ~ /^\//) print $i}' | while read -r lib; do
   base="$(basename "$lib")"
