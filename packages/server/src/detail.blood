@@ -380,6 +380,8 @@ struct WorkPatchRequest {
     external_links: Option<str> = Option.None,
     alt_titles: Option<str> = Option.None,
     genres: Option<Vec<str>> = Option.None,
+    series_name: Option<str> = Option.None,
+    series_position: Option<str> = Option.None,
 }
 
 fn work_patch_opt_text(cur: Option<str>, next: Option<str>, max_len: u64, label: str) -> Result<str, str> {
@@ -425,7 +427,7 @@ fn handle_work_patch(req: http.Request) -> http.Response needs { sql.Db, std.sys
     } catch {
         _ => return decode_failure(text, "invalid or unknown work field"),
     }
-    if input.title is .None && input.subtitle is .None && input.description is .None && input.authors is .None && input.media_kind is .None && input.artist is .None && input.publication_status is .None && input.language is .None && input.original_language is .None && input.content_rating is .None && input.external_links is .None && input.alt_titles is .None && input.genres is .None {
+    if input.title is .None && input.subtitle is .None && input.description is .None && input.authors is .None && input.media_kind is .None && input.artist is .None && input.publication_status is .None && input.language is .None && input.original_language is .None && input.content_rating is .None && input.external_links is .None && input.alt_titles is .None && input.genres is .None && input.series_name is .None && input.series_position is .None {
         return error_422("provide at least one work metadata field to update")
     }
     let patch_media_kind: Option<str> = Option.None
@@ -471,6 +473,24 @@ fn handle_work_patch(req: http.Request) -> http.Response needs { sql.Db, std.sys
         .Ok(v) => v,
         .Err(msg) => return error_422(msg),
     }
+    let series_changed: bool = input.series_name is .Some(_) || input.series_position is .Some(_)
+    let mut_new_series_name: str = match work_patch_opt_text(current.series_name.clone(), input.series_name.clone(), 200u64, "series_name".clone()) {
+        .Ok(v) => v,
+        .Err(msg) => return error_422(msg),
+    }
+    let mut_new_series_position: str = match work_patch_opt_text(current.series_position.clone(), input.series_position.clone(), 40u64, "series_position".clone()) {
+        .Ok(v) => v,
+        .Err(msg) => return error_422(msg),
+    }
+    if mut_new_series_name.len() == 0u64 && mut_new_series_position.len() > 0u64 {
+        if input.series_name is .Some(_) {
+            mut_new_series_position = "".clone()
+        } else {
+            return error_422("series_name is required when setting series_position")
+        }
+    }
+    let new_series_name: str = mut_new_series_name
+    let new_series_position: str = mut_new_series_position
     let genres_changed: bool = input.genres is .Some(_)
     let cleaned_genres: Vec<str> = Vec.new<str>()
     if input.genres is .Some(list) {
@@ -541,6 +561,43 @@ fn handle_work_patch(req: http.Request) -> http.Response needs { sql.Db, std.sys
                 "UPDATE work_search SET title = ?, subtitle = ?, authors = ?, description = ?, updated_at = ? WHERE work_id = ?",
                 [sql.text(new_title.clone()), sql.text(new_subtitle.clone()), sql.text(authors_joined.clone()), sql.text(new_description.clone()), sql.int(now), sql.text(work_id.clone())],
             ))?
+            if series_changed {
+                let _ = tx.exec(redspine_store.q("DELETE FROM work_series WHERE work_id = ?", [sql.text(work_id.clone())]))?
+                if new_series_name.len() > 0u64 {
+                    let existing_s: Option<IdRow> = try {
+                        tx.query_opt<IdRow>(redspine_store.q(
+                            "SELECT id AS id FROM series WHERE lower(name) = lower(?) AND deleted_at IS NULL ORDER BY created_at ASC, id ASC LIMIT 1",
+                            [sql.text(new_series_name.clone())],
+                        ))?
+                    } catch { _ => Option.None }
+                    let sid: str = match existing_s {
+                        .Some(r) => {
+                            let _ = tx.exec(redspine_store.q(
+                                "UPDATE series SET name = ?, sort_name = ?, updated_at = ? WHERE id = ?",
+                                [sql.text(new_series_name.clone()), sql.text(std.text.lower(new_series_name.clone())), sql.int(now), sql.text(r.id.clone())],
+                            ))?
+                            r.id
+                        }
+                        .None => {
+                            let nid: str = try { std.Uuid.v7()?.text() } catch { _ => return false }
+                            let _ = tx.exec(redspine_store.q(
+                                "INSERT INTO series (id, name, sort_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                                [sql.text(nid.clone()), sql.text(new_series_name.clone()), sql.text(std.text.lower(new_series_name.clone())), sql.int(now), sql.int(now)],
+                            ))?
+                            nid
+                        }
+                    }
+                    let pos_val: sql.Val = if new_series_position.len() > 0u64 { sql.text(new_series_position.clone()) } else { sql.null() }
+                    let _ = tx.exec(redspine_store.q(
+                        "INSERT INTO work_series (work_id, series_id, position, position_label, is_primary) VALUES (?, ?, NULL, ?, 1)",
+                        [sql.text(work_id.clone()), sql.text(sid), pos_val],
+                    ))?
+                }
+                let _ = tx.exec(redspine_store.q(
+                    "UPDATE work_search SET series = ?, updated_at = ? WHERE work_id = ?",
+                    [sql.text(new_series_name.clone()), sql.int(now), sql.text(work_id.clone())],
+                ))?
+            }
             if genres_changed {
                 let _ = tx.exec(redspine_store.q("DELETE FROM work_genre WHERE work_id = ?", [sql.text(work_id.clone())]))?
                 let genres_joined: str = ""
