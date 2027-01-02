@@ -41,11 +41,13 @@ All Blood packages live in one root workspace ([`workspace.blood`](../../workspa
 
 ---
 
+For the complete generated file-by-file index (lines, namespace, summary), see [module-index.md](module-index.md).
+
 ## 2. Module Map by Package
 
 ### `packages/client/src/` (`redspine_client` — shared Web & Android UI/model)
 
-All model files share `namespace redspine_client.model`; all UI files share `namespace redspine_client.ui`.
+All model files share `namespace redspine_client.model`; all UI files share `namespace redspine_client.ui`. Top-level screen/panel renderers receive a shared `UiCtx` (`UiStyles` + layout flags) instead of long style-ID parameter lists.
 
 | File | Responsibility |
 |---|---|
@@ -208,5 +210,5 @@ These files are a locally patched copy of Blood's `pkg/ui/android` host (refresh
 - **Linear types (`std.sys.Fs.Lock`, `std.os.Fd`):** Must be consumed via `move` on every exit path (use a small helper `match move opt { .Some(x) => release(move x), .None => () }` rather than `if opt is .Some(x)` which borrows).
 - **Landlock (`sandbox_shim.c` / `sandbox.blood`):** `ruleset_attr.handled_access_fs` must include `LANDLOCK_ACCESS_FS_EXECUTE` so the kernel enforces no-exec on RW paths (where `add_path_rule` strips `LANDLOCK_ACCESS_FS_EXECUTE`) while allowing library mapping on RO paths.
 - **Android custom CA & foreground sync:** Both `android_platform_shim.c` and the Java `JobService` classes (`RefreshJobService`, `OfflineDownloadJobService`) read `ca_file` from `redspine.conf`. Any background service writing `offline_downloads.json` must re-check `RedspineActivity.rpInForeground`.
-- **Architecture fitness gates (`scripts/check_architecture.py` + `blood-lint.json` + `blood lint`):** pure packages (`redspine_protocol`, `redspine_egress`, `redspine_sync_engine`, `redspine_epub`, `redspine_client`) may not declare caps/FFI; forbidden package edges (client/server/Android/epub/egress layering) fail; Android core must depend on `redspine_epub` with no duplicated reader files; required packages declare production/test `batches` with a `.Leaf` test batch; production files stay <= 4,000 lines. Run `python3 scripts/check_architecture.py` and `blood lint` with `blood check`.
+- **Architecture fitness gates (`scripts/check_architecture.py` + `blood-lint.json` + `blood lint`):** pure packages (`redspine_protocol`, `redspine_egress`, `redspine_sync_engine`, `redspine_epub`, `redspine_client`) may not declare caps/FFI; forbidden package edges (client/server/Android/epub/egress layering) fail; Android core must depend on `redspine_epub` with no duplicated reader files; required packages declare production/test `batches` with a `.Leaf` test batch; all non-vendor package files (tests included) stay <= 1,000 lines and functions stay <= 850 lines; module docs and `docs/agents/module-index.md` are checked via `scripts/gen_module_index.py --check`. Run `python3 scripts/check_architecture.py` and `blood lint` with `blood check`.
 - **Verification commands:** See [`AGENTS.md`](../../AGENTS.md#build-and-verify) and [`docs/DEVELOPMENT.md`](../DEVELOPMENT.md#local-build-and-verification-requires-blood-v0028). Use `bash scripts/verify-m2.sh --fast` for quick static+unit iteration and always run `REDSPINE_SKIP_PUBLIC=1 TLS_LOCAL_ONLY=1 bash scripts/verify-m2.sh` before claiming done.

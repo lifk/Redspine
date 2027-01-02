@@ -36,7 +36,8 @@ FORBIDDEN_DEPS = {
     "packages/sync-engine/package.blood": ["redspine_store", "redspine_sync_store", "redspine_server", "redspine_egress_tls"],
     "packages/epub/package.blood": ["redspine_server", "redspine_client", "redspine_android_core", "redspine_egress_tls"],
 }
-MAX_PRODUCTION_LINES = 4000
+MAX_SOURCE_LINES = 1000
+MAX_FUNCTION_LINES = 850
 
 def read(rel: str) -> str:
     return (ROOT / rel).read_text(encoding="utf-8", errors="ignore")
@@ -77,7 +78,8 @@ def main() -> int:
             errors.append(f"{rel}: missing production/test batches")
         elif ".Leaf" not in manifest:
             errors.append(f"{rel}: missing .Leaf test batch")
-    # production source size budget (tests/spikes/vendor exempt)
+    # source and function size budgets (all non-vendor package files, tests included)
+    import re as _re
     for p in sorted((ROOT / "packages").rglob("*.blood")):
         if not p.is_file():
             continue
@@ -86,18 +88,30 @@ def main() -> int:
             continue
         if "vendor" in p.relative_to(ROOT).parts:
             continue
-        name = p.name
-        if name.endswith("_tests.blood") or name == "tests.blood":
-            continue
-        lines = sum(1 for _ in p.open("r", encoding="utf-8", errors="ignore"))
-        if lines > MAX_PRODUCTION_LINES:
-            errors.append(f"{rel}: {lines} lines exceeds production budget {MAX_PRODUCTION_LINES}")
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        file_lines = text.splitlines()
+        lines = len(file_lines)
+        if lines > MAX_SOURCE_LINES:
+            errors.append(f"{rel}: {lines} lines exceeds source budget {MAX_SOURCE_LINES}")
+        for i, line in enumerate(file_lines):
+            if not _re.match(r"^(?:pub |priv )?fn [A-Za-z0-9_.]+\(", line):
+                continue
+            if line.rstrip().endswith("}") and "{" in line:
+                end = i
+            else:
+                end = i + 1
+                while end < len(file_lines) and file_lines[end].rstrip() != "}":
+                    end += 1
+            fn_lines = end - i + 1
+            if fn_lines > MAX_FUNCTION_LINES:
+                name = line.split("fn ", 1)[1].split("(", 1)[0]
+                errors.append(f"{rel}:{i+1}: function {name} is {fn_lines} lines, exceeds function budget {MAX_FUNCTION_LINES}")
     if errors:
         for e in errors:
             print(f"FAIL: {e}")
         print(f"architecture check FAILED ({len(errors)} problem(s))")
         return 1
-    print(f"ok: architecture check (pure={len(PURE_PACKAGES)} batches={len(BATCH_PACKAGES)} size_budget={MAX_PRODUCTION_LINES})")
+    print(f"ok: architecture check (pure={len(PURE_PACKAGES)} batches={len(BATCH_PACKAGES)} size_budget={MAX_SOURCE_LINES} fn_budget={MAX_FUNCTION_LINES})")
     return 0
 
 if __name__ == "__main__":

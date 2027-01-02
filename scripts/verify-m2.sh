@@ -119,7 +119,7 @@ run_step() {
 # Static + fast unit gates first so regressions fail before expensive builds.
 run_step script_syntax python3 scripts/check_scripts.py
 run_step test_inventory python3 scripts/check_test_inventory.py
-run_step root_check bash -c "blood check --all-errors --frozen && python3 scripts/check_architecture.py && blood test packages/protocol && blood test packages/epub && blood test packages/cli && blood lint --format=compact && echo 'ok: workspace checks'"
+run_step root_check bash -c "blood check --all-errors --frozen && python3 scripts/check_architecture.py && python3 scripts/gen_module_index.py --check && blood test packages/protocol && blood test packages/epub && blood test packages/cli && blood lint --format=compact && echo 'ok: workspace checks'"
 run_step sync_store_tests blood test packages/sync-store
 run_step server_tests blood test packages/server
 run_step egress_check bash -c "cd packages/egress && blood check . && cd ../egress_tls && blood check ."

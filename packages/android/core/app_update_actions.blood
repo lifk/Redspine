@@ -371,3 +371,244 @@ fn update_add_bookmark(mut s: AppState) {
     s.bookmark_panel_open = true
     s.want_sync = true
 }
+
+fn update_forget(mut s: AppState) {
+    s.screen = Screen.Pairing
+    s.server_url = DEFAULT_SERVER_URL.clone()
+    s.ca_file = ""
+    s.pair_code = ""
+    s.device_name = DEFAULT_DEVICE_NAME.clone()
+    s.token = ""
+    s.device_id = ""
+    s.paired = false
+    s.loading = false
+    s.error = ""
+    clear_books(mut s)
+    clear_reader(mut s)
+    s.highlight_tombstones = []
+    s.outbox = []
+    s.outbox_dirty = true
+    s.want_sync = false
+    s.sync_error = ""
+    s.sync_offline = false
+    s.last_sync_result = ""
+    s.want_pair = false
+    s.want_refresh = false
+    s.want_status = false
+    s.want_overview = false
+    s.want_forget = true
+    s.server_version = ""
+    s.update_checking = false
+    s.update_checked = false
+    s.update_available = false
+    s.update_latest_name = ""
+    s.update_latest_code = 0u64
+    s.update_download_url = ""
+    s.update_sha256 = ""
+    s.update_error = ""
+    s.want_check_update = false
+    s.want_open_update = false
+    s.want_download_update = false
+    s.update_downloading = false
+    s.update_download_note = ""
+    s.update_download_error = ""
+    s.want_manage = false
+    s.reader_return_screen = Screen.Main
+    s.catalog_sort = 0u64
+}
+
+fn update_pair(mut s: AppState) {
+    if s.loading { return }
+    let url = std.text.trim(s.server_url.clone())
+    let code = normalize_pair_code(s.pair_code)
+    let raw_name = std.text.trim(s.device_name.clone())
+    s.server_url = move url
+    s.pair_code = move code
+    s.device_name = if raw_name.len == 0u64 { DEFAULT_DEVICE_NAME.clone() } else { raw_name }
+    s.error = ""
+    if !server_url_valid(s.server_url) {
+        s.error = "Invalid server URL: use http://host:port or https://host[:port] (for example https://library.example.com)".clone()
+        s.loading = false
+        return
+    }
+    if !valid_pair_code(s.pair_code) {
+        s.error = "Pairing code must be 8 letters or digits (hyphens and spaces are ignored)".clone()
+        s.loading = false
+        return
+    }
+    s.want_pair = true
+    s.want_refresh = false
+    s.want_status = false
+    s.want_overview = false
+    s.loading = true
+}
+
+fn update_back(mut s: AppState) {
+    if s.screen is Screen.Reader {
+        if s.illustration_open {
+            hide_illustration(mut s)
+        } else if s.highlight_mode {
+            update(mut s, Msg.CancelHighlight)
+        } else if s.reader_display_open {
+            s.reader_display_open = false
+        } else if s.bookmark_panel_open {
+            s.bookmark_panel_open = false
+        } else if s.epub_search_open {
+            s.epub_search_open = false
+        } else if s.epub_toc_open {
+            s.epub_toc_open = false
+        } else if s.reader_chrome_open {
+            s.reader_chrome_open = false
+        } else {
+            update(mut s, Msg.BackToCatalog)
+        }
+    } else if s.screen is Screen.Main && s.filter_panel_open {
+        s.filter_panel_open = false
+    }
+}
+
+fn update_reader_scroll_by(mut s: AppState, dy: f32, view_h: f32) {
+    if !s.reader_loaded || s.reader_kind != "epub" || !s.reader_prefs.continuous || s.highlight_mode { return }
+    if !std.f32.is_finite(dy) || dy == 0.0 { return }
+    let total = reader_scroll_total(s)
+    let vh: f32 = if std.f32.is_finite(view_h) && view_h > 60.0 { view_h } else if s.viewport_h > 0u64 { s.viewport_h.to_f32() } else { 520.0 }
+    let max_y: f32 = if total > vh { total - vh } else { 0.0 }
+    let next = s.reader_scroll_y + dy
+    if next < 0.0 { next = 0.0 }
+    if next > max_y { next = max_y }
+    if next == s.reader_scroll_y { return }
+    s.reader_scroll_y = next
+    if s.reader_pages.len() == 0u64 { return }
+    let page = reader_scroll_page_at(s, next + 4.0)
+    if page != s.reader_page && page < s.reader_pages.len() {
+        if !s.reader_evidence_disabled && dwell_ns(s) >= redspine_android_core.reader.PAGE_DWELL_NS {
+            enqueue_evidence(mut s, s.reader_page)
+        }
+        s.reader_page = page
+        s.page_shown_ns = s.now_ns
+        if !s.reader_evidence_disabled {
+            // Keep scroll-time updates local/outbox-only: network sync happens on leave/refresh.
+            // Use the documented page_turn reason (server valid_reason rejects "scroll").
+            enqueue_position(mut s, page, "page_turn".clone())
+        }
+    }
+}
+
+fn update_catalog_scroll_by(mut s: AppState, dy: f32, view_h: f32) {
+    if !std.f32.is_finite(dy) || dy == 0.0 { return }
+    if std.f32.is_finite(view_h) && view_h > 60.0 { s.catalog_view_h = view_h }
+    let shown = visible_count(s)
+    let rows = (shown + 2u64) / 3u64
+    let total = rows.to_f32() * 248.0
+    let vh: f32 = if s.catalog_view_h > 60.0 { s.catalog_view_h } else if s.viewport_h > 200u64 { s.viewport_h.to_f32() } else { 520.0 }
+    let max_y: f32 = if total > vh { total - vh } else { 0.0 }
+    let next = s.catalog_scroll_y + dy
+    if next < 0.0 { s.catalog_scroll_y = 0.0; return }
+    if next > max_y {
+        if max_y <= 0.0 { s.catalog_scroll_y = 0.0; return }
+        s.catalog_scroll_y = max_y
+        return
+    }
+    s.catalog_scroll_y = next
+}
+
+fn update_tap_line(mut s: AppState, line_idx: u64) {
+    if !s.highlight_mode || !s.reader_loaded { return }
+    if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return }
+    let nlines = s.reader_pages[s.reader_page].line_ranges.len()
+    if line_idx >= nlines { return }
+    let lr = s.reader_pages[s.reader_page].line_ranges[line_idx]
+    if std.text.trim(lr.text.clone()).len == 0u64 { return }
+    if s.highlight_sel_start < 0i64 || s.highlight_sel_end < 0i64 {
+        s.highlight_sel_start = line_idx.to_i64()
+        s.highlight_sel_end = line_idx.to_i64()
+    } else if s.highlight_sel_start == s.highlight_sel_end
+        && line_idx.to_i64() != s.highlight_sel_start {
+        let old = s.highlight_sel_start
+        let cur = line_idx.to_i64()
+        if cur < old {
+            s.highlight_sel_start = cur
+            s.highlight_sel_end = old
+        } else {
+            s.highlight_sel_start = old
+            s.highlight_sel_end = cur
+        }
+    } else {
+        s.highlight_sel_start = line_idx.to_i64()
+        s.highlight_sel_end = line_idx.to_i64()
+    }
+    s.highlight_error = ""
+}
+
+fn update_delete_bookmark(mut s: AppState, annotation_id: str) {
+    let id = annotation_id.clone()
+    let kept: Vec<AnnotationItem> = []
+    for i in 0..s.bookmarks.len() {
+        if s.bookmarks[i].annotation_id != id { kept.push(s.bookmarks[i].clone()) }
+    }
+    s.bookmarks = kept
+    let mut_known: bool = false
+    for i in 0..s.highlight_tombstones.len() {
+        if s.highlight_tombstones[i] == id { mut_known = true }
+    }
+    if !mut_known { s.highlight_tombstones.push(id.clone()) }
+    let ms = s.now_ns / 1_000_000u64
+    s.op_seq += 1u64
+    let op_id = redspine_android_core.reader.make_op_id(ms, s.op_seq, s.device_id.clone())
+    let hlc = next_hlc(mut s)
+    let json = redspine_android_core.reader.build_annotation_delete_op(op_id.clone(), hlc, id)
+    s.outbox.push(redspine_android_core.reader.OutboxOp { op_id: op_id, json: json })
+    s.outbox_dirty = true
+    s.bookmark_error = ""
+    s.want_sync = true
+}
+
+fn update_jump_bookmark(mut s: AppState, annotation_id: str) {
+    if !s.reader_loaded { return }
+    let id = annotation_id.clone()
+    for i in 0..s.bookmarks.len() {
+        if s.bookmarks[i].annotation_id == id {
+            let a = s.bookmarks[i].clone()
+            match bookmark_page_for(s, a) {
+                .Some(page_idx) => {
+                    jump_reader_page(mut s, page_idx, "jump".clone())
+                    s.bookmark_panel_open = false
+                    s.bookmark_error = ""
+                }
+                .None => { s.bookmark_error = "Bookmark page is no longer available".clone() }
+            }
+            return
+        }
+    }
+    s.bookmark_error = "Bookmark not found".clone()
+}
+
+fn update_sync_pushed(mut s: AppState, resp: PushResponse) {
+    let removed_ids: Vec<str> = []
+    for a in resp.accepted { removed_ids.push(a.op_id.clone()) }
+    for a in resp.duplicates { removed_ids.push(a.op_id.clone()) }
+    for r in resp.rejected { removed_ids.push(r.op_id.clone()) }
+    let kept: Vec<redspine_android_core.reader.OutboxOp> = []
+    let old_len = s.outbox.len()
+    for i in 0..old_len {
+        let op = s.outbox[i]
+        if !redspine_android_core.reader.op_ids_contains(removed_ids.view_of(), op.op_id.clone()) {
+            kept.push(redspine_android_core.reader.OutboxOp { op_id: op.op_id.clone(), json: op.json.clone() })
+        }
+    }
+    let removed: u64 = s.outbox.len() - kept.len()
+    s.outbox = kept
+    if removed > 0u64 { s.outbox_dirty = true }
+    s.sync_valid = true
+    s.sync_offline = false
+    s.sync_error = ""
+    s.sync_seq = resp.server_seq
+    if resp.log_epoch.len > 0u64 { s.log_epoch = resp.log_epoch.clone() }
+    s.last_sync_result = "accepted ${resp.accepted.len()} dup ${resp.duplicates.len()} rejected ${resp.rejected.len()}"
+    if resp.rejected.len() > 0u64 {
+        s.last_sync_result.push(" (")
+        s.last_sync_result.push(resp.rejected[0].code.clone())
+        s.last_sync_result.push(")")
+    }
+    s.want_sync = s.outbox.len() > 0u64 && removed > 0u64
+}
