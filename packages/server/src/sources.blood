@@ -604,74 +604,6 @@ pub fn json_get_path(v: std.json.Value, path: str) -> Option<std.json.Value> {
     Option.Some(cur)
 }
 
-fn json_get_path_all_parts(v: std.json.Value, parts: Vec<str>, start: u64) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
-    if start >= parts.len() {
-        out.push(v.clone())
-        return out
-    }
-    let seg_raw: str = parts[start].trim().clone()
-    if seg_raw.len() == 0u64 { return out }
-    if std.text.ends_with(seg_raw.clone(), "[]") {
-        let base: str = seg_raw[0u64..seg_raw.len() - 2u64].trim().clone()
-        let child: std.json.Value = if base.len() == 0u64 {
-            v
-        } else {
-            match v {
-                .Object { .. } => {
-                    let child_opt: Option<std.json.Value> = try { Option.Some(v.get(base.clone())?) } catch { _ => Option.None }
-                    match child_opt {
-                        .Some(c) => c,
-                        .None => return out,
-                    }
-                },
-                _ => return out,
-            }
-        }
-        if !child.is_array() { return out }
-        let n: u64 = child.len()
-        for i in 0..n {
-            let item: std.json.Value = child.at(i) ?? std.json.Value.Null
-            let sub: Vec<std.json.Value> = json_get_path_all_parts(item, parts.clone(), start + 1u64)
-            for j in 0..sub.len() { out.push(sub[j].clone()) }
-        }
-        return out
-    }
-    if v.is_object() {
-        let seg_opt: Option<std.json.Value> = try { Option.Some(v.get(seg_raw.clone())?) } catch { _ => Option.None }
-        match seg_opt {
-            .Some(next) => {
-                let sub: Vec<std.json.Value> = json_get_path_all_parts(next, parts, start + 1u64)
-                for j in 0..sub.len() { out.push(sub[j].clone()) }
-            },
-            .None => (),
-        }
-    } else if v.is_array() {
-        let idx_opt: Option<u64> = try { Option.Some(std.num.parse_u64(seg_raw.clone())?) } catch { _ => Option.None }
-        match idx_opt {
-            .Some(idx) => {
-                let item_opt: Option<std.json.Value> = try { Option.Some(v.at(idx)?) } catch { _ => Option.None }
-                match item_opt {
-                    .Some(next) => {
-                        let sub: Vec<std.json.Value> = json_get_path_all_parts(next, parts, start + 1u64)
-                        for j in 0..sub.len() { out.push(sub[j].clone()) }
-                    },
-                    .None => (),
-                }
-            },
-            .None => (),
-        }
-    }
-    out
-}
-
-/// Path lookup supporting [] projection over arrays (e.g. attributes.tags[].attributes.name.en).
-pub fn json_get_path_all(v: std.json.Value, path: str) -> Vec<std.json.Value> {
-    if path.len() == 0u64 { return [v.clone()].to_vec() }
-    let parts: Vec<str> = path.split(".")
-    json_get_path_all_parts(v, parts, 0u64)
-}
-
 fn json_scalar_string(v: std.json.Value) -> Option<str> {
     match v {
         .Str { value } => Option.Some(value.clone()),
@@ -2090,33 +2022,6 @@ fn source_fetch_error_detail(e: SourceFetchError) -> str {
     }
 }
 
-/// Fetches the primary URL, then fallback mirrors in order. Returns aggregated details when all fail.
-pub fn fetch_source_text_candidates(urls: Vec<str>, allowed_hosts: Vec<str>, is_html: bool) -> Result<str, SourceFetchError>
-    needs { redspine_egress_tls.TlsNative, std.mem.Arena } {
-    if urls.len() == 0u64 {
-        return Result.Err(SourceFetchError.Request { detail: "no endpoint URL configured".clone() })
-    }
-    if urls.len() == 1u64 {
-        return fetch_source_text_typed(urls[0u64].clone(), allowed_hosts, is_html)
-    }
-    let notes = ""
-    for i in 0..urls.len() {
-        match fetch_source_text_typed(urls[i].clone(), allowed_hosts.clone(), is_html) {
-            .Ok(body) => return Result.Ok(body),
-            .Err(e) => {
-                if i > 0u64 { notes.push("; ") }
-                if i == 0u64 { notes.push("primary") } else {
-                    notes.push("fallback #")
-                    notes.push_u64(i)
-                }
-                notes.push(": ")
-                notes.push(source_fetch_error_detail(e))
-            },
-        }
-    }
-    Result.Err(SourceFetchError.Request { detail: "all source mirrors failed: ${notes}" })
-}
-
 /// Fetches a source endpoint with per-source persisted cookies, trying fallback mirrors in order.
 pub fn fetch_source_text_for(source: StoredSource, urls: Vec<str>, is_html: bool) -> Result<str, SourceFetchError>
     needs { sql.Db, std.sys.Clock, redspine_egress_tls.TlsNative, std.mem.Arena } {
@@ -2156,28 +2061,6 @@ pub fn fetch_source_text_for(source: StoredSource, urls: Vec<str>, is_html: bool
         }
     }
     Result.Err(SourceFetchError.Request { detail: "all source mirrors failed: ${notes}" })
-}
-
-/// Fetches an HTTPS URL with explicit JSON or HTML request headers, following up to 3
-/// allowlisted HTTPS redirects while enforcing source allowlist, SSRF rules and size caps.
-pub fn fetch_source_text_typed(url: str, allowed_hosts: Vec<str>, is_html: bool) -> Result<str, SourceFetchError>
-    needs { redspine_egress_tls.TlsNative, std.mem.Arena } {
-    let bytes: Vec<u8> = match fetch_source_bytes(url, allowed_hosts, SOURCE_FETCH_MAX_BYTES, fetch_headers_for(is_html)) {
-        .Ok(b) => b,
-        .Err(e) => return Result.Err(e),
-    }
-    let text: str = try {
-        std.text.from_utf8_slice(bytes.view_of())?
-    } catch {
-        _ => return Result.Err(SourceFetchError.InvalidUtf8),
-    }
-    Result.Ok(text)
-}
-
-/// Backward-compatible wrapper that fetches a JSON source endpoint by default.
-pub fn fetch_source_text(url: str, allowed_hosts: Vec<str>) -> Result<str, SourceFetchError>
-    needs { redspine_egress_tls.TlsNative, std.mem.Arena } {
-    fetch_source_text_typed(url, allowed_hosts, false)
 }
 
 /// Sniffs supported raster image formats from their magic bytes.
@@ -2274,18 +2157,6 @@ fn source_image_fetch_with_retry(
 pub fn fetch_source_image_with_user_agent(url: str, allowed_hosts: Vec<str>, ua_override: Option<str>) -> Result<(Vec<u8>, str), SourceFetchError>
     needs { redspine_egress_tls.TlsNative, std.mem.Arena } {
     fetch_source_image_with_headers(url, allowed_hosts, ua_override, Option.None)
-}
-
-/// Fetches an allowlisted HTTPS image for a stored source (honouring manifest.user_agent and manifest.referer).
-pub fn fetch_source_image_for(source: StoredSource, url: str) -> Result<(Vec<u8>, str), SourceFetchError>
-    needs { redspine_egress_tls.TlsNative, std.mem.Arena } {
-    fetch_source_image_with_headers(url, source.allowed_hosts.clone(), stored_source_user_agent(source), stored_source_referer(source))
-}
-
-/// Fetches an allowlisted HTTPS image and validates its magic bytes.
-pub fn fetch_source_image(url: str, allowed_hosts: Vec<str>) -> Result<(Vec<u8>, str), SourceFetchError>
-    needs { redspine_egress_tls.TlsNative, std.mem.Arena } {
-    fetch_source_image_with_user_agent(url, allowed_hosts, Option.None)
 }
 
 // ---------------------------------------------------------------------------
