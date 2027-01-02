@@ -63,12 +63,18 @@ All model files share `namespace redspine_client.model`; all UI files share `nam
 | `model_catalog.blood` | Catalog filtering, libraries/shelves, imports, work detail actions, updates/history |
 | `model_workbench.blood` | Desktop workbench (view mode, bulk selection, inspector, command palette) and response helpers |
 | `model_responses.blood` | `Model.handle_back` and HTTP response dispatch (`Model.on_response`) |
-| `ui.blood` | External image slot constants (`READER_SLOT_BASE/WINDOW`, `candidate_cover_slot`), `enum Msg`, `draw()`, `on()`, `covers_payload()`, and `begin_memo`/`end_memo` chrome regions (desktop nav, mobile topbar/bottom nav, fold rail) with explicit dependency stamps |
-| `ui_components.blood` | Formatters, Obsidian & Crimson style builders, badges, progress bars, cover cards, chrome/nav helpers |
-| `ui_work_catalog.blood` | Work chapters/metadata/tabs/action-bar/shelves/request panels + catalog toolbar/filters/strips |
-| `ui_sources_options.blood` | `SourceBrowse` screen, source series detail (metadata + grouped clickable tags), generic schema-v2 source filter sheet, and Options panels (reader/storage/privacy/app/sources) |
-| `ui_sheets.blood` | `ui_overlay_sheet`, confirm sheets, filter/manage/quick-actions/More sheets, command palette, notice rail, desktop table/inspector |
-| `ui_screens.blood` | Primary screens: Explore, Home dashboard, Library catalog, History, and Work Detail (plus personal/tracker panels) |
+| `ui.blood` | External image slot constants (`READER_SLOT_BASE/WINDOW`, `candidate_cover_slot`), `enum Msg`, `draw()`, `covers_payload()`, and `begin_memo`/`end_memo` chrome regions (desktop nav, mobile topbar/bottom nav, fold rail) with explicit dependency stamps |
+| `ui_on.blood` | Message handler `on()` split out of `ui.blood` (all `Msg` actions and side-effect dispatch) |
+| `ui_components.blood` | Formatters, Obsidian & Crimson style builders, shared panel/chip/cover/hit-target style helpers, `UiStyles`, badges, progress bars, cover cards, chrome/nav helpers |
+| `ui_work_detail_screen.blood` | Work Detail screen: hero, overview/metadata, reading/tracking panels, shelves and request sections |
+| `ui_work_catalog.blood` | Work chapters/metadata/tabs/action-bar/shelves/request panels |
+| `ui_catalog_browse.blood` | Catalog toolbar, filters/sorts, generic facet filter grids and strips |
+| `ui_source_browse.blood` | `SourceBrowse` screen, source series cover/detail (metadata + grouped clickable tags), generic schema-v2 source filter sheet |
+| `ui_sources_options.blood` | Options hub/panels (reader/storage/privacy/app/sources) and source plugin management |
+| `ui_sheets.blood` | `ui_overlay_sheet`, confirm sheets, filter/manage/quick-actions/More sheets, command palette, notice rail |
+| `ui_inspector.blood` | Library books table, physical/digital lines, catalog inspector |
+| `ui_explore.blood` | Explore screen (media kinds, sources, authors/genres indexes) |
+| `ui_home_library.blood` | Home dashboard and Library catalog screens (continue reading, rails, cards) |
 | `ui_updates.blood` | Mihon-style Updates feed: grouped date rows, cover metadata, collapsible filter/upcoming panels and row download actions |
 | `ui_reader.blood` | Shared manga, webtoon, and light-novel chapter reader screen and fullscreen overlay HUD |
 | `theme.blood` | Obsidian & Crimson color/spacing/radius tokens (source of truth for `DESIGN.md`) |
