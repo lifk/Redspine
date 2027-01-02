@@ -88,20 +88,10 @@ STEP_LOG="$LOG_DIR/steps.log"
 STEP_TIMEOUT="${M2_STEP_TIMEOUT:-300}"
 TOTAL_START=$(date +%s)
 
-run_step() {
-  local name="$1"; shift
+report_step() {
+  local name="$1" start="$2" end="$3" rc="$4"
   local out="$LOG_DIR/${name}.log"
-  local start end elapsed rc=0
-  start=$(date +%s)
-  if [ "$STEP_TIMEOUT" -gt 0 ] 2>/dev/null && command -v timeout >/dev/null 2>&1; then
-    timeout --signal=TERM --kill-after=10s "${STEP_TIMEOUT}s" "$@" > "$out" 2>&1
-    rc=$?
-  else
-    "$@" > "$out" 2>&1
-    rc=$?
-  fi
-  end=$(date +%s)
-  elapsed=$((end - start))
+  local elapsed=$((end - start))
   if [ "$rc" -eq 0 ]; then
     PASS=$((PASS + 1))
     printf 'PASS %-32s %4ss %s\n' "$name" "$elapsed" "$(grep -E 'ok: workspace checks|ok: check|ok listed=|ok: agent docs check|ok: architecture check|ok: script syntax|ok: test inventory|SUMMARY:|METADATA_LIVE_TESTS|INGEST_LIVE_TESTS|ACQUIRE_LIVE_TESTS|BACKUP_TEST_OK|CALIBRE_TEST_OK|TLS_LIVE_TESTS|WEB REAL SMOKE OK|^ok: built' "$out" | tail -1)" | tee -a "$STEP_LOG"
@@ -114,6 +104,63 @@ run_step() {
     fi
     tail -25 "$out" | sed 's/^/  | /' | tee -a "$STEP_LOG"
   fi
+}
+
+run_step() {
+  local name="$1"; shift
+  local out="$LOG_DIR/${name}.log"
+  local start end rc=0
+  start=$(date +%s)
+  if [ "$STEP_TIMEOUT" -gt 0 ] 2>/dev/null && command -v timeout >/dev/null 2>&1; then
+    timeout --signal=TERM --kill-after=10s "${STEP_TIMEOUT}s" "$@" > "$out" 2>&1
+    rc=$?
+  else
+    "$@" > "$out" 2>&1
+    rc=$?
+  fi
+  end=$(date +%s)
+  report_step "$name" "$start" "$end" "$rc"
+}
+
+BG_PIDS=()
+BG_NAMES=()
+start_bg_step() {
+  local name="$1"; shift
+  local out="$LOG_DIR/${name}.log"
+  local status="$LOG_DIR/${name}.status"
+  (
+    local start end rc=0
+    start=$(date +%s)
+    if [ "$STEP_TIMEOUT" -gt 0 ] 2>/dev/null && command -v timeout >/dev/null 2>&1; then
+      timeout --signal=TERM --kill-after=10s "${STEP_TIMEOUT}s" "$@" > "$out" 2>&1
+      rc=$?
+    else
+      "$@" > "$out" 2>&1
+      rc=$?
+    fi
+    end=$(date +%s)
+    echo "$start $end $rc" > "$status"
+  ) &
+  BG_PIDS+=("$!")
+  BG_NAMES+=("$name")
+}
+
+wait_bg_steps() {
+  local i name pid start end rc
+  for i in "${!BG_PIDS[@]}"; do
+    pid="${BG_PIDS[$i]}"
+    name="${BG_NAMES[$i]}"
+    wait "$pid" || true
+    if [ -f "$LOG_DIR/${name}.status" ]; then
+      read -r start end rc < "$LOG_DIR/${name}.status"
+      report_step "$name" "$start" "$end" "$rc"
+    else
+      FAIL=$((FAIL + 1))
+      printf 'FAIL %-32s crashed before status (see %s)\n' "$name" "$LOG_DIR/${name}.log" | tee -a "$STEP_LOG"
+    fi
+  done
+  BG_PIDS=()
+  BG_NAMES=()
 }
 
 # Static + fast unit gates first so regressions fail before expensive builds.
@@ -150,17 +197,19 @@ if [ "$FAST" != "1" ]; then
   CALIBRE_PORT="${TEST_PORTS[5]}"
   METADATA_PORT="${TEST_PORTS[6]}"
 
-  run_step egress_live_tls bash -c "cd packages/egress && python3 scripts/tls_live_test.py"
-  run_step server_live_contract python3 packages/server/live_test.py --binary "$SERVER_BIN" --port "$CONTRACT_PORT"
-  run_step server_live_sync python3 packages/server/live_sync_test.py --binary "$SERVER_BIN" --port "$SYNC_PORT"
-  run_step server_live_ingest python3 packages/server/live_ingest_test.py --binary "$SERVER_BIN" --port "$INGEST_PORT"
-  run_step server_live_acquire python3 packages/server/live_acquire_test.py --binary "$SERVER_BIN" --port "$ACQUIRE_PORT"
-  run_step backup_restore python3 scripts/backup_test.py --binary "$SERVER_BIN" --port "$BACKUP_PORT" --backup-bin "$BACKUP_BIN"
-  run_step calibre_import python3 scripts/calibre_test.py --binary "$SERVER_BIN" --port "$CALIBRE_PORT"
+  # Live suites use independent temp DBs, ports and evidence files; run concurrently.
+  start_bg_step egress_live_tls bash -c "cd packages/egress && python3 scripts/tls_live_test.py"
+  start_bg_step server_live_contract python3 packages/server/live_test.py --binary "$SERVER_BIN" --port "$CONTRACT_PORT"
+  start_bg_step server_live_sync python3 packages/server/live_sync_test.py --binary "$SERVER_BIN" --port "$SYNC_PORT"
+  start_bg_step server_live_ingest python3 packages/server/live_ingest_test.py --binary "$SERVER_BIN" --port "$INGEST_PORT"
+  start_bg_step server_live_acquire python3 packages/server/live_acquire_test.py --binary "$SERVER_BIN" --port "$ACQUIRE_PORT"
+  start_bg_step backup_restore python3 scripts/backup_test.py --binary "$SERVER_BIN" --port "$BACKUP_PORT" --backup-bin "$BACKUP_BIN"
+  start_bg_step calibre_import python3 scripts/calibre_test.py --binary "$SERVER_BIN" --port "$CALIBRE_PORT"
   if [ "${REDSPINE_SKIP_PUBLIC:-0}" != "1" ]; then
-    run_step server_live_metadata python3 packages/server/live_metadata_test.py --binary "$SERVER_BIN" --port "$METADATA_PORT"
+    start_bg_step server_live_metadata python3 packages/server/live_metadata_test.py --binary "$SERVER_BIN" --port "$METADATA_PORT"
   fi
-  run_step web_real_smoke python3 packages/web/scripts/web_real_smoke.py
+  start_bg_step web_real_smoke python3 packages/web/scripts/web_real_smoke.py
+  wait_bg_steps
 fi
 
 if [ "${REDSPINE_SKIP_ANDROID:-0}" != "1" ]; then

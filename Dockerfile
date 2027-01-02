@@ -10,14 +10,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* /tmp/llvm.sh
 ENV BLOOD_CC=clang-22
 WORKDIR /src
-COPY . .
-ARG REDSPINE_VERSION_NAME=
-ARG REDSPINE_COMMIT_COUNT=
+# Install the pinned toolchain in its own layer so it survives source changes.
+COPY .blood-version /src/.blood-version
 RUN BLOOD_VERSION="$(cat .blood-version)" \
     && curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install-blood.sh \
     && sh /tmp/install-blood.sh --version "$BLOOD_VERSION" --root /opt/blood \
-    && /opt/blood/bin/blood --version \
-    && /opt/blood/bin/blood pkg fetch \
+    && rm -f /tmp/install-blood.sh \
+    && /opt/blood/bin/blood --version
+COPY . .
+ARG REDSPINE_VERSION_NAME=
+ARG REDSPINE_COMMIT_COUNT=
+RUN /opt/blood/bin/blood pkg fetch \
     && REDSPINE_VERSION_NAME="${REDSPINE_VERSION_NAME}" REDSPINE_COMMIT_COUNT="${REDSPINE_COMMIT_COUNT}" BLOOD_BIN=/opt/blood/bin/blood bash scripts/build-server.sh --release redspine_server.main -o /out/redspine-server \
     && /opt/blood/bin/blood build --release redspine_cli.backup.main -o /out/redspine-backup
 
