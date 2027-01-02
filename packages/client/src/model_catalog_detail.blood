@@ -1,0 +1,817 @@
+/// Catalog filtering, libraries/shelves, imports, work detail actions, and updates/history. (part 3: model_catalog).
+namespace redspine_client.model
+
+pub fn Model.share_download(mut m: Model) {
+    if m.platform != .AndroidApp { return }
+    if m.download_saved_uri.len() == 0u64 { return }
+    m.download_error = ""
+    m.want_share_download = true
+}
+
+fn Model.on_download(mut m: Model, status: u32, body: str) {
+    m.download_busy = false
+    m.want_share_download = false
+    if status == 200u32 {
+        let saved_name = ""
+        let saved_uri = ""
+        let parsed = try { std.json.Value.parse(body)? } catch { _ => std.json.Value.Null }
+        if parsed is .Object {
+            saved_name = field_str(parsed, "name")
+            saved_uri = field_str(parsed, "uri")
+        }
+        if saved_uri.len() > 0u64 {
+            m.download_saved_name = saved_name.clone()
+            m.download_saved_uri = saved_uri.clone()
+            if saved_name.len() > 0u64 {
+                m.download_notice = "Saved ${saved_name} to Downloads"
+            } else {
+                m.download_notice = "Saved to Downloads"
+            }
+        } else {
+            m.download_saved_name = ""
+            m.download_saved_uri = ""
+            m.download_notice = "Download started — check your browser downloads."
+        }
+        m.download_error = ""
+        let dnotice = m.download_notice.clone()
+        if dnotice.len() > 0u64 { m.notify_done(dnotice) }
+        return
+    }
+    m.download_notice = ""
+    m.download_saved_name = ""
+    m.download_saved_uri = ""
+    m.download_error = problem_message(status, body, "Could not start the download")
+}
+
+pub fn Model.add_physical_copy(mut m: Model) {
+    if m.copy_action_busy || m.work_detail_id.len() == 0 { return }
+    m.copy_action_busy = true
+    m.copy_error = ""
+    m.copy_notice = ""
+    let body = add_copy_body()
+    let path = work_copies_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("POST", path, body, m.csrf, .AddCopy)
+    if req_id == 0u64 {
+        m.copy_action_busy = false
+        m.copy_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.select_copy(mut m: Model, id: str, ownership: str, condition: str, location: str, notes: str, lent_to: str) {
+    m.selected_copy_id = id.clone()
+    m.copy_edit_ownership = ownership.clone()
+    m.copy_edit_condition = condition.clone()
+    m.copy_edit_location = location.clone()
+    m.copy_edit_notes = notes.clone()
+    m.copy_edit_lent_to = lent_to.clone()
+    m.copy_error = ""
+    m.copy_notice = ""
+}
+
+pub fn Model.cancel_copy_edit(mut m: Model) {
+    m.selected_copy_id = ""
+    m.copy_edit_ownership = ""
+    m.copy_edit_condition = ""
+    m.copy_edit_location = ""
+    m.copy_edit_notes = ""
+    m.copy_edit_lent_to = ""
+    m.copy_error = ""
+    m.copy_notice = ""
+}
+
+pub fn Model.save_copy_edit(mut m: Model) {
+    if m.copy_action_busy || m.selected_copy_id.len() == 0 { return }
+    m.copy_action_busy = true
+    m.copy_error = ""
+    m.copy_notice = ""
+    let body = copy_edit_body(m.copy_edit_ownership, m.copy_edit_condition, m.copy_edit_location, m.copy_edit_notes, m.copy_edit_lent_to)
+    let path = copy_path(m.selected_copy_id)
+    let req_id = m.outbox.enqueue("PATCH", path, body, m.csrf, .SaveCopy)
+    if req_id == 0u64 {
+        m.copy_action_busy = false
+        m.copy_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.work_detail_is_external(m: Model) -> bool {
+    match m.work_detail.clone() {
+        .Some(w) => w.source_id.trim().len() > 0u64,
+        .None => false,
+    }
+}
+
+pub fn Model.reload_work_detail(mut m: Model) {
+    if m.work_detail_loading || m.work_detail_id.len() == 0 { return }
+    m.work_detail_loading = true
+    m.work_detail_error = ""
+    let path = work_detail_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .WorkDetail)
+    if req_id == 0u64 {
+        m.work_detail_loading = false
+        m.work_detail_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_work_detail(mut m: Model) {
+    m.reload_work_detail()
+}
+
+pub fn Model.save_work_edit(mut m: Model) {
+    if m.work_edit_busy || m.work_detail_id.len() == 0 { return }
+    let err = validate_add(m.work_edit_title, m.work_edit_authors)
+    if err.len() > 0 {
+        m.work_edit_error = err
+        return
+    }
+    m.work_edit_busy = true
+    m.work_edit_error = ""
+    m.work_edit_notice = ""
+    let current_kind = m.current_media_kind()
+    let draft_kind = normalize_media_kind(m.work_media_kind_draft)
+    let kind_change = if draft_kind != current_kind { draft_kind.clone() } else { "".clone() }
+    let body = work_patch_body_rich(m.work_edit_title, m.work_edit_authors, m.work_edit_subtitle, m.work_edit_description, kind_change, m.work_edit_artist, m.work_edit_publication_status, m.work_edit_language, m.work_edit_original_language, m.work_edit_content_rating, m.work_edit_external_links, m.work_edit_alt_titles, m.work_edit_genres)
+    let path = work_detail_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("PATCH", path, body, m.csrf, .SaveWork)
+    if req_id == 0u64 {
+        m.work_edit_busy = false
+        m.work_edit_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.toggle_work_actions(mut m: Model) {
+    if !m.work_actions_open && !m.app_external_tracking && !m.external_tracking_pref_set && !m.tracker_status_loading && m.tracker_status.is_none() {
+        m.refresh_tracker_status()
+    }
+    m.work_actions_open = !m.work_actions_open
+    if m.work_actions_open { m.work_chapters_sheet_open = false }
+}
+
+pub fn Model.toggle_work_description(mut m: Model) {
+    m.work_description_expanded = !m.work_description_expanded
+}
+
+pub fn Model.open_work_chapters_sheet(mut m: Model) {
+    if m.screen != .WorkDetail { return }
+    m.work_actions_open = false
+    m.work_shelves_open = false
+    m.work_info_sheet = ""
+    m.work_chapters_sheet_open = true
+}
+
+pub fn Model.close_work_chapters_sheet(mut m: Model) {
+    m.work_chapters_sheet_open = false
+}
+
+pub fn Model.toggle_external_tracking(mut m: Model) {
+    m.app_external_tracking = !m.app_external_tracking
+    m.external_tracking_pref_set = true
+    m.reader_prefs.app_reader_prefs_dirty = true
+    if m.app_external_tracking {
+        if !m.tracker_status_loading && m.tracker_status.is_none() { m.refresh_tracker_status() }
+    } else if m.work_info_sheet == "tracker" {
+        m.work_info_sheet = ""
+    }
+    m.view_rev = m.view_rev + 1u64
+}
+
+pub fn Model.open_work_info_sheet(mut m: Model, sheet: str) {
+    if m.screen != .WorkDetail { return }
+    let name = sheet.trim().clone()
+    if name == "personal" {
+        m.work_actions_open = false
+        m.work_shelves_open = false
+        m.work_chapters_sheet_open = false
+        m.work_info_sheet = "personal".clone()
+        if !m.work_personal_loaded && !m.work_personal_loading { m.request_work_personal() }
+        m.view_rev = m.view_rev + 1u64
+    } else if name == "tracker" && m.app_external_tracking {
+        m.work_actions_open = false
+        m.work_shelves_open = false
+        m.work_chapters_sheet_open = false
+        m.work_info_sheet = "tracker".clone()
+        if !m.work_tracker_loaded && !m.work_tracker_loading { m.request_work_tracker() }
+        m.view_rev = m.view_rev + 1u64
+    }
+}
+
+pub fn Model.close_work_info_sheet(mut m: Model) {
+    m.work_info_sheet = ""
+    m.view_rev = m.view_rev + 1u64
+}
+
+pub fn Model.request_work_personal(mut m: Model) {
+    if m.work_detail_id.len() == 0u64 { return }
+    if m.work_personal_loading { return }
+    m.work_personal_loading = true
+    m.work_personal_error = ""
+    let path = work_personal_path(m.work_detail_id.clone())
+    let req_id = m.outbox.enqueue("GET", path, "", "", .WorkPersonal)
+    if req_id == 0u64 {
+        m.work_personal_loading = false
+        m.work_personal_error = "A request is already in progress"
+    }
+}
+
+fn model_apply_personal(mut m: Model, p: WorkPersonal) {
+    m.personal_status = p.status.clone()
+    m.personal_score = p.score
+    m.personal_notes = p.notes.clone()
+    m.personal_draft_tags.clear()
+    for i in 0..p.tags.len() {
+        m.personal_draft_tags.push(p.tags[i].name.clone())
+    }
+    m.work_personal = .Some(p.clone())
+}
+
+pub fn Model.set_personal_status(mut m: Model, status: str) {
+    m.personal_status = status.trim().clone()
+    m.work_personal_error = ""
+}
+
+pub fn Model.set_personal_score(mut m: Model, score: u64) {
+    if score > 10u64 { return }
+    m.personal_score = score
+    m.work_personal_error = ""
+}
+
+pub fn Model.set_personal_notes(mut m: Model, value: str) {
+    m.personal_notes = value.clone()
+    m.work_personal_error = ""
+}
+
+pub fn Model.set_personal_tag_input(mut m: Model, value: str) {
+    m.personal_tag_input = value.clone()
+    m.work_personal_error = ""
+}
+
+pub fn Model.add_personal_tag_draft(mut m: Model) {
+    let name = m.personal_tag_input.trim().clone()
+    if name.len() == 0u64 { return }
+    if name.len() > 60u64 {
+        m.work_personal_error = "Tag names must be at most 60 characters"
+        return
+    }
+    if m.personal_draft_tags.len() >= 20u64 {
+        m.work_personal_error = "At most 20 tags are allowed per book"
+        return
+    }
+    let norm = std.text.ascii_lower_str(name.clone())
+    for i in 0..m.personal_draft_tags.len() {
+        if std.text.ascii_lower_str(m.personal_draft_tags[i].clone()) == norm {
+            m.personal_tag_input = ""
+            m.work_personal_error = "Tag is already attached"
+            return
+        }
+    }
+    m.personal_draft_tags.push(name)
+    m.personal_tag_input = ""
+    m.work_personal_error = ""
+}
+
+pub fn Model.remove_personal_tag_draft(mut m: Model, name: str) {
+    let norm = std.text.ascii_lower_str(name.trim().clone())
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..m.personal_draft_tags.len() {
+        if std.text.ascii_lower_str(m.personal_draft_tags[i].clone()) != norm {
+            out.push(m.personal_draft_tags[i].clone())
+        }
+    }
+    m.personal_draft_tags = move out
+    m.work_personal_error = ""
+}
+
+pub fn Model.save_work_personal(mut m: Model) {
+    if m.work_personal_busy || m.work_detail_id.len() == 0u64 { return }
+    m.work_personal_busy = true
+    m.work_personal_error = ""
+    m.work_personal_notice = ""
+    let body = work_personal_body(m.personal_status, m.personal_score, m.personal_notes, m.personal_draft_tags.clone())
+    let path = work_personal_path(m.work_detail_id.clone())
+    let req_id = m.outbox.enqueue("PATCH", path, body, m.csrf.clone(), .SavePersonal)
+    if req_id == 0u64 {
+        m.work_personal_busy = false
+        m.work_personal_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.set_work_edit_field(mut m: Model, field: str, value: str) {
+    if field == "artist" { m.work_edit_artist = value.clone() }
+    else if field == "publication_status" { m.work_edit_publication_status = value.clone() }
+    else if field == "language" { m.work_edit_language = value.clone() }
+    else if field == "original_language" { m.work_edit_original_language = value.clone() }
+    else if field == "content_rating" { m.work_edit_content_rating = value.clone() }
+    else if field == "external_links" { m.work_edit_external_links = value.clone() }
+    else if field == "alt_titles" { m.work_edit_alt_titles = value.clone() }
+    else if field == "genres" { m.work_edit_genres = value.clone() }
+    m.work_edit_error = ""
+}
+
+pub fn Model.toggle_work_edit_genre(mut m: Model, genre_name: str) {
+    let g = genre_name.trim().clone()
+    if g.len() == 0u64 { return }
+    let norm = std.text.ascii_lower_str(g.clone())
+    let current = split_authors(m.work_edit_genres.clone())
+    let out: Vec<str> = Vec.new<str>()
+    let found = false
+    for i in 0..current.len() {
+        if std.text.ascii_lower_str(current[i].clone()) == norm { found = true } else { out.push(current[i].clone()) }
+    }
+    if !found { out.push(g) }
+    m.work_edit_genres = join_authors(out)
+    m.work_edit_error = ""
+}
+
+pub fn Model.enter_history(mut m: Model) {
+    m.more_open = false
+    m.palette_open = false
+    m.manage_mode = true
+    m.screen = .History
+    m.view_rev = m.view_rev + 1u64
+    m.history_error = ""
+    m.history_notice = ""
+    m.history_clear_confirm = false
+    m.history_search_open = false
+    m.refresh_history()
+}
+
+pub fn Model.refresh_history(mut m: Model) {
+    if m.history_loading { return }
+    m.history_loading = true
+    m.history_loading_more = false
+    m.history_error = ""
+    m.history_notice = ""
+    let path = reading_history_path(m.history_query.clone(), Option.None, 50u64)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .HistoryList)
+    if req_id == 0u64 {
+        m.history_loading = false
+        m.history_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.toggle_history_search(mut m: Model) {
+    m.history_search_open = !m.history_search_open
+}
+
+pub fn history_cover_url(e: HistoryEntry) -> str {
+    if e.entry_kind == "source" || e.work_id.len() == 0u64 {
+        return source_image_proxy_url(e.source_id.clone(), e.cover_url.clone())
+    }
+    e.cover_url.clone()
+}
+
+pub fn Model.submit_history_search(mut m: Model) {
+    m.history_loading = false
+    m.refresh_history()
+}
+
+pub fn Model.load_more_history(mut m: Model) {
+    if m.history_loading || m.history_loading_more { return }
+    let before = m.history_next_before
+    if before is .None { return }
+    m.history_loading = true
+    m.history_loading_more = true
+    m.history_error = ""
+    let path = reading_history_path(m.history_query.clone(), before, 50u64)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .HistoryList)
+    if req_id == 0u64 {
+        m.history_loading = false
+        m.history_loading_more = false
+        m.history_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.delete_history_entry(mut m: Model, id: str) {
+    if id.len() == 0u64 || m.history_busy_id.len() > 0u64 { return }
+    m.history_busy_id = id.clone()
+    m.history_error = ""
+    m.history_notice = ""
+    let path = reading_history_delete_path(id)
+    let req_id = m.outbox.enqueue("DELETE", path, "", m.csrf.clone(), .HistoryDelete)
+    if req_id == 0u64 {
+        m.history_busy_id = ""
+        m.history_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.ask_clear_history(mut m: Model) {
+    m.history_clear_confirm = true
+}
+
+pub fn Model.cancel_clear_history(mut m: Model) {
+    m.history_clear_confirm = false
+}
+
+pub fn Model.confirm_clear_history(mut m: Model) {
+    m.history_clear_confirm = false
+    if m.history_busy_id.len() > 0u64 { return }
+    m.history_busy_id = "clear".clone()
+    m.history_error = ""
+    m.history_notice = ""
+    let req_id = m.outbox.enqueue("DELETE", redspine_protocol.path_of(redspine_protocol.ROUTE_READING_HISTORY_CLEAR), "", m.csrf.clone(), .HistoryClear)
+    if req_id == 0u64 {
+        m.history_busy_id = ""
+        m.history_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.enter_updates(mut m: Model) {
+    m.more_open = false
+    m.palette_open = false
+    m.manage_mode = true
+    m.screen = .Updates
+    m.view_rev = m.view_rev + 1u64
+    m.updates_error = ""
+    m.updates_notice = ""
+    m.updates_filters_open = false
+    m.updates_upcoming_open = false
+    m.refresh_updates()
+}
+
+pub fn Model.toggle_updates_filters(mut m: Model) {
+    m.updates_filters_open = !m.updates_filters_open
+}
+
+pub fn Model.toggle_updates_upcoming(mut m: Model) {
+    m.updates_upcoming_open = !m.updates_upcoming_open
+}
+
+pub fn Model.clear_updates_filters(mut m: Model) {
+    m.updates_filter_unread = false
+    m.updates_filter_kind = ""
+    m.updates_filter_source = ""
+    m.updates_filter_downloaded = false
+}
+
+pub fn active_updates_filter_count(m: Model) -> u64 {
+    let n = 0u64
+    if m.updates_filter_unread { n += 1u64 }
+    if m.updates_filter_kind.len() > 0u64 { n += 1u64 }
+    if m.updates_filter_source.len() > 0u64 { n += 1u64 }
+    if m.updates_filter_downloaded { n += 1u64 }
+    n
+}
+
+pub fn Model.refresh_updates(mut m: Model) {
+    if m.updates_loading { return }
+    m.updates_loading = true
+    m.updates_loading_more = false
+    m.updates_error = ""
+    let path = updates_path(100u64, Option.None, false, "")
+    let req_id = m.outbox.enqueue("GET", path, "", "", .UpdatesList)
+    if req_id == 0u64 {
+        m.updates_loading = false
+        m.updates_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.load_more_updates(mut m: Model) {
+    if m.updates_loading || m.updates_loading_more { return }
+    let before = m.updates_next_before
+    if before is .None { return }
+    m.updates_loading = true
+    m.updates_loading_more = true
+    m.updates_error = ""
+    let path = updates_path(100u64, before, false, "")
+    let req_id = m.outbox.enqueue("GET", path, "", "", .UpdatesList)
+    if req_id == 0u64 {
+        m.updates_loading = false
+        m.updates_loading_more = false
+        m.updates_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_updates_sources(mut m: Model) {
+    if m.updates_refreshing { return }
+    m.updates_refreshing = true
+    m.updates_error = ""
+    m.updates_notice = ""
+    let path = sources_refresh_chapters_path()
+    let req_id = m.outbox.enqueue("POST", path, "", m.csrf.clone(), .SourcesRefreshAll)
+    if req_id == 0u64 {
+        m.updates_refreshing = false
+        m.updates_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.mark_update_read(mut m: Model, id: str, read: bool) {
+    if id.len() == 0u64 || m.updates_busy_id.len() > 0u64 { return }
+    m.updates_busy_id = id.clone()
+    m.updates_pending_read = read
+    m.updates_error = ""
+    m.updates_notice = ""
+    let body = update_read_body(read)
+    let path = update_path(id)
+    let req_id = m.outbox.enqueue("PATCH", path, body, m.csrf.clone(), .UpdateRead)
+    if req_id == 0u64 {
+        m.updates_busy_id = ""
+        m.updates_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.mark_all_updates_read(mut m: Model) {
+    if m.updates_busy_id.len() > 0u64 { return }
+    m.updates_busy_id = "all".clone()
+    m.updates_error = ""
+    m.updates_notice = ""
+    let req_id = m.outbox.enqueue("POST", redspine_protocol.path_of(redspine_protocol.ROUTE_UPDATES_READ_ALL), "", m.csrf.clone(), .UpdatesReadAll)
+    if req_id == 0u64 {
+        m.updates_busy_id = ""
+        m.updates_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.resume_history_entry(mut m: Model, work_id: str, chapter_id: str) {
+    let wid = work_id.trim().clone()
+    if wid.len() == 0u64 { return }
+    let cid = chapter_id.trim().clone()
+    if m.work_detail_id == wid && m.work_detail_loaded && m.work_detail.is_some() {
+        if cid.len() > 0u64 {
+            let found = false
+            for i in 0..m.work_chapters.len() {
+                if m.work_chapters[i].id == cid { found = true }
+            }
+            if found {
+                m.open_chapter_reader(cid)
+                return
+            }
+        }
+        m.pending_reader_chapter_id = cid
+        m.refresh_work_chapters()
+        return
+    }
+    m.open_work(wid)
+    m.pending_reader_chapter_id = cid
+}
+
+pub fn Model.resume_source_history_entry(mut m: Model, entry_id: str) {
+    let eid = entry_id.trim().clone()
+    if eid.len() == 0u64 { return }
+    let found = false
+    let e: HistoryEntry = HistoryEntry {}
+    for i in 0..m.history_items.len() {
+        if m.history_items[i].id == eid { e = m.history_items[i].clone(); found = true; break }
+    }
+    if !found { return }
+    let sid = e.source_id.trim().clone()
+    let series = e.series_id.trim().clone()
+    let cid = e.chapter_id.trim().clone()
+    if sid.len() == 0u64 || series.len() == 0u64 || cid.len() == 0u64 { return }
+    let changed = m.source_active_id != sid || m.source_selected_remote_id != series
+    m.source_active_id = sid.clone()
+    m.source_selected_remote_id = series.clone()
+    m.source_add_error = ""
+    if changed {
+        m.source_chapters.clear()
+        m.source_chapters_remote_id = ""
+        m.source_chapters_error = ""
+        m.source_detail = Option.None
+        m.source_detail_remote_id = ""
+        m.source_detail_busy = false
+        m.source_detail_error = ""
+    }
+    let mut_label = e.chapter_label.trim().clone()
+    if mut_label.len() == 0u64 { mut_label = "Chapter".clone() }
+    let mut_title = e.title.trim().clone()
+    if mut_title.len() == 0u64 { mut_title = series.clone() }
+    let resume = if e.status == "reading" { e.page_index } else { 0u64 }
+    m.open_source_preview_reader(sid, series, cid, mut_label, mut_title, e.cover_url.clone(), e.media_kind.clone(), resume, 0.0)
+}
+
+pub fn Model.open_update_entry(mut m: Model, work_id: str, chapter_id: str, update_id: str) {
+    let mark = update_id.trim().len() > 0u64
+    if mark {
+        for i in 0..m.updates_items.len() {
+            if m.updates_items[i].id == update_id && !m.updates_items[i].read {
+                m.mark_update_read(update_id.clone(), true)
+            }
+        }
+    }
+    m.resume_history_entry(work_id, chapter_id)
+}
+
+pub fn Model.filtered_updates(m: Model) -> Vec<UpdateEntry> {
+    let out: Vec<UpdateEntry> = Vec.new<UpdateEntry>()
+    for i in 0..m.updates_items.len() {
+        let e = m.updates_items[i].clone()
+        if m.updates_filter_unread && e.read { continue }
+        if m.updates_filter_kind.len() > 0u64 && e.media_kind != m.updates_filter_kind { continue }
+        if m.updates_filter_source.len() > 0u64 && e.source_id != m.updates_filter_source { continue }
+        if m.updates_filter_downloaded && !offline_is_downloaded(m, e.chapter_id.clone()) { continue }
+        out.push(e)
+    }
+    out
+}
+
+fn updates_date_parts(ms: i64) -> (i64, i64, i64) {
+    if ms <= 0i64 { return (0i64, 0i64, 0i64) }
+    let secs = ms / 1000i64
+    let z = secs / 86400i64 + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y2 = if m <= 2i64 { y + 1i64 } else { y }
+    (y2, m, d)
+}
+
+pub fn updates_date_slash(ms: i64) -> str {
+    let parts = updates_date_parts(ms)
+    let y = parts.0
+    let m = parts.1
+    let d = parts.2
+    if y <= 0i64 { return "Unknown date".clone() }
+    let out = ""
+    if d < 10i64 { out.push("0") }
+    out.push_u64(d.to_u64())
+    out.push("/")
+    if m < 10i64 { out.push("0") }
+    out.push_u64(m.to_u64())
+    out.push("/")
+    out.push_u64(y.to_u64())
+    out
+}
+
+pub fn updates_day_label(ms: i64, now_ms: i64) -> str {
+    if ms <= 0i64 { return "Unknown date".clone() }
+    if now_ms > 0i64 {
+        let today = now_ms / 86_400_000i64
+        let day = ms / 86_400_000i64
+        let diff = today - day
+        if diff == 0i64 { return "Today".clone() }
+        if diff == 1i64 { return "Yesterday".clone() }
+    }
+    updates_date_slash(ms)
+}
+
+pub fn updates_relative_time(ms: i64, now_ms: i64) -> str {
+    if ms <= 0i64 { return "never".clone() }
+    if now_ms <= 0i64 { return "recently".clone() }
+    let mut_diff = now_ms - ms
+    if mut_diff < 0i64 { mut_diff = 0i64 }
+    let secs = mut_diff / 1000i64
+    if secs < 60i64 { return "just now".clone() }
+    let mins = secs / 60i64
+    if mins < 60i64 {
+        if mins == 1i64 { return "1 minute ago".clone() }
+        return "${mins} minutes ago"
+    }
+    let hours = mins / 60i64
+    if hours < 24i64 {
+        if hours == 1i64 { return "1 hour ago".clone() }
+        return "${hours} hours ago"
+    }
+    let days = hours / 24i64
+    if days == 1i64 { return "1 day ago".clone() }
+    "${days} days ago"
+}
+
+pub fn Model.request_work_reading(mut m: Model) {
+    if m.work_detail_id.len() == 0 { return }
+    m.work_reading_loading = true
+    m.work_reading_error = ""
+    let path = work_reading_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .WorkReading)
+    if req_id == 0u64 {
+        m.work_reading_loading = false
+        m.work_reading_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.reset_chapter_state(mut m: Model) {
+    m.work_chapters.clear()
+    m.work_chapters_loading = false
+    m.work_chapters_loaded = false
+    m.work_chapters_error = ""
+    m.work_next_chapter_id = ""
+    m.work_media_kind_draft = ""
+    m.new_chapter_number = ""
+    m.new_chapter_label = ""
+    m.new_chapter_title = ""
+    m.chapter_busy = false
+    m.chapter_error = ""
+    m.chapter_pending_id = ""
+    m.chapter_pending_status = ""
+    m.chapter_batch_ids.clear()
+    m.chapter_batch_status = ""
+    m.chapter_press_id = ""
+    m.chapter_press_x = 0.0
+    m.chapter_press_y = 0.0
+    m.chapter_press_moved = false
+    m.chapter_press_fired = false
+    m.chapter_click_suppressed = false
+    m.chapter_press_token = m.chapter_press_token + 1u64
+    m.chapter_select_mode = false
+    m.selected_chapter_ids.clear()
+    m.chapter_filter = "all".clone()
+    m.chapter_sort = ""
+    m.work_chapters_newest_first = true
+    m.chapter_search = ""
+    m.chapters_sync_busy = false
+    m.chapters_sync_note = ""
+    m.chapters_sync_error = ""
+    m.work_chapters_sheet_open = false
+}
+
+pub fn Model.request_work_chapters(mut m: Model) {
+    if m.screen != .WorkDetail || m.work_detail_id.len() == 0 { return }
+    if m.work_chapters_loading { return }
+    m.work_chapters_loading = true
+    m.work_chapters_error = ""
+    let path = work_chapters_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .WorkChapters)
+    if req_id == 0u64 {
+        m.work_chapters_loading = false
+    }
+}
+
+pub fn Model.refresh_work_chapters(mut m: Model) {
+    if m.work_detail_id.len() == 0 { return }
+    m.work_chapters_loaded = false
+    if !m.work_chapters_loading { m.request_work_chapters() }
+}
+
+pub fn Model.sync_work_chapters(mut m: Model) {
+    if m.chapters_sync_busy { return }
+    if m.work_detail_id.len() == 0u64 {
+        m.chapters_sync_error = "Open a book first"
+        return
+    }
+    m.chapters_sync_busy = true
+    m.chapters_sync_note = ""
+    m.chapters_sync_error = ""
+    let path = work_chapters_sync_path(m.work_detail_id)
+    let req_id = m.outbox.enqueue("POST", path, "", m.csrf, .WorkChaptersSync)
+    if req_id == 0u64 {
+        m.chapters_sync_busy = false
+        m.chapters_sync_error = "A request is already in progress"
+    }
+}
+
+fn Model.maybe_request_chapters(mut m: Model) {
+    if m.screen != .WorkDetail || !m.work_detail_loaded || m.work_detail.is_none() { return }
+    if !m.work_chapters_loaded && !m.work_chapters_loading { m.request_work_chapters() }
+}
+
+pub fn Model.set_work_media_kind_draft(mut m: Model, kind: str) {
+    m.work_media_kind_draft = normalize_media_kind(kind)
+    m.work_edit_error = ""
+}
+
+pub fn Model.current_media_kind(m: Model) -> str {
+    match m.work_detail.clone() {
+        .Some(w) => normalize_media_kind(w.media_kind),
+        .None => "book".clone(),
+    }
+}
+
+pub fn catalog_sort_label(sort: str, desc: bool) -> str {
+    let base = if sort == "title" { "Title" }
+    else if sort == "author" { "Author" }
+    else if sort == "series" { "Series" }
+    else if sort == "rating" { "Rating" }
+    else if sort == "unread" { "Unread" }
+    else if sort == "chapters" { "Chapters" }
+    else if sort == "updated" { "Updated" }
+    else if sort == "random" { "Random" }
+    else { "Recent" }
+    let out = base.clone()
+    if sort.len() > 0u64 && sort != "recent" && sort != "random" {
+        out.push(if desc { " ▾" } else { " ▴" })
+    }
+    out
+}
+
+pub fn history_day_label(ms: i64) -> str {
+    if ms <= 0i64 { return "Unknown date".clone() }
+    let secs = ms / 1000i64
+    let z = secs / 86400i64 + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y2 = if m <= 2i64 { y + 1i64 } else { y }
+    let out = ""
+    out.push_u64(y2.to_u64())
+    out.push("-")
+    if m < 10i64 { out.push("0") }
+    out.push_u64(m.to_u64())
+    out.push("-")
+    if d < 10i64 { out.push("0") }
+    out.push_u64(d.to_u64())
+    out
+}
+
+pub fn Model.notice_has_undo(m: Model) -> bool {
+    match m.notices.notice.clone() {
+        .Some(n) => n.action_kind != NOTICE_ACTION_NONE && n.action_label.len() > 0u64,
+        .None => false,
+    }
+}

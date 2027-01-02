@@ -1,0 +1,711 @@
+/// HTTP handlers for declarative source plugins, cached image proxy, add-to-library, and chapter sync. (part 2: sources_api).
+namespace redspine_server
+
+/// POST /api/v1/sources/{id}/search — execute search through validated host HTTPS egress.
+fn handle_source_search(req: http.Request) -> http.Response
+    needs { sql.Db, ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    let source: StoredSource = match load_enabled_source(source_id.clone()) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let text: str = match source_read_body(req) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let input: SourceSearchRequest = try {
+        std.json.decode<SourceSearchRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid search request"),
+    }
+    let query: str = trim_optional_text(input.query.clone()) ?? "".clone()
+    let requested_page: u64 = match input.page { .Some(v) => v, .None => 1u64 }
+    let page: u64 = if requested_page == 0u64 { 1u64 } else { requested_page }
+    let genre: str = match source_filter_request_value(input.genre.clone(), "genre") { .Ok(v) => v, .Err(r) => return r }
+    let status: str = match source_filter_request_value(input.status.clone(), "status") { .Ok(v) => v, .Err(r) => return r }
+    let order: str = match source_filter_request_value(input.order.clone(), "order") { .Ok(v) => v, .Err(r) => return r }
+    let desc: SourceDescriptor = match source_decode_descriptor(source) {
+        .Some(d) => d,
+        .None => return error_500(),
+    }
+    let filter_spec: SourceFilterSpec = match desc.filters.clone() { .Some(f) => f, .None => SourceFilterSpec {} }
+    let selected_filters: Vec<SourceFilterValue> = match resolve_source_filters(filter_spec.clone(), genre.clone(), status.clone(), order.clone(), input.filters.clone() ?? Vec.new<SourceFilterValue>()) {
+        .Ok(v) => v,
+        .Err(detail) => return error_422(detail),
+    }
+    let filter_fields: Vec<SourceFilterDef> = source_effective_filter_fields(filter_spec)
+    if source_descriptor_type(desc.clone()) == "js" {
+        let filters_json: str = source_filter_js_json(selected_filters.clone())
+        let items: Vec<SourceSearchItem> = match exec_js_search(source.clone(), desc, query, page, genre, status, order, filters_json) {
+            .Ok(v) => v,
+            .Err(e) => return source_js_problem(e),
+        }
+        let items_lib: Vec<SourceSearchItem> = source_items_with_library(items, source.id.clone())
+        return http.Response.json(200u16, SourceSearchResponse { source_id: source.id.clone(), items: items_lib })
+    }
+    let html_spec: Option<HtmlEndpointSpec> = desc.html_search.clone()
+    let is_html_search: bool = html_spec is .Some(_)
+    let endpoint_url: str = match html_spec.clone() {
+        .Some(s) => s.url.clone(),
+        .None => desc.search.url.clone(),
+    }
+    let fallback_urls: Vec<str> = match html_spec.clone() {
+        .Some(s) => s.fallback_urls.clone(),
+        .None => desc.search.fallback_urls.clone(),
+    }
+    let rendered_urls: Vec<str> = render_source_url_candidates(
+        endpoint_url, fallback_urls, query.clone(), "".clone(), "".clone(),
+        genre.clone(), status.clone(), order.clone(), page,
+        filter_fields.clone(), selected_filters.clone(),
+    )
+    let body: str = match fetch_source_text_for(source.clone(), rendered_urls, is_html_search) {
+        .Ok(b) => b,
+        .Err(e) => return source_fetch_problem(e),
+    }
+    let items_unfiltered: Vec<SourceSearchItem> = if is_html_search {
+        match html_spec.clone() {
+            .Some(s) => match exec_search_html(source.id.clone(), body, s) {
+                .Ok(v) => v,
+                .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+            },
+            .None => return problem_response(502u16, "Bad Gateway", "source_parse_failed", "html descriptor is missing html_search"),
+        }
+    } else {
+        match exec_search_json(source.id.clone(), body, desc.search) {
+            .Ok(v) => v,
+            .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+        }
+    }
+    let filter_query_enabled: bool = match html_spec {
+        .Some(s) => s.filter_query,
+        .None => false,
+    }
+    let items: Vec<SourceSearchItem> = if filter_query_enabled {
+        filter_search_items_by_query(items_unfiltered, query.clone())
+    } else {
+        items_unfiltered
+    }
+    let items_lib: Vec<SourceSearchItem> = source_items_with_library(items, source.id.clone())
+    http.Response.json(200u16, SourceSearchResponse { source_id: source.id.clone(), items: items_lib })
+}
+
+/// POST /api/v1/sources/{id}/popular|latest — browse Popular/Latest through validated HTTPS egress.
+fn handle_source_feed(req: http.Request, feed: str) -> http.Response
+    needs { sql.Db, ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    let source: StoredSource = match load_enabled_source(source_id.clone()) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let text: str = match source_read_body(req) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let input: SourceFeedRequest = try {
+        std.json.decode<SourceFeedRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid feed request"),
+    }
+    let requested_page: u64 = match input.page {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    let page: u64 = if requested_page == 0u64 { 1u64 } else { requested_page }
+    let genre: str = match source_filter_request_value(input.genre.clone(), "genre") { .Ok(v) => v, .Err(r) => return r }
+    let status: str = match source_filter_request_value(input.status.clone(), "status") { .Ok(v) => v, .Err(r) => return r }
+    let order: str = match source_filter_request_value(input.order.clone(), "order") { .Ok(v) => v, .Err(r) => return r }
+    let desc: SourceDescriptor = match source_decode_descriptor(source) {
+        .Some(d) => d,
+        .None => return error_500(),
+    }
+    let filter_spec: SourceFilterSpec = match desc.filters.clone() { .Some(f) => f, .None => SourceFilterSpec {} }
+    let selected_filters: Vec<SourceFilterValue> = match resolve_source_filters(filter_spec.clone(), genre.clone(), status.clone(), order.clone(), input.filters.clone() ?? Vec.new<SourceFilterValue>()) {
+        .Ok(v) => v,
+        .Err(detail) => return error_422(detail),
+    }
+    let filter_fields: Vec<SourceFilterDef> = source_effective_filter_fields(filter_spec)
+    if source_descriptor_type(desc.clone()) == "js" {
+        let filters_json: str = source_filter_js_json(selected_filters.clone())
+        let items: Vec<SourceSearchItem> = match exec_js_feed(source.clone(), desc, feed.clone(), page, genre, status, order, filters_json) {
+            .Ok(v) => v,
+            .Err(e) => return source_js_problem(e),
+        }
+        let items_lib: Vec<SourceSearchItem> = source_items_with_library(items, source.id.clone())
+        return http.Response.json(200u16, SourceFeedResponse {
+            source_id: source.id.clone(),
+            feed: feed.clone(),
+            page: page,
+            items: items_lib,
+        })
+    }
+    let is_latest: bool = feed == "latest"
+    let explicit_html: Option<HtmlEndpointSpec> = if is_latest {
+        desc.html_latest.clone()
+    } else {
+        desc.html_popular.clone()
+    }
+    let html_feed_opt: Option<HtmlEndpointSpec> = match explicit_html {
+        .Some(s) => Option.Some(s),
+        .None => if source_descriptor_type(desc.clone()) == "html" { desc.html_search.clone() } else { Option.None },
+    }
+    if html_feed_opt is .Some(_) {
+        let spec: HtmlEndpointSpec = match html_feed_opt {
+            .Some(s) => s,
+            .None => return problem_response(404u16, "Not Found", "source_feed_unavailable", "source does not define a ${feed} feed"),
+        }
+        let rendered_urls: Vec<str> = render_source_url_candidates(
+            spec.url.clone(), spec.fallback_urls.clone(), "".clone(), "".clone(), "".clone(),
+            genre.clone(), status.clone(), order.clone(), page,
+            filter_fields.clone(), selected_filters.clone(),
+        )
+        let body: str = match fetch_source_text_for(source.clone(), rendered_urls, true) {
+            .Ok(b) => b,
+            .Err(e) => return source_fetch_problem(e),
+        }
+        let items: Vec<SourceSearchItem> = match exec_search_html(source.id.clone(), body, spec) {
+            .Ok(v) => v,
+            .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+        }
+        let items_lib: Vec<SourceSearchItem> = source_items_with_library(items, source.id.clone())
+        return http.Response.json(200u16, SourceFeedResponse {
+            source_id: source.id.clone(),
+            feed: feed.clone(),
+            page: page,
+            items: items_lib,
+        })
+    }
+    let explicit_json: Option<JsonEndpointSpec> = if is_latest {
+        desc.latest.clone()
+    } else {
+        desc.popular.clone()
+    }
+    let spec_json: JsonEndpointSpec = match explicit_json {
+        .Some(s) => s,
+        .None => {
+            if desc.search.url.trim().len() == 0u64 || desc.search.items_path.trim().len() == 0u64 {
+                return problem_response(404u16, "Not Found", "source_feed_unavailable", "source does not define a ${feed} feed")
+            }
+            desc.search.clone()
+        },
+    }
+    let rendered_json_urls: Vec<str> = render_source_url_candidates(
+        spec_json.url.clone(), spec_json.fallback_urls.clone(), "".clone(), "".clone(), "".clone(),
+        genre.clone(), status.clone(), order.clone(), page,
+        filter_fields.clone(), selected_filters.clone(),
+    )
+    let body_json: str = match fetch_source_text_for(source.clone(), rendered_json_urls, false) {
+        .Ok(b) => b,
+        .Err(e) => return source_fetch_problem(e),
+    }
+    let items_json: Vec<SourceSearchItem> = match exec_search_json(source.id.clone(), body_json, spec_json) {
+        .Ok(v) => v,
+        .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+    }
+    let items_lib_json: Vec<SourceSearchItem> = source_items_with_library(items_json, source.id.clone())
+    http.Response.json(200u16, SourceFeedResponse {
+        source_id: source.id.clone(),
+        feed: feed.clone(),
+        page: page,
+        items: items_lib_json,
+    })
+}
+
+fn render_source_detail_url(tpl: str, remote_id: str, url: str) -> str {
+    let rendered: str = render_url_template(tpl, "".clone(), remote_id.clone(), "".clone())
+    let u: str = url.trim().clone()
+    if u.len() > 0u64 {
+        return rendered.replace("{url}", url_encode_value(u))
+    }
+    rendered.replace("{url}", "")
+}
+
+fn source_fetch_detail_live(source: StoredSource, desc: SourceDescriptor, remote_id: str, url: str) -> Result<SourceSeriesDetail, http.Response>
+    needs { sql.Db, ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let dtype: str = source_descriptor_type(desc.clone())
+    if dtype == "js" {
+        match exec_js_detail(source.clone(), desc, remote_id.clone(), url.clone()) {
+            .Ok(d) => return Result.Ok(d),
+            .Err(e) => return Result.Err(source_js_problem(e)),
+        }
+    }
+    match desc.detail.clone() {
+        .Some(spec) => {
+            let tpl: str = render_source_detail_url(spec.url.clone(), remote_id.clone(), url.clone())
+            let mut_urls: Vec<str> = [tpl].to_vec()
+            for i in 0..spec.fallback_urls.len() {
+                mut_urls.push(render_source_detail_url(spec.fallback_urls[i].clone(), remote_id.clone(), url.clone()))
+            }
+            let body: str = match fetch_source_text_for(source.clone(), mut_urls, false) {
+                .Ok(b) => b,
+                .Err(e) => return Result.Err(source_fetch_problem(e)),
+            }
+            match exec_detail_json(source.id.clone(), remote_id, body, spec) {
+                .Ok(d) => return Result.Ok(d),
+                .Err(detail) => return Result.Err(problem_response(502u16, "Bad Gateway", "source_parse_failed", detail)),
+            }
+        },
+        .None => (),
+    }
+    match desc.html_detail.clone() {
+        .Some(spec) => {
+            let tpl: str = render_source_detail_url(spec.url.clone(), remote_id.clone(), url.clone())
+            let mut_urls: Vec<str> = [tpl].to_vec()
+            for i in 0..spec.fallback_urls.len() {
+                mut_urls.push(render_source_detail_url(spec.fallback_urls[i].clone(), remote_id.clone(), url.clone()))
+            }
+            let body: str = match fetch_source_text_for(source.clone(), mut_urls, true) {
+                .Ok(b) => b,
+                .Err(e) => return Result.Err(source_fetch_problem(e)),
+            }
+            match exec_detail_html(source.id.clone(), remote_id, body, spec) {
+                .Ok(d) => return Result.Ok(d),
+                .Err(detail) => return Result.Err(problem_response(502u16, "Bad Gateway", "source_parse_failed", detail)),
+            }
+        },
+        .None => (),
+    }
+    Result.Err(problem_response(404u16, "Not Found", "source_detail_unavailable", "source does not define a detail hook"))
+}
+
+/// POST /api/v1/sources/{id}/details — fetch and cache richer series metadata.
+fn handle_source_details(req: http.Request) -> http.Response
+    needs { sql.Db, ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    let source: StoredSource = match load_enabled_source(source_id.clone()) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let text: str = match source_read_body(req) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let input: SourceDetailsRequest = try { std.json.decode<SourceDetailsRequest>(text.clone())? } catch { _ => return decode_failure(text, "invalid details request") }
+    let remote_id: str = match trim_optional_text(input.remote_id.clone()) {
+        .Some(v) => v,
+        .None => match trim_optional_text(input.id.clone()) {
+            .Some(v) => v,
+            .None => return error_422("remote_id is required"),
+        },
+    }
+    if remote_id.len() > 200u64 { return error_422("remote_id is too long") }
+    let url: str = trim_optional_text(input.url.clone()) ?? "".clone()
+    if url.len() > 0u64 {
+        match url_allowed_for_source(url.clone(), source.allowed_hosts.clone()) {
+            .Ok(()) => (),
+            .Err(_) => return error_422("url is not allowed for this source"),
+        }
+    }
+    let desc: SourceDescriptor = match source_decode_descriptor(source.clone()) {
+        .Some(d) => d,
+        .None => return error_500(),
+    }
+    let cache_sid: str = "${source.id}:${source.version}"
+    let ttl_ms: u64 = 600_000u64
+    match source_detail_cache_get(cache_sid.clone(), remote_id.clone(), ttl_ms) {
+        .Some(detail) => return http.Response.json(200u16, SourceDetailsResponse { source_id: source.id.clone(), detail: detail, cached: true }),
+        .None => (),
+    }
+    match source_fetch_detail_live(source.clone(), desc, remote_id.clone(), url) {
+        .Ok(detail) => {
+            let mut_d: SourceSeriesDetail = detail
+            if mut_d.source_id.len() == 0u64 { mut_d.source_id = source.id.clone() }
+            if mut_d.remote_id.len() == 0u64 { mut_d.remote_id = remote_id.clone() }
+            source_detail_cache_put(cache_sid, remote_id, mut_d.clone())
+            http.Response.json(200u16, SourceDetailsResponse { source_id: source.id.clone(), detail: mut_d, cached: false })
+        },
+        .Err(resp) => resp,
+    }
+}
+
+/// PUT /api/v1/sources/{id}/filters — persist validated per-source filter selections.
+fn handle_source_filters_put(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    let source: StoredSource = match get_source(source_id.clone()) {
+        .Some(s) => s,
+        .None => return error_404_detail("source not found"),
+    }
+    let text: str = match source_read_body(req) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let input: SourceFilterSaveRequest = try { std.json.decode<SourceFilterSaveRequest>(text.clone())? } catch { _ => return decode_failure(text, "invalid filters request") }
+    let desc: SourceDescriptor = match source_decode_descriptor(source.clone()) {
+        .Some(d) => d,
+        .None => return error_500(),
+    }
+    let spec: SourceFilterSpec = match desc.filters { .Some(f) => f, .None => SourceFilterSpec {} }
+    let selected: Vec<SourceFilterValue> = match resolve_source_filters(spec, "".clone(), "".clone(), "".clone(), input.filters ?? Vec.new<SourceFilterValue>()) {
+        .Ok(v) => v,
+        .Err(detail) => return error_422(detail),
+    }
+    if !source_saved_filters_store(source.id.clone(), selected.clone()) {
+        return error_500()
+    }
+    http.Response.json(200u16, SourceFilterStateResponse { source_id: source.id.clone(), filters: selected })
+}
+
+/// POST /api/v1/sources/{id}/chapters — execute chapter listing through validated HTTPS egress.
+fn handle_source_chapters(req: http.Request) -> http.Response
+    needs { sql.Db, ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    let source: StoredSource = match load_enabled_source(source_id.clone()) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let text: str = match source_read_body(req) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let input: SourceChaptersRequest = try {
+        std.json.decode<SourceChaptersRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid chapters request"),
+    }
+    let remote_id: str = match trim_optional_text(input.remote_id.clone()) {
+        .Some(v) => v,
+        .None => match trim_optional_text(input.id.clone()) {
+            .Some(v) => v,
+            .None => return error_422("remote_id is required"),
+        },
+    }
+    let desc: SourceDescriptor = match source_decode_descriptor(source) {
+        .Some(d) => d,
+        .None => return error_500(),
+    }
+    if source_descriptor_type(desc.clone()) == "js" {
+        let chapters: Vec<SourceChapterItem> = match exec_js_chapters(source.clone(), desc, remote_id.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return source_js_problem(e),
+        }
+        return http.Response.json(200u16, build_source_chapters_response(user.id.clone(), source.id.clone(), remote_id, chapters))
+    }
+    let html_spec: Option<HtmlEndpointSpec> = desc.html_chapters.clone()
+    let is_html_chapters: bool = html_spec is .Some(_)
+    let endpoint_url: str = match html_spec.clone() {
+        .Some(s) => s.url.clone(),
+        .None => desc.chapters.url.clone(),
+    }
+    let fallback_urls: Vec<str> = match html_spec.clone() {
+        .Some(s) => s.fallback_urls.clone(),
+        .None => desc.chapters.fallback_urls.clone(),
+    }
+    let rendered_urls: Vec<str> = render_url_candidates(
+        endpoint_url, fallback_urls, "".clone(), remote_id.clone(), "".clone(),
+        "".clone(), "".clone(), "".clone(), 0u64,
+    )
+    let page_body: str = match fetch_source_text_for(source.clone(), rendered_urls, is_html_chapters) {
+        .Ok(b) => b,
+        .Err(e) => return source_fetch_problem(e),
+    }
+    let chapters: Vec<SourceChapterItem> = if is_html_chapters {
+        match html_spec {
+            .Some(s) => {
+                let body: str = match resolve_chapters_fetch_body(source.clone(), s.clone(), page_body.clone()) {
+                    .Ok(b) => b,
+                    .Err(e) => return source_chapter_error_response(e),
+                }
+                match exec_chapters_html(source.id.clone(), body, s) {
+                    .Ok(v) => v,
+                    .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+                }
+            },
+            .None => return problem_response(502u16, "Bad Gateway", "source_parse_failed", "html descriptor is missing html_chapters"),
+        }
+    } else {
+        match exec_chapters_json(source.id.clone(), page_body, desc.chapters) {
+            .Ok(v) => v,
+            .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+        }
+    }
+    http.Response.json(200u16, build_source_chapters_response(user.id.clone(), source.id.clone(), remote_id, chapters))
+}
+
+/// POST /api/v1/sources/{id}/pages — execute page listing through validated HTTPS egress.
+fn handle_source_pages(req: http.Request) -> http.Response
+    needs { sql.Db, ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let _user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v,
+        .None => return error_404_detail("source not found"),
+    }
+    let source: StoredSource = match load_enabled_source(source_id.clone()) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let text: str = match source_read_body(req) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let input: SourcePagesRequest = try {
+        std.json.decode<SourcePagesRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid pages request"),
+    }
+    let chapter_input: Option<str> = trim_optional_text(input.chapter_id.clone())
+    let remote_input: Option<str> = trim_optional_text(input.remote_id.clone())
+    let chapter_id: str = match chapter_input.clone() {
+        .Some(v) => v,
+        .None => match remote_input.clone() {
+            .Some(v) => v,
+            .None => match trim_optional_text(input.id.clone()) {
+                .Some(v) => v,
+                .None => return error_422("chapter_id is required"),
+            },
+        },
+    }
+    let series_id: str = match trim_optional_text(input.series_id.clone()) {
+        .Some(v) => v,
+        .None => match chapter_input {
+            .Some(_) => match remote_input {
+                .Some(v) => v,
+                .None => "".clone(),
+            },
+            .None => "".clone(),
+        },
+    }
+    let desc: SourceDescriptor = match source_decode_descriptor(source) {
+        .Some(d) => d,
+        .None => return error_500(),
+    }
+    if source_descriptor_type(desc.clone()) == "js" {
+        let pages: Vec<SourcePageItem> = match exec_js_pages(source.clone(), desc, chapter_id.clone(), series_id) {
+            .Ok(v) => v,
+            .Err(e) => return source_js_problem(e),
+        }
+        return http.Response.json(200u16, SourcePagesResponse {
+            source_id: source.id.clone(),
+            chapter_id: chapter_id,
+            pages: pages,
+        })
+    }
+    let html_spec: Option<HtmlEndpointSpec> = desc.html_pages.clone()
+    let is_html_pages: bool = html_spec is .Some(_)
+    let endpoint_url: str = match html_spec.clone() {
+        .Some(s) => s.url.clone(),
+        .None => desc.pages.url.clone(),
+    }
+    let fallback_urls: Vec<str> = match html_spec.clone() {
+        .Some(s) => s.fallback_urls.clone(),
+        .None => desc.pages.fallback_urls.clone(),
+    }
+    let rendered_urls: Vec<str> = render_url_candidates(
+        endpoint_url, fallback_urls, "".clone(), series_id, chapter_id.clone(), "".clone(),
+        "".clone(), "".clone(), 0u64,
+    )
+    let body: str = match fetch_source_text_for(source.clone(), rendered_urls, is_html_pages) {
+        .Ok(b) => b,
+        .Err(e) => return source_fetch_problem(e),
+    }
+    let pages: Vec<SourcePageItem> = if is_html_pages {
+        match html_spec {
+            .Some(s) => match exec_pages_html(source.id.clone(), body, s) {
+                .Ok(v) => v,
+                .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+            },
+            .None => return problem_response(502u16, "Bad Gateway", "source_parse_failed", "html descriptor is missing html_pages"),
+        }
+    } else {
+        match exec_pages_json(source.id.clone(), body, desc.pages) {
+            .Ok(v) => v,
+            .Err(detail) => return problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+        }
+    }
+    http.Response.json(200u16, SourcePagesResponse {
+        source_id: source.id.clone(),
+        chapter_id: chapter_id,
+        pages: pages,
+    })
+}
+
+/// PUT /api/v1/sources/{id}/progress — record reading progress for an external source preview.
+fn handle_source_progress(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let user: UserView = match require_write_auth(req) {
+        .Allowed(u) => u,
+        .Denied(r) => return r,
+    }
+    let source_id: str = match req.param(0) {
+        .Some(v) => v.trim().clone(),
+        .None => return error_404_detail("source not found"),
+    }
+    if source_id.len() == 0u64 || source_id.len() > 128u64 { return error_422("source id is invalid") }
+    let text: str = match read_json_limited(req, WORK_BODY_MAX) {
+        .Ok(s) => s,
+        .Empty => return error_400("malformed_json", "request body is required"),
+        .TooLarge => return error_413("request body exceeds 32 KiB"),
+        .BadContentType => return error_415(),
+        .BadJson => return error_400("malformed_json", "invalid JSON"),
+    }
+    let input: SourceProgressRequest = try {
+        std.json.decode<SourceProgressRequest>(text.clone())?
+    } catch {
+        _ => return decode_failure(text, "invalid or unknown source progress field"),
+    }
+    let series_id: str = input.series_id.trim().clone()
+    let chapter_id: str = input.chapter_id.trim().clone()
+    if series_id.len() == 0u64 || series_id.len() > 200u64 { return error_422("series_id is required") }
+    if chapter_id.len() == 0u64 || chapter_id.len() > 300u64 { return error_422("chapter_id is required") }
+    let series_title: str = trim_optional_text(input.series_title.clone()) ?? "".clone()
+    let chapter_label: str = trim_optional_text(input.chapter_label.clone()) ?? "".clone()
+    let cover_url: str = trim_optional_text(input.cover_url.clone()) ?? "".clone()
+    if series_title.len() > 300u64 { return error_422("series_title is too long") }
+    if chapter_label.len() > 200u64 { return error_422("chapter_label is too long") }
+    if cover_url.len() > 2000u64 { return error_422("cover_url is too long") }
+    let mut_kind: str = trim_optional_text(input.media_kind.clone()) ?? "manga".clone()
+    if mut_kind != "book" && mut_kind != "light_novel" && mut_kind != "manga" && mut_kind != "webtoon" {
+        mut_kind = "manga".clone()
+    }
+    let mut_status: str = match input.status.clone() {
+        .Some(v) => v.trim().clone(),
+        .None => "reading".clone(),
+    }
+    if !valid_chapter_status(mut_status.clone()) {
+        return error_422("status must be unread, reading or finished")
+    }
+    let mut_page_index: u64 = match input.page_index { .Some(v) => v, .None => 0u64 }
+    let mut_page_total: u64 = match input.page_total { .Some(v) => v, .None => 0u64 }
+    if mut_page_total > 1_000_000u64 || mut_page_index > 1_000_000u64 { return error_422("page progress is too large") }
+    if mut_page_total > 0u64 && mut_page_index >= mut_page_total { mut_page_index = mut_page_total - 1u64 }
+    let mut_scroll: f64 = match input.scroll_y { .Some(v) => v, .None => 0.0 }
+    if mut_scroll <= 0.0 { mut_scroll = 0.0 }
+    if mut_status == "reading" && mut_page_total > 0u64 && mut_page_index >= mut_page_total - 1u64 {
+        mut_status = "finished".clone()
+    }
+    let now: i64 = now_ms()
+    let now_u: u64 = if now > 0i64 { now.to_u64() } else { 0u64 }
+    let ok: bool = record_source_reading_history(
+        user.id.clone(),
+        source_id.clone(),
+        series_id.clone(),
+        chapter_id.clone(),
+        series_title,
+        chapter_label,
+        cover_url,
+        mut_kind,
+        mut_page_index,
+        mut_page_total,
+        mut_scroll,
+        mut_status.clone(),
+        now_u,
+    )
+    if !ok { return error_500() }
+    http.Response.json(200u16, SourceProgressView {
+        source_id: source_id,
+        series_id: series_id,
+        chapter_id: chapter_id,
+        page_index: mut_page_index,
+        page_total: mut_page_total,
+        scroll_y: mut_scroll,
+        status: mut_status,
+        updated_at: now,
+    })
+}
+
+@derive(std.Json)
+struct AddToLibraryRequest {
+    remote_id: str,
+    title: str,
+    author: Option<str> = Option.None,
+    artist: Option<str> = Option.None,
+    status: Option<str> = Option.None,
+    genres: Option<Vec<str>> = Option.None,
+    summary: Option<str> = Option.None,
+    pub cover_url: Option<str> = Option.None,
+    url: Option<str> = Option.None,
+    chapters: Option<Vec<SourceChapterItem>> = Option.None,
+    library_id: Option<str> = Option.None,
+    tags: Option<Vec<SourceTag>> = Option.None,
+    language: Option<str> = Option.None,
+    item_type: Option<str> = Option.None,
+    published_at: Option<str> = Option.None,
+    alt_titles: Option<str> = Option.None,
+    content_rating: Option<str> = Option.None,
+    external_links: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+pub struct AddToLibraryResponse {
+    pub work_id: str,
+    pub media_kind: str,
+    pub chapters_added: u64,
+    pub already_in_library: bool,
+}
+
+@derive(std.Json)
+pub struct ChapterSyncResponse {
+    pub work_id: str,
+    pub source_id: str,
+    pub chapters_added: u64,
+    pub total_chapters: u64,
+}
+
+@derive(std.Json)
+pub struct SourceRefreshResponse {
+    pub checked: u64,
+    pub added: u64,
+    pub errors: u64,
+    pub skipped: u64 = 0u64,
+}
+
+enum SourceChapterFetchError {
+    Fetch { err: SourceFetchError },
+    Parse { detail: str },
+}
+
+/// Runs the optional two-step AJAX chapter fetch for HTML descriptors.
+fn resolve_chapters_fetch_body(source: StoredSource, spec: HtmlEndpointSpec, page_body: str) -> Result<str, SourceChapterFetchError>
+    needs { sql.Db, std.sys.Clock, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    if !chapters_ajax_configured(spec.clone()) {
+        return Result.Ok(page_body.clone())
+    }
+    let ajax_url: str = match resolve_chapters_ajax_url(page_body.clone(), spec) {
+        .Some(v) => v,
+        .None => return Result.Err(SourceChapterFetchError.Parse { detail: "html_chapters could not extract the novel id for AJAX chapters".clone() }),
+    }
+    match url_allowed_for_source(ajax_url.clone(), source.allowed_hosts.clone()) {
+        .Ok(()) => (),
+        .Err(detail) => return Result.Err(SourceChapterFetchError.Fetch { err: SourceFetchError.Blocked { detail: detail } }),
+    }
+    let ajax_urls: Vec<str> = [ajax_url].to_vec()
+    match fetch_source_text_for(source.clone(), ajax_urls, true) {
+        .Ok(v) => Result.Ok(v),
+        .Err(e) => Result.Err(SourceChapterFetchError.Fetch { err: e }),
+    }
+}

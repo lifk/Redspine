@@ -1,0 +1,578 @@
+/// HTTP integration tests over pkg/http TestServer with in-memory and file-backed bsqlite. (part 3: api_tests). (part 2: api_personal_source_tests).
+namespace redspine_server
+
+test "source plugins install opt-in toggle delete and SSRF rejection" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 26u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            assert login.status == 200u16
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            assert srv.get("/api/v1/sources").status == 401u16
+
+            let descriptor: str = "{\"manifest\":{\"id\":\"my-manga-json\",\"name\":\"My Manga JSON\",\"version\":\"1.0.0\",\"media_kind\":\"manga\",\"language\":\"en\",\"allowed_hosts\":[\"api.example.com\"]},\"search\":{\"url\":\"https://api.example.com/search?q={query}\",\"items_path\":\"data.results\",\"id_path\":\"id\",\"title_path\":\"title\",\"author_path\":\"author\"},\"chapters\":{\"url\":\"https://api.example.com/series/{id}/chapters\",\"items_path\":\"data.chapters\",\"id_path\":\"id\",\"number_path\":\"number\",\"label_path\":\"label\",\"title_path\":\"title\"},\"pages\":{\"url\":\"https://api.example.com/chapter/{chapter_id}/pages\",\"items_path\":\"data.pages\",\"url_path\":\"url\"},\"filters\":{\"genres\":[{\"label\":\"Action\",\"value\":\"action\"},{\"label\":\"Fantasy\"}],\"statuses\":[{\"label\":\"Ongoing\",\"value\":\"ongoing\"}],\"orders\":[{\"label\":\"Popular\",\"value\":\"popular\"}]}}"
+            let no_csrf_install: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources").header("Cookie", cookie.clone()).header("Content-Type", "application/json").body_text(descriptor.clone()))
+            assert no_csrf_install.status == 403u16
+
+            let install: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(descriptor.clone()))
+            assert install.status == 201u16
+            let installed: SourcePluginView = install.json<SourcePluginView>()?
+            assert installed.id == "my-manga-json"
+            assert installed.name == "My Manga JSON"
+            assert installed.media_kind == "manga"
+            assert !installed.enabled
+            assert installed.allowed_hosts.len() == 1u64 && installed.allowed_hosts[0] == "api.example.com"
+            assert installed.manifest.descriptor_type == "json"
+            assert installed.filters.genres.len() == 2u64 && installed.filters.genres[0].value == "action"
+            assert installed.filters.genres[1].value == "Fantasy"
+            assert installed.filters.statuses.len() == 1u64 && installed.filters.orders.len() == 1u64
+            assert header_clone(install, "Location") == "/api/v1/sources/my-manga-json"
+            let stored_enabled: i64 = sql.scalar<i64>("SELECT enabled FROM source_plugin WHERE id = ?", [sql.text("my-manga-json".clone())])?
+            assert stored_enabled == 0i64
+
+            let list: http.TestRes = srv.call(http.TestReq.get("/api/v1/sources").header("Cookie", cookie.clone()))
+            assert list.status == 200u16
+            let list_body: SourceListResponse = list.json<SourceListResponse>()?
+            assert list_body.items.len() == 1u64
+            assert list_body.items[0].id == "my-manga-json" && !list_body.items[0].enabled
+            assert list_body.items[0].allowed_hosts.len() == 1u64 && list_body.items[0].allowed_hosts[0] == "api.example.com"
+            assert list_body.items[0].filters.genres.len() == 2u64 && list_body.items[0].filters.orders[0].label == "Popular"
+
+            let source_no_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/my-manga-json/search").header("Cookie", cookie.clone()).header("Content-Type", "application/json").body_text("{\"query\":\"dune\"}"))
+            assert source_no_csrf.status == 403u16
+            assert source_no_csrf.json<Problem>()?.code == "csrf_failed"
+            let disabled_search: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/my-manga-json/search").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"query\":\"dune\"}"))
+            assert disabled_search.status == 409u16
+            assert disabled_search.json<Problem>()?.code == "source_disabled"
+            let disabled_chapters: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/my-manga-json/chapters").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"remote_id\":\"s-1\"}"))
+            assert disabled_chapters.status == 409u16
+            assert disabled_chapters.json<Problem>()?.code == "source_disabled"
+            let disabled_pages: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/my-manga-json/pages").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"chapter_id\":\"c-1\"}"))
+            assert disabled_pages.status == 409u16
+            assert disabled_pages.json<Problem>()?.code == "source_disabled"
+            let disabled_popular: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/my-manga-json/popular").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"page\":1}"))
+            assert disabled_popular.status == 409u16
+            assert disabled_popular.json<Problem>()?.code == "source_disabled"
+            let disabled_latest: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/my-manga-json/latest").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"page\":1}"))
+            assert disabled_latest.status == 409u16
+            assert disabled_latest.json<Problem>()?.code == "source_disabled"
+
+            let ssrf: str = "{\"manifest\":{\"id\":\"ssrf-source\",\"name\":\"SSRF\",\"version\":\"1.0.0\",\"media_kind\":\"manga\",\"language\":\"en\",\"allowed_hosts\":[\"127.0.0.1\"]},\"search\":{\"url\":\"https://127.0.0.1/search?q={query}\",\"items_path\":\"data.results\",\"id_path\":\"id\",\"title_path\":\"title\"},\"chapters\":{\"url\":\"https://127.0.0.1/series/{id}/chapters\",\"items_path\":\"data.chapters\",\"id_path\":\"id\"},\"pages\":{\"url\":\"https://127.0.0.1/chapter/{chapter_id}/pages\",\"items_path\":\"data.pages\"}}"
+            let bad_install: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(ssrf.clone()))
+            assert bad_install.status == 400u16
+            assert bad_install.json<Problem>()?.code == "invalid_source"
+
+            let http_install: str = "{\"manifest\":{\"id\":\"http-source\",\"name\":\"HTTP\",\"version\":\"1.0.0\",\"media_kind\":\"light_novel\",\"language\":\"en\",\"allowed_hosts\":[\"api.example.com\"]},\"search\":{\"url\":\"http://api.example.com/search?q={query}\",\"items_path\":\"data.results\",\"id_path\":\"id\",\"title_path\":\"title\"},\"chapters\":{\"url\":\"https://api.example.com/series/{id}/chapters\",\"items_path\":\"data.chapters\",\"id_path\":\"id\"},\"pages\":{\"url\":\"https://api.example.com/chapter/{chapter_id}/pages\",\"items_path\":\"data.pages\"}}"
+            let bad_http: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(http_install.clone()))
+            assert bad_http.status == 400u16
+            assert bad_http.json<Problem>()?.code == "invalid_source"
+
+            let unlisted: str = "{\"manifest\":{\"id\":\"unlisted-source\",\"name\":\"Unlisted\",\"version\":\"1.0.0\",\"media_kind\":\"webtoon\",\"language\":\"en\",\"allowed_hosts\":[\"api.example.com\"]},\"search\":{\"url\":\"https://evil.example.com/search?q={query}\",\"items_path\":\"data.results\",\"id_path\":\"id\",\"title_path\":\"title\"},\"chapters\":{\"url\":\"https://api.example.com/series/{id}/chapters\",\"items_path\":\"data.chapters\",\"id_path\":\"id\"},\"pages\":{\"url\":\"https://api.example.com/chapter/{chapter_id}/pages\",\"items_path\":\"data.pages\"}}"
+            let bad_list: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(unlisted.clone()))
+            assert bad_list.status == 400u16
+
+            let patch_no_csrf: http.TestRes = srv.call(http.TestReq.patch("/api/v1/sources/my-manga-json").header("Cookie", cookie.clone()).header("Content-Type", "application/json").body_text("{\"enabled\":true}"))
+            assert patch_no_csrf.status == 403u16
+            let patch_missing: http.TestRes = srv.call(http.TestReq.patch("/api/v1/sources/no-such-source").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"enabled\":true}"))
+            assert patch_missing.status == 404u16
+            let enable: http.TestRes = srv.call(http.TestReq.patch("/api/v1/sources/my-manga-json").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"enabled\":true}"))
+            assert enable.status == 200u16
+            let enabled_view: SourcePluginView = enable.json<SourcePluginView>()?
+            assert enabled_view.enabled
+            let list_enabled: http.TestRes = srv.call(http.TestReq.get("/api/v1/sources").header("Cookie", cookie.clone()))
+            let le: SourceListResponse = list_enabled.json<SourceListResponse>()?
+            assert le.items.len() == 1u64 && le.items[0].enabled
+
+            let delete_no_csrf: http.TestRes = srv.call(http.TestReq.delete("/api/v1/sources/my-manga-json").header("Cookie", cookie.clone()))
+            assert delete_no_csrf.status == 403u16
+            let delete_res: http.TestRes = srv.call(http.TestReq.delete("/api/v1/sources/my-manga-json").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert delete_res.status == 204u16
+            let list_empty: http.TestRes = srv.call(http.TestReq.get("/api/v1/sources").header("Cookie", cookie.clone()))
+            let le2: SourceListResponse = list_empty.json<SourceListResponse>()?
+            assert le2.items.len() == 0u64
+            let delete_missing: http.TestRes = srv.call(http.TestReq.delete("/api/v1/sources/my-manga-json").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert delete_missing.status == 404u16
+        }
+    }
+}
+
+test "source add to library, chapter sync errors and refresh route" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 26u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            assert login.status == 200u16
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            let descriptor: str = "{\"manifest\":{\"id\":\"my-manga-json\",\"name\":\"My Manga JSON\",\"version\":\"1.0.0\",\"media_kind\":\"manga\",\"language\":\"en\",\"allowed_hosts\":[\"api.example.com\"]},\"search\":{\"url\":\"https://api.example.com/search?q={query}\",\"items_path\":\"data.results\",\"id_path\":\"id\",\"title_path\":\"title\"},\"chapters\":{\"url\":\"https://api.example.com/series/{id}/chapters\",\"items_path\":\"data.chapters\",\"id_path\":\"id\",\"number_path\":\"number\",\"label_path\":\"label\",\"title_path\":\"title\"},\"pages\":{\"url\":\"https://api.example.com/chapter/{chapter_id}/pages\",\"items_path\":\"data.pages\",\"url_path\":\"url\"},\"enabled\":true}"
+            let install: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(descriptor))
+            assert install.status == 201u16
+            let installed: SourcePluginView = install.json<SourcePluginView>()?
+            assert installed.id == "my-manga-json" && installed.enabled
+
+            let default_lib_id: str = srv.call(http.TestReq.get("/api/v1/libraries").header("Cookie", cookie.clone())).json<CollectionList>()?.items[0u64].id.clone()
+            let add1_body: str = "{\"remote_id\":\"s-1\",\"title\":\"Dune Manga\",\"author\":\"Frank Herbert\",\"summary\":\"Desert\",\"url\":\"https://api.example.com/series/s-1\",\"library_id\":\"${default_lib_id}\",\"chapters\":[{\"source_id\":\"my-manga-json\",\"remote_id\":\"c-1\",\"chapter_number\":1,\"chapter_label\":\"Ch. 1\",\"title\":\"First\",\"volume_number\":null,\"published_at\":null},{\"source_id\":\"my-manga-json\",\"remote_id\":\"c-2\",\"chapter_number\":2,\"chapter_label\":\"Ch. 2\",\"title\":\"Second\",\"volume_number\":null,\"published_at\":null}]}"
+            let missing_source: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/no-such-source/add-to-library").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(add1_body.clone()))
+            assert missing_source.status == 404u16
+            let add_no_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/my-manga-json/add-to-library").header("Cookie", cookie.clone()).header("Content-Type", "application/json").body_text(add1_body.clone()))
+            assert add_no_csrf.status == 403u16
+
+            let add1_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/my-manga-json/add-to-library").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(add1_body.clone()))
+            assert add1_res.status == 201u16
+            let r1: AddToLibraryResponse = add1_res.json<AddToLibraryResponse>()?
+            assert r1.media_kind == "manga" && r1.chapters_added == 2u64 && !r1.already_in_library
+            let work_id: str = r1.work_id.clone()
+            let source_lib: CatalogPage = srv.call(http.TestReq.get("/api/v1/works?library=${default_lib_id}").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert source_lib.items.len() == 1u64 && source_lib.items[0u64].id == work_id
+            let link_count: i64 = sql.scalar<i64>("SELECT count(*) FROM work_source_link WHERE work_id = ? AND source_id = ? AND remote_id = ?", [sql.text(work_id.clone()), sql.text("my-manga-json".clone()), sql.text("s-1".clone())])?
+            assert link_count == 1i64
+            let origin_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone()))
+            let origin_page: CatalogPage = origin_res.json<CatalogPage>()?
+            assert origin_page.items.len() == 1u64
+            assert origin_page.items[0].source_id is Option.Some(v) && v == "my-manga-json"
+            assert origin_page.items[0].source_name is Option.Some(v) && v == "My Manga JSON"
+
+            let chapters1_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}/chapters").header("Cookie", cookie.clone()))
+            assert chapters1_res.status == 200u16
+            let chapters1: ChapterListResponse = chapters1_res.json<ChapterListResponse>()?
+            assert chapters1.media_kind == "manga" && chapters1.chapters.len() == 2u64
+            assert chapters1.chapters[0].chapter_number == 1.0 && chapters1.chapters[1].chapter_number == 2.0
+            assert chapters1.chapters[0].source_id is .Some(v) && v == "my-manga-json"
+            assert chapters1.chapters[0].source_chapter_id is .Some(v) && v == "c-1"
+            let ch1_id: str = chapters1.chapters[0].id.clone()
+
+            let progress_res: http.TestRes = srv.call(http.TestReq.put("/api/v1/works/${work_id}/chapters/${ch1_id}/progress").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"page_index\":4,\"page_total\":20,\"scroll_y\":88.5,\"status\":\"reading\"}"))
+            assert progress_res.status == 200u16
+
+            let add2_body: str = "{\"remote_id\":\"s-1\",\"title\":\"Dune Manga\",\"author\":\"Frank Herbert\",\"summary\":\"Desert\",\"url\":\"https://api.example.com/series/s-1\",\"chapters\":[{\"source_id\":\"my-manga-json\",\"remote_id\":\"c-1\",\"chapter_number\":1,\"chapter_label\":\"Ch. 1\",\"title\":\"First\",\"volume_number\":null,\"published_at\":null},{\"source_id\":\"my-manga-json\",\"remote_id\":\"c-2\",\"chapter_number\":2,\"chapter_label\":\"Ch. 2\",\"title\":\"Second\",\"volume_number\":null,\"published_at\":null},{\"source_id\":\"my-manga-json\",\"remote_id\":\"c-3\",\"chapter_number\":3,\"chapter_label\":\"Ch. 3\",\"title\":\"Third\",\"volume_number\":null,\"published_at\":null}]}"
+            let add2_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/my-manga-json/add-to-library").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(add2_body.clone()))
+            assert add2_res.status == 200u16
+            let r2: AddToLibraryResponse = add2_res.json<AddToLibraryResponse>()?
+            assert r2.work_id == work_id && r2.media_kind == "manga" && r2.chapters_added == 1u64 && r2.already_in_library
+
+            let chapters2_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}/chapters").header("Cookie", cookie.clone()))
+            let chapters2: ChapterListResponse = chapters2_res.json<ChapterListResponse>()?
+            assert chapters2.chapters.len() == 3u64 && chapters2.chapters[2].chapter_number == 3.0
+            assert chapters2.chapters[0].id == ch1_id && chapters2.chapters[0].status == "reading" && chapters2.chapters[0].page_index == 4u64 && chapters2.chapters[0].scroll_y == 88.5
+            let link_count2: i64 = sql.scalar<i64>("SELECT count(*) FROM work_source_link WHERE work_id = ?", [sql.text(work_id.clone())])?
+            let chapter_count: i64 = sql.scalar<i64>("SELECT count(*) FROM work_chapter WHERE work_id = ?", [sql.text(work_id.clone())])?
+            assert link_count2 == 1i64 && chapter_count == 3i64
+            for st_i in 0..3u64 {
+                let st: str = if st_i == 0u64 { "completed".clone() } else if st_i == 1u64 { "on-hold".clone() } else { "dropped".clone() }
+                let st_body = "{\"status\":\"${st}\"}"
+                let p_res: http.TestRes = srv.call(http.TestReq.patch("/api/v1/works/${work_id}/personal").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(st_body))
+                assert p_res.status == 200u16
+                let skip_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/refresh-chapters").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+                assert skip_res.status == 200u16
+                let skip_body: SourceRefreshResponse = skip_res.json<SourceRefreshResponse>()?
+                assert skip_body.checked == 0u64 && skip_body.skipped == 1u64 && skip_body.errors == 0u64
+            }
+            let pr_res: http.TestRes = srv.call(http.TestReq.patch("/api/v1/works/${work_id}/personal").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"status\":\"reading\"}"))
+            assert pr_res.status == 200u16
+
+            let disable_res: http.TestRes = srv.call(http.TestReq.patch("/api/v1/sources/my-manga-json").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"enabled\":false}"))
+            assert disable_res.status == 200u16
+            let sync_no_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/chapters/sync").header("Cookie", cookie.clone()))
+            assert sync_no_csrf.status == 403u16
+            let sync_disabled: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/chapters/sync").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert sync_disabled.status == 409u16
+            assert sync_disabled.json<Problem>()?.code == "source_disabled"
+
+            let unlinked_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(work_body("Unlinked Work".clone(), ["Some Author".clone()])))
+            assert unlinked_res.status == 201u16
+            let unlinked_id: str = unlinked_res.json<WorkView>()?.id.clone()
+            let sync_unlinked: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${unlinked_id}/chapters/sync").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert sync_unlinked.status == 404u16
+
+            let bulk_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/refresh-chapters").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert bulk_res.status == 200u16
+            let bulk: SourceRefreshResponse = bulk_res.json<SourceRefreshResponse>()?
+            assert bulk.checked == 0u64 && bulk.added == 0u64 && bulk.errors == 0u64
+
+            // Large series chapter lists (e.g. long manga) can exceed 64 KiB JSON and still add.
+            let reenable: http.TestRes = srv.call(http.TestReq.patch("/api/v1/sources/my-manga-json").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"enabled\":true}"))
+            assert reenable.status == 200u16
+            // Metadata-only add returns immediately with zero chapters; client triggers sync next.
+            let fast_body: str = "{\"remote_id\":\"s-fast\",\"title\":\"Fast Add Manga\",\"author\":\"Author\",\"summary\":\"No chapters in add payload\",\"url\":\"https://api.example.com/series/s-fast\",\"library_id\":\"${default_lib_id}\"}"
+            let fast_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/my-manga-json/add-to-library").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(fast_body))
+            assert fast_res.status == 201u16
+            let fast_add: AddToLibraryResponse = fast_res.json<AddToLibraryResponse>()?
+            assert fast_add.media_kind == "manga" && fast_add.chapters_added == 0u64 && !fast_add.already_in_library
+            let fast_chapters: ChapterListResponse = srv.call(http.TestReq.get("/api/v1/works/${fast_add.work_id}/chapters").header("Cookie", cookie.clone())).json<ChapterListResponse>()?
+            assert fast_chapters.chapters.len() == 0u64
+            let big_chs: str = "".clone()
+            for bi in 0..700u64 {
+                if bi > 0u64 { big_chs.push(",") }
+                big_chs.push("{\"source_id\":\"my-manga-json\",\"remote_id\":\"big-c-")
+                std.text.push_u64(mut big_chs, bi)
+                big_chs.push("\",\"chapter_number\":")
+                std.text.push_u64(mut big_chs, bi + 1u64)
+                big_chs.push(",\"chapter_label\":\"Ch. ")
+                std.text.push_u64(mut big_chs, bi + 1u64)
+                big_chs.push("\",\"title\":\"Chapter\",\"volume_number\":null,\"published_at\":null}")
+            }
+            let big_body: str = "{\"remote_id\":\"s-big\",\"title\":\"Big Chapter Manga\",\"author\":\"Author\",\"summary\":\"Many chapters\",\"url\":\"https://api.example.com/series/s-big\",\"library_id\":\"${default_lib_id}\",\"chapters\":["
+            big_body.push(big_chs)
+            big_body.push("]}")
+            assert big_body.len() > 65_536u64
+            let big_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/my-manga-json/add-to-library").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(big_body))
+            assert big_res.status == 201u16
+            let big: AddToLibraryResponse = big_res.json<AddToLibraryResponse>()?
+            assert big.media_kind == "manga" && big.chapters_added == 700u64 && !big.already_in_library
+            let big_chapters: ChapterListResponse = srv.call(http.TestReq.get("/api/v1/works/${big.work_id}/chapters").header("Cookie", cookie.clone())).json<ChapterListResponse>()?
+            assert big_chapters.chapters.len() == 700u64
+        }
+    }
+}
+
+test "catalog cursor pagination returns all works and next_cursor" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 26u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            assert login.status == 200u16
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+            for title in ["Alpha".clone(), "Beta".clone(), "Gamma".clone()] {
+                let created: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(work_body(title, ["Author".clone()])))
+                assert created.status == 201u16
+            }
+            let page1: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?q=&limit=2").header("Cookie", cookie.clone()))
+            assert page1.status == 200u16
+            let p1: CatalogPage = page1.json<CatalogPage>()?
+            assert p1.items.len() == 2u64 && p1.next_cursor is .Some("2")
+            let cursor: str = match p1.next_cursor { .Some(v) => v, .None => "" }
+            let page2_path = "/api/v1/works?q=&limit=2&cursor="
+            page2_path.push(cursor)
+            let page2: http.TestRes = srv.call(http.TestReq.get(page2_path).header("Cookie", cookie.clone()))
+            assert page2.status == 200u16
+            let p2: CatalogPage = page2.json<CatalogPage>()?
+            assert p2.items.len() == 1u64 && p2.next_cursor is .None
+        }
+    }
+}
+
+test "work create attaches to owned library and ignores unknown library ids" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 26u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+            let default_lib_id: str = srv.call(http.TestReq.get("/api/v1/libraries").header("Cookie", cookie.clone())).json<CollectionList>()?.items[0u64].id.clone()
+            let attached: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Attached Default".clone(),
+                authors: ["Author".clone()],
+                library_id: Option.Some(default_lib_id.clone()),
+            }))
+            assert attached.status == 201u16
+            let attached_id: str = attached.json<WorkView>()?.id.clone()
+            let plains: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Unfiled".clone(),
+                authors: ["Author".clone()],
+            }))
+            assert plains.status == 201u16
+            let unknown_lib: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Bad Library".clone(),
+                authors: ["Author".clone()],
+                library_id: Option.Some("lib-does-not-exist".clone()),
+            }))
+            assert unknown_lib.status == 201u16
+            let in_lib: CatalogPage = srv.call(http.TestReq.get("/api/v1/works?library=${default_lib_id}").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert in_lib.items.len() == 1u64 && in_lib.items[0u64].id == attached_id
+            let libs: CollectionList = srv.call(http.TestReq.get("/api/v1/libraries").header("Cookie", cookie.clone())).json<CollectionList>()?
+            assert libs.items[0u64].work_count == 1u64 && libs.items[0u64].work_ids[0u64] == attached_id
+        }
+    }
+}
+
+test "per-work and per-library refresh overrides validate persist and resolve" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 26u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            assert login.status == 200u16
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+            let default_lib_id: str = srv.call(http.TestReq.get("/api/v1/libraries").header("Cookie", cookie.clone())).json<CollectionList>()?.items[0u64].id.clone()
+            let work_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Override Book".clone(),
+                authors: ["Author".clone()],
+                library_id: Option.Some(default_lib_id.clone()),
+            }))
+            assert work_res.status == 201u16
+            let work_id: str = work_res.json<WorkView>()?.id.clone()
+
+            let work_path = "/api/v1/works/${work_id}/refresh-override"
+            let lib_path = "/api/v1/libraries/${default_lib_id}/refresh-override"
+            assert srv.call(http.TestReq.put(work_path.clone()).header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":1800}")).status == 200u16
+            let no_csrf: http.TestRes = srv.call(http.TestReq.put(work_path.clone()).header("Cookie", cookie.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":1800}"))
+            assert no_csrf.status == 403u16
+            let bad_body: http.TestRes = srv.call(http.TestReq.put(work_path.clone()).header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":10}"))
+            assert bad_body.status == 422u16
+            let unknown_field: http.TestRes = srv.call(http.TestReq.put(work_path.clone()).header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":1800,\"extra\":true}"))
+            assert unknown_field.status == 422u16
+            let missing_work: http.TestRes = srv.call(http.TestReq.put("/api/v1/works/019b0000-0000-7000-8000-000000000000/refresh-override").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":1800}"))
+            assert missing_work.status == 404u16
+
+            let set_work: http.TestRes = srv.call(http.TestReq.put(work_path.clone()).header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":3600}"))
+            assert set_work.status == 200u16
+            let set_work_body: RefreshOverrideResponse = set_work.json<RefreshOverrideResponse>()?
+            assert set_work_body.target_id == work_id && set_work_body.interval_s == 3600u64
+            let work_after: WorkDetail = srv.call(http.TestReq.get("/api/v1/works/${work_id}").header("Cookie", cookie.clone())).json<WorkDetail>()?
+            assert work_after.refresh_interval_s == 3600u64
+            assert refresh_effective_work_interval(work_id.clone(), 1800u64) == 3600u64
+            assert refresh_overrides_min_interval(1800u64) == 1800u64
+
+            let set_lib: http.TestRes = srv.call(http.TestReq.put(lib_path.clone()).header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":900}"))
+            assert set_lib.status == 200u16
+            let set_lib_body: RefreshOverrideResponse = set_lib.json<RefreshOverrideResponse>()?
+            assert set_lib_body.target_id == default_lib_id && set_lib_body.interval_s == 900u64
+            let libs: CollectionList = srv.call(http.TestReq.get("/api/v1/libraries").header("Cookie", cookie.clone())).json<CollectionList>()?
+            assert libs.items[0u64].refresh_interval_s == 900u64
+            assert refresh_effective_work_interval(work_id.clone(), 1800u64) == 3600u64
+            assert refresh_overrides_min_interval(1800u64) == 900u64
+
+            let clear_work: http.TestRes = srv.call(http.TestReq.put(work_path.clone()).header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":0}"))
+            assert clear_work.status == 200u16
+            let work_cleared: WorkDetail = srv.call(http.TestReq.get("/api/v1/works/${work_id}").header("Cookie", cookie.clone())).json<WorkDetail>()?
+            assert work_cleared.refresh_interval_s == 0u64
+            assert refresh_effective_work_interval(work_id.clone(), 1800u64) == 900u64
+            let clear_lib: http.TestRes = srv.call(http.TestReq.put(lib_path.clone()).header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"interval_s\":0}"))
+            assert clear_lib.status == 200u16
+            let libs_cleared: CollectionList = srv.call(http.TestReq.get("/api/v1/libraries").header("Cookie", cookie.clone())).json<CollectionList>()?
+            assert libs_cleared.items[0u64].refresh_interval_s == 0u64
+            assert refresh_effective_work_interval(work_id, 1800u64) == 1800u64
+            assert refresh_overrides_min_interval(1800u64) == 1800u64
+        }
+    }
+}
+
+test "book source plugin installs cleanly and Range bytes=0-0 parses as 1-byte range" {
+    match parse_range_header("bytes=0-0".clone()) {
+        .Some((a, b_opt, is_suffix)) => {
+            assert a == 0u64 && !is_suffix
+            match b_opt { .Some(b) => assert b == 0u64, .None => assert false }
+        }
+        .None => assert false,
+    }
+    match parse_range_header("bytes=0-".clone()) {
+        .Some((a, b_opt, is_suffix)) => {
+            assert a == 0u64 && !is_suffix && b_opt is .None
+        }
+        .None => assert false,
+    }
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 26u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            assert login.status == 200u16
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+            let desc: str = "{\"manifest\":{\"id\":\"gutendex-books\",\"name\":\"Gutendex Books\",\"version\":\"1.0.0\",\"media_kind\":\"book\",\"language\":\"en\",\"allowed_hosts\":[\"gutendex.com\"],\"descriptor_type\":\"json\"},\"search\":{\"url\":\"https://gutendex.com/books?search={query}\",\"items_path\":\"results\",\"id_path\":\"id\",\"title_path\":\"title\"},\"chapters\":{\"url\":\"https://gutendex.com/books?ids={id}\",\"items_path\":\"results\",\"id_path\":\"id\"},\"pages\":{\"url\":\"https://gutendex.com/books?ids={chapter_id}\",\"items_path\":\"results\"}}"
+            let res: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources").header("Cookie", cookie).header("X-CSRF-Token", csrf).header("Content-Type", "application/json").body_text(desc))
+            assert res.status == 201u16
+        }
+    }
+}
+
+test "all bundled plugins/*.json descriptors install against real schema and CSV neutralizes formulas" {
+    assert export_csv_cell("=CMD|' /C calc'!A0".clone()).starts_with("'")
+    assert export_csv_cell("+1+1".clone()) == "'+1+1"
+    assert export_csv_cell("-2".clone()) == "'-2"
+    assert export_csv_cell("@SUM(A1)".clone()) == "'@SUM(A1)"
+    assert export_csv_cell("Normal Title".clone()) == "Normal Title"
+
+    let plugin_files: Vec<str> = [
+        "asura-scans.json".clone(),
+        "novgo-net.json".clone(),
+        "gutendex-books.json".clone(),
+        "flame-comics.json".clone(),
+        "mangakakalot.json".clone(),
+        "mangadex.json".clone(),
+        "hentai2read.json".clone(),
+        "hitomi-la.json".clone(),
+    ]
+    let descriptors: Vec<str> = Vec.new<str>()
+    provide { std.sys.SystemFs } {
+        for i in 0..plugin_files.len() {
+            let name = plugin_files[i].clone()
+            let p1 = "../../plugins/${name}"
+            let p2 = "plugins/${name}"
+            let raw: str = try { std.sys.Fs.read_text(p1)? } catch { _ => try { std.sys.Fs.read_text(p2)? } catch { _ => "".clone() } }
+            assert raw.len() > 20u64
+            descriptors.push(raw)
+        }
+    }
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 26u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            assert srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone()))).status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login.json<LoginResponse>()?.csrf_token.clone()
+            for i in 0..descriptors.len() {
+                let res: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(descriptors[i].clone()))
+                assert res.status == 201u16
+            }
+            let listed: SourceListResponse = srv.call(http.TestReq.get("/api/v1/sources").header("Cookie", cookie)).json<SourceListResponse>()?
+            assert listed.items.len() == descriptors.len()
+        }
+    }
+}
+
+test "catalog default order puts most recently read works first" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 26u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            assert srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone()))).status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            let a_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Zeta Read".clone(),
+                authors: ["Author A".clone()],
+                subtitle: Option.None,
+                description: Option.None,
+                genres: Option.Some(["Speculative".clone()]),
+            }))
+            assert a_res.status == 201u16
+            let a_id: str = a_res.json<WorkView>()?.id.clone()
+            let b_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Beta Book".clone(),
+                authors: ["Author B".clone()],
+                subtitle: Option.None,
+                description: Option.None,
+                genres: Option.Some(["Speculative".clone()]),
+            }))
+            assert b_res.status == 201u16
+            let b_id: str = b_res.json<WorkView>()?.id.clone()
+            let c_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Gamma Book".clone(),
+                authors: ["Author C".clone()],
+                subtitle: Option.None,
+                description: Option.None,
+                genres: Option.Some(["Speculative".clone()]),
+            }))
+            assert c_res.status == 201u16
+            let c_id: str = c_res.json<WorkView>()?.id.clone()
+            // Deterministic creation order: C is newest under the old updated_at ordering.
+            let _ = sql.exec("UPDATE works SET updated_at = ? WHERE id = ?", [sql.int(100i64), sql.text(a_id.clone())])?
+            let _ = sql.exec("UPDATE works SET updated_at = ? WHERE id = ?", [sql.int(200i64), sql.text(b_id.clone())])?
+            let _ = sql.exec("UPDATE works SET updated_at = ? WHERE id = ?", [sql.int(300i64), sql.text(c_id.clone())])?
+
+            let before: CatalogPage = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert before.items.len() == 3u64 && before.items[0].id == c_id
+
+            let marked: http.TestRes = srv.call(http.TestReq.patch("/api/v1/works/${a_id}/read-status").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"status\":\"read\"}"))
+            assert marked.status == 200u16
+            let after_default: CatalogPage = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert after_default.items[0].id == a_id
+            let after_recent: CatalogPage = srv.call(http.TestReq.get("/api/v1/works?sort=recent").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert after_recent.items[0].id == a_id
+            let after_filtered: CatalogPage = srv.call(http.TestReq.get("/api/v1/works?genre=Speculative").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert after_filtered.items[0].id == a_id
+            let by_title: CatalogPage = srv.call(http.TestReq.get("/api/v1/works?sort=title").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert by_title.items[0].id == b_id && by_title.items[2].id == a_id
+
+            // Make B the most recent reading activity; default ordering follows it.
+            let marked_b: http.TestRes = srv.call(http.TestReq.patch("/api/v1/works/${b_id}/read-status").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"status\":\"read\"}"))
+            assert marked_b.status == 200u16
+            let _ = sql.exec("UPDATE reading_history SET updated_at = ? WHERE work_id = ?", [sql.int(9000000000002i64), sql.text(b_id.clone())])?
+            let after_b: CatalogPage = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert after_b.items[0].id == b_id && after_b.items[1].id == a_id && after_b.items[2].id == c_id
+            let filtered_b: CatalogPage = srv.call(http.TestReq.get("/api/v1/works?genre=Speculative").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert filtered_b.items[0].id == b_id && filtered_b.items[1].id == a_id
+
+            let cleared: http.TestRes = srv.call(http.TestReq.delete("/api/v1/reading/history").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert cleared.status == 204u16 || cleared.status == 200u16
+            let after_clear: CatalogPage = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert after_clear.items[0].id == c_id
+        }
+    }
+}
+
+test "source details cache, filter persistence and metadata import" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 26u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            assert srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone()))).status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login.json<LoginResponse>()?.csrf_token.clone()
+            let desc: str = "{\"manifest\":{\"id\":\"meta-js\",\"name\":\"Meta JS\",\"version\":\"1.0.0\",\"media_kind\":\"manga\",\"language\":\"en\",\"allowed_hosts\":[\"example.com\"],\"descriptor_type\":\"js\"},\"filters\":{\"fields\":[{\"key\":\"tag\",\"label\":\"Tag\",\"kind\":\"tristate\",\"options\":[{\"label\":\"Action\",\"value\":\"action\"},{\"label\":\"Sci-Fi\",\"value\":\"scifi\"}]},{\"key\":\"note\",\"label\":\"Note\",\"kind\":\"text\"}]},\"script\":\"const plugin = { async search(ctx) { const t = (ctx.filters.tag && ctx.filters.tag.values[0]) || ''; const n = (ctx.filters.note && ctx.filters.note.values[0]) || ''; return [{ id: 'r1', title: 'Result', summary: t + '|' + n + '|p' + (ctx.page || 1), url: 'https://example.com/r1' }]; }, async detail(ctx) { return { id: ctx.remote_id, title: 'Result Detail', author: 'Ada', artist: 'Artist', status: 'ongoing', item_type: 'manhwa', language: 'en', summary: 'Full summary', url: 'https://example.com/r1', genres: ['Action'], tags: [{ name: 'Sci-Fi', value: 'scifi', group: 'Theme' }, { name: 'Action', value: 'action', group: 'Genre' }], published_at: '2024-01-01', alt_titles: 'Alt Title', content_rating: 'safe', external_links: 'https://example.com/x', rating: 8.5 }; }, async chapters(ctx) { return []; }, async pages(ctx) { return []; }, async popular(ctx) { return []; }, async latest(ctx) { return []; } };\"}"
+            let install: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(desc))
+            assert install.status == 201u16
+            let installed: SourcePluginView = install.json<SourcePluginView>()?
+            assert installed.id == "meta-js" && installed.has_detail && installed.filters.fields.len() == 2u64
+            let enable: http.TestRes = srv.call(http.TestReq.patch("/api/v1/sources/meta-js").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"enabled\":true}"))
+            assert enable.status == 200u16
+
+            let detail_req: str = "{\"remote_id\":\"r1\",\"url\":\"https://example.com/r1\"}"
+            let d1: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/meta-js/details").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(detail_req.clone()))
+            assert d1.status == 200u16
+            let d1r: SourceDetailsResponse = d1.json<SourceDetailsResponse>()?
+            assert !d1r.cached && d1r.detail.title == "Result Detail" && d1r.detail.tags.len() == 2u64
+            assert d1r.detail.item_type == "manhwa" && d1r.detail.alt_titles == "Alt Title" && d1r.detail.rating > 8.0
+            let d2: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/meta-js/details").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(detail_req.clone()))
+            assert d2.status == 200u16
+            let d2r: SourceDetailsResponse = d2.json<SourceDetailsResponse>()?
+            assert d2r.cached && d2r.detail.remote_id == "r1"
+
+            let save_filters: http.TestRes = srv.call(http.TestReq.put("/api/v1/sources/meta-js/filters").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"filters\":[{\"key\":\"tag\",\"values\":[\"action\"]},{\"key\":\"note\",\"values\":[\"hello\"]}]}"))
+            assert save_filters.status == 200u16
+            let saved: SourceFilterStateResponse = save_filters.json<SourceFilterStateResponse>()?
+            assert saved.filters.len() == 2u64
+            let listed: SourceListResponse = srv.call(http.TestReq.get("/api/v1/sources").header("Cookie", cookie.clone())).json<SourceListResponse>()?
+            assert listed.items[0u64].saved_filters.len() == 2u64
+
+            let search_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/meta-js/search").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"query\":\"x\",\"page\":2,\"filters\":[{\"key\":\"tag\",\"values\":[\"scifi\"]},{\"key\":\"note\",\"values\":[\"yo\"]}]}"))
+            assert search_res.status == 200u16
+            let sr: SourceSearchResponse = search_res.json<SourceSearchResponse>()?
+            assert sr.items.len() == 1u64 && sr.items[0u64].summary == "scifi|yo|p2"
+
+            let add_body: str = "{\"remote_id\":\"r1\",\"title\":\"Result Detail\",\"author\":\"Ada\",\"artist\":\"Artist\",\"status\":\"ongoing\",\"genres\":[\"Action\"],\"summary\":\"Full summary\",\"url\":\"https://example.com/r1\",\"tags\":[{\"name\":\"Action\",\"value\":\"action\",\"group\":\"Genre\"},{\"name\":\"Sci-Fi\",\"value\":\"scifi\",\"group\":\"Theme\"}],\"language\":\"en\",\"item_type\":\"manhwa\",\"published_at\":\"2024-01-01\",\"alt_titles\":\"Alt Title\",\"content_rating\":\"safe\",\"external_links\":\"https://example.com/x\"}"
+            let add: http.TestRes = srv.call(http.TestReq.post("/api/v1/sources/meta-js/add-to-library").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text(add_body))
+            assert add.status == 201u16
+            let added: AddToLibraryResponse = add.json<AddToLibraryResponse>()?
+            let work_detail: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${added.work_id}").header("Cookie", cookie.clone()))
+            assert work_detail.status == 200u16
+            let wd_text: str = std.text.from_utf8_slice(work_detail.body.view_of())?
+            assert wd_text.contains("\"item_type\":\"manhwa\"") && wd_text.contains("\"source_tags\"") && wd_text.contains("Sci-Fi")
+            let by_tag: CatalogPage = srv.call(http.TestReq.get("/api/v1/works?tag=Sci-Fi").header("Cookie", cookie.clone())).json<CatalogPage>()?
+            assert by_tag.items.len() == 1u64 && by_tag.items[0u64].id == added.work_id
+        }
+    }
+}

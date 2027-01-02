@@ -1,0 +1,835 @@
+/// Native Blood backup/verify/restore/gc for a Redspine data directory. (part 2: backup).
+namespace redspine_cli.backup
+
+priv fn load_and_verify(backup: str) -> LoadedBackup needs { std.sys.Fs } fails { BackupErr } {
+    let mpath = std.path.join(backup.clone(), "manifest.json")
+    if !is_file_follow(mpath.clone()) {
+        fail BackupErr { message: "manifest not found: ${display_path(mpath)}" }
+    }
+    let raw_bytes: Vec<u8> = match (try std.sys.Fs.read(mpath.clone())) {
+        .Ok(b) => b,
+        .Err(e) => fail BackupErr { message: "invalid manifest JSON: ${io_text(e)}" },
+    }
+    let text: str = match (try std.text.from_utf8_slice(raw_bytes.view_of())) {
+        .Ok(t) => t,
+        .Err(e) => fail BackupErr { message: "invalid manifest JSON: ${std.text.show(e)}" },
+    }
+    let doc: std.json.Doc = match (try std.json.Doc.parse(text.clone())) {
+        .Ok(d) => d,
+        .Err(e) => fail BackupErr { message: "invalid manifest JSON: ${std.text.show(e)}" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail BackupErr { message: "invalid manifest JSON: expected object".clone() }
+    }
+    let format_ok = false
+    match root.get("format") {
+        .Some(n) => {
+            match n.as_str() {
+                .Some(s) => {
+                    if s == FORMAT_NAME { format_ok = true }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    if !format_ok {
+        let format_repr = opt_repr(root, "format".clone())
+        fail BackupErr { message: "unsupported backup format: ${format_repr}" }
+    }
+    let db_rel = DB_FILE_NAME.clone()
+    let expected_db_bytes: Option<u64> = .None
+    let expected_db_sha = "".clone()
+    match root.get("db") {
+        .Some(d) => {
+            if d.is_object() {
+                match d.get("file") {
+                    .Some(fn_node) => {
+                        match fn_node.as_str() {
+                            .Some(s) => {
+                                if s != DB_FILE_NAME {
+                                    fail BackupErr { message: "unexpected database path in manifest: ${node_repr(fn_node)}" }
+                                }
+                            },
+                            .None => fail BackupErr { message: "unexpected database path in manifest: ${node_repr(fn_node)}" },
+                        }
+                    },
+                    .None => (),
+                }
+                match d.get("bytes") {
+                    .Some(bn) => expected_db_bytes = bn.as_u64(),
+                    .None => (),
+                }
+                match d.get("sha256") {
+                    .Some(sn) => {
+                        match sn.as_str() {
+                            .Some(s) => expected_db_sha = s.clone(),
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    let db_path = safe_join(backup.clone(), db_rel.clone())?
+    if !is_file_follow(db_path.clone()) {
+        fail BackupErr { message: "backup database missing: ${db_path}" }
+    }
+    let db_size = stat_len(db_path.clone())?
+    let size_ok = match expected_db_bytes {
+        .Some(expected) => expected == db_size,
+        .None => false,
+    }
+    if !size_ok {
+        fail BackupErr { message: "backup database checksum/size mismatch".clone() }
+    }
+    let db_sha_actual = sha256_file(db_path.clone())?
+    if expected_db_sha != db_sha_actual {
+        fail BackupErr { message: "backup database checksum/size mismatch".clone() }
+    }
+    sqlite_check(db_path.clone())?
+    let blobs_ok = false
+    let blobs_dir_repr = "None".clone()
+    match root.get("blobs") {
+        .Some(bn) => {
+            if bn.is_object() {
+                match bn.get("dir") {
+                    .Some(dn) => {
+                        blobs_dir_repr = node_repr(dn)
+                        match dn.as_str() {
+                            .Some(s) => {
+                                if s == "blobs" { blobs_ok = true }
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+            } else {
+                blobs_dir_repr = node_repr(bn)
+            }
+        },
+        .None => (),
+    }
+    if !blobs_ok {
+        fail BackupErr { message: "unexpected blobs directory in manifest: ${blobs_dir_repr}" }
+    }
+    let blobs_root = safe_join(backup.clone(), "blobs".clone())?
+    let listed: Map<str, bool> = Map.new<str, bool>()
+    let base_names: Map<str, bool> = Map.new<str, bool>()
+    let files: Vec<BlobFileInfo> = Vec.new<BlobFileInfo>()
+    let files_node_opt: Option<std.json.DocNode> = .None
+    match root.get("blobs") {
+        .Some(bn) => {
+            if bn.is_object() { files_node_opt = bn.get("files") }
+        },
+        .None => (),
+    }
+    match files_node_opt {
+        .Some(files_node) => {
+            if files_node.is_array() {
+                let total = files_node.len()
+                for i in 0..total {
+                    let item: std.json.DocNode = match files_node.at(i) {
+                        .Some(x) => x,
+                        .None => { continue },
+                    }
+                    if !item.is_object() {
+                        fail BackupErr { message: "invalid blob entry in manifest".clone() }
+                    }
+                    let rel: str = match item.get("path") {
+                        .Some(pn) => match pn.as_str() {
+                            .Some(s) => s.clone(),
+                            .None => fail BackupErr { message: "invalid blob entry in manifest".clone() },
+                        },
+                        .None => fail BackupErr { message: "invalid blob entry in manifest".clone() },
+                    }
+                    if rel.len() == 0u64 {
+                        fail BackupErr { message: "invalid blob entry in manifest".clone() }
+                    }
+                    if map_has(listed, rel.clone()) {
+                        fail BackupErr { message: "duplicate blob entry in manifest: ${rel}" }
+                    }
+                    let p = safe_join(blobs_root.clone(), rel.clone())?
+                    if !is_file_follow(p.clone()) {
+                        fail BackupErr { message: "backup blob missing: ${rel}" }
+                    }
+                    let expected_bytes: Option<u64> = match item.get("bytes") {
+                        .Some(bn) => bn.as_u64(),
+                        .None => .None,
+                    }
+                    let blob_size = stat_len(p.clone())?
+                    let blob_size_ok = match expected_bytes {
+                        .Some(b) => b == blob_size,
+                        .None => false,
+                    }
+                    if !blob_size_ok {
+                        fail BackupErr { message: "backup blob checksum/size mismatch: ${rel}" }
+                    }
+                    let expected_sha: str = match item.get("sha256") {
+                        .Some(sn) => match sn.as_str() {
+                            .Some(s) => s.clone(),
+                            .None => "".clone(),
+                        },
+                        .None => "".clone(),
+                    }
+                    let actual_sha = sha256_file(p.clone())?
+                    if expected_sha != actual_sha {
+                        fail BackupErr { message: "backup blob checksum/size mismatch: ${rel}" }
+                    }
+                    listed.insert(rel.clone(), true)
+                    base_names.insert(base_name(rel.clone()), true)
+                    files.push(BlobFileInfo { bytes: blob_size, path: rel.clone(), sha256: actual_sha })
+                }
+            }
+        },
+        .None => (),
+    }
+    let count_ok = false
+    let count_display = "None".clone()
+    match root.get("blobs") {
+        .Some(bn) => {
+            if bn.is_object() {
+                match bn.get("count") {
+                    .Some(cn) => {
+                        count_display = node_py_str(cn)
+                        match cn.as_u64() {
+                            .Some(c) => {
+                                if c == listed.len() { count_ok = true }
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    if !count_ok {
+        fail BackupErr { message: "blob count mismatch: manifest says ${count_display}, listed ${listed.len()}" }
+    }
+    check_db_blob_refs(db_path.clone(), base_names)?
+    if is_dir_follow(blobs_root.clone()) {
+        let tree_rels = collect_files_follow(blobs_root.clone())?
+        for i in 0..tree_rels.len() {
+            let rel = tree_rels[i].clone()
+            if !map_has(listed, rel.clone()) {
+                fail BackupErr { message: "unlisted blob in backup: ${rel}" }
+            }
+        }
+    }
+    let created_at = "".clone()
+    match root.get("created_at") {
+        .Some(cn) => match cn.as_str() {
+            .Some(s) => created_at = s.clone(),
+            .None => (),
+        },
+        .None => (),
+    }
+    let manifest = Manifest {
+        blobs: BlobInfo { count: files.len(), dir: "blobs".clone(), files: files },
+        created_at: created_at,
+        db: DbInfo { bytes: db_size, file: "redspine.db".clone(), sha256: db_sha_actual },
+        format: FORMAT_NAME.clone(),
+    }
+    LoadedBackup { manifest: manifest, db_path: db_path, blobs_root: blobs_root }
+}
+
+priv fn print_line(s: str) needs { std.sys.Stdio } {
+    let text = "${s}\n"
+    try { std.sys.Stdio.write_out(text)? } catch { _ => () }
+}
+
+priv fn do_backup(tmp: str, db: str, blobs: str) -> Manifest needs { std.sys.Fs, std.sys.Clock } fails { BackupErr } {
+    let tmp_db = std.path.join(tmp.clone(), DB_FILE_NAME.clone())
+    let src: bsqlite.Database = match (try bsqlite.Database.open(db.clone())) {
+        .Ok(d) => d,
+        .Err(e) => fail BackupErr { message: bsqlite.error_text(e) },
+    }
+    defer bsqlite.Database.close(move src)
+    let img: Vec<u8> = match (try src.export_bytes()) {
+        .Ok(b) => b,
+        .Err(e) => fail BackupErr { message: bsqlite.error_text(e) },
+    }
+    write_bytes(tmp_db.clone(), img)?
+    sqlite_check(tmp_db.clone())?
+    let tmp_blobs = std.path.join(tmp.clone(), "blobs".clone())
+    make_dir_all(tmp_blobs.clone())?
+    let rels = list_blob_rels(blobs.clone())?
+    let files: Vec<BlobFileInfo> = Vec.new<BlobFileInfo>()
+    for i in 0..rels.len() {
+        let rel = rels[i].clone()
+        let src_path = std.path.join(blobs.clone(), rel.clone())
+        let dest = safe_join(tmp_blobs.clone(), rel.clone())?
+        let parent = parent_dir(dest.clone())
+        if parent != "." { make_dir_all(parent)? }
+        copy_file_checked(src_path, dest.clone())?
+        let sha = sha256_file(dest.clone())?
+        let size = stat_len(dest.clone())?
+        files.push(BlobFileInfo { bytes: size, path: rel, sha256: sha })
+    }
+    let db_bytes = stat_len(tmp_db.clone())?
+    let db_sha = sha256_file(tmp_db.clone())?
+    let created_at = utc_now_seconds()
+    let manifest = Manifest {
+        blobs: BlobInfo { count: files.len(), dir: "blobs".clone(), files: files },
+        created_at: created_at,
+        db: DbInfo { bytes: db_bytes, file: "redspine.db".clone(), sha256: db_sha },
+        format: FORMAT_NAME.clone(),
+    }
+    let opts: std.json.PrettyOptions = std.json.PrettyOptions {
+        indent: 2u64,
+        max_output: 0u64,
+        escape_non_ascii: true,
+    }
+    let text: str = std.json.encode_pretty_with(manifest, opts)
+    text.push("\n")
+    write_text(std.path.join(tmp.clone(), "manifest.json"), text)?
+    manifest
+}
+
+priv fn cmd_backup(db_name: str, blobs_name: str, data_dir_raw: str, out_raw: str, force: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { BackupErr } {
+    let data_dir = display_path(data_dir_raw)
+    let db = std.path.join(data_dir.clone(), db_name)
+    let blobs = std.path.join(data_dir.clone(), blobs_name)
+    let out = display_path(out_raw)
+    if !is_file_follow(db.clone()) {
+        fail BackupErr { message: "database not found: ${db}" }
+    }
+    if exists_follow(out.clone()) {
+        let entries = list_dir(out.clone())?
+        if entries.len() > 0u64 {
+            if !force {
+                fail BackupErr { message: "backup output already exists and is not empty: ${out} (use --force)" }
+            }
+        } else {
+            remove_file_if_exists(out.clone())?
+        }
+    }
+    let out_parent = parent_dir(out.clone())
+    make_dir_all(out_parent.clone())?
+    let tmp = make_temp_dir(out_parent, ".backup-")?
+    let build = try do_backup(tmp.clone(), db, blobs)
+    let manifest: Manifest = match build {
+        .Ok(m) => m,
+        .Err(e) => {
+            remove_tree_ignore(tmp.clone())
+            fail e
+        },
+    }
+    let moved: bool = try {
+        if exists_follow(out.clone()) {
+            remove_tree_path(out.clone())?
+        }
+        rename_path(tmp.clone(), out.clone())?
+        true
+    } catch { e => {
+        remove_tree_ignore(tmp.clone())
+        fail e
+    } }
+    let _ = moved
+    print_line("backup_ok out=${out} db_bytes=${manifest.db.bytes} blobs=${manifest.blobs.count} created_at=${manifest.created_at}")
+}
+
+priv fn cmd_verify(backup_raw: str) needs { std.sys.Fs, std.sys.Stdio } fails { BackupErr } {
+    let loaded = load_and_verify(backup_raw.clone())?
+    print_line("verify_ok backup=${backup_raw} db_bytes=${loaded.manifest.db.bytes} blobs=${loaded.manifest.blobs.count}")
+}
+
+priv fn cmd_restore(db_name: str, blobs_name: str, backup_raw: str, data_dir_raw: str, force: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { BackupErr } {
+    let loaded = load_and_verify(backup_raw.clone())?
+    let data_dir = display_path(data_dir_raw)
+    make_dir_all(data_dir.clone())?
+    let dest_db = std.path.join(data_dir.clone(), db_name.clone())
+    let dest_blobs = std.path.join(data_dir.clone(), blobs_name.clone())
+    if (exists_follow(dest_db.clone()) || exists_follow(dest_blobs.clone())) && !force {
+        fail BackupErr { message: "restore target already contains database or blobs in ${data_dir} (use --force after stopping the server)" }
+    }
+    let tmp_db = std.path.join(data_dir.clone(), ".${db_name}.restore-tmp")
+    if exists_follow(tmp_db.clone()) {
+        remove_file_if_exists(tmp_db.clone())?
+    }
+    copy_file_checked(loaded.db_path.clone(), tmp_db.clone())?
+    let tmp_blobs: str = match (try make_temp_dir(data_dir.clone(), ".blobs-restore-")) {
+        .Ok(p) => p,
+        .Err(e) => {
+            remove_file_ignore(tmp_db.clone())
+            fail e
+        },
+    }
+    let old_blobs: Option<str> = .None
+    let dest_blobs_installed = false
+    let success = false
+    defer {
+        if !success {
+            if dest_blobs_installed {
+                remove_tree_ignore(dest_blobs.clone())
+                match old_blobs {
+                    .Some(old) => {
+                        if exists_follow(old.clone()) {
+                            rename_ignore(old.clone(), dest_blobs.clone())
+                        }
+                    },
+                    .None => (),
+                }
+            } else {
+                match old_blobs {
+                    .Some(old) => {
+                        if !exists_follow(dest_blobs.clone()) && exists_follow(old.clone()) {
+                            rename_ignore(old.clone(), dest_blobs.clone())
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            remove_tree_ignore(tmp_blobs.clone())
+            remove_file_ignore(tmp_db.clone())
+        }
+    }
+    if is_dir_follow(loaded.blobs_root.clone()) {
+        let rels = collect_files_follow(loaded.blobs_root.clone())?
+        for i in 0..rels.len() {
+            let rel = rels[i].clone()
+            let src = safe_join(loaded.blobs_root.clone(), rel.clone())?
+            let dest = std.path.join(tmp_blobs.clone(), rel.clone())
+            let parent = parent_dir(dest.clone())
+            if parent != "." { make_dir_all(parent)? }
+            copy_file_checked(src, dest)?
+        }
+    }
+    if exists_follow(dest_blobs.clone()) {
+        let short = uuid_short()?
+        let old_name = ".${blobs_name}.restore-old-${short}"
+        let old = std.path.join(data_dir.clone(), old_name)
+        rename_path(dest_blobs.clone(), old.clone())?
+        old_blobs = .Some(old)
+    }
+    rename_path(tmp_blobs.clone(), dest_blobs.clone())?
+    dest_blobs_installed = true
+    rename_path(tmp_db.clone(), dest_db.clone())?
+    success = true
+    match old_blobs {
+        .Some(old) => {
+            if exists_follow(old.clone()) { remove_tree_ignore(old) }
+        },
+        .None => (),
+    }
+    let wal_path = "${dest_db}-wal"
+    let shm_path = "${dest_db}-shm"
+    remove_file_if_exists(wal_path)?
+    remove_file_if_exists(shm_path)?
+    sqlite_check(dest_db.clone())?
+    rotate_log_epoch(dest_db.clone())?
+    print_line("restore_ok data_dir=${data_dir} db_bytes=${loaded.manifest.db.bytes} blobs=${loaded.manifest.blobs.count} (sync log epoch rotated; make sure the server is stopped before restoring, start it after)")
+}
+
+priv fn insert_text_col(rs: bsqlite.RowSet, mut refs: Map<str, bool>) {
+    for i in 0..rs.len() {
+        match rs.cell(i, 0u64) {
+            .Some(v) => match v.as_str() {
+                .Some(s) => {
+                    if s.len() > 0u64 { refs.insert(s.clone(), true) }
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+}
+
+priv fn cmd_gc(db_name: str, blobs_name: str, data_dir_raw: str, dry_run: bool) needs { std.sys.Fs, std.sys.Stdio } fails { BackupErr } {
+    let data_dir = display_path(data_dir_raw)
+    let db_path = std.path.join(data_dir.clone(), db_name)
+    let blobs = std.path.join(data_dir.clone(), blobs_name)
+    if !is_file_follow(db_path.clone()) {
+        fail BackupErr { message: "database not found: ${db_path}" }
+    }
+    let db: bsqlite.Database = match (try bsqlite.Database.open(db_path.clone())) {
+        .Ok(d) => d,
+        .Err(e) => fail BackupErr { message: "cannot open SQLite database ${db_path}: ${bsqlite.error_text(e)}" },
+    }
+    defer bsqlite.Database.close(move db)
+    let tables: Map<str, bool> = Map.new<str, bool>()
+    let trs: bsqlite.RowSet = match (try db.query("SELECT name FROM sqlite_master WHERE type='table'")) {
+        .Ok(r) => r,
+        .Err(e) => fail BackupErr { message: "database error: ${bsqlite.error_text(e)}" },
+    }
+    for i in 0..trs.len() {
+        match trs.cell(i, 0u64) {
+            .Some(v) => match v.as_str() {
+                .Some(name) => tables.insert(name.clone(), true),
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    let refs: Map<str, bool> = Map.new<str, bool>()
+    if map_has(tables, "assets") {
+        let rs: bsqlite.RowSet = match (try db.query("SELECT sha256 FROM assets WHERE sha256 IS NOT NULL AND sha256 != ''")) {
+            .Ok(r) => r,
+            .Err(e) => fail BackupErr { message: "database error: ${bsqlite.error_text(e)}" },
+        }
+        insert_text_col(rs, mut refs)
+    }
+    if map_has(tables, "ingest_stage") {
+        let rs1: bsqlite.RowSet = match (try db.query("SELECT blob_sha256 FROM ingest_stage WHERE state != 'rejected' AND blob_sha256 IS NOT NULL AND blob_sha256 != ''")) {
+            .Ok(r) => r,
+            .Err(e) => fail BackupErr { message: "database error: ${bsqlite.error_text(e)}" },
+        }
+        insert_text_col(rs1, mut refs)
+        let rs2: bsqlite.RowSet = match (try db.query("SELECT json_extract(analysis_json, '$.cover_sha256') FROM ingest_stage WHERE state != 'rejected' AND analysis_json IS NOT NULL AND json_extract(analysis_json, '$.cover_sha256') IS NOT NULL AND json_extract(analysis_json, '$.cover_sha256') != ''")) {
+            .Ok(r) => r,
+            .Err(e) => fail BackupErr { message: "database error: ${bsqlite.error_text(e)}" },
+        }
+        insert_text_col(rs2, mut refs)
+    }
+    if map_has(tables, "image") {
+        let rs: bsqlite.RowSet = match (try db.query("SELECT sha256 FROM image WHERE sha256 IS NOT NULL AND sha256 != ''")) {
+            .Ok(r) => r,
+            .Err(e) => fail BackupErr { message: "database error: ${bsqlite.error_text(e)}" },
+        }
+        insert_text_col(rs, mut refs)
+    }
+    let removed: u64 = 0u64
+    let removed_bytes: u64 = 0u64
+    let kept: u64 = 0u64
+    let candidates: Vec<str> = Vec.new<str>()
+    let subs: Vec<str> = Vec.new<str>()
+    subs.push("sha256".clone())
+    subs.push("covers".clone())
+    for si in 0..subs.len() {
+        let root = std.path.join(blobs.clone(), subs[si].clone())
+        if !is_dir_follow(root.clone()) { continue }
+        let rels = collect_files_follow(root.clone())?
+        for ri in 0..rels.len() {
+            let full = std.path.join(root.clone(), rels[ri].clone())
+            let name = base_name(rels[ri].clone())
+            if !is_hex64(name.clone()) { continue }
+            if map_has(refs, name.clone()) {
+                kept += 1u64
+            } else {
+                candidates.push(full)
+            }
+        }
+    }
+    for i in 0..candidates.len() {
+        let p = candidates[i].clone()
+        let size = stat_len(p.clone())?
+        removed += 1u64
+        removed_bytes += size
+        if !dry_run {
+            remove_file_if_exists(p.clone())?
+        }
+    }
+    let cbz_removed: u64 = 0u64
+    let cbz_cache = std.path.join(blobs.clone(), "cbz-cache".clone())
+    if is_dir_follow(cbz_cache.clone()) {
+        let entries = list_dir(cbz_cache.clone())?
+        for i in 0..entries.len() {
+            let e = entries[i]
+            let full = std.path.join(cbz_cache.clone(), e.name.clone())
+            let fileish = match e.kind {
+                .File => true,
+                .Symlink => is_file_follow(full.clone()),
+                _ => false,
+            }
+            if !fileish { continue }
+            let name = e.name.clone()
+            let stem = if name.len() >= 64u64 { name[0..64u64].clone() } else { name.clone() }
+            if stem.len() == 64u64 && is_hex64(stem.clone()) && !map_has(refs, stem.clone()) {
+                cbz_removed += 1u64
+                if !dry_run {
+                    remove_file_if_exists(full.clone())?
+                }
+            }
+        }
+    }
+    let variants_removed: u64 = 0u64
+    let vroot = std.path.join(blobs.clone(), "cover_variants".clone())
+    if is_dir_follow(vroot.clone()) {
+        let rels = collect_files_follow(vroot.clone())?
+        for i in 0..rels.len() {
+            let full = std.path.join(vroot.clone(), rels[i].clone())
+            let name = base_name(rels[i].clone())
+            let dot_opt = last_dot(name.clone())
+            match dot_opt {
+                .Some(dot) => {
+                    if dot > 0u64 && dot + 1u64 < name.len() {
+                        let suffix = name[(dot + 1u64)..name.len()].clone()
+                        if suffix == "jpg" || suffix == "webp" {
+                            let stem = name[0..dot].clone()
+                            if !map_has(refs, stem) {
+                                variants_removed += 1u64
+                                if !dry_run {
+                                    remove_file_if_exists(full.clone())?
+                                }
+                            }
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    let mode = if dry_run { "dry_run" } else { "removed" }
+    print_line("gc_ok ${mode} orphan_blobs=${removed} bytes=${removed_bytes} kept=${kept} orphan_variants=${variants_removed} cbz_cache=${cbz_removed}")
+}
+
+@derive(Copy)
+priv enum CmdKind {
+    Backup,
+    Verify,
+    Restore,
+    Gc,
+    Help,
+}
+
+priv struct CliArgs {
+    db_name: str,
+    blobs_name: str,
+    cmd: CmdKind,
+    data_dir: Option<str>,
+    out: Option<str>,
+    backup: Option<str>,
+    force: bool,
+    dry_run: bool,
+}
+
+priv struct CliErr {
+    message: str,
+}
+
+priv fn parse_cli(args: Vec<str>) -> CliArgs fails { CliErr } {
+    let db_name = "redspine.db".clone()
+    let blobs_name = "blobs".clone()
+    let data_dir: Option<str> = .None
+    let out: Option<str> = .None
+    let backup: Option<str> = .None
+    let force = false
+    let dry_run = false
+    let want_help = false
+    let cmd_opt: Option<CmdKind> = .None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" {
+            want_help = true
+            i += 1u64
+            continue
+        }
+        if a == "--db-name" {
+            if i + 1u64 >= args.len() {
+                fail CliErr { message: "argument --db-name: expected one argument" }
+            }
+            db_name = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--db-name=") {
+            db_name = a[10u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a == "--blobs-name" {
+            if i + 1u64 >= args.len() {
+                fail CliErr { message: "argument --blobs-name: expected one argument" }
+            }
+            blobs_name = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--blobs-name=") {
+            blobs_name = a[13u64..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if a == "--data-dir" {
+            if i + 1u64 >= args.len() {
+                fail CliErr { message: "argument --data-dir: expected one argument" }
+            }
+            data_dir = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--data-dir=") {
+            data_dir = .Some(a[11u64..a.len()].clone())
+            i += 1u64
+            continue
+        }
+        if a == "--out" {
+            if i + 1u64 >= args.len() {
+                fail CliErr { message: "argument --out: expected one argument" }
+            }
+            out = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--out=") {
+            out = .Some(a[6u64..a.len()].clone())
+            i += 1u64
+            continue
+        }
+        if a == "--backup" {
+            if i + 1u64 >= args.len() {
+                fail CliErr { message: "argument --backup: expected one argument" }
+            }
+            backup = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--backup=") {
+            backup = .Some(a[9u64..a.len()].clone())
+            i += 1u64
+            continue
+        }
+        if a == "--force" {
+            force = true
+            i += 1u64
+            continue
+        }
+        if a == "--dry-run" {
+            dry_run = true
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-") {
+            fail CliErr { message: "unrecognized arguments: ${a}" }
+        }
+        if cmd_opt is .None {
+            if a == "backup" {
+                cmd_opt = .Some(.Backup)
+            } else if a == "verify" {
+                cmd_opt = .Some(.Verify)
+            } else if a == "restore" {
+                cmd_opt = .Some(.Restore)
+            } else if a == "gc" {
+                cmd_opt = .Some(.Gc)
+            } else {
+                let choice_repr = py_quote(a.clone())
+                fail CliErr { message: "argument cmd: invalid choice: ${choice_repr} (choose from 'backup', 'verify', 'gc', 'restore')" }
+            }
+            i += 1u64
+            continue
+        }
+        fail CliErr { message: "unrecognized arguments: ${a}" }
+    }
+    if want_help {
+        return CliArgs {
+            db_name: db_name, blobs_name: blobs_name, cmd: .Help,
+            data_dir: data_dir, out: out, backup: backup, force: force, dry_run: dry_run,
+        }
+    }
+    let cmd: CmdKind = match cmd_opt {
+        .Some(c) => c,
+        .None => fail CliErr { message: "the following arguments are required: cmd" },
+    }
+    if cmd is .Backup {
+        if data_dir is .None {
+            fail CliErr { message: "the following arguments are required: --data-dir" }
+        }
+        if out is .None {
+            fail CliErr { message: "the following arguments are required: --out" }
+        }
+    }
+    if cmd is .Verify || cmd is .Restore {
+        if backup is .None {
+            fail CliErr { message: "the following arguments are required: --backup" }
+        }
+    }
+    if cmd is .Restore || cmd is .Gc {
+        if data_dir is .None {
+            fail CliErr { message: "the following arguments are required: --data-dir" }
+        }
+    }
+    CliArgs {
+        db_name: db_name, blobs_name: blobs_name, cmd: cmd,
+        data_dir: data_dir, out: out, backup: backup, force: force, dry_run: dry_run,
+    }
+}
+
+priv fn take_req(v: Option<str>, flag: str) -> str fails { BackupErr } {
+    match v {
+        .Some(x) => x.clone(),
+        .None => fail BackupErr { message: "missing required argument: ${flag}" },
+    }
+}
+
+priv fn run_cli(c: CliArgs) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { BackupErr } {
+    match c.cmd {
+        .Backup => {
+            let data_dir = take_req(c.data_dir, "--data-dir")?
+            let out = take_req(c.out, "--out")?
+            cmd_backup(c.db_name, c.blobs_name, data_dir, out, c.force)?
+        },
+        .Verify => {
+            let backup = take_req(c.backup, "--backup")?
+            cmd_verify(backup)?
+        },
+        .Restore => {
+            let backup = take_req(c.backup, "--backup")?
+            let data_dir = take_req(c.data_dir, "--data-dir")?
+            cmd_restore(c.db_name, c.blobs_name, backup, data_dir, c.force)?
+        },
+        .Gc => {
+            let data_dir = take_req(c.data_dir, "--data-dir")?
+            cmd_gc(c.db_name, c.blobs_name, data_dir, c.dry_run)?
+        },
+        .Help => (),
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: redspine-backup [--db-name DB_NAME] [--blobs-name BLOBS_NAME] {backup,verify,restore,gc} ...")
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    let text = "usage: redspine-backup [--db-name DB_NAME] [--blobs-name BLOBS_NAME] {backup,verify,restore,gc} ...\n"
+    text.push("\n")
+    text.push("backup options:  --data-dir DIR --out DIR [--force]\n")
+    text.push("verify options:  --backup DIR\n")
+    text.push("restore options: --backup DIR --data-dir DIR [--force]\n")
+    text.push("gc options:      --data-dir DIR [--dry-run]\n")
+    try { std.sys.Stdio.write_out(text)? } catch { _ => () }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args()
+    let parsed = try parse_cli(args)
+    match parsed {
+        .Err(e) => {
+            print_usage()
+            std.sys.Stdio.eprintln("redspine-backup: error: ${e.message}")
+            2u8
+        },
+        .Ok(cli) => {
+            if cli.cmd is .Help {
+                print_help()
+                return 0u8
+            }
+            let ok: bool = try {
+                run_cli(cli)?
+                true
+            } catch { e => {
+                std.sys.Stdio.eprintln("backup error: ${e.message}")
+                false
+            } }
+            if ok { 0u8 } else { 1u8 }
+        },
+    }
+}
+
+pub fn blob_name_is_sha256(name: str) -> bool {
+    is_hex64(name)
+}
+
+pub fn manifest_format() -> str {
+    FORMAT_NAME.clone()
+}
+
+pub fn manifest_path_allowed(rel: str) -> bool {
+    !is_unsafe_manifest_path(rel)
+}

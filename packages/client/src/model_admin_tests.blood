@@ -1,0 +1,870 @@
+/// model_tests (part 6).
+namespace redspine_client_tests
+
+test "genre and tag admin model loads, creates and merges" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Jobs, csrf: "csrf-tax" }
+    model.refresh_genres_admin()
+    let rg = unwrap_req(move model.outbox.take())
+    assert rg.method == "GET" && rg.path == "/api/v1/genres" && rg.kind == redspine_client.model.Await.GenreList
+    model.on_response(200u32, "{\"items\":[{\"id\":\"g1\",\"name\":\"Sci-Fi\",\"slug\":\"sci-fi\",\"parent_id\":null,\"work_count\":2}]}")
+    assert model.genres_loaded && model.genres_admin.len() == 1u64 && model.genres_admin[0u64].name == "Sci-Fi" && model.genres_admin[0u64].work_count == 2u64
+    model.refresh_tags_admin()
+    let rt = unwrap_req(move model.outbox.take())
+    assert rt.path == "/api/v1/tags" && rt.kind == redspine_client.model.Await.TagList
+    model.on_response(200u32, "{\"items\":[{\"id\":\"t1\",\"name\":\"Classic\",\"normalized\":\"classic\",\"work_count\":1}]}")
+    assert model.tags_loaded && model.tags_admin.len() == 1u64 && model.tags_admin[0u64].normalized == "classic"
+    model.tax_genre_name = "New Genre"
+    model.create_genre_admin()
+    let cg = unwrap_req(move model.outbox.take())
+    assert cg.method == "POST" && cg.path == "/api/v1/genres" && cg.kind == redspine_client.model.Await.TaxonomyAction
+    assert redspine_client.model.field_str(parse_val(cg.body), "name") == "New Genre"
+    assert model.taxonomy_busy_id == "genre:new"
+    model.on_response(201u32, "{\"id\":\"g2\",\"name\":\"New Genre\",\"slug\":\"new-genre\",\"work_count\":0}")
+    assert model.taxonomy_busy_id == "" && model.taxonomy_notice.len() > 0u64
+    let _ = model.outbox.take()
+    let _ = model.outbox.take()
+    let _ = model.outbox.take()
+    let _ = model.outbox.take()
+    model.tax_genre_target = "g2"
+    model.merge_genre_into_target("g1")
+    let mg = unwrap_req(move model.outbox.take())
+    assert mg.method == "POST" && mg.path == "/api/v1/genres/g1/merge"
+    assert redspine_client.model.field_str(parse_val(mg.body), "target_id") == "g2"
+    model.taxonomy_busy_id = ""
+    model.tags_admin = [redspine_client.model.TagAdmin { id: "t2".clone(), name: "Unused".clone(), normalized: "unused".clone(), work_count: 0u64 }]
+    model.delete_tag_admin("t2".clone())
+    let dt = unwrap_req(move model.outbox.take())
+    assert dt.method == "DELETE" && dt.path == "/api/v1/tags/t2"
+}
+
+test "reader chrome overlays bookmarks volume jump and page download state" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-r16".clone(), work_detail_loaded: true }
+    model.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "reading".clone(), asset_id: "a1".clone() },
+        redspine_client.model.ChapterItem { id: "c2".clone(), work_id: "w1".clone(), chapter_number: 2.0, chapter_label: "Ch. 2".clone(), status: "unread".clone(), asset_id: "a2".clone() },
+    ]
+    model.reader_open = true
+    model.reader_work_id = "w1".clone()
+    model.reader_chapter_id = "c1".clone()
+    model.reader_asset_id = "a1".clone()
+    model.reader_chapter_label = "Ch. 1".clone()
+    model.reader_pages = [
+        redspine_client.model.CbzPageItem { index: 0u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a1/pages/0".clone() },
+        redspine_client.model.CbzPageItem { index: 1u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a1/pages/1".clone() },
+        redspine_client.model.CbzPageItem { index: 2u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a1/pages/2".clone() },
+        redspine_client.model.CbzPageItem { index: 3u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a1/pages/3".clone() },
+    ]
+    model.reader_page_count = 4u64
+    model.reader_spans = [redspine_client.model.ReaderChapterSpan { chapter_id: "c1".clone(), chapter_label: "Ch. 1".clone(), first_page: 0u64, page_count: 4u64 }]
+    model.reader_toggle_chapter_list()
+    assert model.reader_chapter_list_open && !model.reader_chrome_open
+    model.handle_back()
+    assert !model.reader_chapter_list_open && model.reader_open
+    model.reader_toggle_bookmark()
+    assert redspine_client.model.reader_is_bookmarked(model, "c1") && !redspine_client.model.reader_is_bookmarked(model, "c2")
+    let prefs_txt = redspine_client.model.shared_reader_prefs_text(model)
+    let restored = redspine_client.model.Model {}
+    restored.apply_shared_reader_prefs_text(prefs_txt)
+    assert redspine_client.model.reader_is_bookmarked(restored, "c1")
+    model.reader_toggle_settings()
+    assert model.reader_settings_open
+    model.reader_toggle_page_actions()
+    assert model.reader_page_actions_open && !model.reader_settings_open
+    model.handle_back()
+    assert !model.reader_page_actions_open && model.reader_open
+    // Vertical jumps request a host scroll and moving pages updates position.
+    model.reader_jump_fraction(0.5)
+    assert model.reader_current_page == 2u64 || model.reader_current_page == 1u64
+    assert model.reader_jump_token == 1u64
+    model.reader_current_page = 0u64
+    model.reader_volume_key(false)
+    assert model.reader_current_page == 1u64
+    model.app_set_reader_volume_invert(true)
+    model.reader_volume_key(false)
+    assert model.reader_current_page == 0u64
+    model.app_set_reader_keep_awake(false)
+    model.app_set_reader_tap_zone("inverted".clone())
+    model.app_set_reader_auto_scroll(true)
+    model.app_reader_brightness_step(-80i64)
+    assert model.reader_prefs.app_reader_brightness_pct == 30u64
+    model.app_reader_brightness_step(100i64)
+    assert model.reader_prefs.app_reader_brightness_pct == 100u64
+    let prefs2 = redspine_client.model.shared_reader_prefs_text(model)
+    let restored2 = redspine_client.model.Model {}
+    restored2.apply_shared_reader_prefs_text(prefs2)
+    assert !restored2.reader_prefs.app_reader_keep_awake && restored2.reader_prefs.app_reader_tap_zone == "inverted"
+    assert restored2.reader_prefs.app_reader_volume_invert && restored2.reader_prefs.app_reader_auto_scroll
+    // Page download queues the active page image through the platform download bridge.
+    model.reader_current_page = 1u64
+    model.reader_download_page()
+    let dl = unwrap_req(move model.outbox.take())
+    assert dl.method == "DOWNLOAD" && dl.path == "/api/v1/assets/a1/pages/1"
+    assert model.download_busy && model.download_asset_name == "page_2.jpg"
+    // Dismissing the first-run hint marks it seen and persists.
+    model.reader_tap_hint_open = true
+    model.reader_dismiss_tap_hint()
+    assert !model.reader_tap_hint_open && model.reader_prefs.app_reader_tap_hint_seen
+    model.close_chapter_reader()
+    assert !model.reader_open && !model.reader_settings_open && !model.reader_chapter_list_open
+}
+
+test "reader zoom pan clamps to image edges and double tap anchors around the tap point" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), work_detail_loaded: true }
+    model.reader_open = true
+    model.reader_work_id = "w1".clone()
+    model.reader_chapter_id = "c1".clone()
+    model.reader_pages = [redspine_client.model.CbzPageItem { index: 0u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a1/pages/0".clone() }]
+    model.reader_page_count = 1u64
+    model.reader_viewport_w = 400.0
+    model.reader_viewport_h = 800.0
+    model.reader_zoom_pct = 200u64
+    model.reader_pan_x = 999.0
+    model.reader_pan_y = 999.0
+    model.reader_clamp_pan_bounds()
+    assert model.reader_pan_x > 199.99 && model.reader_pan_x < 200.01
+    assert model.reader_pan_y == 0.0
+    model.set_reader_mode("ltr".clone())
+    model.reader_pan_x = 999.0
+    model.reader_pan_y = 999.0
+    model.reader_clamp_pan_bounds()
+    assert model.reader_pan_y > 244.99 && model.reader_pan_y < 245.01
+    model.reader_pan_by(500.0, -999.0)
+    assert model.reader_pan_x > 199.99 && model.reader_pan_y < -244.99 && model.reader_pan_y > -245.01
+    model.reset_reader_zoom()
+    assert model.reader_zoom_pct == 100u64 && model.reader_pan_x == 0.0 && model.reader_pan_y == 0.0
+    model.reader_double_tap_at(0.75, 0.5)
+    assert model.reader_zoom_pct == 175u64
+    assert model.reader_pan_x < -74.9 && model.reader_pan_x > -75.1
+    assert model.reader_pan_y == 0.0
+    model.reader_double_tap_at(0.75, 0.5)
+    assert model.reader_zoom_pct == 100u64 && model.reader_pan_x == 0.0
+    model.reader_prefs.app_reader_double_tap = false
+    model.reader_double_tap_at(0.75, 0.5)
+    assert model.reader_zoom_pct == 100u64
+    model.reader_prefs.app_reader_double_tap = true
+    model.reader_double_tap_at(0.75, 0.5)
+    model.set_reader_mode("rtl".clone())
+    let page_before = model.reader_current_page
+    model.reader_paged_drag_start()
+    model.reader_paged_drag_move(-50.0, -30.0)
+    model.reader_paged_drag_end(-50.0, -30.0, 0.5, 400.0)
+    assert model.reader_current_page == page_before
+    assert model.reader_pan_x > 49.0 && model.reader_pan_y > 29.0
+}
+
+test "paged manga modes cycle and step pages in bounded windows" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail }
+    model.reader_pages = [
+        redspine_client.model.CbzPageItem { index: 0u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a/pages/0".clone() },
+        redspine_client.model.CbzPageItem { index: 1u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a/pages/1".clone() },
+        redspine_client.model.CbzPageItem { index: 2u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a/pages/2".clone() },
+        redspine_client.model.CbzPageItem { index: 3u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a/pages/3".clone() },
+        redspine_client.model.CbzPageItem { index: 4u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a/pages/4".clone() },
+    ]
+    model.reader_page_count = 5u64
+    assert model.reader_mode == "vertical" && !model.reader_page_next()
+    model.cycle_reader_mode()
+    assert model.reader_mode == "rtl" && redspine_client.model.reader_mode_label(model.reader_mode) == "RTL paged"
+    assert model.reader_page_next() && model.reader_current_page == 1u64
+    assert model.reader_page_prev() && model.reader_current_page == 0u64
+    assert !model.reader_page_prev()
+    model.cycle_reader_mode()
+    assert model.reader_mode == "ltr"
+    model.cycle_reader_mode()
+    assert model.reader_mode == "spread"
+    assert model.reader_page_next() && model.reader_current_page == 2u64
+    assert model.reader_page_next() && model.reader_current_page == 4u64
+    assert model.reader_page_next() && model.reader_paged_transition
+    assert !model.reader_page_next()
+    assert model.reader_page_prev() && !model.reader_paged_transition && model.reader_current_page == 4u64
+    let pair = redspine_client.model.reader_paged_page_indices("spread".clone(), 2u64, 5u64)
+    assert pair.len() == 2u64 && pair[0u64] == 2u64 && pair[1u64] == 3u64
+    let last = redspine_client.model.reader_paged_page_indices("spread".clone(), 4u64, 5u64)
+    assert last.len() == 1u64 && last[0u64] == 4u64
+    model.cycle_reader_mode()
+    assert model.reader_mode == "vertical"
+    model.set_reader_mode("spread".clone())
+    model.reader_pages = [redspine_client.model.CbzPageItem { index: 0u64, width: 0u64, height: 0u64, url: "Chapter text paragraph".clone() }]
+    model.set_reader_mode("rtl".clone())
+    assert model.reader_mode == "spread"
+}
+
+test "paged reader gestures mapping transition and spread fit" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), work_detail_loaded: true }
+    model.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "reading".clone(), asset_id: "a1".clone() },
+        redspine_client.model.ChapterItem { id: "c2".clone(), work_id: "w1".clone(), chapter_number: 2.0, chapter_label: "Ch. 2".clone(), status: "unread".clone(), asset_id: "a2".clone() },
+    ]
+    model.reader_open = true
+    model.reader_work_id = "w1".clone()
+    model.reader_chapter_id = "c1".clone()
+    model.reader_pages = [
+        redspine_client.model.CbzPageItem { index: 0u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a1/pages/0".clone() },
+        redspine_client.model.CbzPageItem { index: 1u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a1/pages/1".clone() },
+        redspine_client.model.CbzPageItem { index: 2u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a1/pages/2".clone() },
+        redspine_client.model.CbzPageItem { index: 3u64, width: 800u64, height: 1200u64, url: "/api/v1/assets/a1/pages/3".clone() },
+    ]
+    model.reader_page_count = 4u64
+    model.reader_spans = [redspine_client.model.ReaderChapterSpan { chapter_id: "c1".clone(), chapter_label: "Ch. 1".clone(), first_page: 0u64, page_count: 4u64 }]
+    // RTL: a rightward drag advances; a smaller drag snaps back without turning.
+    model.set_reader_mode("rtl".clone())
+    model.reader_paged_drag_start()
+    model.reader_paged_drag_move(30.0, 0.0)
+    assert model.reader_paged_drag_dx > 29.99
+    model.reader_paged_drag_end(30.0, 0.0, 0.5, 360.0)
+    assert model.reader_current_page == 0u64
+    model.reader_paged_drag_start()
+    model.reader_paged_drag_move(120.0, 0.0)
+    model.reader_paged_drag_end(120.0, 0.0, 0.5, 360.0)
+    assert model.reader_current_page == 1u64 && model.reader_paged_drag_dx == 0.0
+    // Short swipe turns into a tap-zone action: RTL left side is next.
+    model.reader_paged_drag_start()
+    model.reader_paged_drag_end(4.0, 0.0, 0.1, 360.0)
+    assert model.reader_current_page == 2u64
+    // LTR is reversed: leftward drag advances, right side is next.
+    model.set_reader_mode("ltr".clone())
+    model.reader_paged_drag_start()
+    model.reader_paged_drag_move(-120.0, 0.0)
+    model.reader_paged_drag_end(-120.0, 0.0, 0.5, 360.0)
+    assert model.reader_current_page == 3u64
+    // Last page opens a transition page without crossing into another chapter's counter.
+    model.reader_paged_drag_start()
+    model.reader_paged_drag_end(-120.0, 0.0, 0.5, 360.0)
+    assert model.reader_paged_transition && model.reader_current_page == 3u64
+    // Reaching the last page starts loading the next chapter on demand.
+    let next_req = unwrap_req(move model.outbox.take())
+    assert next_req.kind == redspine_client.model.Await.ReaderManifest && next_req.path == "/api/v1/assets/a2/pages"
+    // Transition has no appended span yet, so the next page action waits for the load.
+    assert !model.reader_page_next() && model.reader_paged_transition
+    model.reader_page_prev()
+    assert !model.reader_paged_transition && model.reader_current_page == 3u64
+    // Tap-zone inversion and disabled modes.
+    model.reader_prefs.app_reader_tap_zone = "inverted".clone()
+    model.reader_current_page = 2u64
+    model.reader_handle_zone_tap(2u8)
+    assert model.reader_current_page == 1u64
+    model.reader_prefs.app_reader_tap_zone = "disabled".clone()
+    model.reader_chrome_open = false
+    model.reader_handle_zone_tap(2u8)
+    assert model.reader_chrome_open && model.reader_current_page == 1u64
+    // Spread only pairs on wide/landscape viewports.
+    model.set_reader_mode("spread".clone())
+    model.reader_viewport_w = 390.0
+    model.reader_viewport_h = 844.0
+    model.reader_current_page = 0u64
+    model.reader_page_count = 4u64
+    model.reader_paged_transition = false
+    assert !redspine_client.model.reader_paged_spread_allowed(model)
+    model.reader_page_next()
+    assert model.reader_current_page == 1u64
+    model.reader_viewport_w = 900.0
+    model.reader_viewport_h = 600.0
+    assert redspine_client.model.reader_paged_spread_allowed(model)
+    model.reader_page_next()
+    assert model.reader_current_page == 3u64
+}
+
+test "source filter specs parse and filtered source requests include selected values" {
+    let body = "{\"items\":[{\"id\":\"filtered\",\"name\":\"Filtered\",\"enabled\":true,\"filters\":{\"genres\":[{\"label\":\"Action\",\"value\":\"action\"},{\"label\":\"Fantasy\"}],\"statuses\":[{\"label\":\"Ongoing\",\"value\":\"ongoing\"}],\"orders\":[{\"label\":\"Popular\",\"value\":\"popular\"},{\"label\":\"Newest\",\"value\":\"newest\"}]}}]}"
+    let items = redspine_client.model.parse_sources(body)
+    assert items.len() == 1u64
+    assert items[0u64].filters.genres.len() == 2u64
+    assert items[0u64].filters.genres[0u64].value == "action"
+    assert items[0u64].filters.genres[1u64].value == "Fantasy"
+    assert items[0u64].filters.statuses.len() == 1u64 && items[0u64].filters.orders.len() == 2u64
+
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse, csrf: "csrf-src".clone() }
+    model.sources = items.clone()
+    model.source_active_id = "filtered".clone()
+    assert redspine_client.model.source_filters_available(model)
+    assert redspine_client.model.active_source_filter_count(model) == 0u64
+    assert !model.source_filter_sheet_open
+    model.toggle_source_filter_sheet()
+    assert model.source_filter_sheet_open
+    model.set_source_filter_genre("action".clone())
+    model.set_source_filter_status("ongoing".clone())
+    model.set_source_filter_order("popular".clone())
+    assert redspine_client.model.active_source_filter_count(model) == 3u64
+    let summary = redspine_client.model.active_source_filters_summary(model)
+    assert summary.contains("Genre: Action") && summary.contains("Status: Ongoing") && summary.contains("Order: Popular")
+    model.apply_source_filters()
+    assert !model.source_filter_sheet_open && model.source_browse_busy
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "POST" && req.path == "/api/v1/sources/filtered/popular"
+    assert req.body.contains("\"page\":1") && req.body.contains("\"genre\":\"action\"")
+    assert req.body.contains("\"status\":\"ongoing\"") && req.body.contains("\"order\":\"popular\"")
+    model.on_response(200u32, "{\"source_id\":\"filtered\",\"feed\":\"popular\",\"page\":1,\"items\":[]}")
+
+    let search_body = redspine_client.model.source_search_body_filtered("dune".clone(), "action".clone(), "".clone(), "popular".clone())
+    assert search_body.contains("\"query\":\"dune\"")
+    assert search_body.contains("\"genre\":\"action\"") && search_body.contains("\"order\":\"popular\"")
+    assert !search_body.contains("status")
+    let plain_feed = redspine_client.model.source_feed_body_filtered(2u64, "".clone(), "".clone(), "".clone())
+    assert plain_feed.contains("\"page\":2") && !plain_feed.contains("genre") && !plain_feed.contains("order")
+
+    model.clear_source_filters()
+    assert redspine_client.model.active_source_filter_count(model) == 0u64
+
+    let plain = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse }
+    plain.sources = [redspine_client.model.SourcePluginItem { id: "plain".clone(), name: "Plain".clone(), enabled: true }]
+    plain.source_active_id = "plain".clone()
+    assert !redspine_client.model.source_filters_available(plain)
+    plain.toggle_source_filter_sheet()
+    assert !plain.source_filter_sheet_open
+}
+
+test "chapter reader auto-appends near the end and marks only the active chapter finished" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-next".clone(), work_detail_loaded: true }
+    model.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), title: "One".clone(), status: "unread".clone(), asset_id: "a1".clone() },
+        redspine_client.model.ChapterItem { id: "c2".clone(), work_id: "w1".clone(), chapter_number: 2.0, chapter_label: "Ch. 2".clone(), title: "Two".clone(), status: "unread".clone(), asset_id: "a2".clone() },
+        redspine_client.model.ChapterItem { id: "c3".clone(), work_id: "w1".clone(), chapter_number: 3.0, chapter_label: "Ch. 3".clone(), title: "Three".clone(), status: "unread".clone(), asset_id: "a3".clone() },
+    ]
+    model.open_chapter_reader("c1")
+    let open_req = unwrap_req(move model.outbox.take())
+    assert open_req.kind == redspine_client.model.Await.ReaderManifest && open_req.path == "/api/v1/assets/a1/pages"
+    let manifest = "{\"page_count\":2,\"pages\":[{\"index\":0,\"width\":800,\"height\":1200},{\"index\":1,\"width\":800,\"height\":1200}]}"
+    model.on_response(200u32, manifest)
+    let prog = unwrap_req(move model.outbox.take())
+    assert prog.kind == redspine_client.model.Await.ReaderProgress && prog.path == "/api/v1/works/w1/chapters/c1/progress"
+    assert !model.outbox.has_pending() && model.reader_spans.len() == 1u64 && !model.reader_next_busy
+    model.on_response(200u32, "{\"chapter_id\":\"c1\",\"work_id\":\"w1\",\"page_index\":0,\"page_total\":2,\"scroll_y\":0.0,\"status\":\"reading\"}")
+    model.reader_current_page = 1u64
+    model.reader_note_current_page(0u64)
+    model.reader_maybe_load_next()
+    let next_req = unwrap_req(move model.outbox.take())
+    assert next_req.kind == redspine_client.model.Await.ReaderManifest && next_req.path == "/api/v1/assets/a2/pages"
+    assert model.reader_next_busy && model.reader_spans.len() == 1u64
+    let manifest2 = "{\"page_count\":1,\"pages\":[{\"index\":0,\"width\":700,\"height\":1000}]}"
+    model.on_response(200u32, manifest2)
+    assert !model.reader_next_busy && model.reader_spans.len() == 2u64
+    assert model.reader_pages.len() == 3u64 && model.reader_page_count == 3u64
+    assert model.reader_spans[1u64].chapter_id == "c2" && model.reader_spans[1u64].first_page == 2u64 && model.reader_spans[1u64].page_count == 1u64
+    assert model.reader_pages[2u64].asset_id == "a2"
+    assert redspine_client.model.last_reader_chapter_id(model) == "c2"
+    assert redspine_client.model.reader_boundary_label(model, 0u64) == "" && redspine_client.model.reader_boundary_label(model, 2u64) == "Ch. 2"
+    assert redspine_client.model.reader_active_chapter_id(model) == "c1"
+    assert redspine_client.model.reader_has_next_chapter(model)
+    // Reaching c1's last page flushes a finished status for c1 only.
+    model.reader_progress_flush(0u64, true)
+    let c1_finish = unwrap_req(move model.outbox.take())
+    assert c1_finish.kind == redspine_client.model.Await.ReaderProgress
+    let c1_body = parse_val(c1_finish.body)
+    assert c1_finish.path == "/api/v1/works/w1/chapters/c1/progress" && redspine_client.model.field_str(c1_body, "status") == "finished"
+    model.on_response(200u32, "{\"chapter_id\":\"c1\",\"work_id\":\"w1\",\"page_index\":1,\"page_total\":2,\"scroll_y\":0.0,\"status\":\"finished\"}")
+    assert model.work_chapters[0u64].status == "finished" && model.work_chapters[1u64].status == "unread"
+
+    // Moving into the appended chapter makes it active; finishing it opens the next chapter
+    // without retroactively finishing unrelated spans.
+    model.reader_current_page = 2u64
+    model.reader_note_current_page(0u64)
+    assert redspine_client.model.reader_active_chapter_id(model) == "c2"
+    assert redspine_client.model.reader_active_local_page(model) == 0u64 && redspine_client.model.reader_active_page_total(model) == 1u64
+    model.reader_mark_finished_and_next()
+    let finase = unwrap_req(move model.outbox.take())
+    assert finase.method == "PUT" && finase.path == "/api/v1/works/w1/chapters/c2/progress"
+    assert redspine_client.model.field_str(parse_val(finase.body), "status") == "finished"
+    let next3 = unwrap_req(move model.outbox.take())
+    assert next3.kind == redspine_client.model.Await.ReaderManifest && next3.path == "/api/v1/assets/a3/pages"
+    assert model.reader_open && model.reader_loading && model.reader_chapter_id == "c3" && model.reader_asset_id == "a3"
+    assert model.work_chapters[1u64].status == "finished" && model.work_chapters[2u64].status == "reading"
+    assert model.reader_spans.len() == 0u64
+    model.on_response(200u32, "{\"page_count\":1,\"pages\":[{\"index\":0,\"width\":600,\"height\":900}]}")
+    assert model.reader_pages.len() == 1u64 && model.reader_spans.len() == 1u64 && model.reader_spans[0u64].chapter_id == "c3"
+}
+
+test "chapter reader restores saved page/scroll and debounces reading progress" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-resume".clone(), work_detail_loaded: true }
+    model.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "reading".clone(), asset_id: "a1".clone(), page_index: 2u64, page_total: 4u64, scroll_y: 180.0 },
+    ]
+    model.open_chapter_reader("c1")
+    let open_req = unwrap_req(move model.outbox.take())
+    assert open_req.kind == redspine_client.model.Await.ReaderManifest && open_req.path == "/api/v1/assets/a1/pages"
+    let manifest = "{\"page_count\":4,\"pages\":[{\"index\":0,\"width\":800,\"height\":1200},{\"index\":1,\"width\":800,\"height\":1200},{\"index\":2,\"width\":800,\"height\":1200},{\"index\":3,\"width\":800,\"height\":1200}]}"
+    model.on_response(200u32, manifest)
+    assert model.reader_current_page == 2u64 && model.reader_restore_scroll_y > 179.99 && model.reader_restore_scroll_y < 180.01
+    assert model.reader_restore_token > 0u64
+    let saved = unwrap_req(move model.outbox.take())
+    assert saved.kind == redspine_client.model.Await.ReaderProgress && saved.path == "/api/v1/works/w1/chapters/c1/progress"
+    let sv = parse_val(saved.body)
+    assert redspine_client.model.field_u64(sv, "page_index") == 2u64 && redspine_client.model.field_u64(sv, "page_total") == 4u64
+    assert redspine_client.model.field_str(sv, "status") == "reading"
+    let sc = redspine_client.model.field_f64(sv, "scroll_y")
+    assert sc > 179.99 && sc < 180.01
+    model.on_response(200u32, "{\"chapter_id\":\"c1\",\"work_id\":\"w1\",\"page_index\":2,\"page_total\":4,\"scroll_y\":180.0,\"status\":\"reading\"}")
+    assert model.work_chapters[0u64].page_index == 2u64 && model.work_chapters[0u64].page_total == 4u64 && !model.reader_progress_busy
+    // A scroll update is debounced and sent with local chapter page/total.
+    model.reader_note_progress(1000000000u64, 0u64, 1u64, 4u64, 300.0)
+    model.reader_progress_flush(1000000000u64, false)
+    assert !model.outbox.has_pending()
+    model.reader_progress_flush(2000000000u64, false)
+    let debounced = unwrap_req(move model.outbox.take())
+    assert debounced.kind == redspine_client.model.Await.ReaderProgress
+    let dv = parse_val(debounced.body)
+    assert redspine_client.model.field_u64(dv, "page_index") == 1u64 && redspine_client.model.field_u64(dv, "page_total") == 4u64
+    assert redspine_client.model.field_str(dv, "status") == "reading"
+    let dscroll = redspine_client.model.field_f64(dv, "scroll_y")
+    assert dscroll > 299.99 && dscroll < 300.01
+    model.on_response(200u32, "{\"chapter_id\":\"c1\",\"work_id\":\"w1\",\"page_index\":1,\"page_total\":4,\"scroll_y\":300.0,\"status\":\"reading\"}")
+    assert model.work_chapters[0u64].page_index == 1u64 && model.work_chapters[0u64].scroll_y > 299.99
+}
+
+test "closing the reader flushes the latest reading position before clearing state" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-close".clone(), work_detail_loaded: true }
+    model.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "reading".clone(), asset_id: "a1".clone() },
+    ]
+    model.open_chapter_reader("c1")
+    let _open_req = unwrap_req(move model.outbox.take())
+    model.on_response(200u32, "{\"page_count\":3,\"pages\":[{\"index\":0,\"width\":800,\"height\":1200},{\"index\":1,\"width\":800,\"height\":1200},{\"index\":2,\"width\":800,\"height\":1200}]}")
+    let initial = unwrap_req(move model.outbox.take())
+    assert initial.kind == redspine_client.model.Await.ReaderProgress
+    model.on_response(200u32, "{\"chapter_id\":\"c1\",\"work_id\":\"w1\",\"page_index\":0,\"page_total\":3,\"scroll_y\":0.0,\"status\":\"reading\"}")
+    model.reader_note_progress(5000000000u64, 0u64, 1u64, 3u64, 120.0)
+    model.close_chapter_reader()
+    assert !model.reader_open && model.reader_chapter_id == ""
+    let final_req = unwrap_req(move model.outbox.take())
+    assert final_req.method == "PUT" && final_req.path == "/api/v1/works/w1/chapters/c1/progress" && final_req.kind == redspine_client.model.Await.ReaderProgress
+    let fv = parse_val(final_req.body)
+    assert redspine_client.model.field_u64(fv, "page_index") == 1u64 && redspine_client.model.field_str(fv, "status") == "reading"
+    model.on_response(200u32, "{\"chapter_id\":\"c1\",\"work_id\":\"w1\",\"page_index\":1,\"page_total\":3,\"scroll_y\":120.0,\"status\":\"reading\"}")
+    assert model.work_chapters[0u64].page_index == 1u64 && model.work_chapters[0u64].page_total == 3u64
+}
+
+test "reader auto-marks the last page read, shows page progress and resumes unfinished pages" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-pages".clone(), work_detail_loaded: true }
+    model.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "unread".clone(), asset_id: "a1".clone() },
+        redspine_client.model.ChapterItem { id: "c2".clone(), work_id: "w1".clone(), chapter_number: 2.0, chapter_label: "Ch. 2".clone(), status: "unread".clone(), asset_id: "a2".clone() },
+    ]
+    model.open_chapter_reader("c1")
+    let _open = unwrap_req(move model.outbox.take())
+    let manifest = "{\"page_count\":4,\"pages\":[{\"index\":0,\"width\":800,\"height\":1200},{\"index\":1,\"width\":800,\"height\":1200},{\"index\":2,\"width\":800,\"height\":1200},{\"index\":3,\"width\":800,\"height\":1200}]}"
+    model.on_response(200u32, manifest)
+    let initial = unwrap_req(move model.outbox.take())
+    assert initial.kind == redspine_client.model.Await.ReaderProgress
+    let iv = parse_val(initial.body)
+    assert redspine_client.model.field_u64(iv, "page_index") == 0u64 && redspine_client.model.field_u64(iv, "page_total") == 4u64
+    assert redspine_client.model.field_str(iv, "status") == "reading"
+    model.on_response(200u32, "{\"chapter_id\":\"c1\",\"work_id\":\"w1\",\"page_index\":0,\"page_total\":4,\"scroll_y\":0.0,\"status\":\"reading\"}")
+    assert redspine_client.model.chapter_page_label(model.work_chapters[0u64].clone()) == "Page: 1"
+    // Second page updates the chapter row immediately as Page: 2.
+    model.reader_current_page = 1u64
+    model.reader_note_current_page(0u64)
+    assert model.work_chapters[0u64].page_index == 1u64 && model.work_chapters[0u64].page_total == 4u64
+    assert redspine_client.model.chapter_page_label(model.work_chapters[0u64].clone()) == "Page: 2"
+    // Last page marks finished locally before the network response arrives.
+    model.reader_current_page = 3u64
+    model.reader_note_current_page(0u64)
+    assert model.work_chapters[0u64].status == "finished" && model.work_chapters[0u64].page_index == 3u64
+    assert redspine_client.model.chapter_page_label(model.work_chapters[0u64].clone()) == ""
+    assert model.work_next_chapter_id == "c2"
+    model.reader_progress_flush(0u64, true)
+    let finished = unwrap_req(move model.outbox.take())
+    assert finished.kind == redspine_client.model.Await.ReaderProgress
+    let fv = parse_val(finished.body)
+    assert redspine_client.model.field_str(fv, "status") == "finished" && redspine_client.model.field_u64(fv, "page_index") == 3u64
+    model.on_response(200u32, "{\"chapter_id\":\"c1\",\"work_id\":\"w1\",\"page_index\":3,\"page_total\":4,\"scroll_y\":0.0,\"status\":\"finished\"}")
+
+    // A two-page spread showing the final pair of pages also finishes the chapter.
+    let spread = redspine_client.model.Model {
+        reader_open: true, reader_work_id: "w1".clone(), reader_chapter_id: "c1".clone(),
+        reader_mode: "spread".clone(), reader_viewport_w: 1000.0, reader_viewport_h: 800.0,
+        reader_page_count: 4u64, reader_current_page: 2u64
+    }
+    spread.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_label: "Ch. 1".clone(), status: "reading".clone() },
+    ]
+    spread.reader_note_current_page(0u64)
+    assert spread.work_chapters[0u64].status == "finished"
+
+    // An unfinished chapter reopens at the saved page.
+    let resume = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-resume-page".clone(), work_detail_loaded: true }
+    resume.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "reading".clone(), asset_id: "a1".clone(), page_index: 1u64, page_total: 4u64, scroll_y: 120.0 },
+    ]
+    resume.open_chapter_reader("c1")
+    let _resume_open = unwrap_req(move resume.outbox.take())
+    resume.on_response(200u32, manifest)
+    assert resume.reader_current_page == 1u64
+    let resumed = unwrap_req(move resume.outbox.take())
+    assert resumed.kind == redspine_client.model.Await.ReaderProgress
+    let rv = parse_val(resumed.body)
+    assert redspine_client.model.field_u64(rv, "page_index") == 1u64 && redspine_client.model.field_str(rv, "status") == "reading"
+
+    // A finished chapter reopens from the first page while keeping its read status.
+    let reread = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-reread".clone(), work_detail_loaded: true }
+    reread.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "finished".clone(), asset_id: "a1".clone(), page_index: 3u64, page_total: 4u64, scroll_y: 500.0 },
+    ]
+    reread.open_chapter_reader("c1")
+    let _reread_open = unwrap_req(move reread.outbox.take())
+    reread.on_response(200u32, manifest)
+    assert reread.reader_current_page == 0u64 && reread.reader_restore_scroll_y == 0.0
+    assert reread.work_chapters[0u64].status == "finished"
+}
+
+test "crossing forward into an appended chapter finishes the previous chapter" {
+    let model = redspine_client.model.Model { reader_open: true, reader_work_id: "w1".clone(), reader_chapter_id: "c1".clone(), reader_page_count: 6u64, reader_current_page: 0u64 }
+    model.reader_spans = [
+        redspine_client.model.ReaderChapterSpan { chapter_id: "c1".clone(), chapter_label: "Ch. 1".clone(), first_page: 0u64, page_count: 4u64 },
+        redspine_client.model.ReaderChapterSpan { chapter_id: "c2".clone(), chapter_label: "Ch. 2".clone(), first_page: 4u64, page_count: 2u64 },
+    ]
+    model.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_label: "Ch. 1".clone(), status: "reading".clone() },
+        redspine_client.model.ChapterItem { id: "c2".clone(), work_id: "w1".clone(), chapter_label: "Ch. 2".clone(), status: "unread".clone() },
+    ]
+    model.reader_note_progress(1000000000u64, 0u64, 0u64, 4u64, 10.0)
+    assert model.work_chapters[0u64].status == "reading"
+    model.reader_current_page = 4u64
+    model.reader_note_progress(2000000000u64, 1u64, 0u64, 2u64, 5.0)
+    assert model.work_chapters[0u64].status == "finished" && model.work_chapters[0u64].page_index == 3u64
+    assert model.work_chapters[1u64].status == "reading"
+    model.reader_progress_flush(3000000000u64, true)
+    let req = unwrap_req(move model.outbox.take())
+    assert req.kind == redspine_client.model.Await.ReaderProgress && req.path == "/api/v1/works/w1/chapters/c1/progress"
+    let v = parse_val(req.body)
+    assert redspine_client.model.field_u64(v, "page_index") == 3u64 && redspine_client.model.field_str(v, "status") == "finished"
+}
+
+test "HUD next chapter opens the next chapter without marking the current one finished" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-hudnext".clone(), work_detail_loaded: true }
+    model.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_number: 1.0, chapter_label: "Ch. 1".clone(), status: "reading".clone(), asset_id: "a1".clone() },
+        redspine_client.model.ChapterItem { id: "c2".clone(), work_id: "w1".clone(), chapter_number: 2.0, chapter_label: "Ch. 2".clone(), status: "unread".clone(), asset_id: "a2".clone() },
+    ]
+    model.open_chapter_reader("c1")
+    let _ = unwrap_req(move model.outbox.take())
+    model.reader_next_chapter()
+    assert model.reader_chapter_id == "c2" && model.reader_loading
+    assert model.work_chapters[0u64].status == "reading" && model.work_chapters[1u64].status == "reading"
+    let req = unwrap_req(move model.outbox.take())
+    assert req.kind == redspine_client.model.Await.ReaderManifest && req.path == "/api/v1/assets/a2/pages"
+}
+
+test "chapter reader payload fetches a center-out priority window" {
+    let pages: Vec<redspine_client.model.CbzPageItem> = Vec.new<redspine_client.model.CbzPageItem>()
+    for i in 0..30u64 {
+        pages.push(redspine_client.model.CbzPageItem { index: i, width: 800u64, height: 1200u64 })
+    }
+    let model = redspine_client.model.Model {
+        reader_open: true,
+        reader_work_id: "w1".clone(),
+        reader_chapter_id: "c1".clone(),
+        reader_asset_id: "a1".clone(),
+        reader_pages: move pages,
+        reader_current_page: 5u64,
+        reader_window_start: 0u64
+    }
+    let payload = redspine_client.ui.covers_payload(model)
+    assert payload.starts_with("45|/api/v1/assets/a1/pages/5;")
+    assert payload.contains("46|/api/v1/assets/a1/pages/6;")
+    assert payload.contains("44|/api/v1/assets/a1/pages/4;")
+    assert payload.contains("47|/api/v1/assets/a1/pages/7;")
+    assert payload.contains("43|/api/v1/assets/a1/pages/3;")
+    assert payload.contains("48|/api/v1/assets/a1/pages/8;")
+    assert payload.contains("49|/api/v1/assets/a1/pages/9;")
+    assert payload.contains("50|/api/v1/assets/a1/pages/10;")
+    assert payload.contains("51|/api/v1/assets/a1/pages/11;")
+    assert payload.contains("52|/api/v1/assets/a1/pages/12;")
+    assert payload.contains("53|/api/v1/assets/a1/pages/13;")
+    assert payload.contains("41|/api/v1/assets/a1/pages/1;")
+    assert payload.contains("42|/api/v1/assets/a1/pages/2;")
+    assert !payload.contains("/pages/0;") && !payload.contains("/pages/14;")
+    let p6 = payload.find("/pages/6;") ?? 0u64
+    let p4 = payload.find("/pages/4;") ?? 0u64
+    let p7 = payload.find("/pages/7;") ?? 0u64
+    let p13 = payload.find("/pages/13;") ?? 0u64
+    let p3 = payload.find("/pages/3;") ?? 0u64
+    let p2 = payload.find("/pages/2;") ?? 0u64
+    let p1 = payload.find("/pages/1;") ?? 0u64
+    assert p6 > 0u64 && p6 < p4 && p4 < p7 && p7 < p13 && p13 < p3 && p3 < p2 && p2 < p1
+}
+
+test "chapter reader payload narrows paged fetch radius and respects the window" {
+    let pages: Vec<redspine_client.model.CbzPageItem> = Vec.new<redspine_client.model.CbzPageItem>()
+    for i in 0..30u64 {
+        pages.push(redspine_client.model.CbzPageItem { index: i, width: 800u64, height: 1200u64 })
+    }
+    let model = redspine_client.model.Model {
+        reader_open: true,
+        reader_work_id: "w1".clone(),
+        reader_chapter_id: "c1".clone(),
+        reader_asset_id: "a1".clone(),
+        reader_mode: "rtl".clone(),
+        reader_pages: move pages,
+        reader_current_page: 12u64,
+        reader_window_start: 10u64
+    }
+    let payload = redspine_client.ui.covers_payload(model)
+    assert payload.starts_with("52|/api/v1/assets/a1/pages/12;")
+    assert payload.contains("53|/api/v1/assets/a1/pages/13;")
+    assert payload.contains("51|/api/v1/assets/a1/pages/11;")
+    assert payload.contains("54|/api/v1/assets/a1/pages/14;")
+    assert payload.contains("50|/api/v1/assets/a1/pages/10;")
+    assert !payload.contains("/pages/15;") && !payload.contains("/pages/9;")
+}
+
+test "work metadata rich patch, personal state, tags and score drafts" {
+    let body = "{\"id\":\"w1\",\"title\":\"One Piece\",\"authors\":[\"Eiichiro Oda\"],\"revision\":2,\"artist\":\"Eiichiro Oda\",\"publication_status\":\"ongoing\",\"language\":\"ja\",\"original_language\":\"ja\",\"content_rating\":\"teen\",\"external_links\":\"https://example.test/op\",\"alt_titles\":\"Wan Pisu\",\"genres\":[\"Adventure\",\"Fantasy\"],\"editions\":[]}"
+    let wd = unwrap_work_info(redspine_client.model.parse_work_info(body))
+    assert wd.artist == "Eiichiro Oda" && wd.publication_status == "ongoing"
+    assert wd.language == "ja" && wd.original_language == "ja" && wd.content_rating == "teen"
+    assert wd.external_links == "https://example.test/op" && wd.alt_titles == "Wan Pisu"
+    assert wd.genres.len() == 2u64 && wd.genres[0u64] == "Adventure"
+    let rich = redspine_client.model.work_patch_body_rich("One Piece", "Eiichiro Oda", "", "Pirates", "manga", "Eiichiro Oda", "ongoing", "ja", "ja", "teen", "https://example.test/op", "Wan Pisu", "Adventure, Fantasy")
+    let rv = parse_val(rich)
+    assert redspine_client.model.field_str(rv, "artist") == "Eiichiro Oda"
+    assert redspine_client.model.field_str(rv, "publication_status") == "ongoing"
+    assert redspine_client.model.field_str(rv, "media_kind") == "manga"
+    assert redspine_client.model.field_str(rv, "content_rating") == "teen"
+    assert rv.get_view("genres") is .Some(_)
+
+    let pbody = "{\"work_id\":\"w1\",\"status\":\"reading\",\"score\":9,\"notes\":\"Great pirate epic\",\"tags\":[{\"id\":\"t1\",\"name\":\"Pirate\"}],\"updated_at\":1700000000000}"
+    let p = match redspine_client.model.parse_work_personal(pbody) { .Some(v) => v, .None => { assert false; redspine_client.model.WorkPersonal {} } }
+    assert p.status == "reading" && p.score == 9u64 && p.notes == "Great pirate epic" && p.tags.len() == 1u64
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, works_loaded: true, csrf: "csrf-p", app_external_tracking: true }
+    model.open_work("w1")
+    let wreq = unwrap_req(move model.outbox.take())
+    assert wreq.path == "/api/v1/works/w1"
+    model.on_response(200u32, body)
+    let rreq = unwrap_req(move model.outbox.take())
+    assert rreq.path == "/api/v1/works/w1/reading" && rreq.kind == redspine_client.model.Await.WorkReading
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"assets\":[],\"reading_states\":[],\"annotations\":[]}")
+    let mreq = unwrap_req(move model.outbox.take())
+    assert mreq.path == "/api/v1/works/w1/metadata" && mreq.kind == redspine_client.model.Await.WorkMetadata
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"fields\":[]}")
+    let personal_req = unwrap_req(move model.outbox.take())
+    assert personal_req.method == "GET" && personal_req.path == "/api/v1/works/w1/personal" && personal_req.kind == redspine_client.model.Await.WorkPersonal
+    model.on_response(200u32, pbody)
+    let trq = unwrap_req(move model.outbox.take())
+    assert trq.path == "/api/v1/tracker/works/w1" && trq.kind == redspine_client.model.Await.WorkTracker
+    model.on_response(200u32, "{\"linked\":false,\"entry\":null}")
+    let creq = unwrap_req(move model.outbox.take())
+    assert creq.path == "/api/v1/works/w1/chapters" && creq.kind == redspine_client.model.Await.WorkChapters
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"media_kind\":\"manga\",\"next_unread_chapter_id\":null,\"chapters\":[]}")
+    assert model.work_personal_loaded && model.personal_status == "reading" && model.personal_score == 9u64
+    assert model.personal_draft_tags.len() == 1u64 && model.personal_draft_tags[0u64] == "Pirate"
+    assert model.work_edit_artist == "Eiichiro Oda" && model.work_edit_genres == "Adventure, Fantasy"
+    model.set_personal_status("completed".clone())
+    model.set_personal_score(10u64)
+    model.set_personal_notes("Finished".clone())
+    model.personal_tag_input = "Favorite".clone()
+    model.add_personal_tag_draft()
+    assert model.personal_draft_tags.len() == 2u64 && model.personal_tag_input == ""
+    model.personal_tag_input = "pirate".clone()
+    model.add_personal_tag_draft()
+    assert model.work_personal_error.contains("already") && model.personal_draft_tags.len() == 2u64
+    model.remove_personal_tag_draft("Pirate".clone())
+    assert model.personal_draft_tags.len() == 1u64
+    model.save_work_personal()
+    assert model.work_personal_busy
+    let sreq = unwrap_req(move model.outbox.take())
+    assert sreq.method == "PATCH" && sreq.path == "/api/v1/works/w1/personal" && sreq.csrf == "csrf-p" && sreq.kind == redspine_client.model.Await.SavePersonal
+    let sv = parse_val(sreq.body)
+    assert redspine_client.model.field_str(sv, "status") == "completed" && redspine_client.model.field_u64(sv, "score") == 10u64
+    assert redspine_client.model.field_str(sv, "notes") == "Finished"
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"status\":\"completed\",\"score\":10,\"notes\":\"Finished\",\"tags\":[{\"id\":\"t2\",\"name\":\"Favorite\"}],\"updated_at\":1700000001000}")
+    assert !model.work_personal_busy && model.work_personal_notice == "Personal reading state saved"
+    assert model.personal_draft_tags.len() == 1u64 && model.personal_draft_tags[0u64] == "Favorite"
+}
+
+test "history screen lists pages deletes clears and resumes chapters" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.History, user_name: "luis", csrf: "csrf-h" }
+    model.enter_history()
+    assert model.screen == redspine_client.model.Screen.History && model.history_loading
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "GET" && req.path == "/api/v1/reading/history?limit=50" && req.kind == redspine_client.model.Await.HistoryList
+    model.on_response(200u32, "{\"items\":[{\"id\":\"h1\",\"work_id\":\"w1\",\"title\":\"One Piece\",\"chapter_id\":\"c1\",\"chapter_label\":\"Ch. 1\",\"page_index\":4,\"page_total\":12,\"status\":\"reading\",\"updated_at\":1700000000000,\"media_kind\":\"manga\",\"source_id\":\"asura-scans\",\"source_name\":\"Asura Scans\"},{\"id\":\"h2\",\"work_id\":\"w2\",\"title\":\"Dune\",\"chapter_id\":\"\",\"chapter_label\":\"\",\"page_index\":0,\"page_total\":0,\"status\":\"finished\",\"updated_at\":1699999000000,\"media_kind\":\"book\",\"source_id\":\"\",\"source_name\":\"\"}],\"next_before\":1699999000000}")
+    assert model.history_loaded && !model.history_loading && model.history_items.len() == 2u64
+    assert model.history_items[0u64].title == "One Piece" && model.history_items[0u64].chapter_label == "Ch. 1"
+    assert model.history_items[0u64].page_index == 4u64 && model.history_items[0u64].media_kind == "manga"
+    assert model.history_next_before == .Some(1699999000000i64)
+    model.load_more_history()
+    let more = unwrap_req(move model.outbox.take())
+    assert more.path == "/api/v1/reading/history?limit=50&before=1699999000000" && more.kind == redspine_client.model.Await.HistoryList
+    model.on_response(200u32, "{\"items\":[{\"id\":\"h3\",\"work_id\":\"w3\",\"title\":\"Piranesi\",\"chapter_id\":\"\",\"chapter_label\":\"\",\"page_index\":0,\"page_total\":0,\"status\":\"finished\",\"updated_at\":1699998000000,\"media_kind\":\"book\"}],\"next_before\":null}")
+    assert model.history_items.len() == 3u64 && model.history_next_before is .None
+    model.history_query = "piece".clone()
+    model.submit_history_search()
+    let search = unwrap_req(move model.outbox.take())
+    assert search.path == "/api/v1/reading/history?limit=50&q=piece"
+    model.on_response(200u32, "{\"items\":[],\"next_before\":null}")
+    assert model.history_items.len() == 0u64
+    model.history_items = [redspine_client.model.HistoryEntry { id: "h9".clone(), work_id: "w1".clone(), title: "One Piece".clone(), chapter_id: "c1".clone(), updated_at: 1700000000000i64 }]
+    model.delete_history_entry("h9".clone())
+    assert model.history_busy_id == "h9"
+    let del = unwrap_req(move model.outbox.take())
+    assert del.method == "DELETE" && del.path == "/api/v1/reading/history/h9" && del.csrf == "csrf-h" && del.kind == redspine_client.model.Await.HistoryDelete
+    model.on_response(204u32, "")
+    assert model.history_busy_id == "" && model.history_items.len() == 0u64 && model.history_notice == "History entry removed"
+    model.ask_clear_history()
+    assert model.history_clear_confirm
+    model.cancel_clear_history()
+    assert !model.history_clear_confirm
+    model.ask_clear_history()
+    model.confirm_clear_history()
+    let clr = unwrap_req(move model.outbox.take())
+    assert clr.method == "DELETE" && clr.path == "/api/v1/reading/history" && clr.kind == redspine_client.model.Await.HistoryClear
+    model.on_response(204u32, "")
+    assert model.history_items.len() == 0u64 && model.history_notice == "Reading history cleared"
+
+    let reader = redspine_client.model.Model {
+        screen: redspine_client.model.Screen.WorkDetail,
+        user_name: "luis",
+        csrf: "csrf-r",
+        work_detail_id: "w1".clone(),
+        work_detail_loaded: true,
+        work_detail: redspine_client.model.parse_work_info("{\"id\":\"w1\",\"title\":\"One Piece\"}"),
+        work_chapters: [redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), asset_id: "a1".clone(), chapter_label: "Ch. 1".clone() }],
+    }
+    reader.resume_history_entry("w1".clone(), "c1".clone())
+    assert reader.reader_open && reader.reader_chapter_id == "c1" && reader.reader_work_id == "w1"
+    assert redspine_client.model.history_day_label(0i64) == "Unknown date"
+    assert redspine_client.model.history_day_label(1700000000000i64).len() == 10u64
+}
+
+test "updates feed parses filters and updates read state" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Updates, user_name: "luis", csrf: "csrf-u" }
+    model.enter_updates()
+    assert model.screen == redspine_client.model.Screen.Updates && model.updates_loading
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "GET" && req.path == "/api/v1/updates?limit=100" && req.kind == redspine_client.model.Await.UpdatesList
+    model.on_response(200u32, "{\"items\":[{\"id\":\"u1\",\"work_id\":\"w1\",\"work_title\":\"One Piece\",\"chapter_id\":\"c12\",\"chapter_label\":\"Ch. 12\",\"chapter_number\":12.0,\"created_at\":1700000000000,\"read\":false,\"read_at\":0,\"media_kind\":\"manga\",\"source_id\":\"asura-scans\",\"source_name\":\"Asura Scans\",\"page_count\":18,\"has_asset\":false},{\"id\":\"u2\",\"work_id\":\"w2\",\"work_title\":\"Dune\",\"chapter_id\":\"c2\",\"chapter_label\":\"Ch. 2\",\"chapter_number\":2.0,\"created_at\":1699999000000,\"read\":true,\"read_at\":1699999500000,\"media_kind\":\"book\",\"source_id\":\"\",\"source_name\":\"\",\"page_count\":0,\"has_asset\":true}],\"unread\":1,\"next_before\":null}")
+    assert model.updates_loaded && !model.updates_loading && model.updates_items.len() == 2u64
+    assert model.updates_items[0u64].work_title == "One Piece" && model.updates_items[0u64].chapter_label == "Ch. 12"
+    assert model.updates_items[0u64].media_kind == "manga" && model.updates_items[0u64].source_name == "Asura Scans"
+    assert model.updates_items[0u64].page_count == 18u64 && model.updates_unread == 1u64
+    model.updates_filter_unread = true
+    assert model.filtered_updates().len() == 1u64
+    model.updates_filter_kind = "book".clone()
+    assert model.filtered_updates().len() == 0u64
+    model.updates_filter_kind = "manga".clone()
+    model.updates_filter_source = "asura-scans".clone()
+    assert model.filtered_updates().len() == 1u64
+    model.updates_filter_unread = false
+    model.updates_filter_source = "".clone()
+    model.updates_filter_kind = "".clone()
+    model.mark_update_read("u1".clone(), true)
+    assert model.updates_busy_id == "u1"
+    let read_req = unwrap_req(move model.outbox.take())
+    assert read_req.method == "PATCH" && read_req.path == "/api/v1/updates/u1" && read_req.kind == redspine_client.model.Await.UpdateRead
+    assert redspine_client.model.field_bool(parse_val(read_req.body), "read")
+    model.on_response(204u32, "")
+    assert model.updates_busy_id == "" && model.updates_items[0u64].read && model.updates_unread == 0u64
+    model.mark_all_updates_read()
+    assert model.updates_busy_id == "all"
+    let all_req = unwrap_req(move model.outbox.take())
+    assert all_req.method == "POST" && all_req.path == "/api/v1/updates/read-all" && all_req.kind == redspine_client.model.Await.UpdatesReadAll
+    model.on_response(204u32, "")
+    assert model.updates_busy_id == "" && model.updates_unread == 0u64 && model.updates_items[0u64].read
+    model.refresh_updates_sources()
+    assert model.updates_refreshing
+    let batch = unwrap_req(move model.outbox.take())
+    assert batch.method == "POST" && batch.path == "/api/v1/sources/refresh-chapters" && batch.kind == redspine_client.model.Await.SourcesRefreshAll
+    model.on_response(200u32, "{\"checked\":2,\"added\":1,\"errors\":0}")
+    assert !model.updates_refreshing && model.updates_notice.contains("Checked 2")
+    let reload = unwrap_req(move model.outbox.take())
+    assert reload.path == "/api/v1/updates?limit=100"
+    let src = redspine_client.model.parse_source_search("{\"items\":[{\"source_id\":\"asura-scans\",\"remote_id\":\"r1\",\"title\":\"One Piece\",\"author\":\"Oda\",\"artist\":\"Oda\",\"status\":\"ongoing\",\"genres\":[\"Adventure\",\"Fantasy\"],\"cover_url\":\"https://cdn.test/c.jpg\",\"summary\":\"Pirates\",\"url\":\"https://test/s\"}]}")
+    assert src.len() == 1u64 && src[0u64].artist == "Oda" && src[0u64].status == "ongoing" && src[0u64].genres.len() == 2u64
+    let add_body = redspine_client.model.source_add_to_library_body(src[0u64].clone(), [], false)
+    let av = parse_val(add_body)
+    assert redspine_client.model.field_str(av, "artist") == "Oda"
+    assert redspine_client.model.field_str(av, "status") == "ongoing"
+    assert av.get_view("genres") is .Some(_)
+    let tag_path = redspine_client.model.works_path_filtered_rich("", "", "", "", "", "", "Favorite", "", "", false, false, "")
+    assert tag_path.contains("&tag=Favorite")
+}
+
+test "updates row metadata date groups panels and direct download queue" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Updates, user_name: "luis", csrf: "csrf-u" }
+    model.enter_updates()
+    let _ = unwrap_req(move model.outbox.take())
+    assert !model.updates_filters_open && !model.updates_upcoming_open
+    model.on_response(200u32, "{\"items\":[{\"id\":\"u1\",\"work_id\":\"w1\",\"work_title\":\"One Piece\",\"chapter_id\":\"c12\",\"chapter_label\":\"Ch. 12\",\"chapter_number\":12.0,\"created_at\":1700000000000,\"read\":false,\"read_at\":0,\"media_kind\":\"manga\",\"source_id\":\"asura-scans\",\"source_name\":\"Asura Scans\",\"page_count\":18,\"has_asset\":false,\"cover_url\":\"/api/v1/covers/cv/thumb\",\"chapter_title\":\"New Dawn\",\"asset_id\":\"a12\",\"chapter_source_id\":\"asura-scans\",\"source_chapter_id\":\"remote-12\",\"series_id\":\"591\"}],\"unread\":1,\"next_before\":null,\"last_updated_at\":1700003600000,\"now_ms\":1700007200000}")
+    assert model.updates_last_updated_at == 1700003600000i64 && model.updates_now_ms == 1700007200000i64
+    let e = model.updates_items[0u64].clone()
+    assert e.cover_url == "/api/v1/covers/cv/thumb" && e.chapter_title == "New Dawn"
+    assert e.asset_id == "a12" && e.chapter_source_id == "asura-scans" && e.source_chapter_id == "remote-12" && e.series_id == "591"
+    assert redspine_client.model.updates_day_label(1700007200000i64, 1700007200000i64) == "Today"
+    assert redspine_client.model.updates_day_label(1699920800000i64, 1700007200000i64) == "Yesterday"
+    assert redspine_client.model.updates_day_label(0i64, 1700007200000i64) == "Unknown date"
+    assert redspine_client.model.updates_relative_time(1700003600000i64, 1700007200000i64) == "1 hour ago"
+    model.toggle_updates_filters()
+    assert model.updates_filters_open
+    model.toggle_updates_upcoming()
+    assert model.updates_upcoming_open
+    model.updates_filter_unread = true
+    assert redspine_client.model.active_updates_filter_count(model) == 1u64
+    model.clear_updates_filters()
+    assert redspine_client.model.active_updates_filter_count(model) == 0u64
+    assert !model.updates_filter_unread
+    model.offline_queue_update_entry("u1")
+    assert model.offline.downloads.len() == 1u64 && model.offline.downloads[0u64].chapter_id == "c12"
+    assert model.offline.downloads[0u64].remote_series_id == "591"
+    assert redspine_client.model.offline_download_state(model, "c12") == "downloading"
+    let dlreq = unwrap_req(move model.outbox.take())
+    assert dlreq.kind == redspine_client.model.Await.OfflineManifest && dlreq.path == "/api/v1/assets/a12/pages"
+}
+
+test "updates settings upcoming backup export and privacy lock client flows" {
+    let upd = redspine_client.model.parse_updates_page("{\"items\":[],\"unread\":0,\"next_before\":null,\"upcoming\":[{\"work_id\":\"w1\",\"work_title\":\"One Piece\",\"predicted_at\":1700000000000,\"average_interval_days\":7.0,\"basis\":\"Chapter release cadence\",\"estimated\":true}]}")
+    let page = match upd { .Some(v) => v, .None => { assert false; redspine_client.model.UpdatesPage {} } }
+    assert page.upcoming.len() == 1u64 && page.upcoming[0u64].work_title == "One Piece" && page.upcoming[0u64].estimated
+    let opt_json = "{\"acquisition_enabled\":false,\"irc_host\":\"irc.example\",\"irc_port\":6697,\"irc_channel\":\"#ebooks\",\"irc_bot\":\"search\",\"irc_nick\":\"Redspine\",\"irc_ca_file\":\"\",\"irc_timeout_ms\":15000,\"refresh_enabled\":true,\"refresh_interval_s\":1800,\"refresh_smart_skip\":true,\"refresh_wifi_only\":true,\"notify_new_chapters\":true,\"notify_downloads\":false,\"notify_errors\":true,\"notify_quiet_start\":22,\"notify_quiet_end\":7,\"upcoming_enabled\":true}"
+    let opts = match redspine_client.model.parse_options(opt_json) { .Some(v) => v, .None => { assert false; redspine_client.model.OptionsInfo {} } }
+    assert opts.refresh_enabled && opts.refresh_interval_s == 1800u64 && opts.refresh_smart_skip && opts.refresh_wifi_only
+    assert opts.refresh_skip_inactive
+    let opts_old = redspine_client.model.parse_options("{\"acquisition_enabled\":false,\"refresh_enabled\":true,\"refresh_smart_skip\":false}")
+    match opts_old { .Some(o) => assert o.refresh_skip_inactive, .None => assert false }
+    assert !opts.notify_downloads && opts.notify_errors && opts.notify_quiet_start == 22u64 && opts.notify_quiet_end == 7u64 && opts.upcoming_enabled
+    let ob = redspine_client.model.options_body_complete(false, "irc.example".clone(), 6697u64, "#ebooks".clone(), "search".clone(), "Redspine".clone(), "".clone(), 15000u64, "".clone(), "".clone(), true, true, false, true, 1800u64, true, true, true, true, false, true, 22u64, 7u64, true)
+    let ov = parse_val(ob)
+    assert redspine_client.model.field_bool(ov, "refresh_smart_skip") && redspine_client.model.field_bool(ov, "refresh_skip_inactive") && redspine_client.model.field_u64(ov, "refresh_interval_s") == 1800u64
+    assert !redspine_client.model.field_bool(ov, "notify_downloads") && redspine_client.model.field_u64(ov, "notify_quiet_start") == 22u64
+    let b = match redspine_client.model.parse_backup_status("{\"database_bytes\":4096,\"blob_bytes\":8192,\"blob_files\":3,\"backup_command\":\"redspine-backup backup\",\"verify_command\":\"verify\",\"restore_command\":\"restore\",\"backup_download_supported\":false,\"notes\":\"does not encrypt backup archives\"}") { .Some(v) => v, .None => { assert false; redspine_client.model.BackupStatus {} } }
+    assert b.database_bytes == 4096u64 && b.blob_files == 3u64 && b.backup_command.contains("redspine-backup backup")
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, user_name: "luis", csrf: "csrf-b" }
+    model.open_options_section("backup".clone())
+    assert model.options_section == "backup"
+    let breq = unwrap_req(move model.outbox.take())
+    assert breq.method == "GET" && breq.path == "/api/v1/backup/status" && breq.kind == redspine_client.model.Await.BackupStatus
+    model.on_response(200u32, "{\"database_bytes\":4096,\"blob_bytes\":8192,\"blob_files\":3,\"backup_command\":\"backup\",\"verify_command\":\"verify\",\"restore_command\":\"restore\",\"backup_download_supported\":false,\"notes\":\"safe\"}")
+    assert model.backup_loaded && model.backup_error == "" && model.backup_status is .Some(_)
+    model.copy_diagnostics()
+    assert model.want_copy_diagnostics
+    model.share_diagnostics()
+    assert model.want_share_diagnostics
+    model.open_options_section("updates".clone())
+    assert model.options_section == "updates"
+    let lock = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "csrf-l" }
+    lock.enable_app_lock()
+    assert lock.app_lock_error.contains("4 to 12") && !lock.app_lock_enabled
+    lock.app_lock_pin_changed("12ab".clone())
+    lock.enable_app_lock()
+    assert lock.app_lock_error.contains("digits") && !lock.app_lock_enabled
+    lock.app_lock_pin_changed("1234".clone())
+    lock.enable_app_lock()
+    assert lock.app_lock_enabled && lock.want_set_app_lock && lock.want_app_lock_pin == "1234" && lock.app_lock_pin_input == ""
+    lock.app_lock_delay_changed("45".clone())
+    assert lock.want_set_app_lock_delay && lock.app_lock_delay_s == 45u64 && lock.app_lock_delay_input == "45"
+    // Live typing keeps raw text (spaces and backspace to empty never snap back).
+    lock.app_lock_delay_changed("4 5".clone())
+    assert lock.app_lock_delay_input == "4 5" && lock.app_lock_delay_s == 45u64 && lock.app_lock_error.contains("number")
+    lock.app_lock_delay_changed("".clone())
+    assert lock.app_lock_delay_input == "" && lock.app_lock_delay_s == 45u64
+    lock.app_lock_delay_changed("45".clone())
+    assert lock.app_lock_delay_input == "45" && lock.app_lock_delay_s == 45u64 && lock.app_lock_error == ""
+    lock.set_secure_screen(true)
+    assert lock.app_secure_screen && lock.want_set_secure_screen
+    let prefs = redspine_client.model.shared_reader_prefs_text(lock.clone())
+    assert prefs.contains("secure_screen=1") && prefs.contains("app_lock_enabled=1") && prefs.contains("app_lock_delay_s=45")
+    let restored = redspine_client.model.Model {}
+    restored.apply_shared_reader_prefs_text(prefs)
+    assert restored.app_secure_screen && restored.app_lock_enabled && restored.app_lock_delay_s == 45u64
+    assert restored.app_lock_delay_input == "45"
+    lock.disable_app_lock()
+    assert !lock.app_lock_enabled && lock.want_set_app_lock && lock.want_app_lock_pin == ""
+}

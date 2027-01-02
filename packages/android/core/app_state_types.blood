@@ -1,0 +1,856 @@
+/// Pure state, DTOs, codecs and display helpers for Redspine Reader Android. (part 2: app_state).
+namespace redspine_android_core
+
+/// First ready PDF asset in the work detail (EPUB-only / no PDF -> None).
+pub fn find_ready_pdf(detail: WorkDetail) -> Option<AssetDetail> {
+    for ei in 0..detail.editions.len() {
+        let ed = detail.editions[ei]
+        for ci in 0..ed.copies.len() {
+            let copy = ed.copies[ci]
+            for ai in 0..copy.assets.len() {
+                let a = copy.assets[ai]
+                if a.state == "ready" && (a.format == "pdf" || a.media_type == "application/pdf") {
+                    return .Some(AssetDetail {
+                        id: a.id.clone()
+                        sha256: a.sha256.clone()
+                        byte_size: a.byte_size
+                        format: a.format.clone()
+                        media_type: a.media_type.clone()
+                        original_filename: a.original_filename.clone()
+                        state: a.state.clone()
+                        coord_space: a.coord_space.clone()
+                        coord_total: a.coord_total
+                        coord_version: a.coord_version.clone()
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Whether the work has any ready non-EPUB asset (e.g. PDF) so the error can explain it.
+pub fn has_ready_non_epub(detail: WorkDetail) -> bool {
+    for ei in 0..detail.editions.len() {
+        let ed = detail.editions[ei]
+        for ci in 0..ed.copies.len() {
+            let copy = ed.copies[ci]
+            for ai in 0..copy.assets.len() {
+                let a = copy.assets[ai]
+                if a.state == "ready" && a.format != "epub" && a.media_type != "application/epub+zip" { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Pick the highest-seq server position for the reader asset and map it to a page.
+pub fn resolve_resume(book: redspine_android_core.reader.ReaderBook, view: ReadingView) -> ResumeInfo {
+    let info = ResumeInfo {}
+    for i in 0..view.assets.len() {
+        let asset = view.assets[i]
+        if asset.asset_id != book.asset_id { continue }
+        info.covered_units = asset.covered_units
+        let positions: Vec<redspine_android_core.reader.ReadingPosition> = []
+        for j in 0..asset.positions.len() {
+            let p = asset.positions[j]
+            positions.push(redspine_android_core.reader.ReadingPosition {
+                seq: p.seq
+                global_offset: p.global_offset
+                progression_milli: p.progression_milli
+                device_id: p.device_id.clone()
+                reason: p.reason.clone()
+            })
+        }
+        match redspine_android_core.reader.best_position(positions.view_of()) {
+            .Some(best) => {
+                info.resumed = true
+                info.global_offset = best.global_offset
+                info.seq = best.seq
+                info.page = redspine_android_core.reader.page_for_offset(book, best.global_offset)
+            }
+            .None => {}
+        }
+        return info
+    }
+    info
+}
+
+pub fn parse_problem_detail(body: [u8]) -> str {
+    let text = try { std.bytes.to_str(body)? } catch { _ => return "".clone() }
+    let p: ProblemDetail = try { std.json.decode<ProblemDetail>(text)? } catch { _ => return "".clone() }
+    p.detail
+}
+
+pub struct HttpResponse {
+    pub status: u16
+    pub body: Vec<u8>
+}
+
+pub fn parse_http_response(raw: [u8]) -> Option<HttpResponse> {
+    if raw.len < 12u64 { return .None }
+    if raw[0] != 'H' || raw[1] != 'T' || raw[2] != 'T' || raw[3] != 'P' || raw[4] != '/' { return .None }
+    let sp: u64 = 5u64
+    while sp < raw.len && raw[sp] != ' ' { sp += 1u64 }
+    if sp + 4u64 > raw.len { return .None }
+    if !is_digit(raw[sp + 1u64]) || !is_digit(raw[sp + 2u64]) || !is_digit(raw[sp + 3u64]) { return .None }
+    let status: u16 = (((raw[sp + 1u64] - '0').to_u16() * 100u16)
+        + ((raw[sp + 2u64] - '0').to_u16() * 10u16)
+        + (raw[sp + 3u64] - '0').to_u16())
+    // locate header terminator
+    let header_end: u64 = raw.len
+    let i: u64 = 0u64
+    while i + 4u64 <= raw.len {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            header_end = i
+            break
+        }
+        i += 1u64
+    }
+    if header_end == raw.len { return .None }
+    // content-length and transfer-encoding headers (case-insensitive ASCII)
+    let content_length: i64 = -1i64
+    let is_chunked = false
+    let line_start: u64 = sp
+    while line_start < header_end {
+        let line_end = line_start
+        while line_end < header_end {
+            if line_end + 1u64 < header_end && raw[line_end] == 13u8 && raw[line_end + 1u64] == 10u8 { break }
+            line_end += 1u64
+        }
+        let name = "content-length:"
+        if line_end - line_start > name.len {
+            let matches = true
+            for k in 0..name.len {
+                if ascii_lower(raw[line_start + k]) != name.byte(k) { matches = false }
+            }
+            if matches {
+                let at = line_start + name.len
+                let val: i64 = 0i64
+                let any = false
+                while at < line_end {
+                    let b = raw[at]
+                    if b >= '0' && b <= '9' {
+                        val = val * 10i64 + (b - '0').to_i64()
+                        any = true
+                    } else if any {
+                        break
+                    }
+                    at += 1u64
+                }
+                if any { content_length = val }
+            }
+        }
+        let te_name = "transfer-encoding:"
+        if line_end - line_start > te_name.len {
+            let matches = true
+            for k in 0..te_name.len {
+                if ascii_lower(raw[line_start + k]) != te_name.byte(k) { matches = false }
+            }
+            if matches {
+                // Check if "chunked" appears in header value
+                let needle = "chunked"
+                let at = line_start + te_name.len
+                while at + needle.len <= line_end {
+                    let ok = true
+                    for k in 0..needle.len {
+                        if ascii_lower(raw[at + k]) != needle.byte(k) { ok = false; break }
+                    }
+                    if ok { is_chunked = true; break }
+                    at += 1u64
+                }
+            }
+        }
+        line_start = line_end + 2u64
+    }
+    let body_start = header_end + 4u64
+    if is_chunked {
+        let body: Vec<u8> = Vec.with_capacity_u8(0u64)
+        let pos = body_start
+        while pos < raw.len {
+            let crlf = pos
+            while crlf + 1u64 < raw.len && !(raw[crlf] == 13u8 && raw[crlf + 1u64] == 10u8) { crlf += 1u64 }
+            if crlf + 1u64 >= raw.len { break }
+            let size: u64 = 0u64
+            let any_hex = false
+            let h = pos
+            while h < crlf {
+                let b = raw[h]
+                if b == ';' || b == ' ' || b == '\t' {
+                    if any_hex { break }
+                    h += 1u64
+                    continue
+                }
+                let d: u64 = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+                    else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u64() }
+                    else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_u64() }
+                    else { break }
+                size = size * 16u64 + d
+                any_hex = true
+                h += 1u64
+            }
+            if !any_hex { break }
+            pos = crlf + 2u64
+            if size == 0u64 { break }
+            let end_chunk = if pos + size <= raw.len { pos + size } else { raw.len }
+            for k in pos..end_chunk { body.push(raw[k]) }
+            pos = end_chunk
+            if pos + 1u64 < raw.len && raw[pos] == 13u8 && raw[pos + 1u64] == 10u8 { pos += 2u64 }
+        }
+        return .Some { value: HttpResponse { status, body } }
+    }
+    let body_end = raw.len
+    if content_length >= 0i64 {
+        let want_end = body_start + content_length.to_u64()
+        if want_end < body_end { body_end = want_end }
+    }
+    let body: Vec<u8> = Vec.with_capacity_u8(body_end - body_start)
+    for k in body_start..body_end { body.push(raw[k]) }
+    .Some { value: HttpResponse { status, body } }
+}
+
+pub fn http_error_message(context: str, status: u16, body: [u8]) -> str {
+    let detail = parse_problem_detail(body)
+    if detail.len > 0u64 {
+        return "${context} failed (${status}): ${detail}"
+    }
+    if status == 401u16 { return "${context} failed: authentication rejected (401)" }
+    if status == 403u16 { return "${context} failed: forbidden (403)" }
+    if status == 404u16 { return "${context} failed: endpoint not found (404)" }
+    if status == 409u16 { return "${context} failed: conflict (409)" }
+    if status == 422u16 { return "${context} failed: request rejected (422)" }
+    if status >= 500u16 { return "${context} failed: server error (${status})" }
+    "${context} failed: HTTP ${status}"
+}
+
+pub fn auth_lost_message(status: u16, body: [u8]) -> str {
+    let detail = parse_problem_detail(body)
+    if detail.len > 0u64 {
+        return "Device token rejected (${status}): ${detail}. Pair this device again."
+    }
+    "Device token rejected (${status}). Pair this device again."
+}
+
+// --- Config file: key=value lines -----------------------------------------
+
+pub struct BookCover {
+    pub book_id: str = ""
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub w: u64 = 0u64
+    pub h: u64 = 0u64
+}
+
+pub struct ReaderImageSlot {
+    pub src: str = ""
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub w: u64 = 0u64
+    pub h: u64 = 0u64
+}
+
+pub struct AppConfig {
+    pub server_url: str = ""
+    pub pair_code: str = ""
+    pub device_name: str = ""
+    pub token: str = ""
+    pub device_id: str = ""
+    pub token_enc: str = ""
+    pub ca_file: str = ""
+    pub reader_font_size: u64 = 16u64
+    pub reader_line_height_milli: u64 = 1400u64
+    pub reader_margin: u64 = 16u64
+    pub reader_paragraph_gap_milli: u64 = 500u64
+    pub reader_theme: u64 = 0u64
+    pub reader_font_family: u64 = 0u64
+    pub reader_two_col: bool = true
+    pub reader_continuous: bool = true
+}
+
+fn clean_value(value: str) -> str {
+    let out = std.text.replace(value.clone(), "\n", " ")
+    out = std.text.replace(out, "\r", " ")
+    out
+}
+
+pub fn parse_config(text: str) -> AppConfig {
+    let cfg = AppConfig {}
+    let lines = std.text.split(text, "\n")
+    for i in 0..lines.len() {
+        let raw = std.text.trim(lines[i].clone())
+        if raw.len == 0u64 || raw.byte(0) == '#' { continue }
+        let eq: i64 = -1i64
+        for j in 0..raw.len {
+            if raw.byte(j) == '=' { eq = j.to_i64(); break }
+        }
+        if eq <= 0i64 { continue }
+        let at = eq.to_u64()
+        let key = raw[0..at].trim()
+        let value = raw[at + 1u64..raw.len].trim().clone()
+        if key == "server_url" { cfg.server_url = value }
+        else if key == "pair_code" { cfg.pair_code = value }
+        else if key == "device_name" { cfg.device_name = value }
+        else if key == "token" { cfg.token = value }
+        else if key == "device_id" { cfg.device_id = value }
+        else if key == "token_enc" { cfg.token_enc = value }
+        else if key == "ca_file" { cfg.ca_file = value }
+        else if key == "reader_font" {
+            let n: u64 = try { std.num.parse_u64(value)? } catch { _ => 0u64 }
+            if n >= 12u64 && n <= 30u64 { cfg.reader_font_size = n }
+        } else if key == "reader_line" {
+            let n: u64 = try { std.num.parse_u64(value)? } catch { _ => 0u64 }
+            if n >= 1000u64 && n <= 2200u64 { cfg.reader_line_height_milli = n }
+        } else if key == "reader_margin" {
+            let n: u64 = try { std.num.parse_u64(value)? } catch { _ => 0u64 }
+            if n >= 8u64 && n <= 40u64 { cfg.reader_margin = n }
+        } else if key == "reader_para" {
+            let n: u64 = try { std.num.parse_u64(value)? } catch { _ => 0u64 }
+            if n <= 1500u64 { cfg.reader_paragraph_gap_milli = n }
+        } else if key == "reader_theme" {
+            let n: u64 = try { std.num.parse_u64(value)? } catch { _ => 0u64 }
+            if n <= 4u64 { cfg.reader_theme = n }
+        } else if key == "reader_font_family" {
+            let n: u64 = try { std.num.parse_u64(value)? } catch { _ => 0u64 }
+            if n <= 2u64 { cfg.reader_font_family = n }
+        } else if key == "reader_two_col" {
+            if value == "0" { cfg.reader_two_col = false } else { cfg.reader_two_col = true }
+        } else if key == "reader_continuous" {
+            if value == "0" { cfg.reader_continuous = false } else { cfg.reader_continuous = true }
+        }
+    }
+    cfg
+}
+
+/// Formats config for disk. Plaintext tokens are never written; `token_enc` is the
+/// Android Keystore ciphertext produced by the ABI layer.
+pub fn format_config(cfg: AppConfig) -> str {
+    let out = ""
+    out.push("server_url=${clean_value(cfg.server_url)}\n")
+    out.push("pair_code=${clean_value(cfg.pair_code)}\n")
+    out.push("device_name=${clean_value(cfg.device_name)}\n")
+    out.push("token_enc=${clean_value(cfg.token_enc)}\n")
+    out.push("device_id=${clean_value(cfg.device_id)}\n")
+    if cfg.ca_file.len > 0u64 {
+        out.push("ca_file=${clean_value(cfg.ca_file)}\n")
+    }
+    out.push("reader_font=${cfg.reader_font_size}\n")
+    out.push("reader_line=${cfg.reader_line_height_milli}\n")
+    out.push("reader_margin=${cfg.reader_margin}\n")
+    out.push("reader_para=${cfg.reader_paragraph_gap_milli}\n")
+    out.push("reader_theme=${cfg.reader_theme}\n")
+    out.push("reader_font_family=${cfg.reader_font_family}\n")
+    out.push("reader_two_col=${if cfg.reader_two_col { "1" } else { "0" }}\n")
+    out.push("reader_continuous=${if cfg.reader_continuous { "1" } else { "0" }}\n")
+    out
+}
+
+
+// ---------------------------------------------------------------------------
+// Derived display strings and filtering
+// ---------------------------------------------------------------------------
+
+pub fn short_epoch(epoch: str) -> str {
+    if epoch.len == 0u64 { return "-".clone() }
+    if epoch.len > 8u64 { return epoch[0..8u64].clone() }
+    epoch.clone()
+}
+
+pub fn one_line(text: str) -> str {
+    clean_value(text)
+}
+
+pub fn authors_text(b: Book) -> str {
+    let out = ""
+    for i in 0..b.authors.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(b.authors[i])
+    }
+    if out.len == 0u64 { out.push("Unknown author") }
+    out
+}
+
+pub fn book_matches(b: Book, query: str) -> bool {
+    if query.len == 0u64 { return true }
+    if contains_ci(b.title, query) { return true }
+    for i in 0..b.authors.len() {
+        if contains_ci(b.authors[i], query) { return true }
+    }
+    false
+}
+
+fn book_in_facet(facets: Vec<LibraryFacet>, id: str, work_id: str) -> bool {
+    for i in 0..facets.len() {
+        if facets[i].id == id {
+            for j in 0..facets[i].work_ids.len() {
+                if facets[i].work_ids[j] == work_id { return true }
+            }
+            return false
+        }
+    }
+    false
+}
+
+pub fn active_filter_count(s: AppState) -> u64 {
+    let n: u64 = 0u64
+    if s.filter_author.len > 0u64 { n += 1u64 }
+    if s.filter_series.len > 0u64 { n += 1u64 }
+    if s.filter_genre.len > 0u64 { n += 1u64 }
+    if s.filter_min_rating > 0u64 { n += 1u64 }
+    if s.filter_has_file { n += 1u64 }
+    if s.filter_library_id.len > 0u64 { n += 1u64 }
+    if s.filter_collection_id.len > 0u64 { n += 1u64 }
+    n
+}
+
+pub fn book_visible(s: AppState, b: Book) -> bool {
+    if !book_matches(b.clone(), s.query) { return false }
+    if s.filter_has_file && !b.has_file { return false }
+    if s.filter_author.len > 0u64 {
+        let ok: bool = false
+        for i in 0..b.authors.len() {
+            if b.authors[i].eq_ignore_ascii_case(s.filter_author.clone()) { ok = true }
+        }
+        if !ok { return false }
+    }
+    if s.filter_series.len > 0u64 {
+        if b.series_name.len == 0u64 || !b.series_name.eq_ignore_ascii_case(s.filter_series.clone()) { return false }
+    }
+    if s.filter_genre.len > 0u64 {
+        let ok: bool = false
+        for i in 0..b.genres.len() {
+            if b.genres[i].eq_ignore_ascii_case(s.filter_genre.clone()) { ok = true }
+        }
+        if !ok { return false }
+    }
+    if s.filter_min_rating > 0u64 {
+        let threshold: f64 = s.filter_min_rating.to_f64() / 10.0
+        if b.rating + 0.0001 < threshold { return false }
+    }
+    if s.filter_library_id.len > 0u64 {
+        if !book_in_facet(s.libraries.clone(), s.filter_library_id.clone(), b.id.clone()) { return false }
+    }
+    if s.filter_collection_id.len > 0u64 {
+        if !book_in_facet(s.collections.clone(), s.filter_collection_id.clone(), b.id.clone()) { return false }
+    }
+    true
+}
+
+pub fn visible_count(s: AppState) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.books.len() {
+        let b = s.books[i]
+        if book_visible(s, b) { n += 1u64 }
+    }
+    n
+}
+
+pub fn entry_progress_milli(e: OverviewEntry) -> u64 {
+    if e.status == "finished" { return 1000u64 }
+    match e.resume_progression_milli {
+        .Some(p) => {
+            if p > 1000u64 { return 1000u64 }
+            return p
+        }
+        .None => {}
+    }
+    if e.coord_total > 0u64 && e.covered_units > 0u64 {
+        let p = e.covered_units * 1000u64 / e.coord_total
+        if p > 1000u64 { return 1000u64 }
+        return p
+    }
+    0u64
+}
+
+pub fn overview_continue_count(s: AppState) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.overview.entries.len() {
+        let e = s.overview.entries[i]
+        if e.status != "finished" && (entry_progress_milli(e) > 0u64 || e.resume_seq > 0u64 || e.annotation_count > 0u64) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn status_state_label(s: AppState) -> str {
+    if s.paired { "paired" }
+    else if s.error.len > 0u64 { "error" }
+    else { "pairing" }
+}
+
+pub fn status_screen_label(s: AppState) -> str {
+    if s.screen is Screen.Main { return "catalog".clone() }
+    if s.screen is Screen.Reader { return "reader".clone() }
+    return "pairing".clone()
+}
+
+pub fn reader_progression_milli(s: AppState) -> u64 {
+    if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return 0u64 }
+    s.reader_pages[s.reader_page].progression_milli
+}
+
+pub fn reader_page_start(s: AppState) -> u64 {
+    if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return 0u64 }
+    s.reader_pages[s.reader_page].global_start
+}
+
+pub fn reader_page_end(s: AppState) -> u64 {
+    if s.reader_pages.len() == 0u64 || s.reader_page >= s.reader_pages.len() { return 0u64 }
+    s.reader_pages[s.reader_page].global_end
+}
+
+/// Runtime assertion summary written to files/status.txt. Never contains the token.
+pub fn status_summary(s: AppState) -> str {
+    let titles = ""
+    for i in 0..s.books.len() {
+        if i > 0u64 { titles.push("; ") }
+        titles.push(s.books[i].title)
+    }
+    let out = ""
+    out.push("state=${status_state_label(s)}\n")
+    out.push("screen=${status_screen_label(s)}\n")
+    out.push("loading=${if s.loading { "1" } else { "0" }}\n")
+    out.push("books=${s.books.len()}\n")
+    out.push("visible=${visible_count(s)}\n")
+    out.push("sync_valid=${if s.sync_valid { "1" } else { "0" }}\n")
+    out.push("sync_seq=${s.sync_seq}\n")
+    out.push("min_retained_seq=${s.min_retained_seq}\n")
+    out.push("catalog_seq=${s.catalog_seq}\n")
+    out.push("epoch=${short_epoch(s.log_epoch)}\n")
+    out.push("server_time=${one_line(s.server_time)}\n")
+    out.push("server_hlc=${one_line(s.server_hlc)}\n")
+    out.push("device_id=${s.device_id}\n")
+    out.push("server_version=${one_line(s.server_version)}\n")
+    out.push("update_checking=${if s.update_checking { "1" } else { "0" }}\n")
+    out.push("update_checked=${if s.update_checked { "1" } else { "0" }}\n")
+    out.push("update_available=${if s.update_available { "1" } else { "0" }}\n")
+    out.push("update_error=${one_line(s.update_error.clone())}\n")
+    out.push("update_downloading=${if s.update_downloading { "1" } else { "0" }}\n")
+    out.push("update_download_note=${one_line(s.update_download_note.clone())}\n")
+    out.push("update_download_error=${one_line(s.update_download_error.clone())}\n")
+    out.push("catalog_sort=${s.catalog_sort}\n")
+    let csy = (s.catalog_scroll_y * 1000.0).to_i64()
+    out.push("catalog_scroll_y_milli=${csy}\n")
+    out.push("overview_loaded=${if s.overview_loaded { "1" } else { "0" }}\n")
+    out.push("overview_entries=${s.overview.entries.len()}\n")
+    out.push("overview_reading=${s.overview.counts.reading}\n")
+    out.push("overview_finished=${s.overview.counts.finished}\n")
+    out.push("overview_unread=${s.overview.counts.unread}\n")
+    out.push("overview_continue=${overview_continue_count(s)}\n")
+    out.push("overview_error=${one_line(s.overview_error)}\n")
+    out.push("server_url=${one_line(s.server_url)}\n")
+    out.push("ca_file=${one_line(s.ca_file)}\n")
+    out.push("query=${one_line(s.query)}\n")
+    out.push("error=${one_line(s.error)}\n")
+    out.push("titles=${one_line(titles)}\n")
+    out.push("reader_chrome_open=${if s.reader_chrome_open { "1" } else { "0" }}\n")
+    out.push("reader_display_open=${if s.reader_display_open { "1" } else { "0" }}\n")
+    out.push("filters_open=${if s.filter_panel_open { "1" } else { "0" }}\n")
+    out.push("active_filters=${active_filter_count(s)}\n")
+    out.push("reader_continuous=${if s.reader_prefs.continuous { "1" } else { "0" }}\n")
+    out.push("reader_theme=${s.reader_prefs.theme}\n")
+    out.push("reader_font_family=${s.reader_prefs.font_family}\n")
+    out.push("reader_two_col=${if s.reader_prefs.two_column { "1" } else { "0" }}\n")
+    out.push("reader_loading=${if s.reader_loading { "1" } else { "0" }}\n")
+    out.push("reader_loaded=${if s.reader_loaded { "1" } else { "0" }}\n")
+    out.push("reader_work_id=${s.reader_work_id}\n")
+    out.push("reader_asset_id=${s.reader_asset_id}\n")
+    out.push("reader_kind=${s.reader_kind}\n")
+    out.push("reader_evidence_disabled=${if s.reader_evidence_disabled { "1" } else { "0" }}\n")
+    out.push("reader_diagnostic=${one_line(s.reader_diagnostic)}\n")
+    out.push("epub_toc_count=${s.reader_toc.len()}\n")
+    out.push("epub_toc_open=${if s.epub_toc_open { "1" } else { "0" }}\n")
+    let toc_titles = ""
+    for i in 0..s.reader_toc.len() {
+        if i > 0u64 { std.text.push(mut toc_titles, " | ") }
+        std.text.push(mut toc_titles, s.reader_toc[i].title.clone())
+        std.text.push(mut toc_titles, "@")
+        std.text.push_u64(mut toc_titles, s.reader_toc[i].page + 1u64)
+    }
+    let toc_line = one_line(toc_titles.clone())
+    out.push("epub_toc_titles=${toc_line}\n")
+    out.push("epub_search_open=${if s.epub_search_open { "1" } else { "0" }}\n")
+    let query_line = one_line(s.epub_search_query.clone())
+    out.push("epub_search_query=${query_line}\n")
+    out.push("epub_search_ran=${if s.epub_search_ran { "1" } else { "0" }}\n")
+    out.push("epub_search_hits=${s.epub_search_hits.len()}\n")
+    out.push("epub_search_index=${s.epub_search_index}\n")
+    let result_line = one_line(epub_search_result_text(s))
+    out.push("epub_search_result=${result_line}\n")
+    out.push("reader_title=${one_line(s.reader_title)}\n")
+    out.push("reader_authors=${one_line(s.reader_authors)}\n")
+    out.push("reader_page=${if s.reader_pages.len() > 0u64 { s.reader_page + 1u64 } else { 0u64 }}\n")
+    out.push("reader_page_count=${s.reader_pages.len()}\n")
+    out.push("reader_range_start=${reader_page_start(s)}\n")
+    out.push("reader_range_end=${reader_page_end(s)}\n")
+    out.push("reader_progression=${reader_progression_milli(s)}\n")
+    out.push("viewport_w=${s.viewport_w}\n")
+    out.push("viewport_h=${s.viewport_h}\n")
+    out.push("reader_layout_w=${s.reader_layout_w}\n")
+    out.push("reader_layout_h=${s.reader_layout_h}\n")
+    let scroll_y_milli = (s.reader_scroll_y * 1000.0).to_i64()
+    out.push("reader_scroll_y_milli=${scroll_y_milli}\n")
+    out.push("reader_covered=${s.reader_covered_units}\n")
+    out.push("reader_resumed=${if s.reader_resumed { "1" } else { "0" }}\n")
+    let excerpt = ""
+    if s.reader_kind == "pdf" {
+        if s.reader_loaded && s.reader_pages.len() > 0u64 {
+            excerpt = "PDF page ${s.reader_page + 1u64}".clone()
+        }
+    } else if s.reader_loaded && s.reader_pages.len() > 0u64 && s.reader_page < s.reader_pages.len() {
+        let lines = s.reader_pages[s.reader_page].lines
+        for li in 0..lines.len() {
+            let t = std.text.trim(lines[li].clone())
+            if t.len() > 0u64 {
+                excerpt = one_line(t)
+                break
+            }
+        }
+    }
+    out.push("reader_excerpt=${excerpt}\n")
+    out.push("pdf_image_ready=${if !ui.ImageId.is_none(s.pdf_image) && s.pdf_image_page == s.reader_page { "1" } else { "0" }}\n")
+    out.push("pdf_image_page=${s.pdf_image_page}\n")
+    out.push("pdf_image_w=${s.pdf_image_w}\n")
+    out.push("pdf_image_h=${s.pdf_image_h}\n")
+    out.push("pdf_render_count=${s.pdf_render_count}\n")
+    out.push("pdf_error=${one_line(s.pdf_error)}\n")
+    out.push("pdf_zoom_percent=${s.pdf_zoom_percent}\n")
+    out.push("pdf_pan_x=${s.pdf_pan_x}\n")
+    out.push("pdf_pan_y=${s.pdf_pan_y}\n")
+    out.push("pdf_dim=${if s.pdf_dim { "1" } else { "0" }}\n")
+    out.push("pdf_has_text=${if s.pdf_has_text { "1" } else { "0" }}\n")
+    out.push("pdf_content_loaded=${if s.pdf_content_loaded { "1" } else { "0" }}\n")
+    out.push("illustration_open=${if s.illustration_open { "1" } else { "0" }}\n")
+    out.push("illustration_src=${one_line(s.illustration_src.clone())}\n")
+    out.push("illustration_zoom_percent=${s.illustration_zoom_percent}\n")
+    out.push("illustration_pan_x=${s.illustration_pan_x}\n")
+    out.push("illustration_pan_y=${s.illustration_pan_y}\n")
+    out.push("illustration_hi_ready=${if s.illustration_hi_src == s.illustration_src && !ui.ImageId.is_none(s.illustration_hi_image) { "1" } else { "0" }}\n")
+    out.push("illustration_hi_pending=${if s.illustration_hi_pending { "1" } else { "0" }}\n")
+    out.push("reader_error=${one_line(s.reader_error)}\n")
+    out.push("highlights=${s.highlights.len()}\n")
+    out.push("highlights_on_page=${highlights_on_page(s)}\n")
+    out.push("highlight_mode=${if s.highlight_mode { "1" } else { "0" }}\n")
+    out.push("highlight_sel_start=${s.highlight_sel_start}\n")
+    out.push("highlight_sel_end=${s.highlight_sel_end}\n")
+    out.push("reading_annotations_fetches=${s.reading_annotations_fetches}\n")
+    let sel_quote = ""
+    match current_selection(s) {
+        .Some(sel) => { sel_quote = sel.quote.clone() }
+        .None => {}
+    }
+    out.push("highlight_selection_quote=${one_line(sel_quote)}\n")
+    let note_preview = redspine_android_core.reader.truncate_utf8(s.highlight_note.clone(), 120u64)
+    out.push("highlight_note=${one_line(note_preview)}\n")
+    out.push("highlight_error=${one_line(s.highlight_error)}\n")
+    out.push("highlight_list=${one_line(highlight_summary_text(s))}
+")
+    out.push("bookmarks=${s.bookmarks.len()}
+")
+    out.push("bookmarks_on_page=${bookmarks_on_page(s)}
+")
+    out.push("bookmark_panel_open=${if s.bookmark_panel_open { "1" } else { "0" }}
+")
+    out.push("bookmark_error=${one_line(s.bookmark_error)}
+")
+    out.push("bookmark_list=${one_line(bookmark_summary_text(s))}
+")
+    out.push("outbox=${s.outbox.len()}
+")
+    out.push("sync_error=${one_line(s.sync_error)}\n")
+    out.push("sync_offline=${if s.sync_offline { "1" } else { "0" }}\n")
+    out.push("last_sync_result=${one_line(s.last_sync_result)}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot codec (instance state; never the token/books)
+// ---------------------------------------------------------------------------
+
+fn push_field(mut out: str, value: str) {
+    out.push("${value.len}:")
+    out.push(value)
+    out.push("|")
+}
+
+pub fn encode_snapshot(s: AppState) -> str {
+    let out = "SA1|"
+    push_field(mut out, s.query)
+    push_field(mut out, s.server_url)
+    push_field(mut out, s.pair_code)
+    push_field(mut out, s.device_name)
+    out
+}
+
+fn read_field(text: str, mut at: u64) -> Option<(str, u64)> {
+    let start = at
+    let n: u64 = 0u64
+    while at < text.len && text.byte(at) != ':' {
+        let b = text.byte(at)
+        if !is_digit(b) { return .None }
+        n = n * 10u64 + (b - '0').to_u64()
+        if n > 4096u64 { return .None }
+        at += 1u64
+    }
+    if at >= text.len || at == start { return .None }
+    at += 1u64
+    if at + n > text.len { return .None }
+    let value = text[at..at + n].clone()
+    at += n
+    if at >= text.len || text.byte(at) != '|' { return .None }
+    at += 1u64
+    .Some { value: (value, at) }
+}
+
+pub fn decode_snapshot(raw: [u8]) -> AppState {
+    let text = try { std.text.from_utf8_slice(raw)? } catch { _ => return AppState {} }
+    if text.len < 4u64 || text[0..4u64] != "SA1|" { return AppState {} }
+    let at: u64 = 4u64
+    let r0 = match read_field(text, mut at) { .Some(v) => v, .None => return AppState {} }
+    let q = r0.0
+    at = r0.1
+    let r1 = match read_field(text, mut at) { .Some(v) => v, .None => return AppState {} }
+    let url = r1.0
+    at = r1.1
+    let r2 = match read_field(text, mut at) { .Some(v) => v, .None => return AppState {} }
+    let code = r2.0
+    at = r2.1
+    let r3 = match read_field(text, mut at) { .Some(v) => v, .None => return AppState {} }
+    let name = r3.0
+    at = r3.1
+    if at != text.len { return AppState {} }
+    let s = AppState {}
+    s.query = q
+    s.server_url = if url.len > 0u64 { url } else { DEFAULT_SERVER_URL.clone() }
+    s.pair_code = normalize_pair_code(code)
+    s.device_name = if name.len > 0u64 { name } else { DEFAULT_DEVICE_NAME.clone() }
+    // bootstrapped stays false so the ABI layer reloads the token from config
+    s
+}
+
+pub fn book_format_label(b: Book) -> str {
+    for i in 0..b.formats.len() {
+        let f = std.text.lower(b.formats[i].clone())
+        if f == "epub" { return "EPUB".clone() }
+        if f == "pdf" { return "PDF".clone() }
+        if f == "cbz" { return "CBZ".clone() }
+    }
+    if b.is_physical { return "Print".clone() }
+    return "No file".clone()
+}
+
+pub fn entry_progress_pct(e: OverviewEntry) -> u64 {
+    entry_progress_milli(e) / 10u64
+}
+
+pub fn sync_line(s: AppState) -> str {
+    if s.sync_valid {
+        let base = "Sync seq ${s.sync_seq} · catalog ${s.catalog_seq} · epoch ${short_epoch(s.log_epoch)}"
+        if s.min_retained_seq > 1u64 {
+            base.push(" · log compacted through ${s.min_retained_seq - 1u64}")
+        }
+        if s.outbox.len() > 0u64 {
+            if s.sync_error.len > 0u64 {
+                return "${base} · offline · ${s.outbox.len()} pending"
+            }
+            return "${base} · ${s.outbox.len()} pending"
+        }
+        if s.sync_error.len > 0u64 { return "${base} · offline" }
+        return base
+    }
+    if s.sync_error.len > 0u64 { return "Sync offline · ${one_line(s.sync_error)}" }
+    if s.error.len > 0u64 { return "Sync offline · see error above" }
+    "Sync pending…"
+}
+
+pub fn book_read_label(b: Book) -> str {
+    if b.read_status == "read" { return "Finished".clone() }
+    if b.has_file { return "Unread".clone() }
+    return "".clone()
+}
+
+pub fn entry_status_text(e: OverviewEntry) -> str {
+    if e.status == "finished" { return "Finished".clone() }
+    if e.status == "reading" || e.resume_seq > 0u64 || entry_progress_milli(e) > 0u64 { return "Reading".clone() }
+    return "Not started".clone()
+}
+
+pub fn status_badge(s: AppState) -> str {
+    if s.screen is Screen.Main {
+        if s.loading { return "Syncing" }
+        if s.error.len > 0u64 || s.sync_error.len > 0u64 { return "Offline" }
+        if s.paired { return "Synced" }
+    }
+    if s.screen is Screen.Reader {
+        if s.reader_loading { return "Opening" }
+        if s.reader_loaded { return "Reading" }
+        if s.reader_error.len > 0u64 { return "Error" }
+    }
+    if s.loading { return "Pairing" }
+    return "Not paired"
+}
+
+pub fn entry_authors_text(e: OverviewEntry) -> str {
+    let out = ""
+    for i in 0..e.authors.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(e.authors[i])
+    }
+    if out.len == 0u64 { out.push("Unknown author") }
+    out
+}
+
+pub fn sort_label(s: AppState) -> str {
+    if s.catalog_sort == 1u64 { return "Title A-Z".clone() }
+    if s.catalog_sort == 2u64 { return "Author A-Z".clone() }
+    return "Recent".clone()
+}
+
+/// Visible book indices in the active sort order (0 recent, 1 title, 2 author).
+pub fn catalog_order(s: AppState) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity<u64>(s.books.len())
+    for i in 0..s.books.len() {
+        if book_visible(s, s.books[i]) { order.push(i) }
+    }
+    if s.catalog_sort == 1u64 || s.catalog_sort == 2u64 {
+        let n: u64 = order.len()
+        if n > 1u64 {
+            for i in 1..n {
+                let cur = order[i]
+                let cur_b = s.books[cur]
+                let cur_key = if s.catalog_sort == 2u64 { authors_text(cur_b.clone()) } else { cur_b.title.clone() }
+                let j = i
+                while j > 0u64 {
+                    let prev_b = s.books[order[j - 1u64]]
+                    let prev_key = if s.catalog_sort == 2u64 { authors_text(prev_b.clone()) } else { prev_b.title.clone() }
+                    if ci_less(prev_key, cur_key) || prev_key.eq_ignore_ascii_case(cur_key.clone()) { break }
+                    order[j] = order[j - 1u64]
+                    j -= 1u64
+                }
+                order[j] = cur
+            }
+        }
+    }
+    order
+}
+
+pub fn overview_primary_entry(s: AppState) -> Option<OverviewEntry> {
+    for i in 0..s.overview.entries.len() {
+        let e = s.overview.entries[i].clone()
+        if e.status == "finished" { continue }
+        if entry_progress_milli(e) == 0u64 && e.resume_seq == 0u64 && e.annotation_count == 0u64 { continue }
+        return .Some { value: e }
+    }
+    if s.overview.entries.len() > 0u64 { return .Some { value: s.overview.entries[0].clone() } }
+    return .None
+}
+
+fn ci_less(a: str, b: str) -> bool {
+    let n: u64 = if a.len < b.len { a.len } else { b.len }
+    let i: u64 = 0u64
+    while i < n {
+        let la: u8 = ascii_lower(a.byte(i))
+        let lb: u8 = ascii_lower(b.byte(i))
+        if la != lb { return la < lb }
+        i += 1u64
+    }
+    a.len < b.len
+}

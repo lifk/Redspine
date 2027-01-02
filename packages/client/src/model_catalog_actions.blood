@@ -1,0 +1,877 @@
+/// Catalog filtering, libraries/shelves, imports, work detail actions, and updates/history. (part 2: model_catalog).
+namespace redspine_client.model
+
+pub fn Model.sign_out(mut m: Model) {
+    if m.logout_busy { return }
+    if m.platform == .AndroidApp {
+        m.logout_busy = true
+        m.want_unpair = true
+        return
+    }
+    m.logout_busy = true
+    let id = m.outbox.enqueue("POST", redspine_protocol.path_of(redspine_protocol.ROUTE_WEB_LOGOUT), "", m.csrf, .Logout)
+    if id == 0u64 {
+        m.logout_busy = false
+        m.auth.login_error = "Could not sign out: a request is already in progress"
+    }
+}
+
+pub fn Model.open_quick_actions(mut m: Model, work_id: str) {
+    if work_id.len() == 0u64 { return }
+    m.more_open = false
+    m.quick_actions_work_id = work_id.clone()
+}
+
+pub fn Model.close_quick_actions(mut m: Model) {
+    m.quick_actions_work_id = ""
+}
+
+pub fn Model.toggle_more(mut m: Model) {
+    m.more_open = !m.more_open
+}
+
+pub fn Model.close_more(mut m: Model) {
+    m.more_open = false
+}
+
+pub fn Model.push_notice(
+    mut m: Model,
+    kind: u8,
+    text: str,
+    action_label: str,
+    action_kind: u8,
+    action_a: str,
+    action_b: str,
+    action_c: str,
+    action_flag: bool,
+    expires_ms: u64,
+) {
+    if text.len() == 0u64 { return }
+    m.notices.seq += 1u64
+    let n = Notice {
+        kind: kind
+        text: text.clone()
+        action_label: action_label.clone()
+        action_kind: action_kind
+        action_a: action_a.clone()
+        action_b: action_b.clone()
+        action_c: action_c.clone()
+        action_flag: action_flag
+        expires_ms: expires_ms
+        created_seq: m.notices.seq
+    }
+    match m.notices.notice.clone() {
+        .None => {
+            m.notices.notice = .Some(n)
+            m.notices.remaining_ms = expires_ms
+        }
+        .Some(cur) => {
+            if cur.text == n.text {
+                m.notices.notice = .Some(n)
+                m.notices.remaining_ms = expires_ms
+            } else if cur.kind == n.kind {
+                m.notices.notice = .Some(n)
+                m.notices.remaining_ms = expires_ms
+            } else if cur.action_kind != NOTICE_ACTION_NONE {
+                m.notices.queue.push(n)
+            } else {
+                m.notices.notice = .Some(n)
+                m.notices.remaining_ms = expires_ms
+            }
+        }
+    }
+}
+
+pub fn Model.notify_done(mut m: Model, text: str) {
+    m.push_notice(NOTICE_DONE, text, "", NOTICE_ACTION_NONE, "", "", "", false, NOTICE_PLAIN_MS)
+}
+
+pub fn Model.notify_done_undo_collection(mut m: Model, text: str, kind: str, collection_id: str, work_id: str, present: bool) {
+    m.push_notice(NOTICE_DONE, text, "Undo", NOTICE_ACTION_UNDO_COLLECTION, kind, collection_id, work_id, present, NOTICE_UNDO_MS)
+}
+
+pub fn Model.notify_done_undo_metadata_lock(mut m: Model, work_id: str, field: str, locked: bool) {
+    m.push_notice(NOTICE_DONE, "Metadata lock updated", "Undo", NOTICE_ACTION_UNDO_METADATA_LOCK, work_id, field, "", locked, NOTICE_UNDO_MS)
+}
+
+pub fn Model.notify_problem(mut m: Model, text: str) {
+    m.push_notice(NOTICE_PROBLEM, text, "", NOTICE_ACTION_NONE, "", "", "", false, NOTICE_PROBLEM_MS)
+}
+
+fn Model.show_next_notice(mut m: Model) {
+    let qn = m.notices.queue.len()
+    if qn > 0u64 {
+        let next = m.notices.queue[0u64].clone()
+        m.notices.queue = m.notices.queue.slice(1u64, qn)
+        m.notices.remaining_ms = next.expires_ms
+        m.notices.notice = .Some(next)
+    } else {
+        m.notices.notice = .None
+        m.notices.remaining_ms = 0u64
+    }
+}
+
+pub fn Model.dismiss_notice(mut m: Model) {
+    m.show_next_notice()
+}
+
+pub fn Model.tick_notice(mut m: Model, elapsed_ms: u64) {
+    if m.notices.notice is .None { return }
+    if m.notices.remaining_ms == 0u64 { return }
+    if elapsed_ms >= m.notices.remaining_ms {
+        m.show_next_notice()
+    } else {
+        m.notices.remaining_ms = m.notices.remaining_ms - elapsed_ms
+    }
+}
+
+pub fn Model.notice_queue_count(m: Model) -> u64 {
+    m.notices.queue.len()
+}
+
+pub fn Model.trigger_notice_action(mut m: Model) {
+    let n: Notice = match m.notices.notice.clone() {
+        .Some(v) => v,
+        .None => return,
+    }
+    if n.action_kind == NOTICE_ACTION_UNDO_COLLECTION {
+        m.show_next_notice()
+        m.set_work_collection(n.action_a.clone(), n.action_b.clone(), n.action_c.clone(), !n.action_flag)
+    } else if n.action_kind == NOTICE_ACTION_UNDO_METADATA_LOCK {
+        m.show_next_notice()
+        m.toggle_metadata_lock_for(n.action_a.clone(), n.action_b.clone(), !n.action_flag)
+    }
+}
+
+pub fn Model.enter_dashboard(mut m: Model) {
+    m.more_open = false
+    m.palette_open = false
+    m.quick_actions_work_id = ""
+    m.work_shelves_open = false
+    m.request_sheet_open = false
+    m.screen = .Dashboard
+    m.work_edit_open = false
+    m.search_query = ""
+    m.view_rev = m.view_rev + 1u64
+    m.catalog_notice = ""
+    m.work_detail_id = ""
+    m.work_detail = .None
+    m.work_detail_loading = false
+    m.work_detail_loaded = false
+    m.work_detail_error = ""
+    m.reset_chapter_state()
+    m.work_reading = .None
+    m.work_reading_loading = false
+    m.work_reading_loaded = false
+    m.work_reading_error = ""
+    m.physical_read_busy = false
+    m.physical_read_error = ""
+    m.physical_read_notice = ""
+    m.delete_confirm = false
+    m.delete_busy = false
+    m.delete_error = ""
+    m.work_metadata = .None
+    m.work_metadata_loading = false
+    m.work_metadata_loaded = false
+    m.work_metadata_error = ""
+    m.work_metadata_notice = ""
+    m.metadata_action_busy = false
+    m.metadata_isbn = ""
+    m.work_meta_query = ""
+    m.work_meta_author = ""
+    m.work_edit_title = ""
+    m.work_edit_subtitle = ""
+    m.work_edit_authors = ""
+    m.work_edit_description = ""
+    m.work_edit_busy = false
+    m.work_edit_error = ""
+    m.work_edit_notice = ""
+    m.selected_copy_id = ""
+    m.copy_edit_ownership = ""
+    m.copy_edit_condition = ""
+    m.copy_edit_location = ""
+    m.copy_edit_notes = ""
+    m.copy_edit_lent_to = ""
+    m.copy_action_busy = false
+    m.copy_error = ""
+    m.copy_notice = ""
+    m.download_asset_id = ""
+    m.download_asset_name = ""
+    m.download_asset_mime = ""
+    m.download_saved_name = ""
+    m.download_saved_uri = ""
+    m.want_share_download = false
+    m.download_busy = false
+    m.download_error = ""
+    m.download_notice = ""
+    m.work_cover_url = ""
+    m.cover_action_busy = false
+    m.cover_phase = ""
+    m.cover_error = ""
+    m.cover_notice = ""
+    if m.platform != .AndroidApp || !m.works_loaded || m.works_error.len() > 0 || m.works_cache_key != catalog_works_path(m) {
+        m.refresh_works()
+    }
+    if m.platform != .AndroidApp || !m.overview_loaded || m.overview_error.len() > 0 {
+        m.refresh_overview()
+    }
+}
+
+pub fn Model.enter_catalog(mut m: Model) {
+    m.more_open = false
+    m.palette_open = false
+    m.quick_actions_work_id = ""
+    m.work_shelves_open = false
+    m.request_sheet_open = false
+    if !m.catalog_default_checked && m.default_library_id.len() > 0u64 && m.filter_library_id.len() == 0u64 && m.filter_collection_id.len() == 0u64 {
+        m.filter_library_id = m.default_library_id.clone()
+        m.apply_library_profile(current_library_profile_key(m.clone()))
+    }
+    m.catalog_default_checked = true
+    m.screen = .Catalog
+    m.work_edit_open = false
+    m.catalog_page = 0u64
+    m.view_rev = m.view_rev + 1u64
+    m.add_panel_open = false
+    m.import_notice = ""
+    m.import_save_error = ""
+    m.import_approve_error = ""
+    m.import_reject_error = ""
+    m.catalog_notice = ""
+    m.work_detail_id = ""
+    m.work_detail = .None
+    m.work_detail_loading = false
+    m.work_detail_loaded = false
+    m.work_detail_error = ""
+    m.reset_chapter_state()
+    m.work_reading = .None
+    m.work_reading_loading = false
+    m.work_reading_loaded = false
+    m.work_reading_error = ""
+    m.physical_read_busy = false
+    m.physical_read_error = ""
+    m.physical_read_notice = ""
+    m.delete_confirm = false
+    m.delete_busy = false
+    m.delete_error = ""
+    m.work_metadata = .None
+    m.work_metadata_loading = false
+    m.work_metadata_loaded = false
+    m.work_metadata_error = ""
+    m.work_metadata_notice = ""
+    m.metadata_action_busy = false
+    m.metadata_isbn = ""
+    m.work_meta_query = ""
+    m.work_meta_author = ""
+    m.work_cover_url = ""
+    m.cover_action_busy = false
+    m.cover_phase = ""
+    m.cover_error = ""
+    m.cover_notice = ""
+    if m.platform != .AndroidApp || !m.works_loaded || m.works_error.len() > 0 || m.works_cache_key != catalog_works_path(m) {
+        m.refresh_works()
+    }
+    if m.platform != .AndroidApp || !m.overview_loaded || m.overview_error.len() > 0 {
+        m.refresh_overview()
+    }
+}
+
+pub fn Model.refresh_imports(mut m: Model) {
+    if m.imports_loading { return }
+    m.imports_loading = true
+    m.imports_error = ""
+    let id = m.outbox.enqueue("GET", redspine_protocol.path_of(redspine_protocol.ROUTE_IMPORTS_GET), "", "", .ImportsList)
+    if id == 0u64 {
+        m.imports_loading = false
+        m.imports_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_all_works(mut m: Model) {
+    if m.all_works_loading { return }
+    m.all_works_loading = true
+    m.all_works_error = ""
+    m.all_works_pending_cursor = ""
+    let id = m.outbox.enqueue("GET", works_path(""), "", "", .AllWorks)
+    if id == 0u64 {
+        m.all_works_loading = false
+        m.all_works_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.enter_imports(mut m: Model) {
+    let need_imports = m.platform != .AndroidApp || !m.imports_loaded || m.imports_error.len() > 0
+    let need_all_works = m.platform != .AndroidApp || !m.all_works_loaded || m.all_works_error.len() > 0
+    m.more_open = false
+    m.palette_open = false
+    m.request_sheet_open = false
+    m.manage_mode = true
+    m.screen = .Imports
+    m.view_rev = m.view_rev + 1u64
+    m.import_notice = ""
+    m.import_save_error = ""
+    m.import_approve_error = ""
+    m.import_reject_error = ""
+    if need_imports { m.refresh_imports() }
+    if need_all_works { m.refresh_all_works() }
+    if m.options.acq_enabled { m.refresh_acquisitions() }
+}
+
+pub fn Model.refresh_devices(mut m: Model) {
+    if m.devices_loading { return }
+    m.devices_loading = true
+    m.devices_error = ""
+    let id = m.outbox.enqueue("GET", redspine_protocol.path_of(redspine_protocol.ROUTE_DEVICES_GET), "", "", .Devices)
+    if id == 0u64 {
+        m.devices_loading = false
+        m.devices_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_sync_archive(mut m: Model) {
+    if m.sync_loading { return }
+    m.sync_loading = true
+    m.sync_error = ""
+    let archive_path = redspine_protocol.path_of(redspine_protocol.ROUTE_SYNC_ARCHIVE)
+    archive_path.push("?after=0&limit=1")
+    let id = m.outbox.enqueue("GET", archive_path, "", "", .SyncArchive)
+    if id == 0u64 {
+        m.sync_loading = false
+        m.sync_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.enter_devices(mut m: Model) {
+    m.more_open = false
+    m.palette_open = false
+    m.manage_mode = true
+    m.screen = .Devices
+    m.view_rev = m.view_rev + 1u64
+    m.devices_notice = ""
+    m.devices_error = ""
+    m.pairing_error = ""
+    m.pairing_notice = ""
+    m.sync_info = .None
+    m.sync_loading = false
+    m.sync_loaded = false
+    m.sync_error = ""
+    m.sync_notice = ""
+    m.sync_compact_busy = false
+    m.refresh_devices()
+    m.refresh_sync_archive()
+}
+
+pub fn Model.compact_sync(mut m: Model) {
+    if m.sync_compact_busy { return }
+    m.sync_compact_busy = true
+    m.sync_error = ""
+    m.sync_notice = ""
+    let id = m.outbox.enqueue("POST", redspine_protocol.path_of(redspine_protocol.ROUTE_SYNC_COMPACT), "{}", m.csrf.clone(), .SyncCompact)
+    if id == 0u64 {
+        m.sync_compact_busy = false
+        m.sync_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.create_pairing_code(mut m: Model) {
+    if m.pairing_busy { return }
+    m.pairing_busy = true
+    m.pairing_error = ""
+    m.pairing_notice = ""
+    let id = m.outbox.enqueue("POST", redspine_protocol.path_of(redspine_protocol.ROUTE_PAIRING_CODES_POST), "{}", m.csrf.clone(), .PairingCode)
+    if id == 0u64 {
+        m.pairing_busy = false
+        m.pairing_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.ask_revoke_device(mut m: Model, id: str) {
+    if id.len() == 0u64 || m.revoke_busy_id.len() > 0u64 { return }
+    m.revoke_confirm_id = id.clone()
+}
+
+pub fn Model.cancel_revoke_device(mut m: Model) {
+    m.revoke_confirm_id = ""
+}
+
+pub fn Model.confirm_revoke_device(mut m: Model, id: str) {
+    m.revoke_confirm_id = ""
+    m.revoke_device(id)
+}
+
+pub fn Model.revoke_device(mut m: Model, id: str) {
+    m.revoke_confirm_id = ""
+    if id.len() == 0 || m.revoke_busy_id.len() > 0 { return }
+    m.revoke_busy_id = id.clone()
+    m.devices_error = ""
+    m.devices_notice = ""
+    let path = device_path(id)
+    let rid = m.outbox.enqueue("DELETE", path, "", m.csrf.clone(), .RevokeDevice)
+    if rid == 0u64 {
+        m.revoke_busy_id = ""
+        m.devices_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh(mut m: Model) {
+    match m.screen {
+        .Dashboard => {
+            m.refresh_works()
+            m.refresh_overview()
+        }
+        .Catalog => {
+            m.refresh_works()
+            m.refresh_overview()
+        }
+        .Imports => {
+            m.refresh_imports()
+            m.refresh_all_works()
+            if m.options.acq_enabled { m.refresh_acquisitions() }
+        }
+        .WorkDetail => {
+            m.reload_work_detail()
+            if m.work_detail_is_external() { m.sync_work_chapters() }
+        }
+        .SourceBrowse => m.refresh_source_browse()
+        .Explore => {
+            m.refresh_works()
+            m.load_sources()
+            if m.options.acq_enabled { m.refresh_acquisitions() }
+        }
+        .Options => {
+            m.load_options()
+            m.load_sources()
+        }
+        .Devices => {
+            m.refresh_devices()
+            m.refresh_sync_archive()
+        }
+        .Jobs => {
+            m.refresh_jobs()
+            m.refresh_duplicates()
+            m.refresh_taxonomy()
+        }
+        .Stats => m.refresh_reading_stats()
+        .History => m.refresh_history()
+        .Updates => m.refresh_updates()
+        _ => {}
+    }
+}
+
+pub fn Model.select_import(mut m: Model, id: str) {
+    let iid = id.clone()
+    if iid.len() == 0 { return }
+    m.selected_import_id = iid.clone()
+    m.view_rev = m.view_rev + 1u64
+    m.selected_import = .None
+    m.import_detail_loading = true
+    m.import_detail_error = ""
+    m.import_save_error = ""
+    m.import_approve_error = ""
+    m.import_reject_error = ""
+    m.import_notice = ""
+    m.edit_title = ""
+    m.edit_authors = ""
+    m.edit_language = ""
+    m.edit_publisher = ""
+    let path = import_path(iid)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .ImportDetail)
+    if req_id == 0u64 {
+        m.import_detail_loading = false
+        m.import_detail_error = "A request is already in progress"
+    }
+}
+
+fn Model.fill_edit_fields(mut m: Model, imp: ImportDetail) {
+    m.edit_title = imp.title.clone()
+    m.edit_authors = join_authors(imp.authors)
+    m.edit_language = imp.language.clone()
+    m.edit_publisher = imp.publisher.clone()
+}
+
+pub fn Model.save_import(mut m: Model) {
+    if m.import_save_busy || m.import_approve_busy || m.import_reject_busy { return }
+    let imp = match m.selected_import.clone() {
+        .Some(v) => v,
+        .None => {
+            m.import_save_error = "Select an import to edit"
+            return
+        }
+    }
+    if imp.state != "needs_review" {
+        m.import_save_error = "Only imports awaiting review can be edited"
+        return
+    }
+    if m.edit_title.trim().len() == 0 {
+        m.import_save_error = "Title is required"
+        return
+    }
+    if split_authors(m.edit_authors).len() == 0 {
+        m.import_save_error = "At least one author is required"
+        return
+    }
+    m.import_save_error = ""
+    m.import_notice = ""
+    m.import_save_busy = true
+    let body = import_patch_body(m.edit_title, m.edit_authors, m.edit_language, m.edit_publisher)
+    let path = import_path(imp.id)
+    let id = m.outbox.enqueue("PATCH", path, body, m.csrf, .ImportSave)
+    if id == 0u64 {
+        m.import_save_busy = false
+        m.import_save_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.approve_import(mut m: Model, mode: str, work_id: str) {
+    if m.import_approve_busy || m.import_save_busy || m.import_reject_busy { return }
+    let imp = match m.selected_import.clone() {
+        .Some(v) => v,
+        .None => {
+            m.import_approve_error = "Select an import to approve"
+            return
+        }
+    }
+    if imp.state != "needs_review" {
+        m.import_approve_error = "Only imports awaiting review can be approved"
+        return
+    }
+    let md = mode.trim()
+    let body = ""
+    if md == "existing" {
+        let wid = work_id.trim()
+        if wid.len() == 0 {
+            m.import_approve_error = "Choose a catalog work to approve into"
+            return
+        }
+        body = approve_existing_body_library(wid, m.default_library_id.clone())
+    } else {
+        body = approve_new_body_library(m.default_library_id.clone())
+    }
+    m.import_approve_error = ""
+    m.import_notice = ""
+    m.import_approve_busy = true
+    let path = import_approve_path(imp.id)
+    let id = m.outbox.enqueue("POST", path, body, m.csrf, .ImportApprove)
+    if id == 0u64 {
+        m.import_approve_busy = false
+        m.import_approve_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.reject_import(mut m: Model) {
+    if m.import_reject_busy || m.import_save_busy || m.import_approve_busy { return }
+    let imp = match m.selected_import.clone() {
+        .Some(v) => v,
+        .None => {
+            m.import_reject_error = "Select an import to reject"
+            return
+        }
+    }
+    if imp.state != "needs_review" {
+        m.import_reject_error = "Only imports awaiting review can be rejected"
+        return
+    }
+    m.import_reject_error = ""
+    m.import_notice = ""
+    m.import_reject_busy = true
+    let body = reject_body("")
+    let path = import_reject_path(imp.id)
+    let id = m.outbox.enqueue("POST", path, body, m.csrf, .ImportReject)
+    if id == 0u64 {
+        m.import_reject_busy = false
+        m.import_reject_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.toggle_auto_approve(mut m: Model) {
+    m.auto_approve_uploads = !m.auto_approve_uploads
+}
+
+pub fn Model.cancel_upload(mut m: Model) {
+    if !m.upload.busy { return }
+    m.upload.want_cancel = true
+    m.upload.phase = "Canceling…".clone()
+}
+
+pub fn Model.report_upload_progress(mut m: Model, pct: u32, phase: str) {
+    if !m.upload.busy || m.upload.want_cancel { return }
+    m.upload.progress = if pct.to_u64() > 100u64 { 100u64 } else { pct.to_u64() }
+    if phase.len() > 0u64 { m.upload.phase = phase.clone() }
+}
+
+pub fn Model.submit_upload(mut m: Model) {
+    if m.upload.busy { return }
+    m.upload.error = ""
+    m.upload.notice = ""
+    m.upload.state = ""
+    m.upload.progress = 0u64
+    m.upload.phase = ""
+    m.upload.filename = ""
+    m.upload.want_cancel = false
+    m.upload.busy = true
+    let body: str = if m.auto_approve_uploads {
+        let o = std.json.object()
+        o.push("auto_approve", std.json.Value.Bool { value: true })
+        o.finish().encode()
+    } else { "".clone() }
+
+    let id = m.outbox.enqueue("UPLOAD", redspine_protocol.path_of(redspine_protocol.ROUTE_UPLOADS_POST), body, m.csrf, .Upload)
+    if id == 0u64 {
+        m.upload.busy = false
+        m.upload.error = "A request is already in progress"
+    }
+}
+
+pub fn Model.lookup_metadata(mut m: Model) {
+    if m.lookup_loading { return }
+    let q = m.lookup_title.trim()
+    let author = m.lookup_author.trim()
+    let isbn = m.lookup_isbn.trim()
+    if q.len() == 0 && author.len() == 0 && isbn.len() == 0 {
+        m.lookup_error = "Enter a title, author or ISBN to look up"
+        return
+    }
+    m.lookup_error = ""
+    m.lookup_notice = ""
+    m.lookup_loading = true
+    m.lookup_done = false
+    m.lookup_candidates.clear()
+    let path = metadata_path(q, author, isbn, 5u64)
+    let id = m.outbox.enqueue("GET", path, "", "", .Metadata)
+    if id == 0u64 {
+        m.lookup_loading = false
+        m.lookup_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.toggle_add_panel(mut m: Model) {
+    m.add_panel_open = !m.add_panel_open
+    if m.add_panel_open { m.view_rev = m.view_rev + 1u64 }
+}
+
+/// Compatibility helper retained after retiring the global Manage/Done gate in Design 11.
+/// Never locks out navigation; only closes open editors if invoked.
+pub fn Model.toggle_manage_mode(mut m: Model) {
+    m.manage_mode = true
+    m.work_actions_open = false
+    m.work_info_sheet = ""
+    m.add_panel_open = false
+    m.work_edit_open = false
+    m.options_edit_open = false
+    m.selected_copy_id = ""
+    m.delete_confirm = false
+    m.request_haptic(1u64)
+}
+
+pub fn Model.toggle_work_edit(mut m: Model) {
+    m.work_edit_open = !m.work_edit_open
+    m.work_actions_open = false
+    m.work_info_sheet = ""
+    m.work_chapters_sheet_open = false
+    if m.work_edit_open {
+        m.work_media_kind_draft = m.current_media_kind()
+        m.work_tab = 3u8
+        m.view_rev = m.view_rev + 1u64
+    } else {
+        m.work_tab = 0u8
+        m.selected_copy_id = ""
+        m.delete_confirm = false
+    }
+}
+
+pub fn Model.toggle_options_edit(mut m: Model) {
+    m.options_edit_open = !m.options_edit_open
+}
+
+pub fn Model.toggle_add_details(mut m: Model) {
+    m.add_details_open = !m.add_details_open
+}
+
+fn u64_label(n: u64) -> str {
+    let out = ""
+    out.push_u64(n)
+    out
+}
+
+pub fn Model.open_add_book(mut m: Model) {
+    m.manage_mode = true
+    m.enter_catalog()
+    m.add_panel_open = true
+}
+
+pub fn Model.use_candidate(mut m: Model, ix: u64) {
+    if ix >= m.lookup_candidates.len() { return }
+    let c = m.lookup_candidates[ix].clone()
+    m.new_title = c.title.clone()
+    m.new_authors = join_authors(c.authors)
+    m.new_subtitle = c.subtitle.clone()
+    m.new_description = c.description.clone()
+    m.new_publisher = if c.publishers.len() > 0u64 { c.publishers[0].clone() } else { "".clone() }
+    m.new_published_date = if c.published_date.len() > 0u64 { c.published_date.clone() } else if c.publish_year > 0u64 { u64_label(c.publish_year) } else { "".clone() }
+    m.new_language = c.language.clone()
+    m.new_page_count = if c.page_count > 0u64 { u64_label(c.page_count) } else { "".clone() }
+    m.new_isbn10 = c.isbn10.clone()
+    m.new_isbn13 = c.isbn13.clone()
+    m.new_series = c.series_name.clone()
+    m.new_series_position = c.series_position.clone()
+    m.new_genres = join_authors(c.genres.clone())
+    if m.new_publisher.len() > 0u64 || m.new_description.len() > 0u64 || m.new_isbn13.len() > 0u64 || m.new_series.len() > 0u64 || m.new_genres.len() > 0u64 {
+        m.add_details_open = true
+    }
+    m.add_error = ""
+    let notice = "Filled book fields from "
+    if c.source.len() > 0 {
+        notice.push(c.source)
+    } else {
+        notice.push("metadata result")
+    }
+    m.lookup_notice = move notice
+    let lnotice = m.lookup_notice.clone()
+    m.notify_done(lnotice)
+    m.lookup_candidates.clear()
+    m.lookup_done = false
+}
+
+pub fn Model.open_work(mut m: Model, id: str) {
+    if id.len() == 0 { return }
+    m.screen = .WorkDetail
+    m.work_tab = 0u8
+    m.palette_open = false
+    m.quick_actions_work_id = ""
+    m.work_actions_open = false
+    m.work_shelves_open = false
+    m.work_info_sheet = ""
+    m.work_chapters_sheet_open = false
+    m.work_description_expanded = false
+    m.work_edit_open = false
+    m.selected_copy_id = ""
+    m.download_asset_id = ""
+    m.download_busy = false
+    m.download_error = ""
+    m.download_notice = ""
+    m.view_rev = m.view_rev + 1u64
+    m.work_detail_id = id.clone()
+    m.work_detail = .None
+    m.work_detail_loading = true
+    m.work_detail_loaded = false
+    m.work_detail_error = ""
+    m.work_refresh_override_input = "0".clone()
+    m.work_refresh_override_busy = false
+    m.work_refresh_override_error = ""
+    m.work_refresh_override_notice = ""
+    m.reset_chapter_state()
+    m.work_reading = .None
+    m.work_reading_loading = false
+    m.work_reading_loaded = false
+    m.work_reading_error = ""
+    m.work_personal = .None
+    m.work_personal_loading = false
+    m.work_personal_loaded = false
+    m.work_personal_busy = false
+    m.work_personal_error = ""
+    m.work_personal_notice = ""
+    m.personal_status = ""
+    m.personal_score = 0u64
+    m.personal_notes = ""
+    m.personal_tag_input = ""
+    m.personal_draft_tags.clear()
+    m.work_tracker = .None
+    m.work_tracker_loading = false
+    m.work_tracker_loaded = false
+    m.work_tracker_error = ""
+    m.work_tracker_busy = false
+    m.work_tracker_notice = ""
+    m.tracker_search_query = ""
+    m.tracker_candidates.clear()
+    m.tracker_search_busy = false
+    m.tracker_search_error = ""
+    m.pending_reader_chapter_id = ""
+    m.physical_read_busy = false
+    m.physical_read_error = ""
+    m.physical_read_notice = ""
+    m.delete_confirm = false
+    m.delete_busy = false
+    m.delete_error = ""
+    m.work_metadata = .None
+    m.work_metadata_loading = false
+    m.work_metadata_loaded = false
+    m.work_metadata_error = ""
+    m.work_metadata_notice = ""
+    m.metadata_action_busy = false
+    m.metadata_isbn = ""
+    m.work_meta_query = ""
+    m.work_meta_author = ""
+    m.work_cover_url = ""
+    m.cover_action_busy = false
+    m.cover_error = ""
+    m.cover_notice = ""
+    let path = work_detail_path(id)
+    let req_id = m.outbox.enqueue("GET", path, "", "", .WorkDetail)
+    if req_id == 0u64 {
+        m.work_detail_loading = false
+        m.work_detail_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.download_asset(mut m: Model, asset_id: str) {
+    if m.download_busy || asset_id.len() == 0 { return }
+    m.download_asset_id = asset_id.clone()
+    m.download_saved_name = ""
+    m.download_saved_uri = ""
+    m.want_share_download = false
+    m.download_busy = true
+    m.download_error = ""
+    m.download_notice = ""
+    let name = ""
+    let mime = ""
+    match m.work_detail.clone() {
+        .Some(wd) => {
+            let en = wd.editions.len()
+            for ei in 0..en {
+                let ed = wd.editions[ei].clone()
+                let cn = ed.copies.len()
+                for ci in 0..cn {
+                    let cp = ed.copies[ci].clone()
+                    let an = cp.assets.len()
+                    for ai in 0..an {
+                        let a = cp.assets[ai].clone()
+                        if a.id == asset_id {
+                            if a.original_filename.len() > 0u64 {
+                                name = a.original_filename.clone()
+                            } else {
+                                let fallback = if wd.title.len() > 0u64 { wd.title.clone() } else { asset_id.clone() }
+                                fallback.push(".")
+                                fallback.push(if a.format.len() > 0u64 { a.format.clone() } else { "bin".clone() })
+                                name = move fallback
+                            }
+                            if a.media_type.len() > 0u64 {
+                                mime = a.media_type.clone()
+                            } else if a.format == "epub" {
+                                mime = "application/epub+zip".clone()
+                            } else if a.format == "pdf" {
+                                mime = "application/pdf".clone()
+                            } else if a.format == "cbz" {
+                                mime = "application/vnd.comicbook+zip".clone()
+                            } else if a.format == "zip" {
+                                mime = "application/zip".clone()
+                            } else {
+                                mime = "application/octet-stream".clone()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    if name.len() == 0u64 { name = asset_id.clone() }
+    if mime.len() == 0u64 { mime = "application/octet-stream".clone() }
+    m.download_asset_name = move name
+    m.download_asset_mime = move mime
+    let path = redspine_protocol.build_path(redspine_protocol.ROUTE_ASSET_FILE, [asset_id.clone()])
+    let req_id = m.outbox.enqueue("DOWNLOAD", path, "", "", .Download)
+    if req_id == 0u64 {
+        m.download_busy = false
+        m.download_error = "A request is already in progress. Try the download again."
+    }
+}

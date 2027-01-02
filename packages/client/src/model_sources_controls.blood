@@ -1,0 +1,705 @@
+/// Source plugin management, SourceBrowse feeds/filters, and reader/source actions. (part 3: model_sources).
+namespace redspine_client.model
+
+pub fn Model.refresh_jobs(mut m: Model) {
+    if m.jobs_loading { return }
+    m.jobs_loading = true
+    m.jobs_error = ""
+    let path = jobs_path()
+    let req_id = m.outbox.enqueue("GET", path, "", "", .JobsList)
+    if req_id == 0u64 {
+        m.jobs_loading = false
+        m.jobs_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_duplicates(mut m: Model) {
+    if m.duplicates_loading { return }
+    m.duplicates_loading = true
+    m.duplicates_error = ""
+    let req_id = m.outbox.enqueue("GET", redspine_protocol.path_of(redspine_protocol.ROUTE_DUPLICATES), "", "", .DuplicatesList)
+    if req_id == 0u64 {
+        m.duplicates_loading = false
+        m.duplicates_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.merge_duplicate(mut m: Model, survivor_id: str, duplicate_id: str) {
+    if m.duplicates_busy_id.len() > 0 { return }
+    if survivor_id.len() == 0 || duplicate_id.len() == 0 || survivor_id == duplicate_id { return }
+    m.duplicates_busy_id = "${survivor_id}:${duplicate_id}"
+    m.duplicates_error = ""
+    m.duplicates_notice = ""
+    let body = "{\"duplicate_work_id\":\"${duplicate_id}\"}"
+    let req_id = m.outbox.enqueue("POST", redspine_protocol.build_path(redspine_protocol.ROUTE_WORK_MERGE, [survivor_id.clone()]), body, m.csrf, .WorkMerge)
+    if req_id == 0u64 {
+        m.duplicates_busy_id = ""
+        m.duplicates_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_reading_stats(mut m: Model) {
+    if m.reading_stats_loading { return }
+    m.reading_stats_loading = true
+    m.reading_stats_error = ""
+    let req_id = m.outbox.enqueue("GET", redspine_protocol.path_of(redspine_protocol.ROUTE_READING_STATS), "", "", .ReadingStats)
+    if req_id == 0u64 {
+        m.reading_stats_loading = false
+        m.reading_stats_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_genres_admin(mut m: Model) {
+    if m.genres_loading { return }
+    m.genres_loading = true
+    let req_id = m.outbox.enqueue("GET", redspine_protocol.path_of(redspine_protocol.ROUTE_GENRES_GET), "", "", .GenreList)
+    if req_id == 0u64 {
+        m.genres_loading = false
+        m.taxonomy_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_tags_admin(mut m: Model) {
+    if m.tags_loading { return }
+    m.tags_loading = true
+    let req_id = m.outbox.enqueue("GET", redspine_protocol.path_of(redspine_protocol.ROUTE_TAGS_GET), "", "", .TagList)
+    if req_id == 0u64 {
+        m.tags_loading = false
+        m.taxonomy_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.refresh_taxonomy(mut m: Model) {
+    m.refresh_genres_admin()
+    m.refresh_tags_admin()
+}
+
+fn Model.taxonomy_request(mut m: Model, method: str, path: str, body: str, busy_id: str) {
+    if m.taxonomy_busy_id.len() > 0u64 { return }
+    if busy_id.len() == 0u64 { return }
+    m.taxonomy_busy_id = busy_id.clone()
+    m.taxonomy_error = ""
+    m.taxonomy_notice = ""
+    let req_id = m.outbox.enqueue(method, path, body, m.csrf, .TaxonomyAction)
+    if req_id == 0u64 {
+        m.taxonomy_busy_id = ""
+        m.taxonomy_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.create_genre_admin(mut m: Model) {
+    let name = m.tax_genre_name.trim().clone()
+    if name.len() == 0u64 {
+        m.taxonomy_error = "Enter a genre name"
+        return
+    }
+    m.taxonomy_request("POST", redspine_protocol.path_of(redspine_protocol.ROUTE_GENRES_POST), taxonomy_body_name(name.clone()), "genre:new".clone())
+    if m.taxonomy_busy_id == "genre:new" { m.tax_genre_name = "" }
+}
+
+pub fn Model.create_tag_admin(mut m: Model) {
+    let name = m.tax_tag_name.trim().clone()
+    if name.len() == 0u64 {
+        m.taxonomy_error = "Enter a tag name"
+        return
+    }
+    m.taxonomy_request("POST", redspine_protocol.path_of(redspine_protocol.ROUTE_TAGS_POST), taxonomy_body_name(name.clone()), "tag:new".clone())
+    if m.taxonomy_busy_id == "tag:new" { m.tax_tag_name = "" }
+}
+
+pub fn Model.merge_genre_into_target(mut m: Model, source_id: str) {
+    let target = m.tax_genre_target.clone()
+    if target.len() == 0u64 || target == source_id {
+        m.taxonomy_error = "Select a different target genre first"
+        return
+    }
+    m.taxonomy_request("POST", redspine_protocol.build_path(redspine_protocol.ROUTE_GENRE_MERGE, [source_id.clone()]), taxonomy_body_merge(target.clone()), source_id.clone())
+}
+
+pub fn Model.merge_tag_into_target(mut m: Model, source_id: str) {
+    let target = m.tax_tag_target.clone()
+    if target.len() == 0u64 || target == source_id {
+        m.taxonomy_error = "Select a different target tag first"
+        return
+    }
+    m.taxonomy_request("POST", redspine_protocol.build_path(redspine_protocol.ROUTE_TAG_MERGE, [source_id.clone()]), taxonomy_body_merge(target.clone()), source_id.clone())
+}
+
+pub fn Model.delete_genre_admin(mut m: Model, id: str) {
+    m.taxonomy_request("DELETE", redspine_protocol.build_path(redspine_protocol.ROUTE_GENRE_DELETE, [id.clone()]), "", id)
+}
+
+pub fn Model.delete_tag_admin(mut m: Model, id: str) {
+    m.taxonomy_request("DELETE", redspine_protocol.build_path(redspine_protocol.ROUTE_TAG_DELETE, [id.clone()]), "", id)
+}
+
+pub fn Model.enter_stats(mut m: Model) {
+    m.more_open = false
+    m.palette_open = false
+    m.manage_mode = true
+    m.screen = .Stats
+    m.view_rev = m.view_rev + 1u64
+    m.reading_stats_error = ""
+    m.refresh_reading_stats()
+}
+
+pub fn Model.enter_jobs(mut m: Model) {
+    let need_jobs = m.platform != .AndroidApp || !m.jobs_loaded || m.jobs_error.len() > 0
+    m.more_open = false
+    m.palette_open = false
+    m.manage_mode = true
+    m.screen = .Jobs
+    m.view_rev = m.view_rev + 1u64
+    m.jobs_notice = ""
+    m.jobs_error = ""
+    m.job_busy_id = ""
+    m.duplicates_notice = ""
+    m.duplicates_error = ""
+    if need_jobs { m.refresh_jobs() }
+    m.refresh_duplicates()
+    m.taxonomy_error = ""
+    m.taxonomy_notice = ""
+    m.refresh_taxonomy()
+}
+
+pub fn Model.cancel_job(mut m: Model, id: str) {
+    if id.len() == 0 || m.job_busy_id.len() > 0 { return }
+    m.job_busy_id = id.clone()
+    m.jobs_error = ""
+    m.jobs_notice = ""
+    let path = job_cancel_path(id)
+    let req_id = m.outbox.enqueue("POST", path, "", m.csrf, .JobCancel)
+    if req_id == 0u64 {
+        m.job_busy_id = ""
+        m.jobs_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.retry_job(mut m: Model, id: str) {
+    if id.len() == 0 || m.job_busy_id.len() > 0 { return }
+    m.job_busy_id = id.clone()
+    m.jobs_error = ""
+    m.jobs_notice = ""
+    let path = job_retry_path(id)
+    let req_id = m.outbox.enqueue("POST", path, "", m.csrf, .JobRetry)
+    if req_id == 0u64 {
+        m.job_busy_id = ""
+        m.jobs_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.run_jobs(mut m: Model) {
+    if m.job_busy_id.len() > 0 { return }
+    m.job_busy_id = "run".clone()
+    m.jobs_error = ""
+    m.jobs_notice = ""
+    let req_id = m.outbox.enqueue("POST", redspine_protocol.path_of(redspine_protocol.ROUTE_JOBS_RUN), "", m.csrf, .JobsRun)
+    if req_id == 0u64 {
+        m.job_busy_id = ""
+        m.jobs_error = "A request is already in progress"
+    }
+}
+
+fn catalog_works_path(m: Model) -> str {
+    // Home is the global library dashboard; keep Library's active filters intact for return.
+    if m.screen == .Dashboard { return works_path("") }
+    let p = works_path_filtered_rich(
+        m.search_query,
+        m.filter_library_id.clone(),
+        m.filter_collection_id.clone(),
+        m.filter_author.clone(),
+        m.filter_series.clone(),
+        m.filter_genre.clone(),
+        m.filter_tag.clone(),
+        m.filter_min_rating.clone(),
+        m.catalog_sort.clone(),
+        m.filter_has_file,
+        m.filter_physical_only,
+        m.media_kind_filter.clone(),
+    )
+    if m.filter_tracked { p.push("&tracked=1") }
+    p
+}
+
+pub fn Model.refresh_works(mut m: Model) {
+    if m.screen != .Catalog && m.screen != .Dashboard { return }
+    if m.works_loading {
+        m.works_reload = true
+        return
+    }
+    m.works_loading = true
+    m.works_reload = false
+    m.works_error = ""
+    m.works_pending_cursor = ""
+    let path = catalog_works_path(m)
+    let id = m.outbox.enqueue("GET", path.clone(), "", "", .Works)
+    if id == 0u64 {
+        m.works_loading = false
+        m.works_error = "A request is already in progress"
+    } else {
+        m.works_cache_key = path
+    }
+}
+
+pub fn Model.refresh_overview(mut m: Model) {
+    if m.screen != .Catalog && m.screen != .Dashboard { return }
+    if m.overview_loading { return }
+    m.overview_loading = true
+    m.overview_error = ""
+    let path = reading_overview_path()
+    let id = m.outbox.enqueue("GET", path, "", "", .Overview)
+    if id == 0u64 {
+        m.overview_loading = false
+        m.overview_error = "A request is already in progress"
+    }
+}
+
+fn library_profile_key(library_id: str, collection_id: str) -> str {
+    if collection_id.trim().len() > 0u64 {
+        let k = "col:"
+        k.push(library_id.trim().clone())
+        k.push("@")
+        k.push(collection_id.trim().clone())
+        return k
+    }
+    if library_id.trim().len() > 0u64 {
+        let k = "lib:"
+        k.push(library_id.trim().clone())
+        return k
+    }
+    "all".clone()
+}
+
+fn catalog_flags_string(m: Model) -> str {
+    let out = ""
+    if m.filter_unread { out.push("u") }
+    if m.filter_reading { out.push("r") }
+    if m.filter_finished { out.push("f") }
+    if m.filter_started { out.push("s") }
+    if m.filter_downloaded { out.push("d") }
+    if m.filter_has_chapters { out.push("c") }
+    if m.filter_favorite { out.push("v") }
+    if m.filter_has_file { out.push("F") }
+    if m.filter_physical_only { out.push("P") }
+    if m.filter_tracked { out.push("T") }
+    out
+}
+
+fn apply_catalog_flags(mut m: Model, flags: str) {
+    m.filter_unread = flags.contains("u")
+    m.filter_reading = flags.contains("r")
+    m.filter_finished = flags.contains("f")
+    m.filter_started = flags.contains("s")
+    m.filter_downloaded = flags.contains("d")
+    m.filter_has_chapters = flags.contains("c")
+    m.filter_favorite = flags.contains("v")
+    m.filter_has_file = flags.contains("F")
+    m.filter_physical_only = flags.contains("P")
+    m.filter_tracked = flags.contains("T")
+}
+
+pub fn current_library_profile_key(m: Model) -> str {
+    library_profile_key(m.filter_library_id.clone(), m.filter_collection_id.clone())
+}
+
+fn Model.save_current_library_profile(mut m: Model) {
+    let key = current_library_profile_key(m.clone())
+    let snap = LibraryTabProfile {
+        key: key.clone(),
+        catalog_sort: m.catalog_sort.clone(),
+        catalog_sort_desc: m.catalog_sort_desc,
+        media_kind_filter: m.media_kind_filter.clone(),
+        flags: catalog_flags_string(m.clone()),
+        filter_author: m.filter_author.clone(),
+        filter_series: m.filter_series.clone(),
+        filter_genre: m.filter_genre.clone(),
+        filter_tag: m.filter_tag.clone(),
+        filter_min_rating: m.filter_min_rating.clone(),
+        filter_source_id: m.filter_source_id.clone(),
+        filter_language: m.filter_language.clone(),
+        group_by_series: m.group_by_series,
+    }
+    let next: Vec<LibraryTabProfile> = Vec.new<LibraryTabProfile>()
+    let replaced = false
+    for i in 0..m.library_profiles.len() {
+        if m.library_profiles[i].key == key {
+            next.push(snap.clone())
+            replaced = true
+        } else {
+            next.push(m.library_profiles[i].clone())
+        }
+    }
+    if !replaced { next.push(snap) }
+    m.library_profiles = move next
+    m.reader_prefs.app_reader_prefs_dirty = true
+}
+
+fn Model.apply_library_profile(mut m: Model, key: str) {
+    let found: Option<LibraryTabProfile> = Option.None
+    for i in 0..m.library_profiles.len() {
+        if m.library_profiles[i].key == key {
+            found = Option.Some(m.library_profiles[i].clone())
+        }
+    }
+    match found {
+        .Some(p) => {
+            m.catalog_sort = p.catalog_sort.clone()
+            m.catalog_sort_desc = p.catalog_sort_desc
+            m.media_kind_filter = p.media_kind_filter.clone()
+            apply_catalog_flags(mut m, p.flags.clone())
+            m.filter_author = p.filter_author.clone()
+            m.filter_series = p.filter_series.clone()
+            m.filter_genre = p.filter_genre.clone()
+            m.filter_tag = p.filter_tag.clone()
+            m.filter_min_rating = p.filter_min_rating.clone()
+            m.filter_source_id = p.filter_source_id.clone()
+            m.filter_language = p.filter_language.clone()
+            m.group_by_series = p.group_by_series
+        }
+        .None => {
+            m.catalog_sort = ""
+            m.catalog_sort_desc = true
+            m.media_kind_filter = ""
+            apply_catalog_flags(mut m, "")
+            m.filter_author = ""
+            m.filter_series = ""
+            m.filter_genre = ""
+            m.filter_tag = ""
+            m.filter_min_rating = ""
+            m.filter_source_id = ""
+            m.filter_language = ""
+            m.group_by_series = false
+        }
+    }
+}
+
+pub fn Model.toggle_default_library(mut m: Model, id: str) {
+    let lid = id.trim().clone()
+    if lid.len() == 0u64 {
+        m.default_library_id = "".clone()
+    } else if m.default_library_id == lid {
+        m.default_library_id = "".clone()
+    } else {
+        m.default_library_id = lid
+    }
+    m.reader_prefs.app_reader_prefs_dirty = true
+}
+
+pub fn source_chapter_reading_page(ch: SourceChapterResult) -> u64 {
+    if ch.page_total == 0u64 { return 0u64 }
+    if ch.page_index + 1u64 > ch.page_total { ch.page_total } else { ch.page_index + 1u64 }
+}
+
+pub fn source_chapter_page_label(ch: SourceChapterResult) -> str {
+    if ch.status != "reading" || ch.page_total == 0u64 { return "".clone() }
+    let out = "Page: "
+    out.push_u64(source_chapter_reading_page(ch))
+    out
+}
+
+/// Metadata for the currently selected source series used when recording preview progress.
+pub fn source_series_reader_meta(s: Model) -> (str, str, str) {
+    let title = "".clone()
+    let cover = "".clone()
+    let kind = "".clone()
+    let rid = s.source_selected_remote_id.trim().clone()
+    for i in 0..s.source_results.len() {
+        if s.source_results[i].remote_id == rid {
+            let it = source_effective_item(s.clone(), s.source_results[i].clone())
+            title = it.title
+            cover = it.cover_url
+            break
+        }
+    }
+    if title.len() == 0u64 {
+        match s.source_detail.clone() {
+            .Some(d) => {
+                if d.remote_id == rid || d.remote_id.len() == 0u64 || s.source_detail_remote_id == rid {
+                    if d.title.len() > 0u64 { title = d.title.clone() }
+                    if d.cover_url.len() > 0u64 { cover = d.cover_url.clone() }
+                }
+            },
+            .None => (),
+        }
+    }
+    let sid = s.source_active_id.trim().clone()
+    for i in 0..s.sources.len() {
+        if s.sources[i].id == sid && s.sources[i].media_kind.trim().len() > 0u64 {
+            kind = s.sources[i].media_kind.clone()
+            break
+        }
+    }
+    if kind.len() == 0u64 { kind = "manga".clone() }
+    if title.len() == 0u64 && rid.len() > 0u64 { title = rid.clone() }
+    (title, cover, kind)
+}
+
+pub fn Model.source_update_local_chapter_progress(
+    mut m: Model,
+    chapter_id: str,
+    page_index: u64,
+    page_total: u64,
+    scroll_y: f64,
+    status: str,
+) {
+    if chapter_id.len() == 0u64 || m.source_chapters.len() == 0u64 { return }
+    for i in 0..m.source_chapters.len() {
+        if m.source_chapters[i].remote_id == chapter_id {
+            let ch = m.source_chapters[i].clone()
+            let total = if page_total > 0u64 { page_total } else { ch.page_total }
+            let next_status = if ch.status == "finished" && status != "unread" { "finished".clone() } else { status.clone() }
+            if ch.page_index == page_index && ch.page_total == total && ch.status == next_status { return }
+            m.source_chapters[i] = SourceChapterResult {
+                source_id: ch.source_id.clone(),
+                remote_id: ch.remote_id.clone(),
+                chapter_number: ch.chapter_number,
+                chapter_label: ch.chapter_label.clone(),
+                title: ch.title.clone(),
+                published_at: ch.published_at.clone(),
+                status: next_status,
+                page_index: page_index,
+                page_total: total,
+                scroll_y: scroll_y,
+            }
+            return
+        }
+    }
+}
+
+pub fn reader_theme_display(theme: u64) -> str {
+    if theme == 0u64 { return "Obsidian".clone() }
+    if theme == 1u64 { return "Sepia".clone() }
+    if theme == 2u64 { return "Paper".clone() }
+    if theme == 3u64 { return "OLED".clone() }
+    "Warm".clone()
+}
+
+pub fn reader_mode_display(mode: str) -> str {
+    if mode == "rtl" { return "RTL".clone() }
+    if mode == "ltr" { return "LTR".clone() }
+    if mode == "spread" { return "Spread".clone() }
+    "Vertical".clone()
+}
+
+pub fn refresh_interval_display(raw: str) -> str {
+    let t = raw.trim().clone()
+    if t.len() == 0u64 { return "not set".clone() }
+    let secs: u64 = try { std.num.parse_u64(t.clone())? } catch { _ => return "invalid".clone() }
+    if secs == 0u64 { return "disabled".clone() }
+    if secs < 60u64 {
+        let out = ""
+        out.push_u64(secs)
+        out.push(" s")
+        return out
+    }
+    let mins: u64 = secs / 60u64
+    if mins < 60u64 {
+        let out = ""
+        out.push_u64(mins)
+        out.push(" min")
+        return out
+    }
+    let hours: u64 = mins / 60u64
+    let rem: u64 = mins % 60u64
+    let out = ""
+    out.push_u64(hours)
+    out.push(" h")
+    if rem > 0u64 {
+        out.push(" ")
+        out.push_u64(rem)
+        out.push(" min")
+    }
+    out
+}
+
+fn tracker_connection_state(s: Model) -> (bool, bool) {
+    let configured = false
+    let connected = false
+    match s.tracker_status.clone() {
+        .Some(st) => {
+            if st.providers.len() > 0u64 {
+                let p = st.providers[0u64].clone()
+                configured = p.configured
+                connected = p.connected
+            }
+        }
+        .None => ()
+    }
+    (configured, connected)
+}
+
+pub fn options_section_summary(s: Model, section: str) -> str {
+    if section == "reader" {
+        let out = reader_theme_display(s.reader_prefs.app_reader_theme)
+        out.push(" · ")
+        out.push(reader_mode_display(s.reader_prefs.app_reader_default_mode.clone()))
+        return out
+    }
+    if section == "storage" {
+        let out = ""
+        out.push_u64(offline_complete_count(s))
+        out.push(" dl · ")
+        out.push_u64(s.offline.storage_cache_bytes / (1024u64 * 1024u64))
+        out.push(" MiB")
+        return out
+    }
+    if section == "privacy" {
+        if s.incognito_reading { return "Incognito · lock off".clone() }
+        if s.app_lock_enabled { return "App lock on".clone() }
+        return "App lock off".clone()
+    }
+    if section == "sources" {
+        let enabled = enabled_source_count(s.sources.clone())
+        let upd = sources_with_updates_count(s.sources.clone())
+        let out = ""
+        out.push_u64(enabled)
+        out.push(" active")
+        if upd > 0u64 {
+            out.push(" · ")
+            out.push_u64(upd)
+            out.push(" update")
+            if upd != 1u64 { out.push("s") }
+        }
+        return out
+    }
+    if section == "metadata" {
+        if s.options.acq_enabled { return "IRC on".clone() }
+        return "IRC off".clone()
+    }
+    if section == "updates" {
+        if !s.options.refresh_enabled { return "Off".clone() }
+        let out = "On · "
+        out.push(refresh_interval_display(s.options.refresh_interval_s.clone()))
+        return out
+    }
+    if section == "tracking" {
+        let state = tracker_connection_state(s)
+        if state.1 { return "Connected".clone() }
+        if state.0 { return if s.app_external_tracking { "Not connected".clone() } else { "Hidden".clone() } }
+        return "Off".clone()
+    }
+    if section == "general" {
+        if s.app_update_available { return "Update".clone() }
+        if s.options.server_version.len() > 0u64 {
+            let out = "v"
+            out.push(s.options.server_version.clone())
+            return out
+        }
+        if s.app_version.len() > 0u64 {
+            let out = "App v"
+            out.push(s.app_version.clone())
+            return out
+        }
+        return "Server".clone()
+    }
+    if section == "backup" {
+        if s.backup_loading { return "Loading…".clone() }
+        if s.backup_error.len() > 0u64 { return "Error".clone() }
+        if s.backup_status is .Some(_) { return "Ready".clone() }
+        return "On demand".clone()
+    }
+    if section == "accessibility" {
+        let lang = if s.app_locale == "es" { "Español".clone() } else if s.app_locale == "ar" { "العربية".clone() } else if s.app_locale == "system" { "System".clone() } else { "English".clone() }
+        let pct: u64 = if s.app_use_system_font_scale { s.system_font_scale_milli / 10u64 } else { 100u64 }
+        let out = lang
+        out.push(" · ")
+        out.push_u64(pct)
+        out.push("%")
+        return out
+    }
+    "".clone()
+}
+
+pub fn options_section_summary_state(s: Model, section: str) -> str {
+    if section == "sources" {
+        if sources_with_updates_count(s.sources.clone()) > 0u64 { return "warn".clone() }
+        if enabled_source_count(s.sources.clone()) > 0u64 { return "ready".clone() }
+        return "neutral".clone()
+    }
+    if section == "updates" {
+        return if s.options.refresh_enabled { "ready".clone() } else { "pending".clone() }
+    }
+    if section == "tracking" {
+        let state = tracker_connection_state(s)
+        if state.1 { return "ready".clone() }
+        if state.0 && s.app_external_tracking { return "pending".clone() }
+        return "neutral".clone()
+    }
+    if section == "general" {
+        return if s.app_update_available { "pending".clone() } else { "neutral".clone() }
+    }
+    if section == "backup" {
+        if s.backup_error.len() > 0u64 { return "warn".clone() }
+        if s.backup_status is .Some(_) { return "ready".clone() }
+        return "neutral".clone()
+    }
+    if section == "privacy" {
+        return if s.app_lock_enabled || s.incognito_reading || s.app_secure_screen { "ready".clone() } else { "neutral".clone() }
+    }
+    if section == "metadata" {
+        return if s.options.acq_enabled { "ready".clone() } else { "neutral".clone() }
+    }
+    if section == "storage" {
+        return if offline_complete_count(s) > 0u64 { "ready".clone() } else { "neutral".clone() }
+    }
+    "neutral".clone()
+}
+
+pub fn Model.set_jobs_tab(mut m: Model, tab: str) {
+    let t = tab.trim().clone()
+    if t == "jobs" || t == "duplicates" || t == "taxonomy" {
+        m.jobs_tab = t
+        m.view_rev = m.view_rev + 1u64
+    }
+}
+
+pub fn reader_theme_label(theme: u64) -> str {
+    if theme == 1u64 { "Sepia".clone() }
+    else if theme == 2u64 { "Paper".clone() }
+    else if theme == 3u64 { "OLED".clone() }
+    else if theme == 4u64 { "Warm".clone() }
+    else { "Obsidian".clone() }
+}
+
+pub fn reader_work_has_override(s: Model, work_id: str) -> bool {
+    let wid = work_id.trim()
+    if wid.len() == 0u64 { return false }
+    for i in 0..s.reader_work_prefs.len() {
+        if s.reader_work_prefs[i].work_id == wid { return true }
+    }
+    false
+}
+
+pub fn Model.clear_reader_work_mode(mut m: Model, work_id: str) {
+    let wid = work_id.trim().clone()
+    if wid.len() == 0u64 { return }
+    let next: Vec<ReaderWorkPrefs> = Vec.with_capacity(m.reader_work_prefs.len())
+    let removed = false
+    for i in 0..m.reader_work_prefs.len() {
+        let wp = m.reader_work_prefs[i].clone()
+        if wp.work_id == wid {
+            removed = true
+        } else {
+            next.push(wp)
+        }
+    }
+    if removed {
+        m.reader_work_prefs = move next
+        m.reader_prefs.app_reader_prefs_dirty = true
+        if m.reader_open && m.reader_work_id == wid && !m.reader_is_text_chapter_local() {
+            m.reader_mode = reader_mode_normalize(m.reader_prefs.app_reader_default_mode.clone())
+        }
+    }
+}
+
+pub fn Model.reader_retry_visible_pages(mut m: Model) {
+    m.reader_retry_nonce = m.reader_retry_nonce + 1u64
+    m.reader_page_errors.clear()
+    m.reader_page_loading.clear()
+    let win: u64 = READER_SLOT_WINDOW
+    for i in 0..m.reader_pages.len() {
+        if i >= m.reader_window_start && i < m.reader_window_start + win {
+            m.reader_page_loading.push(i)
+        }
+    }
+}

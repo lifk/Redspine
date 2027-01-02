@@ -1,0 +1,795 @@
+/// HTTP integration tests over pkg/http TestServer with in-memory and file-backed bsqlite. (part 2: api_tests).
+namespace redspine_server
+
+test "file-backed DB persists setup, session cookie, works, FTS5 and device token across reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live, std.sys.Clock.Live, SodiumSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("redspine-server")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let db_path: str = std.path.join(root, "data/redspine.db")
+        ensure_parent_dir(db_path)
+        let cookie: str = ""
+        let csrf: str = ""
+        let work_id: str = ""
+        let device_token: str = ""
+
+        provide { sql.sqlite.Open(db_path.clone(), readers: 2u64, busy_ms: 5000u64) } {
+            assert prepare_database()? == 26u64
+            let p: redspine_store.StorePragmas = redspine_store.read_pragmas()?
+            assert p.journal_mode == "wal"
+            assert p.synchronous == 2i64
+            assert p.foreign_keys == 1i64
+            assert p.busy_timeout_ms == 5000i64
+            provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+                let srv: http.TestServer = http.TestServer.new()?
+                let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+                assert setup.status == 201u16
+                let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+                let login_body: LoginResponse = login.json<LoginResponse>()?
+                cookie = cookie_pair(header_clone(login, "Set-Cookie"))
+                csrf = login_body.csrf_token.clone()
+                let created: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(work_body("The Left Hand of Darkness".clone(), ["Ursula K. Le Guin".clone()])))
+                assert created.status == 201u16
+                let w: WorkView = created.json<WorkView>()?
+                work_id = w.id.clone()
+                let code_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/devices/pairing-codes").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(PairingCodeRequest { ttl_seconds: Option.None }))
+                let code_body: PairingCodeResponse = code_res.json<PairingCodeResponse>()?
+                let paired: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/pair").json(PairRequest {
+                    code: code_body.code.clone(),
+                    device: DeviceInput { name: "Pixel 9".clone(), platform: "android".clone(), app_version: "0.1.0".clone() },
+                }))
+                assert paired.status == 200u16
+                device_token = paired.json<PairResponse>()?.token.clone()
+            }
+        }
+
+        provide { sql.sqlite.Open(db_path.clone(), readers: 2u64, busy_ms: 5000u64) } {
+            assert prepare_database()? == 0u64
+            let p2: redspine_store.StorePragmas = redspine_store.read_pragmas()?
+            assert p2.journal_mode == "wal" && p2.synchronous == 2i64 && p2.foreign_keys == 1i64
+            provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+                let srv: http.TestServer = http.TestServer.new()?
+                let status: http.TestRes = srv.get("/api/v1/setup/status")
+                assert status.json<SetupStatus>()?.initialized == true
+                let me: http.TestRes = srv.call(http.TestReq.get("/api/v1/auth/me").header("Cookie", cookie.clone()))
+                assert me.status == 200u16
+                let list: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone()))
+                let page: CatalogPage = list.json<CatalogPage>()?
+                assert page.items.len() == 1u64
+                assert page.items[0].id == work_id
+                assert page.items[0].authors[0] == "Ursula K. Le Guin"
+                let search: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?q=darkness").header("Cookie", cookie.clone()))
+                let hits: CatalogPage = search.json<CatalogPage>()?
+                assert hits.items.len() == 1u64 && hits.items[0].id == work_id
+                let bearer: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").bearer(device_token.clone()))
+                assert bearer.status == 200u16
+                let bearer_page: CatalogPage = bearer.json<CatalogPage>()?
+                assert bearer_page.items.len() == 1u64
+            }
+        }
+    }
+}
+
+test "acquisition protocol parses IRC lines, results, DCC offers and enforces policy" {
+    let raw_ping: str = ":mock.irc PING :mock-ping-1\r\n"
+    let ping_line_opt: Option<IrccLine> = try { Option.Some(parse_line(raw_ping)?) } catch { _ => Option.None }
+    let ping_line: IrccLine = match ping_line_opt { .Some(v) => v, .None => { assert false; return } }
+    assert ping_line.command == "PING"
+    let ping_arg = match line_argument(ping_line) { .Some(v) => v, .None => "".clone() }
+    assert ping_arg == "mock-ping-1"
+    assert format_pong("mock-ping-1") == "PONG :mock-ping-1\r\n"
+    let version_raw: str = ":helper!h@mock PRIVMSG Redspine :\x01VERSION\x01\r\n"
+    let version_line_opt: Option<IrccLine> = try { Option.Some(parse_line(version_raw)?) } catch { _ => Option.None }
+    let version_line: IrccLine = match version_line_opt { .Some(v) => v, .None => { assert false; return } }
+    let ver_who = match ctcp_version_requester(version_line) { .Some(v) => v, .None => "".clone() }
+    assert ver_who == "helper"
+    assert format_ctcp_version_reply("helper".clone(), "0.19".clone()).contains("VERSION Redspine 0.19")
+    let bad_line: Option<IrccLine> = try { Option.Some(parse_line("   ".clone())?) } catch { _ => Option.None }
+    assert bad_line is .None
+
+    // Search bots often send Windows-1252/Latin-1 result files; decode them instead of failing.
+    let cp1252: Vec<u8> = Vec.new<u8>()
+    cp1252.push(0xEFu8)
+    cp1252.push(0xBBu8)
+    cp1252.push(0xBFu8)
+    cp1252.push_bytes(std.bytes.of_str("!bookserver %hash42% Jos").view_of())
+    cp1252.push(0xE9u8)
+    cp1252.push_bytes(std.bytes.of_str(" - Caf").view_of())
+    cp1252.push(0xE9u8)
+    cp1252.push_bytes(std.bytes.of_str(".epub ::INFO:: 12345\n").view_of())
+    let decoded_results = decode_results_text(cp1252.view_of())
+    assert decoded_results.contains("José") && decoded_results.contains("Café")
+    let decoded_line = decoded_results.trim().clone()
+    let decoded_opt: Option<SearchResult> = try { Option.Some(parse_search_result(decoded_line)?) } catch { _ => Option.None }
+    match decoded_opt { .Some(r) => assert r.author == "José" && r.title == "Café", .None => assert false }
+
+    let acq_connect = AcqError.Network { phase: "connect".clone(), reason: "refused".clone() }
+    assert acq_connect.phase() == "connect" && acq_connect.message_with_phase().starts_with("phase=connect: ")
+    let acq_search = AcqError.Protocol { phase: "search".clone(), reason: "bad line".clone() }
+    assert acq_search.phase() == "search" && acq_search.message_with_phase().starts_with("phase=search: ")
+    let acq_dcc = AcqError.Timeout { phase: "book.total".clone() }
+    assert acq_dcc.phase() == "dcc" && acq_dcc.message_with_phase().starts_with("phase=dcc: ")
+    let acq_extract = AcqError.Extract { reason: "unsafe path".clone() }
+    assert acq_extract.phase() == "extract" && acq_extract.message_with_phase().starts_with("phase=extract: ")
+    let acq_stage = AcqError.Storage { phase: "stage".clone(), reason: "disk full".clone() }
+    assert acq_stage.phase() == "stage" && acq_stage.message_with_phase().starts_with("phase=stage: ")
+
+    let result_raw: str = "!bookserver %hash42% Author One - Dune.epub ::INFO:: 12345"
+    let result_opt: Option<SearchResult> = try { Option.Some(parse_search_result(result_raw.clone())?) } catch { _ => Option.None }
+    let result: SearchResult = match result_opt { .Some(v) => v, .None => { assert false; return } }
+    assert result.server == "bookserver" && result.author == "Author One"
+    assert result.author_hash is .Some("hash42")
+    assert result.title == "Dune" && result.ext == "epub" && result.size == 12345u64
+    let search_cmd = match format_search_command("#ebooks".clone(), "search".clone(), "dune".clone()) { .Some(v) => v, .None => "".clone() }
+    assert search_cmd == "PRIVMSG #ebooks :@search dune\r\n"
+    assert format_search_command("ebooks".clone(), "search".clone(), "dune".clone()) is .None
+    let echo_opt = format_result_echo("#ebooks".clone(), result.clone())
+    let echo_val = match echo_opt { .Some(v) => v, .None => "".clone() }
+    assert echo_val == "PRIVMSG #ebooks :${result_raw}\r\n"
+
+    let tracker = NamesTracker.new()
+    let n353_opt: Option<IrccLine> = try { Option.Some(parse_line(":mock.irc 353 Redspine = #ebooks :Redspine @bookserver +helper regularuser %mod\r\n")?) } catch { _ => Option.None }
+    let n353: IrccLine = match n353_opt { .Some(v) => v, .None => { assert false; return } }
+    let n366_opt: Option<IrccLine> = try { Option.Some(parse_line(":mock.irc 366 Redspine #ebooks :End of /NAMES list.\r\n")?) } catch { _ => Option.None }
+    let n366: IrccLine = match n366_opt { .Some(v) => v, .None => { assert false; return } }
+    let _ = tracker.feed(n353)
+    let _ = tracker.feed(n366)
+    assert tracker.complete
+    let channel_val = match tracker.channel { .Some(v) => v, .None => "".clone() }
+    assert channel_val == "#ebooks"
+    assert tracker.is_in_channel("bookserver".clone()) && tracker.is_elevated("bookserver".clone())
+    assert tracker.is_in_channel("regularuser".clone()) && !tracker.is_elevated("regularuser".clone())
+    assert tracker.elevated_count() == 3u64 && tracker.regular_count() == 2u64
+
+    let offer_raw: str = ":bookserver!srv@mock PRIVMSG Redspine :\x01DCC SEND \"Dune.epub\" 2130706433 40000 12345\x01\r\n"
+    let offer_line_opt: Option<IrccLine> = try { Option.Some(parse_line(offer_raw)?) } catch { _ => Option.None }
+    let offer_line: IrccLine = match offer_line_opt { .Some(v) => v, .None => { assert false; return } }
+    let offer_opt: Option<DccOffer> = try { Option.Some(parse_dcc_send_line(offer_line)?) } catch { _ => Option.None }
+    let offer: DccOffer = match offer_opt { .Some(v) => v, .None => { assert false; return } }
+    assert offer.offered_name == "Dune.epub" && offer.ip == 2130706433u32 && offer.port == 40000u16 && offer.size == 12345u64
+    let sender_val = match offer.sender { .Some(v) => v, .None => "".clone() }
+    assert sender_val == "bookserver"
+    assert sanitize_offered_name("../../evil.epub".clone()) == "evil.epub"
+
+    let policy = DccPolicy.default()
+    let loop_rejected: bool = try {
+        let _ = DccPolicy.check(policy, offer.clone(), "bookserver".clone(), tracker.clone(), Vec.new<str>())?
+        false
+    } catch { _ => true }
+    assert loop_rejected
+    let loop_policy = DccPolicy.loopback_test()
+    let loop_ok: bool = try {
+        let _ = DccPolicy.check(loop_policy, offer.clone(), "bookserver".clone(), tracker.clone(), Vec.new<str>())?
+        true
+    } catch { _ => false }
+    assert loop_ok
+    let plain_rejected: bool = try {
+        let _ = DccPolicy.check(loop_policy, offer.clone(), "regularuser".clone(), tracker.clone(), Vec.new<str>())?
+        false
+    } catch { _ => true }
+    assert plain_rejected
+    let huge = DccOffer { offered_name: "Dune.epub".clone(), ip: 2130706433u32, port: 40000u16, size: 999_999_999u64, sender: Option.Some("bookserver".clone()) }
+    let size_rejected: bool = try {
+        let _ = DccPolicy.check(loop_policy, huge, "bookserver".clone(), tracker.clone(), Vec.new<str>())?
+        false
+    } catch { _ => true }
+    assert size_rejected
+    assert acq_pace_wait_ms(1000i64, 5000i64, 10_000u64) == 6_000u64
+    assert acq_pace_wait_ms(1000i64, 12_000i64, 10_000u64) == 0u64
+    assert acq_pace_wait_ms(0i64, 5000i64, 10_000u64) == 0u64
+    assert acq_pace_wait_ms(5000i64, 1000i64, 10_000u64) == 0u64
+    assert ACQ_SEARCH_SPACING_MIN_MS == 10_000u64
+}
+
+test "metadata Google Books fixture flows through lookup cache, claims and accept" {
+    let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("REDSPINE_METADATA_FIXTURE", "1"), ("REDSPINE_GOOGLEBOOKS_FIXTURE", "1")])?
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Fixed(env_map), std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 26u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            let created: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Google Target".clone(),
+                authors: ["Unknown Author".clone()],
+                subtitle: Option.None,
+                description: Option.None,
+            }))
+            assert created.status == 201u16
+            let work_id: str = created.json<WorkView>()?.id.clone()
+
+            let lookup_miss: http.TestRes = srv.call(http.TestReq.get("/api/v1/metadata/lookup?isbn=9780441013593").header("Cookie", cookie.clone()))
+            assert lookup_miss.status == 200u16
+            assert header_clone(lookup_miss, "X-Redspine-Metadata-Cache") == "miss"
+            assert header_clone(lookup_miss, "X-Redspine-Metadata-Outcome") == "ok"
+            let body1: MetadataLookupResponse = lookup_miss.json<MetadataLookupResponse>()?
+            assert body1.candidates.len() == 2u64
+            assert body1.candidates[0].source == "fixture"
+            let gb = body1.candidates[1].clone()
+            assert gb.source == "googlebooks" && gb.source_ref == "gb:fixture:9780441013593"
+            assert gb.title == "Dune" && gb.subtitle == "Deluxe Edition"
+            assert gb.authors.len() == 1u64 && gb.authors[0] == "Frank Herbert"
+            assert gb.publishers.len() == 1u64 && gb.publishers[0] == "Chilton Books"
+            assert gb.publish_year == Option.Some(1965u64) && gb.isbn13 == Option.Some("9780441013593".clone())
+            assert gb.cover_url == ""
+            let lookup_hit: http.TestRes = srv.call(http.TestReq.get("/api/v1/metadata/lookup?isbn=9780441013593").header("Cookie", cookie.clone()))
+            assert lookup_hit.status == 200u16
+            assert header_clone(lookup_hit, "X-Redspine-Metadata-Cache") == "hit"
+            let body2: MetadataLookupResponse = lookup_hit.json<MetadataLookupResponse>()?
+            assert body2.candidates.len() == 2u64 && body2.candidates[1].source == "googlebooks"
+
+            let enrich_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/enrich").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"isbn\":\"9780441013593\"}"))
+            assert enrich_res.status == 200u16
+            let enrich: MetadataEnrichResponse = enrich_res.json<MetadataEnrichResponse>()?
+            assert enrich.job.kind == "metadata.enrich" && enrich.job.state == "succeeded"
+            let jr: MetadataEnrichJobResult = std.json.decode<MetadataEnrichJobResult>(enrich.job.result_json.clone())?
+            assert jr.cache_hit == true && jr.outcome == "ok"
+            assert jr.candidates == 2u64
+            assert jr.claims_recorded == 7u64
+            assert jr.applied_fields.len() == 2u64
+            assert jr.applied_fields[0] == "subtitle" && jr.applied_fields[1] == "first_published"
+            assert enrich.metadata.fields[0].field == "title" && enrich.metadata.fields[0].current_value == "Google Target"
+            assert enrich.metadata.fields[1].current_value == "Deluxe Edition"
+            assert enrich.metadata.fields[0].claims.len() >= 3u64
+            let mut_gb_title_claim: bool = false
+            let mut_gb_subtitle_claim: bool = false
+            let mut_gb_author_claim: bool = false
+            for i in 0..enrich.metadata.fields[0].claims.len() {
+                let c = enrich.metadata.fields[0].claims[i].clone()
+                if c.source_kind == "provider" && c.source_name == "googlebooks" && c.source_ref == "gb:fixture:9780441013593" {
+                    mut_gb_title_claim = true
+                }
+            }
+            assert mut_gb_title_claim
+            for i in 0..enrich.metadata.fields[1].claims.len() {
+                let c = enrich.metadata.fields[1].claims[i].clone()
+                if c.source_kind == "provider" && c.source_name == "googlebooks" { mut_gb_subtitle_claim = true }
+            }
+            assert mut_gb_subtitle_claim
+            for i in 0..enrich.metadata.fields[2].claims.len() {
+                let c = enrich.metadata.fields[2].claims[i].clone()
+                if c.source_kind == "provider" && c.source_name == "googlebooks" { mut_gb_author_claim = true }
+            }
+            assert mut_gb_author_claim
+            assert enrich.metadata.fields[4].field == "first_published" && enrich.metadata.fields[4].current_value == "1965"
+
+            let accept_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/metadata/accept").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"field\":\"title\",\"source_kind\":\"provider\",\"source_name\":\"googlebooks\"}"))
+            assert accept_res.status == 200u16
+            let accepted: MetadataReviewResponse = accept_res.json<MetadataReviewResponse>()?
+            assert accepted.fields[0].current_value == "Dune" && accepted.fields[0].locked == true
+            let detail_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}").header("Cookie", cookie.clone()))
+            let detail: WorkDetail = detail_res.json<WorkDetail>()?
+            assert detail.title == "Dune"
+        }
+    }
+}
+
+test "cover resize variants thumbnail and large are generated, cached and served" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 26u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+            let created: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Variant Target".clone(),
+                authors: ["Author".clone()],
+                subtitle: Option.None,
+                description: Option.None,
+            }))
+            assert created.status == 201u16
+            let work_id: str = created.json<WorkView>()?.id.clone()
+
+            let pixels: Vec<u8> = Vec.filled(800u64 * 1200u64 * 4u64, 200u8)
+            let big_img: image.Image = image.Image { w: 800u32, h: 1200u32, pixels: pixels }
+            let big_png_opt: Option<Vec<u8>> = try { Option.Some(image.png_encode(big_img)?) } catch { _ => Option.None }
+            let big_png: Vec<u8> = match big_png_opt { .Some(v) => v, .None => { assert false; return } }
+            assert big_png.len() > 100u64
+            let cover_opt: Option<str> = cover_store_bytes(work_id.clone(), big_png.view_of(), "test".clone(), "".clone(), now_ms(), true)
+            let cover_id: str = match cover_opt { .Some(v) => v, .None => { assert false; return } }
+
+            let detail_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}").header("Cookie", cookie.clone()))
+            let detail: WorkDetail = detail_res.json<WorkDetail>()?
+            assert detail.cover_url == "/api/v1/images/${cover_id}/cover"
+            assert detail.cover_thumb_url == "/api/v1/images/${cover_id}/cover?variant=thumb"
+            assert detail.cover_large_url == "/api/v1/images/${cover_id}/cover?variant=large"
+            let list_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone()))
+            let page: CatalogPage = list_res.json<CatalogPage>()?
+            assert page.items[0].cover_thumb_url == detail.cover_thumb_url
+            assert page.items[0].cover_large_url == detail.cover_large_url
+
+            let thumb: http.TestRes = srv.call(http.TestReq.get(detail.cover_thumb_url.clone()).header("Cookie", cookie.clone()))
+            assert thumb.status == 200u16
+            assert header_clone(thumb, "Content-Type") == "image/webp"
+            assert header_clone(thumb, "X-Redspine-Image-Variant") == "thumb"
+            assert thumb.body.len() > 100u64
+            assert thumb.body[0] == 82u8 && thumb.body[1] == 73u8 && thumb.body[2] == 70u8 && thumb.body[3] == 70u8
+            assert thumb.body[8] == 87u8 && thumb.body[9] == 69u8 && thumb.body[10] == 66u8 && thumb.body[11] == 80u8
+            let thdr_opt: Option<image.Header> = try { Option.Some(image.inspect(thumb.body.view_of(), image.Caps.default())?) } catch { _ => Option.None }
+            let thdr: image.Header = match thdr_opt { .Some(v) => v, .None => { assert false; return } }
+            assert thdr.format is image.Format.Webp
+            assert thdr.w == 180u32 && thdr.h == 270u32
+            let thumb_etag: str = header_clone(thumb, "ETag")
+            assert std.text.starts_with(thumb_etag, "\"sha256:") && std.text.ends_with(thumb_etag, "-thumb-webp\"")
+            let thumb_304: http.TestRes = srv.call(http.TestReq.get(detail.cover_thumb_url.clone()).header("Cookie", cookie.clone()).header("If-None-Match", thumb_etag.clone()))
+            assert thumb_304.status == 304u16 && thumb_304.body.len() == 0u64
+            let thumb_again: http.TestRes = srv.call(http.TestReq.get(detail.cover_thumb_url.clone()).header("Cookie", cookie.clone()))
+            assert thumb_again.status == 200u16 && thumb_again.body.len() == thumb.body.len()
+            let thumb_unauth: http.TestRes = srv.get(detail.cover_thumb_url.clone())
+            assert thumb_unauth.status == 401u16
+
+            let large: http.TestRes = srv.call(http.TestReq.get(detail.cover_large_url.clone()).header("Cookie", cookie.clone()))
+            assert large.status == 200u16
+            assert header_clone(large, "Content-Type") == "image/webp"
+            assert header_clone(large, "X-Redspine-Image-Variant") == "large"
+            assert large.body[0] == 82u8 && large.body[1] == 73u8 && large.body[2] == 70u8 && large.body[3] == 70u8
+            let lhdr_opt: Option<image.Header> = try { Option.Some(image.inspect(large.body.view_of(), image.Caps.default())?) } catch { _ => Option.None }
+            let lhdr: image.Header = match lhdr_opt { .Some(v) => v, .None => { assert false; return } }
+            assert lhdr.format is image.Format.Webp
+            assert lhdr.w == 720u32 && lhdr.h == 1080u32
+            let large_unauth: http.TestRes = srv.get(detail.cover_large_url.clone())
+            assert large_unauth.status == 401u16
+
+            let bad_variant: http.TestRes = srv.call(http.TestReq.get("/api/v1/images/${cover_id}/cover?variant=huge").header("Cookie", cookie.clone()))
+            assert bad_variant.status == 400u16
+            assert bad_variant.json<Problem>()?.code == "validation_failed"
+
+            let base: http.TestRes = srv.call(http.TestReq.get(detail.cover_url.clone()).header("Cookie", cookie.clone()))
+            assert base.status == 200u16 && header_clone(base, "Content-Type") == "image/png" && base.body.len() == big_png.len()
+
+            // Community exif package: rotated JPEG cover variants are stored upright (orientation 6 swaps axes).
+            let small_pixels: Vec<u8> = Vec.filled(80u64 * 40u64 * 4u64, 180u8)
+            let small_img: image.Image = image.Image { w: 80u32, h: 40u32, pixels: small_pixels }
+            let small_jpeg: Vec<u8> = image.jpeg_encode(small_img, 85u32) catch { _ => { assert false; return } }
+            let rotated_jpeg: Vec<u8> = Vec.with_capacity(small_jpeg.len() + 34u64)
+            rotated_jpeg.push_byte(255u8)
+            rotated_jpeg.push_byte(216u8)
+            rotated_jpeg.push_byte(255u8)
+            rotated_jpeg.push_byte(225u8)
+            rotated_jpeg.push_byte(0u8)
+            rotated_jpeg.push_byte(34u8)
+            rotated_jpeg.push_byte(69u8)
+            rotated_jpeg.push_byte(120u8)
+            rotated_jpeg.push_byte(105u8)
+            rotated_jpeg.push_byte(102u8)
+            rotated_jpeg.push_byte(0u8)
+            rotated_jpeg.push_byte(0u8)
+            for b in [73u8, 73u8, 42u8, 0u8, 8u8, 0u8, 0u8, 0u8, 1u8, 0u8, 18u8, 1u8, 3u8, 0u8, 1u8, 0u8, 0u8, 0u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] {
+                rotated_jpeg.push_byte(b)
+            }
+            for i in 2..small_jpeg.len() {
+                rotated_jpeg.push_byte(small_jpeg[i])
+            }
+            assert exif.orientation(rotated_jpeg.view_of()) == 6u8
+            let rotated_cover: str = match cover_store_bytes(work_id.clone(), rotated_jpeg.view_of(), "test".clone(), "".clone(), now_ms(), true) {
+                .Some(v) => v
+                .None => { assert false; return }
+            }
+            let rotated_thumb: http.TestRes = srv.call(http.TestReq.get("/api/v1/images/${rotated_cover}/cover?variant=thumb").header("Cookie", cookie.clone()))
+            assert rotated_thumb.status == 200u16 && header_clone(rotated_thumb, "Content-Type") == "image/webp"
+            let rhdr_opt: Option<image.Header> = try { Option.Some(image.inspect(rotated_thumb.body.view_of(), image.Caps.default())?) } catch { _ => Option.None }
+            let rhdr: image.Header = match rhdr_opt { .Some(v) => v, .None => { assert false; return } }
+            assert rhdr.format is image.Format.Webp && rhdr.w == 40u32 && rhdr.h == 80u32
+        }
+    }
+}
+
+test "rich metadata work create persists edition identifiers series genres and provider keys" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 26u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            let rich: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Dune".clone(),
+                authors: ["Frank Herbert".clone()],
+                subtitle: Option.Some("Deluxe Edition".clone()),
+                description: Option.Some("A desert planet.".clone()),
+                publisher: Option.Some("Ace Books".clone()),
+                published_date: Option.Some("1965-08-01".clone()),
+                language: Option.Some("en".clone()),
+                page_count: Option.Some(412u64),
+                isbn10: Option.Some("0441013597".clone()),
+                isbn13: Option.Some("9780441013593".clone()),
+                series_name: Option.Some("Dune Chronicles".clone()),
+                series_position: Option.Some("1".clone()),
+                genres: Option.Some(["Science Fiction".clone(), "Fiction".clone()]),
+            }))
+            assert rich.status == 201u16
+            let wid: str = rich.json<WorkView>()?.id.clone()
+            let det_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${wid}").header("Cookie", cookie.clone()))
+            assert det_res.status == 200u16
+            let det: WorkDetail = det_res.json<WorkDetail>()?
+            assert det.title == "Dune" && match det.description { .Some(d) => d == "A desert planet.", .None => false }
+            assert match det.first_published { .Some(d) => d == "1965-08-01", .None => false }
+            assert match det.series_name { .Some(s) => s == "Dune Chronicles", .None => false }
+            assert match det.series_position { .Some(s) => s == "1", .None => false }
+            assert det.genres.len() == 2u64 && det.genres[0u64] == "Science Fiction" && det.genres[1u64] == "Fiction"
+            assert det.editions.len() == 1u64
+            let ed = det.editions[0u64].clone()
+            assert match ed.publisher { .Some(v) => v == "Ace Books", .None => false }
+            assert match ed.publication_date { .Some(v) => v == "1965-08-01", .None => false }
+            assert match ed.language { .Some(v) => v == "en", .None => false }
+            assert ed.page_count == Option.Some(412u64)
+            assert match ed.isbn10 { .Some(v) => v == "0441013597", .None => false }
+            assert match ed.isbn13 { .Some(v) => v == "9780441013593", .None => false }
+
+            let bad_isbn: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"title\":\"Bad\",\"authors\":[\"A\"],\"isbn13\":\"9780441013594\"}"))
+            assert bad_isbn.status == 422u16
+            let bad_pages: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"title\":\"Bad\",\"authors\":[\"A\"],\"page_count\":999999}"))
+            assert bad_pages.status == 422u16
+
+            let gb_before: http.TestRes = srv.call(http.TestReq.get("/api/v1/options").header("Cookie", cookie.clone()))
+            assert gb_before.status == 200u16
+            let before_view: SettingsView = gb_before.json<SettingsView>()?
+            assert !before_view.metadata_googlebooks_configured && !before_view.metadata_hardcover_configured
+            assert before_view.metadata_amazon_enabled && before_view.metadata_goodreads_enabled
+            let key_put: http.TestRes = srv.call(http.TestReq.put("/api/v1/options").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"acquisition_enabled\":false,\"irc_host\":\"irc.example\",\"irc_port\":6697,\"irc_channel\":\"#ebooks\",\"irc_bot\":\"search\",\"irc_nick\":\"Redspine\",\"irc_ca_file\":\"\",\"irc_timeout_ms\":15000,\"google_books_api_key\":\"secret-gb-key\",\"hardcover_api_key\":\"secret-hc-token\",\"amazon_enabled\":false,\"goodreads_enabled\":false}"))
+            assert key_put.status == 200u16
+            let after_view: SettingsView = key_put.json<SettingsView>()?
+            assert after_view.metadata_googlebooks_configured && after_view.metadata_hardcover_configured
+            assert !after_view.metadata_amazon_enabled && !after_view.metadata_goodreads_enabled
+            let put_raw: str = key_put.body_text()?
+            assert !std.text.contains(put_raw.clone(), "secret-gb-key") && !std.text.contains(put_raw, "secret-hc-token")
+            let key_get: http.TestRes = srv.call(http.TestReq.get("/api/v1/options").header("Cookie", cookie.clone()))
+            let got: SettingsView = key_get.json<SettingsView>()?
+            assert got.metadata_googlebooks_configured && got.metadata_hardcover_configured
+            let get_raw: str = key_get.body_text()?
+            assert !std.text.contains(get_raw.clone(), "secret-gb-key") && !std.text.contains(get_raw, "secret-hc-token")
+        }
+    }
+}
+
+test "personal libraries, collections, classification facets and persisted score filters" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 26u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            assert srv.get("/api/v1/libraries").status == 401u16
+            assert srv.get("/api/v1/collections").status == 401u16
+            assert srv.get("/api/v1/catalog/facets").status == 401u16
+
+            let libs_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/libraries").header("Cookie", cookie.clone()))
+            assert libs_res.status == 200u16
+            let libs: CollectionList = libs_res.json<CollectionList>()?
+            assert libs.items.len() == 1u64
+            assert libs.items[0].kind == "library" && libs.items[0].name == "My Library" && libs.items[0].work_count == 0u64
+            let default_lib_id: str = libs.items[0].id.clone()
+
+            let dune_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Dune".clone(),
+                authors: ["Frank Herbert".clone()],
+                subtitle: Option.None,
+                description: Option.None,
+                series_name: Option.Some("Dune Chronicles".clone()),
+                series_position: Option.Some("1".clone()),
+                genres: Option.Some(["Science Fiction".clone(), "Fiction".clone()]),
+                isbn13: Option.Some("9780441013593".clone()),
+            }))
+            assert dune_res.status == 201u16
+            let dune_id: str = dune_res.json<WorkView>()?.id.clone()
+            let earthsea_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "A Wizard of Earthsea".clone(),
+                authors: ["Ursula K. Le Guin".clone()],
+                subtitle: Option.None,
+                description: Option.None,
+                series_name: Option.Some("Earthsea Cycle".clone()),
+                genres: Option.Some(["Fantasy".clone()]),
+            }))
+            let earthsea_id: str = earthsea_res.json<WorkView>()?.id.clone()
+            let piranesi_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(WorkCreate {
+                title: "Piranesi".clone(),
+                authors: ["Susanna Clarke".clone()],
+                subtitle: Option.None,
+                description: Option.None,
+                genres: Option.Some(["Fantasy".clone()]),
+            }))
+            let piranesi_id: str = piranesi_res.json<WorkView>()?.id.clone()
+
+            let lib_no_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/libraries").header("Cookie", cookie.clone()).header("Content-Type", "application/json").body_text("{\"name\":\"Kindle\"}"))
+            assert lib_no_csrf.status == 403u16
+            let lib_created: http.TestRes = srv.call(http.TestReq.post("/api/v1/libraries").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"name\":\"Kindle\",\"description\":\"Digital shelf\"}"))
+            assert lib_created.status == 201u16
+            let kindle: CollectionView = lib_created.json<CollectionView>()?
+            assert kindle.kind == "library" && kindle.name == "Kindle" && kindle.description == "Digital shelf"
+            let lib_dup: http.TestRes = srv.call(http.TestReq.post("/api/v1/libraries").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"name\":\"kindle\"}"))
+            assert lib_dup.status == 409u16 && lib_dup.json<Problem>()?.code == "collection_name_conflict"
+            let lib_bad: http.TestRes = srv.call(http.TestReq.post("/api/v1/libraries").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"name\":\"   \"}"))
+            assert lib_bad.status == 422u16
+
+            let add_dune: http.TestRes = srv.call(http.TestReq.post("/api/v1/libraries/${default_lib_id}/items").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"work_id\":\"${dune_id}\",\"present\":true}"))
+            assert add_dune.status == 200u16
+            let added_lib: CollectionView = add_dune.json<CollectionView>()?
+            assert added_lib.work_count == 1u64 && added_lib.work_ids[0] == dune_id
+
+            let shelf_created: http.TestRes = srv.call(http.TestReq.post("/api/v1/collections").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"name\":\"Favorites\"}"))
+            assert shelf_created.status == 201u16
+            let shelf: CollectionView = shelf_created.json<CollectionView>()?
+            assert shelf.kind == "collection" && shelf.name == "Favorites"
+            let shelf_id: str = shelf.id.clone()
+            let add_shelf: http.TestRes = srv.call(http.TestReq.post("/api/v1/collections/${shelf_id}/items").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"work_id\":\"${dune_id}\",\"present\":true}"))
+            assert add_shelf.status == 200u16 && add_shelf.json<CollectionView>()?.work_count == 1u64
+            let add_missing_work: http.TestRes = srv.call(http.TestReq.post("/api/v1/collections/${shelf_id}/items").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"work_id\":\"019b0000-0000-7000-8000-000000000000\",\"present\":true}"))
+            assert add_missing_work.status == 404u16
+
+            let libs2_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/libraries").header("Cookie", cookie.clone()))
+            assert libs2_res.json<CollectionList>()?.items.len() == 2u64
+
+            let by_lib: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?library=${default_lib_id}").header("Cookie", cookie.clone()))
+            let by_lib_page: CatalogPage = by_lib.json<CatalogPage>()?
+            assert by_lib_page.items.len() == 1u64 && by_lib_page.items[0].id == dune_id
+            let by_shelf: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?collection=${shelf_id}").header("Cookie", cookie.clone()))
+            let by_shelf_page: CatalogPage = by_shelf.json<CatalogPage>()?
+            assert by_shelf_page.items.len() == 1u64 && by_shelf_page.items[0].id == dune_id
+
+            let by_author: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?author=Frank%20Herbert").header("Cookie", cookie.clone()))
+            let author_page: CatalogPage = by_author.json<CatalogPage>()?
+            assert author_page.items.len() == 1u64 && author_page.items[0].id == dune_id
+            assert author_page.items[0].series_name == "Dune Chronicles" && author_page.items[0].genres.len() == 2u64
+            let by_series: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?series=Dune%20Chronicles").header("Cookie", cookie.clone()))
+            assert by_series.json<CatalogPage>()?.items.len() == 1u64
+            let by_genre: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?genre=Fantasy").header("Cookie", cookie.clone()))
+            assert by_genre.json<CatalogPage>()?.items.len() == 2u64
+            let combined: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?q=dune&author=Frank%20Herbert&genre=Science%20Fiction").header("Cookie", cookie.clone()))
+            assert combined.json<CatalogPage>()?.items.len() == 1u64
+
+            metadata_score_upsert(dune_id.clone(), "goodreads".clone(), "gr:1".clone(), 4.55f64, 2000u64, now_ms())
+            metadata_score_upsert(dune_id.clone(), "amazon".clone(), "amz:1".clone(), 4.9f64, 50u64, now_ms())
+            metadata_score_upsert(earthsea_id.clone(), "goodreads".clone(), "gr:2".clone(), 4.1f64, 500u64, now_ms())
+            let by_rating: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?min_rating=4.3").header("Cookie", cookie.clone()))
+            let rating_page: CatalogPage = by_rating.json<CatalogPage>()?
+            assert rating_page.items.len() == 1u64 && rating_page.items[0].id == dune_id
+            let sorted: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?sort=rating").header("Cookie", cookie.clone()))
+            let sorted_page: CatalogPage = sorted.json<CatalogPage>()?
+            assert sorted_page.items.len() == 3u64
+            assert sorted_page.items[0].id == dune_id && sorted_page.items[0].rating > 4.5 && sorted_page.items[0].rating < 4.6 && sorted_page.items[0].rating_count == 2000u64
+            assert sorted_page.items[1].id == earthsea_id && sorted_page.items[1].rating > 4.0 && sorted_page.items[1].rating < 4.2
+            let filtered_rating: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?min_rating=4.3&genre=Science%20Fiction&sort=rating").header("Cookie", cookie.clone()))
+            assert filtered_rating.json<CatalogPage>()?.items.len() == 1u64
+            let det_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${dune_id}").header("Cookie", cookie.clone()))
+            let det: WorkDetail = det_res.json<WorkDetail>()?
+            assert det.rating > 4.5 && det.rating < 4.6 && det.rating_count == 2000u64
+            assert srv.call(http.TestReq.get("/api/v1/works?min_rating=9").header("Cookie", cookie.clone())).status == 422u16
+            assert srv.call(http.TestReq.get("/api/v1/works?sort=bogus").header("Cookie", cookie.clone())).status == 422u16
+
+            let facets_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/catalog/facets").header("Cookie", cookie.clone()))
+            assert facets_res.status == 200u16
+            let facets: CatalogFacets = facets_res.json<CatalogFacets>()?
+            let has_author: bool = false
+            for i in 0..facets.authors.len() {
+                if facets.authors[i].name == "Frank Herbert" && facets.authors[i].count == 1u64 { has_author = true }
+            }
+            let has_series: bool = false
+            for i in 0..facets.series.len() {
+                if facets.series[i].name == "Dune Chronicles" && facets.series[i].count == 1u64 { has_series = true }
+            }
+            let has_genre: bool = false
+            for i in 0..facets.genres.len() {
+                if facets.genres[i].name == "Fantasy" && facets.genres[i].count == 2u64 { has_genre = true }
+            }
+            assert has_author && has_series && has_genre
+            assert facets.libraries.len() == 2u64 && facets.collections.len() == 1u64
+
+            let patch_shelf: http.TestRes = srv.call(http.TestReq.patch("/api/v1/collections/${shelf_id}").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"name\":\"Favorites 2026\"}"))
+            assert patch_shelf.status == 200u16 && patch_shelf.json<CollectionView>()?.name == "Favorites 2026"
+            let remove_item: http.TestRes = srv.call(http.TestReq.post("/api/v1/collections/${shelf_id}/items").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"work_id\":\"${dune_id}\",\"present\":false}"))
+            assert remove_item.status == 200u16 && remove_item.json<CollectionView>()?.work_count == 0u64
+            let del_shelf: http.TestRes = srv.call(http.TestReq.delete("/api/v1/collections/${shelf_id}").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert del_shelf.status == 204u16
+            assert srv.call(http.TestReq.delete("/api/v1/libraries/${default_lib_id}").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone())).status == 204u16
+            let del_last: http.TestRes = srv.call(http.TestReq.delete("/api/v1/libraries/${kindle.id}").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert del_last.status == 422u16
+            let _ = piranesi_id
+        }
+    }
+}
+
+test "device bearer can create works, pairing codes and revoke itself" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        let _ = prepare_database()?
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            let code_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/devices/pairing-codes").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(PairingCodeRequest { ttl_seconds: Option.Some(300u64) }))
+            assert code_res.status == 200u16
+            let code_body: PairingCodeResponse = code_res.json<PairingCodeResponse>()?
+            let paired: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/pair").json(PairRequest {
+                code: code_body.code.clone(),
+                device: DeviceInput { name: "Device Bearer".clone(), platform: "android".clone(), app_version: "0.2.0".clone() },
+            }))
+            assert paired.status == 200u16
+            let pair_body: PairResponse = paired.json<PairResponse>()?
+            let token: str = pair_body.token.clone()
+            let device_id: str = pair_body.device_id.clone()
+
+            let bearer_code: http.TestRes = srv.call(http.TestReq.post("/api/v1/devices/pairing-codes").bearer(token.clone()).json(PairingCodeRequest { ttl_seconds: Option.Some(300u64) }))
+            assert bearer_code.status == 200u16
+            let bearer_created: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").bearer(token.clone()).json(work_body("Device Book".clone(), ["Device Author".clone()])))
+            assert bearer_created.status == 201u16
+            let work: WorkView = bearer_created.json<WorkView>()?
+            assert work.title == "Device Book"
+            let bearer_devices: http.TestRes = srv.call(http.TestReq.get("/api/v1/devices").bearer(token.clone()))
+            assert bearer_devices.status == 200u16
+            let dev_list: DeviceList = bearer_devices.json<DeviceList>()?
+            assert dev_list.items.len() == 1u64 && dev_list.items[0].id == device_id
+            let revoked: http.TestRes = srv.call(http.TestReq.delete("/api/v1/devices/${device_id}").bearer(token.clone()))
+            assert revoked.status == 204u16
+            let after: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").bearer(token.clone()))
+            assert after.status == 401u16
+        }
+    }
+}
+
+test "media kinds and ordered chapters with progress" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, SodiumSys, TrackerSodium, std.sys.MemFs, sql.sqlite.Memory } {
+        assert prepare_database()? == 26u64
+        provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.SystemProcess, ServerEnvLive(18080u16, false, "/missing-web".clone(), "/blobs".clone(), false), RedspineRoutes(), std.tasks.PoolTasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+            let srv: http.TestServer = http.TestServer.new()?
+            let setup: http.TestRes = srv.call(http.TestReq.post("/api/v1/setup").json(setup_body("luis".clone(), "correct-horse-battery".clone())))
+            assert setup.status == 201u16
+            let login: http.TestRes = srv.call(http.TestReq.post("/api/v1/auth/web-login").json(LoginRequest { username: "luis".clone(), password: "correct-horse-battery".clone() }))
+            let login_body: LoginResponse = login.json<LoginResponse>()?
+            let cookie: str = cookie_pair(header_clone(login, "Set-Cookie"))
+            let csrf: str = login_body.csrf_token.clone()
+
+            let work_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).json(work_body("One Piece".clone(), ["Eiichiro Oda".clone()])))
+            assert work_res.status == 201u16
+            let work: WorkView = work_res.json<WorkView>()?
+            assert work.media_kind == "book"
+            let work_id: str = work.id.clone()
+
+            let detail0: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}").header("Cookie", cookie.clone()))
+            assert detail0.status == 200u16
+            assert detail0.json<WorkDetail>()?.media_kind == "book"
+            let book_filter0: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?media_kind=book").header("Cookie", cookie.clone()))
+            assert book_filter0.json<CatalogPage>()?.items.len() == 1u64
+
+            let bad_kind: http.TestRes = srv.call(http.TestReq.patch("/api/v1/works/${work_id}").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"media_kind\":\"anime\"}"))
+            assert bad_kind.status == 400u16
+            assert header_clone(bad_kind, "Content-Type") == "application/problem+json"
+            assert bad_kind.json<Problem>()?.code == "invalid_media_kind"
+            let no_csrf_kind: http.TestRes = srv.call(http.TestReq.patch("/api/v1/works/${work_id}").header("Cookie", cookie.clone()).header("Content-Type", "application/json").body_text("{\"media_kind\":\"manga\"}"))
+            assert no_csrf_kind.status == 403u16
+
+            let manga: http.TestRes = srv.call(http.TestReq.patch("/api/v1/works/${work_id}").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"media_kind\":\"manga\"}"))
+            assert manga.status == 200u16
+            assert manga.json<WorkDetail>()?.media_kind == "manga"
+            let manga_filter: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?media_kind=manga").header("Cookie", cookie.clone()))
+            let manga_page: CatalogPage = manga_filter.json<CatalogPage>()?
+            assert manga_page.items.len() == 1u64 && manga_page.items[0].id == work_id && manga_page.items[0].media_kind == "manga"
+            let book_filter1: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?media_kind=book").header("Cookie", cookie.clone()))
+            assert book_filter1.json<CatalogPage>()?.items.len() == 0u64
+            let bad_filter: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?media_kind=anime").header("Cookie", cookie.clone()))
+            assert bad_filter.status == 422u16
+
+            let ln: http.TestRes = srv.call(http.TestReq.patch("/api/v1/works/${work_id}").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"media_kind\":\"light_novel\"}"))
+            assert ln.status == 200u16
+            assert ln.json<WorkDetail>()?.media_kind == "light_novel"
+            let ln_filter: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?media_kind=light_novel").header("Cookie", cookie.clone()))
+            assert ln_filter.json<CatalogPage>()?.items.len() == 1u64
+            let manga_filter2: http.TestRes = srv.call(http.TestReq.get("/api/v1/works?media_kind=manga").header("Cookie", cookie.clone()))
+            assert manga_filter2.json<CatalogPage>()?.items.len() == 0u64
+
+            assert srv.get("/api/v1/works/${work_id}/chapters").status == 401u16
+            let chapters_missing_work: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/019b0000-0000-7000-8000-000000000000/chapters").header("Cookie", cookie.clone()))
+            assert chapters_missing_work.status == 404u16
+
+            let ch_no_csrf: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/chapters").header("Cookie", cookie.clone()).header("Content-Type", "application/json").body_text("{\"chapter_number\":1}"))
+            assert ch_no_csrf.status == 403u16
+            let ch_missing_work: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/019b0000-0000-7000-8000-000000000000/chapters").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"chapter_number\":1}"))
+            assert ch_missing_work.status == 404u16
+
+            let ch2_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/chapters").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"chapter_number\":2,\"chapter_label\":\"Ch. 2\",\"title\":\"Second\",\"page_count\":20}"))
+            assert ch2_res.status == 201u16
+            let ch2: ChapterView = ch2_res.json<ChapterView>()?
+            assert ch2.chapter_number == 2.0 && ch2.chapter_label == "Ch. 2" && ch2.title == "Second"
+            assert ch2.page_count == 20u64 && ch2.status == "unread" && ch2.asset_id is .None
+            let ch2_id: str = ch2.id.clone()
+            let ch1_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/chapters").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"chapter_number\":1,\"chapter_label\":\"Ch. 1\",\"title\":\"First\",\"page_count\":18,\"scanlator\":\"Group A\"}"))
+            assert ch1_res.status == 201u16
+            let ch1_created: ChapterView = ch1_res.json<ChapterView>()?
+            assert ch1_created.scanlator == Option.Some("Group A".clone())
+            let ch1_id: str = ch1_created.id.clone()
+            let ch15_res: http.TestRes = srv.call(http.TestReq.post("/api/v1/works/${work_id}/chapters").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"chapter_number\":1.5,\"chapter_label\":\"Ch. 1.5\",\"title\":\"Between\",\"page_count\":10}"))
+            assert ch15_res.status == 201u16
+            let ch15_id: str = ch15_res.json<ChapterView>()?.id.clone()
+
+            let list_res: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}/chapters").header("Cookie", cookie.clone()))
+            assert list_res.status == 200u16
+            let list: ChapterListResponse = list_res.json<ChapterListResponse>()?
+            assert list.work_id == work_id && list.media_kind == "light_novel"
+            assert list.chapters.len() == 3u64
+            assert list.chapters[0].chapter_number == 1.0 && list.chapters[0].id == ch1_id && list.chapters[0].scanlator == Option.Some("Group A".clone())
+            assert list.chapters[1].chapter_number == 1.5 && list.chapters[1].id == ch15_id
+            assert list.chapters[2].chapter_number == 2.0 && list.chapters[2].id == ch2_id
+            assert list.next_unread_chapter_id is .Some(v) && v == ch1_id
+
+            let prog_no_csrf: http.TestRes = srv.call(http.TestReq.put("/api/v1/works/${work_id}/chapters/${ch1_id}/progress").header("Cookie", cookie.clone()).header("Content-Type", "application/json").body_text("{\"status\":\"reading\"}"))
+            assert prog_no_csrf.status == 403u16
+            let prog_bad: http.TestRes = srv.call(http.TestReq.put("/api/v1/works/${work_id}/chapters/${ch1_id}/progress").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"status\":\"paused\"}"))
+            assert prog_bad.status == 422u16
+            let prog_missing_ch: http.TestRes = srv.call(http.TestReq.put("/api/v1/works/${work_id}/chapters/019b0000-0000-7000-8000-000000000000/progress").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"status\":\"reading\"}"))
+            assert prog_missing_ch.status == 404u16
+
+            let prog_read: http.TestRes = srv.call(http.TestReq.put("/api/v1/works/${work_id}/chapters/${ch1_id}/progress").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"page_index\":3,\"page_total\":18,\"scroll_y\":120.5,\"status\":\"reading\"}"))
+            assert prog_read.status == 200u16
+            let pr: ChapterProgressView = prog_read.json<ChapterProgressView>()?
+            assert pr.status == "reading" && pr.page_index == 3u64 && pr.page_total == 18u64 && pr.scroll_y == 120.5
+            let list_reading: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}/chapters").header("Cookie", cookie.clone()))
+            let lr: ChapterListResponse = list_reading.json<ChapterListResponse>()?
+            assert lr.chapters[0].status == "reading" && lr.chapters[0].page_index == 3u64 && lr.chapters[0].scroll_y == 120.5
+            assert lr.next_unread_chapter_id is .Some(v) && v == ch1_id
+            assert lr.chapters[1].status == "unread" && lr.chapters[2].status == "unread"
+
+            let prog_fin: http.TestRes = srv.call(http.TestReq.put("/api/v1/works/${work_id}/chapters/${ch1_id}/progress").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"page_index\":18,\"page_total\":18,\"scroll_y\":2400.0,\"status\":\"finished\"}"))
+            assert prog_fin.status == 200u16
+            let list_fin: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}/chapters").header("Cookie", cookie.clone()))
+            let lf: ChapterListResponse = list_fin.json<ChapterListResponse>()?
+            assert lf.chapters[0].status == "finished"
+            assert lf.next_unread_chapter_id is .Some(v) && v == ch15_id
+            let works_after_finish: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone()))
+            assert works_after_finish.status == 200u16
+            let waf: CatalogPage = works_after_finish.json<CatalogPage>()?
+            assert waf.items.len() == 1u64 && waf.items[0].unread_chapters == 2u64
+
+            let del_no_csrf: http.TestRes = srv.call(http.TestReq.delete("/api/v1/works/${work_id}/chapters/${ch2_id}").header("Cookie", cookie.clone()))
+            assert del_no_csrf.status == 403u16
+            let del_ch2: http.TestRes = srv.call(http.TestReq.delete("/api/v1/works/${work_id}/chapters/${ch2_id}").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert del_ch2.status == 204u16
+            let list_after_del: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}/chapters").header("Cookie", cookie.clone()))
+            let lad: ChapterListResponse = list_after_del.json<ChapterListResponse>()?
+            assert lad.chapters.len() == 2u64
+            assert lad.chapters[0].id == ch1_id && lad.chapters[1].id == ch15_id
+            assert lad.next_unread_chapter_id is .Some(v) && v == ch15_id
+            let works_after_del: http.TestRes = srv.call(http.TestReq.get("/api/v1/works").header("Cookie", cookie.clone()))
+            let wad: CatalogPage = works_after_del.json<CatalogPage>()?
+            assert wad.items.len() == 1u64 && wad.items[0].unread_chapters == 1u64
+
+            let del_missing: http.TestRes = srv.call(http.TestReq.delete("/api/v1/works/${work_id}/chapters/${ch2_id}").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert del_missing.status == 404u16
+            let del_ch1: http.TestRes = srv.call(http.TestReq.delete("/api/v1/works/${work_id}/chapters/${ch1_id}").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()))
+            assert del_ch1.status == 204u16
+            let leftover: i64 = sql.scalar<i64>("SELECT count(*) FROM user_chapter_progress WHERE chapter_id = ?", [sql.text(ch1_id.clone())])?
+            assert leftover == 0i64
+            let list_final: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}/chapters").header("Cookie", cookie.clone()))
+            let final_list: ChapterListResponse = list_final.json<ChapterListResponse>()?
+            assert final_list.chapters.len() == 1u64 && final_list.chapters[0].id == ch15_id
+            assert final_list.next_unread_chapter_id is .Some(v) && v == ch15_id
+            let prog_bottom: http.TestRes = srv.call(http.TestReq.put("/api/v1/works/${work_id}/chapters/${ch15_id}/progress").header("Cookie", cookie.clone()).header("X-CSRF-Token", csrf.clone()).header("Content-Type", "application/json").body_text("{\"page_index\":9,\"page_total\":10,\"scroll_y\":120.0,\"status\":\"reading\"}"))
+            assert prog_bottom.status == 200u16
+            let pb: ChapterProgressView = prog_bottom.json<ChapterProgressView>()?
+            assert pb.status == "finished" && pb.page_index == 9u64 && pb.page_total == 10u64
+            let list_auto: http.TestRes = srv.call(http.TestReq.get("/api/v1/works/${work_id}/chapters").header("Cookie", cookie.clone()))
+            let la: ChapterListResponse = list_auto.json<ChapterListResponse>()?
+            assert la.chapters[0].status == "finished" && la.next_unread_chapter_id is .None
+        }
+    }
+}

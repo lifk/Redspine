@@ -1,0 +1,736 @@
+/// Screen tags, scroll/sentinel helpers, cover slots and memo stamps shared by the UI shell.
+namespace redspine_client.ui
+
+pub fn catalog_page_size() -> u64 { redspine_client.model.catalog_page_size() }
+
+fn ui_screen_tag(screen: redspine_client.model.Screen) -> u64 {
+    match screen {
+        .Boot => 0u64
+        .Setup => 1u64
+        .Login => 2u64
+        .Dashboard => 3u64
+        .Catalog => 4u64
+        .Explore => 5u64
+        .SourceBrowse => 6u64
+        .Imports => 7u64
+        .WorkDetail => 8u64
+        .Devices => 9u64
+        .Jobs => 10u64
+        .Stats => 11u64
+        .Options => 12u64
+        .History => 13u64
+        .Updates => 14u64
+    }
+}
+
+fn ui_options_section_title(s: redspine_client.model.Model) -> str {
+    let loc = ui_locale(s.app_locale.clone(), s.system_locale.clone())
+    let key = if s.options_section == "reader" { "options.reader" }
+        else if s.options_section == "storage" { "options.storage" }
+        else if s.options_section == "privacy" { "options.privacy" }
+        else if s.options_section == "sources" { "options.sources" }
+        else if s.options_section == "metadata" { "options.metadata" }
+        else if s.options_section == "updates" { "options.updates" }
+        else if s.options_section == "backup" { "options.backup" }
+        else if s.options_section == "tracking" { "options.tracking" }
+        else if s.options_section == "accessibility" { "options.accessibility" }
+        else if s.options_section == "general" { "options.account" }
+        else { "screen.options" }
+    redspine_client.i18n.tr(loc, key.clone())
+}
+
+fn ui_text_stamp(v: str) -> u64 {
+    let h: u64 = 1469598103934665603u64
+    for i in 0..v.len {
+        h = ui.stamp_mix(h, v.byte(i).to_u64() + 1u64)
+    }
+    h
+}
+
+fn ui_bottom_nav_stamp(
+    screen: redspine_client.model.Screen,
+    more_open: bool,
+    media_kind_empty: bool,
+    app_locale: str,
+    system_locale: str,
+    app_shell: bool,
+) -> u64 {
+    let h: u64 = ui.stamp_mix(ui_screen_tag(screen), if more_open { 1u64 } else { 0u64 })
+    h = ui.stamp_mix(h, if media_kind_empty { 1u64 } else { 0u64 })
+    h = ui.stamp_mix(h, ui_text_stamp(app_locale))
+    h = ui.stamp_mix(h, ui_text_stamp(system_locale))
+    ui.stamp_mix(h, if app_shell { 1u64 } else { 0u64 })
+}
+
+fn ui_desktop_nav_stamp(
+    screen: redspine_client.model.Screen,
+    media_kind_empty: bool,
+    updates_unread: u64,
+    app_locale: str,
+    system_locale: str,
+    app_shell: bool,
+) -> u64 {
+    let h: u64 = ui.stamp_mix(ui_screen_tag(screen), if media_kind_empty { 1u64 } else { 0u64 })
+    h = ui.stamp_mix(h, updates_unread)
+    h = ui.stamp_mix(h, ui_text_stamp(app_locale))
+    h = ui.stamp_mix(h, ui_text_stamp(system_locale))
+    ui.stamp_mix(h, if app_shell { 1u64 } else { 0u64 })
+}
+
+fn ui_topbar_stamp(screen: redspine_client.model.Screen, app_shell: bool) -> u64 {
+    ui.stamp_mix(ui_screen_tag(screen), if app_shell { 1u64 } else { 0u64 })
+}
+
+fn ui_fold_rail_stamp(screen: redspine_client.model.Screen, more_open: bool, app_shell: bool) -> u64 {
+    let h: u64 = ui.stamp_mix(ui_screen_tag(screen), if more_open { 1u64 } else { 0u64 })
+    ui.stamp_mix(h, if app_shell { 1u64 } else { 0u64 })
+}
+
+/// SourceBrowse cover slots: 54 reusable external texture slots (1..29 and 35..59),
+/// skipping static logo/Explore slots 30..34, detail slot 60, home continue 61..64 and
+/// reader pages 40..59 (reader is closed while browsing). Result indices map onto these
+/// slots modulo the window size, so a card keeps its slot while the host rolls the
+/// rendered cover window across the visible range.
+pub const SOURCE_COVER_SLOTS: u64 = 54u64
+
+/// Maps a SourceBrowse result index onto one of the 54 reusable cover slots.
+pub fn source_browse_cover_slot(index: u64) -> u64 {
+    let k = index % SOURCE_COVER_SLOTS
+    if k < 29u64 { k + 1u64 } else { k + 6u64 }
+}
+
+fn source_browse_scroll_id(view_rev: u64) -> ui.Id {
+    let scroll_key = "source-browse-scroll-${view_rev}"
+    ui.key("app-root").child("root").child("shell").child("shell-body").child("main").child(scroll_key)
+}
+
+fn source_browse_result_id(view_rev: u64, index: u64) -> ui.Id {
+    let card_key = "source-browse-result-${index}"
+    source_browse_scroll_id(view_rev).child("source-browse-grid").child(card_key)
+}
+
+/// Node id of the SourceBrowse infinite-scroll sentinel. Mirrors the container path
+/// `app-root > root > shell > shell-body > main > source-browse-scroll-<view_rev>`.
+pub fn source_browse_sentinel_id(view_rev: u64) -> ui.Id {
+    source_browse_scroll_id(view_rev).child("source-browse-sentinel")
+}
+
+/// Prefetch band below the SourceBrowse viewport. The first page uses no extra band so
+/// covers are not starved by a follow-up page on short phone feeds; later pages load a
+/// ~4-row look-ahead so fast scrolling stays ahead of the next feed request.
+pub fn source_browse_prefetch_margin(result_count: u64) -> f32 {
+    if result_count >= 12u64 { 1200.0 } else { 0.0 }
+}
+
+/// True when the SourceBrowse sentinel is within the prefetch band below the viewport.
+pub fn source_browse_sentinel_reached<Msg>(win: ui.Scene<Msg>, view_rev: u64, margin: f32) -> bool {
+    let vp = ui.Scene.vp(win)
+    let band: f32 = if std.f32.is_finite(margin) && margin > 0.0 { margin } else { 0.0 }
+    match ui.Scene.rect_of(win, source_browse_sentinel_id(view_rev)) {
+        .Some(r) => r.y <= vp.h + band,
+        .None => false,
+    }
+}
+
+fn source_browse_first_visible<Msg>(win: ui.Scene<Msg>, view_rev: u64, total: u64, view_top: f32) -> Option<u64> {
+    let lo = 0u64
+    let hi = total
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match ui.Scene.rect_of(win, source_browse_result_id(view_rev, mid)) {
+            .Some(r) => {
+                if r.y + r.h <= view_top { lo = mid + 1u64 } else { hi = mid }
+            }
+            .None => return Option.None,
+        }
+    }
+    Option.Some(lo)
+}
+
+fn source_browse_last_exclusive<Msg>(win: ui.Scene<Msg>, view_rev: u64, total: u64, view_bottom: f32) -> Option<u64> {
+    let lo = 0u64
+    let hi = total
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match ui.Scene.rect_of(win, source_browse_result_id(view_rev, mid)) {
+            .Some(r) => {
+                if r.y < view_bottom { lo = mid + 1u64 } else { hi = mid }
+            }
+            .None => return Option.None,
+        }
+    }
+    Option.Some(lo)
+}
+
+/// Host hook: rolls the SourceBrowse cover window to cover the visible result cards plus
+/// a small margin ahead/behind. Returns true when the window start moved (hosts mark
+/// covers dirty). Slot identities are stable per index so visible images never reload.
+pub fn sync_source_browse_covers<Msg>(mut m: redspine_client.model.Model, win: ui.Scene<Msg>) -> bool {
+    if m.screen != redspine_client.model.Screen.SourceBrowse || m.reader_open { return false }
+    if m.source_selected_remote_id.len() > 0u64 { return false }
+    let total = m.source_results.len()
+    if total == 0u64 {
+        let changed = m.source_cover_start != 0u64 || m.source_cover_total != 0u64
+        m.source_cover_start = 0u64
+        m.source_cover_scroll_y = -1.0
+        m.source_cover_view_w = -1.0
+        m.source_cover_view_h = -1.0
+        m.source_cover_total = 0u64
+        return changed
+    }
+    let vp = ui.Scene.vp(win)
+    let scroll_id = source_browse_scroll_id(m.view_rev)
+    let scroll_y = ui.Scene.scroll_of(win, scroll_id)
+    if !std.f32.is_finite(scroll_y) { return false }
+    if total == m.source_cover_total && scroll_y == m.source_cover_scroll_y && vp.w == m.source_cover_view_w && vp.h == m.source_cover_view_h {
+        return false
+    }
+    let scroll_rect = match ui.Scene.rect_of(win, scroll_id) {
+        .Some(r) => r,
+        .None => return false,
+    }
+    let first = match source_browse_first_visible(win, m.view_rev, total, scroll_rect.y) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let last_excl = match source_browse_last_exclusive(win, m.view_rev, total, scroll_rect.y + scroll_rect.h) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let max_start = if total > SOURCE_COVER_SLOTS { total - SOURCE_COVER_SLOTS } else { 0u64 }
+    let current = if m.source_cover_start > max_start { max_start } else { m.source_cover_start }
+    let window_end = current + SOURCE_COVER_SLOTS
+    let desired = current
+    if first < current || last_excl > window_end {
+        desired = if first > 6u64 { first - 6u64 } else { 0u64 }
+    } else if window_end < total && last_excl + 12u64 > window_end {
+        desired = if first > 6u64 { first - 6u64 } else { 0u64 }
+    } else if current > 0u64 && first < current + 4u64 {
+        desired = if first > 6u64 { first - 6u64 } else { 0u64 }
+    }
+    if desired > max_start { desired = max_start }
+    m.source_cover_scroll_y = scroll_y
+    m.source_cover_view_w = vp.w
+    m.source_cover_view_h = vp.h
+    m.source_cover_total = total
+    let changed = desired != m.source_cover_start
+    m.source_cover_start = desired
+    changed
+}
+
+/// Node id of the Library infinite-scroll sentinel. Mirrors the container path
+/// `app-root > root > shell > shell-body > main > catalog-workbench > catalog-scroll-<view_rev>`.
+pub fn catalog_sentinel_id(view_rev: u64) -> ui.Id {
+    let scroll_key = "catalog-scroll-${view_rev}"
+    ui.key("app-root").child("root").child("shell").child("shell-body").child("main").child("catalog-workbench").child(scroll_key).child("catalog-sentinel")
+}
+
+/// Prefetch band below the Library viewport: none for the first batch so covers are not
+/// starved, then a 480px look-ahead while scrolling.
+pub fn catalog_prefetch_margin(loaded_count: u64) -> f32 {
+    if loaded_count > redspine_client.model.catalog_page_size() { 480.0 } else { 0.0 }
+}
+
+/// True when the Library sentinel is within the prefetch band below the viewport.
+pub fn catalog_sentinel_reached<Msg>(win: ui.Scene<Msg>, view_rev: u64, margin: f32) -> bool {
+    let vp = ui.Scene.vp(win)
+    let band: f32 = if std.f32.is_finite(margin) && margin > 0.0 { margin } else { 0.0 }
+    match ui.Scene.rect_of(win, catalog_sentinel_id(view_rev)) {
+        .Some(r) => r.y <= vp.h + band,
+        .None => false,
+    }
+}
+
+/// Maps Library item indices onto free external cover slots 1..29 and 35..59, skipping the
+/// logo/explore slots 30..34 and leaving detail/continue slots free.
+pub fn catalog_cover_slot(index: u64) -> u64 {
+    if index < 29u64 {
+        index + 1u64
+    } else if index < 54u64 {
+        index + 6u64
+    } else {
+        0u64
+    }
+}
+
+/// Maps Updates feed rows onto the same reusable cover slots as the Library grid.
+pub fn updates_cover_slot(index: u64) -> u64 {
+    catalog_cover_slot(index)
+}
+
+/// Maps metadata lookup candidates into free external slots 21..29, 35..39 and 100+
+/// (keeping reader 40..59, detail 60 and home continue 61..64 clear of collisions).
+pub fn candidate_cover_slot(index: u64) -> u32 {
+    if index < 9u64 { return (21u64 + index).to_u32() }
+    if index < 14u64 { return (35u64 + (index - 9u64)).to_u32() }
+    (100u64 + (index - 14u64)).to_u32()
+}
+
+enum Msg {
+    BootRetry
+    SetupUser(str)
+    SetupPass(str)
+    SetupLib(str)
+    SubmitSetup
+    LoginUser(str)
+    LoginPass(str)
+    SubmitLogin
+    SearchChanged(str)
+    SearchSubmit
+    Refresh
+    ToggleManageMode
+    ToggleWorkEdit
+    ToggleOptionsEdit
+    AddTitle(str)
+    AddAuthors(str)
+    AddSubtitle(str)
+    AddDescription(str)
+    AddPublisher(str)
+    AddPublishedDate(str)
+    AddLanguage(str)
+    AddPageCount(str)
+    AddIsbn10(str)
+    AddIsbn13(str)
+    AddSeries(str)
+    AddSeriesPosition(str)
+    AddGenres(str)
+    SubmitAdd
+    SignOut
+    GotoDashboard
+    GotoCatalog
+    GotoExplore
+    OpenAddBook
+    GotoImports
+    GotoDevices
+    GotoJobs
+    SetJobsTab(str)
+    GotoStats
+    GotoHistory
+    GotoUpdates
+    GotoTrackingSettings
+    GotoOptions
+    OpenOptionsSection(str)
+    CloseOptionsSection
+    OptionsSearchChanged(str)
+    ToggleStorageDetails
+    ToggleBackupAdvanced
+    ToggleTrackingHelp
+    ToggleExploreSources
+    ToggleExploreIndex
+    ExportCatalog(str)
+    ToggleIncognito
+    ToggleRefreshEnabled
+    RefreshIntervalChanged(str)
+    ToggleRefreshSmartSkip
+    ToggleRefreshSkipInactive
+    ToggleRefreshWifiOnly
+    ToggleNotifyChapters
+    ToggleNotifyDownloads
+    ToggleNotifyErrors
+    NotifyQuietStartChanged(str)
+    NotifyQuietEndChanged(str)
+    ToggleUpcomingEnabled
+    ToggleDiagnostics
+    CopyDiagnostics
+    ShareDiagnostics
+    TrackerSearchQuery(str)
+    SubmitTrackerSearch
+    LinkTrackerCandidate(str, str)
+    TrackerDraftStatus(str)
+    TrackerDraftProgress(str)
+    TrackerDraftScore(str)
+    TrackerDraftStart(str)
+    TrackerDraftFinish(str)
+    ToggleTrackerPrivate
+    SaveTrackerEntry
+    UnlinkTrackerEntry
+    RefreshTrackerStatus
+    ConnectAnilist
+    SyncTrackerQueue
+    ToggleTrackerAutoSync
+    SetLocale(str)
+    ToggleSystemFontScale
+    ToggleAppHaptics
+    ToggleAppReduceMotion
+    TogglePullToRefresh
+    ReselectTab
+    ToggleSecureScreen
+    AppLockPinChanged(str)
+    AppLockDelayChanged(str)
+    EnableAppLock
+    DisableAppLock
+    OpenCatalogQuick(u8)
+    FilterMediaKind(str)
+    ToggleGroupBySeries
+    ToggleMore
+    CloseMore
+    NoticeTick
+    NoticeDismiss
+    NoticeAction
+    WorkTab(u8)
+    OpenQuickActions(str)
+    CloseQuickActions
+    QuickToggleCollection(str, str, str, bool)
+    ToggleWorkActions
+    CloseWorkActions
+    ToggleWorkDescription
+    OpenWorkChaptersSheet
+    CloseWorkChaptersSheet
+    AskRevokeDevice(str)
+    CancelRevokeDevice
+    ConfirmRevokeDevice(str)
+    ToggleMoreLibraries
+    ToggleMoreShelves
+    RefreshJobs
+    RefreshDuplicates
+    MergeDuplicate(str, str)
+    RefreshTaxonomy
+    TaxGenreName(str)
+    TaxTagName(str)
+    CreateGenre
+    CreateTag
+    SetGenreTarget(str)
+    SetTagTarget(str)
+    MergeGenre(str)
+    MergeTag(str)
+    DeleteGenre(str)
+    DeleteTag(str)
+    RunJobs
+    CancelJob(str)
+    RetryJob(str)
+    CreatePairingCode
+    RevokeDevice(str)
+    CompactSync
+    Upload
+    CancelUpload
+    ToggleAutoApprove
+    AcqQueryChanged(str)
+    AcqAuthorChanged(str)
+    SubmitAcq
+    RefreshAcquisitions
+    CancelAcquisition(str)
+    RetryAcquisition(str)
+    SelectAcqResult(str, u64)
+    SelectImport(str)
+    EditTitle(str)
+    EditAuthors(str)
+    EditLanguage(str)
+    EditPublisher(str)
+    SaveImport
+    ApproveNew
+    ApproveExisting(str)
+    RejectImport
+    LookupTitle(str)
+    LookupAuthor(str)
+    LookupIsbn(str)
+    SubmitLookup
+    ToggleAddPanel
+    ToggleAddDetails
+    UseCandidate(u64)
+    OpenWork(str)
+    BackToCatalog
+    DeleteBook
+    ConfirmDelete
+    CancelDelete
+    ContinueWork(str)
+    ReadWork(str)
+    CheckAppUpdate
+    OpenAppUpdate
+    DownloadAppUpdate
+    AppReaderTheme(u64)
+    AppReaderFontFamily(u64)
+    AppReaderTwoCol(bool)
+    AppReaderFontSmaller
+    AppReaderFontLarger
+    AppReaderLineTighter
+    AppReaderLineLooser
+    AppReaderMarginSmaller
+    AppReaderMarginLarger
+    AppReaderParaTighter
+    AppReaderParaLooser
+    AppReaderContinuous(bool)
+    AppReaderAlign(u64)
+    AppReaderDefaultMode(str)
+    AppReaderToggleDoubleTap
+    AppReaderToggleWifiOnly
+    AppReaderReset
+    MetadataIsbn(str)
+    MetadataQueryChanged(str)
+    MetadataAuthorChanged(str)
+    EditWorkTitle(str)
+    EditWorkSubtitle(str)
+    EditWorkAuthors(str)
+    EditWorkDescription(str)
+    SetWorkMediaKind(str)
+    EditWorkArtist(str)
+    EditWorkPublicationStatus(str)
+    EditWorkLanguage(str)
+    EditWorkOriginalLanguage(str)
+    EditWorkContentRating(str)
+    EditWorkExternalLinks(str)
+    EditWorkAltTitles(str)
+    EditWorkGenres(str)
+    ToggleWorkGenreDraft(str)
+    PersonalStatus(str)
+    PersonalScore(u64)
+    PersonalNotes(str)
+    PersonalTagInput(str)
+    AddPersonalTag
+    RemovePersonalTag(str)
+    SaveWorkPersonal
+    HistoryQueryChanged(str)
+    SearchHistory
+    LoadMoreHistory
+    DeleteHistoryEntry(str)
+    AskClearHistory
+    CancelClearHistory
+    ConfirmClearHistory
+    ResumeHistoryEntry(str, str)
+    ResumeHistorySource(str)
+    ToggleHistorySearch
+    ToggleUpdatesFilters
+    ToggleUpdatesUpcoming
+    UpdatesUnreadOnly
+    UpdatesFilterKind(str)
+    UpdatesFilterSource(str)
+    UpdatesToggleDownloaded
+    UpdatesClearFilters
+    LoadMoreUpdates
+    RefreshUpdatesSources
+    UpdateMarkRead(str, bool)
+    UpdatesMarkAllRead
+    OpenUpdateEntry(str, str, str)
+    NewChapterNumber(str)
+    NewChapterLabel(str)
+    NewChapterTitle(str)
+    CreateChapter
+    DeleteChapter(str)
+    ToggleChapterStatus(str, str)
+    CycleChapterSort
+    CycleChapterFilter
+    SetChaptersOrder(bool)
+    SetChapterSort(str)
+    SetChapterFilter(str)
+    ResetChapterControls
+    ChapterSearchChanged(str)
+    ToggleChapterSelectMode
+    ToggleChapterSelect(str)
+    SelectAllChapters
+    ClearChapterSelection
+    ChapterBulkStatus(str)
+    ChapterBulkDownload
+    ChapterMarkPrevious(str)
+    ChapterClick(str)
+    ChapterPress(str, f32, f32)
+    ChapterPressMove(f32, f32)
+    ChapterPressRelease
+    ChapterPressCancel
+    ChapterClickSuppressClear
+    ChapterLongPress(u64)
+    OpenChapterReader(str)
+    CloseChapterReader
+    ToggleReaderChrome
+    ReaderZoomIn
+    ReaderZoomOut
+    ReaderZoomReset
+    CycleReaderMode
+    ReaderNextPage
+    ReaderPrevPage
+    ReaderPageTap(u64)
+    ReaderZoneTap(u8)
+    ReaderPagedDrag(u8, f32, f32, f32, f32)
+    ReaderRetryPage(u64)
+    ReaderToggleChapterList
+    ReaderOpenChapter(str)
+    ReaderToggleSettings
+    ReaderTogglePageActions
+    ReaderDismissTapHint
+    ReaderVolumeUp
+    ReaderVolumeDown
+    ReaderToggleKeepAwake
+    ReaderToggleShowProgress
+    ReaderSetTapZone(str)
+    ReaderToggleAutoScroll
+    ReaderToggleVolumeInvert
+    ReaderBrightnessDelta(i64)
+    ReaderDownloadPage
+    ReaderToggleBookmark
+    ReaderProgressScrub(f32)
+    OfflineDownloadChapter(str)
+    OfflineDownloadUpdate(str)
+    OfflineDownloadUnread
+    OfflinePauseChapter(str)
+    OfflineRetryChapter(str)
+    OfflineDeleteChapter(str)
+    OfflineClearAll
+    StorageRangeFrom(str)
+    StorageRangeTo(str)
+    WorkRefreshOverrideChanged(str)
+    SaveWorkRefreshOverride
+    LibraryRefreshOverrideChanged(str)
+    SaveLibraryRefreshOverride
+    ArmStorageDeleteAll
+    ArmStorageDeleteRange
+    ConfirmStorageDelete
+    CancelStorageDelete
+    ClearImageCache
+    ReaderFinishChapter
+    ReaderNextChapter
+    ReaderPrevChapter
+    ReaderLoadNextChapter
+    ReaderRetry
+    SaveWorkEdit
+    AddPhysicalCopy
+    SelectCopy(str, str, str, str, str, str)
+    CopyOwnershipChanged(str)
+    CopyConditionChanged(str)
+    CopyLocationChanged(str)
+    CopyNotesChanged(str)
+    CopyLentToChanged(str)
+    SaveCopyEdit
+    CancelCopyEdit
+    CoverUrlChanged(str)
+    ReplaceCoverUrl
+    FetchCoverProvider
+    UploadCoverFile
+    RemoveCover
+    DownloadAsset(str)
+    ShareDownload
+    ReEnrich
+    SetPhysicalRead(str)
+    AcceptClaim(str, str, str)
+    ToggleLock(str, bool)
+    CatalogToggleView
+    CatalogSetViewMode(u8)
+    ToggleSelectWork(str)
+    ToggleBulkSelectMode
+    SelectAllPageWorks
+    InvertPageWorks
+    BulkMarkRead(bool)
+    ClearWorkSelection
+    BulkAddCollection(str, str, bool)
+    ArmBulkDelete
+    CancelBulkDelete
+    ConfirmBulkDelete
+    InspectWork(str)
+    ToggleInspector
+    CloseInspector
+    TogglePalette
+    ClosePalette
+    PaletteQueryChanged(str)
+    CloseOverlays
+    ToggleCatalogFilters
+    ToggleHasFileFilter
+    TogglePhysicalOnlyFilter
+    ToggleWorkShelves
+    CloseWorkShelves
+    OpenWorkInfoSheet(str)
+    CloseWorkInfoSheet
+    ToggleExternalTracking
+    OpenRequestBook(str)
+    OpenRequestBookFor(str, str)
+    CloseRequestBook
+    NewCollectionName(str)
+    CreateLibrary
+    CreateShelf
+    DeleteLibrary(str)
+    DeleteShelf(str)
+    FilterLibrary(str)
+    ToggleDefaultLibrary(str)
+    LibraryTabPress(str, str, f32, f32)
+    LibraryTabMove(f32, f32)
+    LibraryTabRelease
+    LibraryTabCancel
+    LibraryTabLongPress(u64)
+    CloseLibraryManage
+    OpenLibraryManage(str, str)
+    FilterCollection(str)
+    OpenLibrary(str)
+    OpenLibraryShelf(str, str)
+    OpenAllBooks
+    OpenShelf(str)
+    FilterAuthor(str)
+    OpenAuthorInLibrary(str)
+    FilterSeries(str)
+    OpenSeriesInLibrary(str)
+    FilterGenre(str)
+    OpenGenreInLibrary(str)
+    FilterTagChanged(str)
+    ApplyTagFilter
+    FilterMinRating(str)
+    SortCatalog(str)
+    ToggleCatalogSortDirection
+    ToggleCatalogFlag(str)
+    SetCatalogSourceFilter(str)
+    SetCatalogLanguageFilter(str)
+    ResetCatalogView
+    ToggleWorkFavorite
+    TogglePinnedLibrary(str)
+    SortNext
+    ClearCatalogSearch
+    ClearCatalogFilters
+    ToggleWorkCollection(str, str, bool)
+    OptionsHostChanged(str)
+    OptionsPortChanged(str)
+    OptionsChannelChanged(str)
+    OptionsBotChanged(str)
+    OptionsNickChanged(str)
+    OptionsCaFileChanged(str)
+    OptionsTimeoutChanged(str)
+    OptionsGoogleKeyChanged(str)
+    OptionsHardcoverKeyChanged(str)
+    ToggleAmazonProvider
+    ToggleGoodreadsProvider
+    ToggleAcqEnabled
+    ToggleIrcVerifyTls
+    SaveOptions
+    ToggleSourceInstall
+    SourceInstallJsonChanged(str)
+    SubmitSourceInstall
+    InstallSourceTemplate(str)
+    ToggleSourceEnabled(str, bool)
+    RemoveSource(str)
+    OpenSourceSearch(str)
+    CloseSourceSearch
+    CloseSourceBrowse
+    RefreshSourceBrowse
+    SourceBrowseTab(str)
+    SelectSourceResult(str)
+    CloseSourceResult
+    OpenSourcePreviewChapter(str)
+    SourceSearchQueryChanged(str)
+    SubmitSourceSearch
+    ToggleSourceFilters
+    SetSourceFilterGenre(str)
+    SetSourceFilterStatus(str)
+    SetSourceFilterOrder(str)
+    SourceFilterSelect(str, str)
+    SourceFilterToggle(str, str)
+    SourceFilterTristate(str, str)
+    SourceFilterSwitch(str)
+    SourceFilterTextEdit(str)
+    SourceFilterTextDraft(str)
+    SourceFilterTextCommit
+    SourceFilterTextClear(str)
+    ClickSourceTag(str, str)
+    OpenTagInLibrary(str)
+    ClearSourceFilters
+    ApplySourceFilters
+    LoadMoreSourceFeed
+    RetrySourceFeed
+    FetchSourceChapters(str)
+    AddSourceToLibrary(str)
+    RefreshAllSourceChapters
+    OpenFirstEnabledSource
+    SyncWorkChapters
+    ToggleWorkChaptersOrder
+    SetExploreSourceKind(str)
+    ToggleExploreSourceEnabledOnly
+    CycleExploreSourceSort
+    CycleSourceResultSort
+    CycleReaderTextTheme
+    ToggleSourceChaptersOrder
+    ToggleExploreShelfSort
+    OpenExploreSource(str)
+    OpenExploreSourceFeed(str, str)
+}

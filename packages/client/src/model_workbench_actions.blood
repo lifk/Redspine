@@ -1,0 +1,763 @@
+/// Desktop workbench (view mode, bulk selection, inspector, command palette) and response handlers. (part 2: model_workbench).
+namespace redspine_client.model
+
+fn Model.on_acq_list(mut m: Model, status: u32, body: str) {
+    m.acq_list_loading = false
+    m.acq_list_loaded = true
+    if status == 200u32 {
+        match parse_acq_list(body) {
+            .Some(items) => {
+                m.acq_requests = move items
+                m.acq_list_error = ""
+                m.acq_notice = ""
+            }
+            .None => {
+                m.acq_list_error = "Unexpected acquisitions response from server".clone()
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.acq_list_error = problem_message(status, body, "Could not load acquisition requests")
+}
+
+fn Model.on_acq_create(mut m: Model, status: u32, body: str) {
+    m.acq_action_busy = false
+    if status == 201u32 {
+        match parse_single_acq(body) {
+            .Some(r) => {
+                m.acq_action_error = ""
+                m.acq_notice = "Acquisition queued".clone()
+                m.notify_done("Acquisition queued")
+                m.acq_query = ""
+                m.acq_author = ""
+                let next: Vec<AcqRequest> = Vec.with_capacity<AcqRequest>(m.acq_requests.len() + 1u64)
+                let new_id = r.id.clone()
+                next.push(r)
+                for i in 0..m.acq_requests.len() {
+                    if m.acq_requests[i].id != new_id {
+                        next.push(m.acq_requests[i].clone())
+                    }
+                }
+                m.acq_requests = move next
+                m.acq_list_loaded = true
+            }
+            .None => {
+                m.acq_action_error = "Unexpected acquisition response from server".clone()
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.acq_action_error = problem_message(status, body, "Could not queue acquisition")
+}
+
+fn Model.on_acq_action(mut m: Model, status: u32, body: str, ok_notice: str) {
+    m.acq_busy_id = ""
+    if status == 200u32 {
+        m.acq_action_error = ""
+        m.notify_done(ok_notice.clone())
+        m.acq_notice = ok_notice.clone()
+        m.refresh_acquisitions()
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.acq_action_error = problem_message(status, body, "Acquisition action failed")
+}
+
+fn model_apply_options(mut m: Model, info: OptionsInfo) {
+    m.options.server_version = info.server_version.clone()
+    m.options.acq_enabled = info.acquisition_enabled
+    m.options.acq_ready = info.acquisition_ready
+    m.options.acq_source = info.acquisition_source.clone()
+    m.options.irc_host = info.irc_host.clone()
+    m.options.irc_port = ""
+    let port = info.irc_port
+    if port == 0u64 { m.options.irc_port = "6697".clone() } else { m.options.irc_port.push_u64(port) }
+    m.options.irc_channel = info.irc_channel.clone()
+    m.options.irc_bot = info.irc_bot.clone()
+    m.options.irc_nick = info.irc_nick.clone()
+    m.options.irc_ca_file = info.irc_ca_file.clone()
+    m.options.irc_verify_tls = info.irc_verify_tls
+    m.options.irc_timeout_ms = ""
+    let timeout = info.irc_timeout_ms
+    if timeout == 0u64 { m.options.irc_timeout_ms = "15000".clone() } else { m.options.irc_timeout_ms.push_u64(timeout) }
+    m.options.meta_openlibrary = info.metadata_openlibrary
+    m.options.meta_googlebooks = info.metadata_googlebooks_configured
+    m.options.meta_hardcover = info.metadata_hardcover_configured
+    m.options.meta_amazon = info.metadata_amazon_enabled
+    m.options.meta_goodreads = info.metadata_goodreads_enabled
+    m.options.meta_fixture = info.metadata_fixture
+    m.options.googlebooks_key = ""
+    m.options.hardcover_key = ""
+    m.options.refresh_enabled = info.refresh_enabled
+    m.options.refresh_interval_s = ""
+    m.options.refresh_interval_s.push_u64(if info.refresh_interval_s == 0u64 { 21600u64 } else { info.refresh_interval_s })
+    m.options.refresh_smart_skip = info.refresh_smart_skip
+    m.options.refresh_skip_inactive = info.refresh_skip_inactive
+    m.options.refresh_wifi_only = info.refresh_wifi_only
+    m.options.notify_new_chapters = info.notify_new_chapters
+    m.options.notify_downloads = info.notify_downloads
+    m.options.notify_errors = info.notify_errors
+    m.options.notify_quiet_start = ""
+    m.options.notify_quiet_start.push_u64(info.notify_quiet_start)
+    m.options.notify_quiet_end = ""
+    m.options.notify_quiet_end.push_u64(info.notify_quiet_end)
+    m.options.upcoming_enabled = info.upcoming_enabled
+}
+
+fn Model.on_options_get(mut m: Model, status: u32, body: str) {
+    m.options_loading = false
+    if status == 200u32 {
+        match parse_options(body) {
+            .Some(info) => {
+                model_apply_options(mut m, info)
+                m.options_loaded = true
+                m.options_error = ""
+            }
+            .None => {
+                m.options_error = "Unexpected options response from server".clone()
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    if m.screen == .Options {
+        m.options_error = problem_message(status, body, "Could not load options")
+    }
+}
+
+fn Model.on_options_save(mut m: Model, status: u32, body: str) {
+    m.options_busy = false
+    if status == 200u32 {
+        match parse_options(body) {
+            .Some(info) => {
+                model_apply_options(mut m, info)
+                m.options_loaded = true
+                m.options_error = ""
+                m.options_notice = "Options saved".clone()
+                m.notify_done("Options saved")
+            }
+            .None => {
+                m.options_error = "Unexpected options response from server".clone()
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.options_error = problem_message(status, body, "Could not save options")
+}
+
+fn Model.on_sources(mut m: Model, status: u32, body: str) {
+    m.sources_loading = false
+    if status == 200u32 {
+        m.sources = parse_sources(body)
+        m.sources_loaded = true
+        m.sources_error = ""
+        m.reconcile_source_active()
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.sources_loaded = true
+    m.sources_error = problem_message(status, body, "Could not load sources")
+}
+
+fn Model.on_source_install(mut m: Model, status: u32, body: str) {
+    m.source_install_busy = false
+    m.source_updating_id = ""
+    if status == 201u32 || status == 200u32 {
+        match parse_single_source(body) {
+            .Some(item) => {
+                let item_id = item.id.clone()
+                let name = if item.name.trim().len() > 0u64 { item.name.trim().clone() } else { item_id.clone() }
+                let version = if item.version.trim().len() > 0u64 { item.version.trim().clone() } else { "1.0.0".clone() }
+                let existed = source_installed(m.sources.clone(), item_id.clone())
+                m.apply_source_item(item)
+                m.source_install_json = ""
+                m.source_install_open = false
+                m.source_install_error = ""
+                m.sources_error = ""
+                if existed {
+                    m.notify_done("Updated ${name} v${version}")
+                } else {
+                    m.notify_done("Installed ${name} v${version}")
+                }
+            }
+            .None => {
+                m.source_install_error = "Unexpected response from server"
+                m.notify_problem(m.source_install_error.clone())
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.source_install_error = problem_message(status, body, "Could not install source")
+    m.notify_problem(m.source_install_error.clone())
+}
+
+fn Model.on_source_toggle(mut m: Model, status: u32, body: str) {
+    let pid = m.source_pending_toggle_id.clone()
+    let pen = m.source_pending_toggle_enabled
+    m.source_pending_toggle_id = ""
+    m.source_pending_toggle_enabled = false
+    if status == 200u32 {
+        match parse_single_source(body) {
+            .Some(item) => {
+                m.apply_source_item(item)
+                m.sources_error = ""
+            }
+            .None => {
+                if pid.len() > 0u64 { m.set_source_enabled_local(pid, pen) }
+                m.sources_error = ""
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.sources_error = problem_message(status, body, "Could not update source")
+}
+
+fn Model.on_source_delete(mut m: Model, status: u32, body: str) {
+    let did = m.source_pending_delete_id.clone()
+    m.source_pending_delete_id = ""
+    if status == 204u32 || status == 200u32 || status == 404u32 {
+        if did.len() > 0u64 { m.remove_source_local(did) }
+        m.sources_error = ""
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.sources_error = problem_message(status, body, "Could not remove source")
+}
+
+fn Model.on_source_feed(mut m: Model, status: u32, body: str) {
+    m.source_feed_busy = false
+    m.source_browse_busy = m.source_chapters_busy
+    if status == 200u32 {
+        if m.source_active_id.len() == 0u64 {
+            m.source_results.clear()
+            m.source_browse_has_more = false
+            return
+        }
+        let (items, page_opt) = parse_source_feed(body)
+        let page = match page_opt {
+            .Some(n) => n,
+            .None => m.source_browse_request_page,
+        }
+        let count = items.len()
+        if page > 1u64 {
+            for i in 0..count {
+                m.source_results.push(items[i].clone())
+            }
+        } else {
+            m.source_results = items
+        }
+        m.source_browse_page = page
+        m.source_browse_has_more = count > 0u64
+        m.source_browse_error = ""
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.source_browse_error = problem_message(status, body, "Could not load source feed")
+}
+
+fn Model.mark_source_in_library(mut m: Model, rid: str) {
+    let n = m.source_results.len()
+    let next: Vec<SourceSearchResult> = Vec.with_capacity<SourceSearchResult>(n)
+    for i in 0..n {
+        let it = m.source_results[i].clone()
+        if it.remote_id == rid {
+            let mut_hit = it.clone()
+            mut_hit.in_library = true
+            next.push(mut_hit)
+        } else {
+            next.push(it)
+        }
+    }
+    m.source_results = next
+}
+
+fn Model.on_source_search(mut m: Model, status: u32, body: str) {
+    m.source_feed_busy = false
+    m.source_browse_busy = m.source_chapters_busy
+    if status == 200u32 {
+        if m.source_active_id.len() == 0u64 {
+            m.source_results.clear()
+            m.source_browse_has_more = false
+            return
+        }
+        let items = parse_source_search(body)
+        let page = if m.source_browse_request_page == 0u64 { 1u64 } else { m.source_browse_request_page }
+        let count = items.len()
+        let added = 0u64
+        if page > 1u64 {
+            for i in 0..count {
+                let it = items[i].clone()
+                let exists = false
+                for j in 0..m.source_results.len() {
+                    if m.source_results[j].remote_id == it.remote_id { exists = true; break }
+                }
+                if !exists {
+                    m.source_results.push(it)
+                    added = added + 1u64
+                }
+            }
+        } else {
+            m.source_results = items
+            added = count
+        }
+        m.source_browse_tab = "search".clone()
+        m.source_browse_page = page
+        m.source_browse_has_more = count > 0u64 && (page == 1u64 || added > 0u64)
+        m.source_browse_error = ""
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.source_browse_error = problem_message(status, body, "Source search failed")
+}
+
+fn Model.on_source_chapters(mut m: Model, status: u32, body: str) {
+    m.source_chapters_busy = false
+    m.source_browse_busy = m.source_feed_busy
+    if status == 200u32 {
+        if m.source_active_id.len() == 0u64 {
+            m.source_chapters.clear()
+            m.source_chapters_remote_id = ""
+            return
+        }
+        let (resp_sid, resp_rid) = source_chapters_context(body)
+        let sid_ok = resp_sid.len() == 0u64 || resp_sid == m.source_active_id
+        let rid_ok = resp_rid.len() == 0u64 || (resp_rid == m.source_chapters_remote_id && (m.source_selected_remote_id.len() == 0u64 || resp_rid == m.source_selected_remote_id))
+        if !sid_ok || !rid_ok {
+            let want = m.source_selected_remote_id.clone()
+            if want.len() > 0u64 && want != m.source_chapters_remote_id && !m.source_chapters_busy {
+                m.source_chapters.clear()
+                m.source_chapters_remote_id = ""
+                m.fetch_source_chapters(want)
+            }
+            return
+        }
+        m.source_chapters = parse_source_chapters(body)
+        m.source_chapters_error = ""
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.source_chapters_error = problem_message(status, body, "Could not load source chapters")
+}
+
+fn Model.on_source_add_to_library(mut m: Model, status: u32, body: str) {
+    m.source_add_busy = false
+    if status == 200u32 || status == 201u32 {
+        let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => {
+            m.source_add_error = "Unexpected response from server"
+            return
+        } }
+        let work_id = field_str(v, "work_id")
+        if work_id.len() == 0u64 {
+            m.source_add_error = "Unexpected response from server"
+            return
+        }
+        let added = field_u64(v, "chapters_added")
+        let already = field_bool(v, "already_in_library") || status == 200u32
+        let notice = "".clone()
+        if already {
+            if added > 0u64 {
+                notice.push("Already in library · +")
+                notice.push_u64(added)
+                notice.push(" new chapters")
+            } else {
+                notice.push("Already in library")
+            }
+        } else {
+            if added > 0u64 {
+                notice.push("Added to library · ")
+                notice.push_u64(added)
+                notice.push(" chapters")
+            } else {
+                notice.push("Added to library")
+            }
+        }
+        m.source_add_error = ""
+        let added_rid = m.source_add_remote_id.clone()
+        m.source_add_remote_id = ""
+        if added_rid.len() > 0u64 && m.source_selected_remote_id == added_rid {
+            m.source_selected_remote_id = ""
+        }
+        if added_rid.len() > 0u64 { m.mark_source_in_library(added_rid) }
+        m.notify_done(notice)
+        m.open_work(work_id)
+        // Add is metadata-only; fetch chapters after the work exists in the library.
+        m.sync_work_chapters()
+        if !m.works_loading {
+            m.works_loading = true
+            m.works_error = ""
+            let path = catalog_works_path(m)
+            let id = m.outbox.enqueue("GET", path.clone(), "", "", .Works)
+            if id == 0u64 {
+                m.works_loading = false
+            } else {
+                m.works_cache_key = path
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.source_add_remote_id = ""
+    m.source_add_error = problem_message(status, body, "Could not add to library")
+}
+
+fn Model.on_work_chapters_sync(mut m: Model, status: u32, body: str) {
+    m.chapters_sync_busy = false
+    if status == 200u32 {
+        let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => {
+            m.chapters_sync_error = "Unexpected response from server"
+            return
+        } }
+        let added = field_u64(v, "chapters_added")
+        if added > 0u64 {
+            let note = "Added ".clone()
+            note.push_u64(added)
+            note.push(" new chapters")
+            m.chapters_sync_note = move note
+        } else {
+            m.chapters_sync_note = "Up to date".clone()
+        }
+        m.chapters_sync_error = ""
+        m.refresh_work_chapters()
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    if status == 404u32 {
+        m.chapters_sync_note = "Not linked to a source".clone()
+        m.chapters_sync_error = ""
+        return
+    }
+    if status == 409u32 {
+        m.chapters_sync_note = ""
+        m.chapters_sync_error = "Linked source is disabled".clone()
+        return
+    }
+    m.chapters_sync_note = ""
+    m.chapters_sync_error = problem_message(status, body, "Could not sync chapters")
+}
+
+fn Model.on_sources_refresh_all(mut m: Model, status: u32, body: str) {
+    m.updates_refreshing = false
+    if status == 200u32 {
+        let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => {
+            m.sources_error = "Unexpected response from server"
+            m.updates_error = "Unexpected response from server"
+            return
+        } }
+        let checked = field_u64(v, "checked")
+        let added = field_u64(v, "added")
+        let errors = field_u64(v, "errors")
+        let skipped = field_u64(v, "skipped")
+        let notice = "Checked ".clone()
+        notice.push_u64(checked)
+        notice.push(" series · +")
+        notice.push_u64(added)
+        notice.push(" new chapters")
+        if skipped > 0u64 {
+            notice.push(" · ")
+            notice.push_u64(skipped)
+            notice.push(" skipped")
+        }
+        if errors > 0u64 {
+            notice.push(" · ")
+            notice.push_u64(errors)
+            notice.push(" failed")
+        }
+        m.sources_error = ""
+        m.updates_error = ""
+        m.updates_notice = notice.clone()
+        m.notify_done(notice)
+        if m.screen == .Updates { m.refresh_updates() }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    let msg = problem_message(status, body, "Could not refresh source chapters")
+    m.sources_error = msg.clone()
+    m.updates_error = msg
+}
+
+fn Model.on_jobs(mut m: Model, status: u32, body: str) {
+    m.jobs_loading = false
+    m.jobs_loaded = true
+    if status == 200u32 {
+        match parse_jobs(body) {
+            .Some(items) => {
+                m.jobs = move items
+                m.jobs_error = ""
+            }
+            .None => {
+                m.jobs_loaded = true
+                m.jobs_error = "Unexpected jobs response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.jobs_loaded = true
+    m.jobs_error = problem_message(status, body, "Could not load jobs")
+}
+
+fn Model.on_job_action(mut m: Model, status: u32, body: str, ok_notice: str) {
+    m.job_busy_id = ""
+    if status == 200u32 {
+        m.jobs_error = ""
+        m.notify_done(ok_notice.clone())
+        m.jobs_notice = ok_notice.clone()
+        m.refresh_jobs()
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    let msg = problem_message(status, body, "Job action failed")
+    m.refresh_jobs()
+    m.jobs_error = move msg
+}
+
+fn Model.on_create(mut m: Model, status: u32, body: str) {
+    m.add_busy = false
+    if status == 201u32 || status == 200u32 {
+        m.add_error = ""
+        m.new_title = ""
+        m.new_authors = ""
+        m.new_subtitle = ""
+        m.new_description = ""
+        m.new_publisher = ""
+        m.new_published_date = ""
+        m.new_language = ""
+        m.new_page_count = ""
+        m.new_isbn10 = ""
+        m.new_isbn13 = ""
+        m.new_series = ""
+        m.new_series_position = ""
+        m.new_genres = ""
+        m.add_details_open = false
+        m.add_panel_open = false
+        m.search_query = ""
+        m.works_loading = true
+        m.works_error = ""
+        let path = works_path("")
+        let id = m.outbox.enqueue("GET", path, "", "", .Works)
+        if id == 0u64 {
+            m.works_loading = false
+            m.works_error = "Book saved, but the catalog refresh could not start"
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.add_error = problem_message(status, body, "Could not add the book")
+}
+
+fn Model.on_logout(mut m: Model, status: u32, body: str) {
+    if status == 204u32 || status == 200u32 || status == 401u32 {
+        m.clear_session("")
+        return
+    }
+    let msg = problem_message(status, body, "Server sign-out failed")
+    m.clear_session(msg)
+}
+
+fn Model.on_collection_action(mut m: Model, status: u32, body: str) {
+    m.organize_busy = false
+    let was_toggle = m.organize_toggle_pending
+    if status == 204u32 {
+        m.organize_toggle_pending = false
+        let kind: str = m.organize_pending_delete_kind.clone()
+        let id: str = m.organize_pending_delete_id.clone()
+        if id.len() > 0u64 {
+            let old_libs: Vec<PersonalCollection> = m.facets.libraries.clone()
+            let old_cols: Vec<PersonalCollection> = m.facets.collections.clone()
+            if kind == "library" {
+                let libs: Vec<PersonalCollection> = []
+                for i in 0..old_libs.len() {
+                    if old_libs[i].id != id { libs.push(old_libs[i].clone()) }
+                }
+                m.facets.libraries = libs
+            } else {
+                let cols: Vec<PersonalCollection> = []
+                for i in 0..old_cols.len() {
+                    if old_cols[i].id != id { cols.push(old_cols[i].clone()) }
+                }
+                m.facets.collections = cols
+            }
+        }
+        m.organize_pending_delete_kind = ""
+        m.organize_pending_delete_id = ""
+        m.organize_error = ""
+        m.organize_notice = "Collection deleted".clone()
+        m.notify_done("Collection deleted")
+        if m.screen == .Catalog || m.screen == .Dashboard {
+            m.refresh_works()
+        }
+        return
+    }
+    if status == 200u32 || status == 201u32 {
+        m.organize_pending_delete_kind = ""
+        m.organize_pending_delete_id = ""
+        m.organize_toggle_pending = false
+        m.organize_error = ""
+        match parse_single_collection(body) {
+            .Some(c) => {
+                let label = "Saved "
+                label.push(c.name.clone())
+                m.organize_notice = move label.clone()
+                if !was_toggle { m.notify_done(label) }
+                let old_libs: Vec<PersonalCollection> = m.facets.libraries.clone()
+                let old_cols: Vec<PersonalCollection> = m.facets.collections.clone()
+                let out: Vec<PersonalCollection> = []
+                let found = false
+                if c.kind == "library" {
+                    for i in 0..old_libs.len() {
+                        if old_libs[i].id == c.id {
+                            out.push(c.clone())
+                            found = true
+                        } else {
+                            out.push(old_libs[i].clone())
+                        }
+                    }
+                    if !found { out.push(c.clone()) }
+                    m.facets.libraries = out
+                } else {
+                    for i in 0..old_cols.len() {
+                        if old_cols[i].id == c.id {
+                            out.push(c.clone())
+                            found = true
+                        } else {
+                            out.push(old_cols[i].clone())
+                        }
+                    }
+                    if !found { out.push(c.clone()) }
+                    m.facets.collections = out
+                }
+                m.facets_loaded = true
+                m.new_collection_name = ""
+            }
+            .None => {
+                m.organize_notice = "Saved".clone()
+                if !was_toggle { m.notify_done("Saved") }
+            }
+        }
+        if was_toggle {
+            let tk = m.organize_toggle_kind.clone()
+            let tid = m.organize_toggle_id.clone()
+            let tw = m.organize_toggle_work_id.clone()
+            let tp = m.organize_toggle_present
+            let txt = if tp { "Added to shelf".clone() } else { "Removed from shelf".clone() }
+            m.organize_notice = txt.clone()
+            m.notify_done_undo_collection(txt, tk, tid, tw, tp)
+        }
+        if m.screen == .Catalog || m.screen == .Dashboard {
+            m.refresh_works()
+        }
+        return
+    }
+    m.organize_pending_delete_kind = ""
+    m.organize_pending_delete_id = ""
+    m.organize_toggle_pending = false
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    let msg = problem_message(status, body, "Could not update library")
+    m.organize_error = msg.clone()
+    m.notify_problem(msg)
+}
+
+/// Applies a search/refresh request when the user submits the catalog search field.
+pub fn Model.search(mut m: Model) {
+    if m.screen != .Catalog { return }
+    m.catalog_page = 0u64
+    m.refresh_works()
+}
+
+/// Percent-decodes a URL component (UTF-8 bytes pass through for non-% sequences).
+pub fn percent_decode(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let n = raw.len()
+    let i = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 37u8 && i + 2u64 < n {
+            let h1 = raw.byte(i + 1u64)
+            let h2 = raw.byte(i + 2u64)
+            let v1 = if h1 >= 48u8 && h1 <= 57u8 { h1 - 48u8 } else if h1 >= 65u8 && h1 <= 70u8 { h1 - 55u8 } else if h1 >= 97u8 && h1 <= 102u8 { h1 - 87u8 } else { 255u8 }
+            let v2 = if h2 >= 48u8 && h2 <= 57u8 { h2 - 48u8 } else if h2 >= 65u8 && h2 <= 70u8 { h2 - 55u8 } else if h2 >= 97u8 && h2 <= 102u8 { h2 - 87u8 } else { 255u8 }
+            if v1 != 255u8 && v2 != 255u8 {
+                out.push_byte((v1 << 4u8) | v2)
+                i = i + 3u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    out.to_str() ?? raw.clone()
+}
+
+/// Extracts the decoded server URL from a pairing QR payload.
+pub fn pairing_server_url(payload: str) -> str {
+    let p = payload.trim()
+    let key = "url="
+    let at = p.find(key) catch { _ => return "".clone() }
+    let start = at + key.len()
+    let rest = p[start..p.len()].clone()
+    let amp = rest.find("&") catch { _ => 0u64 }
+    let raw = if amp > 0u64 { rest[0..amp].clone() } else { rest.clone() }
+    percent_decode(raw)
+}

@@ -1,0 +1,731 @@
+/// Tier-2 sandboxed JavaScript source plugin runner backed by pure-Blood PsychoScript. (part 2: sources_js).
+namespace redspine_server
+
+fn js_fetch_batch_impl(urls_json: str, headers_json: str, binary: bool) -> Result<str, str>
+    needs { JsFetchCtrl, ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let urls_val: std.json.Value = try { std.json.decode<std.json.Value>(urls_json.clone())? } catch { _ => return Result.Err("fetchBatch: urls must be a JSON array".clone()) }
+    if !urls_val.is_array() { return Result.Err("fetchBatch: urls must be a JSON array".clone()) }
+    let n: u64 = urls_val.len()
+    if n > 32u64 { return Result.Err("fetchBatch: max 32 URLs per batch".clone()) }
+    let urls: Vec<str> = Vec.with_capacity<str>(n)
+    for i in 0..n {
+        let v: std.json.Value = urls_val.at(i) ?? std.json.Value.Null
+        let u: str = match json_scalar_string(v) { .Some(s) => s.trim().clone(), .None => "".clone() }
+        urls.push(u)
+    }
+
+    let h_root: std.json.Value = if headers_json.trim().len() > 0u64 {
+        try { std.json.decode<std.json.Value>(headers_json.clone())? } catch { _ => std.json.Value.Null }
+    } else { std.json.Value.Null }
+    let per_item_hdrs: bool = h_root.is_array()
+    let defs: (str, Option<str>) = JsFetchCtrl.defaults()
+    let prepared_list: Vec<Vec<redspine_egress.HttpHeader>> = Vec.with_capacity<Vec<redspine_egress.HttpHeader>>(n)
+    for i in 0..n {
+        let item_val: std.json.Value = if per_item_hdrs {
+            h_root.at(i) ?? std.json.Value.Null
+        } else {
+            h_root.clone()
+        }
+        let extra_hdrs: Vec<redspine_egress.HttpHeader> = batch_extra_headers(item_val)
+        prepared_list.push(js_prepare_headers(extra_hdrs, defs.0.clone(), defs.1.clone()))
+    }
+    let sid: str = JsFetchCtrl.source_id()
+    let now_u: u64 = (now_ms()).to_u64()
+
+    let results: Vec<JsBatchItemResult> = Vec.with_capacity<JsBatchItemResult>(n)
+    let miss_indices: Vec<u64> = []
+    let miss_urls: Vec<str> = []
+    let miss_prepared: Vec<Vec<redspine_egress.HttpHeader>> = []
+    for i in 0..n {
+        let u: str = urls[i].clone()
+        if u.len() == 0u64 {
+            results.push(JsBatchItemResult { status: 0u32, text: "".clone(), error: "empty url".clone() })
+            continue
+        }
+        let item_headers: Vec<redspine_egress.HttpHeader> = prepared_list[i].clone()
+        let ck: str = js_cache_key(sid.clone(), u.clone(), item_headers.clone())
+        match ServerEnv.js_cache_get(ck, now_u) {
+            .Some(hit) => {
+                let txt: str = if binary {
+                    std.enc.base64_str(hit.1.view_of(), .Standard)
+                } else {
+                    try { std.text.from_utf8(hit.1.clone())? } catch { _ => "".clone() }
+                }
+                results.push(JsBatchItemResult { status: hit.0.to_u32(), text: txt, error: "".clone() })
+            },
+            .None => {
+                miss_indices.push(i)
+                miss_urls.push(u)
+                miss_prepared.push(item_headers)
+                results.push(JsBatchItemResult {})
+            },
+        }
+    }
+
+    if miss_urls.len() > 0u64 {
+        let fetched: Vec<(u16, Vec<u8>, str)> = Vec.with_capacity<(u16, Vec<u8>, str)>(miss_urls.len())
+        let rules_snap: Vec<str> = JsFetchCtrl.allowed()
+        let lim_snap: (u64, u32) = JsFetchCtrl.limits()
+        let req_urls: Vec<str> = []
+        let req_errs: Vec<str> = []
+        let req_hosts: Vec<str> = []
+        let req_ports: Vec<u32> = []
+        let req_paths: Vec<str> = []
+        let same_host: bool = true
+        let first_host: str = "".clone()
+        let first_port: u32 = 443u32
+        for wi in 0..miss_urls.len() {
+            let u: str = miss_urls[wi].clone()
+            match url_allowed_for_source(u.clone(), rules_snap.clone()) {
+                .Err(e) => {
+                    req_urls.push("".clone()); req_errs.push("blocked: ${e}".clone())
+                    req_hosts.push("".clone()); req_ports.push(443u32); req_paths.push("".clone())
+                    same_host = false
+                },
+                .Ok(()) => match parse_https_url(u.clone()) {
+                    .Err(e) => {
+                        req_urls.push("".clone()); req_errs.push("blocked: ${e}".clone())
+                        req_hosts.push("".clone()); req_ports.push(443u32); req_paths.push("".clone())
+                        same_host = false
+                    },
+                    .Ok(p) => match JsFetchCtrl.begin() {
+                        .Some(e) => {
+                            req_urls.push("".clone()); req_errs.push(e)
+                            req_hosts.push("".clone()); req_ports.push(443u32); req_paths.push("".clone())
+                            same_host = false
+                        },
+                        .None => {
+                            if first_host.len() == 0u64 {
+                                first_host = p.host.clone()
+                                first_port = p.port
+                            } else if p.host != first_host || p.port != first_port {
+                                same_host = false
+                            }
+                            req_urls.push(u); req_errs.push("".clone())
+                            req_hosts.push(p.host); req_ports.push(p.port); req_paths.push(p.path)
+                        },
+                    },
+                },
+            }
+        }
+        if same_host && first_host.len() > 0u64 {
+            let opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
+                timeout_ms: lim_snap.1,
+                ca_file: "".clone(),
+                max_response_bytes: lim_snap.0,
+                block_private: true,
+            }
+            let egress_reqs: Vec<redspine_egress_tls.EgressGetRequest> = Vec.with_capacity<redspine_egress_tls.EgressGetRequest>(miss_urls.len())
+            for wi in 0..miss_urls.len() {
+                egress_reqs.push(redspine_egress_tls.EgressGetRequest {
+                    path: req_paths[wi].clone(),
+                    headers: miss_prepared[wi].clone(),
+                })
+            }
+            let batch_res = redspine_egress_tls.https_get_batch_parallel_requests(first_host, first_port, egress_reqs.view_of(), opts, 8u64)
+            for wi in 0..miss_urls.len() {
+                match batch_res[wi] {
+                    .Ok(resp) => {
+                        match JsFetchCtrl.add_bytes(resp.body.len()) {
+                            .Some(e) => fetched.push((0u16, Vec.new<u8>(), e)),
+                            .None => fetched.push((resp.status, resp.body.clone(), "".clone())),
+                        }
+                    },
+                    .Err(e) => fetched.push((0u16, Vec.new<u8>(), js_egress_err_text(e))),
+                }
+            }
+        } else {
+            for wi in 0..miss_urls.len() {
+                if req_errs[wi].len() > 0u64 {
+                    fetched.push((0u16, Vec.new<u8>(), req_errs[wi].clone()))
+                } else {
+                    let r = js_fetch_single_net_stateless(req_urls[wi].clone(), miss_prepared[wi].clone(), rules_snap.clone(), lim_snap.0, lim_snap.1)
+                    if r.2.len() == 0u64 {
+                        match JsFetchCtrl.add_bytes(r.1.len()) {
+                            .Some(e) => fetched.push((0u16, Vec.new<u8>(), e)),
+                            .None => fetched.push(r),
+                        }
+                    } else {
+                        fetched.push(r)
+                    }
+                }
+            }
+        }
+        let after_u: u64 = (now_ms()).to_u64()
+        for mi in 0..miss_indices.len() {
+            let idx: u64 = miss_indices[mi]
+            let u: str = miss_urls[mi].clone()
+            let r = fetched[mi].clone()
+            if r.2.len() > 0u64 {
+                results[idx] = JsBatchItemResult { status: 0u32, text: "".clone(), error: r.2 }
+            } else {
+                if r.0 == 200u16 || r.0 == 206u16 {
+                    let ck: str = js_cache_key(sid.clone(), u.clone(), miss_prepared[mi].clone())
+                    ServerEnv.js_cache_put(ck, r.0, r.1.clone(), after_u, js_cache_ttl_ms(u))
+                }
+                let txt: str = if binary {
+                    std.enc.base64_str(r.1.view_of(), .Standard)
+                } else {
+                    try { std.text.from_utf8(r.1.clone())? } catch { _ => "".clone() }
+                }
+                results[idx] = JsBatchItemResult { status: r.0.to_u32(), text: txt, error: "".clone() }
+            }
+        }
+    }
+    Result.Ok(std.json.encode<Vec<JsBatchItemResult>>(results))
+}
+
+/// Custom ps.Host layer: routes JS fetch() & fetchBatch() through Redspine's allowlist + DNS-pinned HTTPS egress + TTL cache.
+pub layer RedspineJsHost: ps.Host needs { JsFetchCtrl, ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name == "decodeU32Ids" || name == "decodeBTreeIds" {
+            let b64: str = if args.len() > 0u64 { ps.Value.text(args[0u64]) ?? "".clone() } else { "".clone() }
+            let btree: bool = name == "decodeBTreeIds"
+            return match js_decode_u32_ids(b64, btree) {
+                .Ok(out) => ps.Return.Value { value: ps.Value.Str { value: out, utf16: Vec.new<u16>() } },
+                .Err(e) => ps.Return.Fail { failure: ps.failure("TypeError", e) },
+            }
+        }
+        if name == "fetchBatch" || name == "fetchBatchBytes" {
+            let urls_json: str = if args.len() > 0u64 { ps.Value.text(args[0u64]) ?? "[]".clone() } else { "[]".clone() }
+            let hdrs_json: str = if args.len() > 1u64 { ps.Value.text(args[1u64]) ?? "".clone() } else { "".clone() }
+            let binary: bool = name == "fetchBatchBytes"
+            return match js_fetch_batch_impl(urls_json, hdrs_json, binary) {
+                .Ok(out_json) => ps.Return.Value { value: ps.Value.Str { value: out_json, utf16: Vec.new<u16>() } },
+                .Err(e) => ps.Return.Fail { failure: ps.failure("TypeError", e) },
+            }
+        }
+        ps.Return.Fail { failure: ps.failure("HostFailure", "no host function: ${name}") }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { ps.Verdict.Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { ps.Derived.Allow }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved {
+        ps.Resolved.Missing { failure: ps.failure("NotFound", "no host resolver") }
+    }
+    fn module(_name: str) -> ps.ModuleSource {
+        ps.ModuleSource.Missing { failure: ps.failure("ModuleNotFound", "no host modules") }
+    }
+
+    fn fetch(req: ps.FetchRequest) -> ps.FetchResponse {
+        let defs: (str, Option<str>) = JsFetchCtrl.defaults()
+        let method_upper: str = std.text.ascii_upper_str(req.method.trim().clone())
+        let method: str = if method_upper.len() > 0u64 { method_upper } else { "GET".clone() }
+        if method != "GET" && method != "HEAD" && method != "POST" {
+            return js_fetch_err("TypeError", "blocked: HTTP method not allowed: ${method}")
+        }
+        let extra: Vec<redspine_egress.HttpHeader> = Vec.with_capacity<redspine_egress.HttpHeader>(req.headers.len())
+        for i in 0..req.headers.len() {
+            extra.push(redspine_egress.HttpHeader { name: req.headers[i].name.clone(), value: req.headers[i].value.clone() })
+        }
+        let prepared: Vec<redspine_egress.HttpHeader> = js_prepare_headers(extra, defs.0.clone(), defs.1.clone())
+        let sid: str = JsFetchCtrl.source_id()
+        let now_u: u64 = (now_ms()).to_u64()
+        let ck: str = js_cache_key(sid.clone(), req.url.clone(), prepared.clone())
+        if method == "GET" {
+            match ServerEnv.js_cache_get(ck.clone(), now_u) {
+                .Some(hit) => {
+                    return ps.FetchResponse.Ok {
+                        status: hit.0.to_u32(),
+                        status_text: "".clone(),
+                        headers: Vec.new<ps.FetchHeader>(),
+                        body: hit.1,
+                    }
+                },
+                .None => (),
+            }
+        }
+        match js_fetch_single_net(req.url.clone(), method.clone(), prepared, req.body.clone()) {
+            .Err(e) => js_fetch_err("TypeError", e),
+            .Ok(r) => {
+                if method == "GET" && (r.0 == 200u16 || r.0 == 206u16) {
+                    let after_u: u64 = (now_ms()).to_u64()
+                    ServerEnv.js_cache_put(ck, r.0, r.2.clone(), after_u, js_cache_ttl_ms(req.url.clone()))
+                }
+                let out_headers: Vec<ps.FetchHeader> = Vec.with_capacity<ps.FetchHeader>(r.1.len())
+                for i in 0..r.1.len() {
+                    out_headers.push(ps.FetchHeader { name: r.1[i].name.clone(), value: r.1[i].value.clone() })
+                }
+                ps.FetchResponse.Ok {
+                    status: r.0.to_u32(),
+                    status_text: "".clone(),
+                    headers: out_headers,
+                    body: r.2,
+                }
+            },
+        }
+    }
+}
+
+/// Wraps a plugin script with the standard Redspine JS plugin entry-point harness.
+pub fn wrap_source_js_script(script: str, ctx: SourceJsContext) -> str {
+    let ctx_json: str = std.json.encode<SourceJsContext>(ctx)
+    let b: std.text.Builder = std.text.Builder.with_capacity(script.len() + ctx_json.len() + 640u64)
+    b.push_str("const __rs_ctx_raw = Object.freeze(")
+    b.push_str(ctx_json)
+    b.push_str(");\n")
+    b.push_str("const __rs_ctx = Object.freeze(Object.assign({}, __rs_ctx_raw, { filters: JSON.parse(__rs_ctx_raw.filters || '{}') }));\n")
+    b.push_str(script)
+    b.push_str("\nconst __rs_op = __rs_ctx.op;\n")
+    b.push_str("const __rs_p = (typeof plugin === \"object\" && plugin !== null) ? plugin : null;\n")
+    b.push_str("let __rs_fn = (__rs_p && typeof __rs_p[__rs_op] === \"function\") ? __rs_p[__rs_op] : null;\n")
+    b.push_str("if (!__rs_fn && __rs_op === \"latest\" && __rs_p && typeof __rs_p.popular === \"function\") __rs_fn = __rs_p.popular;\n")
+    b.push_str("if (!__rs_fn && (__rs_op === \"popular\" || __rs_op === \"latest\") && __rs_p && typeof __rs_p.search === \"function\") __rs_fn = __rs_p.search;\n")
+    b.push_str("if (!__rs_fn && typeof globalThis[__rs_op] === \"function\") __rs_fn = globalThis[__rs_op];\n")
+    b.push_str("if (!__rs_fn) throw new Error(\"JS plugin does not export \" + __rs_op + \"(ctx)\");\n")
+    b.push_str("const __rs_res = await __rs_fn(__rs_ctx);\n")
+    b.push_str("return JSON.stringify(__rs_res === undefined || __rs_res === null ? [] : __rs_res);\n")
+    b.finish()
+}
+
+/// Runs a JS plugin script purely under PsychoScript with a supplied `ps.Host` (used by tests & live runner).
+pub fn run_source_js_with_host(
+    source_id: str,
+    script: str,
+    ctx: SourceJsContext,
+    user_agent: str,
+) -> Result<str, SourceJsError> needs { ps.Host, ps.Secrets, std.sys.Clock } {
+    let wrapped: str = wrap_source_js_script(script, ctx.clone())
+    let spec: ps.RunSpec = ps.run_spec_default()
+    spec.std = Option.Some(ps.Std { cwd: "/".clone(), user_agent: user_agent.clone() })
+    spec.globals.push(ps.Global.HostFn { name: "fetchBatch".clone() })
+    spec.globals.push(ps.Global.HostFn { name: "fetchBatchBytes".clone() })
+    spec.globals.push(ps.Global.HostFn { name: "decodeU32Ids".clone() })
+    spec.globals.push(ps.Global.HostFn { name: "decodeBTreeIds".clone() })
+    spec.limits.timeout_ms = Option.Some(SOURCE_JS_TIMEOUT_MS)
+    spec.limits.max_steps = Option.Some(SOURCE_JS_MAX_STEPS)
+    spec.limits.max_heap_bytes = Option.Some(SOURCE_JS_MAX_HEAP_BYTES)
+    spec.limits.max_output_bytes = Option.Some(SOURCE_JS_MAX_OUTPUT_BYTES)
+    spec.limits.max_result_bytes = Option.Some(SOURCE_JS_MAX_RESULT_BYTES)
+
+    let out: ps.Outcome = ps.run_pure(spec, ps.Script {
+        name: "${source_id}:${ctx.op}.js".clone(),
+        code: wrapped,
+    })
+    match out.result {
+        .Done { value } => match ps.Value.text(value) {
+            .Some(s) => Result.Ok(s),
+            .None => Result.Err(SourceJsError.Parse { detail: "JS plugin did not return a JSON string".clone() }),
+        },
+        .Failed { error } => {
+            let kind: str = error.kind.clone()
+            let msg: str = "${kind}: ${error.message}".clone()
+            if kind == "Timeout" || kind == "StepLimit" || kind == "TimeLimit" {
+                Result.Err(SourceJsError.Timeout { detail: msg })
+            } else {
+                Result.Err(SourceJsError.Runtime { detail: msg })
+            }
+        },
+    }
+}
+
+/// Runs a stored JS plugin through Redspine's allowlisted, DNS-pinned egress host bridge.
+pub fn run_source_js_live(
+    source: StoredSource,
+    desc: SourceDescriptor,
+    ctx: SourceJsContext,
+) -> Result<str, SourceJsError> needs { ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let script: str = match desc.script.clone() {
+        .Some(s) => s,
+        .None => return Result.Err(SourceJsError.Invalid { detail: "js descriptor is missing script".clone() }),
+    }
+    let ua: str = match source_user_agent(desc.clone()) {
+        .Some(v) => v,
+        .None => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".clone(),
+    }
+    let referer: Option<str> = match desc.manifest.referer.clone() {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() > 0u64 { Option.Some(t) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+    provide { JsFetchCtrlMem, RedspineJsHost, ps.InternalSecrets } {
+        JsFetchCtrl.configure(
+            source.id.clone(),
+            source.allowed_hosts.clone(),
+            ua.clone(),
+            referer,
+            SOURCE_JS_MAX_REQUESTS,
+            SOURCE_JS_MAX_TOTAL_BYTES,
+            SOURCE_FETCH_MAX_BYTES,
+            SOURCE_FETCH_TIMEOUT_MS,
+        )
+        let result = run_source_js_with_host(source.id.clone(), script, ctx, ua)
+        let conns: Vec<JsPoolConn> = JsFetchCtrl.drain_conns()
+        for pc in move conns {
+            let conn = pc.conn
+            redspine_egress_tls.keep_alive_close(mut conn)
+        }
+        result
+    }
+}
+
+fn js_val_str(obj: std.json.Value, key: str) -> str {
+    let v: std.json.Value = obj.get(key) ?? std.json.Value.Null
+    match json_scalar_string(v) {
+        .Some(s) => s.trim().clone(),
+        .None => "".clone(),
+    }
+}
+
+fn js_val_opt_f64(obj: std.json.Value, key: str) -> Option<f64> {
+    let v: std.json.Value = obj.get(key) ?? std.json.Value.Null
+    json_scalar_f64(v)
+}
+
+fn js_val_str_list(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v: std.json.Value = obj.get(key) ?? std.json.Value.Null
+    if v.is_array() {
+        let n: u64 = v.len()
+        for i in 0..n {
+            let item: std.json.Value = v.at(i) ?? std.json.Value.Null
+            match json_scalar_string(item) {
+                .Some(s) => {
+                    let t: str = s.trim().clone()
+                    if t.len() > 0u64 && !out.contains(t.clone()) { out.push(t) }
+                },
+                .None => (),
+            }
+        }
+    }
+    out
+}
+
+fn js_val_tags(obj: std.json.Value, key: str, default_group: str) -> Vec<SourceTag> {
+    let out: Vec<SourceTag> = Vec.new<SourceTag>()
+    let v: std.json.Value = obj.get(key) ?? std.json.Value.Null
+    if !v.is_array() { return out }
+    let n: u64 = v.len()
+    for i in 0..n {
+        let item: std.json.Value = v.at(i) ?? std.json.Value.Null
+        let mut_name: str = ""
+        let mut_value: str = ""
+        let mut_group: str = default_group.clone()
+        match json_scalar_string(item.clone()) {
+            .Some(s) => {
+                mut_name = s.trim().clone()
+                mut_value = mut_name.clone()
+            },
+            .None => {
+                mut_name = js_val_str(item.clone(), "name")
+                if mut_name.len() == 0u64 { mut_name = js_val_str(item.clone(), "tag") }
+                mut_value = js_val_str(item.clone(), "value")
+                let g: str = js_val_str(item.clone(), "group")
+                if g.len() > 0u64 { mut_group = g }
+            },
+        }
+        let nm: str = mut_name.trim().clone()
+        if nm.len() == 0u64 || nm.len() > 120u64 || out.len() >= 120u64 { continue }
+        let val: str = if mut_value.trim().len() > 0u64 { mut_value.trim().clone() } else { nm.clone() }
+        let mut_dup: bool = false
+        for j in 0..out.len() {
+            if out[j].name == nm && out[j].group == mut_group { mut_dup = true }
+        }
+        if !mut_dup { out.push(SourceTag { name: nm, value: val, group: mut_group }) }
+    }
+    out
+}
+
+fn parse_js_search_item_value(source_id: str, item: std.json.Value) -> Option<SourceSearchItem> {
+    let remote_id_raw: str = js_val_str(item.clone(), "id")
+    let remote_id: str = if remote_id_raw.len() > 0u64 { remote_id_raw } else { js_val_str(item.clone(), "remote_id") }
+    let title: str = js_val_str(item.clone(), "title")
+    if remote_id.len() == 0u64 || title.len() == 0u64 { return Option.None }
+    let author: str = js_val_str(item.clone(), "author")
+    let artist: str = js_val_str(item.clone(), "artist")
+    let mut_author: str = author
+    if mut_author.len() == 0u64 && artist.len() > 0u64 { mut_author = artist.clone() }
+    let cover_url_raw: str = js_val_str(item.clone(), "cover_url")
+    let cover_url: str = if cover_url_raw.len() > 0u64 { cover_url_raw } else { js_val_str(item.clone(), "cover") }
+    let summary: str = js_val_str(item.clone(), "summary")
+    let url: str = js_val_str(item.clone(), "url")
+    let status: str = js_val_str(item.clone(), "status")
+    let mut_type: str = js_val_str(item.clone(), "item_type")
+    if mut_type.len() == 0u64 { mut_type = js_val_str(item.clone(), "type") }
+    Option.Some(SourceSearchItem {
+        source_id: source_id.clone(),
+        remote_id: remote_id,
+        title: title,
+        author: mut_author,
+        cover_url: cover_url,
+        summary: summary,
+        url: url,
+        in_library: false,
+        artist: artist,
+        status: status,
+        genres: js_val_str_list(item.clone(), "genres"),
+        tags: js_val_tags(item.clone(), "tags", "Tags".clone()),
+        language: js_val_str(item.clone(), "language"),
+        item_type: mut_type,
+        published_at: js_val_str(item, "published_at"),
+    })
+}
+
+/// Parses normalized JSON array output from a JS plugin's `search`/`popular`/`latest`.
+pub fn parse_js_search_items(source_id: str, json_text: str) -> Result<Vec<SourceSearchItem>, str> {
+    let root: std.json.Value = try { std.json.decode<std.json.Value>(json_text.clone())? } catch { _ => return Result.Err("JS search result is not valid JSON".clone()) }
+    if !root.is_array() {
+        return Result.Err("JS search result must be a JSON array".clone())
+    }
+    let n: u64 = root.len()
+    let out: Vec<SourceSearchItem> = Vec.with_capacity<SourceSearchItem>(n)
+    let seen: Vec<str> = Vec.with_capacity<str>(n)
+    for i in 0..n {
+        let item: std.json.Value = root.at(i) ?? std.json.Value.Null
+        match parse_js_search_item_value(source_id.clone(), item) {
+            .Some(parsed) => {
+                if seen.contains(parsed.remote_id.clone()) { continue }
+                seen.push(parsed.remote_id.clone())
+                out.push(parsed)
+            },
+            .None => continue,
+        }
+    }
+    Result.Ok(out)
+}
+
+/// Parses a JS plugin's `detail` object (or single-element array) into a series detail.
+pub fn parse_js_detail(source_id: str, remote_id: str, json_text: str) -> Result<SourceSeriesDetail, str> {
+    let root: std.json.Value = try { std.json.decode<std.json.Value>(json_text.clone())? } catch { _ => return Result.Err("JS detail result is not valid JSON".clone()) }
+    let mut_item: std.json.Value = root.clone()
+    if root.is_array() {
+        if root.len() == 0u64 { return Result.Err("JS detail result is empty".clone()) }
+        mut_item = root.at(0u64) ?? std.json.Value.Null
+    }
+    let mut_parsed: Option<SourceSearchItem> = parse_js_search_item_value(source_id.clone(), mut_item.clone())
+    let base: SourceSearchItem = match mut_parsed {
+        .Some(v) => {
+            let p = v
+            if p.remote_id.len() == 0u64 { p.remote_id = remote_id.clone() }
+            if p.title.len() == 0u64 { p.title = remote_id.clone() }
+            p
+        },
+        .None => SourceSearchItem {
+            source_id: source_id.clone(),
+            remote_id: remote_id.clone(),
+            title: remote_id.clone(),
+            author: "".clone(),
+            cover_url: "".clone(),
+            summary: "".clone(),
+            url: "".clone(),
+        },
+    }
+    let alt_titles: str = js_val_str(mut_item.clone(), "alt_titles")
+    let content_rating: str = js_val_str(mut_item.clone(), "content_rating")
+    let external_links: str = js_val_str(mut_item.clone(), "external_links")
+    let rating: f64 = js_val_opt_f64(mut_item.clone(), "rating") ?? 0.0
+    Result.Ok(SourceSeriesDetail {
+        source_id: base.source_id,
+        remote_id: base.remote_id,
+        title: base.title,
+        author: base.author,
+        artist: base.artist,
+        status: base.status,
+        item_type: base.item_type,
+        language: base.language,
+        summary: base.summary,
+        cover_url: base.cover_url,
+        url: base.url,
+        genres: base.genres,
+        tags: base.tags,
+        published_at: base.published_at,
+        alt_titles: alt_titles,
+        content_rating: content_rating,
+        external_links: external_links,
+        rating: rating,
+    })
+}
+
+/// Parses normalized JSON array output from a JS plugin's `chapters`.
+pub fn parse_js_chapters(source_id: str, json_text: str) -> Result<Vec<SourceChapterItem>, str> {
+    let root: std.json.Value = try { std.json.decode<std.json.Value>(json_text.clone())? } catch { _ => return Result.Err("JS chapters result is not valid JSON".clone()) }
+    if !root.is_array() {
+        return Result.Err("JS chapters result must be a JSON array".clone())
+    }
+    let n: u64 = root.len()
+    let out: Vec<SourceChapterItem> = Vec.with_capacity<SourceChapterItem>(n)
+    for i in 0..n {
+        let item: std.json.Value = root.at(i) ?? std.json.Value.Null
+        let remote_id: str = js_val_str(item, "id")
+        if remote_id.len() == 0u64 { remote_id = js_val_str(item, "remote_id") }
+        if remote_id.len() == 0u64 { continue }
+        let number: f64 = js_val_opt_f64(item, "number") ?? (i + 1u64).to_f64()
+        let label: str = js_val_str(item, "label")
+        if label.len() == 0u64 { label = "Ch. ${number}" }
+        let title: str = js_val_str(item, "title")
+        let volume: Option<f64> = js_val_opt_f64(item, "volume")
+        let pub_raw: str = js_val_str(item, "published_at")
+        let published_at: Option<str> = if pub_raw.len() > 0u64 { Option.Some(pub_raw) } else { Option.None }
+        let scanlator: str = js_val_str(item, "scanlator")
+        out.push(SourceChapterItem {
+            source_id: source_id.clone(),
+            remote_id: remote_id,
+            chapter_number: number,
+            chapter_label: label,
+            title: title,
+            volume_number: volume,
+            published_at: published_at,
+            scanlator: scanlator,
+        })
+    }
+    Result.Ok(out)
+}
+
+/// Parses normalized JSON array output from a JS plugin's `pages` (strings or `{url, width?, height?}`).
+pub fn parse_js_pages(json_text: str) -> Result<Vec<SourcePageItem>, str> {
+    let root: std.json.Value = try { std.json.decode<std.json.Value>(json_text.clone())? } catch { _ => return Result.Err("JS pages result is not valid JSON".clone()) }
+    if !root.is_array() {
+        return Result.Err("JS pages result must be a JSON array".clone())
+    }
+    let n: u64 = root.len()
+    let out: Vec<SourcePageItem> = Vec.with_capacity<SourcePageItem>(n)
+    for i in 0..n {
+        let item: std.json.Value = root.at(i) ?? std.json.Value.Null
+        let url: str = match json_scalar_string(item) {
+            .Some(s) => s.trim().clone(),
+            .None => js_val_str(item, "url"),
+        }
+        if url.len() == 0u64 { continue }
+        let w: u64 = match js_val_opt_f64(item, "width") { .Some(v) => if v > 0.0 { v.to_u64() } else { 0u64 }, .None => 0u64 }
+        let h: u64 = match js_val_opt_f64(item, "height") { .Some(v) => if v > 0.0 { v.to_u64() } else { 0u64 }, .None => 0u64 }
+        out.push(SourcePageItem { index: out.len(), url: url, width: w, height: h })
+    }
+    Result.Ok(out)
+}
+
+pub fn exec_js_search(
+    source: StoredSource,
+    desc: SourceDescriptor,
+    query: str,
+    page: u64,
+    genre: str,
+    status: str,
+    order: str,
+    filters_json: str,
+) -> Result<Vec<SourceSearchItem>, SourceJsError> needs { ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let ctx: SourceJsContext = SourceJsContext {
+        op: "search".clone(),
+        query: query.clone(),
+        page: if page == 0u64 { 1u64 } else { page },
+        genre: genre.clone(),
+        status: status.clone(),
+        order: order.clone(),
+        filters_json: filters_json.clone(),
+    }
+    let raw: str = match run_source_js_live(source.clone(), desc, ctx) {
+        .Ok(s) => s,
+        .Err(e) => return Result.Err(e),
+    }
+    match parse_js_search_items(source.id.clone(), raw) {
+        .Ok(items) => Result.Ok(items),
+        .Err(d) => Result.Err(SourceJsError.Parse { detail: d }),
+    }
+}
+
+pub fn exec_js_feed(
+    source: StoredSource,
+    desc: SourceDescriptor,
+    feed: str,
+    page: u64,
+    genre: str,
+    status: str,
+    order: str,
+    filters_json: str,
+) -> Result<Vec<SourceSearchItem>, SourceJsError> needs { ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let ctx: SourceJsContext = SourceJsContext {
+        op: feed.clone(),
+        page: page,
+        genre: genre.clone(),
+        status: status.clone(),
+        order: order.clone(),
+        filters_json: filters_json.clone(),
+    }
+    let raw: str = match run_source_js_live(source.clone(), desc, ctx) {
+        .Ok(s) => s,
+        .Err(e) => return Result.Err(e),
+    }
+    match parse_js_search_items(source.id.clone(), raw) {
+        .Ok(items) => Result.Ok(items),
+        .Err(d) => Result.Err(SourceJsError.Parse { detail: d }),
+    }
+}
+
+pub fn exec_js_detail(
+    source: StoredSource,
+    desc: SourceDescriptor,
+    remote_id: str,
+    url: str,
+) -> Result<SourceSeriesDetail, SourceJsError> needs { ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let ctx: SourceJsContext = SourceJsContext {
+        op: "detail".clone(),
+        remote_id: remote_id.clone(),
+        url: url.clone(),
+    }
+    let raw: str = match run_source_js_live(source.clone(), desc, ctx) {
+        .Ok(s) => s,
+        .Err(e) => return Result.Err(e),
+    }
+    match parse_js_detail(source.id.clone(), remote_id, raw) {
+        .Ok(d) => Result.Ok(d),
+        .Err(detail) => Result.Err(SourceJsError.Parse { detail: detail }),
+    }
+}
+
+pub fn exec_js_chapters(
+    source: StoredSource,
+    desc: SourceDescriptor,
+    remote_id: str,
+) -> Result<Vec<SourceChapterItem>, SourceJsError> needs { ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let ctx: SourceJsContext = SourceJsContext {
+        op: "chapters".clone(),
+        remote_id: remote_id.clone(),
+    }
+    let raw: str = match run_source_js_live(source.clone(), desc, ctx) {
+        .Ok(s) => s,
+        .Err(e) => return Result.Err(e),
+    }
+    match parse_js_chapters(source.id.clone(), raw) {
+        .Ok(items) => Result.Ok(items),
+        .Err(d) => Result.Err(SourceJsError.Parse { detail: d }),
+    }
+}
+
+pub fn exec_js_pages(
+    source: StoredSource,
+    desc: SourceDescriptor,
+    chapter_id: str,
+    series_id: str,
+) -> Result<Vec<SourcePageItem>, SourceJsError> needs { ServerEnv, std.sys.Clock, std.tasks.Tasks, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let ctx: SourceJsContext = SourceJsContext {
+        op: "pages".clone(),
+        chapter_id: chapter_id.clone(),
+        series_id: series_id.clone(),
+    }
+    let raw: str = match run_source_js_live(source.clone(), desc, ctx) {
+        .Ok(s) => s,
+        .Err(e) => return Result.Err(e),
+    }
+    match parse_js_pages(raw) {
+        .Ok(items) => Result.Ok(items),
+        .Err(d) => Result.Err(SourceJsError.Parse { detail: d }),
+    }
+}
+
+pub fn source_js_error_detail(e: SourceJsError) -> str {
+    match e {
+        .Invalid { detail } => detail.clone(),
+        .Runtime { detail } => detail.clone(),
+        .Timeout { detail } => detail.clone(),
+        .Parse { detail } => detail.clone(),
+    }
+}
+
+pub fn source_js_problem(e: SourceJsError) -> http.Response {
+    match e {
+        .Invalid { detail } => problem_response(400u16, "Bad Request", "invalid_source", detail),
+        .Timeout { detail } => problem_response(504u16, "Gateway Timeout", "source_timeout", detail),
+        .Runtime { detail } => problem_response(502u16, "Bad Gateway", "source_js_failed", detail),
+        .Parse { detail } => problem_response(502u16, "Bad Gateway", "source_parse_failed", detail),
+    }
+}

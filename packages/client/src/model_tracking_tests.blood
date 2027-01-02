@@ -1,0 +1,849 @@
+/// model_tests (part 7).
+namespace redspine_client_tests
+
+test "external tracking opt-in gates work info sheets and persists" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "c" }
+    assert !model.app_external_tracking
+    model.open_work_info_sheet("personal".clone())
+    assert model.work_info_sheet == "personal"
+    let preq = unwrap_req(move model.outbox.take())
+    assert preq.method == "GET" && preq.path == "/api/v1/works/w1/personal" && preq.kind == redspine_client.model.Await.WorkPersonal
+    model.close_work_info_sheet()
+    assert model.work_info_sheet == ""
+    model.open_work_info_sheet("tracker".clone())
+    assert model.work_info_sheet == "" && !model.work_tracker_loading
+    model.toggle_external_tracking()
+    assert model.app_external_tracking
+    let st_req = unwrap_req(move model.outbox.take())
+    assert st_req.method == "GET" && st_req.path == "/api/v1/tracker/status" && st_req.kind == redspine_client.model.Await.TrackerStatus
+    model.on_response(200u32, "{\"providers\":[],\"linked_works\":0,\"pending_ops\":0}")
+    model.open_work_info_sheet("tracker".clone())
+    assert model.work_info_sheet == "tracker"
+    let treq = unwrap_req(move model.outbox.take())
+    assert treq.method == "GET" && treq.path == "/api/v1/tracker/works/w1" && treq.kind == redspine_client.model.Await.WorkTracker
+    let prefs = redspine_client.model.shared_reader_prefs_text(model)
+    assert prefs.contains("external_tracking=1")
+    let restored = redspine_client.model.Model {}
+    restored.apply_shared_reader_prefs_text(prefs)
+    assert restored.app_external_tracking
+    model.toggle_external_tracking()
+    assert !model.app_external_tracking && model.work_info_sheet == ""
+    assert redspine_client.model.shared_reader_prefs_text(model).contains("external_tracking=0")
+}
+
+test "previously connected AniList account migrates external tracking opt-in" {
+    let server_only = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "c" }
+    server_only.toggle_work_actions()
+    let sreq0 = unwrap_req(move server_only.outbox.take())
+    assert sreq0.path == "/api/v1/tracker/status"
+    server_only.on_response(200u32, "{\"providers\":[{\"id\":\"anilist\",\"name\":\"AniList\",\"configured\":true,\"connected\":false,\"username\":\"\",\"token_expires_at\":0}],\"linked_works\":0,\"pending_ops\":0}")
+    assert !server_only.app_external_tracking
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "c" }
+    model.toggle_work_actions()
+    assert model.work_actions_open
+    let sreq = unwrap_req(move model.outbox.take())
+    assert sreq.method == "GET" && sreq.path == "/api/v1/tracker/status" && sreq.kind == redspine_client.model.Await.TrackerStatus
+    model.on_response(200u32, "{\"providers\":[{\"id\":\"anilist\",\"name\":\"AniList\",\"configured\":true,\"connected\":true,\"username\":\"reader\",\"token_expires_at\":0}],\"linked_works\":1,\"pending_ops\":0}")
+    assert model.app_external_tracking
+    assert model.external_tracking_pref_set
+    assert redspine_client.model.shared_reader_prefs_text(model).contains("external_tracking=1")
+    model.toggle_external_tracking()
+    assert !model.app_external_tracking
+    let saved = redspine_client.model.shared_reader_prefs_text(model)
+    let restored = redspine_client.model.Model {}
+    restored.apply_shared_reader_prefs_text(saved)
+    assert restored.external_tracking_pref_set && !restored.app_external_tracking
+    restored.refresh_tracker_status()
+    restored.on_response(200u32, "{\"providers\":[{\"id\":\"anilist\",\"name\":\"AniList\",\"configured\":true,\"connected\":true,\"username\":\"reader\",\"token_expires_at\":0}],\"linked_works\":1,\"pending_ops\":0}")
+    assert !restored.app_external_tracking
+}
+
+test "tracker client flows, locale and system font scale settings" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "csrf-t" }
+    model.request_work_tracker()
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "GET" && req.path == "/api/v1/tracker/works/w1" && req.kind == redspine_client.model.Await.WorkTracker
+    model.on_response(200u32, "{\"linked\":false,\"entry\":null}")
+    assert model.work_tracker_loaded && model.work_tracker_error == "" && model.work_tracker is .Some(_)
+    model.tracker_search_query = "One Piece".clone()
+    model.search_tracker()
+    let sreq = unwrap_req(move model.outbox.take())
+    assert sreq.path == "/api/v1/tracker/search?work_id=w1&q=One%20Piece" && sreq.kind == redspine_client.model.Await.TrackerSearch
+    model.on_response(200u32, "{\"items\":[{\"remote_id\":\"1001\",\"title\":\"One Piece\",\"format\":\"MANGA\",\"total_chapters\":1100,\"cover_url\":\"\"}]}")
+    assert model.tracker_candidates.len() == 1u64 && model.tracker_candidates[0u64].remote_id == "1001"
+    model.tracker_draft_status = "reading".clone()
+    model.tracker_draft_progress = "5".clone()
+    model.tracker_draft_score = "8.5".clone()
+    model.link_tracker_candidate("1001".clone(), "One Piece".clone())
+    let lreq = unwrap_req(move model.outbox.take())
+    assert lreq.method == "POST" && lreq.path == "/api/v1/tracker/works/w1/link" && lreq.kind == redspine_client.model.Await.TrackerLink
+    assert redspine_client.model.field_u64(parse_val(lreq.body), "progress") == 5u64
+    model.on_response(201u32, "{\"id\":\"te1\",\"work_id\":\"w1\",\"provider\":\"anilist\",\"remote_id\":\"1001\",\"remote_title\":\"One Piece\",\"status\":\"reading\",\"progress\":5,\"score\":8.5,\"private_flag\":false,\"start_date\":\"\",\"finish_date\":\"\",\"synced\":true,\"last_synced_at\":1000,\"last_error\":\"\",\"conflict\":false,\"local_status\":\"reading\",\"local_score\":0,\"updated_at\":1000}")
+    assert model.work_tracker_notice == "Linked to AniList" && model.tracker_draft_progress == "5" && model.tracker_draft_score == "8.5"
+    model.tracker_draft_status = "completed".clone()
+    model.tracker_draft_progress = "12".clone()
+    model.tracker_draft_finish = "2026-12-29".clone()
+    model.save_tracker_entry()
+    let ureq = unwrap_req(move model.outbox.take())
+    assert ureq.method == "PATCH" && ureq.path == "/api/v1/tracker/works/w1" && ureq.kind == redspine_client.model.Await.TrackerUpdate
+    assert redspine_client.model.field_str(parse_val(ureq.body), "status") == "completed"
+    model.on_response(200u32, "{\"id\":\"te1\",\"work_id\":\"w1\",\"provider\":\"anilist\",\"remote_id\":\"1001\",\"remote_title\":\"One Piece\",\"status\":\"completed\",\"progress\":12,\"score\":8.5,\"private_flag\":false,\"start_date\":\"\",\"finish_date\":\"2026-12-29\",\"synced\":true,\"last_synced_at\":2000,\"last_error\":\"\",\"conflict\":true,\"local_status\":\"completed\",\"local_score\":8,\"updated_at\":2000}")
+    assert model.work_tracker_notice == "Tracker entry saved"
+    model.unlink_tracker_entry()
+    let dreq = unwrap_req(move model.outbox.take())
+    assert dreq.method == "DELETE" && dreq.path == "/api/v1/tracker/works/w1" && dreq.kind == redspine_client.model.Await.TrackerUnlink
+    model.on_response(204u32, "")
+    assert model.work_tracker_notice == "Tracker unlinked"
+    model.refresh_tracker_status()
+    let st_req = unwrap_req(move model.outbox.take())
+    assert st_req.path == "/api/v1/tracker/status" && st_req.kind == redspine_client.model.Await.TrackerStatus
+    model.on_response(200u32, "{\"providers\":[{\"id\":\"anilist\",\"name\":\"AniList\",\"configured\":true,\"connected\":false,\"username\":\"\",\"token_expires_at\":0}],\"linked_works\":0,\"pending_ops\":1}")
+    assert model.tracker_status is .Some(_)
+    model.connect_anilist()
+    let a_req = unwrap_req(move model.outbox.take())
+    assert a_req.path == "/api/v1/tracker/anilist/authorize" && a_req.kind == redspine_client.model.Await.TrackerAuthorize
+    model.on_response(200u32, "{\"url\":\"https://anilist.co/api/v2/oauth/authorize?client_id=x\",\"state\":\"s1\",\"configured\":true}")
+    assert model.want_open_url.contains("anilist.co") && model.tracker_connect_url.contains("anilist.co")
+    model.tracker_oauth_code_received("code-1".clone(), "s1".clone())
+    let t_req = unwrap_req(move model.outbox.take())
+    assert t_req.method == "POST" && t_req.path == "/api/v1/tracker/anilist/token" && t_req.kind == redspine_client.model.Await.TrackerToken
+    model.on_response(200u32, "{\"provider\":\"anilist\",\"connected\":true,\"username\":\"Tester\"}")
+    assert model.tracker_status_notice.contains("Tester")
+    let _ = unwrap_req(move model.outbox.take())
+    model.on_response(200u32, "{\"providers\":[],\"linked_works\":0,\"pending_ops\":0}")
+    model.sync_tracker_queue()
+    let sync_req = unwrap_req(move model.outbox.take())
+    assert sync_req.method == "POST" && sync_req.path == "/api/v1/tracker/sync" && sync_req.kind == redspine_client.model.Await.TrackerSync
+    model.on_response(200u32, "{\"attempted\":1,\"synced\":1,\"pending\":0,\"errors\":0}")
+    assert model.tracker_status_notice.contains("1/1")
+    let _ = unwrap_req(move model.outbox.take())
+
+    assert redspine_client.i18n.normalize_locale("es-MX".clone()) == "es"
+    assert redspine_client.i18n.tr("es".clone(), "nav.history".clone()) == "Historial"
+    assert redspine_client.i18n.tr("en".clone(), "nav.history".clone()) == "History"
+    assert !redspine_client.i18n.is_rtl_locale("es".clone())
+    assert redspine_client.i18n.is_rtl_locale("ar".clone())
+    let uim = redspine_client.model.Model { system_font_scale_milli: 1500u64 }
+    assert redspine_client.model.effective_font_scale(uim.clone()) == 1500u64
+    uim.set_use_system_font_scale(false)
+    assert redspine_client.model.effective_font_scale(uim.clone()) == 1000u64
+    uim.set_app_locale("es".clone())
+    assert uim.app_locale == "es"
+    uim.system_locale = "es-MX".clone()
+    uim.set_app_locale("system".clone())
+    assert uim.app_locale == "system" && redspine_client.model.effective_locale(uim.clone()) == "es"
+    uim.open_options_section("reader".clone())
+    assert uim.options_section == "reader"
+    uim.open_options_section("storage".clone())
+    assert uim.options_section == "storage"
+    uim.open_options_section("privacy".clone())
+    assert uim.options_section == "privacy"
+    let hits = redspine_client.model.options_search_hits("app lock".clone())
+    assert hits.len() > 0u64 && hits[0u64].section == "privacy"
+    uim.set_app_locale("es".clone())
+    let prefs = redspine_client.model.shared_reader_prefs_text(uim.clone())
+    assert prefs.contains("app_locale=es")
+    let restored = redspine_client.model.Model {}
+    restored.apply_shared_reader_prefs_text(prefs)
+    assert restored.app_locale == "es" && !restored.app_use_system_font_scale
+}test "tracked filter pull refresh haptics reselect and tracker auto sync" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "csrf-auto", work_detail_id: "w1".clone() }
+    assert m.app_pull_to_refresh && m.app_haptics
+    m.toggle_catalog_flag("tracked".clone())
+    assert m.filter_tracked
+    m.refresh_works()
+    let tr = unwrap_req(move m.outbox.take())
+    assert tr.path.contains("tracked=1")
+    m.on_response(200u32, "{\"items\":[{\"id\":\"w1\",\"title\":\"Tracked\",\"authors\":[\"A\"],\"revision\":1,\"tracked\":true,\"media_kind\":\"manga\"}],\"next_cursor\":null}")
+    assert m.works.len() == 1u64 && m.works[0u64].tracked
+    m.reselect_current()
+    let rr = unwrap_req(move m.outbox.take())
+    assert rr.method == "GET" && rr.path.contains("tracked=1")
+    m.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    m.set_app_pull_to_refresh(false)
+    assert !m.app_pull_to_refresh
+    m.set_app_haptics(true)
+    m.toggle_select_work("w1".clone())
+    assert m.want_haptic == 1u64
+    m.want_haptic = 0u64
+    m.arm_bulk_delete()
+    assert m.bulk_confirm_delete && m.want_haptic == 2u64
+    m.cancel_bulk_delete()
+
+    let auto = redspine_client.model.Model {
+        screen: redspine_client.model.Screen.WorkDetail,
+        csrf: "csrf-auto".clone(),
+        work_detail_id: "w1".clone(),
+        tracker_auto_sync: true
+    }
+    auto.work_chapters = [
+        redspine_client.model.ChapterItem { id: "c1".clone(), work_id: "w1".clone(), chapter_label: "Ch. 1".clone(), status: "finished".clone() },
+        redspine_client.model.ChapterItem { id: "c2".clone(), work_id: "w1".clone(), chapter_label: "Ch. 2".clone(), status: "unread".clone() }
+    ]
+    auto.work_tracker = Option.Some(redspine_client.model.TrackerWorkInfo {
+        linked: true,
+        entry: Option.Some(redspine_client.model.TrackerEntryInfo {
+            id: "te1".clone(), work_id: "w1".clone(), provider: "anilist".clone(), remote_id: "1001".clone(), status: "reading".clone(), progress: 0u64
+        })
+    })
+    auto.toggle_chapter_status("c2".clone(), "finished".clone())
+    let cpr = unwrap_req(move auto.outbox.take())
+    assert cpr.method == "PUT" && cpr.path == "/api/v1/works/w1/chapters/c2/progress"
+    auto.on_response(200u32, "{\"chapter_id\":\"c2\",\"work_id\":\"w1\",\"status\":\"finished\"}")
+    assert auto.tracker_draft_progress == "2"
+    let ur = unwrap_req(move auto.outbox.take())
+    assert ur.method == "PATCH" && ur.path == "/api/v1/tracker/works/w1" && ur.kind == redspine_client.model.Await.TrackerUpdate
+    assert redspine_client.model.field_u64(parse_val(ur.body), "progress") == 2u64
+
+    let prefs = redspine_client.model.shared_reader_prefs_text(m.clone())
+    assert prefs.contains("app_pull_to_refresh=0")
+    let restored = redspine_client.model.Model {}
+    restored.apply_shared_reader_prefs_text(prefs)
+    assert !restored.app_pull_to_refresh
+}
+
+test "library tab profiles default library and storage warnings" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "csrf-prof" }
+    m.catalog_sort = "title".clone()
+    m.filter_favorite = true
+    m.toggle_library_filter("lib1".clone())
+    assert m.filter_library_id == "lib1" && m.catalog_sort == "" && !m.filter_favorite
+    m.catalog_sort = "rating".clone()
+    m.filter_tag = "favorite-shelf".clone()
+    m.filter_tracked = true
+    m.toggle_library_filter("".clone())
+    assert m.filter_library_id == "" && m.catalog_sort == "title" && m.filter_favorite && m.filter_tag == ""
+    m.toggle_library_filter("lib1".clone())
+    assert m.catalog_sort == "rating" && m.filter_tag == "favorite-shelf" && m.filter_tracked
+    m.toggle_default_library("lib1".clone())
+    assert m.default_library_id == "lib1"
+    let prefs = redspine_client.model.shared_reader_prefs_text(m.clone())
+    assert prefs.contains("default_library_id=lib1") && prefs.contains("library_profile=lib:lib1")
+    let restored = redspine_client.model.Model {}
+    restored.apply_shared_reader_prefs_text(prefs)
+    assert restored.default_library_id == "lib1" && restored.library_profiles.len() == 2u64
+    restored.filter_library_id = ""
+    restored.catalog_default_checked = false
+    restored.enter_catalog()
+    assert restored.filter_library_id == "lib1" && restored.catalog_sort == "rating"
+    restored.offline.storage_free_bytes = 10_000_000u64
+    restored.offline_queue_chapter("c1".clone())
+    assert restored.offline.error.contains("Low storage space")
+    restored.offline.storage_free_bytes = 500_000_000u64
+    assert !redspine_client.model.storage_low_warning(restored) && redspine_client.model.storage_free_mb(restored) == 476u64
+    restored.offline.storage_free_bytes = 100_000_000u64
+    assert redspine_client.model.storage_low_warning(restored)
+}
+
+test "default library is forwarded on book add, import approve and source add" {
+    let mv = parse_val(redspine_client.model.work_body_full_library("T", "A", "", "", "", "", "", 0u64, "", "", "", "", "", " lib-default "))
+    assert redspine_client.model.field_str(mv, "library_id") == "lib-default"
+    let plain_v = parse_val(redspine_client.model.work_body_full("T", "A", "", "", "", "", "", 0u64, "", "", "", "", ""))
+    assert plain_v.get_view("library_id") is .None
+    let nv = parse_val(redspine_client.model.approve_new_body_library("lib-default".clone()))
+    assert redspine_client.model.field_str(nv, "mode") == "new" && redspine_client.model.field_str(nv, "library_id") == "lib-default"
+    let ev = parse_val(redspine_client.model.approve_existing_body_library("w-1".clone(), "lib-default".clone()))
+    assert redspine_client.model.field_str(ev, "mode") == "existing" && redspine_client.model.field_str(ev, "work_id") == "w-1" && redspine_client.model.field_str(ev, "library_id") == "lib-default"
+    let src = redspine_client.model.SourceSearchResult { source_id: "asura-scans".clone(), remote_id: "r1".clone(), title: "One Piece".clone(), author: "Oda".clone() }
+    let sv = parse_val(redspine_client.model.source_add_to_library_body_library(src.clone(), [], false, "lib-default".clone()))
+    assert redspine_client.model.field_str(sv, "remote_id") == "r1" && redspine_client.model.field_str(sv, "library_id") == "lib-default"
+
+    let addm = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c1".clone(), default_library_id: "lib-default".clone() }
+    addm.new_title = "Piranesi".clone()
+    addm.new_authors = "Susanna Clarke".clone()
+    addm.submit_add()
+    let areq = unwrap_req(move addm.outbox.take())
+    assert redspine_client.model.field_str(parse_val(areq.body), "library_id") == "lib-default"
+
+    let imp_body = "{\"id\":\"imp-1\",\"state\":\"needs_review\",\"title\":\"The Quiet River\",\"authors\":[\"Ursula K. Le Guin\"]}"
+    let nimp = redspine_client.model.Model { screen: redspine_client.model.Screen.Imports, csrf: "c2".clone(), default_library_id: "lib-default".clone() }
+    nimp.selected_import_id = "imp-1".clone()
+    nimp.selected_import = redspine_client.model.parse_single_import(imp_body)
+    nimp.approve_import("new", "")
+    let nreq = unwrap_req(move nimp.outbox.take())
+    assert redspine_client.model.field_str(parse_val(nreq.body), "library_id") == "lib-default"
+
+    let eimp = redspine_client.model.Model { screen: redspine_client.model.Screen.Imports, csrf: "c3".clone(), default_library_id: "lib-default".clone() }
+    eimp.selected_import_id = "imp-1".clone()
+    eimp.selected_import = redspine_client.model.parse_single_import(imp_body)
+    eimp.approve_import("existing", "w-77".clone())
+    let ereq = unwrap_req(move eimp.outbox.take())
+    assert redspine_client.model.field_str(parse_val(ereq.body), "work_id") == "w-77" && redspine_client.model.field_str(parse_val(ereq.body), "library_id") == "lib-default"
+
+    let srcm = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse, csrf: "c4".clone(), default_library_id: "lib-default".clone() }
+    srcm.source_active_id = "asura-scans".clone()
+    srcm.source_results = [src.clone()]
+    srcm.add_source_result_to_library("r1".clone())
+    let sreq = unwrap_req(move srcm.outbox.take())
+    assert redspine_client.model.field_str(parse_val(sreq.body), "library_id") == "lib-default"
+}
+
+test "library tab long-press opens manage menu and normal tap selects" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c-lib".clone() }
+    m.facets.libraries = [
+        redspine_client.model.PersonalCollection { id: "l1".clone(), kind: "library".clone(), name: "Main".clone(), work_count: 3u64 },
+        redspine_client.model.PersonalCollection { id: "l2".clone(), kind: "library".clone(), name: "Manga".clone(), work_count: 2u64 },
+    ]
+    m.facets.collections = [
+        redspine_client.model.PersonalCollection { id: "s1".clone(), kind: "collection".clone(), name: "Favorites".clone(), work_count: 1u64 },
+    ]
+    m.default_library_id = "l1".clone()
+    // Long-press opens the manage sheet for the pressed tab and suppresses the tap selection.
+    m.begin_library_tab_press("library".clone(), "l2".clone(), 10.0, 10.0)
+    let tok = m.library_tab_press_token
+    assert tok > 0u64
+    m.long_press_library_tab(tok)
+    assert m.library_manage_open && m.library_manage_kind == "library" && m.library_manage_id == "l2" && m.library_manage_name == "Manga"
+    assert m.want_haptic == 1u64
+    m.release_library_tab_press()
+    assert m.filter_library_id == ""
+    assert m.handle_back() && !m.library_manage_open
+    // A short tap selects the library tab.
+    m.begin_library_tab_press("library".clone(), "l2".clone(), 10.0, 10.0)
+    m.release_library_tab_press()
+    assert m.filter_library_id == "l2"
+    // Moving beyond the slop cancels both long-press and tap.
+    m.toggle_library_filter("".clone())
+    m.begin_library_tab_press("library".clone(), "l1".clone(), 10.0, 10.0)
+    let tok2 = m.library_tab_press_token
+    m.move_library_tab_press(40.0, 10.0)
+    m.long_press_library_tab(tok2)
+    assert !m.library_manage_open
+    m.release_library_tab_press()
+    assert m.filter_library_id == ""
+    // A stale timeout token is ignored; the newest press opens the menu.
+    m.begin_library_tab_press("collection".clone(), "s1".clone(), 4.0, 4.0)
+    let old_tok = m.library_tab_press_token
+    m.begin_library_tab_press("collection".clone(), "s1".clone(), 4.0, 4.0)
+    let new_tok = m.library_tab_press_token
+    m.long_press_library_tab(old_tok)
+    assert !m.library_manage_open
+    m.long_press_library_tab(new_tok)
+    assert m.library_manage_open && m.library_manage_kind == "collection" && m.library_manage_name == "Favorites"
+    m.close_library_manage()
+    assert !m.library_manage_open
+    // Explicit cancel clears the active press.
+    m.begin_library_tab_press("library".clone(), "l1".clone(), 1.0, 1.0)
+    m.cancel_library_tab_press()
+    m.release_library_tab_press()
+    assert m.filter_library_id == ""
+}
+
+test "storage server status, delete range and bulk delete confirmation" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, platform: redspine_client.model.Platform.AndroidApp, app_server_url: "http://127.0.0.1:8080".clone(), options: redspine_client.model.OptionsState { server_version: "0.2.150".clone() } }
+    m.open_options_section("storage".clone())
+    let req = unwrap_req(move m.outbox.take())
+    assert req.method == "GET" && req.path == "/api/v1/backup/status" && req.kind == redspine_client.model.Await.BackupStatus
+    m.on_response(200u32, "{\"database_bytes\":2097152,\"blob_bytes\":10485760,\"blob_files\":4,\"backup_command\":\"b\",\"verify_command\":\"v\",\"restore_command\":\"r\",\"backup_download_supported\":false,\"notes\":\"n\"}")
+    let sline = redspine_client.model.storage_server_line(m.clone())
+    assert sline.contains("http://127.0.0.1:8080") && sline.contains("v0.2.150") && sline.contains("connected") && sline.contains("server DB 2 MiB + blobs 10 MiB")
+    assert redspine_client.model.storage_location_line(m.clone()).contains("Android app-private files")
+    let webm = redspine_client.model.Model { screen: redspine_client.model.Screen.Options }
+    assert redspine_client.model.storage_server_line(webm.clone()).contains("web session") && redspine_client.model.storage_server_line(webm.clone()).contains("connection unavailable")
+    assert redspine_client.model.storage_location_line(webm.clone()).contains("browser/host-managed")
+    // Offline downloads: range deletion with confirmation and validation.
+    m.offline.downloads = [
+        redspine_client.model.OfflineDownload { chapter_id: "c1".clone(), work_id: "w1".clone(), label: "Ch. 1".clone(), state: "complete".clone(), total: 2u64, done: 2u64, bytes: 2048u64 },
+        redspine_client.model.OfflineDownload { chapter_id: "c2".clone(), work_id: "w1".clone(), label: "Ch. 2".clone(), state: "complete".clone(), total: 2u64, done: 2u64, bytes: 4096u64 },
+        redspine_client.model.OfflineDownload { chapter_id: "c3".clone(), work_id: "w1".clone(), label: "Ch. 3".clone(), state: "complete".clone(), total: 2u64, done: 2u64, bytes: 8192u64 },
+    ]
+    m.set_storage_range_from("0".clone())
+    m.set_storage_range_to("2".clone())
+    assert redspine_client.model.storage_range_error(m.clone()) == "Download numbers start at 1"
+    assert redspine_client.model.storage_range_valid(m.clone()) is .None
+    m.arm_storage_delete_range()
+    assert m.offline.storage_delete_confirm == "" && m.offline.error.contains("start at 1")
+    // Draft text preserves spaces while editing; range parsing trims when applying.
+    m.set_storage_range_from(" 2 ".clone())
+    m.set_storage_range_to(" 2 ".clone())
+    assert m.offline.storage_range_from == " 2 " && m.offline.storage_range_to == " 2 "
+    assert redspine_client.model.storage_range_valid(m.clone()) is .Some(_) && redspine_client.model.storage_range_error(m.clone()) == ""
+    m.set_storage_range_from("2".clone())
+    m.set_storage_range_to("1".clone())
+    assert redspine_client.model.storage_range_error(m.clone()).contains("greater than or equal")
+    m.set_storage_range_to("9".clone())
+    assert redspine_client.model.storage_range_error(m.clone()).contains("exceeds")
+    m.set_storage_range_to("3".clone())
+    assert redspine_client.model.storage_range_error(m.clone()) == ""
+    assert redspine_client.model.storage_range_valid(m.clone()) is .Some(_)
+    m.arm_storage_delete_range()
+    assert m.offline.storage_delete_confirm == "range" && m.offline.error == ""
+    m.cancel_storage_delete()
+    assert m.offline.storage_delete_confirm == "" && m.offline.downloads.len() == 3u64
+    m.offline.active_id = "c2".clone()
+    m.offline.busy = true
+    m.arm_storage_delete_range()
+    m.confirm_storage_delete()
+    assert m.offline.downloads.len() == 1u64 && m.offline.downloads[0u64].chapter_id == "c1"
+    assert m.offline.notice == "Removed 2 downloads" && m.offline.storage_delete_confirm == "" && m.offline.storage_range_from == "" && m.offline.storage_range_to == "" && m.offline.active_id == "" && !m.offline.busy
+    m.request_clear_image_cache()
+    assert m.offline.want_clear_image_cache && m.offline.downloads.len() == 1u64
+    assert m.offline_delete_range(1u64, 5u64) == 0u64
+    // Bulk delete all requires confirmation too.
+    m.offline.downloads = [
+        redspine_client.model.OfflineDownload { chapter_id: "c9".clone(), work_id: "w1".clone(), label: "Ch. 9".clone(), state: "complete".clone() },
+        redspine_client.model.OfflineDownload { chapter_id: "c10".clone(), work_id: "w1".clone(), label: "Ch. 10".clone(), state: "complete".clone() },
+    ]
+    m.arm_storage_delete_all()
+    assert m.offline.storage_delete_confirm == "all" && m.offline.downloads.len() == 2u64
+    m.confirm_storage_delete()
+    assert m.offline.downloads.len() == 0u64 && m.offline.notice == "Downloads cleared" && m.offline.storage_delete_confirm == ""
+}
+
+test "refresh override parsing paths validation and response handlers" {
+    assert redspine_client.model.refresh_override_work_path("w 1") == "/api/v1/works/w%201/refresh-override"
+    assert redspine_client.model.refresh_override_library_path("l/2") == "/api/v1/libraries/l%2F2/refresh-override"
+    let bv = parse_val(redspine_client.model.refresh_override_body(3600u64))
+    assert redspine_client.model.field_u64(bv, "interval_s") == 3600u64
+    assert redspine_client.model.parse_refresh_override_input("0") is .Some(v) && v == 0u64
+    assert redspine_client.model.parse_refresh_override_input(" 900 ") is .Some(v) && v == 900u64
+    assert redspine_client.model.parse_refresh_override_input("604800") is .Some(v) && v == 604800u64
+    assert redspine_client.model.parse_refresh_override_input("899") is .None
+    assert redspine_client.model.parse_refresh_override_input("604801") is .None
+    assert redspine_client.model.parse_refresh_override_input("abc") is .None
+    assert redspine_client.model.parse_refresh_override_response("{\"target_id\":\"w1\",\"interval_s\":1800}") is .Some(v) && v == 1800u64
+    assert redspine_client.model.parse_refresh_override_response("{}") is .None
+
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, csrf: "c-r".clone(), work_detail_id: "w1".clone() }
+    m.set_work_refresh_override_input(" 899 ")
+    assert m.work_refresh_override_input == " 899 "
+    m.save_work_refresh_override()
+    assert m.work_refresh_override_error.contains("900") && m.outbox.take() is .None
+    m.set_work_refresh_override_input("3600".clone())
+    m.save_work_refresh_override()
+    assert m.work_refresh_override_busy
+    let wreq = unwrap_req(move m.outbox.take())
+    assert wreq.method == "PUT" && wreq.path == "/api/v1/works/w1/refresh-override"
+    assert redspine_client.model.field_u64(parse_val(wreq.body), "interval_s") == 3600u64
+    m.on_response(200u32, "{\"target_id\":\"w1\",\"interval_s\":3600}")
+    assert !m.work_refresh_override_busy && m.work_refresh_override_notice == "Per-work refresh override saved" && m.work_refresh_override_input == "3600"
+    m.set_work_refresh_override_input("0".clone())
+    m.save_work_refresh_override()
+    let wreq0 = unwrap_req(move m.outbox.take())
+    m.on_response(200u32, "{\"target_id\":\"w1\",\"interval_s\":0}")
+    assert m.work_refresh_override_notice == "Per-work refresh uses the global schedule"
+
+    // Filter tag draft keeps spaces/backspace; only applying trims for requests.
+    let tm = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog }
+    tm.set_filter_tag(" my tag ".clone())
+    assert tm.filter_tag == " my tag " && tm.active_filter_count() == 1u64 && tm.has_active_filters()
+    let tpath = redspine_client.model.works_path_filtered_rich("", "".clone(), "".clone(), "".clone(), "".clone(), "".clone(), tm.filter_tag.clone(), "".clone(), "".clone(), false, false, "".clone())
+    assert tpath.contains("&tag=my%20tag") && !tpath.contains("tag=%20")
+    tm.set_filter_tag("".clone())
+    assert tm.filter_tag == "" && !tm.has_active_filters()
+
+    let lm = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c-l".clone() }
+    lm.facets.libraries = [
+        redspine_client.model.PersonalCollection { id: "l1".clone(), kind: "library".clone(), name: "Main".clone(), refresh_interval_s: 1800u64 },
+    ]
+    lm.open_library_manage("library".clone(), "l1".clone())
+    assert lm.library_manage_refresh_override == "1800"
+    lm.set_library_refresh_override_input("900".clone())
+    lm.save_library_refresh_override()
+    let lreq = unwrap_req(move lm.outbox.take())
+    assert lreq.method == "PUT" && lreq.path == "/api/v1/libraries/l1/refresh-override"
+    assert redspine_client.model.field_u64(parse_val(lreq.body), "interval_s") == 900u64
+    lm.on_response(200u32, "{\"target_id\":\"l1\",\"interval_s\":900}")
+    assert lm.library_manage_refresh_notice == "Library refresh override saved" && lm.facets.libraries[0u64].refresh_interval_s == 900u64 && !lm.library_manage_refresh_busy
+    lm.open_library_manage("collection".clone(), "s1".clone())
+    lm.set_library_refresh_override_input("900".clone())
+    lm.save_library_refresh_override()
+    assert lm.library_manage_refresh_error.contains("library") && lm.outbox.take() is .None
+    // Work detail parse carries the per-work refresh value.
+    let wd_json = "{\"id\":\"w1\",\"title\":\"Dune\",\"authors\":[\"Frank Herbert\"],\"revision\":1,\"cover_image_id\":\"\",\"cover_url\":\"\",\"cover_thumb_url\":\"\",\"cover_large_url\":\"\",\"rating\":0,\"rating_count\":0,\"refresh_interval_s\":5400}"
+    match redspine_client.model.parse_work_info(wd_json) {
+        .Some(wd) => assert wd.refresh_interval_s == 5400u64,
+        .None => assert false,
+    }
+}
+
+test "rtl locale translations and launcher shortcut model routing" {
+    assert redspine_client.i18n.normalize_locale("ar-EG".clone()) == "ar"
+    assert redspine_client.i18n.normalize_locale("he".clone()) == "ar"
+    assert redspine_client.i18n.locale_label("ar".clone()) == "العربية"
+    assert redspine_client.i18n.tr("ar".clone(), "nav.home".clone()) == "الرئيسية"
+    assert redspine_client.i18n.tr("ar".clone(), "library.search".clone()) == "ابحث في المكتبة"
+    assert redspine_client.i18n.tr("ar".clone(), "options.account".clone()) != redspine_client.i18n.tr("en".clone(), "options.account".clone())
+    assert redspine_client.i18n.tr("ar".clone(), "options.sources.desc".clone()).len() > 10u64
+    assert redspine_client.i18n.tr("es".clone(), "library.search".clone()) == "Buscar en el catálogo"
+    assert redspine_client.i18n.tr("es".clone(), "work.tab.metadata".clone()) == "Metadatos"
+    assert redspine_client.i18n.tr("es".clone(), "common.save".clone()) == "Guardar"
+    assert redspine_client.i18n.tr("en".clone(), "library.search".clone()) == "Search catalog"
+    assert redspine_client.i18n.tr("es".clone(), "storage.heading".clone()) == "Descargas sin conexión y caché"
+    assert redspine_client.i18n.tr("ar".clone(), "storage.heading".clone()) == "التنزيلات دون اتصال والذاكرة المؤقتة"
+    assert redspine_client.i18n.tr("es".clone(), "work.personal_heading".clone()) == "Tu lectura y etiquetas"
+    assert redspine_client.i18n.tr("ar".clone(), "filters.active".clone()) == "عوامل التصفية النشطة:"
+    assert redspine_client.i18n.tr("es".clone(), "filters.show".clone()) == "Mostrar"
+
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Options }
+    m.set_app_locale("ar".clone())
+    assert m.app_locale == "ar" && redspine_client.model.effective_locale(m.clone()) == "ar"
+    assert redspine_client.model.effective_rtl(m.clone())
+    let prefs = redspine_client.model.shared_reader_prefs_text(m.clone())
+    assert prefs.contains("app_locale=ar")
+    let restored = redspine_client.model.Model {}
+    restored.apply_shared_reader_prefs_text(prefs)
+    assert restored.app_locale == "ar" && redspine_client.model.effective_rtl(restored.clone())
+    m.set_app_locale("es".clone())
+    assert !redspine_client.model.effective_rtl(m.clone())
+    m.set_app_locale("xx".clone())
+    assert m.app_locale == "es"
+
+    // Shortcut targets: Search opens Library, Downloads opens Storage.
+    let sm = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "c-shortcut" }
+    sm.search_query = "dune".clone()
+    sm.add_panel_open = true
+    sm.organize_panel_open = true
+    sm.bulk_select_mode = true
+    sm.shortcut_search()
+    assert sm.screen == redspine_client.model.Screen.Catalog && sm.search_query == ""
+    assert !sm.add_panel_open && !sm.organize_panel_open && !sm.bulk_select_mode
+    sm.shortcut_downloads()
+    assert sm.screen == redspine_client.model.Screen.Options && sm.options_section == "storage"
+
+    // Continue shortcut resumes the most recent reading entry on Android.
+    let ov = unwrap_overview(redspine_client.model.parse_reading_overview("{\"counts\":{\"unread\":0,\"reading\":1,\"finished\":0,\"with_progress\":1},\"entries\":[{\"work_id\":\"w-cont\",\"title\":\"Continue Me\",\"status\":\"reading\",\"covered_units\":50,\"coord_total\":100,\"resume_seq\":2}]}"))
+    let cm = redspine_client.model.Model {
+        screen: redspine_client.model.Screen.Options,
+        platform: redspine_client.model.Platform.AndroidApp,
+        works_loaded: true,
+        overview_loaded: true,
+        overview: .Some(ov)
+    }
+    cm.shortcut_continue()
+    assert cm.screen == redspine_client.model.Screen.Dashboard
+    assert cm.read_request_id == "w-cont" && !cm.pending_shortcut_continue
+    // Without an overview entry the shortcut lands on Home instead of failing.
+    let em = redspine_client.model.Model {
+        screen: redspine_client.model.Screen.Options,
+        platform: redspine_client.model.Platform.AndroidApp,
+        works_loaded: true,
+        overview_loaded: true,
+        overview: .Some(unwrap_overview(redspine_client.model.parse_reading_overview("{\"counts\":{\"unread\":0,\"reading\":0,\"finished\":0,\"with_progress\":0},\"entries\":[]}")))
+    }
+    em.shortcut_continue()
+    assert em.screen == redspine_client.model.Screen.Dashboard && em.read_request_id == ""
+}
+
+test "explore author series and genre open clean filtered catalog views" {
+    let by_author = redspine_client.model.Model { screen: redspine_client.model.Screen.Explore, works_loaded: true, overview_loaded: true }
+    by_author.search_query = "dune".clone()
+    by_author.filter_library_id = "lib1".clone()
+    by_author.filter_genre = "Fantasy".clone()
+    by_author.media_kind_filter = "manga".clone()
+    by_author.filter_physical_only = true
+    by_author.filter_tracked = true
+    by_author.filter_unread = true
+    by_author.catalog_sort = "title".clone()
+    by_author.group_by_series = true
+    by_author.organize_panel_open = true
+    by_author.bulk_select_mode = true
+    by_author.selected_work_ids = ["w1".clone()]
+    by_author.open_author_in_library("Ursula K. Le Guin".clone())
+    assert by_author.screen == redspine_client.model.Screen.Catalog
+    assert by_author.filter_author == "Ursula K. Le Guin"
+    assert by_author.search_query == "" && by_author.filter_library_id == "" && by_author.filter_genre == ""
+    assert by_author.media_kind_filter == "" && !by_author.filter_physical_only && !by_author.filter_tracked && !by_author.filter_unread
+    assert by_author.catalog_sort == "" && !by_author.group_by_series && by_author.catalog_default_checked
+    assert !by_author.organize_panel_open && !by_author.bulk_select_mode && by_author.selected_work_ids.len() == 0u64
+    let req = unwrap_req(move by_author.outbox.take())
+    assert req.kind == redspine_client.model.Await.Works
+    assert req.path == "/api/v1/works?q=&limit=200&author=Ursula%20K.%20Le%20Guin"
+
+    let by_series = redspine_client.model.Model { screen: redspine_client.model.Screen.Explore, works_loaded: true, overview_loaded: true }
+    by_series.filter_author = "Someone".clone()
+    by_series.open_series_in_library("Earthsea".clone())
+    assert by_series.screen == redspine_client.model.Screen.Catalog && by_series.filter_series == "Earthsea" && by_series.filter_author == ""
+    let req_series = unwrap_req(move by_series.outbox.take())
+    assert req_series.path == "/api/v1/works?q=&limit=200&series=Earthsea"
+
+    let by_genre = redspine_client.model.Model { screen: redspine_client.model.Screen.Explore, works_loaded: true, overview_loaded: true }
+    by_genre.filter_series = "Old".clone()
+    by_genre.open_genre_in_library("Fantasy".clone())
+    assert by_genre.screen == redspine_client.model.Screen.Catalog && by_genre.filter_genre == "Fantasy" && by_genre.filter_series == ""
+    let req_genre = unwrap_req(move by_genre.outbox.take())
+    assert req_genre.path == "/api/v1/works?q=&limit=200&genre=Fantasy"
+}
+
+test "dashboard works query stays unfiltered while catalog filters persist" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, platform: redspine_client.model.Platform.AndroidApp, works_loaded: true, overview_loaded: true }
+    m.works_cache_key = "/api/v1/works?q=&limit=200&media_kind=old".clone()
+    m.filter_library_id = "lib1".clone()
+    m.filter_genre = "Fantasy".clone()
+    m.media_kind_filter = "manga".clone()
+    m.filter_unread = true
+    m.search_query = "dune".clone()
+    m.enter_dashboard()
+    assert m.filter_library_id == "lib1" && m.filter_genre == "Fantasy" && m.media_kind_filter == "manga" && m.filter_unread
+    assert m.search_query == "" && m.screen == redspine_client.model.Screen.Dashboard
+    let req = unwrap_req(move m.outbox.take())
+    assert req.kind == redspine_client.model.Await.Works
+    assert req.path == "/api/v1/works?q=&limit=200"
+    m.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    m.enter_catalog()
+    let req2 = unwrap_req(move m.outbox.take())
+    assert req2.kind == redspine_client.model.Await.Works
+    assert req2.path.contains("library=lib1") && req2.path.contains("genre=Fantasy") && req2.path.contains("media_kind=manga") && m.filter_unread
+}
+
+test "offline source download stores remote series and fetches through image proxy" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w-src".clone(), csrf: "csrf-src".clone(), work_detail_loaded: true }
+    model.work_detail = .Some(redspine_client.model.WorkInfo {
+        id: "w-src".clone(),
+        title: "Source Book".clone(),
+        source_id: "asura-scans".clone(),
+        remote_series_id: "series-42".clone(),
+    })
+    model.work_chapters = [
+        redspine_client.model.ChapterItem {
+            id: "c-src".clone(),
+            work_id: "w-src".clone(),
+            chapter_label: "Ch. 9".clone(),
+            source_id: "asura-scans".clone(),
+            source_chapter_id: "chapter-9".clone(),
+        },
+    ]
+    model.offline_queue_chapter("c-src")
+    let mreq = unwrap_req(move model.outbox.take())
+    assert mreq.kind == redspine_client.model.Await.OfflineManifest
+    assert mreq.method == "POST" && mreq.path == "/api/v1/sources/asura-scans/pages"
+    let mb = parse_val(mreq.body)
+    assert redspine_client.model.field_str(mb, "series_id") == "series-42" && redspine_client.model.field_str(mb, "chapter_id") == "chapter-9"
+    assert model.offline.downloads[0u64].remote_series_id == "series-42"
+    model.on_response(200u32, "{\"pages\":[{\"url\":\"https://cdn.example.com/page one.jpg\",\"width\":800,\"height\":1200}]}")
+    let preq = unwrap_req(move model.outbox.take())
+    assert preq.kind == redspine_client.model.Await.OfflinePage
+    assert preq.path.starts_with("/api/v1/sources/asura-scans/image?url=https%3A%2F%2Fcdn.example.com%2Fpage%20one.jpg")
+    let json = redspine_client.model.offline_downloads_json(model)
+    assert json.contains("\"remote_series_id\":\"series-42\"")
+    let restored = redspine_client.model.Model {}
+    restored.offline_apply_downloads(json)
+    assert restored.offline.downloads[0u64].remote_series_id == "series-42"
+}
+
+test "outbox queues more than six requests in FIFO order and reader/candidate slots stay disjoint" {
+    let ob = redspine_client.model.Outbox {}
+    for i in 0u64..10u64 {
+        let id = ob.enqueue("GET", "/api/v1/item/${i}", "", "", redspine_client.model.Await.Boot)
+        assert id == i + 1u64
+    }
+    assert ob.has_pending()
+    for i in 0u64..10u64 {
+        let r = unwrap_req(move ob.take())
+        assert r.id == i + 1u64 && r.path == "/api/v1/item/${i}"
+    }
+    assert !ob.has_pending()
+    assert redspine_client.model.READER_SLOT_BASE + redspine_client.model.READER_SLOT_WINDOW <= 60u64
+    assert redspine_client.ui.candidate_cover_slot(0u64) == 21u32
+    assert redspine_client.ui.candidate_cover_slot(13u64) == 39u32
+    assert redspine_client.ui.candidate_cover_slot(14u64) == 100u32
+}
+
+test "typed catalog page decodes works facets and cursor in one pass" {
+    let body = "{\"items\":[{\"id\":\"w1\",\"title\":\"Dune\",\"authors\":[\"Frank Herbert\",{\"name\":\"Brian Herbert\"}],\"source_id\":null,\"source_name\":null,\"revision\":2},{\"id\":\"w2\",\"title\":\"Piranesi\",\"authors\":[{\"name\":\"Susanna Clarke\"}]}],\"facets\":{\"authors\":[{\"name\":\"Frank Herbert\",\"count\":2},{\"name\":\"\"}],\"series\":[],\"genres\":[{\"name\":\"Sci-Fi\",\"count\":1}],\"libraries\":[{\"id\":\"lib-1\",\"name\":\"Main\",\"work_count\":3}],\"collections\":[{\"id\":\"col-1\",\"name\":\"Favorites\",\"work_ids\":[\"w1\"]}]},\"next_cursor\":\"cursor-2\"}"
+    let page = match redspine_client.model.parse_catalog_page(body) {
+        .Some(p) => p,
+        .None => { assert false; redspine_client.model.CatalogPageData {} }
+    }
+    let items: Vec<redspine_client.model.Work> = match page.items {
+        .Some(v) => v,
+        .None => { assert false; [] }
+    }
+    assert items.len() == 2u64
+    assert items[0u64].title == "Dune" && items[0u64].revision == 2u64
+    assert items[0u64].authors.len() == 2u64 && items[0u64].authors[1u64] == "Brian Herbert"
+    assert items[0u64].source_id == "" && items[0u64].source_name == ""
+    assert items[1u64].authors[0u64] == "Susanna Clarke"
+    let facets = match page.facets {
+        .Some(f) => f,
+        .None => { assert false; redspine_client.model.CatalogFacets {} }
+    }
+    assert facets.authors.len() == 1u64 && facets.authors[0u64].name == "Frank Herbert" && facets.authors[0u64].count == 2u64
+    assert facets.genres.len() == 1u64 && facets.genres[0u64].name == "Sci-Fi"
+    assert facets.libraries.len() == 1u64 && facets.libraries[0u64].work_count == 3u64
+    assert facets.collections.len() == 1u64 && facets.collections[0u64].work_ids[0u64] == "w1"
+    assert page.next_cursor == .Some("cursor-2")
+    let minimal = match redspine_client.model.parse_catalog_page("{\"items\":[]}") {
+        .Some(p) => p,
+        .None => { assert false; redspine_client.model.CatalogPageData {} }
+    }
+    assert minimal.items is .Some
+    assert minimal.facets is .None && minimal.next_cursor is .None
+}
+
+test "typed works parser falls back cleanly on sparse mixed lists and null sources" {
+    let items = unwrap_works(move redspine_client.model.parse_works("{\"items\":[null,3,{},\"x\",{\"id\":\"w1\",\"title\":\"Keep\",\"authors\":[\"A\",4,{\"name\":\"B\"},{\"name\":\"\"}],\"source_id\":null,\"source_name\":null}]}"))
+    assert items.len() == 1u64
+    assert items[0u64].title == "Keep"
+    assert items[0u64].authors.len() == 2u64 && items[0u64].authors[0u64] == "A" && items[0u64].authors[1u64] == "B"
+    assert items[0u64].source_id == "" && items[0u64].source_name == ""
+    assert redspine_client.model.parse_works("{\"items\":null}") is .None
+}
+
+test "typed source feed decodes items and page from one body" {
+    let body = "{\"source_id\":\"manga-a\",\"page\":3,\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r1\",\"title\":\"Dune\",\"genres\":[\"Action\"]},{\"source_id\":\"manga-a\",\"title\":\"Skip\"}]}"
+    let (items, page) = redspine_client.model.parse_source_feed(body)
+    assert items.len() == 1u64 && items[0u64].remote_id == "r1" && items[0u64].genres[0u64] == "Action"
+    assert page == .Some(3u64)
+    let (empty, no_page) = redspine_client.model.parse_source_feed("{\"source_id\":\"x\",\"items\":[]}")
+    assert empty.len() == 0u64 && no_page is .None
+    let (mixed, zero_page) = redspine_client.model.parse_source_feed("{\"items\":[null,3,{}],\"page\":0}")
+    assert mixed.len() == 0u64 && zero_page is .None
+    let (bad, bad_page) = redspine_client.model.parse_source_feed("not json")
+    assert bad.len() == 0u64 && bad_page is .None
+}
+
+test "typed progress responses keep old values when fields are missing or malformed" {
+    let model = redspine_client.model.Model {
+        screen: redspine_client.model.Screen.WorkDetail,
+        work_detail_id: "w1".clone(),
+        csrf: "c".clone(),
+        work_chapters_loaded: true,
+        work_chapters_loading: true,
+        work_chapters: [redspine_client.model.ChapterItem {
+            id: "c1".clone(),
+            work_id: "w1".clone(),
+            status: "reading".clone(),
+            page_index: 4u64,
+            page_total: 20u64,
+            scroll_y: 120.0,
+        }],
+    }
+    model.chapter_pending_id = "c1".clone()
+    model.chapter_pending_status = "finished".clone()
+    model.outbox.active_kind = redspine_client.model.Await.ChapterProgress
+    model.on_response(200u32, "{\"chapter_id\":\"c1\",\"status\":\"finished\"}")
+    assert model.work_chapters[0u64].status == "finished"
+    assert model.work_chapters[0u64].page_index == 4u64 && model.work_chapters[0u64].page_total == 20u64
+    assert model.work_chapters[0u64].scroll_y > 119.99 && model.work_chapters[0u64].scroll_y < 120.01
+    model.chapter_pending_id = "c1".clone()
+    model.chapter_pending_status = "finished".clone()
+    model.outbox.active_kind = redspine_client.model.Await.ChapterProgress
+    model.on_response(200u32, "not json")
+    assert model.work_chapters[0u64].page_index == 4u64 && model.work_chapters[0u64].page_total == 20u64
+
+    let reader = redspine_client.model.Model {
+        screen: redspine_client.model.Screen.WorkDetail,
+        work_detail_id: "w1".clone(),
+        csrf: "c".clone(),
+        work_chapters: [redspine_client.model.ChapterItem {
+            id: "c1".clone(),
+            work_id: "w1".clone(),
+            status: "reading".clone(),
+            page_index: 1u64,
+            page_total: 5u64,
+            scroll_y: 10.0,
+        }],
+    }
+    reader.reader_progress_sending_chapter_id = "c1".clone()
+    reader.outbox.active_kind = redspine_client.model.Await.ReaderProgress
+    reader.on_response(200u32, "{\"chapter_id\":\"c1\",\"status\":\"finished\"}")
+    assert reader.work_chapters[0u64].status == "finished"
+    assert reader.work_chapters[0u64].page_index == 1u64 && reader.work_chapters[0u64].page_total == 5u64
+    reader.reader_progress_sending_chapter_id = "c1".clone()
+    reader.outbox.active_kind = redspine_client.model.Await.ReaderProgress
+    reader.on_response(200u32, "not json")
+    assert reader.work_chapters[0u64].status == "finished"
+    assert reader.work_chapters[0u64].page_index == 1u64 && reader.work_chapters[0u64].page_total == 5u64
+}
+
+test "source schema v2 filters parse and serialize selections" {
+    let body = "{\"items\":[{\"id\":\"s1\",\"name\":\"Schema\",\"enabled\":true,\"has_detail\":true,\"saved_filters\":[{\"key\":\"language\",\"values\":[\"fr\"]}],\"filters\":{\"fields\":[{\"key\":\"language\",\"label\":\"Language\",\"kind\":\"select\",\"default\":\"en\",\"param\":\"lang\",\"options\":[{\"label\":\"English\",\"value\":\"en\"},{\"label\":\"French\",\"value\":\"fr\"}]},{\"key\":\"tags\",\"label\":\"Tags\",\"kind\":\"tristate\",\"options\":[{\"label\":\"Action\",\"value\":\"action\",\"group\":\"Genre\"},{\"label\":\"Sci-Fi\",\"value\":\"scifi\",\"group\":\"Genre\"}]},{\"key\":\"note\",\"label\":\"Note\",\"kind\":\"multi_text\"},{\"key\":\"adult\",\"label\":\"Adult\",\"kind\":\"switch\"}]}}]}"
+    let items = redspine_client.model.parse_sources(body)
+    assert items.len() == 1u64 && items[0u64].has_detail && items[0u64].saved_filters.len() == 1u64
+    assert items[0u64].filters.fields.len() == 4u64
+    assert items[0u64].filters.fields[0u64].default_value == "en" && items[0u64].filters.fields[0u64].param == "lang"
+    assert items[0u64].filters.fields[1u64].kind == "tristate" && items[0u64].filters.fields[1u64].options[0u64].group == "Genre"
+
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse, csrf: "c".clone() }
+    model.sources = items
+    model.source_active_id = "s1".clone()
+    model.source_browse_tab = "popular".clone()
+    assert redspine_client.model.source_filters_available(model)
+    assert redspine_client.model.active_source_filter_count(model) == 1u64
+    model.toggle_source_filter_sheet()
+    assert model.source_filter_sheet_open
+    model.apply_source_filter_select("language".clone(), "fr".clone())
+    model.toggle_source_filter_option("tags".clone(), "action".clone())
+    model.cycle_source_filter_exclusion("tags".clone(), "action".clone())
+    assert redspine_client.model.active_source_filter_count(model) == 2u64
+    let summary = redspine_client.model.active_source_filters_summary(model)
+    assert summary.contains("Language: French") && summary.contains("exclude Action")
+    model.begin_source_filter_text("note".clone())
+    model.update_source_filter_text_draft("kinetic".clone())
+    model.commit_source_filter_text()
+    model.update_source_filter_text_draft("sci".clone())
+    model.update_source_filter_text_draft("sci-fi".clone())
+    model.commit_source_filter_text()
+    model.toggle_source_filter_bool("adult".clone())
+    assert redspine_client.model.active_source_filter_count(model) == 4u64
+    model.source_search_query = "dune".clone()
+    model.search_source()
+    let req = unwrap_req(move model.outbox.take())
+    assert req.kind == redspine_client.model.Await.SourceSearch
+    assert req.body.contains("\"filters\"") && req.body.contains("\"key\":\"language\"") && req.body.contains("\"fr\"")
+    assert req.body.contains("\"exclude\":[\"action\"]") && req.body.contains("\"enabled\":true") && req.body.contains("\"sci-fi\"")
+    model.on_response(200u32, "{\"source_id\":\"s1\",\"items\":[]}")
+    model.source_browse_tab = "popular".clone()
+    model.source_filter_sheet_open = true
+    model.apply_source_filters()
+    let feed_req = unwrap_req(move model.outbox.take())
+    let save_req = unwrap_req(move model.outbox.take())
+    assert feed_req.kind == redspine_client.model.Await.SourcePopular
+    assert save_req.kind == redspine_client.model.Await.SourceFiltersSave
+    assert save_req.method == "PUT" && save_req.path == "/api/v1/sources/s1/filters" && save_req.body.contains("\"filters\"")
+}
+
+test "source detail fetch merges metadata and tag clicks run filters or search" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse, csrf: "c".clone() }
+    model.sources = [redspine_client.model.SourcePluginItem {
+        id: "s1".clone(), name: "Schema".clone(), enabled: true, has_detail: true,
+        filters: redspine_client.model.SourceFilterSpec { fields: [redspine_client.model.SourceFilterDef { key: "tags".clone(), label: "Tags".clone(), kind: "tristate".clone(), options: [redspine_client.model.SourceFilterChoice { label: "Sci-Fi".clone(), value: "scifi".clone() }] }] },
+    }]
+    model.source_active_id = "s1".clone()
+    model.source_results = [redspine_client.model.SourceSearchResult { source_id: "s1".clone(), remote_id: "r1".clone(), title: "Thin Card".clone(), author: "".clone(), cover_url: "".clone(), summary: "".clone(), url: "https://example.com/r1".clone() }]
+    model.select_source_result("r1".clone())
+    let ch_req = unwrap_req(move model.outbox.take())
+    assert ch_req.kind == redspine_client.model.Await.SourceChapters
+    let d_req = unwrap_req(move model.outbox.take())
+    assert d_req.kind == redspine_client.model.Await.SourceDetail && d_req.path == "/api/v1/sources/s1/details"
+    assert d_req.body.contains("\"remote_id\":\"r1\"") && d_req.body.contains("\"url\":\"https://example.com/r1\"")
+    model.on_response(200u32, "{\"source_id\":\"s1\",\"cached\":false,\"detail\":{\"source_id\":\"s1\",\"remote_id\":\"r1\",\"title\":\"Rich Detail\",\"author\":\"Ada\",\"artist\":\"Artist\",\"status\":\"ongoing\",\"item_type\":\"manhwa\",\"language\":\"en\",\"summary\":\"Full\",\"genres\":[\"Action\"],\"tags\":[{\"name\":\"Sci-Fi\",\"value\":\"scifi\",\"group\":\"Theme\"}],\"alt_titles\":\"Alt\",\"content_rating\":\"safe\",\"external_links\":\"https://example.com/x\",\"rating\":8.5}}")
+    assert model.source_detail is .Some(_)
+    let merged = redspine_client.model.source_effective_item(model.clone(), model.source_results[0u64].clone())
+    assert merged.title == "Rich Detail" && merged.author == "Ada" && merged.item_type == "manhwa"
+    assert merged.tags.len() == 1u64 && merged.tags[0u64].name == "Sci-Fi" && merged.alt_titles == "Alt"
+
+    model.activate_source_tag("Sci-Fi".clone(), "scifi".clone())
+    assert model.source_selected_remote_id == "" && model.source_detail is .None
+    let feed = unwrap_req(move model.outbox.take())
+    assert feed.kind == redspine_client.model.Await.SourcePopular && feed.body.contains("\"scifi\"")
+    model.on_response(200u32, "{\"source_id\":\"s1\",\"feed\":\"popular\",\"page\":1,\"items\":[]}")
+    model.activate_source_tag("Other".clone(), "female:anal".clone())
+    let search = unwrap_req(move model.outbox.take())
+    assert search.kind == redspine_client.model.Await.SourceSearch && search.body.contains("\"query\":\"female:anal\"")
+}
+
+test "source add-to-library sends merged detail metadata and catalog tag filter works" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.SourceBrowse, csrf: "c".clone() }
+    model.sources = [redspine_client.model.SourcePluginItem { id: "s1".clone(), name: "Schema".clone(), enabled: true }]
+    model.source_active_id = "s1".clone()
+    model.source_results = [redspine_client.model.SourceSearchResult { source_id: "s1".clone(), remote_id: "r1".clone(), title: "Thin".clone(), author: "Ada".clone(), cover_url: "".clone(), summary: "".clone(), url: "https://example.com/r1".clone() }]
+    model.source_detail = .Some(redspine_client.model.SourceSeriesDetail { source_id: "s1".clone(), remote_id: "r1".clone(), title: "Rich".clone(), author: "Ada".clone(), artist: "Artist".clone(), status: "ongoing".clone(), item_type: "manhwa".clone(), language: "en".clone(), summary: "Full".clone(), genres: ["Action".clone()], tags: [redspine_client.model.SourceTag { name: "Sci-Fi".clone(), value: "scifi".clone(), group: "Theme".clone() }], alt_titles: "Alt".clone(), content_rating: "safe".clone(), external_links: "https://example.com/x".clone() })
+    model.source_detail_remote_id = "r1".clone()
+    model.add_source_result_to_library("r1".clone())
+    let req = unwrap_req(move model.outbox.take())
+    assert req.kind == redspine_client.model.Await.SourceAddToLibrary
+    assert req.body.contains("\"title\":\"Rich\"") && req.body.contains("\"tags\":[{\"name\":\"Sci-Fi\",\"value\":\"scifi\",\"group\":\"Theme\"}]")
+    assert req.body.contains("\"item_type\":\"manhwa\"") && req.body.contains("\"alt_titles\":\"Alt\"") && req.body.contains("\"external_links\":\"https://example.com/x\"")
+
+    let wd = redspine_client.model.parse_work_info("{\"id\":\"w1\",\"title\":\"Rich\",\"authors\":[\"Ada\"],\"genres\":[\"Action\"],\"item_type\":\"manhwa\",\"source_tags\":[{\"name\":\"Sci-Fi\",\"value\":\"scifi\",\"group\":\"Theme\"}]}")
+    assert wd is .Some(_)
+    let wi = match wd { .Some(v) => v, .None => redspine_client.model.WorkInfo {} }
+    assert wi.item_type == "manhwa" && wi.source_tags.len() == 1u64 && wi.source_tags[0u64].group == "Theme"
+    let lib = redspine_client.model.Model { screen: redspine_client.model.Screen.Explore, works_loaded: true, overview_loaded: true }
+    lib.open_tag_in_library("Sci-Fi".clone())
+    assert lib.screen == redspine_client.model.Screen.Catalog && lib.filter_tag == "Sci-Fi"
+    let wreq = unwrap_req(move lib.outbox.take())
+    assert wreq.path.contains("tag=Sci-Fi")
+}

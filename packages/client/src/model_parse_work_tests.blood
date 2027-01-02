@@ -1,0 +1,874 @@
+/// model_tests (part 3).
+namespace redspine_client_tests
+
+test "web metadata candidates parse expanded fields and fill the add form" {
+    let body = "{\"candidates\":[{\"source\":\"hardcover\",\"source_ref\":\"hc:dune\",\"title\":\"Dune\",\"subtitle\":\"Deluxe\",\"authors\":[\"Frank Herbert\"],\"description\":\"A desert planet.\",\"publish_year\":1965,\"published_date\":\"1965-08-01\",\"publishers\":[\"Ace Books\"],\"language\":\"en\",\"page_count\":412,\"isbn10\":\"0441013597\",\"isbn13\":\"9780441013593\",\"genres\":[\"Science Fiction\",\"Fiction\"],\"series_name\":\"Dune Chronicles\",\"series_position\":\"1\",\"cover_url\":\"https://assets.hardcover.app/cover.jpg\"}]}"
+    let list = redspine_client.model.parse_lookup(body)
+    assert list is .Some(_)
+    let items: Vec<redspine_client.model.MetadataCandidate> = match list { .Some(v) => v, .None => { assert false; [] } }
+    assert items.len() == 1u64
+    let c = items[0u64].clone()
+    assert c.source == "hardcover" && c.description == "A desert planet." && c.published_date == "1965-08-01"
+    assert c.language == "en" && c.page_count == 412u64 && c.isbn10 == "0441013597" && c.isbn13 == "9780441013593"
+    assert c.genres.len() == 2u64 && c.series_name == "Dune Chronicles" && c.series_position == "1"
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c", lookup_candidates: items }
+    model.use_candidate(0u64)
+    assert model.new_title == "Dune" && model.new_subtitle == "Deluxe" && model.new_authors == "Frank Herbert"
+    assert model.new_description == "A desert planet." && model.new_publisher == "Ace Books"
+    assert model.new_published_date == "1965-08-01" && model.new_language == "en" && model.new_page_count == "412"
+    assert model.new_isbn10 == "0441013597" && model.new_isbn13 == "9780441013593"
+    assert model.new_series == "Dune Chronicles" && model.new_series_position == "1"
+    assert model.new_genres == "Science Fiction, Fiction" && model.add_details_open
+}
+
+test "web options saves provider keys without exposing them" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, user_name: "luis", csrf: "csrf-opt" }
+    model.options.acq_enabled = false
+    model.options.irc_host = "irc.example"
+    model.options.irc_port = "6697"
+    model.options.irc_channel = "#ebooks"
+    model.options.irc_bot = "search"
+    model.options.irc_nick = "Redspine"
+    model.options.irc_timeout_ms = "15000"
+    model.options.googlebooks_key = "gb-secret"
+    model.options.hardcover_key = "hc-secret"
+    model.save_options()
+    let req = unwrap_req(move model.outbox.take())
+    let body = parse_val(req.body)
+    assert redspine_client.model.field_str(body, "google_books_api_key") == "gb-secret"
+    assert redspine_client.model.field_str(body, "hardcover_api_key") == "hc-secret"
+    assert redspine_client.model.field_bool(body, "amazon_enabled") && redspine_client.model.field_bool(body, "goodreads_enabled")
+    model.on_response(200u32, "{\"acquisition_enabled\":false,\"acquisition_ready\":false,\"acquisition_source\":\"disabled\",\"irc_host\":\"irc.example\",\"irc_port\":6697,\"irc_channel\":\"#ebooks\",\"irc_bot\":\"search\",\"irc_nick\":\"Redspine\",\"irc_ca_file\":\"\",\"irc_timeout_ms\":15000,\"metadata_openlibrary\":true,\"metadata_googlebooks_configured\":true,\"metadata_hardcover_configured\":true,\"metadata_fixture\":false}")
+    assert model.options_notice == "Options saved"
+    assert model.options.meta_googlebooks && model.options.meta_hardcover
+    assert model.options.googlebooks_key == "" && model.options.hardcover_key == ""
+}
+
+test "web organization filters, facets and collection actions" {
+    let p = redspine_client.model.works_path_filtered("dune", "lib1", "shelf1", "Frank Herbert", "Dune Chronicles", "Science Fiction", "4.0", "rating", false, false)
+    assert p == "/api/v1/works?q=dune&limit=200&library=lib1&collection=shelf1&author=Frank%20Herbert&series=Dune%20Chronicles&genre=Science%20Fiction&min_rating=4.0&sort=rating"
+    assert redspine_client.model.works_path_filtered("", "", "", "", "", "", "", "", true, false) == "/api/v1/works?q=&limit=200&has_file=1"
+    assert redspine_client.model.works_path_filtered("", "", "", "", "", "", "", "", false, true) == "/api/v1/works?q=&limit=200&physical=1"
+
+    let body = "{\"items\":[{\"id\":\"w1\",\"title\":\"Dune\",\"authors\":[\"Frank Herbert\"],\"revision\":1,\"series_name\":\"Dune Chronicles\",\"genres\":[\"Science Fiction\"],\"rating\":4.55,\"rating_count\":2000}],\"next_cursor\":null,\"facets\":{\"authors\":[{\"name\":\"Frank Herbert\",\"count\":1}],\"series\":[{\"name\":\"Dune Chronicles\",\"count\":1}],\"genres\":[{\"name\":\"Science Fiction\",\"count\":1},{\"name\":\"Fantasy\",\"count\":2}],\"libraries\":[{\"id\":\"lib1\",\"kind\":\"library\",\"name\":\"My Library\",\"description\":\"\",\"sort_order\":0,\"work_count\":1,\"work_ids\":[\"w1\"]}],\"collections\":[{\"id\":\"shelf1\",\"kind\":\"collection\",\"name\":\"Favorites\",\"description\":\"\",\"sort_order\":0,\"work_count\":0,\"work_ids\":[]}]}}"
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c", works_loaded: true }
+    model.refresh_works()
+    let req = unwrap_req(move model.outbox.take())
+    assert req.path == "/api/v1/works?q=&limit=200"
+    model.on_response(200u32, body)
+    assert model.works.len() == 1u64
+    assert model.works[0].series_name == "Dune Chronicles"
+    assert model.works[0].genres.len() == 1u64 && model.works[0].genres[0] == "Science Fiction"
+    assert model.works[0].rating > 4.5 && model.works[0].rating < 4.6 && model.works[0].rating_count == 2000u64
+    assert model.facets_loaded && model.facets.authors.len() == 1u64 && model.facets.genres.len() == 2u64
+    assert model.facets.libraries.len() == 1u64 && model.facets.collections.len() == 1u64
+    assert redspine_client.model.collection_contains(model.facets.libraries[0].clone(), "w1")
+    assert !redspine_client.model.collection_contains(model.facets.collections[0].clone(), "w1")
+
+    model.toggle_genre_filter("Fantasy")
+    let greq = unwrap_req(move model.outbox.take())
+    assert greq.path == "/api/v1/works?q=&limit=200&genre=Fantasy"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    assert model.filter_genre == "Fantasy"
+    assert redspine_client.model.Model.has_active_filters(model.clone())
+    model.toggle_genre_filter("Fantasy")
+    let greq2 = unwrap_req(move model.outbox.take())
+    assert greq2.path == "/api/v1/works?q=&limit=200"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    assert model.filter_genre == ""
+    assert !redspine_client.model.Model.has_active_filters(model.clone())
+
+    model.toggle_library_filter("lib1")
+    let lreq = unwrap_req(move model.outbox.take())
+    assert lreq.path == "/api/v1/works?q=&limit=200&library=lib1"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    model.toggle_min_rating_filter("4.5")
+    let rreq = unwrap_req(move model.outbox.take())
+    assert rreq.path == "/api/v1/works?q=&limit=200&library=lib1&min_rating=4.5"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    model.set_catalog_sort("rating")
+    let sreq = unwrap_req(move model.outbox.take())
+    assert sreq.path == "/api/v1/works?q=&limit=200&library=lib1&min_rating=4.5&sort=rating"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    model.clear_catalog_filters()
+    let creq = unwrap_req(move model.outbox.take())
+    assert creq.path == "/api/v1/works?q=&limit=200"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+
+    // Create a shelf and refresh catalog (server returns the collection view).
+    model.toggle_organize_panel()
+    assert model.organize_panel_open
+    model.set_new_collection_name("Favorites")
+    model.create_personal_collection("collection")
+    let post = unwrap_req(move model.outbox.take())
+    assert post.method == "POST" && post.path == "/api/v1/collections"
+    assert redspine_client.model.field_str(parse_val(post.body), "name") == "Favorites"
+    model.on_response(201u32, "{\"id\":\"shelf2\",\"kind\":\"collection\",\"name\":\"Favorites\",\"description\":\"\",\"sort_order\":0,\"work_count\":0,\"work_ids\":[]}")
+    assert !model.organize_busy && model.organize_error == "" && model.organize_notice == "Saved Favorites"
+    assert model.new_collection_name == ""
+    assert model.facets.collections.len() == 2u64
+    let refresh = unwrap_req(move model.outbox.take())
+    assert refresh.path == "/api/v1/works?q=&limit=200"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+
+    // Add a work to a shelf from WorkDetail without reloading the catalog.
+    let detail = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, csrf: "c", work_detail_id: "w1" }
+    detail.facets = match redspine_client.model.parse_facets(body) { .Some(f) => f, .None => { assert false; redspine_client.model.CatalogFacets {} } }
+    detail.set_work_collection("collection".clone(), "shelf1".clone(), "w1".clone(), true)
+    let ireq = unwrap_req(move detail.outbox.take())
+    assert ireq.method == "POST" && ireq.path == "/api/v1/collections/shelf1/items"
+    let ib = parse_val(ireq.body)
+    assert redspine_client.model.field_str(ib, "work_id") == "w1" && redspine_client.model.field_bool(ib, "present")
+    detail.on_response(200u32, "{\"id\":\"shelf1\",\"kind\":\"collection\",\"name\":\"Favorites\",\"description\":\"\",\"sort_order\":0,\"work_count\":1,\"work_ids\":[\"w1\"]}")
+    assert detail.organize_notice == "Added to shelf"
+    assert redspine_client.model.collection_contains(detail.facets.collections[0].clone(), "w1")
+    assert detail.outbox.first.is_none()
+
+    detail.delete_personal_collection("collection".clone(), "shelf1".clone())
+    let dreq = unwrap_req(move detail.outbox.take())
+    assert dreq.method == "DELETE" && dreq.path == "/api/v1/collections/shelf1"
+    detail.on_response(204u32, "")
+    assert detail.organize_notice == "Collection deleted"
+    assert detail.facets.collections.len() == 0u64
+    assert detail.outbox.first.is_none()
+
+    // Server errors surface on the organization panel.
+    detail.set_new_collection_name("Favorites")
+    detail.create_personal_collection("collection")
+    let _ = unwrap_req(move detail.outbox.take())
+    detail.on_response(409u32, "{\"code\":\"collection_name_conflict\",\"detail\":\"duplicate name\"}")
+    assert !detail.organize_busy && detail.organize_error.contains("duplicate name")
+}
+
+test "physical read status toggles with PATCH and updates local state" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, csrf: "csrf-phys", work_detail_id: "w1" }
+    model.work_reading = .Some(redspine_client.model.WorkReading { work_id: "w1".clone(), read_status: "unread".clone() })
+    model.set_physical_read_status("maybe")
+    assert model.physical_read_error.contains("read or unread")
+    assert model.outbox.first.is_none()
+    model.physical_read_error = ""
+    model.set_physical_read_status("read")
+    assert model.physical_read_busy
+    let req = unwrap_req(move model.outbox.take())
+    assert req.method == "PATCH" && req.path == "/api/v1/works/w1/read-status" && req.csrf == "csrf-phys"
+    assert req.kind == redspine_client.model.Await.ReadStatus
+    assert redspine_client.model.field_str(parse_val(req.body), "status") == "read"
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"status\":\"read\"}")
+    assert !model.physical_read_busy && model.physical_read_error == "" && model.physical_read_notice == "Marked as read"
+    let rd = model.work_reading.clone()
+    if rd is .Some(r) { assert r.read_status == "read" } else { assert false }
+    model.set_physical_read_status("unread")
+    let req2 = unwrap_req(move model.outbox.take())
+    assert redspine_client.model.field_str(parse_val(req2.body), "status") == "unread"
+    model.on_response(200u32, "{\"work_id\":\"w1\",\"status\":\"unread\"}")
+    assert model.physical_read_notice == "Marked as unread"
+    let rd2 = model.work_reading.clone()
+    if rd2 is .Some(r) { assert r.read_status == "unread" } else { assert false }
+    model.set_physical_read_status("read")
+    let _ = unwrap_req(move model.outbox.take())
+    model.on_response(422u32, "{\"code\":\"validation_failed\",\"detail\":\"status must be read or unread\"}")
+    assert !model.physical_read_busy && model.physical_read_error.contains("status must be read or unread")
+    let legacy = redspine_client.model.parse_work_reading("{\"work_id\":\"w1\"}")
+    if legacy is .Some(r) { assert r.read_status == "unread" } else { assert false }
+    let read = redspine_client.model.parse_work_reading("{\"work_id\":\"w1\",\"read_status\":\"read\"}")
+    if read is .Some(r) { assert r.read_status == "read" } else { assert false }
+}
+
+test "quick files-only filter toggles and clears" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c", works_loaded: true }
+    model.toggle_has_file_filter()
+    assert model.filter_has_file && redspine_client.model.Model.has_active_filters(model.clone())
+    let req = unwrap_req(move model.outbox.take())
+    assert req.path == "/api/v1/works?q=&limit=200&has_file=1"
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    model.toggle_has_file_filter()
+    let req2 = unwrap_req(move model.outbox.take())
+    assert req2.path == "/api/v1/works?q=&limit=200" && !model.filter_has_file
+    model.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    model.filter_has_file = true
+    model.clear_catalog_filters()
+    let req3 = unwrap_req(move model.outbox.take())
+    assert req3.path == "/api/v1/works?q=&limit=200" && !model.filter_has_file
+}
+
+test "opening catalog panels resets scroll revision so panels stay in view" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, works_loaded: true }
+    let rev = model.view_rev
+    model.toggle_organize_panel()
+    assert model.organize_panel_open && model.view_rev == rev + 1u64
+    model.toggle_organize_panel()
+    assert !model.organize_panel_open && model.view_rev == rev + 1u64
+    model.manage_mode = true
+    model.toggle_add_panel()
+    assert model.add_panel_open && model.view_rev == rev + 2u64
+    model.toggle_add_panel()
+    assert !model.add_panel_open && model.view_rev == rev + 2u64
+}
+
+test "design 11 retires manage mode gate and adds Explore and media filters" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, works_loaded: true }
+    assert model.manage_mode
+    model.enter_catalog()
+    model.toggle_add_panel()
+    assert model.add_panel_open
+    model.toggle_work_edit()
+    assert model.work_edit_open
+    model.toggle_options_edit()
+    assert model.options_edit_open
+    model.selected_copy_id = "copy1".clone()
+    model.delete_confirm = true
+    model.toggle_manage_mode()
+    assert model.manage_mode && !model.add_panel_open && !model.work_edit_open && !model.options_edit_open
+    assert model.selected_copy_id == "" && !model.delete_confirm
+
+    // Explore screen is directly reachable and Back returns to Dashboard.
+    model.enter_explore()
+    assert model.screen == redspine_client.model.Screen.Explore
+    assert model.handle_back() && model.screen == redspine_client.model.Screen.Dashboard
+
+    // Media kind filter auto-enables series grouping for Manga/Webtoons/Light Novels.
+    model.set_media_kind_filter("manga".clone())
+    assert model.screen == redspine_client.model.Screen.Catalog
+    assert model.media_kind_filter == "manga" && model.group_by_series
+    model.set_media_kind_filter("manga".clone())
+    assert model.media_kind_filter == ""
+    model.set_media_kind_filter("light_novel".clone())
+    assert model.media_kind_filter == "light_novel" && model.group_by_series
+    model.toggle_group_by_series()
+    assert !model.group_by_series
+    model.clear_catalog_filters()
+    assert model.media_kind_filter == ""
+
+    // Truthful WorkReading summary prevents contradictory Unread badge when progress exists.
+    let wr = redspine_client.model.WorkReading {
+        work_id: "w1".clone(),
+        read_status: "unread".clone(),
+        assets: [redspine_client.model.ReadingAsset { asset_id: "a1".clone(), covered_units: 302u64, coord_total: 704u64 }],
+        reading_states: [],
+        annotations: [],
+    }
+    let (lbl, st, pct) = redspine_client.model.work_reading_status_summary(wr)
+    assert lbl == "In progress · 43%" && st == "pending" && pct == 43u64
+}
+
+test "work and options editors reset on navigation" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c", works_loaded: true }
+    model.open_work("w1")
+    assert model.screen == redspine_client.model.Screen.WorkDetail && !model.work_edit_open
+    model.toggle_work_edit()
+    assert model.work_edit_open
+    model.enter_dashboard()
+    assert !model.work_edit_open
+    model.toggle_work_edit()
+    assert model.work_edit_open
+    model.enter_options()
+    assert model.manage_mode && !model.options_edit_open
+    model.toggle_options_edit()
+    assert model.options_edit_open
+    model.enter_options()
+    assert !model.options_edit_open
+}
+
+test "sidebar library shelves compute overlap and combine library and collection filters" {
+    let lib = redspine_client.model.PersonalCollection {
+        id: "lib1".clone(), kind: "library".clone(), name: "Ebooks".clone(), work_count: 3u64,
+        work_ids: ["w1".clone(), "w2".clone(), "w3".clone()]
+    }
+    let fav = redspine_client.model.PersonalCollection {
+        id: "shelf1".clone(), kind: "collection".clone(), name: "Favorites".clone(), work_count: 3u64,
+        work_ids: ["w2".clone(), "w3".clone(), "w4".clone()]
+    }
+    let other = redspine_client.model.PersonalCollection {
+        id: "shelf2".clone(), kind: "collection".clone(), name: "Outside".clone(), work_count: 1u64,
+        work_ids: ["w9".clone()]
+    }
+    assert redspine_client.model.collection_overlap_count(lib.clone(), fav.clone()) == 2u64
+    assert redspine_client.model.collection_overlap_count(lib.clone(), other.clone()) == 0u64
+
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c", works_loaded: true }
+    model.open_library_shelf_filter("lib1".clone(), "shelf1".clone())
+    assert model.screen == redspine_client.model.Screen.Catalog && model.filter_library_id == "lib1" && model.filter_collection_id == "shelf1"
+    let req = unwrap_req(move model.outbox.take())
+    assert req.path.contains("library=lib1") && req.path.contains("collection=shelf1")
+
+    let on_shelf = redspine_client.model.Model {
+        screen: redspine_client.model.Screen.Catalog, csrf: "c", works_loaded: true,
+        filter_library_id: "lib1".clone(), filter_collection_id: "shelf1".clone()
+    }
+    on_shelf.open_library_shelf_filter("lib1".clone(), "shelf1".clone())
+    assert on_shelf.screen == redspine_client.model.Screen.Catalog && on_shelf.filter_library_id == "lib1" && on_shelf.filter_collection_id == ""
+    let req2 = unwrap_req(move on_shelf.outbox.take())
+    assert req2.path.contains("library=lib1") && !req2.path.contains("collection=")
+
+    let filtered = redspine_client.model.Model {
+        screen: redspine_client.model.Screen.Catalog, csrf: "c", works_loaded: true,
+        filter_library_id: "lib1".clone(), filter_collection_id: "shelf1".clone()
+    }
+    filtered.open_all_books()
+    assert filtered.filter_library_id == "" && filtered.filter_collection_id == ""
+    let req3 = unwrap_req(move filtered.outbox.take())
+    assert !req3.path.contains("library=") && !req3.path.contains("collection=")
+}
+
+test "device session restores dashboard without web login" {
+    let model = redspine_client.model.Model {}
+    redspine_client.model.Model.begin_device_session(mut model, "Pixel Reader")
+    assert model.screen == redspine_client.model.Screen.Dashboard
+    assert model.user_name == "Pixel Reader"
+    assert model.works_loading
+    let req = unwrap_req(model.outbox.take())
+    assert req.method == "GET" && req.path == "/api/v1/works?q=&limit=200"
+}
+
+test "platform adapts reader handoff, updates and sign-out between browser and app" {
+    let web = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c" }
+    assert web.platform == redspine_client.model.Platform.Web
+    web.read_work("w1")
+    assert web.read_request_id == ""
+    web.check_app_update()
+    assert !web.want_app_update_check && !web.app_update_checking
+    web.sign_out()
+    assert !web.want_unpair && web.logout_busy
+    let web_req = unwrap_req(move web.outbox.take())
+    assert web_req.method == "POST" && web_req.path == "/api/v1/auth/web-logout"
+
+    let app = redspine_client.model.Model {
+        screen: redspine_client.model.Screen.Catalog,
+        platform: redspine_client.model.Platform.AndroidApp
+    }
+    app.read_work("w1")
+    assert app.read_request_id == "w1"
+    app.read_request_id = ""
+    app.continue_work("w1")
+    assert app.read_request_id == "w1"
+    assert app.screen == redspine_client.model.Screen.Catalog
+    app.want_unpair = false
+    app.sign_out()
+    assert app.want_unpair && app.logout_busy
+    assert app.outbox.take() is .None
+    app.check_app_update()
+    assert app.want_app_update_check && app.app_update_checking
+    app.want_app_update_check = false
+    app.app_update_checking = false
+    app.app_update_checked = true
+    app.app_update_available = true
+    app.app_update_url = "/download/redspine.apk"
+    app.open_app_update()
+    assert app.want_app_update_open
+    app.want_app_update_open = false
+    app.app_update_downloading = false
+    app.app_update_available = false
+    app.download_app_update()
+    assert !app.want_app_update_download && app.app_update_download_error.len > 0u64
+    app.app_update_available = true
+    app.download_app_update()
+    assert app.want_app_update_download && app.app_update_downloading
+    assert app.app_update_download_note.len > 0u64 && app.app_update_download_error.len == 0u64
+}
+
+test "app reader preferences step within bounds and reset" {
+    let app = redspine_client.model.Model { platform: redspine_client.model.Platform.AndroidApp }
+    assert app.reader_prefs.app_reader_font == 16u64 && app.reader_prefs.app_reader_line_milli == 1400u64
+    app.app_set_reader_theme(1u64)
+    assert app.reader_prefs.app_reader_theme == 1u64 && app.reader_prefs.app_reader_prefs_dirty
+    app.reader_prefs.app_reader_prefs_dirty = false
+    app.app_set_reader_theme(1u64)
+    assert !app.reader_prefs.app_reader_prefs_dirty
+    app.app_reader_font_larger()
+    assert app.reader_prefs.app_reader_font == 18u64 && app.reader_prefs.app_reader_prefs_dirty
+    app.app_reader_font_smaller()
+    app.app_reader_font_smaller()
+    assert app.reader_prefs.app_reader_font == 14u64
+    app.app_reader_line_tighter()
+    assert app.reader_prefs.app_reader_line_milli == 1300u64
+    app.app_reader_margin_larger()
+    assert app.reader_prefs.app_reader_margin == 20u64
+    app.app_reader_para_tighter()
+    assert app.reader_prefs.app_reader_para_milli == 400u64
+    app.app_reader_continuous(false)
+    assert !app.reader_prefs.app_reader_continuous
+    app.app_reader_reset()
+    assert app.reader_prefs.app_reader_theme == 0u64 && app.reader_prefs.app_reader_font == 16u64
+    assert app.reader_prefs.app_reader_line_milli == 1400u64 && app.reader_prefs.app_reader_margin == 16u64
+    assert app.reader_prefs.app_reader_para_milli == 500u64 && app.reader_prefs.app_reader_continuous
+    app.reader_prefs.app_reader_font = 30u64
+    app.app_reader_font_larger()
+    assert app.reader_prefs.app_reader_font == 30u64
+    app.reader_prefs.app_reader_font = 12u64
+    app.app_reader_font_smaller()
+    assert app.reader_prefs.app_reader_font == 12u64
+}
+
+test "source browse uses dedicated screen, opens first source and returns to explore" {
+    let model = redspine_client.model.Model { screen: redspine_client.model.Screen.Explore, csrf: "csrf-src".clone() }
+    model.works_loaded = true
+    model.facets_loaded = true
+    model.sources_loading = true
+    model.sources = [
+        redspine_client.model.SourcePluginItem { id: "off".clone(), name: "Off".clone(), enabled: false },
+        redspine_client.model.SourcePluginItem { id: "manga-a".clone(), name: "Manga A".clone(), enabled: true, allowed_hosts: ["api.example.com".clone()] },
+    ]
+    model.open_first_enabled_source()
+    assert model.screen == redspine_client.model.Screen.SourceBrowse
+    assert model.source_active_id == "manga-a" && model.source_browse_tab == "popular" && model.source_browse_busy
+    let pop = unwrap_req(move model.outbox.take())
+    assert pop.method == "POST" && pop.path == "/api/v1/sources/manga-a/popular" && pop.kind == redspine_client.model.Await.SourcePopular
+    model.on_response(200u32, "{\"source_id\":\"manga-a\",\"feed\":\"popular\",\"page\":1,\"items\":[{\"source_id\":\"manga-a\",\"remote_id\":\"r1\",\"title\":\"Dune\"}]}")
+    assert model.source_results.len() == 1u64 && !model.source_browse_busy
+    model.source_browse_error = "upstream failed".clone()
+    assert model.handle_back()
+    assert model.screen == redspine_client.model.Screen.Explore
+    assert model.source_active_id == "" && model.source_browse_error == "" && !model.source_browse_busy
+
+    let direct = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, csrf: "csrf-src".clone() }
+    direct.sources = [redspine_client.model.SourcePluginItem { id: "manga-a".clone(), name: "Manga A".clone(), enabled: true }]
+    direct.open_source_search("manga-a")
+    assert direct.screen == redspine_client.model.Screen.SourceBrowse
+    let _ = unwrap_req(move direct.outbox.take())
+    direct.source_browse_busy = true
+    direct.source_browse_error = "slow".clone()
+    direct.close_source_browse()
+    assert direct.screen == redspine_client.model.Screen.Explore && !direct.source_browse_busy && direct.source_browse_error == ""
+
+    let full = redspine_client.model.Model { screen: redspine_client.model.Screen.Explore, csrf: "csrf-src".clone() }
+    full.sources = [redspine_client.model.SourcePluginItem { id: "manga-a".clone(), name: "Manga A".clone(), enabled: true }]
+    for fi in 0u64..64u64 {
+        let _ = full.outbox.enqueue("GET", "/api/v1/fill-${fi}", "", "", redspine_client.model.Await.SourcesList)
+    }
+    full.open_source_search("manga-a")
+    assert full.screen == redspine_client.model.Screen.SourceBrowse && !full.source_browse_busy
+    assert full.source_browse_error.contains("in progress")
+}
+
+test "handle_back closes panels and screens before root" {
+    let detail = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, manage_mode: true, csrf: "c" }
+    assert detail.handle_back()
+    assert detail.screen == redspine_client.model.Screen.Catalog
+    assert detail.handle_back() && detail.screen == redspine_client.model.Screen.Dashboard
+    let options = redspine_client.model.Model { screen: redspine_client.model.Screen.Options, manage_mode: true, csrf: "c" }
+    options.options_edit_open = true
+    assert options.handle_back() && !options.options_edit_open
+    assert options.handle_back() && options.screen == redspine_client.model.Screen.Dashboard
+    let catalog = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, manage_mode: true, csrf: "c", works_loaded: true, bulk_confirm_delete: true }
+    assert catalog.handle_back() && !catalog.bulk_confirm_delete && catalog.screen == redspine_client.model.Screen.Catalog
+    assert catalog.handle_back() && catalog.screen == redspine_client.model.Screen.Dashboard
+    catalog.palette_open = true
+    assert catalog.handle_back() && !catalog.palette_open && catalog.screen == redspine_client.model.Screen.Dashboard
+    let home = redspine_client.model.Model { screen: redspine_client.model.Screen.Dashboard }
+    assert !home.handle_back()
+}
+
+test "android upload progress and cancel state adapt to platform" {
+    let web = redspine_client.model.Model {}
+    web.cancel_upload()
+    assert !web.upload.want_cancel
+    let app = redspine_client.model.Model { platform: redspine_client.model.Platform.AndroidApp, screen: redspine_client.model.Screen.Imports }
+    app.submit_upload()
+    assert app.upload.busy
+    let req = unwrap_req(app.outbox.take())
+    assert req.method == "UPLOAD" && req.path == "/api/v1/uploads"
+    app.upload.progress = 40u64
+    app.upload.phase = "Uploading 40%".clone()
+    app.upload.filename = "book.epub".clone()
+    app.cancel_upload()
+    assert app.upload.want_cancel && app.upload.phase == "Canceling…"
+    app.on_response(422u32, "{\"code\":\"upload_canceled\",\"detail\":\"Upload canceled\"}")
+    assert !app.upload.busy && !app.upload.want_cancel
+    assert app.upload.error == "Upload canceled"
+    assert app.upload.progress == 0u64 && app.upload.phase == "" && app.upload.filename == ""
+    app.work_detail_id = "w1".clone()
+    app.upload_work_cover_file()
+    assert app.cover_action_busy
+    let cover_req = unwrap_req(app.outbox.take())
+    assert cover_req.method == "COVER_UPLOAD" && cover_req.path == "/api/v1/works/w1/cover/upload"
+    app.cover_phase = "Uploading cover…".clone()
+    app.on_response(200u32, "not-json")
+    assert !app.cover_action_busy && app.cover_phase == ""
+}
+
+test "asset download resolves filename and mime and app save/share state" {
+    let asset = redspine_client.model.DetailAsset {
+        id: "a1".clone(), format: "epub".clone(), media_type: "application/epub+zip".clone(),
+        original_filename: "quiet.epub".clone(), state: "ready".clone(), byte_size: 3076u64
+    }
+    let copy = redspine_client.model.DetailCopy {
+        id: "c1".clone(), kind: "digital".clone(), assets: [asset]
+    }
+    let edition = redspine_client.model.DetailEdition {
+        id: "e1".clone(), title: "The Quiet River".clone(), copies: [copy]
+    }
+    let work = redspine_client.model.WorkInfo {
+        id: "w1".clone(), title: "The Quiet River".clone(), editions: [edition]
+    }
+    let app = redspine_client.model.Model {
+        platform: redspine_client.model.Platform.AndroidApp,
+        screen: redspine_client.model.Screen.WorkDetail,
+        work_detail_id: "w1".clone(),
+        work_detail: .Some(work)
+    }
+    app.download_asset("a1".clone())
+    assert app.download_busy && app.download_asset_id == "a1"
+    assert app.download_asset_name == "quiet.epub" && app.download_asset_mime == "application/epub+zip"
+    let req = unwrap_req(app.outbox.take())
+    assert req.method == "DOWNLOAD" && req.path == "/api/v1/assets/a1/file"
+    app.on_response(200u32, "{\"name\":\"quiet.epub\",\"uri\":\"content://downloads/1\"}")
+    assert !app.download_busy && app.download_saved_name == "quiet.epub"
+    assert app.download_saved_uri == "content://downloads/1"
+    assert app.download_notice == "Saved quiet.epub to Downloads"
+    app.share_download()
+    assert app.want_share_download
+    app.want_share_download = false
+    app.download_asset("a1".clone())
+    let req2 = unwrap_req(app.outbox.take())
+    assert req2.method == "DOWNLOAD"
+    app.on_response(500u32, "{\"detail\":\"save failed\"}")
+    assert app.download_error == "save failed" && app.download_saved_uri == ""
+
+    let web = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone() }
+    web.download_asset("missing".clone())
+    assert web.download_asset_name == "missing" && web.download_asset_mime == "application/octet-stream"
+    let req3 = unwrap_req(web.outbox.take())
+    assert req3.method == "DOWNLOAD"
+    web.on_response(200u32, "{}")
+    assert web.download_notice == "Download started — check your browser downloads."
+    assert web.download_saved_uri == ""
+    web.share_download()
+    assert !web.want_share_download
+}
+
+test "dark theme tokens meet measured contrast contract" {
+    // Text tokens on void/base/surface/elevated: >= 4.5:1.
+    assert redspine_client.theme.contrast(redspine_client.theme.INK, redspine_client.theme.BG_CARD) >= 15.0
+    assert redspine_client.theme.contrast(redspine_client.theme.INK, redspine_client.theme.BG_BASE) >= 16.0
+    assert redspine_client.theme.contrast(redspine_client.theme.INK_SOFT, redspine_client.theme.BG_CARD) >= 11.0
+    assert redspine_client.theme.contrast(redspine_client.theme.INK_MUTED, redspine_client.theme.BG_CARD) >= 7.5
+    assert redspine_client.theme.contrast(redspine_client.theme.INK_MUTED, redspine_client.theme.BG_BASE) >= 8.0
+    assert redspine_client.theme.contrast(redspine_client.theme.INK_FAINT, redspine_client.theme.BG_CARD) >= 5.0
+    assert redspine_client.theme.contrast(redspine_client.theme.INK_FAINT, redspine_client.theme.BG_BASE) >= 5.5
+    assert redspine_client.theme.contrast(redspine_client.theme.INK_FAINT, redspine_client.theme.BG_RAISED) >= 4.5
+    // Status meanings are readable and always paired with icon/word.
+    assert redspine_client.theme.contrast(redspine_client.theme.DANGER, redspine_client.theme.BG_CARD) >= 5.5
+    assert redspine_client.theme.contrast(redspine_client.theme.SUCCESS, redspine_client.theme.BG_CARD) >= 7.5
+    assert redspine_client.theme.contrast(redspine_client.theme.WARN, redspine_client.theme.BG_CARD) >= 8.0
+    // Primary action text and non-text marks (Obsidian & Crimson Spine).
+    assert redspine_client.theme.contrast(redspine_client.theme.INK, redspine_client.theme.ACCENT) >= 5.0
+    assert redspine_client.theme.contrast(redspine_client.theme.INK, redspine_client.theme.ACCENT_HOVER) >= 4.5
+    assert redspine_client.theme.contrast(redspine_client.theme.INK, redspine_client.theme.ACCENT_PRESSED) >= 7.0
+    assert redspine_client.theme.contrast(redspine_client.theme.ACCENT_MARK, redspine_client.theme.BG_CARD) >= 4.0
+    assert redspine_client.theme.contrast(redspine_client.theme.ACCENT_MARK, redspine_client.theme.BG_BASE) >= 4.5
+    assert redspine_client.theme.contrast(redspine_client.theme.ACCENT_TEXT, redspine_client.theme.BG_WASH) >= 5.5
+    assert redspine_client.theme.contrast(redspine_client.theme.ACCENT_TEXT, redspine_client.theme.BG_WASH_STRONG) >= 5.0
+    assert redspine_client.theme.contrast(redspine_client.theme.ON_ACCENT, redspine_client.theme.ACCENT_HOVER) >= 4.5
+    assert redspine_client.theme.contrast(redspine_client.theme.FOCUS, redspine_client.theme.BG_BASE) >= 5.5
+    // Status washes (14% over card) keep their strong foreground readable.
+    let danger_wash = redspine_client.theme.composite(redspine_client.theme.Swatch { r: redspine_client.theme.DANGER.r, g: redspine_client.theme.DANGER.g, b: redspine_client.theme.DANGER.b, a: 0.14 }, redspine_client.theme.BG_CARD)
+    let success_wash = redspine_client.theme.composite(redspine_client.theme.Swatch { r: redspine_client.theme.SUCCESS.r, g: redspine_client.theme.SUCCESS.g, b: redspine_client.theme.SUCCESS.b, a: 0.14 }, redspine_client.theme.BG_CARD)
+    let warn_wash = redspine_client.theme.composite(redspine_client.theme.Swatch { r: redspine_client.theme.WARN.r, g: redspine_client.theme.WARN.g, b: redspine_client.theme.WARN.b, a: 0.14 }, redspine_client.theme.BG_CARD)
+    assert redspine_client.theme.contrast(redspine_client.theme.DANGER, danger_wash) >= 4.5
+    assert redspine_client.theme.contrast(redspine_client.theme.SUCCESS, success_wash) >= 4.5
+    assert redspine_client.theme.contrast(redspine_client.theme.WARN, warn_wash) >= 4.5
+    // Surface luminance steps stay strictly ordered.
+    assert redspine_client.theme.BG_CANVAS.r < redspine_client.theme.BG_BASE.r && redspine_client.theme.BG_BASE.r < redspine_client.theme.BG_TRAY.r
+    assert redspine_client.theme.BG_TRAY.r < redspine_client.theme.BG_CARD.r && redspine_client.theme.BG_CARD.r < redspine_client.theme.BG_RAISED.r
+    assert redspine_client.theme.BG_RAISED.r < redspine_client.theme.BG_HOVER.r
+}
+
+test "shared notice queue orders, expires, counts, and undoes real shelf toggle" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), manage_mode: true, csrf: "c" }
+    m.push_notice(redspine_client.model.NOTICE_DONE, "Added to shelf".clone(), "Undo".clone(), redspine_client.model.NOTICE_ACTION_UNDO_COLLECTION, "collection".clone(), "shelf1".clone(), "w1".clone(), true, redspine_client.model.NOTICE_UNDO_MS)
+    assert m.notices.notice is .Some
+    assert m.notices.remaining_ms == 5000u64
+    assert m.notice_has_undo()
+    m.tick_notice(1000u64)
+    assert m.notices.remaining_ms == 4000u64
+    // A different kind queues behind an active Undo notice.
+    m.push_notice(redspine_client.model.NOTICE_PROBLEM, "A problem".clone(), "".clone(), redspine_client.model.NOTICE_ACTION_NONE, "".clone(), "".clone(), "".clone(), false, redspine_client.model.NOTICE_PROBLEM_MS)
+    assert m.notice_queue_count() == 1u64
+    let cur_text = ""
+    match m.notices.notice.clone() { .Some(n) => { cur_text = n.text.clone() }, .None => assert false }
+    assert cur_text == "Added to shelf"
+    m.tick_notice(4000u64)
+    assert m.notice_queue_count() == 0u64
+    let next_text = ""
+    match m.notices.notice.clone() { .Some(n) => { next_text = n.text.clone() }, .None => assert false }
+    assert next_text == "A problem"
+    m.tick_notice(6000u64)
+    assert m.notices.notice is .None
+    // Undo sends the inverse membership request instead of faking restoration.
+    let u = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), manage_mode: true, csrf: "c" }
+    u.push_notice(redspine_client.model.NOTICE_DONE, "Added to shelf".clone(), "Undo".clone(), redspine_client.model.NOTICE_ACTION_UNDO_COLLECTION, "collection".clone(), "shelf1".clone(), "w1".clone(), true, redspine_client.model.NOTICE_UNDO_MS)
+    u.trigger_notice_action()
+    assert u.notices.notice is .None
+    let req = unwrap_req(move u.outbox.take())
+    assert req.method == "POST" && req.path == "/api/v1/collections/shelf1/items"
+    assert !redspine_client.model.field_bool(parse_val(req.body), "present")
+    // Same-kind replacement coalesces without queuing.
+    let r = redspine_client.model.Model {}
+    r.push_notice(redspine_client.model.NOTICE_DONE, "One".clone(), "".clone(), redspine_client.model.NOTICE_ACTION_NONE, "".clone(), "".clone(), "".clone(), false, 4000u64)
+    r.push_notice(redspine_client.model.NOTICE_DONE, "Two".clone(), "".clone(), redspine_client.model.NOTICE_ACTION_NONE, "".clone(), "".clone(), "".clone(), false, 4000u64)
+    assert r.notice_queue_count() == 0u64
+    let t = ""
+    match r.notices.notice.clone() { .Some(n) => { t = n.text.clone() }, .None => assert false }
+    assert t == "Two"
+}
+
+test "work detail tabs and revoke confirmation gate destructive edit and revoke" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.WorkDetail, work_detail_id: "w1".clone(), csrf: "c", manage_mode: true, work_detail_loaded: true }
+    m.work_tab = 2u8
+    m.toggle_work_edit()
+    assert m.work_edit_open && m.work_tab == 3u8
+    m.toggle_work_edit()
+    assert !m.work_edit_open && m.work_tab == 0u8
+    // Back closes delete confirm, work edit, then WorkDetail before leaving the app.
+    m.toggle_work_edit()
+    m.delete_confirm = true
+    assert m.handle_back() && !m.delete_confirm && m.work_edit_open
+    assert m.handle_back() && !m.work_edit_open
+    assert m.handle_back() && m.screen == redspine_client.model.Screen.Catalog
+    // Device revoke asks first; cancel sends nothing, confirm sends DELETE.
+    let d = redspine_client.model.Model { screen: redspine_client.model.Screen.Devices, csrf: "c", devices_loaded: true }
+    d.ask_revoke_device("d1")
+    assert d.revoke_confirm_id == "d1" && d.outbox.first.is_none()
+    d.cancel_revoke_device()
+    assert d.revoke_confirm_id == "" && d.outbox.first.is_none()
+    d.ask_revoke_device("d1")
+    d.confirm_revoke_device("d1")
+    assert d.revoke_confirm_id == "" && d.revoke_busy_id == "d1"
+    let req = unwrap_req(move d.outbox.take())
+    assert req.method == "DELETE" && req.path == "/api/v1/devices/d1" && req.kind == redspine_client.model.Await.RevokeDevice
+}
+
+test "catalog quick actions close on Back and send work-scoped shelf toggle" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c", works_loaded: true }
+    m.open_quick_actions("w1")
+    assert m.quick_actions_work_id == "w1" && !m.more_open
+    assert m.handle_back() && m.quick_actions_work_id == ""
+    m.open_quick_actions("w2")
+    m.close_quick_actions()
+    assert m.quick_actions_work_id == ""
+    let q = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "c", works_loaded: true }
+    q.set_work_collection("collection".clone(), "shelf1".clone(), "w2".clone(), true)
+    let req = unwrap_req(move q.outbox.take())
+    assert req.method == "POST" && req.path == "/api/v1/collections/shelf1/items"
+    let body = parse_val(req.body)
+    assert redspine_client.model.field_str(body, "work_id") == "w2" && redspine_client.model.field_bool(body, "present")
+}
+
+test "phone More sheet state closes on Back and navigation" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog }
+    m.toggle_more()
+    assert m.more_open
+    assert m.handle_back()
+    assert !m.more_open && m.screen == redspine_client.model.Screen.Catalog
+    m.toggle_more()
+    m.enter_devices()
+    assert !m.more_open && m.screen == redspine_client.model.Screen.Devices
+    m.toggle_more()
+    m.enter_dashboard()
+    assert !m.more_open && m.screen == redspine_client.model.Screen.Dashboard
+    m.toggle_more()
+    m.enter_options()
+    assert !m.more_open && m.screen == redspine_client.model.Screen.Options
+}
+
+test "catalog view mode switches between grid, list, and table" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog }
+    assert m.catalog_view_mode == 0u8 && !m.catalog_list_view
+    m.set_catalog_view_mode(1u8)
+    assert m.catalog_view_mode == 1u8 && m.catalog_list_view
+    m.set_catalog_view_mode(2u8)
+    assert m.catalog_view_mode == 2u8 && !m.catalog_list_view
+    m.set_catalog_view_mode(9u8)
+    assert m.catalog_view_mode == 0u8 && !m.catalog_list_view
+}
+
+test "library infinite scroll loads batches and honors filtered counts" {
+    let works: Vec<redspine_client.model.Work> = Vec.with_capacity<redspine_client.model.Work>(30u64)
+    for i in 0..30u64 {
+        let wid = "w".clone()
+        wid.push_u64(i)
+        let title = "Book ".clone()
+        title.push_u64(i)
+        works.push(redspine_client.model.Work { id: wid, title: title, subtitle: "", authors: ["Author".clone()], revision: 1u64, media_kind: if i < 25u64 { "book".clone() } else { "manga".clone() } })
+    }
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, works: works.clone() }
+    assert redspine_client.model.catalog_page_size() == 24u64
+    assert redspine_client.model.catalog_loaded_limit(m) == 24u64
+    assert m.maybe_load_more_catalog()
+    assert m.catalog_page == 1u64 && redspine_client.model.catalog_loaded_limit(m) == 48u64
+    assert !m.maybe_load_more_catalog() && m.catalog_page == 1u64
+    // Default ordering preserves the server order (most recently read first).
+    let ordered = redspine_client.model.visible_catalog_works(m.clone())
+    assert ordered.len() == 30u64 && ordered[0u64].id == "w0" && ordered[29u64].id == "w29"
+
+    let filtered = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, works: works.clone(), media_kind_filter: "manga".clone() }
+    assert redspine_client.model.visible_catalog_works(filtered.clone()).len() == 5u64
+    assert !filtered.maybe_load_more_catalog() && filtered.catalog_page == 0u64
+
+    let dash = redspine_client.model.Model { screen: redspine_client.model.Screen.Dashboard, works: works.clone() }
+    assert !dash.maybe_load_more_catalog()
+
+    let m2 = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, works: works.clone() }
+    m2.select_all_works_on_page(24u64)
+    assert m2.selected_work_ids.len() == 24u64
+    let _ = m2.maybe_load_more_catalog()
+    m2.select_all_works_on_page(24u64)
+    assert m2.selected_work_ids.len() == 30u64
+}
+
+test "bulk selection, sequential collection updates, and bulk delete" {
+    let w1 = redspine_client.model.Work { id: "w1", title: "Dune", subtitle: "", authors: ["Frank Herbert"], revision: 1u64 }
+    let w2 = redspine_client.model.Work { id: "w2", title: "Piranesi", subtitle: "", authors: ["Susanna Clarke"], revision: 1u64 }
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, csrf: "csrf-b", works: [w1, w2] }
+    m.toggle_select_work("w1")
+    assert m.is_work_selected("w1") && m.inspector_work_id == "w1" && m.inspector_open
+    m.select_all_works_on_page(24u64)
+    assert m.selected_work_ids.len() == 2u64
+    m.start_bulk_collection("collection".clone(), "shelf-1".clone(), true)
+    assert m.bulk_busy
+    let r1 = unwrap_req(move m.outbox.take())
+    assert r1.method == "POST" && r1.path == "/api/v1/collections/shelf-1/items" && r1.kind == redspine_client.model.Await.BulkStep
+    m.on_response(200u32, "{}")
+    let r2 = unwrap_req(move m.outbox.take())
+    assert r2.method == "POST" && r2.path == "/api/v1/collections/shelf-1/items" && r2.kind == redspine_client.model.Await.BulkStep
+    m.on_response(200u32, "{}")
+    assert !m.bulk_busy && m.selected_work_ids.len() == 0u64
+    let ref_req = unwrap_req(move m.outbox.take())
+    assert ref_req.method == "GET"
+
+    m.toggle_select_work("w1")
+    m.toggle_select_work("w2")
+    m.arm_bulk_delete()
+    assert m.bulk_confirm_delete
+    m.cancel_bulk_delete()
+    assert !m.bulk_confirm_delete && m.selected_work_ids.len() == 2u64
+    m.arm_bulk_delete()
+    m.confirm_bulk_delete()
+    assert !m.bulk_confirm_delete && m.bulk_busy
+    let d1 = unwrap_req(move m.outbox.take())
+    assert d1.method == "DELETE" && d1.kind == redspine_client.model.Await.BulkStep
+    m.on_response(204u32, "")
+    let d2 = unwrap_req(move m.outbox.take())
+    assert d2.method == "DELETE" && d2.kind == redspine_client.model.Await.BulkStep
+    m.on_response(204u32, "")
+    assert !m.bulk_busy && m.selected_work_ids.len() == 0u64
+}
+
+test "inspector open, toggle, and close state" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog }
+    m.inspect_work("w42")
+    assert m.inspector_work_id == "w42" && m.inspector_open
+    m.toggle_inspector()
+    assert !m.inspector_open && m.inspector_work_id == "w42"
+    m.toggle_inspector()
+    assert m.inspector_open
+    m.close_inspector()
+    assert !m.inspector_open && m.inspector_work_id == ""
+}
+
+test "command palette filters works and closes all overlays" {
+    let w1 = redspine_client.model.Work { id: "w1", title: "Dune", subtitle: "", authors: ["Frank Herbert"], revision: 1u64 }
+    let w2 = redspine_client.model.Work { id: "w2", title: "Piranesi", subtitle: "", authors: ["Susanna Clarke"], revision: 1u64 }
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, works: [w1, w2] }
+    m.toggle_palette()
+    assert m.palette_open
+    m.set_palette_query("clarke")
+    let matches = m.palette_matching_works()
+    assert matches.len() == 1u64 && matches[0u64].id == "w2"
+    m.more_open = true
+    m.quick_actions_work_id = "w1"
+    m.close_all_overlays()
+    assert !m.palette_open && m.palette_query == "" && !m.more_open && m.quick_actions_work_id == ""
+}
+
+test "app reader theme supports 5 themes and typeface selection clamps cleanly" {
+    let m = redspine_client.model.Model { platform: redspine_client.model.Platform.AndroidApp }
+    m.app_set_reader_theme(3u64)
+    assert m.reader_prefs.app_reader_theme == 3u64 && m.reader_prefs.app_reader_prefs_dirty
+    m.reader_prefs.app_reader_prefs_dirty = false
+    m.app_set_reader_theme(4u64)
+    assert m.reader_prefs.app_reader_theme == 4u64 && m.reader_prefs.app_reader_prefs_dirty
+    m.app_set_reader_theme(9u64)
+    assert m.reader_prefs.app_reader_theme == 0u64
+    m.app_set_reader_font_family(2u64)
+    assert m.reader_prefs.app_reader_font_family == 2u64
+    m.app_set_reader_font_family(9u64)
+    assert m.reader_prefs.app_reader_font_family == 0u64
+    m.app_set_reader_two_col(false)
+    assert !m.reader_prefs.app_reader_two_col
+    m.app_reader_reset()
+    assert m.reader_prefs.app_reader_font_family == 0u64 && m.reader_prefs.app_reader_two_col
+}
+
+test "physical copy filter, work shelves sheet, options prefetch, and request book sheet" {
+    let m = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, works_loaded: true }
+    assert !m.filter_physical_only
+    m.toggle_physical_only_filter()
+    assert m.filter_physical_only
+    assert redspine_client.model.Model.active_filter_count(m.clone()) == 1u64
+    assert redspine_client.model.Model.has_active_filters(m.clone())
+    let freq = unwrap_req(move m.outbox.take())
+    assert freq.path == "/api/v1/works?q=&limit=200&physical=1"
+    m.on_response(200u32, "{\"items\":[],\"next_cursor\":null}")
+    m.clear_catalog_filters()
+    assert !m.filter_physical_only
+    let creq = unwrap_req(move m.outbox.take())
+    assert creq.path == "/api/v1/works?q=&limit=200"
+
+    m.open_work("w1")
+    let _ = unwrap_req(move m.outbox.take())
+    m.work_shelves_open = true
+    assert m.handle_back()
+    assert !m.work_shelves_open && m.screen == redspine_client.model.Screen.WorkDetail
+    m.work_shelves_open = true
+    m.close_all_overlays()
+    assert !m.work_shelves_open
+    m.work_shelves_open = true
+    m.open_work("w2")
+    assert !m.work_shelves_open
+
+    let pm = redspine_client.model.Model { screen: redspine_client.model.Screen.Dashboard, works_loaded: true }
+    pm.maybe_prefetch_options()
+    assert pm.options_prefetched && pm.options_loading
+    let oreq = unwrap_req(move pm.outbox.take())
+    assert oreq.kind == redspine_client.model.Await.OptionsGet && oreq.path == "/api/v1/options"
+    // Silent failure when off Options screen keeps options_error empty.
+    pm.on_response(500u32, "{\"detail\":\"boom\"}")
+    assert pm.options_error == ""
+    // Prefetch runs only once per session.
+    pm.maybe_prefetch_options()
+    assert pm.outbox.take() is .None
+
+    let rm = redspine_client.model.Model { screen: redspine_client.model.Screen.Catalog, works_loaded: true, options: redspine_client.model.OptionsState { acq_enabled: true } }
+    rm.open_request_book("  Dune  ")
+    assert rm.request_sheet_open && rm.acq_query == "Dune" && rm.acq_author == ""
+    let rreq = unwrap_req(move rm.outbox.take())
+    assert rreq.kind == redspine_client.model.Await.AcqList
+    assert rm.handle_back()
+    assert !rm.request_sheet_open
+
+    rm.open_request_book_for("  Dune Messiah  ", "  Frank Herbert  ")
+    assert rm.request_sheet_open && rm.acq_query == "Dune Messiah" && rm.acq_author == "Frank Herbert"
+}
+
+test "works parse media_kind with book default and preserve manga and light_novel" {
+    let body = "{\"items\":[{\"id\":\"w1\",\"title\":\"Plain\"},{\"id\":\"w2\",\"title\":\"Manga\",\"media_kind\":\"manga\",\"unread_chapters\":3},{\"id\":\"w3\",\"title\":\"Novel\",\"media_kind\":\"light_novel\"},{\"id\":\"w4\",\"title\":\"Strip\",\"media_kind\":\"webtoon\"}],\"next_cursor\":null}"
+    let items = unwrap_works(move redspine_client.model.parse_works(body))
+    assert items.len() == 4u64
+    assert items[0u64].media_kind == "book" && items[0u64].unread_chapters == 0u64
+    assert items[1u64].media_kind == "manga" && items[1u64].unread_chapters == 3u64
+    assert items[2u64].media_kind == "light_novel"
+    assert items[3u64].media_kind == "webtoon"
+    let single = match redspine_client.model.parse_single_work("{\"id\":\"w5\",\"title\":\"Solo\"}") {
+        .Some(w) => w,
+        .None => { assert false; redspine_client.model.Work { id: "".clone(), title: "".clone(), subtitle: "".clone(), authors: [], revision: 0u64 } }
+    }
+    assert single.media_kind == "book"
+    let info = unwrap_work_info(redspine_client.model.parse_work_info("{\"id\":\"w2\",\"title\":\"Manga\",\"media_kind\":\"manga\"}"))
+    assert info.media_kind == "manga"
+    let info_default = unwrap_work_info(redspine_client.model.parse_work_info("{\"id\":\"w1\",\"title\":\"Plain\"}"))
+    assert info_default.media_kind == "book"
+    assert info_default.source_id == "" && info_default.remote_series_id == ""
+    let info_linked = unwrap_work_info(redspine_client.model.parse_work_info("{\"id\":\"w3\",\"title\":\"Linked\",\"source_id\":\"asura-scans\",\"remote_series_id\":\"series-9\"}"))
+    assert info_linked.source_id == "asura-scans" && info_linked.remote_series_id == "series-9"
+}

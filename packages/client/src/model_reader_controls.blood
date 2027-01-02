@@ -1,0 +1,811 @@
+/// Chapter management, shared chapter reader state machine, zoom/pan/spread navigation, and physical read status. (part 2: model_reader).
+namespace redspine_client.model
+
+pub fn Model.reader_note_progress(mut m: Model, now_ns: u64, span: u64, page: u64, total: u64, scroll_y: f32) {
+    if m.incognito_reading { return }
+    if !m.reader_open || !reader_can_track_progress(m) { return }
+    let scroll_v: f64 = if std.f32.is_finite(scroll_y) && scroll_y > 0.0 { scroll_y.to_f64() } else { 0.0 }
+    let t = if total > 0u64 { total } else { 1u64 }
+    let p = if page >= t { t - 1u64 } else { page }
+    if m.reader_latest_valid && m.reader_latest_span != span {
+        if span > m.reader_latest_span && m.reader_latest_total > 0u64 && !m.incognito_reading {
+            let prev_cid = reader_span_chapter_id(m, m.reader_latest_span)
+            let prev_total = m.reader_latest_total
+            let prev_last = prev_total - 1u64
+            if prev_cid.len() > 0u64 && m.reader_latest_page + 1u64 < prev_total {
+                let prev_scroll = m.reader_latest_scroll
+                let st = m.reader_progress_status(prev_cid.clone(), prev_last, prev_total)
+                m.reader_update_local_chapter_progress(prev_cid, prev_last, prev_total, prev_scroll, st)
+                m.reader_latest_page = prev_last
+                m.reader_latest_dirty = true
+            }
+        }
+        if m.reader_latest_dirty {
+            m.reader_queue_current_latest()
+        }
+    }
+    let diff = m.reader_latest_scroll - scroll_v
+    let same = m.reader_latest_valid && m.reader_latest_span == span && m.reader_latest_page == p &&
+        m.reader_latest_total == t && diff < 0.5 && diff > -0.5
+    if same { return }
+    let local_changed = !m.reader_latest_valid || m.reader_latest_span != span || m.reader_latest_page != p || m.reader_latest_total != t
+    if local_changed {
+        let cid = reader_span_chapter_id(m, span)
+        if cid.len() > 0u64 {
+            let st = m.reader_progress_status(cid.clone(), p, t)
+            m.reader_update_local_chapter_progress(cid, p, t, scroll_v, st)
+        }
+    }
+    m.reader_latest_span = span
+    m.reader_latest_page = p
+    m.reader_latest_total = t
+    m.reader_latest_scroll = scroll_v
+    m.reader_latest_valid = true
+    m.reader_latest_dirty = true
+    m.reader_latest_gen = m.reader_latest_gen + 1u64
+    m.reader_latest_due_ns = now_ns + 1000000000u64
+}
+
+pub fn Model.reader_note_current_page(mut m: Model, now_ns: u64) {
+    if !m.reader_open || !reader_can_track_progress(m) { return }
+    let span = reader_active_span_index(m)
+    let page = reader_active_local_page(m)
+    let total = reader_active_page_total(m)
+    let scroll: f32 = if m.reader_latest_valid && m.reader_latest_span == span && m.reader_latest_page == page {
+        m.reader_latest_scroll.to_f32()
+    } else {
+        0.0
+    }
+    m.reader_note_progress(now_ns, span, page, total, scroll)
+}
+
+fn progress_context_matches_reader(s: Model, ctx: ReaderProgressContext) -> bool {
+    if ctx.work_id.len() > 0u64 { return s.reader_work_id == ctx.work_id }
+    if ctx.source_id.len() > 0u64 && ctx.source_series_id.len() > 0u64 {
+        return s.reader_source_id == ctx.source_id && s.reader_source_series_id == ctx.source_series_id
+    }
+    false
+}
+
+fn Model.reader_enqueue_progress(
+    mut m: Model,
+    ctx: ReaderProgressContext,
+    cid: str,
+    page: u64,
+    total: u64,
+    scroll: f64,
+    status: str,
+    from_pending: bool,
+    now_ns: u64,
+) -> bool {
+    let body = "".clone()
+    let path = "".clone()
+    if ctx.work_id.len() > 0u64 {
+        body = chapter_progress_body(page, total, scroll, status.clone())
+        path = work_chapter_progress_path(ctx.work_id.clone(), cid.clone())
+    } else if ctx.source_id.len() > 0u64 && ctx.source_series_id.len() > 0u64 {
+        let kind = if ctx.media_kind.len() > 0u64 { ctx.media_kind.clone() } else { "manga".clone() }
+        body = source_progress_body(
+            ctx.source_series_id.clone(),
+            cid.clone(),
+            ctx.source_series_title.clone(),
+            ctx.chapter_label.clone(),
+            ctx.cover_url.clone(),
+            kind,
+            page,
+            total,
+            scroll,
+            status,
+        )
+        path = source_progress_path(ctx.source_id.clone())
+    } else {
+        return false
+    }
+    let rid = m.outbox.enqueue("PUT", path, body, m.csrf, .ReaderProgress)
+    if rid == 0u64 { return false }
+    m.reader_progress_busy = true
+    m.reader_progress_inflight_pending = from_pending
+    m.reader_progress_inflight_gen = if from_pending { 0u64 } else { m.reader_latest_gen }
+    m.reader_progress_sending_chapter_id = cid.clone()
+    m.reader_progress_sending_source_id = ctx.source_id.clone()
+    m.reader_progress_sending_series_id = ctx.source_series_id.clone()
+    m.reader_progress_last_flush_ns = now_ns
+    m.reader_progress_retry_after_ns = 0u64
+    m.reader_progress_error = ""
+    true
+}
+
+pub fn Model.reader_progress_flush(mut m: Model, now_ns: u64, force: bool) {
+    if m.reader_progress_busy { return }
+    if now_ns != 0u64 && m.reader_progress_retry_after_ns != 0u64 && now_ns < m.reader_progress_retry_after_ns { return }
+    if m.reader_pending_valid {
+        let page = m.reader_pending_page
+        let total = m.reader_pending_total
+        let scroll = m.reader_pending_scroll
+        let cid = m.reader_pending_chapter_id.clone()
+        let ctx = progress_context_from_pending(m)
+        if page < total && total > 0u64 && cid.len() > 0u64 && progress_context_valid(ctx) {
+            let status = m.reader_progress_status(cid.clone(), page, total)
+            if progress_context_matches_reader(m, ctx) && reader_can_track_progress(m) {
+                m.reader_update_local_chapter_progress(cid.clone(), page, total, scroll, status.clone())
+            }
+            if m.reader_enqueue_progress(ctx, cid, page, total, scroll, status, true, now_ns) { return }
+        } else {
+            m.reader_pending_valid = false
+        }
+        m.reader_progress_error = "Progress save pending"
+        return
+    }
+    if !m.reader_latest_dirty || !m.reader_latest_valid { return }
+    if !force && now_ns < m.reader_latest_due_ns { return }
+    let span = m.reader_latest_span
+    let cid = reader_span_chapter_id(m, span)
+    let page = m.reader_latest_page
+    let total = m.reader_latest_total
+    let scroll = m.reader_latest_scroll
+    if cid.len() == 0u64 || !reader_can_track_progress(m) {
+        m.reader_latest_dirty = false
+        return
+    }
+    let t = if total > 0u64 { total } else { 1u64 }
+    let p = if page >= t { t - 1u64 } else { page }
+    let status = m.reader_progress_status(cid.clone(), p, t)
+    let ctx = reader_progress_context(m, cid.clone())
+    m.reader_update_local_chapter_progress(cid.clone(), p, t, scroll, status.clone())
+    if !m.reader_enqueue_progress(ctx, cid, p, t, scroll, status, false, now_ns) {
+        m.reader_latest_due_ns = now_ns + 2000000000u64
+        m.reader_progress_error = "Progress save pending"
+    }
+}
+
+fn Model.reader_flush_before_switch(mut m: Model, now_ns: u64) {
+    if m.incognito_reading {
+        m.reader_progress_reset_latest()
+        return
+    }
+    if m.reader_open && reader_can_track_progress(m) {
+        if m.reader_latest_valid && m.reader_latest_dirty {
+            m.reader_queue_current_latest()
+        }
+        m.reader_progress_flush(now_ns, true)
+        m.reader_progress_reset_latest()
+    }
+}
+
+fn Model.reader_begin_pages(mut m: Model, np: u64) {
+    let rp: u64 = if np == 0u64 {
+        0u64
+    } else if m.reader_resume_page >= np {
+        np - 1u64
+    } else {
+        m.reader_resume_page
+    }
+    m.reader_current_page = rp
+    let win = 25u64
+    if rp < m.reader_window_start || rp + 1u64 > m.reader_window_start + win {
+        let half = 12u64
+        let start = if rp > half { rp - half } else { 0u64 }
+        let max_start = if np > win { np - win } else { 0u64 }
+        m.reader_window_start = if start > max_start { max_start } else { start }
+    }
+    let sy: f32 = if std.f32.is_finite(m.reader_resume_scroll_y) && m.reader_resume_scroll_y > 0.0 {
+        m.reader_resume_scroll_y
+    } else {
+        0.0
+    }
+    m.reader_restore_scroll_y = sy
+    m.reader_restore_token = m.reader_restore_token + 1u64
+    m.reader_resume_page = 0u64
+    m.reader_resume_scroll_y = 0.0
+    if !m.incognito_reading && np > 0u64 && reader_can_track_progress(m) {
+        m.reader_note_progress(0u64, 0u64, rp, np, sy)
+        if m.reader_latest_valid { m.reader_latest_due_ns = 0u64 }
+        m.reader_progress_flush(0u64, true)
+    }
+}
+
+pub fn Model.reader_maybe_load_next(mut m: Model) {
+    if !m.reader_open || m.reader_next_busy || m.reader_next_error.len() > 0u64 { return }
+    if m.reader_spans.len() == 0u64 { return }
+    if !reader_active_is_last_span(m) { return }
+    let total = reader_active_page_total(m)
+    let local = reader_active_local_page(m)
+    if total > 0u64 && (local + 1u64 >= total || (total > 5u64 && local + 5u64 >= total)) {
+        m.load_next_reader_chapter()
+    }
+}
+
+pub fn Model.load_next_reader_chapter(mut m: Model) {
+    if !m.reader_open || m.reader_next_busy { return }
+    m.reader_next_error = ""
+    let last_id = last_reader_chapter_id(m.clone())
+    if last_id.len() == 0u64 { return }
+    if m.reader_work_id.len() == 0u64 && m.reader_preview_chapter_id.len() > 0u64 {
+        let n = m.source_chapters.len()
+        for i in 0..n {
+            if m.source_chapters[i].remote_id == last_id && i + 1u64 < n {
+                let next = m.source_chapters[i + 1u64].clone()
+                let sid = m.reader_source_id.trim().clone()
+                let series = if m.reader_source_series_id.trim().len() > 0u64 { m.reader_source_series_id.trim().clone() } else { m.source_selected_remote_id.trim().clone() }
+                if sid.len() == 0u64 || series.len() == 0u64 {
+                    m.reader_next_error = "Source series is not selected".clone()
+                    return
+                }
+                let lbl = if next.chapter_label.len() > 0u64 { next.chapter_label.clone() } else if next.title.len() > 0u64 { next.title.clone() } else { "Next chapter".clone() }
+                m.reader_next_chapter_id = next.remote_id.clone()
+                m.reader_next_chapter_label = lbl
+                m.reader_next_asset_id = ""
+                m.reader_next_busy = true
+                let body = source_pages_body(series, next.remote_id.clone())
+                let rid = m.outbox.enqueue("POST", source_pages_path(sid), body, m.csrf.clone(), .SourceReaderPages)
+                if rid == 0u64 {
+                    m.reader_next_busy = false
+                    m.reader_next_error = "A request is already in progress"
+                }
+                return
+            }
+        }
+        return
+    }
+    let n = m.work_chapters.len()
+    for i in 0..n {
+        if m.work_chapters[i].id == last_id && i + 1u64 < n {
+            let ch = m.work_chapters[i + 1u64].clone()
+            let lbl = if ch.chapter_label.len() > 0u64 { ch.chapter_label.clone() } else if ch.title.len() > 0u64 { ch.title.clone() } else { "Next chapter".clone() }
+            if ch.asset_id.trim().len() > 0u64 {
+                let aid = ch.asset_id.trim().clone()
+                m.reader_next_chapter_id = ch.id.clone()
+                m.reader_next_chapter_label = lbl
+                m.reader_next_asset_id = aid.clone()
+                m.reader_next_busy = true
+                let rid = m.outbox.enqueue("GET", cbz_manifest_path(aid), "", "", .ReaderManifest)
+                if rid == 0u64 {
+                    m.reader_next_busy = false
+                    m.reader_next_error = "A request is already in progress"
+                }
+                return
+            }
+            let sid = ch.source_id.trim().clone()
+            let sci = ch.source_chapter_id.trim().clone()
+            if sid.len() > 0u64 && sci.len() > 0u64 {
+                let mut_series = "".clone()
+                let source_ok = false
+                match m.work_detail.clone() {
+                    .Some(wd) => {
+                        let rsid = wd.remote_series_id.trim().clone()
+                        if rsid.len() > 0u64 && (wd.source_id.len() == 0u64 || wd.source_id.trim() == sid) {
+                            mut_series = rsid
+                            source_ok = true
+                        }
+                    }
+                    .None => (),
+                }
+                if source_ok {
+                    m.reader_next_chapter_id = ch.id.clone()
+                    m.reader_next_chapter_label = lbl
+                    m.reader_next_asset_id = ""
+                    m.reader_next_busy = true
+                    let body = source_pages_body(mut_series, sci)
+                    let rid = m.outbox.enqueue("POST", source_pages_path(sid), body, m.csrf.clone(), .SourceReaderPages)
+                    if rid == 0u64 {
+                        m.reader_next_busy = false
+                        m.reader_next_error = "A request is already in progress"
+                    }
+                    return
+                }
+            }
+            m.reader_next_error = "Next chapter has no readable file".clone()
+            return
+        }
+    }
+}
+
+pub fn Model.open_chapter_reader(mut m: Model, chapter_id: str) {
+    let cid = chapter_id.trim().clone()
+    if cid.len() == 0u64 { return }
+    m.reader_flush_before_switch(0u64)
+    m.reader_progress_reset_latest()
+    m.reader_resume_page = 0u64
+    m.reader_resume_scroll_y = 0.0
+    m.reader_close_overlays()
+    m.reader_tap_hint_open = false
+    m.reader_open = true
+    m.reader_work_id = m.work_detail_id.clone()
+    m.reader_chapter_id = cid.clone()
+    m.reader_preview_chapter_id = ""
+    m.reader_asset_id = ""
+    m.reader_source_id = ""
+    m.reader_source_series_id = ""
+    m.reader_source_series_title = ""
+    m.reader_source_cover_url = ""
+    m.reader_source_media_kind = "manga".clone()
+    m.reader_chapter_label = ""
+    m.reader_pages.clear()
+    m.reader_page_count = 0u64
+    m.reader_current_page = 0u64
+    m.reader_paged_transition = false
+    m.reader_paged_dragging = false
+    m.reader_paged_drag_dx = 0.0
+    m.reader_loading = false
+    m.reader_error = ""
+    m.reader_chrome_open = false
+    m.reader_zoom_pct = 100u64
+    m.reader_pan_x = 0.0
+    m.reader_pan_y = 0.0
+    m.reader_window_start = 0u64
+    m.reader_status_synced = false
+    m.reset_reader_append_state()
+    let found = false
+    let chapter_source_id = "".clone()
+    let chapter_source_chapter_id = "".clone()
+    let n = m.work_chapters.len()
+    for i in 0..n {
+        if m.work_chapters[i].id == cid {
+            found = true
+            let ch = m.work_chapters[i].clone()
+            if m.reader_work_id.len() == 0u64 { m.reader_work_id = ch.work_id.clone() }
+            m.reader_asset_id = ch.asset_id.clone()
+            chapter_source_id = ch.source_id.clone()
+            chapter_source_chapter_id = ch.source_chapter_id.clone()
+            let lbl = if ch.chapter_label.len() > 0u64 {
+                ch.chapter_label.clone()
+            } else if ch.title.len() > 0u64 {
+                ch.title.clone()
+            } else {
+                "Chapter".clone()
+            }
+            m.reader_chapter_label = lbl
+            if ch.status == "reading" {
+                m.reader_resume_page = ch.page_index
+                m.reader_resume_scroll_y = ch.scroll_y.to_f32()
+            } else {
+                m.reader_resume_page = 0u64
+                m.reader_resume_scroll_y = 0.0
+            }
+            if !m.incognito_reading && ch.status != "reading" && ch.status != "finished" {
+                m.set_local_chapter_status(cid.clone(), "reading")
+                m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
+            }
+            break
+        }
+    }
+    let load_work_id = m.reader_work_id.clone()
+    m.reader_mode = reader_mode_for_work(m, load_work_id)
+    let offline_opened = false
+    match offline_download_index(m, cid.clone()) {
+        .Some(oi) => {
+            let od = m.offline.downloads[oi].clone()
+            if od.state == "complete" && od.pages.len() > 0u64 {
+                m.reader_pages = move od.pages
+                m.reader_page_count = m.reader_pages.len()
+                m.reader_error = ""
+                m.reader_loading = false
+                if od.asset_id.len() > 0u64 { m.reader_asset_id = od.asset_id.clone() }
+                if od.source_id.len() > 0u64 { m.reader_source_id = od.source_id.clone() }
+                m.reader_spans.clear()
+                m.reader_spans.push(ReaderChapterSpan {
+                    chapter_id: cid.clone(),
+                    chapter_label: m.reader_chapter_label.clone(),
+                    first_page: 0u64,
+                    page_count: m.reader_page_count,
+                })
+                m.reader_begin_pages(m.reader_page_count)
+                offline_opened = true
+            }
+        }
+        .None => {}
+    }
+    if !offline_opened {
+    if m.reader_asset_id.len() > 0u64 {
+        m.reader_loading = true
+        let path = cbz_manifest_path(m.reader_asset_id.clone())
+        let rid = m.outbox.enqueue("GET", path, "", "", .ReaderManifest)
+        if rid == 0u64 {
+            m.reader_loading = false
+            m.reader_error = "A request is already in progress"
+        }
+    } else {
+        let sid = chapter_source_id.trim().clone()
+        let sci = chapter_source_chapter_id.trim().clone()
+        let mut_series_id = "".clone()
+        let source_ok = false
+        if sid.len() > 0u64 && sci.len() > 0u64 {
+            match m.work_detail.clone() {
+                .Some(wd) => {
+                    let rsid = wd.remote_series_id.trim().clone()
+                    if rsid.len() > 0u64 && (wd.source_id.len() == 0u64 || wd.source_id.trim() == sid) {
+                        mut_series_id = rsid
+                        source_ok = true
+                    }
+                }
+                .None => (),
+            }
+        }
+        if source_ok {
+            m.reader_source_id = sid.clone()
+            m.reader_loading = true
+            let body = source_pages_body(mut_series_id, sci)
+            let rid = m.outbox.enqueue("POST", source_pages_path(sid), body, m.csrf.clone(), .SourceReaderPages)
+            if rid == 0u64 {
+                m.reader_loading = false
+                m.reader_error = "A request is already in progress"
+            }
+        } else {
+            m.reader_error = "No CBZ file is attached to this chapter"
+        }
+    }
+    }
+    let _ = found
+}
+
+/// Opens a chapter from the SourceBrowse preview without adding the series to the library.
+/// It posts source pages directly and skips library chapter progress sync.
+pub fn Model.open_source_preview_chapter(mut m: Model, chapter_remote_id: str) {
+    let cid = chapter_remote_id.trim().clone()
+    if cid.len() == 0u64 { return }
+    let found = false
+    let label = "".clone()
+    let mut_resume = 0u64
+    let mut_scroll = 0.0f64
+    let n = m.source_chapters.len()
+    for i in 0..n {
+        if m.source_chapters[i].remote_id == cid {
+            found = true
+            let ch = m.source_chapters[i].clone()
+            if ch.chapter_label.len() > 0u64 {
+                label = ch.chapter_label.clone()
+            } else if ch.title.len() > 0u64 {
+                label = ch.title.clone()
+            } else {
+                label = "Chapter".clone()
+            }
+            if ch.status == "reading" {
+                mut_resume = ch.page_index
+                mut_scroll = ch.scroll_y
+            }
+        }
+    }
+    if !found { return }
+    let sid = m.source_active_id.trim().clone()
+    let series_id = m.source_selected_remote_id.trim().clone()
+    let meta = source_series_reader_meta(m.clone())
+    m.open_source_preview_reader(sid, series_id, cid, label, meta.0, meta.1, meta.2, mut_resume, mut_scroll)
+}
+
+pub fn Model.open_source_preview_reader(
+    mut m: Model,
+    source_id: str,
+    series_id: str,
+    chapter_remote_id: str,
+    chapter_label: str,
+    series_title: str,
+    cover_url: str,
+    media_kind: str,
+    resume_page: u64,
+    resume_scroll: f64,
+) {
+    let sid = source_id.trim().clone()
+    let ser = series_id.trim().clone()
+    let cid = chapter_remote_id.trim().clone()
+    if cid.len() == 0u64 { return }
+    let mut_label = chapter_label.trim().clone()
+    if mut_label.len() == 0u64 { mut_label = "Chapter".clone() }
+    let mut_title = series_title.trim().clone()
+    if mut_title.len() == 0u64 && ser.len() > 0u64 { mut_title = ser.clone() }
+    let mut_kind = media_kind.trim().clone()
+    if mut_kind != "book" && mut_kind != "light_novel" && mut_kind != "manga" && mut_kind != "webtoon" {
+        mut_kind = "manga".clone()
+    }
+    m.reader_flush_before_switch(0u64)
+    m.reader_open = true
+    m.reader_work_id = ""
+    m.reader_chapter_id = ""
+    m.reader_preview_chapter_id = cid.clone()
+    m.reader_asset_id = ""
+    m.reader_source_id = sid.clone()
+    m.reader_source_series_id = ser.clone()
+    m.reader_source_series_title = mut_title
+    m.reader_source_cover_url = cover_url.trim().clone()
+    m.reader_source_media_kind = mut_kind
+    m.reader_chapter_label = mut_label
+    m.reader_pages.clear()
+    m.reader_page_count = 0u64
+    m.reader_current_page = 0u64
+    m.reader_paged_transition = false
+    m.reader_paged_dragging = false
+    m.reader_paged_drag_dx = 0.0
+    m.reader_window_start = 0u64
+    m.reader_loading = true
+    m.reader_error = ""
+    m.reader_chrome_open = false
+    m.reader_close_overlays()
+    m.reader_tap_hint_open = false
+    m.reader_zoom_pct = 100u64
+    m.reader_pan_x = 0.0
+    m.reader_pan_y = 0.0
+    m.reader_resume_page = resume_page
+    m.reader_resume_scroll_y = resume_scroll.to_f32()
+    m.reader_status_synced = true
+    m.reader_progress_reset_latest()
+    m.reset_reader_append_state()
+    if sid.len() == 0u64 || ser.len() == 0u64 {
+        m.reader_loading = false
+        m.reader_error = "Source series is not selected"
+        return
+    }
+    if !m.incognito_reading {
+        for i in 0..m.source_chapters.len() {
+            if m.source_chapters[i].remote_id == cid {
+                let ch = m.source_chapters[i].clone()
+                if ch.status != "finished" && ch.status != "reading" {
+                    m.source_update_local_chapter_progress(cid.clone(), ch.page_index, ch.page_total, ch.scroll_y, "reading")
+                }
+                break
+            }
+        }
+    }
+    let body = source_pages_body(ser, cid)
+    let req_id = m.outbox.enqueue("POST", source_pages_path(sid), body, m.csrf.clone(), .SourceReaderPages)
+    if req_id == 0u64 {
+        m.reader_loading = false
+        m.reader_error = "A request is already in progress"
+    }
+}
+
+pub fn Model.close_chapter_reader(mut m: Model) {
+    let has_library_chapter = m.work_detail_id.len() > 0u64 && m.reader_chapter_id.len() > 0u64
+    m.reader_flush_before_switch(0u64)
+    m.reader_progress_reset_latest()
+    m.reader_resume_page = 0u64
+    m.reader_resume_scroll_y = 0.0
+    m.reader_open = false
+    m.reader_work_id = ""
+    m.reader_chapter_id = ""
+    m.reader_preview_chapter_id = ""
+    m.reader_asset_id = ""
+    m.reader_source_id = ""
+    m.reader_source_series_id = ""
+    m.reader_source_series_title = ""
+    m.reader_source_cover_url = ""
+    m.reader_source_media_kind = "manga".clone()
+    m.reader_chapter_label = ""
+    m.reader_pages.clear()
+    m.reader_page_count = 0u64
+    m.reader_current_page = 0u64
+    m.reader_paged_transition = false
+    m.reader_paged_dragging = false
+    m.reader_paged_drag_dx = 0.0
+    m.reader_loading = false
+    m.reader_error = ""
+    m.reader_chrome_open = false
+    m.reader_close_overlays()
+    m.reader_tap_hint_open = false
+    m.reader_zoom_pct = 100u64
+    m.reader_pan_x = 0.0
+    m.reader_pan_y = 0.0
+    m.reader_window_start = 0u64
+    m.reader_status_synced = false
+    m.reset_reader_append_state()
+    if has_library_chapter && !m.incognito_reading { m.refresh_work_chapters() }
+}
+
+pub fn reader_zoom_clamp(z: u64) -> u64 {
+    if z < 50u64 { 50u64 } else if z > 300u64 { 300u64 } else { z }
+}
+
+pub fn Model.zoom_reader_in(mut m: Model) {
+    m.reader_zoom_pct = reader_zoom_clamp(m.reader_zoom_pct + 25u64)
+    m.reader_clamp_pan_bounds()
+}
+
+pub fn Model.zoom_reader_out(mut m: Model) {
+    let next: u64 = if m.reader_zoom_pct <= 75u64 { 50u64 } else { m.reader_zoom_pct - 25u64 }
+    m.reader_zoom_pct = reader_zoom_clamp(next)
+    if m.reader_zoom_pct <= 100u64 {
+        m.reader_pan_x = 0.0
+        m.reader_pan_y = 0.0
+    } else {
+        m.reader_clamp_pan_bounds()
+    }
+}
+
+pub fn Model.reset_reader_zoom(mut m: Model) {
+    m.reader_zoom_pct = 100u64
+    m.reader_pan_x = 0.0
+    m.reader_pan_y = 0.0
+}
+
+pub fn reader_pan_max(content: f32, viewport: f32) -> f32 {
+    if !std.f32.is_finite(content) || !std.f32.is_finite(viewport) { return 0.0 }
+    let d = (content - viewport) * 0.5
+    if d > 0.0 { d } else { 0.0 }
+}
+
+pub fn Model.reader_clamp_pan_bounds(mut m: Model) {
+    if !m.reader_open && m.reader_viewport_w <= 0.0 { return }
+    if m.reader_zoom_pct <= 100u64 {
+        m.reader_pan_x = 0.0
+        m.reader_pan_y = 0.0
+        return
+    }
+    let vw = m.reader_viewport_w
+    let vh = m.reader_viewport_h
+    if !std.f32.is_finite(vw) || !std.f32.is_finite(vh) || vw <= 0.0 || vh <= 0.0 { return }
+    let z = m.reader_zoom_pct.to_f32() / 100.0
+    let is_paged = reader_mode_is_paged(m.reader_mode.clone())
+    let spread = reader_paged_spread_allowed(m)
+    let np = m.reader_pages.len()
+    let page_w: f32 = if m.reader_current_page < np { m.reader_pages[m.reader_current_page].width.to_f32() } else { 800.0 }
+    let page_h: f32 = if m.reader_current_page < np { m.reader_pages[m.reader_current_page].height.to_f32() } else { 1200.0 }
+    let aspect: f32 = if page_w > 0.0 && page_h > 0.0 { page_h / page_w } else { 1.5 }
+    let base_avail = if vw < 840.0 { vw } else { 840.0 }
+    let gap: f32 = 8.0
+    let cols: u64 = if spread { 2u64 } else { 1u64 }
+    let col_w: f32 = if spread { (base_avail * z - gap) / 2.0 } else { base_avail * z }
+    let content_w: f32 = col_w * cols.to_f32() + if spread { gap } else { 0.0 }
+    let content_h: f32 = col_w * aspect
+    let max_x = reader_pan_max(content_w, vw)
+    let max_y: f32 = if is_paged {
+        let avail_h = if vh > 90.0 { vh - 90.0 } else { vh }
+        reader_pan_max(content_h, avail_h)
+    } else {
+        0.0
+    }
+    if m.reader_pan_x > max_x { m.reader_pan_x = max_x }
+    if m.reader_pan_x < -max_x { m.reader_pan_x = -max_x }
+    if m.reader_pan_y > max_y { m.reader_pan_y = max_y }
+    if m.reader_pan_y < -max_y { m.reader_pan_y = -max_y }
+}
+
+fn ui_clamp_ratio(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { return 0.5 }
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+pub fn Model.reader_pan_by(mut m: Model, dx: f32, dy: f32) {
+    if m.reader_zoom_pct <= 100u64 { return }
+    if std.f32.is_finite(dx) { m.reader_pan_x = m.reader_pan_x + dx }
+    if std.f32.is_finite(dy) { m.reader_pan_y = m.reader_pan_y + dy }
+    m.reader_clamp_pan_bounds()
+}
+
+pub fn reader_mode_label(mode: str) -> str {
+    if mode == "rtl" { "RTL paged".clone() }
+    else if mode == "ltr" { "LTR paged".clone() }
+    else if mode == "spread" { "2-page spread".clone() }
+    else { "Vertical".clone() }
+}
+
+pub fn reader_mode_is_paged(mode: str) -> bool {
+    mode == "rtl" || mode == "ltr" || mode == "spread"
+}
+
+pub fn Model.cycle_reader_mode(mut m: Model) {
+    let next: str = if m.reader_mode == "vertical" {
+        "rtl".clone()
+    } else if m.reader_mode == "rtl" {
+        "ltr".clone()
+    } else if m.reader_mode == "ltr" {
+        "spread".clone()
+    } else {
+        "vertical".clone()
+    }
+    m.reader_set_mode_internal(next, true)
+}
+
+fn Model.reader_is_text_chapter_local(s: Model) -> bool {
+    if s.reader_pages.len() == 0u64 { return false }
+    let first: str = s.reader_pages[0u64].url.trim().clone()
+    if first.len() == 0u64 { return false }
+    if first.starts_with("file://") { return false }
+    !(first.starts_with("https://") || first.starts_with("http://") || first.starts_with("/"))
+}
+
+fn Model.reader_center_window(mut m: Model, span: u64) {
+    let total: u64 = if m.reader_page_count > 0u64 { m.reader_page_count } else { m.reader_pages.len() }
+    let max_start: u64 = if total > 25u64 { total - 25u64 } else { 0u64 }
+    if m.reader_current_page < m.reader_window_start || m.reader_current_page + span > m.reader_window_start + 25u64 {
+        let half: u64 = 12u64
+        let start: u64 = if m.reader_current_page > half { m.reader_current_page - half } else { 0u64 }
+        m.reader_window_start = if start > max_start { max_start } else { start }
+    }
+}
+
+pub fn reader_paged_spread_allowed(s: Model) -> bool {
+    if s.reader_mode != "spread" { return false }
+    if !std.f32.is_finite(s.reader_viewport_w) || !std.f32.is_finite(s.reader_viewport_h) { return true }
+    if s.reader_viewport_w <= 0.0 || s.reader_viewport_h <= 0.0 { return true }
+    s.reader_viewport_w >= 640.0 || s.reader_viewport_w > s.reader_viewport_h
+}
+
+pub fn reader_paged_step(m: Model) -> u64 {
+    if reader_paged_spread_allowed(m) { 2u64 } else { 1u64 }
+}
+
+pub fn reader_active_span_bounds(s: Model) -> (u64, u64) {
+    if s.reader_spans.len() > 0u64 {
+        let i = reader_active_span_index(s)
+        let sp = s.reader_spans[i]
+        let count = if sp.page_count > 0u64 { sp.page_count } else { 1u64 }
+        return (sp.first_page, count)
+    }
+    let total = if s.reader_page_count > 0u64 { s.reader_page_count } else { s.reader_pages.len() }
+    (0u64, total)
+}
+
+pub fn reader_paged_local_page(s: Model) -> u64 {
+    let (first, total) = reader_active_span_bounds(s)
+    if total == 0u64 { return 0u64 }
+    let local = if s.reader_current_page >= first { s.reader_current_page - first } else { 0u64 }
+    if local >= total { total - 1u64 } else { local }
+}
+
+pub fn reader_active_has_next_span(s: Model) -> bool {
+    if s.reader_spans.len() == 0u64 { return false }
+    reader_active_span_index(s) + 1u64 < s.reader_spans.len()
+}
+
+pub fn reader_paged_can_next(s: Model) -> bool {
+    if !reader_mode_is_paged(s.reader_mode.clone()) { return false }
+    if s.reader_paged_transition { return reader_active_has_next_span(s) }
+    let (first, total) = reader_active_span_bounds(s)
+    let local = if s.reader_current_page >= first { s.reader_current_page - first } else { 0u64 }
+    let step = reader_paged_step(s)
+    if total == 0u64 { return reader_active_has_next(s) }
+    local + step < total || reader_active_has_next_span(s) || reader_active_has_next(s)
+}
+
+pub fn reader_paged_can_prev(s: Model) -> bool {
+    if !reader_mode_is_paged(s.reader_mode.clone()) { return false }
+    if s.reader_paged_transition { return true }
+    let (first, total) = reader_active_span_bounds(s)
+    let _ = total
+    let local = if s.reader_current_page >= first { s.reader_current_page - first } else { 0u64 }
+    local > 0u64
+}
+
+pub fn reader_paged_page_indices_for(mode: str, current: u64, total: u64, allow_spread: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    if total == 0u64 { return out }
+    let cur: u64 = if current < total { current } else { total - 1u64 }
+    if mode == "spread" && allow_spread && cur + 1u64 < total {
+        out.push(cur)
+        out.push(cur + 1u64)
+    } else {
+        out.push(cur)
+    }
+    out
+}
+
+pub fn Model.reader_page_next(mut m: Model) -> bool {
+    if !reader_mode_is_paged(m.reader_mode) { return false }
+    if m.reader_paged_transition {
+        if m.reader_spans.len() > 0u64 {
+            let i = reader_active_span_index(m)
+            if i + 1u64 < m.reader_spans.len() {
+                let next_first = m.reader_spans[i + 1u64].first_page
+                m.reader_current_page = next_first
+                m.reader_paged_transition = false
+                m.reader_center_window(1u64)
+                m.reader_note_current_page(0u64)
+                m.reader_maybe_load_next()
+                return true
+            }
+        }
+        return false
+    }
+    let (first, total) = reader_active_span_bounds(m)
+    let local = if m.reader_current_page >= first { m.reader_current_page - first } else { 0u64 }
+    let step = reader_paged_step(m)
+    if local + step < total {
+        m.reader_current_page = first + local + step
+        m.reader_center_window(step)
+        m.reader_note_current_page(0u64)
+        m.reader_maybe_load_next()
+        return true
+    }
+    m.reader_paged_transition = true
+    m.reader_paged_drag_dx = 0.0
+    m.reader_maybe_load_next()
+    true
+}

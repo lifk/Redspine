@@ -1,0 +1,959 @@
+/// Back navigation and HTTP response dispatch (Model.on_response). (part 2: model_responses).
+namespace redspine_client.model
+
+fn Model.on_save_personal(mut m: Model, status: u32, body: str) {
+    m.work_personal_busy = false
+    if status == 200u32 {
+        match parse_work_personal(body) {
+            .Some(p) => {
+                model_apply_personal(mut m, p)
+                m.work_personal_error = ""
+                m.work_personal_notice = "Personal reading state saved"
+                m.notify_done("Personal reading state saved")
+            }
+            .None => {
+                m.work_personal_error = "Unexpected personal reading state response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.work_personal_error = problem_message(status, body, "Could not save personal reading state")
+}
+
+fn Model.on_work_tracker(mut m: Model, status: u32, body: str) {
+    m.work_tracker_loading = false
+    m.work_tracker_loaded = true
+    if status == 200u32 {
+        match parse_tracker_work(body) {
+            .Some(info) => {
+                m.work_tracker_error = ""
+                if info.entry is .Some(entry) {
+                    model_apply_tracker_entry(mut m, entry)
+                }
+                m.work_tracker = .Some(move info)
+            }
+            .None => {
+                m.work_tracker_error = "Unexpected tracker response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.work_tracker_error = problem_message(status, body, "Could not load tracker status")
+}
+
+fn Model.on_tracker_search(mut m: Model, status: u32, body: str) {
+    m.tracker_search_busy = false
+    if status == 200u32 {
+        match parse_tracker_search(body) {
+            .Some(items) => {
+                m.tracker_candidates = move items
+                m.tracker_search_error = ""
+            }
+            .None => {
+                m.tracker_search_error = "Unexpected tracker search response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    if status == 409u32 {
+        m.tracker_search_error = "Connect AniList in Options before searching"
+        return
+    }
+    m.tracker_search_error = problem_message(status, body, "Tracker search failed")
+}
+
+fn Model.apply_tracker_entry_response(mut m: Model, body: str, ok_notice: str) {
+    let parsed_v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => return }
+    match parse_tracker_entry(parsed_v) {
+        .Some(entry) => {
+            model_apply_tracker_entry(mut m, entry.clone())
+            m.work_tracker = .Some(TrackerWorkInfo { linked: true, entry: Option.Some(entry) })
+            m.work_tracker_error = ""
+            m.work_tracker_notice = ok_notice.clone()
+            m.notify_done(ok_notice)
+        }
+        .None => {
+            m.work_tracker_error = "Unexpected tracker response from server"
+        }
+    }
+}
+
+fn Model.on_tracker_link(mut m: Model, status: u32, body: str) {
+    m.work_tracker_busy = false
+    if status == 200u32 || status == 201u32 {
+        m.tracker_candidates.clear()
+        m.apply_tracker_entry_response(body, "Linked to AniList".clone())
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    if status == 409u32 {
+        m.work_tracker_error = "Already linked to a different tracker entry; unlink it first"
+        return
+    }
+    m.work_tracker_error = problem_message(status, body, "Could not link tracker entry")
+}
+
+fn Model.on_tracker_update(mut m: Model, status: u32, body: str) {
+    m.work_tracker_busy = false
+    if status == 200u32 {
+        m.apply_tracker_entry_response(body, "Tracker entry saved".clone())
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.work_tracker_error = problem_message(status, body, "Could not update tracker entry")
+}
+
+fn Model.on_tracker_unlink(mut m: Model, status: u32, body: str) {
+    m.work_tracker_busy = false
+    if status == 204u32 || status == 200u32 {
+        m.work_tracker = .Some(TrackerWorkInfo { linked: false, entry: Option.None })
+        m.tracker_candidates.clear()
+        m.work_tracker_error = ""
+        m.work_tracker_notice = "Tracker unlinked".clone()
+        m.notify_done("Tracker unlinked")
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.work_tracker_error = problem_message(status, body, "Could not unlink tracker entry")
+}
+
+fn Model.on_tracker_status(mut m: Model, status: u32, body: str) {
+    m.tracker_status_loading = false
+    if status == 200u32 {
+        match parse_tracker_status(body) {
+            .Some(st) => {
+                let has_tracker = false
+                for i in 0..st.providers.len() {
+                    let p = st.providers[i]
+                    if p.connected { has_tracker = true }
+                }
+                m.tracker_status = .Some(move st)
+                m.tracker_status_error = ""
+                if !m.external_tracking_pref_set {
+                    m.external_tracking_pref_set = true
+                    if has_tracker { m.app_external_tracking = true }
+                    m.reader_prefs.app_reader_prefs_dirty = true
+                }
+            }
+            .None => {
+                m.tracker_status_error = "Unexpected tracker status response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.tracker_status_error = problem_message(status, body, "Could not load tracker status")
+}
+
+fn Model.on_tracker_authorize(mut m: Model, status: u32, body: str) {
+    m.tracker_action_busy = false
+    if status == 200u32 {
+        match parse_tracker_authorize(body) {
+            .Some(pair) => {
+                m.tracker_connect_url = pair.0.clone()
+                m.want_open_url = pair.0
+                m.tracker_status_notice = "Finish AniList authorization in the browser, then refresh tracker status".clone()
+                m.tracker_status_error = ""
+            }
+            .None => {
+                m.tracker_status_error = "Unexpected tracker authorization response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.tracker_status_error = problem_message(status, body, "Could not start AniList authorization")
+}
+
+fn Model.on_tracker_token(mut m: Model, status: u32, body: str) {
+    m.tracker_action_busy = false
+    if status == 200u32 {
+        let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => {
+            m.tracker_status_error = "Unexpected tracker token response from server"
+            return
+        } }
+        if field_bool(v, "connected") {
+            let uname = field_str(v, "username")
+            let msg = "Connected AniList"
+            if uname.len() > 0u64 {
+                msg.push(" as ")
+                msg.push(uname)
+            }
+            m.tracker_status_notice = msg.clone()
+            m.tracker_status_error = ""
+            m.app_external_tracking = true
+            m.reader_prefs.app_reader_prefs_dirty = true
+            m.notify_done(msg)
+            m.refresh_tracker_status()
+            return
+        }
+        m.tracker_status_error = "AniList connection failed"
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.tracker_status_error = problem_message(status, body, "Could not complete AniList connection")
+}
+
+fn Model.on_tracker_sync(mut m: Model, status: u32, body: str) {
+    m.tracker_action_busy = false
+    if status == 200u32 {
+        let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { .. } => {
+            m.tracker_status_error = "Unexpected tracker sync response from server"
+            return
+        } }
+        let attempted = field_u64(v, "attempted")
+        let synced = field_u64(v, "synced")
+        let pending = field_u64(v, "pending")
+        let errors = field_u64(v, "errors")
+        let notice = "Tracker sync: "
+        notice.push_u64(synced)
+        notice.push("/")
+        notice.push_u64(attempted)
+        notice.push(" pushed")
+        if pending > 0u64 {
+            notice.push(" · ")
+            notice.push_u64(pending)
+            notice.push(" pending")
+        }
+        if errors > 0u64 {
+            notice.push(" · ")
+            notice.push_u64(errors)
+            notice.push(" errors")
+        }
+        m.tracker_status_notice = notice.clone()
+        m.tracker_status_error = ""
+        m.notify_done(notice)
+        m.refresh_tracker_status()
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.tracker_status_error = problem_message(status, body, "Tracker sync failed")
+}
+
+fn Model.on_backup_status(mut m: Model, status: u32, body: str) {
+    m.backup_loading = false
+    m.backup_loaded = true
+    if status == 200u32 {
+        match parse_backup_status(body) {
+            .Some(st) => {
+                m.backup_status = .Some(move st)
+                m.backup_error = ""
+            }
+            .None => {
+                m.backup_error = "Unexpected backup status response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.backup_error = problem_message(status, body, "Could not load backup status")
+}
+
+fn Model.on_history_list(mut m: Model, status: u32, body: str) {
+    m.history_loading = false
+    if status == 200u32 {
+        match parse_history_page(body) {
+            .Some(page) => {
+                if m.history_loading_more {
+                    for i in 0..page.items.len() {
+                        m.history_items.push(page.items[i].clone())
+                    }
+                } else {
+                    m.history_items = move page.items
+                }
+                m.history_next_before = page.next_before
+                m.history_now_ms = page.now_ms
+                m.history_loaded = true
+                m.history_error = ""
+            }
+            .None => {
+                m.history_loading_more = false
+                m.history_loaded = true
+                m.history_error = "Unexpected reading history response from server"
+            }
+        }
+        m.history_loading_more = false
+        return
+    }
+    m.history_loading_more = false
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.history_loaded = true
+    m.history_error = problem_message(status, body, "Could not load reading history")
+}
+
+fn Model.on_history_delete(mut m: Model, status: u32, body: str) {
+    let removed_id = m.history_busy_id.clone()
+    m.history_busy_id = ""
+    if status == 204u32 || status == 200u32 {
+        let out: Vec<HistoryEntry> = Vec.new<HistoryEntry>()
+        for i in 0..m.history_items.len() {
+            if m.history_items[i].id != removed_id { out.push(m.history_items[i].clone()) }
+        }
+        m.history_items = move out
+        m.history_notice = "History entry removed"
+        m.history_error = ""
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.history_error = problem_message(status, body, "Could not remove history entry")
+}
+
+fn Model.on_history_clear(mut m: Model, status: u32, body: str) {
+    m.history_busy_id = ""
+    m.history_clear_confirm = false
+    if status == 204u32 || status == 200u32 {
+        m.history_items.clear()
+        m.history_next_before = Option.None
+        m.history_now_ms = 0i64
+        m.history_loaded = true
+        m.history_notice = "Reading history cleared"
+        m.history_error = ""
+        m.notify_done("Reading history cleared")
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.history_error = problem_message(status, body, "Could not clear reading history")
+}
+
+fn Model.on_updates_list(mut m: Model, status: u32, body: str) {
+    m.updates_loading = false
+    if status == 200u32 {
+        match parse_updates_page(body) {
+            .Some(page) => {
+                if m.updates_loading_more {
+                    for i in 0..page.items.len() {
+                        m.updates_items.push(page.items[i].clone())
+                    }
+                } else {
+                    m.updates_items = move page.items
+                }
+                m.updates_unread = page.unread
+                m.updates_next_before = page.next_before
+                m.updates_upcoming = move page.upcoming
+                m.updates_last_updated_at = page.last_updated_at
+                m.updates_now_ms = page.now_ms
+                m.updates_loaded = true
+                m.updates_error = ""
+            }
+            .None => {
+                m.updates_loading_more = false
+                m.updates_loaded = true
+                m.updates_error = "Unexpected updates response from server"
+            }
+        }
+        m.updates_loading_more = false
+        return
+    }
+    m.updates_loading_more = false
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.updates_loaded = true
+    m.updates_error = problem_message(status, body, "Could not load chapter updates")
+}
+
+fn Model.on_update_read(mut m: Model, status: u32, body: str) {
+    let changed_id = m.updates_busy_id.clone()
+    m.updates_busy_id = ""
+    if status == 204u32 || status == 200u32 {
+        let now_read = m.updates_pending_read
+        for i in 0..m.updates_items.len() {
+            if m.updates_items[i].id == changed_id {
+                let was = m.updates_items[i].read
+                m.updates_items[i].read = now_read
+                if !was && now_read && m.updates_unread > 0u64 { m.updates_unread -= 1u64 }
+                if was && !now_read { m.updates_unread += 1u64 }
+            }
+        }
+        m.updates_error = ""
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.updates_error = problem_message(status, body, "Could not update chapter notification")
+    m.refresh_updates()
+}
+
+fn Model.on_updates_read_all(mut m: Model, status: u32, body: str) {
+    m.updates_busy_id = ""
+    if status == 204u32 || status == 200u32 {
+        for i in 0..m.updates_items.len() {
+            m.updates_items[i].read = true
+        }
+        m.updates_unread = 0u64
+        m.updates_error = ""
+        m.updates_notice = "All chapter updates marked read"
+        m.notify_done("All chapter updates marked read")
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.updates_error = problem_message(status, body, "Could not mark updates read")
+}
+
+fn Model.on_work_reading(mut m: Model, status: u32, body: str) {
+    m.work_reading_loading = false
+    m.work_reading_loaded = true
+    if status == 200u32 {
+        match parse_work_reading(body) {
+            .Some(r) => {
+                m.work_reading = .Some(move r)
+                m.work_reading_error = ""
+            }
+            .None => {
+                m.work_reading = .None
+                m.work_reading_error = "Unexpected reading response from server"
+            }
+        }
+        m.maybe_request_chapters()
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.work_reading = .None
+    m.work_reading_error = problem_message(status, body, "Could not load reading progress")
+    m.maybe_request_chapters()
+}
+
+fn Model.on_work_chapters(mut m: Model, status: u32, body: str) {
+    m.work_chapters_loading = false
+    if status == 200u32 {
+        let (next_id, chapters) = parse_chapters(body)
+        m.work_next_chapter_id = next_id
+        m.work_chapters = move chapters
+        m.work_chapters_loaded = true
+        m.work_chapters_error = ""
+        if m.pending_reader_chapter_id.len() > 0u64 {
+            let pid = m.pending_reader_chapter_id.clone()
+            m.pending_reader_chapter_id = ""
+            for i in 0..m.work_chapters.len() {
+                if m.work_chapters[i].id == pid {
+                    m.open_chapter_reader(pid.clone())
+                    break
+                }
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.work_chapters_loaded = true
+    m.work_chapters_error = problem_message(status, body, "Could not load chapters")
+}
+
+fn Model.on_create_chapter(mut m: Model, status: u32, body: str) {
+    m.chapter_busy = false
+    if status == 201u32 || status == 200u32 {
+        match parse_chapter(body) {
+            .Some(ch) => {
+                m.work_chapters.push(ch)
+                m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
+                m.chapter_error = ""
+                m.new_chapter_number = ""
+                m.new_chapter_label = ""
+                m.new_chapter_title = ""
+                m.notify_done("Chapter added")
+                m.work_chapters_loaded = false
+                if !m.work_chapters_loading { m.request_work_chapters() }
+            }
+            .None => {
+                m.chapter_error = "Unexpected chapter response from server"
+            }
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.chapter_error = problem_message(status, body, "Could not add chapter")
+}
+
+fn Model.on_delete_chapter(mut m: Model, status: u32, body: str) {
+    m.chapter_busy = false
+    if status == 204u32 || status == 200u32 {
+        let pid = m.chapter_pending_id.clone()
+        let next: Vec<ChapterItem> = []
+        let n = m.work_chapters.len()
+        for i in 0..n {
+            if m.work_chapters[i].id != pid {
+                next.push(m.work_chapters[i].clone())
+            }
+        }
+        m.work_chapters = move next
+        m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
+        m.chapter_pending_id = ""
+        m.chapter_pending_status = ""
+        m.chapter_error = ""
+        m.notify_done("Chapter deleted")
+        m.work_chapters_loaded = false
+        if !m.work_chapters_loading { m.request_work_chapters() }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.chapter_pending_id = ""
+    m.chapter_pending_status = ""
+    m.chapter_error = problem_message(status, body, "Could not delete chapter")
+}
+
+fn Model.on_chapter_progress(mut m: Model, status: u32, body: str) {
+    m.chapter_busy = false
+    if status == 200u32 || status == 201u32 {
+        m.works_cache_key = ""
+        let pid = m.chapter_pending_id.clone()
+        let next_status = m.chapter_pending_status.clone()
+        let decoded = decode_chapter_progress(body)
+        let has_progress = decoded.is_some()
+        let progress = decoded ?? ChapterProgressWire {}
+        let mut_st = next_status
+        if has_progress {
+            let rs = wire_str(progress.status.clone())
+            if rs.len() > 0u64 { mut_st = rs }
+        }
+        let next: Vec<ChapterItem> = []
+        let n = m.work_chapters.len()
+        for i in 0..n {
+            let ch = m.work_chapters[i].clone()
+            if ch.id == pid {
+                let updated = ChapterItem {
+                    id: ch.id.clone(),
+                    work_id: ch.work_id.clone(),
+                    chapter_number: ch.chapter_number,
+                    chapter_label: ch.chapter_label.clone(),
+                    title: ch.title.clone(),
+                    page_count: ch.page_count,
+                    page_index: if has_progress { wire_u64_or(progress.page_index, ch.page_index) } else { ch.page_index },
+                    page_total: if has_progress { wire_u64_or(progress.page_total, ch.page_total) } else { ch.page_total },
+                    scroll_y: if has_progress { wire_f64_or(progress.scroll_y, ch.scroll_y) } else { ch.scroll_y },
+                    status: mut_st.clone(),
+                    asset_id: ch.asset_id.clone(),
+                    source_id: ch.source_id.clone(),
+                    source_chapter_id: ch.source_chapter_id.clone(),
+                    published_at: ch.published_at.clone(),
+                }
+                next.push(updated)
+            } else {
+                next.push(ch)
+            }
+        }
+        m.work_chapters = move next
+        m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
+        m.chapter_pending_id = ""
+        m.chapter_pending_status = ""
+        m.chapter_error = ""
+        if mut_st.clone() == "finished" { m.request_haptic(2u64) }
+        if m.chapter_batch_ids.len() == 0u64 { m.maybe_sync_tracker_from_chapters() }
+        if m.chapter_batch_ids.len() > 0u64 {
+            m.chapter_busy = true
+            m.chapter_batch_send_next()
+            return
+        }
+        m.work_chapters_loaded = false
+        if !m.work_chapters_loading { m.request_work_chapters() }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    if m.chapter_batch_ids.len() > 0u64 {
+        m.chapter_batch_ids.clear()
+        m.chapter_busy = false
+        m.chapter_pending_id = ""
+        m.chapter_pending_status = ""
+        m.chapter_error = problem_message(status, body, "Could not update chapter progress")
+        m.work_chapters_loaded = false
+        if !m.work_chapters_loading { m.request_work_chapters() }
+        return
+    }
+    m.chapter_pending_id = ""
+    m.chapter_pending_status = ""
+    m.chapter_error = problem_message(status, body, "Could not update chapter progress")
+}
+
+fn Model.on_reader_progress(mut m: Model, status: u32, body: str) {
+    let from_pending = m.reader_progress_inflight_pending
+    m.reader_progress_busy = false
+    m.reader_progress_inflight_pending = false
+    let sending = m.reader_progress_sending_chapter_id.clone()
+    if status == 200u32 || status == 201u32 {
+        m.works_cache_key = ""
+        let decoded = decode_chapter_progress(body)
+        let has_progress = decoded.is_some()
+        let progress = decoded ?? ChapterProgressWire {}
+        let cid = if has_progress {
+            let x = wire_str(progress.chapter_id.clone())
+            if x.len() > 0u64 { x } else { sending.clone() }
+        } else { sending.clone() }
+        let has_status = has_progress && wire_str(progress.status.clone()).len() > 0u64
+        let raw_sid = wire_str(progress.source_id.clone())
+        let raw_ser = wire_str(progress.series_id.clone())
+        let sending_sid = m.reader_progress_sending_source_id.clone()
+        let sending_ser = m.reader_progress_sending_series_id.clone()
+        let resp_sid = if raw_sid.len() > 0u64 { raw_sid } else { sending_sid }
+        let resp_ser = if raw_ser.len() > 0u64 { raw_ser } else { sending_ser }
+        let current_source_matches = resp_sid.len() > 0u64 && resp_ser.len() > 0u64 && resp_sid == m.source_active_id && resp_ser == m.source_selected_remote_id
+        let next: Vec<ChapterItem> = Vec.with_capacity<ChapterItem>(m.work_chapters.len())
+        for i in 0..m.work_chapters.len() {
+            let ch = m.work_chapters[i].clone()
+            if ch.id == cid && has_progress {
+                next.push(ChapterItem {
+                    id: ch.id.clone(),
+                    work_id: ch.work_id.clone(),
+                    chapter_number: ch.chapter_number,
+                    chapter_label: ch.chapter_label.clone(),
+                    title: ch.title.clone(),
+                    page_count: ch.page_count,
+                    page_index: wire_u64_or(progress.page_index, ch.page_index),
+                    page_total: wire_u64_or(progress.page_total, ch.page_total),
+                    scroll_y: wire_f64_or(progress.scroll_y, ch.scroll_y),
+                    status: if has_status { wire_str_or(progress.status.clone(), ch.status.clone()) } else { ch.status.clone() },
+                    asset_id: ch.asset_id.clone(),
+                    source_id: ch.source_id.clone(),
+                    source_chapter_id: ch.source_chapter_id.clone(),
+                    published_at: ch.published_at.clone(),
+                })
+            } else {
+                next.push(ch)
+            }
+        }
+        m.work_chapters = move next
+        m.work_next_chapter_id = next_unread_chapter_id_for(m.work_chapters.clone())
+        if has_progress && current_source_matches && m.source_chapters.len() > 0u64 {
+            let snext: Vec<SourceChapterResult> = Vec.with_capacity<SourceChapterResult>(m.source_chapters.len())
+            for i in 0..m.source_chapters.len() {
+                let ch = m.source_chapters[i].clone()
+                if ch.remote_id == cid {
+                    snext.push(SourceChapterResult {
+                        source_id: ch.source_id.clone(),
+                        remote_id: ch.remote_id.clone(),
+                        chapter_number: ch.chapter_number,
+                        chapter_label: ch.chapter_label.clone(),
+                        title: ch.title.clone(),
+                        published_at: ch.published_at.clone(),
+                        status: if has_status { wire_str_or(progress.status.clone(), ch.status.clone()) } else { ch.status.clone() },
+                        page_index: wire_u64_or(progress.page_index, ch.page_index),
+                        page_total: wire_u64_or(progress.page_total, ch.page_total),
+                        scroll_y: wire_f64_or(progress.scroll_y, ch.scroll_y),
+                    })
+                } else {
+                    snext.push(ch)
+                }
+            }
+            m.source_chapters = move snext
+        }
+        if from_pending {
+            m.reader_pending_valid = false
+        } else if m.reader_progress_inflight_gen == m.reader_latest_gen {
+            m.reader_latest_dirty = false
+        }
+        m.reader_progress_inflight_gen = 0u64
+        m.reader_progress_sending_chapter_id = ""
+        m.reader_progress_sending_source_id = ""
+        m.reader_progress_sending_series_id = ""
+        m.reader_progress_retry_after_ns = 0u64
+        m.reader_progress_error = ""
+        if m.reader_pending_valid || (m.reader_latest_valid && m.reader_latest_dirty && m.reader_latest_due_ns <= 0u64) {
+            m.reader_progress_flush(0u64, true)
+        }
+        return
+    }
+    m.reader_progress_inflight_gen = 0u64
+    m.reader_progress_sending_chapter_id = ""
+    m.reader_progress_sending_source_id = ""
+    m.reader_progress_sending_series_id = ""
+    m.reader_progress_retry_after_ns = m.reader_progress_last_flush_ns + 2000000000u64
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.reader_progress_error = problem_message(status, body, "Could not save reading position")
+}
+
+fn Model.on_reader_manifest(mut m: Model, status: u32, body: str) {
+    m.reader_loading = false
+    let appending = m.reader_next_busy && m.reader_spans.len() > 0u64
+    if status == 200u32 {
+        let (count, pages) = parse_cbz_manifest(body)
+        if appending {
+            m.reader_next_busy = false
+            let mut_pages = pages
+            let added = mut_pages.len()
+            if added == 0u64 && count == 0u64 {
+                m.reader_next_error = "No pages found in next chapter".clone()
+                return
+            }
+            let pending_id = m.reader_next_chapter_id.clone()
+            let pending_label = m.reader_next_chapter_label.clone()
+            let aid = m.reader_next_asset_id.clone()
+            let first = m.reader_pages.len()
+            for i in 0..added {
+                if mut_pages[i].asset_id.len() == 0u64 { mut_pages[i].asset_id = aid.clone() }
+                m.reader_pages.push(mut_pages[i].clone())
+            }
+            if added > 0u64 {
+                m.reader_spans.push(ReaderChapterSpan {
+                    chapter_id: pending_id,
+                    chapter_label: pending_label,
+                    first_page: first,
+                    page_count: added,
+                })
+                m.reader_page_count = m.reader_pages.len()
+            } else {
+                m.reader_next_error = "No pages found in next chapter".clone()
+            }
+            m.reader_next_chapter_id = ""
+            m.reader_next_chapter_label = ""
+            m.reader_next_asset_id = ""
+            return
+        }
+        let np = pages.len()
+        m.reader_pages = move pages
+        m.reader_page_count = if count > 0u64 { count } else { np }
+        m.reader_error = ""
+        if m.reader_page_count > 0u64 && m.reader_current_page >= m.reader_page_count {
+            m.reader_current_page = m.reader_page_count - 1u64
+        }
+        let aid = m.reader_asset_id.clone()
+        for i in 0..m.reader_pages.len() {
+            if m.reader_pages[i].asset_id.len() == 0u64 { m.reader_pages[i].asset_id = aid.clone() }
+        }
+        m.reader_spans.clear()
+        let span_id = if m.reader_chapter_id.len() > 0u64 { m.reader_chapter_id.clone() } else { m.reader_preview_chapter_id.clone() }
+        m.reader_spans.push(ReaderChapterSpan {
+            chapter_id: span_id,
+            chapter_label: m.reader_chapter_label.clone(),
+            first_page: 0u64,
+            page_count: m.reader_page_count,
+        })
+        if reader_mode_is_paged(m.reader_mode.clone()) && !m.reader_prefs.app_reader_tap_hint_seen {
+            m.reader_tap_hint_open = true
+        }
+        m.reader_next_busy = false
+        m.reader_next_error = ""
+        m.reader_next_chapter_id = ""
+        m.reader_next_chapter_label = ""
+        m.reader_next_asset_id = ""
+        m.reader_begin_pages(m.reader_page_count)
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    if appending {
+        m.reader_next_busy = false
+        m.reader_next_error = problem_message(status, body, "Could not load next chapter")
+        return
+    }
+    m.reader_pages.clear()
+    m.reader_page_count = 0u64
+    m.reader_error = problem_message(status, body, "Could not load chapter pages")
+}
+
+fn Model.on_source_reader_pages(mut m: Model, status: u32, body: str) {
+    let appending = m.reader_next_busy && m.reader_spans.len() > 0u64
+    if status == 200u32 {
+        let (resp_sid, resp_cid) = source_pages_context(body)
+        if appending {
+            let expected_next = reader_expected_source_chapter_id(m, m.reader_next_chapter_id.clone())
+            if resp_cid.len() > 0u64 && resp_cid != expected_next { return }
+        } else {
+            let expected_sid = m.reader_source_id.clone()
+            let local_cid = if m.reader_preview_chapter_id.len() > 0u64 { m.reader_preview_chapter_id.clone() } else { m.reader_chapter_id.clone() }
+            let expected_cid = reader_expected_source_chapter_id(m, local_cid)
+            if resp_sid.len() > 0u64 && resp_sid != expected_sid { return }
+            if resp_cid.len() > 0u64 && resp_cid != expected_cid { return }
+        }
+        let mut_pages = parse_source_pages(body)
+        let np = mut_pages.len()
+        if appending {
+            m.reader_next_busy = false
+            if np == 0u64 {
+                m.reader_next_error = "No pages found in next chapter".clone()
+                return
+            }
+            let pending_id = m.reader_next_chapter_id.clone()
+            let pending_label = m.reader_next_chapter_label.clone()
+            let first = m.reader_pages.len()
+            for i in 0..np { m.reader_pages.push(mut_pages[i].clone()) }
+            m.reader_spans.push(ReaderChapterSpan {
+                chapter_id: pending_id,
+                chapter_label: pending_label,
+                first_page: first,
+                page_count: np,
+            })
+            m.reader_page_count = m.reader_pages.len()
+            m.reader_next_chapter_id = ""
+            m.reader_next_chapter_label = ""
+            m.reader_next_asset_id = ""
+            m.reader_next_error = ""
+            return
+        }
+        m.reader_loading = false
+        m.reader_pages = move mut_pages
+        m.reader_page_count = np
+        m.reader_error = ""
+        if np == 0u64 {
+            m.reader_error = "No pages found for this chapter"
+            return
+        }
+        m.reader_spans.clear()
+        let span_id = if m.reader_preview_chapter_id.len() > 0u64 { m.reader_preview_chapter_id.clone() } else { m.reader_chapter_id.clone() }
+        m.reader_spans.push(ReaderChapterSpan {
+            chapter_id: span_id,
+            chapter_label: m.reader_chapter_label.clone(),
+            first_page: 0u64,
+            page_count: np,
+        })
+        if reader_mode_is_paged(m.reader_mode.clone()) && !m.reader_prefs.app_reader_tap_hint_seen {
+            m.reader_tap_hint_open = true
+        }
+        m.reader_next_busy = false
+        m.reader_next_error = ""
+        m.reader_next_chapter_id = ""
+        m.reader_next_chapter_label = ""
+        m.reader_next_asset_id = ""
+        m.reader_begin_pages(m.reader_page_count)
+        return
+    }
+    if status == 401u32 {
+        m.reader_loading = false
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    if appending {
+        m.reader_next_busy = false
+        m.reader_next_error = problem_message(status, body, "Could not load next chapter")
+        return
+    }
+    m.reader_loading = false
+    m.reader_pages.clear()
+    m.reader_page_count = 0u64
+    m.reader_error = problem_message(status, body, "Could not load chapter pages")
+}
+
+fn Model.on_work_read_status(mut m: Model, status: u32, body: str) {
+    m.physical_read_busy = false
+    if status == 200u32 {
+        let parsed = parse_read_status(body)
+        if parsed is .Some(st) {
+            let rd = m.work_reading.clone()
+            if rd is .Some(base) {
+                let next = WorkReading {
+                    work_id: base.work_id.clone(),
+                    read_status: st.clone(),
+                    assets: base.assets.clone(),
+                    reading_states: base.reading_states.clone(),
+                    annotations: base.annotations.clone(),
+                }
+                m.work_reading = .Some(move next)
+            }
+            m.physical_read_error = ""
+            m.works_cache_key = ""
+            if st == "read" {
+                m.physical_read_notice = "Marked as read"
+                m.notify_done("Marked as read")
+            } else {
+                m.physical_read_notice = "Marked as unread"
+                m.notify_done("Marked as unread")
+            }
+        } else {
+            m.physical_read_error = "Unexpected read status response from server"
+        }
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    m.physical_read_error = problem_message(status, body, "Could not update read status")
+}
+
+fn Model.on_delete_work(mut m: Model, status: u32, body: str) {
+    m.delete_busy = false
+    if status == 204u32 || status == 200u32 {
+        let deleted_id = m.work_detail_id.clone()
+        m.delete_confirm = false
+        m.delete_error = ""
+        m.works_loading = false
+        m.overview_loading = false
+        m.works_loaded = false
+        m.overview_loaded = false
+        m.enter_catalog()
+        let kept: Vec<Work> = Vec.new<Work>()
+        for wi in 0..m.works.len() {
+            if m.works[wi].id != deleted_id { kept.push(m.works[wi].clone()) }
+        }
+        m.works = move kept
+        let done = work_media_title(m.delete_media_kind.clone())
+        done.push(" deleted")
+        m.catalog_notice = done.clone()
+        m.notify_done(done)
+        return
+    }
+    if status == 401u32 {
+        m.clear_session("Session expired. Please sign in again.")
+        return
+    }
+    let fallback = "Could not delete the "
+    fallback.push(work_media_noun(m.delete_media_kind.clone()))
+    m.delete_error = problem_message(status, body, fallback)
+}

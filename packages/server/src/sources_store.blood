@@ -1,0 +1,839 @@
+/// Server-first declarative source plugins: manifest/descriptor DTOs, security guardrails, (part 3: sources).
+namespace redspine_server
+
+pub fn valid_source_media_kind(kind: str) -> bool {
+    kind == "book" || kind == "light_novel" || kind == "manga" || kind == "webtoon"
+}
+
+// ---------------------------------------------------------------------------
+// Validated HTTPS fetch over redspine_egress
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub enum SourceFetchError {
+    Blocked { detail: str }
+    Request { detail: str }
+    TooLarge { detail: str }
+    Timeout { detail: str }
+    HttpStatus { status: u16, detail: str }
+    InvalidUtf8,
+    Network { detail: str }
+}
+
+/// Returns true for redirect statuses that may be followed safely after re-validation.
+pub fn is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+const SOURCE_BROWSER_USER_AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+/// Builds request headers appropriate for HTML scraping or JSON API descriptors.
+pub fn fetch_headers_for_agent(is_html: bool, ua_override: Option<str>) -> Vec<redspine_egress.HttpHeader> {
+    let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
+    if is_html {
+        headers.push(redspine_egress.HttpHeader {
+            name: "Accept".clone(),
+            value: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".clone(),
+        })
+        headers.push(redspine_egress.HttpHeader {
+            name: "Accept-Language".clone(),
+            value: "en-US,en;q=0.9".clone(),
+        })
+    } else {
+        headers.push(redspine_egress.HttpHeader {
+            name: "Accept".clone(),
+            value: "application/json,text/plain,*/*".clone(),
+        })
+    }
+    let ua: str = match ua_override {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() > 0u64 { t } else { SOURCE_BROWSER_USER_AGENT.clone() }
+        },
+        .None => SOURCE_BROWSER_USER_AGENT.clone(),
+    }
+    headers.push(redspine_egress.HttpHeader {
+        name: "User-Agent".clone(),
+        value: ua,
+    })
+    headers
+}
+
+pub fn fetch_headers_for_image_agent_ref(ua_override: Option<str>, referer_override: Option<str>) -> Vec<redspine_egress.HttpHeader> {
+    let headers: Vec<redspine_egress.HttpHeader> = Vec.new<redspine_egress.HttpHeader>()
+    headers.push(redspine_egress.HttpHeader {
+        name: "Accept".clone(),
+        value: "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8,*/*;q=0.5".clone(),
+    })
+    let ua: str = match ua_override {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() > 0u64 { t } else { SOURCE_BROWSER_USER_AGENT.clone() }
+        },
+        .None => SOURCE_BROWSER_USER_AGENT.clone(),
+    }
+    headers.push(redspine_egress.HttpHeader {
+        name: "User-Agent".clone(),
+        value: ua,
+    })
+    match referer_override {
+        .Some(r) => {
+            let rt: str = r.trim().clone()
+            if rt.len() > 0u64 {
+                headers.push(redspine_egress.HttpHeader {
+                    name: "Referer".clone(),
+                    value: rt,
+                })
+            }
+        },
+        .None => (),
+    }
+    headers
+}
+
+/// Returns an actionable error detail for an unexpected upstream HTTP status.
+pub fn source_http_status_detail(status: u16) -> str {
+    if status == 403u16 || status == 503u16 {
+        return "upstream returned HTTP ${status}; the source may be blocking direct HTTP requests with Cloudflare or bot protection".clone()
+    }
+    if status == 429u16 {
+        return "upstream returned HTTP 429; the source rate limited this request, retry later".clone()
+    }
+    if is_redirect_status(status) {
+        return "upstream returned HTTP ${status} redirect that could not be followed".clone()
+    }
+    "upstream returned HTTP ${status}".clone()
+}
+
+
+// Redirect policy lives in the pure redspine_egress package.
+
+pub fn response_location(headers: [redspine_egress.HttpHeader]) -> Option<str> { redspine_egress.response_location(headers) }
+
+pub fn resolve_redirect_url(current_url: str, location: str) -> str { redspine_egress.resolve_redirect_url(current_url, location) }
+
+fn source_egress_error(e: redspine_egress.EgressError) -> SourceFetchError {
+    match e {
+        redspine_egress.EgressError.ResponseTooLarge { .. } => SourceFetchError.TooLarge { detail: "response exceeds size limit".clone() },
+        redspine_egress.EgressError.Timeout { detail } => SourceFetchError.Timeout {
+            detail: if detail.len() > 0u64 { "upstream timed out: ${detail}" } else { "upstream request timed out after ${SOURCE_FETCH_TIMEOUT_MS} ms".clone() },
+        },
+        redspine_egress.EgressError.InvalidRequest { detail } => SourceFetchError.Request { detail: detail.clone() },
+        redspine_egress.EgressError.Resolve { detail } => SourceFetchError.Network { detail: "could not resolve upstream host: ${detail}" },
+        redspine_egress.EgressError.Connect { detail } => SourceFetchError.Network { detail: "could not connect to upstream host: ${detail}" },
+        redspine_egress.EgressError.Certificate { detail } => SourceFetchError.Network { detail: "upstream TLS certificate verification failed: ${detail}" },
+        redspine_egress.EgressError.Hostname { detail } => SourceFetchError.Network { detail: "upstream TLS hostname verification failed: ${detail}" },
+        _ => SourceFetchError.Network { detail: "upstream fetch failed".clone() },
+    }
+}
+
+pub struct SourceFetchReply {
+    pub body: Vec<u8>,
+    pub set_cookies: Vec<SourceSetCookie>,
+}
+
+/// Bounded HTTPS GET shared by source text and image fetches: follows up to 3 allowlisted
+/// HTTPS redirects while enforcing the source allowlist, SSRF rules and size cap.
+fn fetch_source_bytes_reply(
+    url: str,
+    allowed_hosts: Vec<str>,
+    max_bytes: u64,
+    headers: Vec<redspine_egress.HttpHeader>,
+    pooled: bool,
+) -> Result<SourceFetchReply, SourceFetchError>
+    needs { redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let current_url: str = url.trim().clone()
+    let current_headers: Vec<redspine_egress.HttpHeader> = headers.clone()
+    let redirects_followed: u64 = 0u64
+    let set_cookies: Vec<SourceSetCookie> = Vec.new<SourceSetCookie>()
+    loop {
+        match url_allowed_for_source(current_url.clone(), allowed_hosts.clone()) {
+            .Ok(()) => (),
+            .Err(e) => return Result.Err(SourceFetchError.Blocked { detail: e }),
+        }
+        let parts: redspine_egress.HttpsUrlParts = match parse_https_url(current_url.clone()) {
+            .Ok(p) => p,
+            .Err(e) => return Result.Err(SourceFetchError.Request { detail: e }),
+        }
+        let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
+        let opts: redspine_egress.HttpsOptions = redspine_egress.HttpsOptions {
+            timeout_ms: SOURCE_FETCH_TIMEOUT_MS,
+            ca_file: "".clone(),
+            max_response_bytes: max_bytes,
+            block_private: true,
+        }
+        let resp: redspine_egress.HttpsResponse = try {
+            if pooled {
+                redspine_egress_tls.https_request_pooled("GET", parts.host.clone(), parts.port, parts.path.clone(), current_headers.view_of(), empty.view_of(), opts)?
+            } else {
+                redspine_egress_tls.https_request("GET", parts.host.clone(), parts.port, parts.path.clone(), current_headers.view_of(), empty.view_of(), opts)?
+            }
+        } catch {
+            e => return Result.Err(source_egress_error(e)),
+        }
+        for hi in 0..resp.headers.len() {
+            let h = resp.headers[hi]
+            if ascii_lower(h.name.clone()) == "set-cookie" {
+                let value: str = h.value.trim().clone()
+                if value.len() > 0u64 {
+                    set_cookies.push(SourceSetCookie { url: current_url.clone(), header: value })
+                }
+            }
+        }
+        if is_redirect_status(resp.status) {
+            if redirects_followed >= SOURCE_FETCH_MAX_REDIRECTS {
+                return Result.Err(SourceFetchError.HttpStatus {
+                    status: resp.status,
+                    detail: "upstream redirect limit exceeded (max ${SOURCE_FETCH_MAX_REDIRECTS}); redirect loop or too many hops".clone(),
+                })
+            }
+            let location_opt: Option<str> = response_location(resp.headers.view_of())
+            let location: str = match location_opt {
+                .Some(v) => v,
+                .None => return Result.Err(SourceFetchError.HttpStatus {
+                    status: resp.status,
+                    detail: "upstream returned HTTP ${resp.status} redirect without a Location header".clone(),
+                }),
+            }
+            let next_url: str = resolve_redirect_url(current_url.clone(), location)
+            if next_url.len() == 0u64 {
+                return Result.Err(SourceFetchError.HttpStatus {
+                    status: resp.status,
+                    detail: "upstream returned HTTP ${resp.status} redirect with an empty Location header".clone(),
+                })
+            }
+            if next_url == current_url {
+                return Result.Err(SourceFetchError.HttpStatus {
+                    status: resp.status,
+                    detail: "upstream redirect loop detected at ${next_url}".clone(),
+                })
+            }
+            match url_allowed_for_source(next_url.clone(), allowed_hosts.clone()) {
+                .Ok(()) => (),
+                .Err(e) => return Result.Err(SourceFetchError.Blocked { detail: "redirect target is blocked: ${e}" }),
+            }
+            // Strip sensitive headers (Cookie, Authorization) if the redirect crosses hosts.
+            match parse_https_url(next_url.clone()) {
+                .Ok(next_parts) => {
+                    current_headers = redspine_egress.sanitize_redirect_headers(current_headers.view_of(), parts.host.clone(), next_parts.host.clone())
+                },
+                .Err(_) => (),
+            }
+            current_url = next_url
+            redirects_followed += 1u64
+            continue
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            return Result.Err(SourceFetchError.HttpStatus {
+                status: resp.status,
+                detail: source_http_status_detail(resp.status),
+            })
+        }
+        return Result.Ok(SourceFetchReply { body: resp.body, set_cookies: set_cookies })
+    }
+}
+
+priv fn fetch_source_bytes_mode(
+    url: str,
+    allowed_hosts: Vec<str>,
+    max_bytes: u64,
+    headers: Vec<redspine_egress.HttpHeader>,
+    pooled: bool,
+) -> Result<Vec<u8>, SourceFetchError>
+    needs { redspine_egress_tls.TlsNative, std.mem.Arena } {
+    match fetch_source_bytes_reply(url, allowed_hosts, max_bytes, headers, pooled) {
+        .Ok(reply) => Result.Ok(reply.body),
+        .Err(e) => Result.Err(e),
+    }
+}
+
+fn source_fetch_error_detail(e: SourceFetchError) -> str {
+    match e {
+        .Blocked { detail } => "blocked: ${detail}",
+        .Request { detail } => "request: ${detail}",
+        .TooLarge { detail } => "too large: ${detail}",
+        .Timeout { detail } => "timeout: ${detail}",
+        .HttpStatus { status, detail } => if detail.len() > 0u64 { detail.clone() } else { "upstream returned HTTP ${status}".clone() },
+        .InvalidUtf8 => "upstream response is not valid UTF-8".clone(),
+        .Network { detail } => "network: ${detail}",
+    }
+}
+
+/// Fetches a source endpoint with per-source persisted cookies, trying fallback mirrors in order.
+pub fn fetch_source_text_for(source: StoredSource, urls: Vec<str>, is_html: bool) -> Result<str, SourceFetchError>
+    needs { sql.Db, std.sys.Clock, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    if urls.len() == 0u64 {
+        return Result.Err(SourceFetchError.Request { detail: "no endpoint URL configured".clone() })
+    }
+    let multi: bool = urls.len() > 1u64
+    let ua_override: Option<str> = stored_source_user_agent(source.clone())
+    let notes = ""
+    for i in 0..urls.len() {
+        let url: str = urls[i].clone()
+        let headers: Vec<redspine_egress.HttpHeader> = fetch_headers_for_agent(is_html, ua_override.clone())
+        let cookie_header: str = source_cookie_header(source.id.clone(), url.clone())
+        if cookie_header.len() > 0u64 {
+            headers.push(redspine_egress.HttpHeader { name: "Cookie".clone(), value: cookie_header })
+        }
+        match fetch_source_bytes_reply(url.clone(), source.allowed_hosts.clone(), SOURCE_FETCH_MAX_BYTES, headers, true) {
+            .Ok(reply) => {
+                source_cookie_store_events(source.id.clone(), reply.set_cookies)
+                let text: str = try {
+                    std.text.from_utf8_slice(reply.body.view_of())?
+                } catch {
+                    _ => return Result.Err(SourceFetchError.InvalidUtf8),
+                }
+                return Result.Ok(text)
+            },
+            .Err(e) => {
+                if !multi { return Result.Err(e) }
+                if i > 0u64 { notes.push("; ") }
+                if i == 0u64 { notes.push("primary") } else {
+                    notes.push("fallback #")
+                    notes.push_u64(i)
+                }
+                notes.push(": ")
+                notes.push(source_fetch_error_detail(e))
+            },
+        }
+    }
+    Result.Err(SourceFetchError.Request { detail: "all source mirrors failed: ${notes}" })
+}
+
+/// Sniffs supported raster image formats from their magic bytes.
+pub fn sniff_source_image_mime(bytes: [u8]) -> Option<str> {
+    if bytes.len() >= 3u64 && bytes[0] == 255u8 && bytes[1] == 216u8 && bytes[2] == 255u8 {
+        return Option.Some("image/jpeg".clone())
+    }
+    if bytes.len() >= 8u64 && bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8
+        && bytes[4] == 13u8 && bytes[5] == 10u8 && bytes[6] == 26u8 && bytes[7] == 10u8 {
+        return Option.Some("image/png".clone())
+    }
+    if bytes.len() >= 4u64 && bytes[0] == 71u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 56u8 {
+        return Option.Some("image/gif".clone())
+    }
+    if bytes.len() >= 12u64 && bytes[0] == 82u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 70u8
+        && bytes[8] == 87u8 && bytes[9] == 69u8 && bytes[10] == 66u8 && bytes[11] == 80u8 {
+        return Option.Some("image/webp".clone())
+    }
+    // ISO BMFF AVIF container: bytes[4..8] == "ftyp" and brand in bytes[8..min(32, len)] is avif/avis/mif1.
+    if bytes.len() >= 12u64 && bytes[4] == 102u8 && bytes[5] == 116u8 && bytes[6] == 121u8 && bytes[7] == 112u8 {
+        let scan_end: u64 = if bytes.len() < 32u64 { bytes.len() } else { 32u64 }
+        let off: u64 = 8u64
+        while off + 4u64 <= scan_end {
+            let b0: u8 = bytes[off]
+            let b1: u8 = bytes[off + 1u64]
+            let b2: u8 = bytes[off + 2u64]
+            let b3: u8 = bytes[off + 3u64]
+            let is_avif: bool = b0 == 97u8 && b1 == 118u8 && b2 == 105u8 && (b3 == 102u8 || b3 == 115u8)
+            let is_mif1: bool = b0 == 109u8 && b1 == 105u8 && b2 == 102u8 && b3 == 49u8
+            if is_avif || is_mif1 {
+                return Option.Some("image/avif".clone())
+            }
+            off += 4u64
+        }
+    }
+    Option.None
+}
+
+/// Deterministic filesystem-safe cache key for a source URL (SHA-256 hex).
+pub fn source_image_cache_key(source_id: str, url: str) -> str {
+    let input: str = "${source_id.len()}:${source_id}:${url.len()}:${url}"
+    let digest: [u8; 32] = std.crypto.sha256(input)
+    std.enc.hex_str(digest)
+}
+
+/// Fetches an allowlisted HTTPS image using an explicit User-Agent and Referer override and validates magic bytes.
+pub fn fetch_source_image_with_headers(url: str, allowed_hosts: Vec<str>, ua_override: Option<str>, referer_override: Option<str>) -> Result<(Vec<u8>, str), SourceFetchError>
+    needs { redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let bytes: Vec<u8> = match fetch_source_bytes_mode(url, allowed_hosts, SOURCE_FETCH_MAX_BYTES, fetch_headers_for_image_agent_ref(ua_override, referer_override), true) {
+        .Ok(b) => b,
+        .Err(e) => return Result.Err(e),
+    }
+    match sniff_source_image_mime(bytes.view_of()) {
+        .Some(mime) => Result.Ok((bytes, mime)),
+        .None => Result.Err(SourceFetchError.Request { detail: "upstream response is not a supported image".clone() }),
+    }
+}
+
+fn source_image_fetch_transient(e: SourceFetchError) -> bool {
+    match e {
+        .HttpStatus { status, .. } => status == 429u16 || status == 502u16 || status == 503u16 || status == 504u16,
+        .Network { .. } => true,
+        _ => false,
+    }
+}
+
+fn source_image_fetch_with_retry(
+    url: str,
+    allowed_hosts: Vec<str>,
+    ua_override: Option<str>,
+    referer_override: Option<str>,
+) -> Result<(Vec<u8>, str), SourceFetchError>
+    needs { std.sys.Clock, redspine_egress_tls.TlsNative, std.mem.Arena } {
+    let attempt: u64 = 0u64
+    while attempt < 3u64 {
+        let res: Result<(Vec<u8>, str), SourceFetchError> = fetch_source_image_with_headers(
+            url.clone(), allowed_hosts.clone(), ua_override.clone(), referer_override.clone(),
+        )
+        match res {
+            .Ok(v) => return Result.Ok(v),
+            .Err(e) => {
+                attempt += 1u64
+                if attempt >= 3u64 || !source_image_fetch_transient(e) {
+                    return Result.Err(e)
+                }
+                std.sys.Clock.sleep(std.time.millis((150u64 * attempt).to_i64()))
+            },
+        }
+    }
+    Result.Err(SourceFetchError.Request { detail: "image fetch attempts exhausted".clone() })
+}
+
+/// Fetches an allowlisted HTTPS image using an explicit User-Agent override and validates magic bytes.
+pub fn fetch_source_image_with_user_agent(url: str, allowed_hosts: Vec<str>, ua_override: Option<str>) -> Result<(Vec<u8>, str), SourceFetchError>
+    needs { redspine_egress_tls.TlsNative, std.mem.Arena } {
+    fetch_source_image_with_headers(url, allowed_hosts, ua_override, Option.None)
+}
+
+// ---------------------------------------------------------------------------
+// DB store
+// ---------------------------------------------------------------------------
+
+@derive(sql.Row)
+struct SourceRow {
+    id: str,
+    name: str,
+    version: str,
+    media_kind: str,
+    language: str,
+    enabled: i64,
+    allowed_hosts: str,
+    descriptor_json: str,
+    created_at: i64,
+    updated_at: i64,
+}
+
+pub struct StoredSource {
+    pub id: str,
+    pub name: str,
+    pub version: str,
+    pub media_kind: str,
+    pub language: str,
+    pub enabled: bool,
+    pub allowed_hosts: Vec<str>,
+    pub descriptor_json: str,
+    pub manifest: SourceManifest,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+@derive(std.Json)
+pub struct SourcePluginView {
+    pub id: str,
+    pub name: str,
+    pub version: str,
+    pub media_kind: str,
+    pub language: str,
+    pub enabled: bool,
+    pub allowed_hosts: Vec<str>,
+    pub manifest: SourceManifest,
+    pub filters: SourceFilterSpec,
+    pub saved_filters: Vec<SourceFilterValue> = [],
+    pub has_detail: bool = false,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+fn normalize_filter_choices(choices: Vec<SourceFilterChoice>) -> Vec<SourceFilterChoice> {
+    let out: Vec<SourceFilterChoice> = Vec.with_capacity<SourceFilterChoice>(choices.len())
+    for i in 0..choices.len() {
+        let label: str = choices[i].label.trim().clone()
+        let raw_value: str = choices[i].value.trim().clone()
+        let value: str = if raw_value.len() == 0u64 { label.clone() } else { raw_value }
+        out.push(SourceFilterChoice { label: label, value: value, group: choices[i].group.trim().clone() })
+    }
+    out
+}
+
+fn normalize_filter_defs(fields: Vec<SourceFilterDef>) -> Vec<SourceFilterDef> {
+    let out: Vec<SourceFilterDef> = Vec.with_capacity<SourceFilterDef>(fields.len())
+    for i in 0..fields.len() {
+        let d: SourceFilterDef = fields[i].clone()
+        let l: str = d.label.trim().clone()
+        out.push(SourceFilterDef {
+            key: d.key.trim().clone(),
+            label: if l.len() > 0u64 { l } else { d.key.trim().clone() },
+            kind: if d.kind.trim().len() > 0u64 { d.kind.trim().clone() } else { "select".clone() },
+            options: normalize_filter_choices(d.options),
+            default_value: d.default_value.trim().clone(),
+            placeholder: d.placeholder.trim().clone(),
+            group: d.group.trim().clone(),
+            param: d.param.trim().clone(),
+            exclude_param: d.exclude_param.trim().clone(),
+            repeat: d.repeat,
+            allow_custom: d.allow_custom,
+        })
+    }
+    out
+}
+
+fn normalize_source_filters(spec: SourceFilterSpec) -> SourceFilterSpec {
+    SourceFilterSpec {
+        genres: normalize_filter_choices(spec.genres),
+        statuses: normalize_filter_choices(spec.statuses),
+        orders: normalize_filter_choices(spec.orders),
+        fields: normalize_filter_defs(spec.fields),
+    }
+}
+
+pub fn source_view(s: StoredSource) -> SourcePluginView {
+    let desc: Option<SourceDescriptor> = try { Option.Some(std.json.decode<SourceDescriptor>(s.descriptor_json.clone())?) } catch { _ => Option.None }
+    let mut_filters: SourceFilterSpec = SourceFilterSpec {}
+    let mut_has_detail: bool = false
+    match desc {
+        .Some(d) => {
+            match d.filters.clone() { .Some(f) => mut_filters = normalize_source_filters(f), .None => () }
+            let dtype: str = source_descriptor_type(d.clone())
+            if d.detail is .Some(_) || d.html_detail is .Some(_) {
+                mut_has_detail = true
+            } else if dtype == "js" {
+                match d.script {
+                    .Some(code) => if code.contains("detail") { mut_has_detail = true },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    SourcePluginView {
+        id: s.id.clone(),
+        name: s.name.clone(),
+        version: s.version.clone(),
+        media_kind: s.media_kind.clone(),
+        language: s.language.clone(),
+        enabled: s.enabled,
+        allowed_hosts: s.allowed_hosts.clone(),
+        manifest: s.manifest.clone(),
+        filters: mut_filters,
+        saved_filters: Vec.new<SourceFilterValue>(),
+        has_detail: mut_has_detail,
+        created_at: s.created_at,
+        updated_at: s.updated_at,
+    }
+}
+
+fn source_from_row(r: SourceRow) -> StoredSource {
+    let hosts: Vec<str> = try { std.json.decode<Vec<str>>(r.allowed_hosts.clone())? } catch { _ => Vec.new<str>() }
+    let descriptor_type: str = try {
+        let d: SourceDescriptor = std.json.decode<SourceDescriptor>(r.descriptor_json.clone())?
+        source_descriptor_type(d)
+    } catch { _ => "json".clone() }
+    let manifest: SourceManifest = SourceManifest {
+        id: r.id.clone(),
+        name: r.name.clone(),
+        version: r.version.clone(),
+        media_kind: r.media_kind.clone(),
+        language: r.language.clone(),
+        allowed_hosts: hosts.clone(),
+        descriptor_type: descriptor_type,
+    }
+    StoredSource {
+        id: r.id.clone(),
+        name: r.name.clone(),
+        version: r.version.clone(),
+        media_kind: r.media_kind.clone(),
+        language: r.language.clone(),
+        enabled: r.enabled > 0i64,
+        allowed_hosts: hosts.clone(),
+        descriptor_json: r.descriptor_json.clone(),
+        manifest: manifest,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+    }
+}
+
+pub fn list_sources() -> Vec<StoredSource> needs { sql.Db } {
+    let rows: Vec<SourceRow> = match (try sql.query_as<SourceRow>(
+        "SELECT id, name, version, media_kind, language, enabled, allowed_hosts, descriptor_json, created_at, updated_at FROM source_plugin ORDER BY id ASC",
+        [],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => return Vec.new<StoredSource>(),
+    }
+    let out: Vec<StoredSource> = Vec.with_capacity<StoredSource>(rows.len())
+    for i in 0..rows.len() {
+        out.push(source_from_row(rows[i].clone()))
+    }
+    out
+}
+
+pub fn list_source_views() -> Vec<SourcePluginView> needs { sql.Db } {
+    let rows: Vec<StoredSource> = list_sources()
+    let out: Vec<SourcePluginView> = Vec.with_capacity<SourcePluginView>(rows.len())
+    for i in 0..rows.len() {
+        out.push(source_view(rows[i].clone()))
+    }
+    out
+}
+
+pub fn get_source(id: str) -> Option<StoredSource> needs { sql.Db } {
+    let row: Option<SourceRow> = match (try sql.query_opt<SourceRow>(
+        "SELECT id, name, version, media_kind, language, enabled, allowed_hosts, descriptor_json, created_at, updated_at FROM source_plugin WHERE id = ? LIMIT 1",
+        [sql.text(id)],
+    )) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    match row {
+        .Some(r) => Option.Some(source_from_row(r)),
+        .None => Option.None,
+    }
+}
+
+/// Validates and inserts/replaces a plugin row. Returns false on validation or DB failure.
+pub fn upsert_source(descriptor: SourceDescriptor, enabled: bool, now_ms: u64) -> bool needs { sql.Db } {
+    match validate_source_descriptor(descriptor) {
+        .Ok(()) => (),
+        .Err(_) => return false,
+    }
+    let manifest: SourceManifest = source_manifest(descriptor)
+    let descriptor_json: str = std.json.encode(descriptor)
+    let allowed_json: str = std.json.encode(manifest.allowed_hosts.clone())
+    let enabled_i: i64 = if enabled { 1i64 } else { 0i64 }
+    let stamp: i64 = now_ms.to_i64()
+    try {
+        let _ = sql.exec(
+            "INSERT INTO source_plugin (id, name, version, media_kind, language, enabled, allowed_hosts, descriptor_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, version = excluded.version, media_kind = excluded.media_kind, language = excluded.language, enabled = excluded.enabled, allowed_hosts = excluded.allowed_hosts, descriptor_json = excluded.descriptor_json, updated_at = excluded.updated_at",
+            [
+                sql.text(manifest.id.clone()),
+                sql.text(manifest.name.clone()),
+                sql.text(manifest.version.clone()),
+                sql.text(manifest.media_kind.clone()),
+                sql.text(manifest.language.clone()),
+                sql.int(enabled_i),
+                sql.text(allowed_json),
+                sql.text(descriptor_json),
+                sql.int(stamp),
+                sql.int(stamp),
+            ],
+        )?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn set_source_enabled(id: str, enabled: bool, now_ms: u64) -> bool needs { sql.Db } {
+    let enabled_i: i64 = if enabled { 1i64 } else { 0i64 }
+    try {
+        let changed: i64 = sql.exec(
+            "UPDATE source_plugin SET enabled = ?, updated_at = ? WHERE id = ?",
+            [sql.int(enabled_i), sql.int(now_ms.to_i64()), sql.text(id)],
+        )?
+        changed > 0i64
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn delete_source(id: str) -> bool needs { sql.Db } {
+    try {
+        let changed: i64 = sql.exec("DELETE FROM source_plugin WHERE id = ?", [sql.text(id.clone())])?
+        if changed > 0i64 { let _ = source_cookies_clear(id) }
+        changed > 0i64
+    } catch {
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Work <-> source links and chapter imports
+// ---------------------------------------------------------------------------
+
+pub struct WorkSourceLink {
+    pub work_id: str,
+    pub source_id: str,
+    pub remote_id: str,
+    pub remote_url: str,
+    pub last_checked_at: i64,
+    pub last_error: str,
+    pub created_at: i64,
+}
+
+@derive(sql.Row)
+struct WorkSourceLinkRow {
+    work_id: str,
+    source_id: str,
+    remote_id: str,
+    remote_url: str,
+    last_checked_at: i64,
+    last_error: str,
+    created_at: i64,
+}
+
+fn work_source_link_from_row(r: WorkSourceLinkRow) -> WorkSourceLink {
+    WorkSourceLink {
+        work_id: r.work_id.clone(),
+        source_id: r.source_id.clone(),
+        remote_id: r.remote_id.clone(),
+        remote_url: r.remote_url.clone(),
+        last_checked_at: r.last_checked_at,
+        last_error: r.last_error.clone(),
+        created_at: r.created_at,
+    }
+}
+
+const WORK_SOURCE_LINK_SELECT: str = "SELECT work_id AS work_id, source_id AS source_id, remote_id AS remote_id, remote_url AS remote_url, last_checked_at AS last_checked_at, last_error AS last_error, created_at AS created_at FROM work_source_link"
+
+pub fn get_work_source_link(work_id: str) -> Option<WorkSourceLink> needs { sql.Db } {
+    let q: str = "${WORK_SOURCE_LINK_SELECT} WHERE work_id = ? ORDER BY created_at ASC, source_id ASC LIMIT 1"
+    let row: Option<WorkSourceLinkRow> = try {
+        sql.query_opt<WorkSourceLinkRow>(q, [sql.text(work_id)])?
+    } catch {
+        _ => return Option.None,
+    }
+    match row {
+        .Some(r) => Option.Some(work_source_link_from_row(r)),
+        .None => Option.None,
+    }
+}
+
+fn source_linked_remote_ids(source_id: str) -> Map<str, bool> needs { sql.Db } {
+    let out: Map<str, bool> = Map.new<str, bool>()
+    let rows: Vec<WorkSourceLinkRow> = try {
+        sql.query_as<WorkSourceLinkRow>(
+            "${WORK_SOURCE_LINK_SELECT} WHERE source_id = ?",
+            [sql.text(source_id)],
+        )?
+    } catch {
+        _ => return out,
+    }
+    for i in 0..rows.len() {
+        out.insert(rows[i].remote_id.clone(), true)
+    }
+    out
+}
+
+pub fn find_work_by_source(source_id: str, remote_id: str) -> Option<str> needs { sql.Db } {
+    let row: Option<WorkSourceLinkRow> = try {
+        sql.query_opt<WorkSourceLinkRow>(
+            "${WORK_SOURCE_LINK_SELECT} WHERE source_id = ? AND remote_id = ? LIMIT 1",
+            [sql.text(source_id), sql.text(remote_id)],
+        )?
+    } catch {
+        _ => return Option.None,
+    }
+    match row {
+        .Some(r) => Option.Some(r.work_id.clone()),
+        .None => Option.None,
+    }
+}
+
+pub fn upsert_work_source_link(work_id: str, source_id: str, remote_id: str, remote_url: str, now_ms: u64) -> bool needs { sql.Db } {
+    try {
+        let _ = sql.exec(
+            "INSERT INTO work_source_link (work_id, source_id, remote_id, remote_url, last_checked_at, last_error, created_at) VALUES (?, ?, ?, ?, 0, '', ?) ON CONFLICT(work_id, source_id) DO UPDATE SET remote_id = excluded.remote_id, remote_url = excluded.remote_url",
+            [
+                sql.text(work_id),
+                sql.text(source_id),
+                sql.text(remote_id),
+                sql.text(remote_url),
+                sql.int(now_ms.to_i64()),
+            ],
+        )?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn list_all_source_links() -> Vec<WorkSourceLink> needs { sql.Db } {
+    let rows: Vec<WorkSourceLinkRow> = try {
+        sql.query_as<WorkSourceLinkRow>(
+            "${WORK_SOURCE_LINK_SELECT} ORDER BY source_id ASC, created_at ASC, work_id ASC",
+            [],
+        )?
+    } catch {
+        _ => return Vec.new<WorkSourceLink>(),
+    }
+    let out: Vec<WorkSourceLink> = Vec.with_capacity<WorkSourceLink>(rows.len())
+    for i in 0..rows.len() {
+        out.push(work_source_link_from_row(rows[i].clone()))
+    }
+    out
+}
+
+pub fn update_source_link_check(work_id: str, source_id: str, last_checked_at: u64, last_error: str) -> bool needs { sql.Db } {
+    try {
+        let changed: i64 = sql.exec(
+            "UPDATE work_source_link SET last_checked_at = ?, last_error = ? WHERE work_id = ? AND source_id = ?",
+            [
+                sql.int(last_checked_at.to_i64()),
+                sql.text(last_error),
+                sql.text(work_id),
+                sql.text(source_id),
+            ],
+        )?
+        changed > 0i64
+    } catch {
+        _ => false,
+    }
+}
+
+/// Inserts only source chapters not already attached to the work; never updates or deletes existing rows.
+pub fn import_source_chapters(work_id: str, source_id: str, items: Vec<SourceChapterItem>, now_ms: u64) -> u64
+    needs { sql.Db, std.sys.Random, std.sys.Clock } {
+    let added: u64 = 0u64
+    for i in 0..items.len() {
+        let remote_chapter_id: str = items[i].remote_id.trim().clone()
+        if remote_chapter_id.len() == 0u64 { continue }
+        let inserted: bool = try {
+            let existing: i64 = sql.scalar<i64>(
+                "SELECT count(*) FROM work_chapter WHERE work_id = ? AND source_id = ? AND source_chapter_id = ?",
+                [
+                    sql.text(work_id.clone()),
+                    sql.text(source_id.clone()),
+                    sql.text(remote_chapter_id.clone()),
+                ],
+            )?
+            if existing > 0i64 {
+                false
+            } else {
+                let _chapter: ChapterView = create_chapter(
+                    work_id.clone(),
+                    items[i].chapter_number,
+                    items[i].chapter_label.trim().clone(),
+                    items[i].title.trim().clone(),
+                    items[i].volume_number.clone(),
+                    Option.None,
+                    0u64,
+                    Option.Some(source_id.clone()),
+                    Option.Some(remote_chapter_id.clone()),
+                    Option.Some(items[i].scanlator.trim().clone()),
+                    items[i].published_at.clone(),
+                    now_ms,
+                )?
+                true
+            }
+        } catch {
+            _ => false,
+        }
+        if inserted { added += 1u64 }
+    }
+    added
+}
+
+/// Builds request headers for HTML/JSON source fetches using the default browser UA.
+pub fn fetch_headers_for(is_html: bool) -> Vec<redspine_egress.HttpHeader> {
+    fetch_headers_for_agent(is_html, Option.None)
+}
+
+/// Builds request headers for allowlisted source image fetches with default browser UA.
+pub fn fetch_headers_for_image() -> Vec<redspine_egress.HttpHeader> {
+    fetch_headers_for_image_agent(Option.None)
+}
+
+pub fn fetch_headers_for_image_agent(ua_override: Option<str>) -> Vec<redspine_egress.HttpHeader> {
+    fetch_headers_for_image_agent_ref(ua_override, Option.None)
+}

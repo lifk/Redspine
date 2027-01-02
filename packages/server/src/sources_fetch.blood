@@ -1,0 +1,883 @@
+/// Server-first declarative source plugins: manifest/descriptor DTOs, security guardrails, (part 2: sources).
+namespace redspine_server
+
+/// Executes a search JSON descriptor against a recorded response body.
+pub fn exec_search_json(source_id: str, body: str, spec: JsonEndpointSpec) -> Result<Vec<SourceSearchItem>, str> {
+    let root: std.json.Value = match parse_json_body(body.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let items_val: std.json.Value = match endpoint_items(root, spec.items_path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let id_path: str = match required_path_name(spec.id_path.clone(), "search id_path") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let title_path: str = match required_path_name(spec.title_path.clone(), "search title_path") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let count: u64 = items_val.len()
+    let out: Vec<SourceSearchItem> = Vec.with_capacity<SourceSearchItem>(count)
+    for i in 0..count {
+        let item: std.json.Value = try { items_val.at(i)? } catch { _ => return Result.Err("missing search item".clone()) }
+        let remote_id: str = match required_item_string(item, id_path.clone(), "search id_path") {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(e),
+        }
+        let title: str = match required_item_string(item, title_path.clone(), "search title_path") {
+            .Ok(v) => v,
+            .Err(e) => {
+                let found_fallback: bool = false
+                let fallback_title: str = "".clone()
+                for fi in 0..spec.title_fallback_paths.len() {
+                    match optional_path_string(item, Option.Some(spec.title_fallback_paths[fi].clone())) {
+                        .Some(s) => {
+                            fallback_title = s
+                            found_fallback = true
+                            break
+                        },
+                        .None => (),
+                    }
+                }
+                if !found_fallback {
+                    if spec.title_fallback_paths.len() > 0u64 { continue }
+                    return Result.Err(e)
+                }
+                fallback_title
+            },
+        }
+        let author: str = optional_path_string(item, spec.author_path.clone()) ?? "".clone()
+        let cover_value: str = optional_path_string(item, spec.cover_path.clone()) ?? "".clone()
+        let cover_url: str = match spec.cover_url_template.clone() {
+            .Some(t) => if cover_value.len() > 0u64 { render_cover_url_template(t, remote_id.clone(), cover_value.clone()) } else { "".clone() },
+            .None => cover_value,
+        }
+        let summary: str = optional_path_string(item, spec.summary_path.clone()) ?? "".clone()
+        let artist: str = optional_path_string(item, spec.artist_path.clone()) ?? "".clone()
+        let status: str = optional_path_string(item, spec.status_path.clone()) ?? "".clone()
+        let genres: Vec<str> = optional_path_genres(item, spec.genres_path.clone())
+        let tags: Vec<SourceTag> = optional_path_tags(item.clone(), spec.clone())
+        let language: str = optional_path_string(item.clone(), spec.language_path.clone()) ?? "".clone()
+        let item_type: str = optional_path_string(item.clone(), spec.item_type_path.clone()) ?? "".clone()
+        let published_at: str = optional_path_string(item.clone(), spec.published_at_path.clone()) ?? "".clone()
+        let url: str = match optional_path_string(item.clone(), spec.url_path.clone()) {
+            .Some(v) => v,
+            .None => match spec.url_template.clone() {
+                .Some(t) => match render_json_url_template(t, item.clone(), remote_id.clone()) {
+                    .Ok(v) => v,
+                    .Err(_) => "".clone(),
+                },
+                .None => "".clone(),
+            },
+        }
+        out.push(SourceSearchItem {
+            source_id: source_id.clone(),
+            remote_id: remote_id,
+            title: title,
+            author: author,
+            cover_url: cover_url,
+            summary: summary,
+            url: url,
+            artist: artist,
+            status: status,
+            genres: genres,
+            tags: tags,
+            language: language,
+            item_type: item_type,
+            published_at: published_at,
+        })
+    }
+    Result.Ok(out)
+}
+
+/// Executes a JSON detail descriptor against a recorded series response body.
+pub fn exec_detail_json(source_id: str, remote_id: str, body: str, spec: JsonEndpointSpec) -> Result<SourceSeriesDetail, str> {
+    let root: std.json.Value = match parse_json_body(body.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let mut_item: std.json.Value = root.clone()
+    if spec.items_path.trim().len() > 0u64 {
+        match json_get_path(root.clone(), spec.items_path.clone()) {
+            .Some(v) => {
+                if v.is_array() {
+                    if v.len() == 0u64 { return Result.Err("detail items_path is empty".clone()) }
+                    mut_item = v.at(0u64) ?? std.json.Value.Null
+                } else {
+                    mut_item = v
+                }
+            },
+            .None => (),
+        }
+    }
+    let item: std.json.Value = mut_item
+    let title: str = match optional_path_string(item.clone(), spec.title_path.clone()) {
+        .Some(t) => t,
+        .None => {
+            let found: str = "".clone()
+            for fi in 0..spec.title_fallback_paths.len() {
+                match optional_path_string(item.clone(), Option.Some(spec.title_fallback_paths[fi].clone())) {
+                    .Some(s) => { found = s; break },
+                    .None => (),
+                }
+            }
+            if found.len() == 0u64 { title_from_remote(remote_id.clone()) } else { found }
+        },
+    }
+    let cover_value: str = optional_path_string(item.clone(), spec.cover_path.clone()) ?? "".clone()
+    let cover_url: str = match spec.cover_url_template.clone() {
+        .Some(t) => if cover_value.len() > 0u64 { render_cover_url_template(t, remote_id.clone(), cover_value.clone()) } else { "".clone() },
+        .None => cover_value,
+    }
+    let url: str = match optional_path_string(item.clone(), spec.url_path.clone()) {
+        .Some(v) => v,
+        .None => match spec.url_template.clone() {
+            .Some(t) => match render_json_url_template(t, item.clone(), remote_id.clone()) {
+                .Ok(v) => v,
+                .Err(_) => "".clone(),
+            },
+            .None => "".clone(),
+        },
+    }
+    let alt_titles: str = source_filter_join_values(optional_path_string_list(item.clone(), spec.alt_titles_path.clone()), ", ".clone())
+    let external_links: str = source_filter_join_values(optional_path_string_list(item.clone(), spec.external_links_path.clone()), "\n".clone())
+    let content_rating: str = optional_path_string(item.clone(), spec.content_rating_path.clone()) ?? "".clone()
+    let rating: f64 = optional_path_f64(item.clone(), spec.rating_path.clone()) ?? 0.0
+    Result.Ok(SourceSeriesDetail {
+        source_id: source_id.clone(),
+        remote_id: remote_id.clone(),
+        title: title,
+        author: optional_path_string(item.clone(), spec.author_path.clone()) ?? "".clone(),
+        artist: optional_path_string(item.clone(), spec.artist_path.clone()) ?? "".clone(),
+        status: optional_path_string(item.clone(), spec.status_path.clone()) ?? "".clone(),
+        item_type: optional_path_string(item.clone(), spec.item_type_path.clone()) ?? "".clone(),
+        language: optional_path_string(item.clone(), spec.language_path.clone()) ?? "".clone(),
+        summary: optional_path_string(item.clone(), spec.summary_path.clone()) ?? "".clone(),
+        cover_url: cover_url,
+        url: url,
+        genres: optional_path_genres(item.clone(), spec.genres_path.clone()),
+        tags: optional_path_tags(item.clone(), spec.clone()),
+        published_at: optional_path_string(item.clone(), spec.published_at_path.clone()) ?? "".clone(),
+        alt_titles: alt_titles,
+        content_rating: content_rating,
+        external_links: external_links,
+        rating: rating,
+    })
+}
+
+fn title_from_remote(remote_id: str) -> str {
+    if remote_id.trim().len() > 0u64 { remote_id.trim().clone() } else { "(untitled)".clone() }
+}
+
+/// Executes a chapters JSON descriptor against a recorded response body.
+pub fn exec_chapters_json(source_id: str, body: str, spec: JsonEndpointSpec) -> Result<Vec<SourceChapterItem>, str> {
+    let root: std.json.Value = match parse_json_body(body.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let items_val: std.json.Value = match endpoint_items(root, spec.items_path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let id_path: str = match required_path_name(spec.id_path.clone(), "chapters id_path") {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let count: u64 = items_val.len()
+    let out: Vec<SourceChapterItem> = Vec.with_capacity<SourceChapterItem>(count)
+    for i in 0..count {
+        let item: std.json.Value = try { items_val.at(i)? } catch { _ => return Result.Err("missing chapter item".clone()) }
+        let is_premium: Option<bool> = try { item.get("is_premium")?.as_bool() } catch { _ => Option.None }
+        if is_premium is .Some(true) { continue }
+        let remote_id: str = match required_item_string(item, id_path.clone(), "chapters id_path") {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(e),
+        }
+        let chapter_number: f64 = optional_path_f64(item, spec.number_path.clone()) ?? 0.0
+        let chapter_label: str = optional_path_string(item, spec.label_path.clone()) ?? "".clone()
+        let title: str = optional_path_string(item, spec.title_path.clone()) ?? "".clone()
+        let volume_number: Option<f64> = optional_path_f64(item, spec.volume_path.clone())
+        let published_at: Option<str> = optional_path_string(item, spec.published_at_path.clone())
+        let scanlator: str = optional_path_string(item, spec.scanlator_path.clone()) ?? "".clone()
+        out.push(SourceChapterItem {
+            source_id: source_id.clone(),
+            remote_id: remote_id,
+            chapter_number: chapter_number,
+            chapter_label: chapter_label,
+            title: title,
+            volume_number: volume_number,
+            published_at: published_at,
+            scanlator: scanlator,
+        })
+    }
+    Result.Ok(out)
+}
+
+/// Executes a pages JSON descriptor against a recorded response body (string-array or url_path).
+pub fn exec_pages_json(source_id: str, body: str, spec: JsonEndpointSpec) -> Result<Vec<SourcePageItem>, str> {
+    let root: std.json.Value = match parse_json_body(body.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let items_val: std.json.Value = match endpoint_items(root.clone(), spec.items_path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err(e),
+    }
+    let count: u64 = items_val.len()
+    let out: Vec<SourcePageItem> = Vec.with_capacity<SourcePageItem>(count)
+    for i in 0..count {
+        let item: std.json.Value = try { items_val.at(i)? } catch { _ => return Result.Err("missing page item".clone()) }
+        let url_value: str = match spec.url_path.clone() {
+            .Some(p) => {
+                let t: str = p.trim().clone()
+                if t.len() == 0u64 {
+                    match json_scalar_string(item) {
+                        .Some(s) => s,
+                        .None => return Result.Err("page item is not a string URL".clone()),
+                    }
+                } else {
+                    match required_item_string(item, t, "pages url_path") {
+                        .Ok(v) => v,
+                        .Err(e) => return Result.Err(e),
+                    }
+                }
+            },
+            .None => match json_scalar_string(item) {
+                .Some(s) => s,
+                .None => {
+                    match optional_path_string(item, Option.Some("url".clone())) {
+                        .Some(s) => s,
+                        .None => return Result.Err("page item is not a string URL".clone()),
+                    }
+                },
+            },
+        }
+        if url_value.len() == 0u64 { return Result.Err("page URL is empty".clone()) }
+        let url: str = match spec.url_template.clone() {
+            .Some(t) => match render_json_url_template(t, root.clone(), url_value.clone()) {
+                .Ok(v) => v,
+                .Err(e) => return Result.Err(e),
+            },
+            .None => url_value,
+        }
+        if url.len() == 0u64 { return Result.Err("page URL is empty".clone()) }
+        let pw_opt: Option<f64> = optional_path_f64(item, Option.Some("width".clone()))
+        let ph_opt: Option<f64> = optional_path_f64(item, Option.Some("height".clone()))
+        let pw: u64 = match pw_opt { .Some(v) => if v > 0.0 { v.to_u64() } else { 0u64 }, .None => 0u64 }
+        let ph: u64 = match ph_opt { .Some(v) => if v > 0.0 { v.to_u64() } else { 0u64 }, .None => 0u64 }
+        out.push(SourcePageItem { index: i, url: url, width: pw, height: ph })
+    }
+    Result.Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor validation
+// ---------------------------------------------------------------------------
+
+fn validate_allowed_host_entry(raw: str) -> Result<str, str> {
+    let t: str = raw.trim().clone()
+    if t.len() == 0u64 { return Result.Err("allowed_hosts entry must not be empty".clone()) }
+    if t.len() > 253u64 { return Result.Err("allowed_hosts entry is too long".clone()) }
+    let full: str = ascii_lower(t)
+    let is_wild: bool = full.starts_with("*.")
+    let host: str = if is_wild { full[2u64..full.len()].clone() } else { full.clone() }
+    if host.len() == 0u64 || host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+        return Result.Err("allowed_hosts entry is not a valid hostname".clone())
+    }
+    for i in 0..host.len() {
+        let c: u8 = host.byte(i)
+        let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8
+        if !ok { return Result.Err("allowed_hosts entry is not a valid hostname".clone()) }
+    }
+    let labels: Vec<str> = host.split(".")
+    if is_wild && labels.len() < 2u64 {
+        return Result.Err("wildcard allowed_hosts entry must scope at least two domain labels".clone())
+    }
+    for i in 0..labels.len() {
+        let lab: str = labels[i].clone()
+        if lab.len() == 0u64 || lab.len() > 63u64 { return Result.Err("allowed_hosts entry has an invalid label".clone()) }
+        if lab.starts_with("-") || lab.ends_with("-") {
+            return Result.Err("allowed_hosts entry has an invalid label".clone())
+        }
+    }
+    if is_blocked_host(host.clone()) {
+        return Result.Err("allowed_hosts must not include a blocked host".clone())
+    }
+    Result.Ok(full)
+}
+
+fn validate_endpoint_url(label: str, url: str, allowed_hosts: Vec<str>) -> Result<(), str> {
+    let raw: str = url.trim().clone()
+    if raw.len() == 0u64 { return Result.Err("${label}.url is required".clone()) }
+    if raw.len() > 2048u64 { return Result.Err("${label}.url is too long".clone()) }
+    let rendered: str = render_filtered_url_template(raw, "test query", "test-id", "chapter-1", "genre-test", "status-test", "order-test")
+    let rendered_page: str = render_browse_url_template(rendered, 1u64)
+    match url_allowed_for_source(rendered_page, allowed_hosts) {
+        .Ok(()) => Result.Ok(()),
+        .Err(e) => Result.Err("${label}.url: ${e}"),
+    }
+}
+
+fn validate_endpoint_urls(label: str, url: str, fallbacks: Vec<str>, allowed_hosts: Vec<str>) -> Result<(), str> {
+    match validate_endpoint_url(label.clone(), url, allowed_hosts.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    if fallbacks.len() > 8u64 {
+        return Result.Err("${label}.fallback_urls has too many entries (max 8)".clone())
+    }
+    for i in 0..fallbacks.len() {
+        let raw: str = fallbacks[i].trim().clone()
+        if raw.len() == 0u64 {
+            return Result.Err("${label}.fallback_urls[${i}] must not be empty".clone())
+        }
+        let sub: str = "${label}.fallback_urls[${i}]".clone()
+        match validate_endpoint_url(sub, raw, allowed_hosts.clone()) {
+            .Ok(()) => (),
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    Result.Ok(())
+}
+
+fn validate_optional_path(opt: Option<str>, label: str) -> Result<(), str> {
+    match opt {
+        .Some(p) => {
+            let t: str = p.trim().clone()
+            if t.len() == 0u64 { Result.Err("${label} must not be empty".clone()) } else { Result.Ok(()) }
+        },
+        .None => Result.Ok(()),
+    }
+}
+
+fn validate_optional_selector(opt: Option<str>, label: str) -> Result<(), str> {
+    match opt {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() == 0u64 { return Result.Err("${label} must not be empty".clone()) }
+            if !selector_is_valid(t) { return Result.Err("${label} is not a valid CSS selector".clone()) }
+            Result.Ok(())
+        },
+        .None => Result.Ok(()),
+    }
+}
+
+fn validate_required_selector(opt: Option<str>, label: str) -> Result<(), str> {
+    match opt {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() == 0u64 { return Result.Err("${label} is required".clone()) }
+            if !selector_is_valid(t) { return Result.Err("${label} is not a valid CSS selector".clone()) }
+            Result.Ok(())
+        },
+        .None => Result.Err("${label} is required".clone()),
+    }
+}
+
+fn validate_optional_attr(opt: Option<str>, label: str) -> Result<(), str> {
+    match opt {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() == 0u64 { Result.Err("${label} must not be empty".clone()) } else { Result.Ok(()) }
+        },
+        .None => Result.Ok(()),
+    }
+}
+
+fn validate_html_id_transform(opt: Option<str>, label: str) -> Result<(), str> {
+    match opt {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() == 0u64 { return Result.Err("${label} must not be empty".clone()) }
+            if t != "last_segment" { return Result.Err("${label} must be last_segment".clone()) }
+            Result.Ok(())
+        },
+        .None => Result.Ok(()),
+    }
+}
+
+fn validate_template_url(label: str, raw: str, allowed_hosts: Vec<str>, cover_only: bool) -> Result<(), str> {
+    let tpl: str = raw.trim().clone()
+    if tpl.len() == 0u64 { return Result.Err("${label} must not be empty".clone()) }
+    if tpl.len() > 2048u64 { return Result.Err("${label} is too long".clone()) }
+    let rendered: str = if cover_only {
+        let sub: str = tpl.replace("{id}", "test-id").replace("{cover}", "test-value")
+        if sub.contains("{") || sub.contains("}") {
+            return Result.Err("${label} only supports {id} and {cover} placeholders".clone())
+        }
+        sub
+    } else {
+        replace_template_tokens_for_validation(tpl, "")
+    }
+    match url_allowed_for_source(rendered, allowed_hosts) {
+        .Ok(()) => Result.Ok(()),
+        .Err(e) => Result.Err("${label}: ${e}"),
+    }
+}
+
+fn validate_html_endpoint_common(label: str, spec: HtmlEndpointSpec, allowed_hosts: Vec<str>) -> Result<(), str> {
+    match validate_endpoint_urls(label, spec.url.clone(), spec.fallback_urls.clone(), allowed_hosts.clone()) {
+        .Ok(()) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    match spec.base_url {
+        .Some(raw) => {
+            let t: str = raw.trim().clone()
+            if t.len() == 0u64 { return Result.Err("${label}.base_url must not be empty".clone()) }
+            match url_allowed_for_source(t, allowed_hosts) {
+                .Ok(()) => (),
+                .Err(e) => return Result.Err("${label}.base_url: ${e}"),
+            }
+        },
+        .None => (),
+    }
+    let items_sel: str = spec.items_selector.trim().clone()
+    if items_sel.len() == 0u64 { return Result.Err("${label}.items_selector is required".clone()) }
+    if !selector_is_valid(items_sel) { return Result.Err("${label}.items_selector is not a valid CSS selector".clone()) }
+    Result.Ok(())
+}
+
+fn validate_html_search_spec(spec: HtmlEndpointSpec, allowed_hosts: Vec<str>) -> Result<(), str> {
+    validate_html_feed_spec("html_search", spec, allowed_hosts)
+}
+
+fn validate_html_feed_spec(label: str, spec: HtmlEndpointSpec, allowed_hosts: Vec<str>) -> Result<(), str> {
+    match validate_html_endpoint_common(label, spec, allowed_hosts) {
+        .Ok(()) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    match validate_required_selector(spec.id_selector.clone(), "${label}.id_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_required_selector(spec.title_selector.clone(), "${label}.title_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.author_selector.clone(), "${label}.author_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.cover_selector.clone(), "${label}.cover_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.summary_selector.clone(), "${label}.summary_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.artist_selector.clone(), "${label}.artist_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.status_selector.clone(), "${label}.status_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.genres_selector.clone(), "${label}.genres_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.tags_selector.clone(), "${label}.tags_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.language_selector.clone(), "${label}.language_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.item_type_selector.clone(), "${label}.item_type_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.published_at_selector.clone(), "${label}.published_at_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.alt_titles_selector.clone(), "${label}.alt_titles_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.content_rating_selector.clone(), "${label}.content_rating_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.external_links_selector.clone(), "${label}.external_links_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.rating_selector.clone(), "${label}.rating_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.url_selector.clone(), "${label}.url_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.id_attr.clone(), "${label}.id_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.title_attr.clone(), "${label}.title_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.author_attr.clone(), "${label}.author_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.cover_attr.clone(), "${label}.cover_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.summary_attr.clone(), "${label}.summary_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.artist_attr.clone(), "${label}.artist_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.status_attr.clone(), "${label}.status_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.genres_attr.clone(), "${label}.genres_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.tags_attr.clone(), "${label}.tags_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.language_attr.clone(), "${label}.language_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.item_type_attr.clone(), "${label}.item_type_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.published_at_attr.clone(), "${label}.published_at_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.alt_titles_attr.clone(), "${label}.alt_titles_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.content_rating_attr.clone(), "${label}.content_rating_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.external_links_attr.clone(), "${label}.external_links_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.rating_attr.clone(), "${label}.rating_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.url_attr.clone(), "${label}.url_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_html_id_transform(spec.id_transform.clone(), "${label}.id_transform") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    Result.Ok(())
+}
+
+fn validate_html_detail_spec(spec: HtmlEndpointSpec, allowed_hosts: Vec<str>) -> Result<(), str> {
+    match validate_html_endpoint_common("html_detail", spec.clone(), allowed_hosts) {
+        .Ok(()) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    match validate_optional_selector(spec.id_selector.clone(), "html_detail.id_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.title_selector.clone(), "html_detail.title_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.author_selector.clone(), "html_detail.author_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.cover_selector.clone(), "html_detail.cover_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.summary_selector.clone(), "html_detail.summary_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.artist_selector.clone(), "html_detail.artist_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.status_selector.clone(), "html_detail.status_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.genres_selector.clone(), "html_detail.genres_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.tags_selector.clone(), "html_detail.tags_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.language_selector.clone(), "html_detail.language_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.item_type_selector.clone(), "html_detail.item_type_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.published_at_selector.clone(), "html_detail.published_at_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.alt_titles_selector.clone(), "html_detail.alt_titles_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.content_rating_selector.clone(), "html_detail.content_rating_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.external_links_selector.clone(), "html_detail.external_links_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.rating_selector.clone(), "html_detail.rating_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.url_selector.clone(), "html_detail.url_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.id_attr.clone(), "html_detail.id_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.title_attr.clone(), "html_detail.title_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.author_attr.clone(), "html_detail.author_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.cover_attr.clone(), "html_detail.cover_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.summary_attr.clone(), "html_detail.summary_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.artist_attr.clone(), "html_detail.artist_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.status_attr.clone(), "html_detail.status_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.genres_attr.clone(), "html_detail.genres_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.tags_attr.clone(), "html_detail.tags_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.language_attr.clone(), "html_detail.language_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.item_type_attr.clone(), "html_detail.item_type_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.published_at_attr.clone(), "html_detail.published_at_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.alt_titles_attr.clone(), "html_detail.alt_titles_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.content_rating_attr.clone(), "html_detail.content_rating_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.external_links_attr.clone(), "html_detail.external_links_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.rating_attr.clone(), "html_detail.rating_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.url_attr.clone(), "html_detail.url_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    Result.Ok(())
+}
+
+fn validate_json_search_spec(label: str, spec: JsonEndpointSpec, allowed_hosts: Vec<str>) -> Result<(), str> {
+    if spec.items_path.trim().len() == 0u64 {
+        return Result.Err("${label}.items_path is required".clone())
+    }
+    match required_path_name(spec.id_path.clone(), "${label}.id_path") {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    match required_path_name(spec.title_path.clone(), "${label}.title_path") {
+        .Ok(_) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    match validate_optional_path(spec.author_path.clone(), "${label}.author_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.cover_path.clone(), "${label}.cover_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.summary_path.clone(), "${label}.summary_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.artist_path.clone(), "${label}.artist_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.status_path.clone(), "${label}.status_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.genres_path.clone(), "${label}.genres_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tags_path.clone(), "${label}.tags_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tag_name_path.clone(), "${label}.tag_name_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tag_value_path.clone(), "${label}.tag_value_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tag_group_path.clone(), "${label}.tag_group_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.language_path.clone(), "${label}.language_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.item_type_path.clone(), "${label}.item_type_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.alt_titles_path.clone(), "${label}.alt_titles_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.content_rating_path.clone(), "${label}.content_rating_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.external_links_path.clone(), "${label}.external_links_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.rating_path.clone(), "${label}.rating_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.url_path.clone(), "${label}.url_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.published_at_path.clone(), "${label}.published_at_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match spec.url_template {
+        .Some(raw) => match validate_template_url("${label}.url_template", raw, allowed_hosts.clone(), false) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    for fi in 0..spec.title_fallback_paths.len() {
+        let fp: str = spec.title_fallback_paths[fi].trim().clone()
+        if fp.len() == 0u64 { return Result.Err("${label}.title_fallback_paths[${fi}] must not be empty".clone()) }
+    }
+    match spec.cover_url_template {
+        .Some(raw) => match validate_template_url("${label}.cover_url_template", raw, allowed_hosts.clone(), true) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    match validate_endpoint_urls(label, spec.url.clone(), spec.fallback_urls, allowed_hosts) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    Result.Ok(())
+}
+
+fn validate_html_chapters_spec(spec: HtmlEndpointSpec, allowed_hosts: Vec<str>) -> Result<(), str> {
+    match validate_html_endpoint_common("html_chapters", spec, allowed_hosts) {
+        .Ok(()) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    match validate_required_selector(spec.id_selector.clone(), "html_chapters.id_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.number_selector.clone(), "html_chapters.number_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.label_selector.clone(), "html_chapters.label_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.title_selector.clone(), "html_chapters.title_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.volume_selector.clone(), "html_chapters.volume_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.published_at_selector.clone(), "html_chapters.published_at_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.scanlator_selector.clone(), "html_chapters.scanlator_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.url_selector.clone(), "html_chapters.url_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.id_attr.clone(), "html_chapters.id_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.number_attr.clone(), "html_chapters.number_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.label_attr.clone(), "html_chapters.label_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.title_attr.clone(), "html_chapters.title_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.volume_attr.clone(), "html_chapters.volume_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.published_at_attr.clone(), "html_chapters.published_at_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.scanlator_attr.clone(), "html_chapters.scanlator_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.url_attr.clone(), "html_chapters.url_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.id_extract_selector.clone(), "html_chapters.id_extract_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.id_extract_attr.clone(), "html_chapters.id_extract_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_html_id_transform(spec.id_transform.clone(), "html_chapters.id_transform") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match spec.ajax_url.clone() {
+        .Some(raw) => {
+            let rendered: str = raw.trim().clone().replace("{novel_id}", "123".clone())
+            match validate_endpoint_url("html_chapters.ajax_url", rendered, allowed_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        },
+        .None => (),
+    }
+    Result.Ok(())
+}
+
+fn validate_html_pages_spec(spec: HtmlEndpointSpec, allowed_hosts: Vec<str>) -> Result<(), str> {
+    match validate_html_endpoint_common("html_pages", spec, allowed_hosts) {
+        .Ok(()) => (),
+        .Err(e) => return Result.Err(e),
+    }
+    match validate_optional_selector(spec.url_selector.clone(), "html_pages.url_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_attr(spec.url_attr.clone(), "html_pages.url_attr") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_selector(spec.json_selector.clone(), "html_pages.json_selector") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.json_items_path.clone(), "html_pages.json_items_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.json_url_path.clone(), "html_pages.json_url_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    if spec.json_selector is .Some(_) && spec.json_items_path is .None {
+        return Result.Err("html_pages.json_items_path is required with json_selector".clone())
+    }
+    Result.Ok(())
+}
+
+fn validate_filter_choices(choices: Vec<SourceFilterChoice>, field: str) -> Result<(), str> {
+    if choices.len() > 50u64 { return Result.Err("${field} has too many options".clone()) }
+    for i in 0..choices.len() {
+        let label: str = choices[i].label.trim().clone()
+        let raw_value: str = choices[i].value.trim().clone()
+        let value: str = if raw_value.len() == 0u64 { label.clone() } else { raw_value }
+        if label.len() == 0u64 || label.len() > 80u64 { return Result.Err("${field}[${i}].label must be 1..80 characters".clone()) }
+        if value.len() == 0u64 || value.len() > 80u64 { return Result.Err("${field}[${i}].value must be 1..80 characters".clone()) }
+        for j in 0..label.len() {
+            let c: u8 = label.byte(j)
+            if c < 32u8 || c == 127u8 { return Result.Err("${field}[${i}].label contains control characters".clone()) }
+        }
+        for j in 0..value.len() {
+            let c: u8 = value.byte(j)
+            if c < 32u8 || c == 127u8 { return Result.Err("${field}[${i}].value contains control characters".clone()) }
+        }
+    }
+    Result.Ok(())
+}
+
+fn validate_source_filters(spec: SourceFilterSpec) -> Result<(), str> {
+    match validate_filter_choices(spec.genres, "filters.genres") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_filter_choices(spec.statuses, "filters.statuses") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_filter_choices(spec.orders, "filters.orders") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_source_filter_fields(spec.fields) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    Result.Ok(())
+}
+
+fn validate_json_detail_spec(label: str, spec: JsonEndpointSpec, allowed_hosts: Vec<str>) -> Result<(), str> {
+    if spec.url.trim().len() == 0u64 { return Result.Err("${label}.url is required".clone()) }
+        if spec.items_path.trim().len() > 0u64 {
+        match validate_optional_path(Option.Some(spec.items_path.trim().clone()), "${label}.items_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    }
+    match validate_optional_path(spec.id_path.clone(), "${label}.id_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.title_path.clone(), "${label}.title_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.author_path.clone(), "${label}.author_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.cover_path.clone(), "${label}.cover_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.summary_path.clone(), "${label}.summary_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.artist_path.clone(), "${label}.artist_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.status_path.clone(), "${label}.status_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.genres_path.clone(), "${label}.genres_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tags_path.clone(), "${label}.tags_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tag_name_path.clone(), "${label}.tag_name_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tag_value_path.clone(), "${label}.tag_value_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.tag_group_path.clone(), "${label}.tag_group_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.language_path.clone(), "${label}.language_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.item_type_path.clone(), "${label}.item_type_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.alt_titles_path.clone(), "${label}.alt_titles_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.content_rating_path.clone(), "${label}.content_rating_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.external_links_path.clone(), "${label}.external_links_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.rating_path.clone(), "${label}.rating_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.url_path.clone(), "${label}.url_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match validate_optional_path(spec.published_at_path.clone(), "${label}.published_at_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    match spec.cover_url_template {
+        .Some(raw) => match validate_template_url("${label}.cover_url_template", raw, allowed_hosts.clone(), true) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    match spec.url_template {
+        .Some(raw) => match validate_template_url("${label}.url_template", raw, allowed_hosts.clone(), false) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    match validate_endpoint_urls(label, spec.url.clone(), spec.fallback_urls, allowed_hosts) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    Result.Ok(())
+}
+
+/// Validates manifest fields, allowlist entries and all three HTTPS endpoint templates.
+pub fn validate_source_descriptor(desc: SourceDescriptor) -> Result<(), str> {
+    let manifest: SourceManifest = source_manifest(desc)
+    if !validate_source_id(manifest.id.clone()) {
+        return Result.Err("manifest.id must match [a-z0-9_-]{2,64}".clone())
+    }
+    if manifest.descriptor_type != "json" && manifest.descriptor_type != "html" && manifest.descriptor_type != "js" {
+        return Result.Err("manifest.descriptor_type must be json, html or js".clone())
+    }
+    if manifest.name.len() == 0u64 || manifest.name.len() > 200u64 {
+        return Result.Err("manifest.name must be 1..200 characters".clone())
+    }
+    if manifest.version.len() > 64u64 {
+        return Result.Err("manifest.version is too long".clone())
+    }
+    if !valid_source_media_kind(manifest.media_kind.clone()) {
+        return Result.Err("manifest.media_kind must be book, light_novel, manga or webtoon".clone())
+    }
+    if manifest.language.len() == 0u64 || manifest.language.len() > 32u64 {
+        return Result.Err("manifest.language must be 1..32 characters".clone())
+    }
+    if desc.manifest.allowed_hosts.len() == 0u64 {
+        return Result.Err("manifest.allowed_hosts must contain at least one host".clone())
+    }
+    if desc.manifest.allowed_hosts.len() > 50u64 {
+        return Result.Err("manifest.allowed_hosts has too many entries".clone())
+    }
+    let checked_hosts: Vec<str> = Vec.with_capacity<str>(desc.manifest.allowed_hosts.len())
+    for i in 0..desc.manifest.allowed_hosts.len() {
+        match validate_allowed_host_entry(desc.manifest.allowed_hosts[i].clone()) {
+            .Ok(h) => {
+                if !checked_hosts.contains(h.clone()) { checked_hosts.push(h) }
+            },
+            .Err(e) => return Result.Err(e),
+        }
+    }
+    if checked_hosts.len() == 0u64 {
+        return Result.Err("manifest.allowed_hosts must contain at least one host".clone())
+    }
+    match desc.filters.clone() {
+        .Some(spec) => match validate_source_filters(spec) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    match desc.manifest.user_agent.clone() {
+        .Some(raw) => {
+            let ua: str = raw.trim().clone()
+            if ua.len() == 0u64 || ua.len() > 200u64 {
+                return Result.Err("manifest.user_agent must be 1..200 characters".clone())
+            }
+            for ui in 0..ua.len() {
+                let uc: u8 = ua.byte(ui)
+                if uc < 32u8 || uc > 126u8 {
+                    return Result.Err("manifest.user_agent contains invalid characters".clone())
+                }
+            }
+        },
+        .None => (),
+    }
+    match desc.manifest.referer.clone() {
+        .Some(raw) => {
+            let ref_s: str = raw.trim().clone()
+            if ref_s.len() == 0u64 || ref_s.len() > 2048u64 {
+                return Result.Err("manifest.referer must be 1..2048 characters".clone())
+            }
+            if !ref_s.starts_with("https://") {
+                return Result.Err("manifest.referer must be an https:// URL".clone())
+            }
+            for ri in 0..ref_s.len() {
+                let rc: u8 = ref_s.byte(ri)
+                if rc < 32u8 || rc > 126u8 {
+                    return Result.Err("manifest.referer contains invalid characters".clone())
+                }
+            }
+        },
+        .None => (),
+    }
+
+    if manifest.descriptor_type == "js" {
+        let code_opt: Option<str> = desc.script.clone()
+        let code: str = match code_opt {
+            .Some(c) => c,
+            .None => return Result.Err("script is required for js descriptors".clone()),
+        }
+        if code.trim().len() == 0u64 {
+            return Result.Err("script must not be empty".clone())
+        }
+        if code.len() > SOURCE_JS_SCRIPT_MAX_BYTES {
+            return Result.Err("script exceeds maximum size (96 KiB)".clone())
+        }
+        for si in 0..code.len() {
+            if code.byte(si) == 0u8 {
+                return Result.Err("script must not contain NUL bytes".clone())
+            }
+        }
+        return Result.Ok(())
+    }
+
+    let has_html_search: bool = desc.html_search is .Some(_)
+    let has_json_search: bool = desc.search.url.trim().len() > 0u64 || desc.search.items_path.trim().len() > 0u64
+    if !has_html_search && !has_json_search {
+        if manifest.descriptor_type == "html" {
+            return Result.Err("html_search is required for html descriptors".clone())
+        }
+        match validate_json_search_spec("search", desc.search.clone(), checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    }
+    match desc.html_search.clone() {
+        .Some(spec) => match validate_html_search_spec(spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    if has_json_search {
+        match validate_json_search_spec("search", desc.search.clone(), checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    }
+    match desc.html_popular.clone() {
+        .Some(spec) => match validate_html_feed_spec("html_popular", spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    match desc.popular.clone() {
+        .Some(spec) => match validate_json_search_spec("popular", spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    match desc.html_latest.clone() {
+        .Some(spec) => match validate_html_feed_spec("html_latest", spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    match desc.latest.clone() {
+        .Some(spec) => match validate_json_search_spec("latest", spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    match desc.detail.clone() {
+        .Some(spec) => match validate_json_detail_spec("detail", spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    match desc.html_detail.clone() {
+        .Some(spec) => match validate_html_detail_spec(spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+
+    let has_html_chapters: bool = desc.html_chapters is .Some(_)
+    let has_json_chapters: bool = desc.chapters.url.trim().len() > 0u64 || desc.chapters.items_path.trim().len() > 0u64
+    if !has_html_chapters && !has_json_chapters {
+        if manifest.descriptor_type == "html" {
+            return Result.Err("html_chapters is required for html descriptors".clone())
+        }
+        has_json_chapters = true
+    }
+    match desc.html_chapters.clone() {
+        .Some(spec) => match validate_html_chapters_spec(spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    if has_json_chapters {
+        if desc.chapters.items_path.trim().len() == 0u64 {
+            return Result.Err("chapters.items_path is required".clone())
+        }
+        match required_path_name(desc.chapters.id_path.clone(), "chapters.id_path") {
+            .Ok(_) => (),
+            .Err(e) => return Result.Err(e),
+        }
+        match validate_optional_path(desc.chapters.number_path.clone(), "chapters.number_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        match validate_optional_path(desc.chapters.label_path.clone(), "chapters.label_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        match validate_optional_path(desc.chapters.title_path.clone(), "chapters.title_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        match validate_optional_path(desc.chapters.volume_path.clone(), "chapters.volume_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        match validate_optional_path(desc.chapters.published_at_path.clone(), "chapters.published_at_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        match validate_optional_path(desc.chapters.scanlator_path.clone(), "chapters.scanlator_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        match validate_endpoint_urls("chapters", desc.chapters.url.clone(), desc.chapters.fallback_urls.clone(), checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    }
+
+    let has_html_pages: bool = desc.html_pages is .Some(_)
+    let has_json_pages: bool = desc.pages.url.trim().len() > 0u64 || desc.pages.items_path.trim().len() > 0u64
+    if !has_html_pages && !has_json_pages {
+        if manifest.descriptor_type == "html" {
+            return Result.Err("html_pages is required for html descriptors".clone())
+        }
+        has_json_pages = true
+    }
+    match desc.html_pages.clone() {
+        .Some(spec) => match validate_html_pages_spec(spec, checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+        .None => (),
+    }
+    if has_json_pages {
+        if desc.pages.items_path.trim().len() == 0u64 {
+            return Result.Err("pages.items_path is required".clone())
+        }
+        match validate_optional_path(desc.pages.url_path.clone(), "pages.url_path") { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+        match desc.pages.url_template.clone() {
+            .Some(raw) => match validate_template_url("pages.url_template", raw, checked_hosts.clone(), false) { .Ok(()) => (), .Err(e) => return Result.Err(e) },
+            .None => (),
+        }
+        match validate_endpoint_urls("pages", desc.pages.url.clone(), desc.pages.fallback_urls.clone(), checked_hosts.clone()) { .Ok(()) => (), .Err(e) => return Result.Err(e) }
+    }
+    Result.Ok(())
+}

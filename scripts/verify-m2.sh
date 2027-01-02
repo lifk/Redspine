@@ -126,7 +126,7 @@ run_step egress_check bash -c "cd packages/egress && blood check . && cd ../egre
 run_step egress_tests blood test packages/egress packages/egress_tls
 # Native is ~15-20x faster than the VM lane for the client model suite; force VM with M2_CLIENT_ENGINE=vm.
 CLIENT_ENGINE="${M2_CLIENT_ENGINE:-native}"
-run_step web_model_tests blood test packages/client/src/model_tests.blood packages/client/src/model_jobs_tests.blood --engine "$CLIENT_ENGINE"
+run_step web_model_tests blood test packages/client/src/model_tests.blood packages/client/src/model_reading_web_tests.blood packages/client/src/model_parse_work_tests.blood packages/client/src/model_source_tests.blood packages/client/src/model_source_stats_tests.blood packages/client/src/model_admin_tests.blood packages/client/src/model_tracking_tests.blood packages/client/src/model_jobs_tests.blood --engine "$CLIENT_ENGINE"
 run_step metadata_check bash -c "cd packages/metadata && blood check ."
 run_step metadata_tests blood test packages/metadata
 

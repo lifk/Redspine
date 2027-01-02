@@ -1,0 +1,776 @@
+/// C ABI exports implementing pkg/ui/android/AndroidApp.h, AppHost state, event/tick pump and (part 2: abi).
+namespace redspine_android
+
+priv fn handle_client_actions(mut h: AppHost, handle: u64) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, AndroidImgQ, Pdfium } {
+    if h.update_check_req != 0u64 {
+        match AndroidHttps.poll(h.update_check_req) {
+            .Some(req_handle) => {
+                h.update_check_req = 0u64
+                let reply = native_https_finish(req_handle)
+                if !reply.connected {
+                    let detail = if reply.error.len > 0u64 { reply.error.clone() } else { "HTTPS request failed".clone() }
+                    redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateCheckFailed("Update check failed: ${detail}"))
+                } else if reply.status != 200u16 {
+                    redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateCheckFailed("Update check failed: server returned HTTP ${reply.status}"))
+                } else {
+                    match redspine_android_core.parse_update_manifest(reply.body.view_of()) {
+                        .Some(manifest) => {
+                            let current = AndroidPlatform.version_code()
+                            let available = redspine_android_core.update_is_available(manifest.clone(), current)
+                            redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateChecked(manifest, available))
+                        }
+                        .None => {
+                            redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateCheckFailed("Update check failed: invalid update manifest".clone()))
+                        }
+                    }
+                }
+                sync_client_platform_fields(mut h)
+                write_shared_status_if_changed(mut h)
+                h.client_surface.inner.window.invalidate()
+            }
+            .None => {}
+        }
+    }
+    if poll_update_download(mut h) {
+        sync_client_platform_fields(mut h)
+        write_status(h.state)
+        h.client_surface.inner.window.invalidate()
+    }
+    apply_client_reader_prefs(mut h)
+    if h.client.offline.dirty {
+        let text = redspine_client.model.offline_downloads_json(h.client)
+        if write_file(offline_manifest_path(), text) {
+            h.client.offline.dirty = false
+            offline_prune_orphans(mut h)
+        }
+    }
+    if h.client.offline.want_clear_image_cache {
+        let freed = AndroidImgQ.cache_clear()
+        h.client.offline.want_clear_image_cache = false
+        h.client.offline.storage_cache_bytes = AndroidImgQ.cache_bytes()
+        let note = "Cleared image cache ("
+        note.push_u64(freed / 1024u64 / 1024u64)
+        note.push(" MiB)")
+        h.client.offline.cache_clear_notice = note
+        h.covers_dirty = true
+    }
+    let scan_now = h.state.now_ns
+    if scan_now >= h.last_storage_scan_ns + 2000000000u64 {
+        h.last_storage_scan_ns = scan_now
+        h.client.offline.storage_cache_bytes = AndroidImgQ.cache_bytes()
+    }
+    if h.client.read_request_id.len() > 0u64 {
+        let id = h.client.read_request_id.clone()
+        h.client.read_request_id = ""
+        sync_native_viewport(mut h, handle)
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.OpenBook(id))
+        process_pending_host(mut h)
+        let pdf_changed = pdf_sync(mut h, handle)
+        if pdf_changed {
+            save_outbox(mut h.state)
+            write_status(h.state)
+        }
+        if h.state.want_relayout {
+            let _ = relayout_reader(mut h)
+        }
+        if sync_reader_images(mut h, handle, 2u64) {
+            h.images_busy = true
+        } else {
+            h.images_busy = false
+        }
+        sync_fullscreen(mut h, true)
+        h.surface.inner.window.invalidate()
+        h.surface.frame(h.state, handle)
+        return native_surface_requests(mut h) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
+    }
+    if h.client.want_unpair {
+        h.client.want_unpair = false
+        if h.upload_id.len() > 0u64 {
+            let uid = h.upload_id.clone()
+            cancel_remote_upload(h, uid)
+        }
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.Forget)
+        process_pending_host(mut h)
+        reset_client_session(mut h)
+        sync_fullscreen(mut h, false)
+        sync_native_viewport(mut h, handle)
+        h.surface.inner.window.invalidate()
+        h.surface.frame(h.state, handle)
+        return native_surface_requests(mut h) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
+    }
+    if h.client.want_app_update_check {
+        h.client.want_app_update_check = false
+        if h.update_check_req == 0u64 {
+            h.state.update_checking = true
+            h.state.update_checked = false
+            h.state.update_available = false
+            h.state.update_error = ""
+            h.state.want_check_update = false
+            if !start_client_update_check(mut h) {
+                redspine_android_core.update(mut h.state, redspine_android_core.Msg.UpdateCheckFailed("Update check failed: could not start request".clone()))
+            }
+            sync_client_platform_fields(mut h)
+            write_shared_status_if_changed(mut h)
+            h.client_surface.inner.window.invalidate()
+        }
+    }
+    if h.client.want_app_update_open {
+        h.client.want_app_update_open = false
+        let url = h.client.app_update_url.clone()
+        if url.len > 0u64 && h.client.app_update_available {
+            if AndroidPlatform.open_url(url) == 0u64 {
+                h.state.update_error = "Could not open the download in a browser".clone()
+                sync_client_platform_fields(mut h)
+            }
+        }
+    }
+    if h.client.want_app_update_download {
+        h.client.want_app_update_download = false
+        redspine_android_core.update(mut h.state, redspine_android_core.Msg.DownloadUpdate)
+        if h.state.want_download_update {
+            process_pending_host(mut h)
+            write_status(h.state)
+        }
+        sync_client_platform_fields(mut h)
+        h.client_surface.inner.window.invalidate()
+    }
+    if h.client.want_open_url.len() > 0u64 {
+        let url = h.client.want_open_url.clone()
+        h.client.want_open_url = "".clone()
+        let url_b: [u8] = url
+        let _ = AndroidPlatform.open_url(url_b)
+    }
+    if h.client.want_set_secure_screen {
+        h.client.want_set_secure_screen = false
+        let _ = AndroidPlatform.set_secure_screen(if h.client.app_secure_screen { 1u64 } else { 0u64 })
+    }
+    if h.client.want_set_app_lock {
+        h.client.want_set_app_lock = false
+        let pin = h.client.want_app_lock_pin.clone()
+        h.client.want_app_lock_pin = "".clone()
+        let pin_b: [u8] = pin
+        let _ = AndroidPlatform.set_app_lock(pin_b)
+        let _ = AndroidPlatform.set_app_lock_delay(h.client.app_lock_delay_s)
+    }
+    if h.client.want_set_app_lock_delay {
+        h.client.want_set_app_lock_delay = false
+        let _ = AndroidPlatform.set_app_lock_delay(h.client.app_lock_delay_s)
+    }
+    if h.client.want_copy_diagnostics {
+        h.client.want_copy_diagnostics = false
+        let diag = redspine_client.model.diagnostics_report_text(h.client)
+        let diag_b: [u8] = diag
+        if AndroidPlatform.copy_text(diag_b) != 0u64 {
+            h.client.diagnostics_notice = "Diagnostics report copied to clipboard".clone()
+        } else {
+            h.client.diagnostics_notice = "Could not copy diagnostics report".clone()
+        }
+        h.client_surface.inner.window.invalidate()
+    }
+    if h.client.want_share_diagnostics {
+        h.client.want_share_diagnostics = false
+        let diag = redspine_client.model.diagnostics_report_text(h.client)
+        let diag_b: [u8] = diag
+        let title_b: [u8] = "Redspine diagnostics".clone()
+        if AndroidPlatform.share_text(diag_b, title_b) == 0u64 {
+            h.client.diagnostics_notice = "Could not open the share sheet".clone()
+        } else {
+            h.client.diagnostics_notice = ""
+        }
+        h.client_surface.inner.window.invalidate()
+    }
+    if h.client.want_share_download {
+        h.client.want_share_download = false
+        let uri = h.client.download_saved_uri.clone()
+        if uri.len() > 0u64 {
+            let mime = if h.client.download_asset_mime.len() > 0u64 { h.client.download_asset_mime.clone() } else { "application/octet-stream".clone() }
+            let title = if h.client.download_saved_name.len() > 0u64 { h.client.download_saved_name.clone() } else { "Redspine download".clone() }
+            let uri_b: [u8] = uri
+            let mime_b: [u8] = mime
+            let title_b: [u8] = title
+            if AndroidPlatform.share_download(uri_b, mime_b, title_b) == 0u64 {
+                h.client.download_error = "Could not open the share sheet".clone()
+                h.client_surface.inner.window.invalidate()
+            }
+        }
+    }
+    if h.client.screen == redspine_client.model.Screen.Login || h.client.screen == redspine_client.model.Screen.Setup {
+        let msg: str = if h.client.auth.login_error.len() > 0u64 { h.client.auth.login_error.clone() } else { "Session expired. Pair this device again.".clone() }
+        return client_auth_lost(mut h, handle, msg)
+    }
+    0u32
+}
+
+priv fn android_parse_u64(raw: str) -> u64 {
+    try { std.num.parse_u64(raw.trim())? } catch { _ => 0u64 }
+}
+
+priv fn android_quiet_hours_active(h: AppHost) -> bool needs { std.sys.Clock } {
+    let start = android_parse_u64(h.client.options.notify_quiet_start.clone())
+    let end = android_parse_u64(h.client.options.notify_quiet_end.clone())
+    if start > 23u64 || end > 23u64 || (start == 0u64 && end == 0u64) { return false }
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0i64 { return false }
+    let secs: i64 = ns / 1_000_000_000i64
+    let hour_i: i64 = (secs / 3600i64) % 24i64
+    let hour: u64 = if hour_i < 0i64 { (hour_i + 24i64).to_u64() } else { hour_i.to_u64() }
+    redspine_client.model.quiet_hours_active(hour, start, end)
+}
+
+priv fn android_can_notify(h: AppHost) -> bool needs { std.sys.Clock, AndroidPlatform } {
+    if android_quiet_hours_active(h) { return false }
+    if h.client.options.refresh_wifi_only && AndroidPlatform.network_metered() != 0u64 { return false }
+    true
+}
+
+priv fn android_maybe_notify(mut h: AppHost) needs { std.sys.Clock, AndroidPlatform } {
+    if !h.client_started { return }
+    if h.client.updates_loaded {
+        if !h.notified_updates_valid {
+            h.notified_updates_valid = true
+            h.notified_updates_unread = h.client.updates_unread
+        } else {
+            if h.client.updates_unread > h.notified_updates_unread && h.client.options.notify_new_chapters && android_can_notify(h) {
+                let diff = h.client.updates_unread - h.notified_updates_unread
+                let title = "New chapter updates"
+                let body = ""
+                body.push_u64(diff)
+                body.push(" new update")
+                if diff != 1u64 { body.push("s") }
+                body.push(" from your library")
+                let target = "updates".clone()
+                for i in 0..h.client.updates_items.len() {
+                    let e = h.client.updates_items[i].clone()
+                    if !e.read && e.work_id.len() > 0u64 {
+                        let wt = "work/"
+                        wt.push(e.work_id)
+                        target = wt
+                        break
+                    }
+                }
+                let _ = AndroidPlatform.notify(title.clone(), body.clone(), target)
+            }
+            h.notified_updates_unread = h.client.updates_unread
+        }
+    }
+    let completed = redspine_client.model.offline_complete_count(h.client)
+    if !h.notified_downloads_valid {
+        h.notified_downloads_valid = true
+        h.notified_downloads_complete = completed
+    } else if completed > h.notified_downloads_complete {
+        let diff = completed - h.notified_downloads_complete
+        if h.client.options.notify_downloads && android_can_notify(h) {
+            let title = "Chapter download complete"
+            let body = ""
+            body.push_u64(diff)
+            body.push(" downloaded chapter")
+            if diff != 1u64 { body.push("s") }
+            body.push(" ready offline")
+            let _ = AndroidPlatform.notify(title.clone(), body.clone(), "storage".clone())
+        }
+        h.notified_downloads_complete = completed
+    } else if completed < h.notified_downloads_complete {
+        h.notified_downloads_complete = completed
+    }
+    let err_now = if h.client.updates_error.len() > 0u64 { h.client.updates_error.clone() } else { h.client.sources_error.clone() }
+    if err_now.len() > 0u64 && err_now != h.last_notified_error {
+        if h.client.options.notify_errors && android_can_notify(h) {
+            let body = "Refresh failed: "
+            body.push(err_now.clone())
+            let _ = AndroidPlatform.notify("Source refresh error".clone(), body.clone(), "updates".clone())
+        }
+        h.last_notified_error = err_now
+    } else if err_now.len() == 0u64 {
+        h.last_notified_error = "".clone()
+    }
+}
+
+fn android_poll_notifications(mut h: AppHost) needs { std.sys.Clock, AndroidPlatform } {
+    if !h.client_started { return }
+    if h.last_notification_poll_ns == 0u64 || h.state.now_ns >= h.last_notification_poll_ns + 200_000_000u64 {
+        h.last_notification_poll_ns = h.state.now_ns
+        let buf = std.bytes.Bytes.zeroed(64u64)
+        let n = AndroidPlatform.notification_target(mut buf.slice_mut(0u64, 64u64))
+        if n > 0u64 {
+            let target = bytes_to_text(buf.view_of()[0..n])
+            if target == "updates" {
+                h.client.enter_updates()
+            } else if target == "history" {
+                h.client.enter_history()
+            } else if target == "downloads" || target == "storage" {
+                h.client.enter_options()
+                h.client.open_options_section("storage".clone())
+            } else if target.starts_with("work/") && target.len() > 5u64 {
+                let wid = target[5u64..target.len].trim().clone()
+                if wid.len() > 0u64 { h.client.open_work(wid) }
+            }
+        }
+        let obuf = std.bytes.Bytes.zeroed(512u64)
+        let on = AndroidPlatform.oauth_result(mut obuf.slice_mut(0u64, 512u64))
+        if on > 0u64 && h.state.paired {
+            let oauth = bytes_to_text(obuf.view_of()[0..on])
+            let parts = oauth.split("|")
+            let code = if parts.len() > 0u64 { parts[0u64].trim().clone() } else { "".clone() }
+            let state = if parts.len() > 1u64 { parts[1u64].trim().clone() } else { "".clone() }
+            if code.len() > 0u64 {
+                h.client.tracker_oauth_code_received(code, state)
+            }
+        }
+        let dbuf = std.bytes.Bytes.zeroed(256u64)
+        let dn = AndroidPlatform.deep_link(mut dbuf.slice_mut(0u64, 256u64))
+        if dn > 0u64 && h.state.paired {
+            let link = bytes_to_text(dbuf.view_of()[0..dn])
+            let clean = link.trim().clone()
+            if clean.starts_with("work/") && clean.len() > 5u64 {
+                h.client.open_work(clean[5u64..clean.len].trim().clone())
+            } else if clean == "updates" {
+                h.client.enter_updates()
+            } else if clean == "history" {
+                h.client.enter_history()
+            } else if clean == "imports" {
+                h.client.enter_imports()
+            } else if clean == "continue" {
+                h.client.shortcut_continue()
+            } else if clean == "search" {
+                h.client.shortcut_search()
+            } else if clean == "downloads" || clean == "storage" {
+                h.client.shortcut_downloads()
+            }
+        }
+    }
+    if h.state.paired && h.state.token.len > 0u64 && h.client_started && !h.client.updates_loading &&
+        h.client.screen != redspine_client.model.Screen.Login && h.client.screen != redspine_client.model.Screen.Setup && h.client.screen != redspine_client.model.Screen.Boot {
+        if h.last_updates_poll_ns == 0u64 || h.state.now_ns >= h.last_updates_poll_ns + 900_000_000_000u64 {
+            h.last_updates_poll_ns = h.state.now_ns
+            h.client.refresh_updates()
+        }
+    }
+    android_maybe_notify(mut h)
+}
+
+priv fn handle_client_event(mut h: AppHost, handle: u64, ev: ui.engine.HostEvent, kind: u32, a: i32) -> u32 needs { ui.WindowHost, std.sys.Net, std.sys.Clock, std.sys.Fs, AndroidHttps, AndroidKeystore, AndroidPlatform, AndroidImageDecode, AndroidImgQ, AndroidGpu, Pdfium } {
+    if h.client.want_haptic != 0u64 {
+        let hk = h.client.want_haptic
+        h.client.want_haptic = 0u64
+        if h.client.app_haptics {
+            let _ = AndroidPlatform.haptic(hk)
+        }
+    }
+    if kind == ui.engine.EV_DOWN {
+        h.pull_accum = 0.0
+        let refreshable = h.client.screen != redspine_client.model.Screen.Boot &&
+            h.client.screen != redspine_client.model.Screen.Setup &&
+            h.client.screen != redspine_client.model.Screen.Login
+        let near_top = h.client_view_h <= 0.0 || ev.b.to_f32() / 16.0 < h.client_view_h * 0.5
+        h.pull_tracking = h.client.app_pull_to_refresh && refreshable && near_top && !h.client.reader_open
+    } else if kind == ui.engine.EV_UP {
+        h.pull_tracking = false
+        h.pull_accum = 0.0
+    } else if kind == ui.engine.EV_SCROLL && (ev.mods & EV_SCROLL_TOUCH_MOD) != 0u32 && h.pull_tracking && !h.client.reader_open {
+        let pull_dy = ev.b.to_f32() / 16.0
+        if pull_dy < -1.0 {
+            h.pull_tracking = false
+            h.pull_accum = 0.0
+        } else if pull_dy > 0.0 {
+            h.pull_accum = h.pull_accum + pull_dy
+            if h.pull_accum >= 72.0 {
+                h.pull_tracking = false
+                h.pull_accum = 0.0
+                h.client.refresh()
+                h.client.request_haptic(1u64)
+                h.client_surface.inner.window.invalidate()
+            }
+        }
+    }
+    if kind == ui.engine.EV_KEY && a == 27i32 {
+        // Advance the scene clock to this key event before mutating the model outside App.on,
+        // so enter/exit tracks start at the press time instead of a stale frame timestamp.
+        let tick_ev = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0, b: 0, t_ns: ev.t_ns }
+        ui.android.route(mut h.client_surface.inner.window, mut h.client, tick_ev)
+        if h.client.handle_back() {
+            h.client_surface.inner.window.invalidate()
+            return client_frame_and_requests(mut h, handle, true, false, ui.engine.EV_KEY) | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
+        }
+        return 0u32
+    }
+    let touch_scroll = kind == ui.engine.EV_SCROLL && (ev.mods & EV_SCROLL_TOUCH_MOD) != 0u32
+    if kind == ui.engine.EV_SCROLL && ev.t_ns > 0u64 {
+        h.last_client_scroll_ns = ev.t_ns
+    }
+    if kind == ui.engine.EV_SCROLL && h.client.reader_open {
+        let dy_dp = ev.b.to_f32() / 16.0
+        sync_reader_scroll_state(mut h, dy_dp)
+    } else if !h.client.reader_open && h.reader_scroll_key.len() > 0u64 {
+        sync_reader_scroll_state(mut h, 0.0)
+    }
+    if touch_scroll {
+        // Direct wheel input anchored at the touch-down point avoids two extra hover re-routes
+        // per touch sample; the drag-start BLUR already cancelled any pressed control.
+        let wheel = ui.Input.Wheel {
+            x: h.last_touch_a.to_f32() / 16.0,
+            y: h.last_touch_b.to_f32() / 16.0,
+            dy: 0.0 - ev.b.to_f32() / 16.0,
+            dx: 0.0 - ev.a.to_f32() / 16.0
+        }
+        h.client_surface.inner.window.input(mut h.client, wheel)
+    } else {
+        ui.android.route(mut h.client_surface.inner.window, mut h.client, ev)
+    }
+    if !touch_scroll {
+        let switched = handle_client_actions(mut h, handle)
+        if switched != 0u32 { return switched }
+    }
+    if kind == ui.engine.EV_SCROLL {
+        // Coalesce drag/wheel scroll deltas into the next Choreographer frame instead of
+        // synchronously laying out, rendering and presenting inside every input event.
+        return client_surface_requests(mut h) | ui.android.REQ_WANTS_FRAME
+    }
+    let gesture_active = h.client.reader_open && AndroidPlatform.reader_gesture_active() != 0u64
+    let quiet_scroll = kind == ui.engine.EV_TICK && h.last_client_scroll_ns > 0u64 &&
+        ev.t_ns >= h.last_client_scroll_ns && ev.t_ns - h.last_client_scroll_ns < 140_000_000u64
+    let allow_covers = !quiet_scroll && !gesture_active && kind != ui.engine.EV_MOVE && kind != ui.engine.EV_SCROLL && kind != ui.engine.EV_DOWN
+    client_frame_and_requests(mut h, handle, allow_covers, quiet_scroll, kind)
+}
+
+@export("blood_android_open")
+pub fn android_open(snapshot: [u8]) -> u64 {
+    let state = if snapshot.len > 0u64 { redspine_android_core.decode_snapshot(snapshot) } else { redspine_android_core.AppState {} }
+    let surface = ui.android.Surface.new<redspine_android_core.Msg>(256u64, ui.tokens.Theme.Dark)
+    let client_surface = ui.android.Surface.new<redspine_client.ui.Msg>(1024u64, ui.tokens.Theme.Dark)
+    let host = AppHost {
+        surface,
+        state,
+        client: redspine_client.model.Model {},
+        client_surface,
+        client_started: false,
+        client_view_w: 0.0,
+        client_view_h: 0.0,
+        native_view_w: 0.0,
+        native_view_h: 0.0,
+        fullscreen_active: false,
+        client_cover_tried: Vec.new<str>(),
+        client_cover_slots: Vec.new<str>(),
+        client_covers_payload: "".clone(),
+        client_covers_retry: false,
+        update_check_req: 0u64,
+        last_src_fetch_url: "".clone(),
+        last_src_fetch_bytes: Vec.new<u8>(),
+        reader_scroll_y: 0.0,
+        reader_restore_seen: 0u64,
+        reader_jump_seen: 0u64,
+        reader_decode_tier: 0u64,
+        last_reader_retry_nonce: 0u64,
+        keep_awake_applied: false,
+        last_auto_scroll_ns: 0u64,
+        last_storage_scan_ns: 0u64,
+        reader_scroll_key: "".clone(),
+        reader_scroll_track_chapter: "".clone(),
+        reader_scroll_track_preview: "".clone(),
+        reader_scroll_track_rev: 0u64,
+        reader_scroll_zoom: 100u64,
+        reader_metrics_key: "".clone(),
+        reader_metrics_zoom: 100u64,
+        reader_metrics_w: 0.0,
+        reader_metrics_n: 0u64,
+        reader_metrics_total: 0.0,
+        reader_page_tops: Vec.new<f32>(),
+        platform_loaded: false,
+        system_locale: "en".clone(),
+        app_version: "".clone(),
+        app_version_code: 0u64,
+        last_status: "".clone(),
+        media_stage: MediaStage.None,
+        upload_name: "".clone(),
+        upload_mime: "".clone(),
+        upload_data: Vec.new<u8>(),
+        upload_total: 0u64,
+        upload_offset: 0u64,
+        upload_id: "".clone(),
+        upload_chunk_size: 0u64,
+        upload_complete_body: "".clone(),
+        upload_complete_text: "".clone(),
+        upload_stage_id: "".clone(),
+        upload_analyze_attempts: 0u64,
+        upload_analyze_next_ns: 0u64,
+        cover_path: "".clone(),
+        cover_data: Vec.new<u8>(),
+        cover_name: "".clone(),
+        cover_mime: "".clone(),
+        pdf_doc: Option.None,
+        pdf_doc_path: "".clone(),
+        pdf_image: ui.ImageId.none(),
+        illustration_gesture_active: false,
+        images_busy: false,
+        last_scroll_ns: 0u64,
+        last_client_scroll_ns: 0u64,
+        last_touch_a: 0i32,
+        last_touch_b: 0i32,
+        pull_accum: 0.0,
+        pull_tracking: false,
+        covers_dirty: true,
+        covers_pending: false,
+        last_status_tick_ns: 0u64,
+        client_req_pending: 0u64,
+        client_req_path: "".clone(),
+        client_req_mirror_ok: false,
+        open_stage: 0u8,
+        open_req_id: 0u64,
+        open_work_id: "",
+        open_asset_id: "",
+        open_title: "",
+        open_authors: "",
+        open_path: "",
+        open_is_pdf: false,
+        open_server_pages: 0u64,
+        open_coord_version: "",
+        pdf_render_job: 0u64,
+        pdf_render_page: 0u64,
+        pdf_render_w: 0u32,
+        pdf_render_h: 0u32,
+        pdf_open_job: 0u64,
+        pdf_content_job: 0u64,
+        pdf_content_path: "",
+        epub_parser: Option.None,
+        epub_build: Option.None,
+        open_reading_body: Vec.new<u8>(),
+        open_reading_status: 0u16,
+        notified_updates_unread: 0u64,
+        notified_updates_valid: false,
+        last_updates_poll_ns: 0u64,
+        last_notification_poll_ns: 0u64,
+        last_notified_error: "".clone(),
+        notified_downloads_complete: 0u64,
+        notified_downloads_valid: false,
+        log_native_screen_reader: false,
+        log_shared_reader_open: false,
+        log_reader_chapter_id: "".clone(),
+    }
+    match std.hot.try_box_new<AppHost>(move host) {
+        .Ok(handle) => handle
+        .Err(unboxed) => {
+            let _ = move unboxed
+            0u64
+        }
+    }
+}
+
+@export("blood_android_close")
+pub fn android_close(handle: u64) -> bool {
+    if handle == 0u64 { return false }
+    match std.hot.try_box_take<AppHost>(handle) {
+        .Some(host) => {
+            provide { Pdfium } {
+                match host.pdf_doc {
+                    .Some(d) => { Pdfium.close(d) }
+                    .None => {}
+                }
+            }
+            provide { AndroidImgQ } { AndroidImgQ.clear() }
+            if host.client_req_pending != 0u64 {
+                provide { AndroidHttps } { AndroidHttps.cancel(host.client_req_pending) }
+            }
+            if host.open_stage != 0u8 && host.open_req_id != 0u64 {
+                provide { AndroidHttps } { AndroidHttps.cancel(host.open_req_id) }
+            }
+            let _ = host
+            true
+        }
+        .None => false
+    }
+}
+
+@export("blood_android_event")
+pub fn android_event(
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    now_ns: u64,
+    reduce_motion: bool,
+    text: [u8],
+) -> u32 {
+    let scalar = if kind == ui.engine.EV_TEXT && b <= 0 && text.len > 0u64 { first_scalar(text) } else { b }
+    let ev = ui.engine.HostEvent { kind, mods, a, b: scalar, t_ns: now_ns }
+    provide { ui.WindowHost, Pdfium, AndroidHttps, AndroidKeystore, AndroidImageDecode, AndroidImgQ, AndroidGpu, AndroidPlatform, std.sys.Net.Live, std.sys.Clock.Live, std.sys.SystemFs } {
+        match std.hot.try_with_box_mut<AppHost, u32>(
+            handle,
+            |mut h: AppHost| -> u32 {
+                let reduced = reduce_motion || h.client.app_reduce_motion
+                if reduced {
+                    h.surface.inner.window.prefer(.Reduced)
+                    h.client_surface.inner.window.prefer(.Reduced)
+                } else {
+                    h.surface.inner.window.prefer(.Full)
+                    h.client_surface.inner.window.prefer(.Full)
+                }
+                h.state.now_ns = now_ns
+                if kind == ui.engine.EV_DOWN {
+                    h.last_touch_a = a
+                    h.last_touch_b = b
+                }
+                bootstrap(mut h.state)
+                let reader_mode = h.state.screen == redspine_android_core.Screen.Reader
+                let shared_reader_mode = h.client_started && h.client.reader_open
+                let pairing_mode = !h.state.paired || h.state.token.len == 0u64 || h.state.screen == redspine_android_core.Screen.Pairing
+                sync_fullscreen(mut h, reader_mode || shared_reader_mode)
+                if !reader_mode && !pairing_mode {
+                    if !h.client_started {
+                        let allow_covers = kind != ui.engine.EV_MOVE && kind != ui.engine.EV_SCROLL && kind != ui.engine.EV_DOWN
+                        return open_shared_main(mut h, handle, allow_covers)
+                    }
+                    return handle_client_event(mut h, handle, ev, kind, a)
+                }
+                let is_scroll_input = kind == ui.engine.EV_MOVE || kind == ui.engine.EV_SCROLL
+                let is_tick = kind == ui.engine.EV_TICK
+                let is_frame_only = is_scroll_input || is_tick
+                if !is_frame_only { sync_native_viewport(mut h, handle) }
+                if is_scroll_input { h.last_scroll_ns = now_ns }
+                let page_before = h.state.reader_page
+                let touch_scroll = kind == ui.engine.EV_SCROLL && (mods & EV_SCROLL_TOUCH_MOD) != 0u32
+                if touch_scroll {
+                    let wheel = ui.Input.Wheel {
+                        x: h.last_touch_a.to_f32() / 16.0,
+                        y: h.last_touch_b.to_f32() / 16.0,
+                        dy: 0.0 - ev.b.to_f32() / 16.0,
+                        dx: 0.0 - ev.a.to_f32() / 16.0
+                    }
+                    h.surface.inner.window.input(mut h.state, wheel)
+                } else {
+                    ui.android.route(mut h.surface.inner.window, mut h.state, ev)
+                }
+                if kind == ui.engine.EV_RESIZE && a > 0 && b > 0 {
+                    h.native_view_w = a.to_f32() / 16.0
+                    h.native_view_h = b.to_f32() / 16.0
+                }
+                h.state.now_ns = now_ns
+                if sync_illustration_gesture(mut h) { h.surface.inner.window.invalidate() }
+
+                if h.state.want_relayout {
+                    if relayout_reader(mut h) { h.surface.inner.window.invalidate() }
+                }
+                if h.state.prefs_dirty {
+                    save_config(h.state)
+                    h.state.prefs_dirty = false
+                }
+
+                if is_scroll_input {
+                    // Scroll/fling frames update the virtual reader and paint only; disk status is
+                    // written on page boundaries, and network/image work waits for an idle event.
+                    if h.state.outbox_dirty { save_outbox(mut h.state) }
+                    if h.state.reader_page != page_before { write_status(h.state) }
+                } else if is_tick {
+                    // Choreographer frame: present pending scene work without per-frame disk I/O
+                    // or full catalog scans. Continue incremental cover/image loading only when it
+                    // cannot block an active scroll gesture.
+                    let had_open_stage = h.open_stage != 0u8
+                    if had_open_stage {
+                        process_pending_host(mut h)
+                        h.surface.inner.window.invalidate()
+                    }
+                    if h.images_busy {
+                        if sync_reader_images(mut h, handle, 1u64) {
+                            h.surface.inner.window.invalidate()
+                        } else {
+                            h.images_busy = false
+                        }
+                    }
+                    if reader_mode {
+                        if pdf_sync(mut h, handle) {
+                            h.surface.inner.window.invalidate()
+                            if h.pdf_open_job == 0u64 && h.pdf_content_job == 0u64 && h.pdf_render_job == 0u64 {
+                                write_status(h.state)
+                            }
+                        }
+                    }
+                    if had_open_stage && h.open_stage == 0u8 {
+                        if h.state.want_sync {
+                            process_pending_host(mut h)
+                            h.surface.inner.window.invalidate()
+                        }
+                        if sync_reader_images(mut h, handle, 2u64) {
+                            h.surface.inner.window.invalidate()
+                            h.images_busy = true
+                        } else {
+                            h.images_busy = false
+                        }
+                        write_status(h.state)
+                    }
+                    if h.state.outbox_dirty { save_outbox(mut h.state) }
+                    h.surface.frame(h.state, handle)
+                } else {
+                    let pending = h.open_stage != 0u8 || h.state.want_pair || h.state.want_refresh || h.state.want_status || h.state.want_overview ||
+                        h.state.want_forget || h.state.want_open_book || h.state.want_reader_refresh || h.state.want_sync || h.state.want_check_update || h.state.want_download_update
+                    if pending {
+                        h.surface.frame(h.state, handle)
+                        process_pending_host(mut h)
+                        // Network results mutate state outside App.on; mark the scene dirty
+                        // and rebuild so the post-request screen is actually presented.
+                        h.surface.inner.window.invalidate()
+                        if h.open_stage == 0u8 { write_status(h.state) }
+                    } else {
+                        save_outbox(mut h.state)
+                        write_status(h.state)
+                    }
+                    let pdf_changed = pdf_sync(mut h, handle)
+                    if pdf_changed {
+                        h.surface.inner.window.invalidate()
+                        save_outbox(mut h.state)
+                        write_status(h.state)
+                    }
+                    if h.state.want_sync {
+                        process_pending_host(mut h)
+                        h.surface.inner.window.invalidate()
+                    }
+                    if sync_reader_images(mut h, handle, 2u64) {
+                        h.surface.inner.window.invalidate()
+                        h.images_busy = true
+                    } else {
+                        h.images_busy = false
+                    }
+                    h.surface.frame(h.state, handle)
+                }
+                log_reader_transitions(mut h)
+                let out_bits = native_surface_requests(mut h)
+                if h.state.want_open_update {
+                    h.state.want_open_update = false
+                    if h.state.update_download_url.len > 0u64 {
+                        let url_b: [u8] = h.state.update_download_url.clone()
+                        if AndroidPlatform.open_url(url_b) == 0u64 {
+                            h.state.update_error = "Could not open the download in a browser".clone()
+                        }
+                    }
+                }
+                if shared_main_active(h) {
+                    let allow_covers = kind != ui.engine.EV_MOVE && kind != ui.engine.EV_SCROLL && kind != ui.engine.EV_DOWN
+                    let bits = open_shared_main(mut h, handle, allow_covers)
+                    if !is_tick {
+                        return bits | ui.android.REQ_HANDLED | ui.android.REQ_WANTS_FRAME
+                    }
+                    return bits
+                }
+                out_bits
+            },
+        ) {
+            .Some(req) => req
+            .None => 0u32
+        }
+    }
+}
+
+@export("blood_android_snapshot")
+pub fn android_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    if handle == 0u64 { return 0u64 }
+    let text = match std.hot.try_with_box<AppHost, str>(
+        handle,
+        |h: AppHost| -> str { redspine_android_core.encode_snapshot(h.state) },
+    ) {
+        .Some(t) => t
+        .None => return 0u64
+    }
+    let need = text.len
+    if out.len == 0u64 { return need }
+    let n = std.num.min<u64>(out.len, need)
+    for i in 0..n { out[i] = text.byte(i) }
+    need
+}
